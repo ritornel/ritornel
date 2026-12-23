@@ -21,6 +21,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -190,6 +191,30 @@ pub trait HistorySource: Send + Sync {
     ) -> BoxFuture<'a, Result<Synced, Error>>;
 }
 
+/// What a catalogue is, and the limits its service sets a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Description {
+    /// Its stable key, which the core stores its replies under, such as
+    /// `musicbrainz`.
+    pub key: &'static str,
+    /// Its name as a listener reads it, such as `MusicBrainz`.
+    pub name: &'static str,
+    /// The least time between the starts of two requests.
+    pub pace: Duration,
+    /// The most requests under way at once.
+    pub concurrency: usize,
+}
+
+/// Who waits for an answer. A catalogue gives its next request to the
+/// first, in this order, that has one waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    /// A listener.
+    Interactive,
+    /// Nobody: work the core does by itself.
+    Background,
+}
+
 /// One question a catalogue is asked.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Question {
@@ -217,13 +242,20 @@ pub struct Reply {
 /// its replies say is read by the core, so that a reply kept once can be
 /// read again without the plugin or the network.
 pub trait Catalogue: fmt::Debug + Send + Sync {
-    /// Its name as the core stores it, such as `musicbrainz`.
-    fn name(&self) -> &'static str;
+    /// What it is, and the limits it keeps to.
+    fn description(&self) -> &'static Description;
     /// The question about a CD with this disc ID, as this catalogue asks it.
     fn disc(&self, disc_id: &str) -> Question;
-    /// Asks a question and returns the reply. A failure is an error of the
+    /// Asks a question and returns the reply, once the catalogue's limits
+    /// and the requests ahead of it allow. A failure is an error of the
     /// source: the catalogue could not be reached, was busy, or refused.
-    fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>>;
+    /// Nothing is sent again after one: that is the caller's to decide, by
+    /// [`Error::retry_after`].
+    fn ask<'a>(
+        &'a self,
+        question: &'a Question,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Reply, Error>>;
 
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}
@@ -235,6 +267,7 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
 pub struct Error {
     kind: ErrorKind,
     message: String,
+    retry_after: Option<Duration>,
 }
 
 /// What failed.
@@ -252,6 +285,16 @@ impl Error {
         Self {
             kind: ErrorKind::Source,
             message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    /// An error of a source that is busy, with how long it asked to be left
+    /// alone, if it said.
+    pub fn busy(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            retry_after,
+            ..Self::source(message)
         }
     }
 
@@ -260,12 +303,19 @@ impl Error {
         Self {
             kind: ErrorKind::Sink,
             message: message.into(),
+            retry_after: None,
         }
     }
 
     /// What failed.
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// How long a busy source asked to be left alone, counted from this
+    /// failure. `None` when it did not say.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
     }
 }
 

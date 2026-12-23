@@ -18,7 +18,7 @@ use ritornel_contract::{
     SetLibrarySettingsParams, Setting, UndoParams,
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
-use ritornel_source::Catalogue;
+use ritornel_source::{Catalogue, Priority};
 
 use super::playback::refused;
 use super::{Core, Stores, command_write, fingerprint, lock, revision};
@@ -571,7 +571,7 @@ impl Core {
         };
         let question = catalogue.disc(first);
         let asked = Asked {
-            catalog: catalogue.name(),
+            catalog: catalogue.description().key,
             kind: question.kind,
             includes: question.includes,
         };
@@ -595,7 +595,7 @@ impl Core {
                 return Err(off());
             }
             let question = catalogue.disc(disc);
-            let reply = match catalogue.ask(&question).await {
+            let reply = match catalogue.ask(&question, Priority::Interactive).await {
                 Ok(reply) => {
                     // MusicBrainz replies can be up to 16 MiB of JSON; validate
                     // off async workers so parsing never stalls unrelated tasks.
@@ -672,7 +672,7 @@ mod tests {
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
     use ritornel_engine::{OsEntropy, ScanSettings, ServerStore, SystemClock, run_scan};
-    use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
+    use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
     use serde_json::{Value, json};
 
     use super::Core;
@@ -684,6 +684,14 @@ mod tests {
     /// The engine's invented disc: three tracks of 75, 120 and 90 sectors.
     const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
     const REPLY: &str = include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
+
+    /// What the catalogues of these tests say they are.
+    const RECORDED: Description = Description {
+        key: "musicbrainz",
+        name: "MusicBrainz",
+        pace: std::time::Duration::ZERO,
+        concurrency: 1,
+    };
 
     /// A catalogue of recorded replies: what it was asked, and whether it
     /// fails.
@@ -701,8 +709,8 @@ mod tests {
     }
 
     impl Catalogue for Recorded {
-        fn name(&self) -> &'static str {
-            "musicbrainz"
+        fn description(&self) -> &'static Description {
+            &RECORDED
         }
 
         fn disc(&self, disc_id: &str) -> Question {
@@ -713,7 +721,13 @@ mod tests {
             }
         }
 
-        fn ask<'a>(&'a self, question: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+        fn ask<'a>(
+            &'a self,
+            question: &'a Question,
+            priority: Priority,
+        ) -> BoxFuture<'a, Result<Reply, Error>> {
+            // A listener asked for every lookup the server makes.
+            assert_eq!(priority, Priority::Interactive);
             let key = question.key.clone();
             Box::pin(async move {
                 self.asked.lock().unwrap().push(key.clone());
@@ -1294,6 +1308,36 @@ mod tests {
         assert_eq!(seen[0].user_agent, USER_AGENT);
     }
 
+    #[cfg(feature = "musicbrainz")]
+    #[tokio::test]
+    async fn busy_reply_leaves_the_kept_reply_current() {
+        use ritornel_musicbrainz::fake::FakeMusicBrainz;
+
+        let fake = FakeMusicBrainz::start();
+        fake.reply(DISC, 200, REPLY);
+        let (core, _scratch, session) = hub_with_clock(
+            super::catalogue(Some(&fake.base_url())),
+            Arc::new(SystemClock),
+        );
+        switch(&core, &session, 2, true);
+        let kept = lookup(&core, &session, 3, false).await.unwrap();
+        assert_eq!(kept["discs"][0]["outcome"], "replied");
+
+        fake.reply_page_with(DISC, 0, 503, &[("Retry-After", "7")], "slow down");
+        let busy = lookup(&core, &session, 4, true).await.unwrap();
+        assert_eq!(busy["discs"][0]["outcome"], "failed");
+        assert_eq!(
+            busy["discs"][0]["failure"],
+            "MusicBrainz is busy (503): ask again later"
+        );
+        assert_eq!(busy["discs"][0]["albums"], kept["discs"][0]["albums"]);
+        // The first reply is still the current one, so nothing is asked.
+        let after = lookup(&core, &session, 5, false).await.unwrap();
+        assert_eq!(after["discs"][0]["outcome"], "kept");
+        assert_eq!(after["discs"][0]["albums"], kept["discs"][0]["albums"]);
+        assert_eq!(fake.seen().len(), 2);
+    }
+
     #[test]
     fn lookup_does_not_starve_blocking_pool_work_on_single_blocking_thread() {
         /// Catalogue that spawns a blocking task (as reqwest's DNS resolver
@@ -1302,8 +1346,8 @@ mod tests {
         struct DnsLikeCatalogue;
 
         impl Catalogue for DnsLikeCatalogue {
-            fn name(&self) -> &'static str {
-                "musicbrainz"
+            fn description(&self) -> &'static Description {
+                &RECORDED
             }
 
             fn disc(&self, disc_id: &str) -> Question {
@@ -1314,7 +1358,11 @@ mod tests {
                 }
             }
 
-            fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Reply, Error>> {
+            fn ask<'a>(
+                &'a self,
+                _: &'a Question,
+                _: Priority,
+            ) -> BoxFuture<'a, Result<Reply, Error>> {
                 Box::pin(async move {
                     let body = tokio::task::spawn_blocking(|| REPLY.to_owned())
                         .await

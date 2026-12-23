@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// One request the fake answered.
@@ -20,12 +21,35 @@ pub struct Seen {
     pub user_agent: String,
 }
 
+/// A reply to give: its status, its header lines and its body.
+#[derive(Debug, Clone)]
+struct Recorded {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+impl Recorded {
+    fn new(status: u16, headers: &[(&str, &str)], body: &str) -> Self {
+        Self {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect(),
+            body: body.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
-    /// Each disc's default status, content type and body.
-    replies: HashMap<String, (u16, String, String)>,
+    /// Each disc's default reply.
+    replies: HashMap<String, Recorded>,
     /// Offset-specific replies, consulted before `replies`.
-    pages: HashMap<(String, usize), (u16, String, String)>,
+    pages: HashMap<(String, usize), Recorded>,
+    /// Discs whose next reply waits for the other end to be dropped.
+    held: HashMap<String, Receiver<()>>,
     seen: Vec<Seen>,
 }
 
@@ -76,17 +100,39 @@ impl FakeMusicBrainz {
     pub fn reply_as(&self, disc_id: &str, status: u16, content_type: &str, body: &str) {
         lock(&self.state).replies.insert(
             disc_id.to_owned(),
-            (status, content_type.to_owned(), body.to_owned()),
+            Recorded::new(status, &[("Content-Type", content_type)], body),
         );
     }
 
     /// Answers a lookup of `disc_id` at `offset` with this status and JSON
     /// body from now on.
     pub fn reply_page(&self, disc_id: &str, offset: usize, status: u16, body: &str) {
+        let json = [("Content-Type", "application/json")];
+        self.reply_page_with(disc_id, offset, status, &json, body);
+    }
+
+    /// Answers a lookup of `disc_id` at `offset` with this status, these
+    /// headers and this body from now on.
+    pub fn reply_page_with(
+        &self,
+        disc_id: &str,
+        offset: usize,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) {
         lock(&self.state).pages.insert(
             (disc_id.to_owned(), offset),
-            (status, "application/json".to_owned(), body.to_owned()),
+            Recorded::new(status, headers, body),
         );
+    }
+
+    /// Holds the next reply about `disc_id` back until what this returns
+    /// is dropped. The request is seen all the same.
+    pub fn hold(&self, disc_id: &str) -> SyncSender<()> {
+        let (release, held) = sync_channel(0);
+        lock(&self.state).held.insert(disc_id.to_owned(), held);
+        release
     }
 
     /// Every request answered so far, in order.
@@ -132,26 +178,35 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
         },
         None => ("", 0),
     };
-    let (status, content_type, body) = {
+    let (reply, held) = {
         let mut state = lock(state);
         state.seen.push(Seen {
             path: path.clone(),
             user_agent,
         });
-        state
+        let reply = state
             .pages
             .get(&(disc.to_owned(), offset))
             .or_else(|| state.replies.get(disc))
             .cloned()
             .unwrap_or_else(|| {
-                let not_found = r#"{"error":"Not Found"}"#.to_owned();
-                (404, "application/json".to_owned(), not_found)
-            })
+                let json = [("Content-Type", "application/json")];
+                Recorded::new(404, &json, r#"{"error":"Not Found"}"#)
+            });
+        (reply, state.held.remove(disc))
     };
+    if let Some(held) = held {
+        let _ = held.recv();
+    }
+    let Recorded {
+        status,
+        headers,
+        body,
+    } = reply;
     let mut stream = stream;
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }
