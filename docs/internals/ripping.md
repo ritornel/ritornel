@@ -1,0 +1,76 @@
+# Ripping CDs
+
+A server rips audio CDs in the drives of its own machine into FLAC files and adds them to the library. `ritornel-cdrom` reads the drives, `ritornel-rip` decides what every sector holds and writes the album, and the server's `discs` module (behind its `discs` feature) offers both as the `discs.*` calls. The [desktop guide](desktop.md#devices) covers the drive's page, and the [corrections guide](corrections.md) covers what the library does with the log and CUE sheet of an album.
+
+## Drives
+
+`ritornel-cdrom` holds every line of `unsafe` code that reading a CD takes, behind safe functions, and depends on no other crate of the workspace. It hands over bytes as the drive gave them.
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Listing | `ioreg` | `/sys/class/block/sr*` | Drive letters of the CD kind |
+| Reading | `DKIOCCDREAD` and `DKIOCCDREADTOC` on the disc's raw device | `SG_IO` on `/dev/sr*` | `IOCTL_SCSI_PASS_THROUGH_DIRECT` on `\\.\D:` |
+| Speed | `DKIOCCDSETSPEED` | `CDROM_SELECT_SPEED` | `SET CD SPEED` |
+| Eject | `diskutil eject` | `CDROMEJECT` | `IOCTL_STORAGE_EJECT_MEDIA` |
+| Who may read | The person at the machine | The person at the machine, or the drive's group (`cdrom` or `optical`) | Anyone |
+
+Linux and Windows pass the drive the commands of the MMC standard, which `mmc.rs` builds for both, along with the reading of a drive's complaints.
+
+A sector is read with the drive's C2 error pointers and the raw subchannel beside its audio, where the drive offers them. Drives disagree on which of the two comes first, so `Block::find_order` tells them apart by the subchannel's own checksum.
+
+## Reading a disc
+
+`extract::rip` reads the audio of a disc in these steps. The last three are only for what no database vouches for.
+
+1. **Read once**, at full speed. Each track is checked against AccurateRip and CTDB as soon as its last sector is in. The drive's read offset, from AccurateRip's list of drives, is taken out first.
+2. **Look for other pressings.** A pressing holds the same audio some samples earlier or later. A track that matches at another shift is vouched for as well.
+3. **Read again** what nothing vouches for, after reading enough elsewhere to turn the drive's cache over. A sector that reads the same twice with no error flagged is settled.
+4. **Settle** what the drive flagged, could not read, or read differently. The sector is read up to 40 times, at full speed, then at 8× and 4×, then at full speed again, until 3 readings agree, or 5 on a drive that flags no errors. Where no whole reading is good enough, its samples are voted on one by one.
+5. **Repair** from CTDB's parity, a Reed–Solomon code over the disc, if an entry that at least 2 people ripped has it. A repair is kept only if the whole disc then has that entry's checksum.
+
+A track is *sure* if a database vouches for it, or if every sector of it was settled and it is not the odd one out: the one track that matches nothing on a disc that otherwise does.
+
+The audio goes to an unnamed file as it is read. It is 0.8 GB at most, and on Linux it is kept in `/var/tmp`, because `/tmp` is often held in memory.
+
+## Writing an album
+
+`write::write` encodes the tracks with `flac-codec`, several at once, and reads each file back with Symphonia, the decoder that plays it. The folder is made under a `.ripping-` name beside its place and moved there whole, so a scan never finds half an album. Nothing that is already there is written over: a second rip of an album gets a number after its name.
+
+An album takes its names from the MusicBrainz release that has the disc ID, and its cover from the Cover Art Archive. The folder also holds the rip's log and its CUE sheet, which give the library the disc ID, the gaps between tracks and the ISRCs. Audio hidden before track 1 is kept as track 0.
+
+## The server's part
+
+A drive tells no one when a disc goes in, so a client asks `discs.list` again and again while it shows a drive. The server looks at the drives at most every 2 seconds, and only when it is asked. The state of each drive is held in memory.
+
+| State | Meaning |
+|---|---|
+| `empty` | No disc, or `problem` says why the drive cannot be used |
+| `identifying` | Asking MusicBrainz, AccurateRip and CTDB about the disc |
+| `ready` | The disc can be ripped |
+| `ripping`, `adding` | Being read, and then encoded |
+| `added` | The album is in the library |
+| `held` | At least one track is not sure, and nothing is written yet |
+| `failed` | `problem` says why |
+
+A held rip waits for a choice. `discs.rip` reads its unsure tracks again, such as once the disc has been cleaned, and `discs.keep` adds the album as it is. If reading again fails or is stopped, the rip is held as it was.
+
+Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder that `rips_dir` in `config.toml` or `RITORNEL_RIPS_DIR` names. The first rip makes the folder a source of the library, unless a source already holds it.
+
+`RITORNEL_TEST_DISC` and `RITORNEL_TEST_DISC_TOC` put an image of a disc in a simulated drive, in a server built with `test-hooks`. `RITORNEL_TEST_DISC_DAMAGE` says what is wrong with it.
+
+## Decisions
+
+- **The encoder is linked in.** Ripping needs no program installed on any system. The transcoder's encoders stay separate programs, since it needs them for formats that have no such library.
+- **A file is read back by another decoder than the encoder's own.** An encoder and decoder that share a mistake would agree with each other.
+- **A rip waits for its drive.** A drive powered over USB can drop off the bus as it spins up or while it reads. The rip goes on where it was once the drive is back, and waits until then or until it is stopped.
+- **A disc is known by its table of contents,** not by its drive's name or model. A drive can come back under another name, and there can be two of one model.
+- **A drive that went away is let go of before it is looked for.** macOS keeps it listed, marked inactive, for as long as anything holds it open.
+- **One copy of Ritornel reads a drive at a time.** It holds a lock on a file in the system's temporary folder, which the system gives up with the process. Two readers would pull the drive back and forth across the disc.
+- **A disc is not ripped until it is identified.** The rip would otherwise have no names and nothing to be checked against. If a service does not answer, the disc can be ripped without it, and the server asks again every 20 seconds until the rip begins.
+
+## Known limits
+
+- A held rip is lost when the server stops or another disc goes in.
+- Only the drives of the hub's own machine are offered, and not those of a satellite.
+- A drive missing from AccurateRip's list is read as though its offset were 0. Its tracks can still match at another shift.
+- A mixed-mode or enhanced CD gives its audio tracks only.

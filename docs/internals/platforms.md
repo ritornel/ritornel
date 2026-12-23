@@ -14,6 +14,7 @@ Ritornel was built on macOS first. Linux and Windows came early, while the code 
 | Machine identity, which scrobbling is bound to | `IOPlatformUUID`, from `ioreg` | `/etc/machine-id`, or D-Bus's | `MachineGuid`, from the registry | As Linux |
 | A hub kept from idle sleep | `caffeinate -i` | `systemd-inhibit --what=idle` | Not yet | As Linux |
 | Players and cards found and ejected | `diskutil`, `ioreg` | `/proc/self/mountinfo`, sysfs, `udisksctl` | Drive letters, `IOCTL_STORAGE_EJECT_MEDIA` | As Linux |
+| CD drives, for [ripping](ripping.md) | `ioreg`, and the CD ioctls of IOKit | `/dev/sr*`, through `SG_IO` | Drive letters, `IOCTL_SCSI_PASS_THROUGH_DIRECT` | None: built without `discs` |
 | Desktop app | Yes | Wayland or X11 | Yes | None |
 | Installed app (`mise run install`) | `/Applications/Ritornel.app` | `~/.local/lib/ritornel`, with a launcher entry and hicolor icons | Not yet | None |
 | Light and dark | AppKit's appearance, via GPUI | The desktop portal's `color-scheme`, via GPUI | `UISettings`, via GPUI | None |

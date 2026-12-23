@@ -1094,7 +1094,8 @@ methods! {
     DiscsRip: "discs.rip", Command, needs: [LibraryWrite],
     DiscRipParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
 
-    /// `discs.stop`: ends a rip and keeps nothing of it.
+    /// `discs.stop`: ends a rip and keeps nothing of it. A rip that was held
+    /// before is held again as it was.
     DiscsStop: "discs.stop", Command, needs: [LibraryWrite],
     DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
 
