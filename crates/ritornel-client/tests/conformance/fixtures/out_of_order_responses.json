@@ -33,7 +33,8 @@
                 "devices",
                 "playback",
                 "curation.lookup",
-                "lastfm"
+                "lastfm",
+                "discs"
               ],
               "contractVersion": 23,
               "imageSizes": [

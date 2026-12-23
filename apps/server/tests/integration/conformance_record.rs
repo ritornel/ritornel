@@ -424,6 +424,7 @@ fn project_capabilities_for_build(value: &mut Value) {
                 let optional = [
                     ("lastfm", cfg!(feature = "lastfm")),
                     ("devices", cfg!(feature = "portable-sync")),
+                    ("discs", cfg!(feature = "discs")),
                     ("curation.lookup", cfg!(feature = "musicbrainz")),
                 ];
                 caps.retain(|cap| {

@@ -188,7 +188,8 @@
                 "devices",
                 "playback",
                 "curation.lookup",
-                "lastfm"
+                "lastfm",
+                "discs"
               ],
               "server": {
                 "isThisServer": true,
@@ -214,7 +215,8 @@
                 "devices",
                 "playback",
                 "curation.lookup",
-                "lastfm"
+                "lastfm",
+                "discs"
               ],
               "server": {
                 "isThisServer": true,
