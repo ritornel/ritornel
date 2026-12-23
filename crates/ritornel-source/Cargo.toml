@@ -1,6 +1,6 @@
 [package]
 name = "ritornel-source"
-description = "The traits a plugin implements: a history source, a catalogue and its credits."
+description = "The traits a plugin implements: a history source, a catalogue and a credit source."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

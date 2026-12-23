@@ -1,7 +1,10 @@
-//! What a catalogue says about who made a release: plain observations, as
-//! its service gives them. Nothing here is merged or matched to a library.
+//! Who made a release, as an online service has it: plain observations.
+//! Nothing here is merged or matched to a library.
 
-use crate::{BoxFuture, Error, Priority};
+use std::fmt;
+use std::time::Duration;
+
+use crate::{BoxFuture, Description, Error, Priority};
 
 /// What a thing is called at a service. Schemes are open words of the form
 /// `service:kind`, such as `musicbrainz:artist`.
@@ -33,8 +36,8 @@ pub struct Contributor {
 }
 
 /// The classes a [`Credit`] is grouped by. They are words, not a closed
-/// list: a catalogue may use one that is not here, and a reader that does
-/// not know a class keeps it.
+/// list: a source may use one that is not here, and a reader that does not
+/// know a class keeps it.
 pub mod class {
     /// Produced it.
     pub const PRODUCER: &str = "producer";
@@ -54,8 +57,29 @@ pub mod class {
     pub const ARTWORK: &str = "artwork";
     /// Did the business around it.
     pub const BUSINESS: &str = "business";
-    /// Anything the catalogue has no class for.
+    /// Anything the source has no class for.
     pub const OTHER: &str = "other";
+}
+
+/// What somebody did, in the source's own words and in parts. Nothing is
+/// put together for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    /// The role, such as `Guitar` in `Guitar [Lead]`, or `instrument`.
+    pub name: String,
+    /// What the source adds to it, in the order it gives them.
+    pub qualifiers: Vec<Qualifier>,
+}
+
+/// One thing a source adds to a role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qualifier {
+    /// The qualifier, such as `Lead` in `Guitar [Lead]`, or `violin`.
+    pub name: String,
+    /// How it is spelled in this credit, where that is not its name.
+    pub credited_as: Option<String>,
+    /// The free text given with it, if any.
+    pub value: Option<String>,
 }
 
 /// What a credit is for.
@@ -67,17 +91,28 @@ pub enum Scope {
     Tracks(Vec<usize>),
 }
 
-/// One credit, as the catalogue has it.
+/// One credit, as the source has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credit {
     /// Who.
     pub contributor: Contributor,
     /// What it is grouped under: one of [`class`], or another word.
     pub class: String,
-    /// What they did, in the catalogue's own words.
-    pub role: String,
+    /// What they did.
+    pub role: Role,
     /// On what.
     pub scope: Scope,
+}
+
+/// Where on its disc a track is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    /// Among the disc's numbered tracks.
+    Ordinary,
+    /// Hidden before the first of them.
+    Pregap,
+    /// Among its data, such as a video.
+    Data,
 }
 
 /// One track of a release.
@@ -85,29 +120,38 @@ pub struct Credit {
 pub struct Track {
     /// Its title there.
     pub title: String,
-    /// The recording it holds, where the catalogue tells recordings apart.
+    /// How long it is, where the source knows.
+    pub length: Option<Duration>,
+    /// Where on its disc it is.
+    pub kind: TrackKind,
+    /// The recording it holds, where the source tells recordings apart.
     pub recording: Option<ExternalId>,
 }
 
-/// What a catalogue says about one release.
+/// What a source says about one release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseCredits {
-    /// The edition all of this is from, where the catalogue names one. It
-    /// may not be the one asked about, which the service may have merged
-    /// into another.
+    /// The edition all of this is from, where the source names one. It may
+    /// not be the one asked about, which the service may have merged into
+    /// another.
     pub edition: Option<ExternalId>,
-    /// The artists the album itself is by.
+    /// The release's title.
+    pub title: String,
+    /// The artists this release is credited to.
+    pub artists: Vec<Contributor>,
+    /// The artists the album is credited to, whichever its edition. They
+    /// may be other than the release's own.
     pub album_artists: Vec<Contributor>,
     /// Its tracks, in order across all its discs.
     pub tracks: Vec<Track>,
-    /// Its credits, one for each the catalogue has.
+    /// Its credits, one for each the source has.
     pub credits: Vec<Credit>,
     /// The same album at other services.
     pub links: Vec<ExternalId>,
 }
 
-/// What a catalogue's credits are evidence of. How they are weighed follows
-/// this, never the catalogue's name.
+/// What a source's credits are evidence of. How they are weighed follows
+/// this, never the source's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
     /// What editions print.
@@ -116,7 +160,7 @@ pub enum Evidence {
     Recordings,
 }
 
-/// A scheme a catalogue can be asked by, and where files carry it.
+/// A scheme a source can be asked by, and where files carry it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resolves {
     /// The scheme.
@@ -125,7 +169,7 @@ pub struct Resolves {
     pub tag_keys: &'static [&'static str],
 }
 
-/// What a catalogue's credits are, and the identifiers it goes by.
+/// What a source's credits are, and the identifiers it goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreditDescription {
     /// What its credits are evidence of.
@@ -134,20 +178,31 @@ pub struct CreditDescription {
     pub resolves: &'static [Resolves],
     /// The schemes [`ReleaseCredits::links`] may hold.
     pub supplies: &'static [&'static str],
+    /// The version of how it reads its service's replies. It goes up
+    /// whenever the same reply would read differently, so that credits an
+    /// older one read can be told apart.
+    pub reader_version: u32,
 }
 
-/// A catalogue that knows who made a release.
-pub trait CreditSource: Send + Sync {
+/// A service that knows who made a release.
+pub trait CreditSource: fmt::Debug + Send + Sync {
+    /// What it is, and the limits it keeps to.
+    fn description(&self) -> &'static Description;
+
     /// What its credits are, and the identifiers it goes by.
     fn credit_description(&self) -> &'static CreditDescription;
 
-    /// Asks for a release's credits, within the catalogue's limits and as
-    /// [`Catalogue::ask`](crate::Catalogue::ask) says of failures. `None`
-    /// is an answer: the catalogue has no such release. An identifier in a
+    /// Asks for a release's credits, once the service's limits and the
+    /// requests ahead of it allow. `None` is an answer: the service has no
+    /// such release. Nothing is sent again after a failure: that is the
+    /// caller's to decide, by [`Error::retry_after`]. An identifier in a
     /// scheme it does not resolve is refused, and nothing is sent.
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>;
+
+    /// Called at shutdown to interrupt network waits and refuse future requests.
+    fn stop(&self) {}
 }

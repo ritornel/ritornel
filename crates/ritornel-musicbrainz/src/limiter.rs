@@ -161,7 +161,7 @@ impl Drop for Turn<'_, '_> {
 mod tests {
     use std::sync::Arc;
 
-    use ritornel_source::{Catalogue, CreditSource, Error, ExternalId, Priority::*, Reply};
+    use ritornel_source::{Catalogue, Error, ExternalId, Priority::*, Reply};
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -371,25 +371,41 @@ mod tests {
     async fn releases_and_discs_share_one_queue() {
         const RELEASE: &str = "00000001-0000-4000-8000-000000000000";
         let service = Service::start();
-        let credits = || {
+        let credits = |priority| {
             let client = Arc::clone(&service.client);
             tokio::spawn(async move {
                 let release = ExternalId::new("musicbrainz:release", RELEASE);
-                client.release_credits(&release, Background).await
+                // Named, as `CreditSource` and `Catalogue` share method names.
+                let source: &dyn ritornel_source::CreditSource = &*client;
+                source.release_credits(&release, priority).await
             })
         };
         let busy = [("Retry-After", "7")];
         service.fake.reply_page_with(RELEASE, 0, 503, &busy, "");
-        let failed = ended(credits()).await.unwrap_err();
+        let failed = ended(credits(Background)).await.unwrap_err();
         assert_eq!(failed.retry_after(), Some(secs(7)));
+        let nothing = [("Content-Type", "application/json")];
+        service
+            .fake
+            .reply_page_with(RELEASE, 0, 404, &nothing, "{}");
 
-        let again = credits();
+        // A listener's disc goes before a background release.
+        let release = credits(Background);
         until("queued the release", || service.waiting(Background) == 1).await;
         let disc = service.queue(GLASS, Interactive).await;
         service.starts(2, GLASS, 0, secs(7)).await;
         ended(disc).await.unwrap();
         service.starts(3, RELEASE, 0, secs(8)).await;
-        ended(again).await.unwrap_err();
+        assert_eq!(ended(release).await, Ok(None));
+
+        // And a listener's release before a background disc.
+        let disc = service.queue(FERN, Background).await;
+        let release = credits(Interactive);
+        until("queued the release", || service.waiting(Interactive) == 1).await;
+        service.starts(4, RELEASE, 0, secs(9)).await;
+        assert_eq!(ended(release).await, Ok(None));
+        service.starts(5, FERN, 0, secs(10)).await;
+        ended(disc).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,18 +1,19 @@
-//! Reads MusicBrainz's reply about one release into credits. It uses no
-//! network and no clock, so the same reply always reads the same.
+//! MusicBrainz as a [`CreditSource`]: one request about a release, and the
+//! reader of its reply. [`read_release`] uses no network and no clock, so
+//! the same reply always reads the same.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Duration;
 
 use ritornel_source::{
-    Contributor, Credit, CreditDescription, Error, Evidence, ExternalId, ReleaseCredits, Resolves,
-    Scope, Track, class,
+    BoxFuture, Contributor, Credit, CreditDescription, CreditSource, Description, Error, Evidence,
+    ExternalId, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track, TrackKind,
+    class,
 };
 use serde::Deserialize;
 
-/// The version of [`read_release`]. It goes up whenever the same reply
-/// would read differently, so that credits read by an older one can be told
-/// apart and read again.
-pub const RELEASE_READER_VERSION: u32 = 1;
+use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz};
 
 /// What a release lookup asks to be included: its tracks' recordings, its
 /// album, and the relationships of each of them and of the works recorded
@@ -21,13 +22,13 @@ pub const RELEASE_INCLUDES: &str = "artist-credits+recordings+release-groups\
     +url-rels+artist-rels+work-rels\
     +recording-level-rels+work-level-rels+release-group-level-rels";
 
-pub(crate) const RELEASE: &str = "musicbrainz:release";
+const RELEASE: &str = "musicbrainz:release";
 const RECORDING: &str = "musicbrainz:recording";
 const ARTIST: &str = "musicbrainz:artist";
 const DISCOGS_RELEASE: &str = "discogs:release";
 const DISCOGS_MASTER: &str = "discogs:master";
 
-pub(crate) const CREDITS: CreditDescription = CreditDescription {
+const CREDITS: CreditDescription = CreditDescription {
     evidence: Evidence::Recordings,
     resolves: &[Resolves {
         scheme: RELEASE,
@@ -38,10 +39,12 @@ pub(crate) const CREDITS: CreditDescription = CreditDescription {
         ],
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
+    // Raised when `read_release` would read the same reply differently.
+    reader_version: 1,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
-/// name for it. A change here changes [`RELEASE_READER_VERSION`].
+/// name for it. A change here raises the `reader_version` of [`CREDITS`].
 fn class_of(kind: &str) -> &'static str {
     match kind {
         "producer" => class::PRODUCER,
@@ -66,6 +69,10 @@ fn class_of(kind: &str) -> &'static str {
 /// as an executive producer's is.
 const EXECUTIVE: &str = "executive";
 
+/// The most recordings a release may hold for MusicBrainz to give their
+/// relationships. Above it, it leaves them all out.
+const MOST_RECORDINGS: usize = 500;
+
 /// The parts of the reply that are read. A field that always comes with
 /// [`RELEASE_INCLUDES`] is required, so that a reply without it is a
 /// failure and never a release without credits.
@@ -73,6 +80,8 @@ const EXECUTIVE: &str = "executive";
 #[serde(rename_all = "kebab-case")]
 struct Release {
     id: String,
+    title: String,
+    artist_credit: Vec<ArtistCredit>,
     release_group: ReleaseGroup,
     media: Vec<Medium>,
     relations: Vec<Relation>,
@@ -97,11 +106,14 @@ struct Artist {
     name: String,
 }
 
-/// A disc. MusicBrainz lists the track hidden before the first, and the
-/// data tracks after the last, apart from the others.
+/// A disc. MusicBrainz gives the track hidden before the first, and the
+/// data tracks after the last, apart from the others, and leaves a list out
+/// when it is empty.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Medium {
+    /// How many `tracks` there are, without the hidden and data ones.
+    track_count: usize,
     pregap: Option<ReleaseTrack>,
     #[serde(default)]
     tracks: Vec<ReleaseTrack>,
@@ -112,31 +124,52 @@ struct Medium {
 #[derive(Deserialize)]
 struct ReleaseTrack {
     title: String,
+    /// In milliseconds.
+    length: Option<u64>,
     recording: Recording,
 }
 
 #[derive(Deserialize)]
 struct Recording {
     id: String,
-    relations: Vec<Relation>,
+    /// Left out of a release of more than [`MOST_RECORDINGS`].
+    relations: Option<Vec<Relation>>,
 }
 
-/// A relationship to an artist, a work, or an address elsewhere.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Relation {
     #[serde(rename = "type")]
     kind: String,
     attributes: Vec<String>,
+    /// How an attribute is credited here, by the attribute's name.
+    #[serde(default)]
+    attribute_credits: BTreeMap<String, String>,
     /// The text given with an attribute, by the attribute's name.
     #[serde(default)]
     attribute_values: BTreeMap<String, String>,
     /// How the artist is credited here, or empty when by their own name.
     #[serde(default)]
     target_credit: String,
-    artist: Option<Artist>,
-    work: Option<Work>,
-    url: Option<Address>,
+    #[serde(flatten)]
+    target: Target,
+}
+
+/// What a relationship is to.
+#[derive(Deserialize)]
+#[serde(tag = "target-type", rename_all = "kebab-case")]
+enum Target {
+    Artist {
+        artist: Artist,
+    },
+    Work {
+        work: Work,
+    },
+    Url {
+        url: Address,
+    },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -157,34 +190,42 @@ struct Address {
 /// a work it performs, is on the tracks that hold it, and is read once
 /// however many do.
 pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
-    let unexpected = |what| {
-        Error::source(format!(
-            "MusicBrainz's release reply is not as expected: {what}"
-        ))
-    };
-    let release: Release =
-        serde_json::from_str(body).map_err(|error| unexpected(error.to_string()))?;
+    let release: Release = serde_json::from_str(body).map_err(unexpected)?;
+    for Medium {
+        track_count,
+        tracks,
+        ..
+    } in &release.media
+    {
+        if *track_count != tracks.len() {
+            let came = tracks.len();
+            return Err(unexpected(format!(
+                "{came} of a disc's {track_count} tracks"
+            )));
+        }
+    }
+    let tracks: Vec<_> = release.media.iter().flat_map(Medium::tracks).collect();
 
-    let mut tracks = Vec::new();
     let mut recordings = OnTracks::new();
-    for track in release.media.iter().flat_map(Medium::tracks) {
+    for (place, (_, track)) in tracks.iter().enumerate() {
         let recording = &track.recording;
+        let Some(relations) = &recording.relations else {
+            return Err(without_relations(&tracks));
+        };
         let (_, places) = recordings
             .entry(&recording.id)
-            .or_insert((&recording.relations, BTreeSet::new()));
-        places.insert(tracks.len());
-        tracks.push(Track {
-            title: track.title.clone(),
-            recording: Some(ExternalId::new(RECORDING, &recording.id)),
-        });
+            .or_insert((relations, BTreeSet::new()));
+        places.insert(place);
     }
 
     let mut works = OnTracks::new();
     for (relations, places) in recordings.values() {
         for relation in relations.iter().filter(|of| of.kind == "performance") {
-            let Some(work) = &relation.work else { continue };
+            let Target::Work { work } = &relation.target else {
+                continue;
+            };
             let Some(relations) = &work.relations else {
-                return Err(unexpected("a work without relations".to_owned()));
+                return Err(unexpected("a work without relations"));
             };
             let (_, on) = works
                 .entry(&work.id)
@@ -202,8 +243,10 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
 
     let group = &release.release_group;
     let mut links = Vec::new();
-    for link in release.relations.iter().chain(&group.relations) {
-        if let Some(link) = link.discogs()
+    for relation in release.relations.iter().chain(&group.relations) {
+        if let Target::Url { url } = &relation.target
+            && relation.kind == "discogs"
+            && let Some(link) = discogs_id(&url.resource)
             && !links.contains(&link)
         {
             links.push(link);
@@ -211,16 +254,35 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     Ok(ReleaseCredits {
-        edition: Some(ExternalId::new(RELEASE, release.id)),
-        album_artists: group
-            .artist_credit
-            .iter()
-            .map(|credit| credit.artist.credited(&credit.name))
-            .collect(),
-        tracks,
+        edition: Some(ExternalId::new(RELEASE, &release.id)),
+        title: release.title.clone(),
+        artists: contributors(&release.artist_credit),
+        album_artists: contributors(&group.artist_credit),
+        tracks: tracks.iter().map(|(kind, of)| of.read(*kind)).collect(),
         credits,
         links,
     })
+}
+
+fn unexpected(what: impl fmt::Display) -> Error {
+    Error::source(format!(
+        "MusicBrainz's release reply is not as expected: {what}"
+    ))
+}
+
+/// Why a recording among these tracks came without its relationships.
+fn without_relations(tracks: &[(TrackKind, &ReleaseTrack)]) -> Error {
+    let recordings: BTreeSet<&str> = tracks
+        .iter()
+        .map(|(_, track)| track.recording.id.as_str())
+        .collect();
+    if recordings.len() > MOST_RECORDINGS {
+        return Error::source(format!(
+            "MusicBrainz gives no recording credits for a release of more than \
+             {MOST_RECORDINGS} recordings"
+        ));
+    }
+    unexpected("a recording without relations")
 }
 
 /// The relationships of each recording or work, by its ID, and the places
@@ -230,7 +292,9 @@ type OnTracks<'a> = BTreeMap<&'a str, (&'a Vec<Relation>, BTreeSet<usize>)>;
 /// The credits among these relationships, all with this scope.
 fn credits_in(relations: &[Relation], scope: &Scope) -> impl Iterator<Item = Credit> {
     relations.iter().filter_map(|relation| {
-        let artist = relation.artist.as_ref()?;
+        let Target::Artist { artist } = &relation.target else {
+            return None;
+        };
         Some(Credit {
             contributor: artist.credited(&relation.target_credit),
             class: relation.class().to_owned(),
@@ -240,10 +304,70 @@ fn credits_in(relations: &[Relation], scope: &Scope) -> impl Iterator<Item = Cre
     })
 }
 
+fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
+    let contributors = credited.iter().map(|of| of.artist.credited(&of.name));
+    contributors.collect()
+}
+
+/// The release or master at a Discogs address: `/release/1234`, with or
+/// without a language before it and a title after it, as in
+/// `/pt_BR/master/1234-Low-Sun`.
+fn discogs_id(address: &str) -> Option<ExternalId> {
+    let address = url::Url::parse(address).ok()?;
+    let at_discogs = matches!(address.scheme(), "http" | "https")
+        && matches!(address.host_str(), Some("www.discogs.com" | "discogs.com"));
+    if !at_discogs {
+        return None;
+    }
+    let segments: Vec<&str> = address.path_segments()?.collect();
+    let (kind, page) = match segments[..] {
+        [kind, page] => (kind, page),
+        [language, kind, page] if is_language(language) => (kind, page),
+        _ => return None,
+    };
+    let scheme = match kind {
+        "release" => DISCOGS_RELEASE,
+        "master" => DISCOGS_MASTER,
+        _ => return None,
+    };
+    let (number, _) = page.split_once('-').unwrap_or((page, ""));
+    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    is_number.then(|| ExternalId::new(scheme, number))
+}
+
+/// Whether text is a language as Discogs writes one: `de` or `pt_BR`.
+fn is_language(text: &str) -> bool {
+    match text.as_bytes() {
+        [a, b] => a.is_ascii_lowercase() && b.is_ascii_lowercase(),
+        [a, b, b'_', c, d] => {
+            a.is_ascii_lowercase()
+                && b.is_ascii_lowercase()
+                && c.is_ascii_uppercase()
+                && d.is_ascii_uppercase()
+        }
+        _ => false,
+    }
+}
+
 impl Medium {
-    fn tracks(&self) -> impl Iterator<Item = &ReleaseTrack> {
-        let hidden = self.pregap.iter();
-        hidden.chain(&self.tracks).chain(&self.data_tracks)
+    /// Its tracks in order.
+    fn tracks(&self) -> impl Iterator<Item = (TrackKind, &ReleaseTrack)> {
+        let of_kind = |kind| move |track| (kind, track);
+        let pregap = self.pregap.iter().map(of_kind(TrackKind::Pregap));
+        pregap
+            .chain(self.tracks.iter().map(of_kind(TrackKind::Ordinary)))
+            .chain(self.data_tracks.iter().map(of_kind(TrackKind::Data)))
+    }
+}
+
+impl ReleaseTrack {
+    fn read(&self, kind: TrackKind) -> Track {
+        Track {
+            title: self.title.clone(),
+            length: self.length.map(Duration::from_millis),
+            kind,
+            recording: Some(ExternalId::new(RECORDING, &self.recording.id)),
+        }
     }
 }
 
@@ -270,43 +394,82 @@ impl Relation {
         class_of(&self.kind)
     }
 
-    /// The type and its attributes, such as `instrument: guitar, solo`, in
-    /// one order whichever way they came. Text given with an attribute
-    /// follows it, as in `engineer: task (tape loops)`.
-    fn role(&self) -> String {
-        let mut attributes: Vec<String> = self
-            .attributes
-            .iter()
-            .map(|name| match self.attribute_values.get(name) {
-                Some(value) => format!("{name} ({value})"),
-                None => name.clone(),
-            })
-            .collect();
-        if attributes.is_empty() {
-            return self.kind.clone();
+    /// The type, qualified by its attributes.
+    fn role(&self) -> Role {
+        let qualifiers = self.attributes.iter().map(|name| Qualifier {
+            name: name.clone(),
+            credited_as: self
+                .attribute_credits
+                .get(name)
+                .filter(|credited_as| *credited_as != name)
+                .cloned(),
+            value: self.attribute_values.get(name).cloned(),
+        });
+        Role {
+            name: self.kind.clone(),
+            qualifiers: qualifiers.collect(),
         }
-        attributes.sort();
-        format!("{}: {}", self.kind, attributes.join(", "))
+    }
+}
+
+/// Whether text is a MusicBrainz ID: a UUID in its usual form.
+fn is_mbid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// Over the client and the limiter that disc lookups use, so stopping
+/// either stops both.
+impl CreditSource for MusicBrainz {
+    fn description(&self) -> &'static Description {
+        &DESCRIPTION
     }
 
-    /// The Discogs release or master this links to, if it links to one:
-    /// the number after that word in the address.
-    fn discogs(&self) -> Option<ExternalId> {
-        if self.kind != "discogs" {
-            return None;
+    fn credit_description(&self) -> &'static CreditDescription {
+        &CREDITS
+    }
+
+    fn release_credits<'a>(
+        &'a self,
+        release: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>> {
+        Box::pin(self.ask_release(release, priority))
+    }
+
+    fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+}
+
+impl MusicBrainz {
+    async fn ask_release(
+        &self,
+        release: &ExternalId,
+        priority: Priority,
+    ) -> Result<Option<ReleaseCredits>, Error> {
+        if release.scheme != RELEASE || !is_mbid(&release.value) {
+            return Err(Error::source(
+                "MusicBrainz is asked for credits only by a release ID",
+            ));
         }
-        let address = url::Url::parse(&self.url.as_ref()?.resource).ok()?;
-        let mut segments = address.path_segments()?;
-        let scheme = segments.find_map(|segment| match segment {
-            "release" => Some(DISCOGS_RELEASE),
-            "master" => Some(DISCOGS_MASTER),
-            _ => None,
-        })?;
-        let number = segments.next()?;
-        // A title may follow the number, as in `1234-Low-Sun`.
-        let (number, _) = number.split_once('-').unwrap_or((number, ""));
-        let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-        is_number.then(|| ExternalId::new(scheme, number))
+        let url = format!(
+            "{}release/{}?inc={RELEASE_INCLUDES}&fmt=json",
+            self.base_url, release.value
+        );
+        let reply = self
+            .fetch_paced(&mut self.limiter.join(priority), &url, MAX_REPLY_BYTES)
+            .await?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || read_release(&reply.body))
+            .await
+            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
+            .map(Some)
     }
 }
 
@@ -314,11 +477,9 @@ impl Relation {
 mod tests {
     use std::slice;
 
-    use ritornel_source::{Catalogue, Priority};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::MusicBrainz;
     use crate::fake::FakeMusicBrainz;
 
     /// An invented ID: this number, in the form of a MusicBrainz ID.
@@ -333,15 +494,16 @@ mod tests {
             "target-type": "artist",
             "direction": "backward",
             "attributes": attributes,
+            "attribute-credits": {},
             "attribute-values": {},
             "target-credit": "",
             "artist": {"id": mbid(number), "name": name, "sort-name": name},
         })
     }
 
-    fn to_work(number: u32, relations: &[Value]) -> Value {
+    fn to_work(kind: &str, number: u32, relations: &[Value]) -> Value {
         json!({
-            "type": "performance",
+            "type": kind,
             "target-type": "work",
             "attributes": [],
             "work": {"id": mbid(number), "title": "Low Sun", "relations": relations},
@@ -360,31 +522,48 @@ mod tests {
     fn track(title: &str, recording: u32, relations: &[Value]) -> Value {
         json!({
             "title": title,
+            "length": 181_000,
             "recording": {"id": mbid(recording), "title": title, "relations": relations},
         })
     }
 
-    /// The album "Tin Weather" by Moss Arcade.
+    fn artist_credit(number: u32, name: &str, credited_as: &str) -> Value {
+        json!([{"name": credited_as, "artist": {"id": mbid(number), "name": name}}])
+    }
+
+    /// The release "Tin Weather (Live)" by Moss Arcade, of an album by The
+    /// Moss Arcade.
     fn reply(of_release: &[Value], of_group: &[Value], tracks: &[Value]) -> Value {
         json!({
             "id": mbid(1),
-            "title": "Tin Weather",
+            "title": "Tin Weather (Live)",
+            "artist-credit": artist_credit(3, "The Moss Arcade", "Moss Arcade"),
             "relations": of_release,
             "release-group": {
                 "id": mbid(2),
+                "title": "Tin Weather",
                 "relations": of_group,
-                "artist-credit": [{
-                    "name": "Moss Arcade",
-                    "joinphrase": "",
-                    "artist": {"id": mbid(3), "name": "The Moss Arcade"},
-                }],
+                "artist-credit": artist_credit(3, "The Moss Arcade", ""),
             },
-            "media": [{"position": 1, "tracks": tracks}],
+            "media": [{"position": 1, "track-count": tracks.len(), "tracks": tracks}],
         })
     }
 
     fn read(reply: &Value) -> ReleaseCredits {
         read_release(&reply.to_string()).unwrap()
+    }
+
+    fn moss_arcade(name: &str) -> Contributor {
+        Contributor {
+            name: name.to_owned(),
+            ids: vec![ExternalId::new("musicbrainz:artist", mbid(3))],
+        }
+    }
+
+    fn why(reply: &Value) -> String {
+        let failed = read_release(&reply.to_string()).unwrap_err();
+        assert_eq!(failed.retry_after(), None);
+        failed.to_string()
     }
 
     /// Each credit's name, artist number, class, role and scope.
@@ -398,7 +577,7 @@ mod tests {
                 credit.contributor.name.as_str(),
                 id.value[..8].parse().unwrap(),
                 credit.class.as_str(),
-                credit.role.as_str(),
+                credit.role.name.as_str(),
                 credit.scope.clone(),
             )
         });
@@ -411,7 +590,11 @@ mod tests {
 
     #[test]
     fn credits_come_from_the_album_its_recordings_and_their_works() {
-        let song = to_work(30, &[by("composer", &[], 12, "Odile Farrow")]);
+        let song = to_work(
+            "performance",
+            30,
+            &[by("composer", &[], 12, "Odile Farrow")],
+        );
         let read = read(&reply(
             &[by("producer", &[], 10, "Wren Calloway")],
             &[],
@@ -428,23 +611,40 @@ mod tests {
                 ("Odile Farrow", 12, "writer", "composer", on(&[1])),
             ]
         );
-        assert_eq!(
-            read.edition,
-            Some(ExternalId::new("musicbrainz:release", mbid(1)))
-        );
-        let artists = [Contributor {
-            name: "Moss Arcade".to_owned(),
-            ids: vec![ExternalId::new("musicbrainz:artist", mbid(3))],
-        }];
-        assert_eq!(read.album_artists, artists);
-        assert_eq!(read.tracks[1].title, "Low Sun");
-        let recording = ExternalId::new("musicbrainz:recording", mbid(21));
-        assert_eq!(read.tracks[1].recording, Some(recording));
+    }
+
+    #[test]
+    fn release_is_told_from_its_album() {
+        let mut other = reply(&[], &[], &[]);
+        let read_here = read(&other);
+        assert_eq!(read_here.title, "Tin Weather (Live)");
+        assert_eq!(read_here.artists, [moss_arcade("Moss Arcade")]);
+        assert_eq!(read_here.album_artists, [moss_arcade("The Moss Arcade")]);
+
+        other["title"] = json!("Tin Weather (Demos)");
+        assert_ne!(read(&other), read_here);
+        let mut other = reply(&[], &[], &[]);
+        other["artist-credit"] = artist_credit(4, "Glass Orchard", "Glass Orchard");
+        let read_other = read(&other);
+        assert_eq!(read_other.artists[0].ids[0].value, mbid(4));
+        assert_eq!(read_other.album_artists, read_here.album_artists);
+    }
+
+    #[test]
+    fn work_is_followed_only_from_its_performance() {
+        let written = [by("composer", &[], 12, "Odile Farrow")];
+        let quoted = to_work("quotation", 30, &written);
+        let read = read(&reply(&[], &[], &[track("Low Sun", 21, &[quoted])]));
+        assert_eq!(read.credits, []);
     }
 
     #[test]
     fn work_and_recording_on_several_tracks_are_each_read_once() {
-        let song = to_work(30, &[by("lyricist", &[], 12, "Odile Farrow")]);
+        let song = to_work(
+            "performance",
+            30,
+            &[by("lyricist", &[], 12, "Odile Farrow")],
+        );
         let played = by("performer", &[], 13, "Bram Ostler");
         let first = track("Low Sun", 21, &[song.clone(), played.clone()]);
         let read = read(&reply(
@@ -466,12 +666,29 @@ mod tests {
         let solo = by("vocal", &["lead vocals"], 13, "Bram Ostler");
         let mut two_discs = reply(&[], &[], &[track("Paper Tides", 20, &[])]);
         two_discs["media"][0]["pregap"] = track("Static", 19, &[]);
-        two_discs["media"][0]["data-tracks"] = json!([track("Film", 24, &[])]);
-        let second = json!({"position": 2, "tracks": [track("Low Sun", 21, &[solo])]});
+        let mut film = track("Film", 24, &[]);
+        film["length"] = Value::Null;
+        two_discs["media"][0]["data-tracks"] = json!([film]);
+        let second = json!({
+            "position": 2,
+            "track-count": 1,
+            "tracks": [track("Low Sun", 21, &[solo])],
+        });
         two_discs["media"].as_array_mut().unwrap().push(second);
         let read = read(&two_discs);
-        let titles: Vec<&str> = read.tracks.iter().map(|of| of.title.as_str()).collect();
-        assert_eq!(titles, ["Static", "Paper Tides", "Film", "Low Sun"]);
+        let tracks = [
+            ("Static", Some(181), TrackKind::Pregap, 19),
+            ("Paper Tides", Some(181), TrackKind::Ordinary, 20),
+            ("Film", None, TrackKind::Data, 24),
+            ("Low Sun", Some(181), TrackKind::Ordinary, 21),
+        ]
+        .map(|(title, seconds, kind, recording)| Track {
+            title: title.to_owned(),
+            length: seconds.map(Duration::from_secs),
+            kind,
+            recording: Some(ExternalId::new("musicbrainz:recording", mbid(recording))),
+        });
+        assert_eq!(read.tracks, tracks);
         assert_eq!(read.credits[0].scope, on(&[3]));
     }
 
@@ -490,18 +707,43 @@ mod tests {
                 ],
             )],
         ));
-        let found: Vec<_> = listed(&read)
-            .into_iter()
-            .map(|(_, who, class, role, _)| (who, class, role))
+        let found: Vec<_> = read
+            .credits
+            .iter()
+            .map(|Credit { class, role, .. }| {
+                let qualifiers = role.qualifiers.iter().map(|of| of.name.as_str());
+                (class.as_str(), role.name.as_str(), qualifiers.collect())
+            })
             .collect();
+        let expected: [(&str, &str, Vec<&str>); 4] = [
+            ("recording", "engineer", vec!["assistant"]),
+            ("player", "instrument", vec!["guitar", "additional"]),
+            ("player", "instrument", vec!["cello"]),
+            ("player", "vocal", vec!["background vocals"]),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn qualifiers_keep_their_credited_spelling_and_text() {
+        let mut played = by("instrument", &["violin", "solo", "task"], 13, "Bram Ostler");
+        played["attribute-credits"] = json!({"violin": "second violin", "solo": "solo"});
+        played["attribute-values"] = json!({"task": "tape loops, bells"});
+        let qualifier = |name: &str, credited_as: Option<&str>, value: Option<&str>| Qualifier {
+            name: name.to_owned(),
+            credited_as: credited_as.map(str::to_owned),
+            value: value.map(str::to_owned),
+        };
         assert_eq!(
-            found,
-            [
-                (13, "recording", "engineer: assistant"),
-                (13, "player", "instrument: additional, guitar"),
-                (13, "player", "instrument: cello"),
-                (13, "player", "vocal: background vocals"),
-            ]
+            read(&reply(&[played], &[], &[])).credits[0].role,
+            Role {
+                name: "instrument".to_owned(),
+                qualifiers: vec![
+                    qualifier("violin", Some("second violin"), None),
+                    qualifier("solo", None, None),
+                    qualifier("task", None, Some("tape loops, bells")),
+                ],
+            }
         );
     }
 
@@ -534,30 +776,28 @@ mod tests {
 
     #[test]
     fn unknown_type_is_kept_as_other() {
-        let mut worded = by("weather consultant", &["task"], 16, "Pim Hollis");
-        worded["attribute-values"] = json!({"task": "rain, mostly"});
-        let read = read(&reply(&[worded], &[], &[]));
-        let role = "weather consultant: task (rain, mostly)";
-        assert_eq!(
-            listed(&read),
-            [("Pim Hollis", 16, "other", role, Scope::Album)]
-        );
-    }
-
-    #[test]
-    fn executive_producer_is_business() {
-        let executive = by("producer", &["executive"], 17, "Lena Marsh");
-        let read = read(&reply(&[executive], &[], &[]));
+        let unknown = by("weather consultant", &["guest"], 16, "Pim Hollis");
+        let read = read(&reply(&[unknown], &[], &[]));
         assert_eq!(
             listed(&read),
             [(
-                "Lena Marsh",
-                17,
-                "business",
-                "producer: executive",
+                "Pim Hollis",
+                16,
+                "other",
+                "weather consultant",
                 Scope::Album
             )]
         );
+        assert_eq!(read.credits[0].role.qualifiers[0].name, "guest");
+    }
+
+    #[test]
+    fn executive_makes_any_role_business() {
+        let executives = ["producer", "engineer", "weather consultant"]
+            .map(|kind| by(kind, &["executive"], 17, "Lena Marsh"));
+        for credit in read(&reply(&executives, &[], &[])).credits {
+            assert_eq!(credit.class, "business", "{credit:?}");
+        }
     }
 
     #[test]
@@ -584,8 +824,6 @@ mod tests {
             "discogs",
             "https://www.discogs.com/master/70020002-Tin-Weather",
         );
-        let elsewhere = to_address("discography", "https://example.com/release/5");
-        let unnumbered = to_address("discogs", "https://www.discogs.com/release/tin-weather");
         let links = |of_release: &[Value], of_group: &[Value]| {
             let links = read(&reply(of_release, of_group, &[])).links;
             for link in &links {
@@ -600,39 +838,145 @@ mod tests {
         assert_eq!(links(&released, &[]), slice::from_ref(&to_release));
         assert_eq!(links(&[], &grouped), slice::from_ref(&to_master));
         assert_eq!(links(&released, &grouped), [to_release.clone(), to_master]);
-        assert_eq!(links(&[elsewhere, unnumbered], &[]), []);
         // The same link twice is one.
         assert_eq!(links(&[release.clone(), release], &[]), [to_release]);
     }
 
     #[test]
+    fn only_discogs_pages_are_links() {
+        for (page, number) in [
+            ("https://www.discogs.com/release/123", "123"),
+            ("http://discogs.com/release/123-Tin-Weather", "123"),
+            ("https://www.discogs.com/de/release/123", "123"),
+            ("https://www.discogs.com/pt_BR/release/123-X", "123"),
+        ] {
+            let expected = ExternalId::new("discogs:release", number);
+            assert_eq!(discogs_id(page), Some(expected), "{page}");
+        }
+        for page in [
+            "https://example.org/foo/release/123-X",
+            "https://example.org/release/123",
+            "https://discogs.com.example.org/release/123",
+            "ftp://www.discogs.com/release/123",
+            "https://www.discogs.com/foo/release/123",
+            "https://www.discogs.com/release/123/foo",
+            "https://www.discogs.com/release/tin-weather",
+            "https://www.discogs.com/release/",
+            "https://www.discogs.com/label/123",
+            "release/123",
+        ] {
+            assert_eq!(discogs_id(page), None, "{page}");
+        }
+        // Another kind of relationship to such a page is not a link.
+        let page = "https://www.discogs.com/release/123";
+        let shop = to_address("purchase for mail-order", page);
+        assert_eq!(read(&reply(&[shop], &[], &[])).links, []);
+    }
+
+    #[test]
     fn unexpected_reply_is_a_failure() {
-        let whole = reply(&[], &[], &[track("Low Sun", 21, &[to_work(30, &[])])]);
+        let song = to_work(
+            "performance",
+            30,
+            &[by("composer", &[], 12, "Odile Farrow")],
+        );
+        let page = to_address("discogs", "https://www.discogs.com/release/70010001");
+        let maker = by("producer", &[], 10, "Wren Calloway");
+        let whole = reply(&[maker, page], &[], &[track("Low Sun", 21, &[song])]);
         read(&whole);
         // Without what the inclusions bring, it does not read as a release
         // that credits nobody.
         for missing in [
+            "/title",
+            "/artist-credit",
             "/relations",
+            "/relations/0/target-type",
+            "/relations/0/artist",
+            "/relations/1/url",
             "/release-group",
+            "/release-group/artist-credit",
             "/release-group/relations",
             "/media",
+            "/media/0/track-count",
+            "/media/0/tracks",
             "/media/0/tracks/0/recording/relations",
+            "/media/0/tracks/0/recording/relations/0/work",
             "/media/0/tracks/0/recording/relations/0/work/relations",
+            "/media/0/tracks/0/recording/relations/0/work/relations/0/artist",
         ] {
             let mut cut = whole.clone();
             let (parent, field) = missing.rsplit_once('/').unwrap();
             let parent = cut.pointer_mut(parent).unwrap().as_object_mut().unwrap();
             parent.remove(field).unwrap();
-            let failed = read_release(&cut.to_string()).unwrap_err();
+            let why = why(&cut);
             let expected = "MusicBrainz's release reply is not as expected: ";
-            assert!(
-                failed.to_string().starts_with(expected),
-                "{missing}: {failed}"
-            );
+            assert!(why.starts_with(expected), "{missing}: {why}");
         }
         for body in ["", "[]", "{}", r#"{"error":"Not Found"}"#] {
             read_release(body).unwrap_err();
         }
+    }
+
+    #[test]
+    fn disc_without_all_its_tracks_is_a_failure() {
+        let mut short = reply(&[], &[], &[track("Low Sun", 21, &[])]);
+        short["media"][0]["track-count"] = json!(3);
+        assert!(why(&short).ends_with("1 of a disc's 3 tracks"));
+
+        // An empty disc has no list of tracks, and hidden and data tracks
+        // are not counted.
+        let mut empty = reply(&[], &[], &[]);
+        empty["media"] = json!([
+            {"position": 1, "track-count": 0},
+            {"position": 2, "track-count": 0, "data-tracks": [track("Film", 24, &[])]},
+        ]);
+        assert_eq!(read(&empty).tracks.len(), 1);
+    }
+
+    #[test]
+    fn release_too_large_for_recording_credits_says_so() {
+        let of = |recordings: u32| {
+            let tracks: Vec<Value> = (0..recordings)
+                .chain([0])
+                .map(|number| {
+                    let mut track = track("Chapter", 1000 + number, &[]);
+                    let recording = track["recording"].as_object_mut().unwrap();
+                    recording.remove("relations");
+                    track
+                })
+                .collect();
+            why(&reply(&[], &[], &tracks))
+        };
+        assert_eq!(
+            of(501),
+            "MusicBrainz gives no recording credits for a release of more than 500 recordings"
+        );
+        // One of 500, on 501 tracks, comes with them.
+        assert_eq!(
+            of(500),
+            "MusicBrainz's release reply is not as expected: a recording without relations"
+        );
+    }
+
+    #[test]
+    fn declares_recording_evidence_by_release_id() {
+        let source: &dyn CreditSource = &MusicBrainz::new(None).unwrap();
+        assert_eq!(source.description().key, "musicbrainz");
+        let CreditDescription {
+            evidence, resolves, ..
+        } = *source.credit_description();
+        assert_eq!(evidence, Evidence::Recordings);
+        let [release] = resolves else {
+            panic!("not one scheme: {resolves:?}");
+        };
+        assert_eq!(release.scheme, "musicbrainz:release");
+        // As taggers write it in Vorbis comments, ID3v2 and MP4.
+        let keys = [
+            "MUSICBRAINZ_ALBUMID",
+            "TXXX:MusicBrainz Album Id",
+            "com.apple.iTunes:MusicBrainz Album Id",
+        ];
+        assert_eq!(release.tag_keys, keys);
     }
 
     async fn ask(
@@ -640,9 +984,8 @@ mod tests {
         scheme: &str,
         value: &str,
     ) -> Result<Option<ReleaseCredits>, Error> {
-        let source = musicbrainz.credits().unwrap();
         let release = ExternalId::new(scheme, value);
-        let asked = source.release_credits(&release, Priority::Background);
+        let asked = musicbrainz.release_credits(&release, Priority::Background);
         asked.await
     }
 
@@ -659,6 +1002,28 @@ mod tests {
             +work-rels+recording-level-rels+work-level-rels+release-group-level-rels";
         let path = format!("/ws/2/release/{}?inc={inclusions}&fmt=json", mbid(1));
         assert_eq!(paths, [path]);
+    }
+
+    #[tokio::test]
+    async fn edition_is_the_one_in_the_reply() {
+        let fake = FakeMusicBrainz::start();
+        let mut merged = reply(&[], &[], &[]);
+        merged["id"] = json!(mbid(5));
+        fake.reply(&mbid(1), 200, &merged.to_string());
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let found = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap();
+        let edition = ExternalId::new("musicbrainz:release", mbid(5));
+        assert_eq!(found.unwrap().edition, Some(edition));
+    }
+
+    #[tokio::test]
+    async fn stopped_source_asks_nothing() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        musicbrainz.stop();
+        let stopped = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
+        assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
+        assert!(fake.seen().is_empty());
     }
 
     #[tokio::test]

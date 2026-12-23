@@ -1,12 +1,12 @@
 //! The traits a plugin implements, and what it hands the core through them.
 //! See "Traits and storage boundary" in docs/internals/plugins.md.
 //!
-//! There are two. [`HistorySource`] brings plays in from elsewhere, under
+//! There are three. [`HistorySource`] brings plays in from elsewhere, under
 //! its own history endpoint, through the one ingest call; Last.fm
 //! (`ritornel-lastfm`) is the first. [`Catalogue`] answers questions about
 //! what the files are, such as which releases a CD's disc ID belongs to;
-//! MusicBrainz (`ritornel-musicbrainz`) is the first. One that also knows
-//! who made a release says so through [`CreditSource`].
+//! MusicBrainz (`ritornel-musicbrainz`) is the first. [`CreditSource`] says
+//! who made a release; MusicBrainz is the first of these too.
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
@@ -14,10 +14,10 @@
 //! gives a history source a [`Sink`], which writes what it is handed in one
 //! transaction with the cursor that says how far the source has read. A
 //! catalogue returns each reply to a [`Question`] as it came, and the core
-//! keeps it and reads it. Credits it reads itself, and hands over as plain
-//! observations that are the same whatever the service.
+//! keeps it and reads it. A credit source reads its service's replies itself,
+//! and hands over plain observations of one shape whatever the service.
 //!
-//! The trait is not stable: "Traits and storage boundary" in
+//! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
 
 mod credits;
@@ -28,8 +28,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use credits::{
-    Contributor, Credit, CreditDescription, CreditSource, Evidence, ExternalId, ReleaseCredits,
-    Resolves, Scope, Track, class,
+    Contributor, Credit, CreditDescription, CreditSource, Evidence, ExternalId, Qualifier,
+    ReleaseCredits, Resolves, Role, Scope, Track, TrackKind, class,
 };
 
 /// A boxed `Send` future returned by async plugin trait methods.
@@ -200,7 +200,8 @@ pub trait HistorySource: Send + Sync {
     ) -> BoxFuture<'a, Result<Synced, Error>>;
 }
 
-/// What a catalogue is, and the limits its service sets a client.
+/// What a [`Catalogue`] or [`CreditSource`] is, and the limits its service
+/// sets a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
     /// Its stable key, which the core stores its replies under, such as
@@ -214,7 +215,7 @@ pub struct Description {
     pub concurrency: usize,
 }
 
-/// Who waits for an answer. A catalogue gives its next request to the
+/// Who waits for an answer. A service's client gives its next request to the
 /// first, in this order, that has one waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
@@ -247,9 +248,9 @@ pub struct Reply {
     pub body: String,
 }
 
-/// Something that knows what music is: MusicBrainz. What its replies to a
-/// question say is read by the core, so that a reply kept once can be read
-/// again without the plugin or the network.
+/// Something that knows what music is: MusicBrainz. It only fetches. What
+/// its replies say is read by the core, so that a reply kept once can be
+/// read again without the plugin or the network.
 pub trait Catalogue: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to.
     fn description(&self) -> &'static Description;
@@ -265,11 +266,6 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
         question: &'a Question,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Reply, Error>>;
-
-    /// The credits it has for releases, if it has any.
-    fn credits(&self) -> Option<&dyn CreditSource> {
-        None
-    }
 
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}
