@@ -165,9 +165,9 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::MusicBrainz;
     use crate::fake::FakeMusicBrainz;
     use crate::tests::disc_page;
-    use crate::{DESCRIPTION, MusicBrainz};
 
     const MOSS: &str = "MossArcade.TinWeather.Disc1-";
     const FERN: &str = "FernDepot.PaperTides.Disc01-";
@@ -197,7 +197,8 @@ mod tests {
         asking.await.unwrap()
     }
 
-    /// The client at its own pace, a fake to ask, and the time it began.
+    /// The client with the limiter it asks MusicBrainz itself through, a
+    /// fake to ask, and the time it began.
     struct Service {
         fake: FakeMusicBrainz,
         client: Arc<MusicBrainz>,
@@ -207,8 +208,10 @@ mod tests {
     impl Service {
         fn start() -> Self {
             let fake = FakeMusicBrainz::start();
-            let mut client = MusicBrainz::new(Some(&fake.base_url())).unwrap();
-            client.limiter = Limiter::new(DESCRIPTION.pace, DESCRIPTION.concurrency);
+            let client = MusicBrainz {
+                limiter: MusicBrainz::new(None).unwrap().limiter,
+                ..MusicBrainz::new(Some(&fake.base_url())).unwrap()
+            };
             Self {
                 fake,
                 client: Arc::new(client),
@@ -233,7 +236,11 @@ mod tests {
         async fn queue(&self, disc: &str, priority: Priority) -> Asking {
             let queued = self.waiting(priority) + 1;
             let asking = self.ask(disc, priority);
-            until("queued a lookup", || self.waiting(priority) == queued).await;
+            until("queued a lookup", || {
+                assert!(!asking.is_finished(), "the lookup had no wait");
+                self.waiting(priority) == queued
+            })
+            .await;
             asking
         }
 
@@ -258,11 +265,9 @@ mod tests {
         /// and not a millisecond sooner.
         async fn starts(&self, nth: usize, disc: &str, offset: usize, at: Duration) {
             until("ended the last request", || self.running() == 0).await;
-            let just_before = self.began + at - Duration::from_millis(1);
-            tokio::time::advance(just_before - Instant::now()).await;
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
+            // sleep: a paused clock moves only once every other task waits,
+            // so a lookup that could start sooner has.
+            tokio::time::sleep_until(self.began + at - Duration::from_millis(1)).await;
             assert_eq!(self.running(), 0);
             assert_eq!(self.fake.seen().len(), nth - 1);
             tokio::time::advance(Duration::from_millis(1)).await;
@@ -352,16 +357,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn requests_to_musicbrainz_itself_are_a_second_apart() {
+        let service = Service::start();
+        ended(service.ask(MOSS, Interactive)).await.unwrap();
+        for (nth, at) in [(2, 1), (3, 2)] {
+            let next = service.queue(MOSS, Interactive).await;
+            service.starts(nth, MOSS, 0, secs(at)).await;
+            ended(next).await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn request_under_way_ends_before_an_interactive_one_starts() {
         let service = Service::start();
         let held = service.fake.hold(MOSS);
         let slow = service.ask(MOSS, Background);
         service.sees(1, MOSS, 0).await;
         let next = service.queue(GLASS, Interactive).await;
-        tokio::time::advance(secs(5)).await;
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+        // sleep: a paused clock moves only once every other task waits.
+        tokio::time::sleep(secs(5)).await;
         assert_eq!(
             (service.waiting(Interactive), service.fake.seen().len()),
             (1, 1)
@@ -437,6 +451,20 @@ mod tests {
         let service = Service::start();
         ended(service.ask(MOSS, Interactive)).await.unwrap();
         stop_ends_both(&service).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disc_lookup_stops_between_pages_when_stopped() {
+        let service = Service::start();
+        let page = disc_page(FERN, 0..25);
+        service.fake.reply_page(FERN, 0, 200, &page);
+        let paged = service.ask(FERN, Interactive);
+        service.sees(1, FERN, 0).await;
+        until("ended the first page", || service.running() == 0).await;
+        service.client.stop();
+        let stopped = ended(paged).await.unwrap_err();
+        assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
+        assert_eq!(service.fake.seen().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
