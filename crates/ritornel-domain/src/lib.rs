@@ -9,6 +9,8 @@
 //! - [`catalog`] forms releases, appearances, release groups and artists
 //!   from the same claims and projects what each shows. The disc numbers
 //!   the policy's two release rules imply are in `discs`.
+//! - [`identify`] tells whether a release that an online service describes is
+//!   the album some files hold (docs/internals/identification.md).
 //! - [`library`] is what those are given and what they return.
 //! - [`history`] derives plays from listens and judges them by the play
 //!   rule (docs/internals/history.md).
@@ -27,6 +29,7 @@ pub mod extract;
 pub mod history;
 #[cfg(test)]
 mod history_tests;
+pub mod identify;
 pub mod key;
 pub mod layout;
 pub mod library;

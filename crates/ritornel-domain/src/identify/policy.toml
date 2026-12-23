@@ -1,0 +1,41 @@
+# How an album's release is identified at an online service. The steps are
+# tried in order. Raise `version` with any change: what is attached to an album
+# records it.
+version = 1
+
+# A release that the album's files name by its ID at a service.
+[[step]]
+kind = "file_identifier"
+on = true
+# The most it may do with a release that fits: `attach` it, or `ask` first.
+outcome = "attach"
+# The kinds of ID to try, in this order.
+schemes = ["musicbrainz:release", "discogs:release"]
+# The most IDs of one album to look up.
+max_identifiers = 4
+
+# When a release fits the files. Shares and likenesses are from 0 to 1, and
+# the least that passes.
+[step.fit]
+# An album of fewer files is not compared.
+min_files = 3
+# How far a file's length may be from its track's.
+length_tolerance_ms = 3000
+# The share of titles that match, in order.
+titles = 0.9
+# How alike the artists' names must be, and the album's.
+artist = 0.8
+album = 0.8
+# How alike two titles must be to match. One of more than
+# `contained_title_over` letters also matches a title it is part of.
+title = 0.8
+contained_title_over = 4
+# What a likeness counts for that is found only without a note in brackets at
+# the end of the album's name.
+without_note = 0.97
+# How many of the names that most files give are compared.
+names = 3
+# Files are of various artists when they name more than `various_over` track
+# artists, and more than one for every `various_files` files.
+various_over = 2
+various_files = 3

@@ -164,6 +164,10 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     Ok(ReleaseCredits {
         edition: ExternalId::new(RELEASE, release.id.to_string()),
         title: release.title,
+        // The reply has neither: the album's title is its master's, and what
+        // Discogs says of a version is in the title.
+        album_title: None,
+        version_notes: Vec::new(),
         album_artists: artists.clone(),
         artists,
         pressing: Pressing::new(formats, release.country, year),

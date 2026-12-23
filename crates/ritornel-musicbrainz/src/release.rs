@@ -41,7 +41,7 @@ const CREDITS: CreditDescription = CreditDescription {
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 3,
+    reader_version: 4,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -82,6 +82,8 @@ const MOST_RECORDINGS: usize = 500;
 struct Release {
     id: String,
     title: String,
+    /// What tells it from others of its title, or empty.
+    disambiguation: String,
     /// Empty for a release that is known to have none.
     #[serde(default, deserialize_with = "text")]
     barcode: Option<String>,
@@ -104,6 +106,9 @@ fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct ReleaseGroup {
+    title: String,
+    /// Such as `Live` or `Remix`, beside `Album` or `Single`.
+    secondary_types: Vec<String>,
     artist_credit: Vec<ArtistCredit>,
     relations: Vec<Relation>,
 }
@@ -253,6 +258,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     let group = &release.release_group;
+    let mut version_notes = group.secondary_types.clone();
+    version_notes.extend(Some(release.disambiguation).filter(|note| !note.is_empty()));
     let mut links = Vec::new();
     for relation in release.relations.iter().chain(&group.relations) {
         if let Target::Url { url } = &relation.target
@@ -266,7 +273,11 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
 
     Ok(ReleaseCredits {
         edition: ExternalId::new(RELEASE, &release.id),
-        title: release.title.clone(),
+        album_title: Some(&group.title)
+            .filter(|title| **title != release.title)
+            .cloned(),
+        version_notes,
+        title: release.title,
         artists: contributors(&release.artist_credit),
         album_artists: contributors(&group.artist_credit),
         pressing: Pressing::new(
@@ -570,11 +581,13 @@ mod tests {
         json!({
             "id": mbid(1),
             "title": "Tin Weather (Live)",
+            "disambiguation": "",
             "artist-credit": artist_credit(3, "The Moss Arcade", "Moss Arcade"),
             "relations": of_release,
             "release-group": {
                 "id": mbid(2),
                 "title": "Tin Weather",
+                "secondary-types": [],
                 "relations": of_group,
                 "artist-credit": artist_credit(3, "The Moss Arcade", ""),
             },
@@ -711,6 +724,20 @@ mod tests {
         }
         release["barcode"] = json!("");
         assert_eq!(read(&release), without);
+    }
+
+    #[test]
+    fn version_is_noted_beside_the_titles() {
+        let mut noted = reply(&[], &[], &[]);
+        let plain = read(&noted);
+        assert_eq!(plain.album_title.as_deref(), Some("Tin Weather"));
+        assert_eq!(plain.version_notes, [""; 0]);
+        noted["disambiguation"] = json!("rough mixes");
+        noted["release-group"]["secondary-types"] = json!(["Live", "Remix"]);
+        noted["release-group"]["title"] = noted["title"].clone();
+        let read = read(&noted);
+        assert_eq!(read.album_title, None);
+        assert_eq!(read.version_notes, ["Live", "Remix", "rough mixes"]);
     }
 
     #[test]
@@ -1007,12 +1034,15 @@ mod tests {
         // that credits nobody.
         for missing in [
             "/title",
+            "/disambiguation",
             "/artist-credit",
             "/relations",
             "/relations/0/target-type",
             "/relations/0/artist",
             "/relations/1/url",
             "/release-group",
+            "/release-group/title",
+            "/release-group/secondary-types",
             "/release-group/artist-credit",
             "/release-group/relations",
             "/media",
