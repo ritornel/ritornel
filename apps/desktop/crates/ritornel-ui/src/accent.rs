@@ -60,9 +60,10 @@ pub fn derive(accent: Rgba, look: &Look) -> Rgba {
 const SOLID_FROM: f32 = 0.7;
 
 /// `accent` as a ground for white words, as a primary button's in the dark:
-/// its hue, with no more than `chroma`, as light as keeps the words at
-/// `CONTRAST`. That fixes how much light it gives off whatever its hue, so
-/// every accent's shows alike on the dark grounds.
+/// its hue, with no more than `chroma`, about as light as keeps the words
+/// at `CONTRAST` (the lightest of `STEPS` that does). That holds how much
+/// light it gives off nearly the same whatever its hue, so every accent's
+/// shows alike on the dark grounds.
 pub fn solid(accent: Rgba, chroma: f32) -> Rgba {
     let [_, own, hue] = oklch(accent);
     readable(shown(SOLID_FROM, own.min(chroma), hue), 0., |color| {

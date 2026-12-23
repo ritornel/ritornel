@@ -81,8 +81,6 @@ fn look(role: Role) -> Look {
             edge: None,
             arc: theme::working(),
         },
-        // No neutral ground: on a raised surface in the dark, the red words
-        // would fall under 4.5:1 on one.
         Role::Destructive => Look {
             ground: None,
             words: theme::fail_text(),
@@ -1075,6 +1073,10 @@ mod tests {
         .map(look);
         let [primary, secondary, quiet, destructive] = looks;
         assert_eq!(primary.ground, Some(theme::primary()));
+        assert_eq!(
+            (primary.words, primary.arc),
+            (theme::on_primary(), theme::on_primary())
+        );
         assert_eq!(secondary.ground, Some(theme::fill()));
         assert_eq!((quiet.ground, destructive.ground), (None, None));
         assert_eq!(destructive.words, theme::fail_text());

@@ -207,8 +207,7 @@ const PRIMARY_DARK: u32 = 0x616ad2ff;
 const PRIMARY_HOVER: f32 = 0.12;
 /// How much red a red thing takes as its ground under the pointer or the
 /// keys, a destructive button or a place whose output failed: as much as
-/// keeps its words at 4.5:1, and its mark at 3:1, on every ground. The
-/// neutral `fill` would not, on a raised surface in the dark.
+/// keeps its words at 4.5:1, and its mark at 3:1, on every ground.
 const FAIL_HOVER: f32 = 0.08;
 
 pub(crate) fn on_accent() -> Rgba {
@@ -218,7 +217,8 @@ pub(crate) fn on_accent() -> Rgba {
 /// the light it is the accent. In the dark the accent is light, to be read
 /// as words and lines, and a ground of it would be the brightest thing in
 /// the window: there it is the accent's hue as deep as white words need
-/// (`accent::solid`), which the page, the bar and a surface show at 3:1.
+/// (`accent::solid`), which the page, the bar and a surface show at 3:1
+/// at rest.
 pub(crate) fn primary() -> Rgba {
     if dark() {
         rgba(PRIMARY.load(Ordering::Relaxed))
@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_button_s_words_read_on_its_ground_and_the_ground_shows_on_the_palette_s() {
+    fn primary_words_read_and_its_ground_shows() {
         for system in SYSTEMS.map(|system| system.map(rgba)) {
             let grounds = [
                 (true, rgba(primary_dark(system))),
@@ -1100,8 +1100,8 @@ mod tests {
                     let ratio = accent::contrast(rgba(ON_PRIMARY), under);
                     assert!(ratio >= 4.5, "{system:?} dark {dark}, {state}: {ratio:.2}");
                 }
-                // Where a primary button is drawn: never on `raised`, where
-                // the dark's falls just short.
+                // At rest, where a primary button is drawn: never on `raised`,
+                // where the dark's falls just short.
                 for on in [BG, BAR_BG, SURF] {
                     let ratio = accent::contrast(ground, side(on, dark));
                     assert!(
@@ -1124,7 +1124,7 @@ mod tests {
     ];
 
     #[test]
-    fn a_switch_s_knob_shows_on_the_accent() {
+    fn switch_knob_reads_on_every_accent() {
         for system in SYSTEMS.map(|system| system.map(rgba)) {
             let accent = accents(system);
             for dark in [true, false] {
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dark_palette_s_own_accent_is_the_light_one_s_as_the_dark_wears_it() {
+    fn dark_accent_and_primary_are_worked_out_from_the_light_accent() {
         let worn = accent::hex(accent::derive(rgba(ACC.1), &DARK_LOOK));
         assert_eq!(ACC.0, worn, "{:08x} is not {worn:08x}", ACC.0);
         let solid = accent::hex(accent::solid(rgba(ACC.1), LIGHT_LOOK.chroma));
@@ -1143,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_fine_or_waits_is_no_more_vivid_than_the_dark_accent() {
+    fn dark_ok_and_need_are_no_more_vivid_than_the_accent() {
         let [_, accent, _] = accent::oklch(rgba(ACC.0));
         for status in [OK, OK_TEXT, NEED, NEED_TEXT] {
             let [_, chroma, _] = accent::oklch(rgba(status.0));
