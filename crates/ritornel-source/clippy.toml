@@ -1,4 +1,5 @@
-# Mirrors clippy.template.toml (checked by scripts/check-clippy-config.py).
+# Mirrors clippy.template.toml plus the blocking bans that
+# scripts/check-clippy-config.py asks of the crates in ASYNC_CRATES.
 
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
@@ -16,4 +17,8 @@ disallowed-methods = [
     { path = "std::thread::spawn", reason = "route background threads through tracked worker pools" },
     { path = "std::sync::PoisonError::into_inner", reason = "do not silently recover poisoned mutex state" },
     { path = "std::sync::Arc::try_unwrap", reason = "do not rely on exclusive Arc teardown; use explicit ownership" },
+    { path = "tokio::runtime::Handle::block_on", reason = "never block on async runtimes from sync code" },
+    { path = "tokio::runtime::Runtime::block_on", reason = "never block on async runtimes from sync code" },
+    { path = "futures::executor::block_on", reason = "never block on async executors from sync code" },
+    { path = "std::thread::sleep", reason = "never sleep threads in sync code" },
 ]

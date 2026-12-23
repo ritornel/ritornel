@@ -6,9 +6,29 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Nothing: a plugin and the engine both build on this, so it depends on
-# neither, and on no crate of theirs.
+[features]
+# The client that a plugin asks a web service through: one limiter, and one
+# way to send a request and take its reply. Only such a plugin turns it on.
+client = ["dep:httpdate", "dep:reqwest", "dep:tokio", "dep:url"]
+# A fake web service on a loopback socket, for the tests of the plugins.
+fake = ["client"]
+
+# None without a feature: a plugin and the engine both build on this, so it
+# depends on neither, and on no crate of theirs.
 [dependencies]
+# The HTTP client, with rustls, so the hub that carries a plugin still links
+# no system library. scrobl already builds this version.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"], optional = true }
+# A busy reply may give its `Retry-After` as a date. hyper builds this version.
+httpdate = { version = "1.0.4", optional = true }
+# reqwest's client is async; callers drive it on their own Tokio runtime.
+tokio = { version = "1.54.1", features = ["macros", "sync", "time"], optional = true }
+# A test's address is parsed to be sure it is on loopback. reqwest builds
+# this version.
+url = { version = "2.5.8", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "test-util"] }
 
 [lints]
 workspace = true

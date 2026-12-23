@@ -5,9 +5,10 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use ritornel_source::Priority;
 use tokio::sync::watch;
 use tokio::time::Instant;
+
+use crate::Priority;
 
 /// Hands out turns to send a request: an interactive lookup's before a
 /// background one's, and in the order they were asked for among equals.
@@ -71,9 +72,9 @@ impl Limiter {
     }
 }
 
-/// A lookup's place in the queue, held for all its pages.
+/// A lookup's place in the queue, held for all its requests.
 #[derive(Debug)]
-pub(crate) struct Place<'a> {
+pub struct Place<'a> {
     limiter: &'a Limiter,
     ticket: Ticket,
 }
@@ -158,65 +159,91 @@ impl Drop for Turn<'_, '_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "each test has a runtime")]
 mod tests {
     use std::sync::Arc;
 
-    use ritornel_source::{Catalogue, Error, ExternalId, Priority::*, Reply};
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::MusicBrainz;
-    use crate::fake::FakeMusicBrainz;
-    use crate::tests::disc_page;
+    use crate::Priority::*;
+    use crate::client::Client;
+    use crate::fake::{Fake, until};
+    use crate::{Description, Error};
 
-    const MOSS: &str = "MossArcade.TinWeather.Disc1-";
-    const FERN: &str = "FernDepot.PaperTides.Disc01-";
-    const GLASS: &str = "GlassOrchard.LowSun.Disc001-";
-    const HOLLOW: &str = "HollowPines.Relay.Disc00001-";
+    const MOSS: &str = "moss-arcade";
+    const FERN: &str = "fern-depot";
+    const GLASS: &str = "glass-orchard";
+    const HOLLOW: &str = "hollow-pines";
 
-    type Asking<T = Reply> = JoinHandle<Result<T, Error>>;
+    /// A lookup, which ends with the number of requests it sent.
+    type Asking = JoinHandle<Result<usize, Error>>;
+
+    const JSON: [(&str, &str); 1] = [("Content-Type", "application/json")];
+
+    /// The body of a page with another after it.
+    const MORE: &str = r#"{"more":true}"#;
 
     fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
     }
 
-    /// Runs the other tasks until `done`, with the clock standing still. A
-    /// paused clock moves by itself once every task waits, and would run
-    /// out a request's timeout while the fake is still answering, so these
-    /// tests wait for the network only here.
-    async fn until(what: &str, done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + secs(60);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "never {what}");
-            tokio::task::yield_now().await;
-        }
-    }
-
-    async fn ended<T>(asking: Asking<T>) -> Result<T, Error> {
+    async fn ended(asking: Asking) -> Result<usize, Error> {
         until("ended a lookup", || asking.is_finished()).await;
         asking.await.unwrap()
     }
 
-    /// The client with the limiter it asks MusicBrainz itself through, a
-    /// fake to ask, and the time it began.
+    /// Asks for a thing's first page, and for the next while there is one.
+    async fn look_up(client: &Client, thing: &str, priority: Priority) -> Result<usize, Error> {
+        let mut place = client.join(priority);
+        let mut page = 1;
+        loop {
+            let reply = client.get(&mut place, &path(thing, page), 1024).await?;
+            if reply.body != MORE {
+                return Ok(page);
+            }
+            page += 1;
+        }
+    }
+
+    fn path(thing: &str, page: usize) -> String {
+        format!("{thing}?page={page}")
+    }
+
+    /// A client of a service that takes a request a second, a fake to ask,
+    /// and the time it began.
     struct Service {
-        fake: FakeMusicBrainz,
-        client: Arc<MusicBrainz>,
+        fake: Fake,
+        client: Arc<Client>,
         began: Instant,
     }
 
     impl Service {
         fn start() -> Self {
-            let fake = FakeMusicBrainz::start();
-            let client = MusicBrainz {
-                limiter: MusicBrainz::new(None).unwrap().limiter,
-                ..MusicBrainz::new(Some(&fake.base_url())).unwrap()
+            let fake = Fake::start("/", |path| vec![path.to_owned()]);
+            let description = Description {
+                key: "tin-weather",
+                name: "Tin Weather",
+                pace: secs(1),
+                concurrency: 1,
             };
+            let client = Client::on_loopback(&description, &fake.base_url(), None).unwrap();
             Self {
                 fake,
                 client: Arc::new(client),
                 began: Instant::now(),
             }
+        }
+
+        /// Answers a page with this status from now on.
+        fn reply(&self, thing: &str, page: usize, status: u16, body: &str) {
+            self.fake.reply(path(thing, page), status, &JSON, body);
+        }
+
+        /// Answers a thing's first page as a busy service from now on.
+        fn busy(&self, thing: &str, status: u16, headers: &[(&str, &str)]) {
+            self.fake
+                .reply(path(thing, 1), status, headers, "slow down");
         }
 
         fn running(&self) -> usize {
@@ -230,12 +257,12 @@ mod tests {
             of_priority.count()
         }
 
-        /// Asks about a disc, and returns once the lookup is queued. No
+        /// Asks about a thing, and returns once the lookup is queued. No
         /// other of its priority may have a request under way: that one
         /// queues again when its reply comes.
-        async fn queue(&self, disc: &str, priority: Priority) -> Asking {
+        async fn queue(&self, thing: &'static str, priority: Priority) -> Asking {
             let queued = self.waiting(priority) + 1;
-            let asking = self.ask(disc, priority);
+            let asking = self.ask(thing, priority);
             until("queued a lookup", || {
                 assert!(!asking.is_finished(), "the lookup had no wait");
                 self.waiting(priority) == queued
@@ -244,26 +271,22 @@ mod tests {
             asking
         }
 
-        fn ask(&self, disc: &str, priority: Priority) -> Asking {
+        fn ask(&self, thing: &'static str, priority: Priority) -> Asking {
             let client = Arc::clone(&self.client);
-            let question = client.disc(disc);
-            tokio::spawn(async move { client.ask(&question, priority).await })
+            tokio::spawn(async move { look_up(&client, thing, priority).await })
         }
 
         /// Waits for the `nth` request, and checks what it asks for.
-        async fn sees(&self, nth: usize, disc: &str, offset: usize) {
+        async fn sees(&self, nth: usize, thing: &str, page: usize) {
             until("sent the request", || self.fake.seen().len() >= nth).await;
             let seen = self.fake.seen();
             assert_eq!(seen.len(), nth);
-            let path = &seen[nth - 1].path;
-            assert!(path.contains(disc), "{path} is not about {disc}");
-            let paged = path.contains(&format!("&offset={offset}"));
-            assert!(paged || offset == 0 && !path.contains("&offset="), "{path}");
+            assert_eq!(seen[nth - 1].path, format!("/{}", path(thing, page)));
         }
 
         /// Checks that the `nth` request starts `at` after the beginning,
         /// and not a millisecond sooner.
-        async fn starts(&self, nth: usize, disc: &str, offset: usize, at: Duration) {
+        async fn starts(&self, nth: usize, thing: &str, page: usize, at: Duration) {
             until("ended the last request", || self.running() == 0).await;
             // sleep: a paused clock moves only once every other task waits,
             // so a lookup that could start sooner has.
@@ -271,7 +294,7 @@ mod tests {
             assert_eq!(self.running(), 0);
             assert_eq!(self.fake.seen().len(), nth - 1);
             tokio::time::advance(Duration::from_millis(1)).await;
-            self.sees(nth, disc, offset).await;
+            self.sees(nth, thing, page).await;
         }
     }
 
@@ -285,31 +308,29 @@ mod tests {
         wait: Duration,
     ) {
         let service = Service::start();
-        let fake = &service.fake;
-        fake.reply_page_with(MOSS, 0, status, headers, "slow down");
-        fake.reply_page(FERN, 0, 200, &disc_page(FERN, 0..25));
-        fake.reply_page(FERN, 25, 200, &disc_page(FERN, 25..27));
+        service.busy(MOSS, status, headers);
+        service.reply(FERN, 1, 200, MORE);
+        service.reply(FERN, 2, 200, "{}");
 
         let busy = ended(service.ask(MOSS, Background)).await.unwrap_err();
         assert_eq!(
             busy.to_string(),
-            format!("MusicBrainz is busy ({status}): ask again later")
+            format!("Tin Weather is busy ({status}): ask again later")
         );
         assert_eq!(busy.retry_after(), advice);
 
         let paged = service.queue(FERN, Background).await;
         let first = service.queue(GLASS, Interactive).await;
-        service.starts(2, GLASS, 0, wait).await;
-        assert_eq!(ended(first).await.unwrap().status, 404);
-        service.starts(3, FERN, 0, wait + secs(1)).await;
+        service.starts(2, GLASS, 1, wait).await;
+        ended(first).await.unwrap();
+        service.starts(3, FERN, 1, wait + secs(1)).await;
         let second = service.queue(HOLLOW, Interactive).await;
-        service.starts(4, HOLLOW, 0, wait + secs(2)).await;
-        assert_eq!(ended(second).await.unwrap().status, 404);
-        service.starts(5, FERN, 25, wait + secs(3)).await;
-        let merged = ended(paged).await.unwrap();
-        assert_eq!(merged.body.matches("Release ").count(), 27);
+        service.starts(4, HOLLOW, 1, wait + secs(2)).await;
+        ended(second).await.unwrap();
+        service.starts(5, FERN, 2, wait + secs(3)).await;
+        assert_eq!(ended(paged).await, Ok(2));
         // The busy lookup was not sent again.
-        assert_eq!(fake.seen().len(), 5);
+        assert_eq!(service.fake.seen().len(), 5);
     }
 
     #[tokio::test(start_paused = true)]
@@ -344,76 +365,35 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn busy_later_page_fails_the_lookup_and_holds_the_next_back() {
         let service = Service::start();
-        let fake = &service.fake;
-        fake.reply_page(FERN, 0, 200, &disc_page(FERN, 0..25));
-        fake.reply_page_with(FERN, 25, 503, &[("Retry-After", "7")], "slow down");
+        service.reply(FERN, 1, 200, MORE);
+        let busy = [("Retry-After", "7")];
+        service.fake.reply(path(FERN, 2), 503, &busy, "slow down");
         let paged = service.ask(FERN, Background);
-        service.sees(1, FERN, 0).await;
-        service.starts(2, FERN, 25, secs(1)).await;
+        service.sees(1, FERN, 1).await;
+        service.starts(2, FERN, 2, secs(1)).await;
         assert_eq!(ended(paged).await.unwrap_err().retry_after(), Some(secs(7)));
         let next = service.queue(GLASS, Interactive).await;
-        service.starts(3, GLASS, 0, secs(8)).await;
+        service.starts(3, GLASS, 1, secs(8)).await;
         ended(next).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn requests_to_musicbrainz_itself_are_a_second_apart() {
+    async fn requests_keep_the_pace_described() {
         let service = Service::start();
         ended(service.ask(MOSS, Interactive)).await.unwrap();
         for (nth, at) in [(2, 1), (3, 2)] {
             let next = service.queue(MOSS, Interactive).await;
-            service.starts(nth, MOSS, 0, secs(at)).await;
+            service.starts(nth, MOSS, 1, secs(at)).await;
             ended(next).await.unwrap();
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn releases_and_discs_share_one_queue() {
-        const RELEASE: &str = "00000001-0000-4000-8000-000000000000";
-        let service = Service::start();
-        let credits = |priority| {
-            let client = Arc::clone(&service.client);
-            tokio::spawn(async move {
-                let release = ExternalId::new("musicbrainz:release", RELEASE);
-                // Named, as `CreditSource` and `Catalogue` share method names.
-                let source: &dyn ritornel_source::CreditSource = &*client;
-                source.release_credits(&release, priority).await
-            })
-        };
-        let busy = [("Retry-After", "7")];
-        service.fake.reply_page_with(RELEASE, 0, 503, &busy, "");
-        let failed = ended(credits(Background)).await.unwrap_err();
-        assert_eq!(failed.retry_after(), Some(secs(7)));
-        let nothing = [("Content-Type", "application/json")];
-        service
-            .fake
-            .reply_page_with(RELEASE, 0, 404, &nothing, "{}");
-
-        // A listener's disc goes before a background release.
-        let release = credits(Background);
-        until("queued the release", || service.waiting(Background) == 1).await;
-        let disc = service.queue(GLASS, Interactive).await;
-        service.starts(2, GLASS, 0, secs(7)).await;
-        ended(disc).await.unwrap();
-        service.starts(3, RELEASE, 0, secs(8)).await;
-        assert_eq!(ended(release).await, Ok(None));
-
-        // And a listener's release before a background disc.
-        let disc = service.queue(FERN, Background).await;
-        let release = credits(Interactive);
-        until("queued the release", || service.waiting(Interactive) == 1).await;
-        service.starts(4, RELEASE, 0, secs(9)).await;
-        assert_eq!(ended(release).await, Ok(None));
-        service.starts(5, FERN, 0, secs(10)).await;
-        ended(disc).await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn request_under_way_ends_before_an_interactive_one_starts() {
         let service = Service::start();
-        let held = service.fake.hold(MOSS);
+        let held = service.fake.hold(&path(MOSS, 1));
         let slow = service.ask(MOSS, Background);
-        service.sees(1, MOSS, 0).await;
+        service.sees(1, MOSS, 1).await;
         let next = service.queue(GLASS, Interactive).await;
         // sleep: a paused clock moves only once every other task waits.
         tokio::time::sleep(secs(5)).await;
@@ -423,53 +403,50 @@ mod tests {
         );
         drop(held);
         ended(slow).await.unwrap();
-        service.sees(2, GLASS, 0).await;
+        service.sees(2, GLASS, 1).await;
         ended(next).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn background_lookup_does_not_go_between_interactive_pages() {
         let service = Service::start();
-        let fake = &service.fake;
-        fake.reply_page(FERN, 0, 200, &disc_page(FERN, 0..25));
-        let held = fake.hold(FERN);
+        service.reply(FERN, 1, 200, MORE);
+        let held = service.fake.hold(&path(FERN, 1));
         let paged = service.ask(FERN, Interactive);
-        service.sees(1, FERN, 0).await;
+        service.sees(1, FERN, 1).await;
         let background = service.queue(MOSS, Background).await;
         // The first page takes longer than the pace, so the next turn is
         // open while it is read.
         tokio::time::advance(secs(5)).await;
         drop(held);
-        service.sees(2, FERN, 25).await;
-        // The fake knows of no second page.
-        ended(paged).await.unwrap_err();
-        service.starts(3, MOSS, 0, secs(6)).await;
+        service.sees(2, FERN, 2).await;
+        assert_eq!(ended(paged).await, Ok(2));
+        service.starts(3, MOSS, 1, secs(6)).await;
         ended(background).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancelled_wait_gives_up_its_turn() {
         let service = Service::start();
-        let busy = [("Retry-After", "7")];
-        service.fake.reply_page_with(MOSS, 0, 503, &busy, "");
+        service.busy(MOSS, 503, &[("Retry-After", "7")]);
         ended(service.ask(MOSS, Background)).await.unwrap_err();
         let cancelled = service.queue(GLASS, Interactive).await;
         let next = service.queue(FERN, Background).await;
         cancelled.abort();
         until("left the queue", || service.waiting(Interactive) == 0).await;
-        service.starts(2, FERN, 0, secs(7)).await;
+        service.starts(2, FERN, 1, secs(7)).await;
         ended(next).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancelled_request_gives_up_its_turn() {
         let service = Service::start();
-        let _held = service.fake.hold(MOSS);
+        let _held = service.fake.hold(&path(MOSS, 1));
         let cancelled = service.ask(MOSS, Interactive);
-        service.sees(1, MOSS, 0).await;
+        service.sees(1, MOSS, 1).await;
         let next = service.queue(FERN, Background).await;
         cancelled.abort();
-        service.starts(2, FERN, 0, secs(1)).await;
+        service.starts(2, FERN, 1, secs(1)).await;
         ended(next).await.unwrap();
     }
 
@@ -482,7 +459,7 @@ mod tests {
         service.client.stop();
         for asking in [interactive, background] {
             let stopped = ended(asking).await.unwrap_err();
-            assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
+            assert_eq!(stopped.to_string(), "Tin Weather lookup stopped");
         }
         assert_eq!(service.fake.seen().len(), sent);
     }
@@ -494,7 +471,7 @@ mod tests {
         // Many, as a select with no order of its own would pick at random.
         for _ in 0..32 {
             let stopped = ended(service.ask(MOSS, Interactive)).await.unwrap_err();
-            assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
+            assert_eq!(stopped.to_string(), "Tin Weather lookup stopped");
         }
         // A turn taken would have put the next one a second off.
         let next_start = service.client.limiter.schedule.borrow().next_start;
@@ -509,24 +486,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn disc_lookup_stops_between_pages_when_stopped() {
+    async fn lookup_stops_between_pages_when_stopped() {
         let service = Service::start();
-        let page = disc_page(FERN, 0..25);
-        service.fake.reply_page(FERN, 0, 200, &page);
+        service.reply(FERN, 1, 200, MORE);
         let paged = service.ask(FERN, Interactive);
-        service.sees(1, FERN, 0).await;
+        service.sees(1, FERN, 1).await;
         until("ended the first page", || service.running() == 0).await;
         service.client.stop();
         let stopped = ended(paged).await.unwrap_err();
-        assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
+        assert_eq!(stopped.to_string(), "Tin Weather lookup stopped");
         assert_eq!(service.fake.seen().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn stopping_interrupts_a_cooldown() {
         let service = Service::start();
-        let busy = [("Retry-After", "3600")];
-        service.fake.reply_page_with(MOSS, 0, 429, &busy, "");
+        service.busy(MOSS, 429, &[("Retry-After", "3600")]);
         ended(service.ask(MOSS, Interactive)).await.unwrap_err();
         tokio::time::advance(secs(60)).await;
         stop_ends_both(&service).await;
@@ -535,9 +510,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stopping_interrupts_a_request_and_those_behind_it() {
         let service = Service::start();
-        let _held = service.fake.hold(MOSS);
+        let _held = service.fake.hold(&path(MOSS, 1));
         let active = service.ask(MOSS, Interactive);
-        service.sees(1, MOSS, 0).await;
+        service.sees(1, MOSS, 1).await;
         stop_ends_both(&service).await;
         ended(active).await.unwrap_err();
     }

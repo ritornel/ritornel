@@ -9,28 +9,24 @@ publish.workspace = true
 [features]
 # A fake MusicBrainz on a loopback socket, for the tests of this crate and
 # of the server. Nothing else turns it on.
-fake = []
+fake = ["ritornel-source/fake"]
 
 [dependencies]
-ritornel-source.workspace = true
-# The HTTP client, with rustls, so the hub that carries this plugin still
-# links no system library. scrobl already builds this version.
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
-# A busy reply may give its `Retry-After` as a date. hyper builds this version.
-httpdate = "1.0.4"
-# reqwest's client is async; callers drive it on their own Tokio runtime.
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+ritornel-source = { workspace = true, features = ["client"] }
 # A release reply is read into types. The workspace already builds this version.
 serde = { version = "1.0.229", features = ["derive"] }
 # Disc lookups page 25 releases at a time and merge the pages' releases arrays
 # into one MusicBrainz JSON reply. The workspace already builds this version.
 serde_json = "1.0.154"
-# A test's address is parsed to be sure it is on loopback. reqwest builds
-# this version.
+# Reads a reply off the async workers.
+tokio = { version = "1.54.1", features = ["rt"] }
+# A link's address is parsed to be sure it is Discogs's. reqwest builds this
+# version.
 url = "2.5.8"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["net", "rt", "test-util"] }
+ritornel-source = { workspace = true, features = ["fake"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true

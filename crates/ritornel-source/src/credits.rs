@@ -88,6 +88,8 @@ pub enum Scope {
     /// The whole album.
     Album,
     /// These tracks only, as places in [`ReleaseCredits::tracks`] from 0.
+    /// None, when it is for tracks that the source names in no way that can
+    /// be read: that is still not the whole album.
     Tracks(Vec<usize>),
 }
 
@@ -104,7 +106,7 @@ pub struct Credit {
     pub scope: Scope,
 }
 
-/// Where on its disc a track is.
+/// What a track is on its disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
     /// Among the disc's numbered tracks.
@@ -113,19 +115,67 @@ pub enum TrackKind {
     Pregap,
     /// Among its data, such as a video.
     Data,
+    /// No track, but a line of the track list with no position of its own:
+    /// a heading, or the name of a work whose parts follow.
+    Heading,
 }
 
-/// One track of a release.
+/// One line of a release's track list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
     /// Its title there.
     pub title: String,
     /// How long it is, where the source knows.
     pub length: Option<Duration>,
-    /// Where on its disc it is.
+    /// What it is on its disc.
     pub kind: TrackKind,
     /// The recording it holds, where the source tells recordings apart.
     pub recording: Option<ExternalId>,
+}
+
+/// How one edition was put out, in the source's own words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pressing {
+    /// What it is on, such as `CD` or `Vinyl`, each named once.
+    pub formats: Vec<String>,
+    /// Where it came out: a name or a code, as the source has it.
+    pub country: Option<String>,
+    /// The year it came out.
+    pub year: Option<u16>,
+}
+
+impl Pressing {
+    /// A pressing with these formats, in order, and what `country` and the
+    /// date `released` say, if anything.
+    pub fn new(
+        formats: impl IntoIterator<Item = String>,
+        country: Option<String>,
+        released: &str,
+    ) -> Self {
+        let mut named = Vec::new();
+        for format in formats {
+            if !named.contains(&format) {
+                named.push(format);
+            }
+        }
+        // A date starts with its year, and one that is not known is empty or
+        // starts with zeros.
+        let year = released.get(..4).and_then(|year| year.parse().ok());
+        Self {
+            formats: named,
+            country: country.filter(|country| !country.is_empty()),
+            year: year.filter(|year| *year >= 1000),
+        }
+    }
+}
+
+/// One edition of an album, before its credits are asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edition {
+    /// What [`CreditSource::release_credits`] takes.
+    pub id: ExternalId,
+    /// How it was put out.
+    pub pressing: Pressing,
 }
 
 /// What a source says about one release.
@@ -139,8 +189,11 @@ pub struct ReleaseCredits {
     /// The artists this release is credited to.
     pub artists: Vec<Contributor>,
     /// The artists the album is credited to, whichever its edition. They
-    /// may be other than the release's own.
+    /// may be other than the release's own, and are the release's own where
+    /// the source does not tell the two apart.
     pub album_artists: Vec<Contributor>,
+    /// How it was put out.
+    pub pressing: Pressing,
     /// Its tracks, in order across all its discs.
     pub tracks: Vec<Track>,
     /// Its credits, one for each the source has.
@@ -216,6 +269,25 @@ pub trait CreditSource: fmt::Debug + Send + Sync {
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>;
 
+    /// The editions it can list, if it lists any.
+    fn editions(&self) -> Option<&dyn EditionSource> {
+        None
+    }
+
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}
+}
+
+/// A [`CreditSource`] that can list the editions of an album.
+pub trait EditionSource: Send + Sync {
+    /// The scheme of the albums it takes.
+    fn album_scheme(&self) -> &'static str;
+
+    /// Asks for every edition of an album, as
+    /// [`CreditSource::release_credits`] asks for a release.
+    fn editions_of<'a>(
+        &'a self,
+        album: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<Vec<Edition>>, Error>>;
 }

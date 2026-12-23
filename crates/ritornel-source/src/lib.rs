@@ -20,7 +20,11 @@
 //! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
 
+#[cfg(feature = "client")]
+pub mod client;
 mod credits;
+#[cfg(feature = "fake")]
+pub mod fake;
 
 use std::fmt;
 use std::future::Future;
@@ -28,8 +32,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use credits::{
-    Contributor, Credit, CreditDescription, CreditSource, Details, Evidence, ExternalId, Qualifier,
-    ReleaseCredits, Resolves, Role, Scope, Track, TrackKind, class,
+    Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
+    Evidence, ExternalId, Pressing, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track,
+    TrackKind, class,
 };
 
 /// A boxed `Send` future returned by async plugin trait methods.
