@@ -56,7 +56,9 @@
 # limits add 178 lines: 149 in the client and 29 in the plugin boundary.
 # Ending a lookup when lookups are turned off adds 5 in the server.
 # A primary button's own ground in the dark, worked out for a system accent too, adds 28 shared UI lines.
-max_shipped_loc = 228992
+# Release credits add 384 lines: 88 for their types in the plugin boundary and
+# 296 for MusicBrainz's release request and reply reader.
+max_shipped_loc = 229376
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -240,7 +242,9 @@ shipped = true
 # combined size cap) adds 132 lines (194 -> 326).
 # One limiter for interactive and background lookups, which replaces the
 # pacing lock, and `Retry-After` in both its forms add 149 lines (326 -> 475).
-max_loc = 475
+# One release request and the reader that turns its reply into credits, with
+# the table of role classes, add 296 lines (475 -> 771).
+max_loc = 771
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0

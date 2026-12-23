@@ -1,13 +1,16 @@
 //! MusicBrainz as a [`Catalogue`]: asks its web service about a CD by its
 //! disc ID and hands the reply over (merging pages into one reply when a disc
 //! has more than 25 releases). See "MusicBrainz lookups" in
-//! docs/internals/corrections.md.
+//! docs/internals/corrections.md. The core keeps each of those replies whole
+//! and reads it itself, so that a reply kept once can be read again without
+//! this crate or the network.
 //!
-//! It only fetches. The core keeps each reply whole and reads it itself, so
-//! that a reply kept once can be read again without this crate or the
-//! network. What leaves the machine is the disc ID and the fixed inclusions,
-//! under a User-Agent that names Ritornel and its version and nothing about
-//! who runs it.
+//! It is a [`CreditSource`] too: it asks about a release by its MusicBrainz
+//! ID, reads the reply here ([`read_release`]), and hands over its credits.
+//!
+//! What leaves the machine is the disc ID or release ID and the fixed
+//! inclusions, under a User-Agent that names Ritornel and its version and
+//! nothing about who runs it.
 
 // Tests may unwrap and index. Everything else is held to the workspace's
 // lints, which CI denies.
@@ -24,15 +27,20 @@
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod limiter;
+mod release;
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use reqwest::header::{CONTENT_TYPE, DATE, HeaderMap, HeaderName, RETRY_AFTER};
-use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
+use ritornel_source::{
+    BoxFuture, Catalogue, CreditDescription, CreditSource, Description, Error, ExternalId,
+    Priority, Question, ReleaseCredits, Reply,
+};
 use serde_json::Value;
 
 use crate::limiter::{Limiter, Place};
+pub use crate::release::{RELEASE_INCLUDES, RELEASE_READER_VERSION, read_release};
 
 /// The User-Agent every request carries, as MusicBrainz asks: the program,
 /// its version and where to learn about it.
@@ -146,6 +154,15 @@ fn is_disc_id(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+/// Whether text is a MusicBrainz ID: a UUID in its usual form.
+fn is_mbid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 impl Catalogue for MusicBrainz {
     fn description(&self) -> &'static Description {
         &DESCRIPTION
@@ -167,8 +184,26 @@ impl Catalogue for MusicBrainz {
         Box::pin(self.ask_disc(question, priority))
     }
 
+    fn credits(&self) -> Option<&dyn CreditSource> {
+        Some(self)
+    }
+
     fn stop(&self) {
         self.stopped.send_replace(true);
+    }
+}
+
+impl CreditSource for MusicBrainz {
+    fn credit_description(&self) -> &'static CreditDescription {
+        &release::CREDITS
+    }
+
+    fn release_credits<'a>(
+        &'a self,
+        release: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>> {
+        Box::pin(self.ask_release(release, priority))
     }
 }
 
@@ -236,6 +271,32 @@ impl MusicBrainz {
             }
         }
         Err(Error::source("MusicBrainz returned too many pages"))
+    }
+
+    async fn ask_release(
+        &self,
+        release: &ExternalId,
+        priority: Priority,
+    ) -> Result<Option<ReleaseCredits>, Error> {
+        if release.scheme != release::RELEASE || !is_mbid(&release.value) {
+            return Err(Error::source(
+                "MusicBrainz is asked for credits only by a release ID",
+            ));
+        }
+        let url = format!(
+            "{}release/{}?inc={RELEASE_INCLUDES}&fmt=json",
+            self.base_url, release.value
+        );
+        let reply = self
+            .fetch_paced(&mut self.limiter.join(priority), &url, MAX_REPLY_BYTES)
+            .await?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || read_release(&reply.body))
+            .await
+            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
+            .map(Some)
     }
 
     async fn fetch_paced(

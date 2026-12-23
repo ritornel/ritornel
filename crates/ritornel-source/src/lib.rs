@@ -5,23 +5,32 @@
 //! its own history endpoint, through the one ingest call; Last.fm
 //! (`ritornel-lastfm`) is the first. [`Catalogue`] answers questions about
 //! what the files are, such as which releases a CD's disc ID belongs to;
-//! MusicBrainz (`ritornel-musicbrainz`) is the first.
+//! MusicBrainz (`ritornel-musicbrainz`) is the first. One that also knows
+//! who made a release says so through [`CreditSource`].
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
 //! never needs the plugin. A plugin never writes anything itself: the core
 //! gives a history source a [`Sink`], which writes what it is handed in one
 //! transaction with the cursor that says how far the source has read. A
-//! catalogue reads nothing: it returns each reply as it came, and the core
-//! keeps it and reads it.
+//! catalogue returns each reply to a [`Question`] as it came, and the core
+//! keeps it and reads it. Credits it reads itself, and hands over as plain
+//! observations that are the same whatever the service.
 //!
 //! The trait is not stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
+
+mod credits;
 
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+
+pub use credits::{
+    Contributor, Credit, CreditDescription, CreditSource, Evidence, ExternalId, ReleaseCredits,
+    Resolves, Scope, Track, class,
+};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -238,9 +247,9 @@ pub struct Reply {
     pub body: String,
 }
 
-/// Something that knows what music is: MusicBrainz. It only fetches. What
-/// its replies say is read by the core, so that a reply kept once can be
-/// read again without the plugin or the network.
+/// Something that knows what music is: MusicBrainz. What its replies to a
+/// question say is read by the core, so that a reply kept once can be read
+/// again without the plugin or the network.
 pub trait Catalogue: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to.
     fn description(&self) -> &'static Description;
@@ -256,6 +265,11 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
         question: &'a Question,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Reply, Error>>;
+
+    /// The credits it has for releases, if it has any.
+    fn credits(&self) -> Option<&dyn CreditSource> {
+        None
+    }
 
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}

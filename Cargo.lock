@@ -2575,6 +2575,7 @@ dependencies = [
  "httpdate",
  "reqwest",
  "ritornel-source",
+ "serde",
  "serde_json",
  "tokio",
  "url",

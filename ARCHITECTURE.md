@@ -46,13 +46,13 @@ The main Cargo workspace (`Cargo.toml`) holds 19 shipped library crates, 2 shipp
 | `crates/ritornel-transcode` | Encoder profiles and probing, content-addressed derivative disk cache, worker pool, and ephemeral transfer packaging over `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract`. No `ritornel-engine`, device crates, or platform audio dependency. |
 | `crates/ritornel-engine` | Backups, portable sync planning, database inspection, test fixtures, and wiring between catalog, history, transcode, playback, and stores. No networking or audio output. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch, TLS/loopback/in-memory transports, and typed contract calls. |
-| `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
+| `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`, `CreditSource`). |
 | `crates/ritornel-device` | Traits and transport-independent types for synced portable players and folders (`DeviceDriver`, `DeviceSession`, `MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`) plus the shared mounted-volume session. |
 | `crates/ritornel-device-rockbox` | Rockbox portable-player driver implementing `ritornel-device`. |
 | `crates/ritornel-device-zune` | Microsoft Zune MTPZ driver implementing `ritornel-device`. |
 | `crates/ritornel-sync` | Portable sync registry: registers compiled-in device families (Zune behind `mtp`) and re-exports `ritornel-device`, so `ritornel-server` names no family directly. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
-| `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
+| `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` and `CreditSource` behind the server's `musicbrainz` feature. |
 | `crates/ritornel-windows` | Safe wrappers around the Win32 and WinRT calls the standard library cannot make (byte-range locks, file identity, relative folder traversal, durable renames, interrupt clock, machine GUID/name, locale, hidden shutdown window, and System Media Transport Controls behind `media`). Empty on non-Windows. |
 | `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
