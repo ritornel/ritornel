@@ -35,6 +35,8 @@ const GONE: Duration = Duration::from_secs(6);
 const DRIVE_GONE: Duration = Duration::from_secs(45);
 /// How many commands are remembered, so that one sent again is not done again.
 const COMMANDS: usize = 64;
+/// How long until a disc is looked up again when not everyone answered.
+const ASK_AGAIN: Duration = Duration::from_secs(20);
 
 /// What reaches the drives: the system, or a test's own.
 pub(crate) trait Host: std::fmt::Debug + Send + Sync {
@@ -139,6 +141,8 @@ struct Loaded {
     known: Known,
     cover: Option<Cover>,
     in_library: bool,
+    /// When it was last looked up, if not everyone asked had answered.
+    unanswered: Option<Instant>,
     tracks: Vec<DiscTrack>,
     remaining: Option<Duration>,
 }
@@ -235,6 +239,12 @@ impl Discs {
                     if slot.disc.as_ref().is_none_or(|disc| disc.toc != toc) {
                         slot.load(toc.clone());
                         identify.push((slot.id.clone(), toc));
+                    } else if slot.state == DiscDriveState::Ready
+                        && let Some(disc) = &mut slot.disc
+                        && disc.unanswered.is_some_and(|at| at.elapsed() >= ASK_AGAIN)
+                    {
+                        disc.unanswered = Some(now);
+                        identify.push((slot.id.clone(), toc));
                     }
                 }
                 None if drive.disc.is_none() => {
@@ -262,11 +272,13 @@ impl Discs {
         let looked_up = core.runtime().zip(Lookup::new().ok()).map(|(on, lookup)| {
             on.block_on(async {
                 let ((known, failed), albums) = tokio::join!(lookup.known(toc), lookup.albums(toc));
+                let mut unanswered = !failed.is_empty();
                 for failure in failed {
                     tracing::warn!(%failure, "a disc's other rips are not all known");
                 }
                 let mut albums = albums.unwrap_or_else(|failure| {
                     tracing::warn!(%failure, "a disc's album is not known");
+                    unanswered = true;
                     Vec::new()
                 });
                 album::rank(&mut albums, None);
@@ -274,15 +286,18 @@ impl Discs {
                     Some(album) => lookup.cover(album).await.ok().flatten(),
                     None => None,
                 };
-                (known, albums, cover)
+                (known, albums, cover, unanswered)
             })
         });
-        let (known, albums, cover) = looked_up.unwrap_or_default();
+        let (known, albums, cover, unanswered) = looked_up.unwrap_or_default();
         let in_library = toc.musicbrainz().is_some_and(|id| core.has_disc(&id));
         self.with(drive, |slot| {
-            let Some(disc) = slot.disc.as_mut().filter(|disc| disc.toc == *toc) else {
+            // A rip under way goes on with what it was begun with.
+            let busy = slot.busy();
+            let Some(disc) = slot.disc.as_mut().filter(|disc| disc.toc == *toc && !busy) else {
                 return;
             };
+            disc.unanswered = unanswered.then(Instant::now);
             disc.edition = albums.first().map(|album| album.release_id.clone());
             disc.albums = albums;
             disc.known = known;
@@ -346,6 +361,11 @@ impl Discs {
         let begun = core.discs().once(command, drive, |slot| {
             if slot.busy() {
                 return Err(Refusal::Busy);
+            }
+            // Until it is known what the disc is and what others have of it,
+            // a rip would have no name and nothing to be checked against.
+            if slot.state == DiscDriveState::Identifying {
+                return Err(Refusal::NothingToDo);
             }
             let Some(loaded) = slot.disc.as_mut().filter(|loaded| loaded.id == disc) else {
                 return Err(Refusal::AnotherDisc);
@@ -656,6 +676,7 @@ impl Slot {
             known: Known::default(),
             cover: None,
             in_library: false,
+            unanswered: None,
             tracks,
             remaining: None,
         });
@@ -1160,6 +1181,21 @@ mod tests {
         let refused = rig.call("discs.rip", wrong).unwrap_err();
         assert_eq!(refused["code"], "conflict");
         rig.once("ready");
+    }
+
+    #[test]
+    fn disc_is_not_ripped_before_it_is_identified() {
+        let rig = Rig::new(&[]);
+        let drive = rig.once("ready");
+        let id = drive["drive"].as_str().unwrap();
+        rig.core
+            .discs()
+            .with(id, |slot| slot.state = DiscDriveState::Identifying);
+        let asked = json!({ "drive": id, "discId": drive["disc"]["discId"] });
+        assert_eq!(
+            rig.call("discs.rip", asked).unwrap_err()["code"],
+            "conflict"
+        );
     }
 
     #[test]

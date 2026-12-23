@@ -944,6 +944,10 @@ impl Devices {
         &self.link
     }
 
+    pub(super) fn notices(&self) -> &Entity<Notices> {
+        &self.notices
+    }
+
     pub(crate) fn net(&self) -> Option<&Arc<Net>> {
         self.net.as_ref()
     }

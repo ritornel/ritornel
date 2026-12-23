@@ -82,6 +82,8 @@ pub(crate) struct Net {
     pub players: bool,
     /// Whether it syncs portable players and folders (`devices.*`).
     pub devices: bool,
+    /// Whether it reads the CD drives of its machine (`discs.*`).
+    pub discs: bool,
     /// Whether this session may read the library, and on a satellite its
     /// hub's too.
     pub reads_library: bool,
@@ -108,6 +110,7 @@ fn allowed(descriptor: &Descriptor, permission: Permission) -> bool {
 struct Capabilities {
     players: bool,
     devices: bool,
+    discs: bool,
     reads_library: bool,
     changes_library: bool,
     manages_folders: bool,
@@ -128,9 +131,17 @@ impl Capabilities {
                 .as_deref()
                 .is_none_or(|hub| hub.iter().any(|flag| flag == capability::DEVICES));
         let devices = has_devices && reads_library;
+        // On a satellite they are its hub's, which it says while it answers.
+        let discs = reads_library
+            && (descriptor.server.has(capability::DISCS)
+                || descriptor
+                    .hub_capabilities
+                    .as_deref()
+                    .is_some_and(|hub| hub.iter().any(|flag| flag == capability::DISCS)));
         Self {
             players,
             devices,
+            discs,
             reads_library,
             changes_library,
             manages_folders,
@@ -225,6 +236,7 @@ impl Net {
                 hub: status.as_ref().and_then(|status| status.hub.clone()),
                 players: caps.players,
                 devices: caps.devices,
+                discs: caps.discs,
                 reads_library: caps.reads_library,
                 changes_library: caps.changes_library,
                 manages_folders: caps.manages_folders,
@@ -239,6 +251,7 @@ impl Net {
             Capabilities {
                 players: self.players,
                 devices: self.devices,
+                discs: self.discs,
                 reads_library: self.reads_library,
                 changes_library: self.changes_library,
                 manages_folders: self.manages_folders,
@@ -271,6 +284,7 @@ impl Net {
             hub: status.hub.clone(),
             players: caps.players,
             devices: caps.devices,
+            discs: caps.discs,
             reads_library: caps.reads_library,
             changes_library: caps.changes_library,
             manages_folders: caps.manages_folders,
@@ -298,6 +312,7 @@ impl Net {
             hub: None,
             players: false,
             devices: false,
+            discs: false,
             reads_library: true,
             changes_library: true,
             manages_folders: true,
@@ -332,6 +347,7 @@ impl Net {
             }),
             players: false,
             devices: false,
+            discs: false,
             reads_library: true,
             changes_library: true,
             manages_folders: true,

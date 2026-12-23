@@ -11,6 +11,7 @@
 
 mod changes;
 pub(crate) mod drawings;
+mod drives;
 mod history;
 mod model;
 mod on_device;
@@ -48,6 +49,7 @@ use ritornel_ui::{
 use crate::controls::Select;
 use crate::menu;
 
+use drives::Drives;
 pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
 
@@ -110,6 +112,8 @@ type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 pub(crate) struct DevicesPage {
     devices: Entity<Devices>,
+    /// The CD drives, whose pages open in a device's place.
+    drives: Entity<Drives>,
     /// The window's own focus, given back when a field is done with.
     home: FocusHandle,
     field: Entity<Field>,
@@ -154,6 +158,7 @@ pub(crate) struct DevicesPage {
     /// page again then.
     safe: Option<(i64, Task<()>)>,
     _devices: Subscription,
+    _drives: Subscription,
     _field: Subscription,
     _link: Subscription,
 }
@@ -186,10 +191,15 @@ impl DevicesPage {
                 _ => {}
             },
         );
+        let notices = devices.read(cx).notices().clone();
+        let drives = cx.new(|cx| Drives::new(&link, notices, cx));
+        let turned = cx.observe(&drives, |_, _, cx| cx.notify());
+        drives.update(cx, |drives, cx| drives.watch(true, cx));
         devices.update(cx, |devices, cx| devices.watch(true, cx));
         cx.on_release(|page, cx| page.thumbs.drain(cx)).detach();
         Self {
             devices,
+            drives,
             home,
             field,
             typing: None,
@@ -214,6 +224,7 @@ impl DevicesPage {
             clock: Rc::new(crate::away::clock),
             safe: None,
             _devices: heard,
+            _drives: turned,
             _field: typed,
             _link: session,
         }
@@ -236,6 +247,7 @@ impl DevicesPage {
         }
         self.devices
             .update(cx, |devices, cx| devices.watch(seen, cx));
+        self.drives.update(cx, |drives, cx| drives.watch(seen, cx));
     }
 
     /// Whether it is ready to be seen: read, known not to be readable, or
@@ -569,8 +581,15 @@ impl DevicesPage {
 
     // ------------------------------------------------------------ the column
 
-    fn column(&self, list: &[Device], clock: &Clock, cx: &Context<Self>) -> Div {
-        let chosen = self.devices.read(cx).open_id();
+    fn column(
+        &self,
+        list: &[Device],
+        drive: Option<&str>,
+        clock: &Clock,
+        cx: &Context<Self>,
+    ) -> Div {
+        let chosen = self.devices.read(cx).open_id().filter(|_| drive.is_none());
+        let drives = &self.drives.read(cx).list;
         let ordered = model::in_order(list);
         let group = |device: &Device| match (device.setup, device.kind) {
             (DeviceSetup::Ignored, _) => "Ignored",
@@ -581,7 +600,16 @@ impl DevicesPage {
             .first()
             .is_some_and(|first| ordered.iter().any(|one| group(one) != group(first)));
         let ids: Rc<[Id]> = ordered.iter().map(|d| d.device_id.into()).collect();
-        let mut column = div().flex().flex_col().gap(px(3.));
+        let drive_ids: Rc<[String]> = drives.iter().map(|one| one.drive.clone()).collect();
+        let mut column =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .children(drives.iter().enumerate().map(|(at, one)| {
+                    let here = drive == Some(one.drive.as_str());
+                    self.drive_tab(one, here, at, Rc::clone(&drive_ids), cx)
+                }));
         let mut last = None;
         for (at, device) in ordered.into_iter().enumerate() {
             let of = group(device);
@@ -589,7 +617,9 @@ impl DevicesPage {
                 column = column.child(
                     div()
                         .px(px(10.))
-                        .when(last.is_some(), |heading| heading.mt(px(12.)))
+                        .when(last.is_some() || !drives.is_empty(), |heading| {
+                            heading.mt(px(12.))
+                        })
                         .mb(px(2.))
                         .text_size(px(12.))
                         .font_weight(FontWeight(600.))
@@ -703,10 +733,21 @@ impl DevicesPage {
             )
     }
 
-    fn open(&mut self, id: Id, cx: &mut Context<Self>) {
+    /// Puts away whatever is open over the page that is left for another.
+    fn put_away(&mut self, cx: &mut Context<Self>) {
         self.stop_typing(cx);
         self.forgetting = None;
         self.close_card();
+        self.top = 0.;
+        self.elastic.reset();
+    }
+
+    fn open(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.put_away(cx);
+        self.drives.update(cx, |drives, cx| {
+            drives.open = None;
+            cx.notify();
+        });
         self.devices
             .update(cx, |devices, cx| devices.choose(id, cx));
     }
@@ -1580,6 +1621,7 @@ impl DevicesPage {
     pub(crate) fn scripted(&mut self, words: &[&str], cx: &mut Context<Self>) {
         use ritornel_contract::DeviceGroupBy as By;
         match words {
+            ["drive", what] => self.scripted_drive(what, cx),
             ["choose", name @ ..] => {
                 let name = name.join(" ");
                 let devices = self.devices.read(cx);
@@ -1981,8 +2023,13 @@ impl Render for DevicesPage {
         let model = devices.read(cx);
         let net = model.net().cloned();
         let list = model.list.as_deref().unwrap_or_default();
+        let drives = self.drives.read(cx);
+        let drive = drives.shown(list.is_empty()).cloned();
         // With one device there is nothing to switch between.
-        let column = (list.len() > 1).then(|| self.column(list, &clock, cx));
+        let column = (list.len() + drives.list.len() > 1).then(|| {
+            let open = drive.as_ref().map(|drive| drive.drive.as_str());
+            self.column(list, open, &clock, cx)
+        });
         let aside = if column.is_some() {
             COLUMN + COLUMN_GAP
         } else {
@@ -1997,10 +2044,11 @@ impl Render for DevicesPage {
                 cx,
             )
         });
-        let (head, body) = match (&model.open, self.blank(model, cx)) {
-            (_, Some(blank)) => (div().child(blank.render(viewport)), None),
-            (Some(open), None) => self.device(model, open, &clock, content, window, cx),
-            (None, None) => (div(), None),
+        let (head, body) = match (&drive, &model.open, self.blank(model, cx)) {
+            (Some(drive), ..) => self.drive_page(drive, model.may_change(), cx),
+            (None, _, Some(blank)) => (div().child(blank.render(viewport)), None),
+            (None, Some(open), None) => self.device(model, open, &clock, content, window, cx),
+            (None, None, None) => (div(), None),
         };
         if self.card.is_some() && !OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
             self.register_card_overlay(window, cx);

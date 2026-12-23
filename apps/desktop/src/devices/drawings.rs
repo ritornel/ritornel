@@ -66,6 +66,8 @@ enum Of {
     Computer,
     Storage,
     Elsewhere,
+    /// A CD drive, which is never one a device is given.
+    Drive,
 }
 
 /// Those, in the picker's order, and what each is headed.
@@ -399,6 +401,22 @@ const DRAWINGS: &[Drawing] = &[
             (Shape::Disc(16., 20.4, 1.3), 0x9a9ea7),
         ],
     },
+    // A slim drive seen from above: its lid with the disc under it, and the
+    // front with its button.
+    Drawing {
+        key: "cd_drive",
+        name: "CD drive",
+        of: Of::Drive,
+        layers: &[
+            (Shape::Rect(2.5, 5., 27., 22., 2.8), EDGE),
+            (Shape::Rect(3.4, 5.9, 25.2, 20.2, 2.), 0x2a2c31),
+            (Shape::Disc(16., 14.2, 6.6), 0x9a9ea7),
+            (Shape::Disc(16., 14.2, 5.6), 0x4d5057),
+            (Shape::Disc(16., 14.2, 1.6), 0xd5d7dc),
+            (Shape::Rect(3.4, 22.6, 25.2, 1., 0.), 0x5b5f67),
+            (Shape::Rect(23.6, 24., 2.8, 1., 0.5), 0x9a9ea7),
+        ],
+    },
     // A tape: its label, the window onto its two reels, and the foot the
     // heads reach in at.
     Drawing {
@@ -658,7 +676,9 @@ mod tests {
             assert!(DRAWINGS.iter().any(|one| one.key == key), "{key}");
         }
         let grouped: Vec<_> = groups().into_iter().flat_map(|(_, group)| group).collect();
-        assert_eq!(grouped.len(), DRAWINGS.len());
+        // A CD drive has a drawing of its own, and no device is given it.
+        let pickable = DRAWINGS.iter().filter(|one| one.of != Of::Drive).count();
+        assert_eq!(grouped.len(), pickable);
         assert!(groups().iter().all(|(_, group)| !group.is_empty()));
         let unique = |of: fn(&(&'static str, &'static str)) -> &'static str| {
             grouped
@@ -666,8 +686,8 @@ mod tests {
                 .map(of)
                 .collect::<std::collections::HashSet<_>>()
         };
-        assert_eq!(unique(|(key, _)| key).len(), DRAWINGS.len(), "keys");
-        assert_eq!(unique(|(_, name)| name).len(), DRAWINGS.len(), "names");
+        assert_eq!(unique(|(key, _)| key).len(), pickable, "keys");
+        assert_eq!(unique(|(_, name)| name).len(), pickable, "names");
         // A colourway is found under its model, which is drawn too.
         for one in DRAWINGS {
             let mut key = one.key;

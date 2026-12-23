@@ -36,6 +36,8 @@
 //! - `devices choose <name>`: open that device's page, as its tab in the column does;
 //!   `devices show changes|rules|history|music`: that part of it, as its tile does;
 //!   `devices by album|artist|track|rule`: group the list shown so, as its pop-up does;
+//!   `devices drive open|tracks|edition|verified|rip|stop|keep|eject`: the first CD
+//!   drive's page, a part of it or a button of it;
 //!   `devices icons`: open the card of drawings, or close it, as Icon… in its dots does
 //! - `lean`: open Lean back, or close it, as the player bar's button does
 //! - `connection`: hold the pointer on the title bar's connection, as hovering it does; `connection leave` lets go
