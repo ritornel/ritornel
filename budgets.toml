@@ -72,12 +72,12 @@
 # Leaving a service alone that refuses a request, and sending it again, adds
 # 189: 175 in the shared client and 14 in the providers' own numbers.
 # 186: 172 in the shared client and 14 in the providers' own numbers.
-# Identifying an album by its discs adds 834: the policy's second step in the
+# Identifying an album by its discs adds 835: the policy's second step in the
 # domain (197), the steps in order in the engine (165), what a release is
 # identified by in the catalogue (162), which releases have a disc in the
-# plugin boundary (30) and in MusicBrainz's reader (151), and the developer's
+# plugin boundary (30) and in MusicBrainz's reader (152), and the developer's
 # `identify` command (129).
-max_shipped_loc = 232910
+max_shipped_loc = 232911
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -271,9 +271,9 @@ shipped = true
 # The album's title and version notes add 9.
 # An artist's own name and the artists that stand for nobody in particular
 # add 16. How long MusicBrainz is left alone adds 8.
-# Which releases have a disc, read from the disc lookup's reply, adds 151
-# (642 -> 793).
-max_loc = 806
+# Which releases have a disc, read from the disc lookup's reply, adds 152
+# (642 -> 794).
+max_loc = 807
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0

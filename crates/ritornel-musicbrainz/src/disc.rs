@@ -5,12 +5,11 @@
 use std::fmt;
 
 use ritornel_source::{
-    BoxFuture, Catalogue, Description, DiscRelease, DiscSource, Error, ExternalId, Pressing,
-    Priority, Reply,
+    BoxFuture, Catalogue, Description, DiscRelease, DiscSource, Error, Pressing, Priority, Reply,
 };
 use serde::Deserialize;
 
-use crate::release::{ArtistCredit, Medium, RELEASE, contributors, is_mbid};
+use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity};
 use crate::{DESCRIPTION, MusicBrainz, is_not_found};
 
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
@@ -106,17 +105,15 @@ impl Release {
         }
         // One that is not MusicBrainz's fails the whole reply, as the others
         // may only seem to be the one album without it.
-        let id = |text: String| {
-            let id = Some(text).filter(|text| is_mbid(text));
-            id.map(|id| id.to_ascii_lowercase())
-                .ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))
+        let known = |scheme, id: &str| {
+            identity(scheme, id).ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))
         };
         let group = self.release_group;
         let mut version_notes = group.secondary_types;
         version_notes.extend(Some(self.disambiguation).filter(|note| !note.is_empty()));
         Ok(DiscRelease {
-            edition: ExternalId::new(RELEASE, id(self.id)?),
-            album: ExternalId::new(RELEASE_GROUP, id(group.id)?),
+            edition: known(RELEASE, &self.id)?,
+            album: known(RELEASE_GROUP, &group.id)?,
             album_title: Some(group.title).filter(|title| *title != self.title),
             version_notes,
             title: self.title,
@@ -169,7 +166,7 @@ impl DiscSource for MusicBrainz {
 mod tests {
     use std::time::Duration;
 
-    use ritornel_source::TrackKind;
+    use ritornel_source::{ExternalId, TrackKind};
     use serde_json::{Value, json};
 
     use super::*;

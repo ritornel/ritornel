@@ -41,7 +41,7 @@ const CREDITS: CreditDescription = CreditDescription {
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 5,
+    reader_version: 6,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -289,7 +289,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     Ok(ReleaseCredits {
-        edition: ExternalId::new(RELEASE, &release.id),
+        edition: identity(RELEASE, &release.id)
+            .ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))?,
         album_title: Some(&group.title)
             .filter(|title| **title != release.title)
             .cloned(),
@@ -489,12 +490,18 @@ impl Relation {
 }
 
 /// Whether text is a MusicBrainz ID: a UUID in its usual form.
-pub(crate) fn is_mbid(text: &str) -> bool {
+fn is_mbid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(at, byte)| match at {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => byte.is_ascii_hexdigit(),
         })
+}
+
+/// What goes by this ID in a reply, in lower case, as MusicBrainz takes either.
+/// `None` for text that is no MusicBrainz ID.
+pub(crate) fn identity(scheme: &str, id: &str) -> Option<ExternalId> {
+    is_mbid(id).then(|| ExternalId::new(scheme, id.to_ascii_lowercase()))
 }
 
 /// Over the client and the limiter that disc lookups use, so stopping
@@ -1131,6 +1138,18 @@ mod tests {
                 failed.to_string().ends_with("not its own (404)"),
                 "{failed}"
             );
+        }
+    }
+
+    #[test]
+    fn edition_goes_by_a_musicbrainz_id_in_lower_case() {
+        let mut other = reply(&[], &[], &[]);
+        other["id"] = json!("ABCDEF00-0000-4000-8000-0000000000C1");
+        let edition = read(&other).edition;
+        assert_eq!(edition.value, "abcdef00-0000-4000-8000-0000000000c1");
+        for wrong in ["", "not an ID"] {
+            other["id"] = json!(wrong);
+            assert!(read_release(&other.to_string()).is_err(), "{wrong}");
         }
     }
 
