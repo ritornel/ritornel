@@ -84,7 +84,7 @@ fn identifier(scheme: &str, value: &str) -> Identifier {
 fn file_identifier(policy: &Policy) -> FileIdentifier<'_> {
     let found = policy.steps().find_map(|step| match step {
         Step::FileIdentifier(step) => Some(step),
-        Step::DiscId(_) => None,
+        Step::DiscId(_) | Step::Toc(_) => None,
     });
     found.unwrap()
 }
@@ -642,7 +642,7 @@ fn by_discs(discs: &[(&[usize], &[Named])]) -> Result<(String, String, bool), Mi
     let policy = policy("");
     let step = policy.steps().find_map(|step| match step {
         Step::DiscId(step) => Some(step),
-        Step::FileIdentifier(_) => None,
+        Step::FileIdentifier(_) | Step::Toc(_) => None,
     });
     let album = files(4);
     let mut search = DiscSearch::new(&album, step.unwrap());
@@ -731,7 +731,7 @@ fn edition_is_told_of_in_one_way() {
         for both in [[&one, &other], [&other, &one]] {
             let step = policy.steps().find_map(|step| match step {
                 Step::DiscId(step) => Some(step),
-                Step::FileIdentifier(_) => None,
+                Step::FileIdentifier(_) | Step::Toc(_) => None,
             });
             let mut search = DiscSearch::new(&album, step.unwrap());
             let [first, second] = both.map(|of| [of.clone()]);
@@ -837,7 +837,7 @@ fn files_tell_enough_or_none_is_asked_for() {
     for step in policy.steps() {
         let limits = match step {
             Step::FileIdentifier(step) => step.limits(),
-            Step::DiscId(step) => step.limits(),
+            Step::DiscId(step) | Step::Toc(step) => step.limits(),
         };
         assert_eq!(tells_enough(&files(3), limits), Ok(()));
         assert_eq!(tells_enough(&files(2), limits), Err(Misfit::TooFewFiles));
@@ -853,7 +853,7 @@ fn album_without_an_identifier_is_no_album() {
     let album = files(4);
     let step = policy.steps().find_map(|step| match step {
         Step::DiscId(step) => Some(step),
-        Step::FileIdentifier(_) => None,
+        Step::FileIdentifier(_) | Step::Toc(_) => None,
     });
     for (scheme, value) in [("tin-album", ""), ("tin-album", " "), ("", "a"), (" ", "a")] {
         let both = ["1", "2"].map(|id| {
@@ -869,6 +869,7 @@ fn album_without_an_identifier_is_no_album() {
 #[test]
 fn misfits_have_names_of_their_own() {
     let names = [
+        Misfit::NoEvidence,
         Misfit::NoCandidate,
         Misfit::TooFewFiles,
         Misfit::UnknownLength,
@@ -884,4 +885,24 @@ fn misfits_have_names_of_their_own() {
     .map(Misfit::name);
     let distinct: BTreeSet<_> = names.iter().collect();
     assert_eq!(distinct.len(), names.len());
+}
+
+#[test]
+fn only_the_disc_id_makes_an_edition_owned() {
+    let policy = policy("");
+    let album = files(4);
+    let owned = policy.steps().filter_map(|step| {
+        let (Step::DiscId(of) | Step::Toc(of)) = step else {
+            return None;
+        };
+        let mut search = DiscSearch::new(&album, of);
+        search
+            .add(&[0, 1, 2, 3], [on_disc(("1", "a", None))])
+            .unwrap();
+        Some((step.name(), search.found().unwrap().owned))
+    });
+    assert_eq!(
+        owned.collect::<Vec<_>>(),
+        [("disc_id", true), ("toc", false)]
+    );
 }

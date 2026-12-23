@@ -1,20 +1,33 @@
-//! MusicBrainz as a [`DiscSource`]: the reader of the reply to a disc
-//! lookup, for what an album is identified by. [`read_disc`] uses no network
-//! and no clock, so the same reply always reads the same.
+//! MusicBrainz as a [`DiscSource`]: the lookup by a table of contents, and the
+//! readers of the replies to it and to a disc lookup, for what an album is
+//! identified by. [`read_disc`] and [`read_close`] use no network and no
+//! clock, so the same reply always reads the same.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use ritornel_source::{
-    BoxFuture, Catalogue, Description, DiscRelease, DiscSource, Error, Pressing, Priority, Reply,
+    BoxFuture, Catalogue, CloseReleases, Description, DiscRelease, DiscSource, Error, NamedBy,
+    Pressing, Priority, Reply, Toc,
 };
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity};
-use crate::{DESCRIPTION, MusicBrainz, is_not_found};
+use crate::{
+    DESCRIPTION, DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found,
+};
 
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
-/// Raised when [`read_disc`] would read the same reply differently.
+/// The sectors before a disc's audio, which a table of contents counts.
+const LEAD_IN: u64 = 150;
+
+/// The most releases that MusicBrainz finds close to a table of contents.
+const CLOSEST: usize = 25;
+
+/// Raised when [`read_disc`] or [`read_close`] would read the same reply
+/// differently.
 const READER_VERSION: u32 = 1;
 
 /// The parts of the reply that are read. A field that always comes with
@@ -23,6 +36,16 @@ const READER_VERSION: u32 = 1;
 #[derive(Deserialize)]
 struct Disc {
     id: String,
+    releases: Vec<Release>,
+}
+
+/// A page of the releases close to a table of contents, how many there are in
+/// all, and how many come before the page.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Close {
+    release_count: usize,
+    release_offset: usize,
     releases: Vec<Release>,
 }
 
@@ -68,26 +91,39 @@ struct DiscId {
 /// [`DISC_INCLUDES`](crate::DISC_INCLUDES). A disc MusicBrainz does not know
 /// is on no release.
 pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error> {
-    // Only where it went wrong: serde's own message quotes the reply.
-    let at = |error: serde_json::Error| {
-        let (line, column) = (error.line(), error.column());
-        unexpected(format_args!("line {line}, column {column}"))
-    };
     if is_not_found(reply)? {
         return Ok(Vec::new());
     }
-    if reply.status != 200 {
-        return Err(unexpected(format_args!("status {}", reply.status)));
-    }
-    let disc: Disc = serde_json::from_str(&reply.body).map_err(at)?;
+    let disc: Disc = parsed(reply)?;
     if disc.id != disc_id {
         return Err(unexpected("it is about another disc"));
     }
     let read = disc
         .releases
         .into_iter()
-        .map(|release| release.read(disc_id));
+        .map(|release| release.read(Some(disc_id)));
     read.collect()
+}
+
+/// Reads one page of the reply to a lookup by a table of contents: how many
+/// releases there are in all, how many come before the page, and those on it.
+/// With none close there is a page of none, and no 404.
+pub fn read_close(reply: &Reply) -> Result<(usize, usize, Vec<DiscRelease>), Error> {
+    let close: Close = parsed(reply)?;
+    let read = close.releases.into_iter().map(|release| release.read(None));
+    let releases = read.collect::<Result<_, _>>()?;
+    Ok((close.release_count, close.release_offset, releases))
+}
+
+fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
+    if reply.status != 200 {
+        return Err(unexpected(format_args!("status {}", reply.status)));
+    }
+    // Only where it went wrong: serde's own message quotes the reply.
+    serde_json::from_str(&reply.body).map_err(|error| {
+        let (line, column) = (error.line(), error.column());
+        unexpected(format_args!("line {line}, column {column}"))
+    })
 }
 
 /// A failure to read the reply. `what` never holds anything the reply says,
@@ -99,7 +135,8 @@ fn unexpected(what: impl fmt::Display) -> Error {
 }
 
 impl Release {
-    fn read(self, disc_id: &str) -> Result<DiscRelease, Error> {
+    /// The release, named by this disc ID or else by a table of contents.
+    fn read(self, disc_id: Option<&str>) -> Result<DiscRelease, Error> {
         if !self.media.iter().all(|of| of.medium.is_whole()) {
             return Err(unexpected("a disc without all its tracks"));
         }
@@ -112,6 +149,7 @@ impl Release {
         let mut version_notes = group.secondary_types;
         version_notes.extend(Some(self.disambiguation).filter(|note| !note.is_empty()));
         Ok(DiscRelease {
+            by: disc_id.map_or(NamedBy::Toc, |_| NamedBy::DiscId),
             edition: known(RELEASE, &self.id)?,
             album: known(RELEASE_GROUP, &group.id)?,
             album_title: Some(group.title).filter(|title| *title != self.title),
@@ -130,9 +168,9 @@ impl Release {
 }
 
 impl DiscMedium {
-    fn read(&self, disc_id: &str) -> ritornel_source::Medium {
+    fn read(&self, disc_id: Option<&str>) -> ritornel_source::Medium {
         ritornel_source::Medium {
-            is_disc: self.discs.iter().any(|disc| disc.id == disc_id),
+            is_disc: disc_id.is_some_and(|id| self.discs.iter().any(|disc| disc.id == id)),
             tracks: self.medium.read(),
         }
     }
@@ -160,6 +198,85 @@ impl DiscSource for MusicBrainz {
                 .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
         })
     }
+
+    fn close_releases<'a>(
+        &'a self,
+        toc: &'a Toc,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<CloseReleases, Error>> {
+        Box::pin(self.ask_close(toc, priority))
+    }
+}
+
+impl MusicBrainz {
+    /// The path of a lookup by a table of contents: the number of the first
+    /// track, how many there are, where the last one ends and where each
+    /// starts (<https://musicbrainz.org/doc/MusicBrainz_API#discid>). `-`
+    /// stands for a disc ID, which would be looked up first. CD stubs are no
+    /// releases. The media of every format are searched, as an album whose CD
+    /// has no known ID may be there only as another.
+    fn close_path(toc: &Toc, offset: usize) -> String {
+        let sectors = std::iter::once(&toc.lead_out).chain(&toc.starts);
+        let sectors: String = sectors.map(|at| format!("+{}", at + LEAD_IN)).collect();
+        let tracks = toc.starts.len();
+        format!(
+            "discid/-?toc=1+{tracks}{sectors}&media-format=all&cdstubs=no\
+             &inc={DISC_INCLUDES}&fmt=json&limit={PAGE_LIMIT}&offset={offset}"
+        )
+    }
+
+    /// A page ends early when its releases have many tracks, so it is the
+    /// count that says whether another follows. MusicBrainz stops looking at
+    /// the 25 closest releases, and counts no more than those: a count of just
+    /// that many may have left some out, and no page has them.
+    async fn ask_close(&self, toc: &Toc, priority: Priority) -> Result<CloseReleases, Error> {
+        if !can_be_a_disc(toc) {
+            return Err(Error::source(
+                "MusicBrainz is asked only about a table of contents that a disc can have",
+            ));
+        }
+        let mut lookup = self.client.join(priority);
+        let mut releases: Vec<DiscRelease> = Vec::new();
+        let mut all = None;
+        let mut budget = MAX_REPLY_BYTES;
+        for _ in 0..MAX_PAGES {
+            let path = Self::close_path(toc, releases.len());
+            let reply = lookup.get(&path, budget).await?;
+            budget = budget.saturating_sub(reply.body.len());
+            let (count, offset, page) = tokio::task::spawn_blocking(move || read_close(&reply))
+                .await
+                .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
+            let ended = page.is_empty();
+            // Each page is of the answer that the first began.
+            if offset != releases.len() || *all.get_or_insert(count) != count {
+                break;
+            }
+            releases.extend(page);
+            if releases.len() == count {
+                let editions: HashSet<_> = releases.iter().map(|of| &of.edition).collect();
+                if editions.len() < count {
+                    break;
+                }
+                return Ok(CloseReleases {
+                    releases,
+                    complete: count != CLOSEST,
+                });
+            }
+            if ended || releases.len() > count {
+                break;
+            }
+        }
+        Err(unexpected("pages that do not add up"))
+    }
+}
+
+/// Whether a table of contents is one that a CD can have, and MusicBrainz
+/// takes: 1 to 99 tracks, each starting after the one before.
+fn can_be_a_disc(toc: &Toc) -> bool {
+    let ends = toc.starts.iter().skip(1).chain([&toc.lead_out]);
+    (1..=99).contains(&toc.starts.len())
+        && toc.starts.iter().zip(ends).all(|(start, end)| start < end)
+        && toc.lead_out.checked_add(LEAD_IN).is_some()
 }
 
 #[cfg(test)]
@@ -410,5 +527,162 @@ mod tests {
         fake.reply(DISC, 400, "bad");
         let refused = asked(&fake).await.unwrap_err();
         assert!(refused.to_string().contains("(400)"), "{refused}");
+    }
+
+    const LAYOUT: fn() -> Toc = || Toc {
+        starts: vec![0, 75, 195],
+        lead_out: 285,
+    };
+
+    async fn close_to(fake: &FakeMusicBrainz) -> Result<CloseReleases, Error> {
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let layout = LAYOUT();
+        let close = musicbrainz.close_releases(&layout, Priority::Background);
+        close.await
+    }
+
+    /// A page of the releases close to a table of contents, of `count` in all.
+    fn page(count: usize, offset: usize, numbers: std::ops::Range<usize>) -> String {
+        let of_disc: Value = serde_json::from_str(TIN_WEATHER).unwrap();
+        let releases = numbers.map(|number| {
+            let mut release = of_disc["releases"][0].clone();
+            release["id"] = json!(format!("{number:08}-0000-4000-8000-0000000000c1"));
+            release
+        });
+        let releases: Vec<Value> = releases.collect();
+        json!({"release-count": count, "release-offset": offset, "releases": releases}).to_string()
+    }
+
+    #[tokio::test]
+    async fn table_of_contents_counts_the_lead_in() {
+        let fake = FakeMusicBrainz::start();
+        fake.reply("-", 200, &page(1, 0, 0..1));
+        let close = close_to(&fake).await.unwrap().releases;
+        assert_eq!(
+            fake.seen()[0].path,
+            "/ws/2/discid/-?toc=1+3+435+150+225+345&media-format=all&cdstubs=no\
+             &inc=artist-credits+release-groups+recordings&fmt=json&limit=25&offset=0"
+        );
+        // It is of this very disc, which the answer does not say.
+        assert_eq!((close.len(), close[0].by), (1, NamedBy::Toc));
+        assert!(close[0].media.iter().all(|medium| !medium.is_disc));
+        fake.reply(DISC, 200, TIN_WEATHER);
+        let known = asked(&fake).await.unwrap();
+        assert!(known.iter().all(|of| of.by == NamedBy::DiscId));
+    }
+
+    #[tokio::test]
+    async fn none_close_is_an_empty_page_and_no_404() {
+        let fake = FakeMusicBrainz::start();
+        close_to(&fake).await.unwrap_err();
+        fake.reply("-", 200, &page(0, 0, 0..0));
+        let none = CloseReleases {
+            releases: Vec::new(),
+            complete: true,
+        };
+        assert_eq!(close_to(&fake).await, Ok(none));
+        // The reply about a disc is another.
+        fake.reply("-", 200, TIN_WEATHER);
+        close_to(&fake).await.unwrap_err();
+    }
+
+    /// What comes of these pages, each at its offset, and how many were asked
+    /// for.
+    async fn close_in(pages: &[(usize, String)]) -> (Result<CloseReleases, Error>, usize) {
+        let fake = FakeMusicBrainz::start();
+        for (at, page) in pages {
+            fake.reply_page("-", *at, 200, page);
+        }
+        let close = close_to(&fake).await;
+        (close, fake.seen().len())
+    }
+
+    #[tokio::test]
+    async fn page_that_ends_early_is_followed_by_the_next() {
+        let pages = [(0, 0..2), (2, 2..3), (3, 3..5)];
+        let pages = pages.map(|(at, numbers)| (at, page(5, at, numbers)));
+        let (close, asked) = close_in(&pages).await;
+        assert_eq!((close.unwrap().releases.len(), asked), (5, 3));
+        // One that is not there is a failure, and not the end.
+        close_in(&pages[..2]).await.0.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn pages_that_do_not_go_together_are_a_failure() {
+        for (first, second) in [
+            // The count changes: to what there is, or to what there was.
+            (page(25, 0, 0..20), page(24, 20, 20..24)),
+            (page(25, 0, 0..20), page(20, 20, 0..0)),
+            (page(25, 0, 0..20), page(26, 20, 20..26)),
+            // The page is from another place.
+            (page(24, 0, 0..20), page(24, 21, 20..24)),
+            (page(24, 0, 0..20), page(24, 0, 20..24)),
+            // It repeats a release, ends too soon, or holds too many.
+            (page(24, 0, 0..20), page(24, 20, 19..23)),
+            (page(24, 0, 0..20), page(24, 20, 0..0)),
+            (page(24, 0, 0..20), page(24, 20, 20..25)),
+        ] {
+            let pages = [(0, first), (20, second)];
+            let (close, asked) = close_in(&pages).await;
+            let why = close.unwrap_err().to_string();
+            assert!(
+                why.contains("not as expected"),
+                "{why}: {}",
+                &pages[1].1[..60]
+            );
+            assert_eq!(asked, 2);
+        }
+        // Nor does the first start anywhere else.
+        close_in(&[(0, page(1, 1, 0..1))]).await.0.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn pages_share_one_allowance() {
+        let padded = |at: usize, numbers| {
+            let mut page: Value = serde_json::from_str(&page(4, at, numbers)).unwrap();
+            page["pad"] = json!("x".repeat(MAX_REPLY_BYTES / 2));
+            (at, page.to_string())
+        };
+        let (close, _) = close_in(&[padded(0, 0..2), padded(2, 2..4)]).await;
+        let why = close.unwrap_err().to_string();
+        assert_eq!(why, "MusicBrainz's reply was too large");
+    }
+
+    #[tokio::test]
+    async fn as_many_as_are_looked_for_may_not_be_all() {
+        for (count, complete) in [(24, true), (25, false), (26, true), (30, true)] {
+            let pages = (0..count).step_by(20);
+            let pages = pages.map(|at| (at, page(count, at, at..count.min(at + 20))));
+            let (close, _) = close_in(&pages.collect::<Vec<_>>()).await;
+            let close = close.unwrap();
+            assert_eq!((close.releases.len(), close.complete), (count, complete));
+        }
+    }
+
+    #[tokio::test]
+    async fn table_of_contents_that_no_disc_has_is_not_asked_about() {
+        let fake = FakeMusicBrainz::start();
+        fake.reply("-", 200, &page(0, 0, 0..0));
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        for (starts, lead_out) in [
+            (vec![], 9),
+            (vec![4, 4], 9),
+            (vec![4, 3], 9),
+            (vec![4, 5], 5),
+            (vec![4, 4], 3),
+            (vec![0], u64::MAX),
+            ((0..100).collect(), 200),
+        ] {
+            let toc = Toc { starts, lead_out };
+            let asked = musicbrainz.close_releases(&toc, Priority::Background);
+            assert!(asked.await.is_err(), "{toc:?}");
+        }
+        assert!(fake.seen().is_empty());
+        let most = Toc {
+            starts: (0..99).collect(),
+            lead_out: 99,
+        };
+        let asked = musicbrainz.close_releases(&most, Priority::Background);
+        assert!(asked.await.unwrap().complete);
     }
 }

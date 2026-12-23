@@ -10,13 +10,14 @@ use ritornel_catalog::identification::{Disc, Evidence};
 use ritornel_domain::identify::Misfit;
 use ritornel_domain::layout::Toc;
 use ritornel_source::{
-    BoxFuture, Contributor, CreditDescription, CreditSource, Description, DiscRelease, DiscSource,
-    Error, ExternalId, Medium, Pressing, Priority, ReleaseCredits, Resolves, Track, TrackKind,
+    BoxFuture, CloseReleases, Contributor, CreditDescription, CreditSource, Description,
+    DiscRelease, DiscSource, Error, ExternalId, Medium, NamedBy, Pressing, Priority,
+    ReleaseCredits, Resolves, Track, TrackKind,
 };
 
 use crate::Id;
 use crate::identification::{
-    Decision, Identified, Identifier, Policy, Releases, Services, identify,
+    Decision, Failed, Identified, Identifier, Policy, Releases, Services, identify,
 };
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
@@ -29,23 +30,23 @@ type Song = (&'static str, u32);
 const FIRST: [Song; 3] = [("Paper Tides", 75), ("Low Sun", 120), ("Relay", 90)];
 const SECOND: [Song; 3] = [("Harbour", 105), ("Quarry Road", 60), ("Vane", 150)];
 
-fn disc_id(songs: &[Song]) -> String {
-    let mut starts = vec![0];
+/// The table of contents of these tracks, the first starting at `start`.
+fn toc(songs: &[Song], start: u64) -> Toc {
+    let mut starts = vec![start];
     for (_, sectors) in songs {
         starts.push(starts.last().unwrap() + u64::from(*sectors));
     }
     let lead_out = starts.pop().unwrap();
-    Toc { starts, lead_out }.disc_id().unwrap()
+    Toc { starts, lead_out }
+}
+
+fn disc_id(songs: &[Song]) -> String {
+    toc(songs, 0).disc_id().unwrap()
 }
 
 /// The disc ID when the first track starts 30 sectors later.
 fn shifted(songs: &[Song]) -> String {
-    let mut starts = vec![30];
-    for (_, sectors) in songs {
-        starts.push(starts.last().unwrap() + u64::from(*sectors));
-    }
-    let lead_out = starts.pop().unwrap();
-    Toc { starts, lead_out }.disc_id().unwrap()
+    toc(songs, 30).disc_id().unwrap()
 }
 
 /// A rip log's table of these tracks, the first starting at `start`.
@@ -65,7 +66,7 @@ fn log(songs: &[Song], mut start: u32) -> String {
 fn disc(songs: &[Song], first: usize) -> Disc {
     Disc {
         files: (first..first + songs.len()).collect(),
-        ids: vec![disc_id(songs)],
+        tocs: vec![toc(songs, 0)],
     }
 }
 
@@ -226,7 +227,7 @@ fn logs_that_differ_about_a_disc_are_of_one_disc() {
     );
     rig.scan();
     let found = only(&rig);
-    assert_eq!((found.discs.len(), found.discs[0].ids.len()), (1, 2));
+    assert_eq!((found.discs.len(), found.discs[0].tocs.len()), (1, 2));
 }
 
 #[test]
@@ -265,6 +266,10 @@ fn files_that_are_gone_are_not_the_albums() {
 #[derive(Debug, Default)]
 struct Fake {
     discs: BTreeMap<String, Vec<DiscRelease>>,
+    /// Those close to a table of contents, by the ID of its disc.
+    close: BTreeMap<String, Vec<DiscRelease>>,
+    /// The discs for which it may have more close releases than it says.
+    cut_off: Vec<String>,
     releases: Vec<ReleaseCredits>,
     broken: Option<String>,
     /// Whether it answers with its releases in turn, whatever is asked for, as
@@ -319,6 +324,22 @@ impl DiscSource for Fake {
         Box::pin(async move {
             self.ask(disc_id, priority)?;
             Ok(self.discs.get(disc_id).cloned().unwrap_or_default())
+        })
+    }
+
+    fn close_releases<'a>(
+        &'a self,
+        toc: &'a ritornel_source::Toc,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<CloseReleases, Error>> {
+        Box::pin(async move {
+            let (starts, lead_out) = (toc.starts.clone(), toc.lead_out);
+            let disc_id = Toc { starts, lead_out }.disc_id().unwrap();
+            self.ask(&format!("close to {disc_id}"), priority)?;
+            Ok(CloseReleases {
+                releases: self.close.get(&disc_id).cloned().unwrap_or_default(),
+                complete: !self.cut_off.contains(&disc_id),
+            })
         })
     }
 }
@@ -381,6 +402,7 @@ fn tracks(songs: &[Song]) -> Vec<Track> {
 /// "Tin Weather" on these discs, the first being the one asked about.
 fn pressing(edition: &str, album: &str, year: u16, media: &[&[Song]]) -> DiscRelease {
     DiscRelease {
+        by: NamedBy::DiscId,
         edition: ExternalId::new("musicbrainz:release", edition),
         album: ExternalId::new("musicbrainz:release-group", album),
         title: "Tin Weather".to_owned(),
@@ -399,6 +421,21 @@ fn pressing(edition: &str, album: &str, year: u16, media: &[&[Song]]) -> DiscRel
     }
 }
 
+/// A source that knows no disc by its ID, and these to be close to each of
+/// the discs of [`FIRST`] and [`SECOND`].
+fn close(releases: &[DiscRelease]) -> Fake {
+    let mut releases = releases.to_vec();
+    for release in &mut releases {
+        release.by = NamedBy::Toc;
+        release.media.iter_mut().for_each(|of| of.is_disc = false);
+    }
+    let of = |songs: &[Song]| (disc_id(songs), releases.clone());
+    Fake {
+        close: BTreeMap::from([of(&FIRST), of(&SECOND)]),
+        ..Fake::default()
+    }
+}
+
 fn known(releases: &[DiscRelease]) -> Fake {
     Fake {
         discs: BTreeMap::from([(disc_id(&FIRST), releases.to_vec())]),
@@ -407,7 +444,7 @@ fn known(releases: &[DiscRelease]) -> Fake {
 }
 
 /// What comes of identifying by `overrides` of the policy.
-async fn found_by(overrides: &str, evidence: &Evidence, fake: &Fake) -> Result<Identified, Error> {
+async fn found_by(overrides: &str, evidence: &Evidence, fake: &Fake) -> Result<Identified, Failed> {
     let policy = Policy::effective(&overrides.parse().unwrap()).unwrap();
     let services = Services {
         releases: &[fake],
@@ -467,11 +504,12 @@ async fn two_albums_on_a_disc_attach_neither() {
 async fn failure_is_told_from_an_unknown_disc() {
     let evidence = only(&ripped());
     let mut fake = Fake::default();
-    let unknown = nothing(Some("disc_id"), Misfit::NoCandidate);
+    let unknown = nothing(Some("toc"), Misfit::NoCandidate);
     assert_eq!(found(&evidence, &fake).await, unknown);
     fake.broken = Some(disc_id(&FIRST));
-    let failed = found_by("", &evidence, &fake).await;
-    assert_eq!(failed.unwrap_err().to_string(), "could not be reached");
+    let failed = found_by("", &evidence, &fake).await.unwrap_err();
+    assert_eq!(failed.step, "disc_id");
+    assert_eq!(failed.error.to_string(), "could not be reached");
 }
 
 #[tokio::test]
@@ -593,7 +631,7 @@ fn release_that_the_files_are_tagged_with_is_given() {
 #[tokio::test]
 async fn either_id_of_one_disc_will_do() {
     let mut evidence = only(&ripped());
-    evidence.discs[0].ids.insert(0, "another".to_owned());
+    evidence.discs[0].tocs.insert(0, toc(&SECOND, 0));
     let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
     assert_eq!(attached(found(&evidence, &fake).await).2, "1");
     assert_eq!(fake.asked.lock().unwrap().len(), 2);
@@ -679,13 +717,10 @@ async fn nothing_is_asked_without_enough_to_go_by() {
         discs: Vec::new(),
         ..only(&ripped())
     };
-    assert_eq!(
-        found(&none, &fake).await,
-        nothing(None, Misfit::NoCandidate)
-    );
+    assert_eq!(found(&none, &fake).await, nothing(None, Misfit::NoEvidence));
     let (mut few, _) = tagged(&FIRST);
     few.album.files.pop();
-    let short = nothing(Some("file_identifier"), Misfit::TooFewFiles);
+    let short = nothing(Some("disc_id"), Misfit::TooFewFiles);
     assert_eq!(found(&few, &fake).await, short);
     assert!(fake.asked.lock().unwrap().is_empty());
 }
@@ -913,4 +948,244 @@ async fn discs_without_numbers_in_one_folder_fit_nothing() {
     let fake = known(&[pressing("1", "g", 1987, &[&FIRST, &SECOND])]);
     let found = found(&evidence, &fake).await;
     assert!(matches!(found.decision, Decision::Nothing(_)), "{found:?}");
+}
+
+fn asked(fake: &Fake) -> Vec<String> {
+    fake.asked.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn release_close_to_an_unknown_disc_attaches() {
+    let evidence = only(&ripped());
+    let one = pressing("2", "g", 1987, &[&FIRST]);
+    let fake = close(std::slice::from_ref(&one));
+    let said = attached(found(&evidence, &fake).await);
+    // It is never owned, though no other fits.
+    assert_eq!(said, ("toc", Some("g".to_owned()), "2".to_owned(), false));
+    let first = disc_id(&FIRST);
+    assert_eq!(asked(&fake), [first.clone(), format!("close to {first}")]);
+    // Several pressings, and a stranger of the same lengths.
+    let mut stranger = pressing("0", "h", 1950, &[&FIRST]);
+    stranger.title = "Copper Hours".to_owned();
+    let fake = close(&[stranger.clone(), one, pressing("1", "g", 1991, &[&FIRST])]);
+    assert_eq!(attached(found(&evidence, &fake).await).2, "2");
+    let alone = found(&evidence, &close(&[stranger])).await;
+    assert_eq!(alone, nothing(Some("toc"), Misfit::Album));
+}
+
+#[tokio::test]
+async fn two_albums_close_to_a_disc_are_a_tie() {
+    let two = ["g", "h"].map(|album| pressing(album, album, 1987, &[&FIRST]));
+    let found = found(&only(&ripped()), &close(&two)).await;
+    assert_eq!((found.step, found.decision), (Some("toc"), Decision::Tie));
+}
+
+#[tokio::test]
+async fn toc_is_tried_only_when_nothing_was_found_before() {
+    let evidence = only(&ripped());
+    let good = pressing("1", "g", 1987, &[&FIRST]);
+    let mut other = pressing("2", "h", 1987, &[&FIRST]);
+    let tie = [good.clone(), other.clone()];
+    other.title = "Copper Hours".to_owned();
+    for (by_id, expected) in [
+        (tie.to_vec(), "disc_id"),
+        (vec![good.clone()], "disc_id"),
+        // One that does not fit was found all the same.
+        (vec![other], "disc_id"),
+        (vec![], "toc"),
+    ] {
+        let mut fake = close(std::slice::from_ref(&good));
+        fake.discs.insert(disc_id(&FIRST), by_id);
+        assert_eq!(found(&evidence, &fake).await.step, Some(expected));
+        assert_eq!(asked(&fake).len() == 2, expected == "toc", "{fake:?}");
+    }
+    // Nor after a tagged release that does not fit, unless the policy says so.
+    let (evidence, mut fake) = tagged(&SECOND);
+    fake.discs.clear();
+    fake.close = close(&[good]).close;
+    let first = found(&evidence, &fake).await;
+    assert_eq!(first, nothing(Some("file_identifier"), Misfit::Titles));
+    let after_all = "toc.only_without_candidate = false";
+    let found = found_by(after_all, &evidence, &fake).await.unwrap();
+    assert_eq!(attached(found).0, "toc");
+}
+
+#[tokio::test]
+async fn known_disc_of_a_set_keeps_the_toc_out_in_any_order() {
+    let evidence = only(&set());
+    let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    let mut on_second = both.clone();
+    on_second
+        .media
+        .iter_mut()
+        .for_each(|of| of.is_disc = !of.is_disc);
+    for (songs, release) in [(&FIRST, both.clone()), (&SECOND, on_second)] {
+        let mut fake = close(std::slice::from_ref(&both));
+        fake.discs.insert(disc_id(songs), vec![release]);
+        let found = found(&evidence, &fake).await;
+        assert_eq!(found, nothing(Some("disc_id"), Misfit::Discs));
+    }
+}
+
+#[tokio::test]
+async fn set_close_to_its_discs_has_each_as_a_medium() {
+    let evidence = only(&set());
+    let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    let fake = close(std::slice::from_ref(&both));
+    assert_eq!(attached(found(&evidence, &fake).await).0, "toc");
+    // The first disc's answer holds it, so the second is not asked about.
+    let (first, second) = (disc_id(&FIRST), disc_id(&SECOND));
+    let close_to = |id: &str| format!("close to {id}");
+    let expected = [first.clone(), second.clone(), close_to(&first)];
+    assert_eq!(asked(&fake), expected);
+    // Only the second disc's answer does.
+    let mut fake = close(std::slice::from_ref(&both));
+    let stranger = close(&[pressing("9", "h", 1950, &[&FIRST])]);
+    fake.close
+        .insert(first.clone(), stranger.close[&first].clone());
+    assert_eq!(attached(found(&evidence, &fake).await).2, "1");
+    assert_eq!(asked(&fake).last().unwrap(), &close_to(&second));
+    // All six tracks on one medium are no two discs.
+    let songs: Vec<Song> = FIRST.iter().chain(&SECOND).copied().collect();
+    let one = pressing("1", "g", 1987, &[&songs]);
+    // Nor is a disc whose tracks are on two media.
+    let split = pressing("1", "g", 1987, &[&FIRST, &SECOND[..1], &SECOND[1..]]);
+    for other in [one, split] {
+        let found = found(&evidence, &close(&[other])).await;
+        assert_eq!(found, nothing(Some("toc"), Misfit::Discs));
+    }
+}
+
+#[tokio::test]
+async fn failed_lookup_by_toc_is_no_nothing() {
+    let fake = Fake {
+        broken: Some(format!("close to {}", disc_id(&FIRST))),
+        ..Fake::default()
+    };
+    let failed = found_by("", &only(&ripped()), &fake).await.unwrap_err();
+    assert_eq!(failed.step, "toc");
+    assert_eq!(failed.error.to_string(), "could not be reached");
+}
+
+#[tokio::test]
+async fn incomplete_answer_suggests_and_never_attaches() {
+    let evidence = only(&ripped());
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let cut_off = |releases: &[DiscRelease]| Fake {
+        cut_off: vec![disc_id(&FIRST)],
+        ..close(releases)
+    };
+    let asked_about = found(&evidence, &cut_off(std::slice::from_ref(&one))).await;
+    let Decision::Ask(of) = asked_about.decision else {
+        panic!("{asked_about:?}");
+    };
+    assert_eq!(
+        (asked_about.step, of.complete, of.owned),
+        (Some("toc"), false, false)
+    );
+    // Two albums are a tie, and one that does not fit is nothing.
+    let mut other = pressing("2", "h", 1987, &[&FIRST]);
+    let tie = found(&evidence, &cut_off(&[one, other.clone()])).await;
+    assert_eq!((tie.step, tie.decision), (Some("toc"), Decision::Tie));
+    other.title = "Copper Hours".to_owned();
+    let none = found(&evidence, &cut_off(&[other])).await;
+    assert_eq!(none, nothing(Some("toc"), Misfit::Album));
+}
+
+#[tokio::test]
+async fn answer_that_the_release_is_in_says_whether_it_is_complete() {
+    let evidence = only(&set());
+    let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    let (first, second) = (disc_id(&FIRST), disc_id(&SECOND));
+    // Only the second disc's answer has it.
+    for (cut_off, attaches) in [(&first, true), (&second, false)] {
+        let mut fake = close(std::slice::from_ref(&both));
+        fake.close.remove(&first);
+        fake.cut_off.push(cut_off.clone());
+        let found = found(&evidence, &fake).await;
+        assert_eq!(matches!(found.decision, Decision::Attach(_)), attaches);
+        assert_eq!(matches!(found.decision, Decision::Ask(_)), !attaches);
+    }
+}
+
+#[tokio::test]
+async fn identifier_that_no_service_knows_is_no_evidence() {
+    let (mut evidence, fake) = tagged(&FIRST);
+    evidence.discs.clear();
+    for of in evidence.identifiers.iter_mut().flatten() {
+        of.scheme = "discogs:release".to_owned();
+    }
+    assert_eq!(
+        found(&evidence, &fake).await,
+        nothing(None, Misfit::NoEvidence)
+    );
+    assert!(asked(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn answers_about_two_discs_that_differ_are_a_failure() {
+    // A stranger that does not fit, told of in two ways.
+    let mut stranger = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    stranger.title = "Copper Hours".to_owned();
+    let mut fake = close(std::slice::from_ref(&stranger));
+    stranger.version_notes.push("Live".to_owned());
+    let other = close(&[stranger]).close[&disc_id(&SECOND)].clone();
+    fake.close.insert(disc_id(&SECOND), other);
+    let failed = found_by("", &only(&set()), &fake).await;
+    assert!(failed.is_err(), "{failed:?}");
+}
+
+/// Puts a CUE sheet of the first disc, called `title`, at this path. Its files
+/// are in `folder`, as the sheet has it.
+fn put_sheet(rig: &mut Rig, path: &str, folder: &str, title: &str) {
+    let mut sheet = format!("PERFORMER \"Moss Arcade\"\nTITLE \"{title}\"\n");
+    for (number, (song, _)) in (1..).zip(FIRST) {
+        sheet.push_str(&format!(
+            "FILE \"{folder}{number:0>2} {song}.aiff\" WAVE\n  TRACK {number:0>2} AUDIO\n    \
+             INDEX 01 00:00:00\n"
+        ));
+    }
+    write(rig, &format!("{FOLDER}/{path}"), sheet.as_bytes());
+}
+
+#[tokio::test]
+async fn cue_sheets_title_is_no_name_of_the_album() {
+    const FULL: &str = "Tin Weather and Other Songs (Heatwave)";
+    for (tag, title, sheets) in [
+        ("Tin", FULL, &[("a.cue", "", FULL)][..]),
+        // A sheet for the files of another folder.
+        ("Tin", FULL, &[("Misc/a.cue", "../Copper Hours/", FULL)]),
+        // Two titles that differ only in a note.
+        (
+            "Tin",
+            FULL,
+            &[
+                ("a.cue", "", FULL),
+                ("b.cue", "", "Tin Weather and Other Songs (Wavelength)"),
+            ],
+        ),
+        // A tag that is only a sign.
+        (
+            "&",
+            "And Other Weather",
+            &[("a.cue", "", "And Other Weather")],
+        ),
+    ] {
+        let mut rig = Rig::new();
+        files(&mut rig, FOLDER, &FIRST, 10, &[("TALB", tag)]);
+        for (path, folder, title) in sheets {
+            put_sheet(&mut rig, path, folder, title);
+        }
+        rig.scan();
+        let evidence = only(&rig);
+        assert_eq!(evidence.album.names, [tag]);
+        assert_eq!(evidence.discs, [disc(&FIRST, 0)], "{sheets:?}");
+        let mut release = pressing("1", "g", 1987, &[&FIRST]);
+        release.title = title.to_owned();
+        let releases = [release];
+        for (fake, step) in [(known(&releases), "disc_id"), (close(&releases), "toc")] {
+            let found = found(&evidence, &fake).await;
+            assert_eq!(found, nothing(Some(step), Misfit::Album), "{sheets:?}");
+        }
+    }
 }

@@ -11,8 +11,8 @@
 //! server does. It changes nothing in the library. What it writes beside it is
 //! the lock file, and the `-shm` index that SQLite needs to read a database
 //! left with a pending log. Each run asks MusicBrainz again, at the pace of
-//! work nobody waits for. What it sends is disc IDs and the release IDs that
-//! files are tagged with.
+//! work nobody waits for. What it sends is disc IDs, tables of contents and
+//! the release IDs that files are tagged with.
 //!
 //! Each release with files gives one line of JSON:
 //!
@@ -26,9 +26,10 @@
 //! `tie`, `nothing`, or `failed` when MusicBrainz gave no answer, and `reason`
 //! is why for the last two. A match is `asked` for the reason
 //! `incomplete_answer` when another that may be as good was not looked at, and
-//! without a reason when the policy says to. `step` is the step of the policy
-//! that decided, or null when none had anything to go by. See
-//! docs/internals/identification.md.
+//! without a reason when the policy says to. Of `nothing`, `no_candidate` means
+//! that MusicBrainz was asked and named no release, and `no_evidence` that
+//! there was nothing to ask by. `step` is the step of the policy that decided
+//! or failed, or null without evidence. See docs/internals/identification.md.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -36,7 +37,7 @@ use std::path::PathBuf;
 use clap::Args;
 use ritornel_contract::ReleaseId;
 use ritornel_engine::identification::{
-    Decision, Identified, Identifier, Match, Policy, Releases, Services, identify,
+    Decision, Failed, Identified, Identifier, Match, Policy, Releases, Services, identify,
 };
 use ritornel_musicbrainz::MusicBrainz;
 use serde::Serialize;
@@ -98,7 +99,10 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
                 line.step = step;
                 line.say(decision);
             }
-            Err(error) => line.reason = Some(error.to_string()),
+            Err(Failed { step, error }) => {
+                line.step = Some(step);
+                line.reason = Some(error.to_string());
+            }
         }
         let text = serde_json::to_string(&line).map_err(|error| other(&error))?;
         writeln!(out, "{text}").map_err(Error::Output)?;
@@ -280,7 +284,9 @@ mod tests {
             json!({"step": step, "outcome": outcome, "reason": reason, "album": null,
                    "edition": null, "owned": false})
         };
-        let unknown = said("disc_id", "nothing", json!("no_candidate"));
+        let none = json!({"release-count": 0, "release-offset": 0, "releases": []});
+        fake.reply("-", 200, &none.to_string());
+        let unknown = said("toc", "nothing", json!("no_candidate"));
         assert_eq!(only(identified(&data, &fake)), unknown);
 
         let mut tie = reply();
@@ -296,7 +302,7 @@ mod tests {
         let failed = only(identified(&data, &fake));
         assert_eq!(
             (&failed["step"], &failed["outcome"]),
-            (&Value::Null, &json!("failed"))
+            (&json!("disc_id"), &json!("failed"))
         );
         assert_eq!(
             failed["reason"],
@@ -327,8 +333,69 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         let line = only(identified(&scratch.path().join("data"), &fake));
         assert_eq!(
+            (&line["step"], &line["reason"]),
+            (&Value::Null, &json!("no_evidence"))
+        );
+        assert!(fake.seen().is_empty());
+    }
+
+    #[test]
+    fn disc_that_is_not_known_is_looked_up_by_its_toc() {
+        let (_scratch, data) = library(&["Tin Weather"]);
+        let fake = FakeMusicBrainz::start();
+        let releases = reply()["releases"].take();
+        let close = json!({"release-count": 2, "release-offset": 0, "releases": releases});
+        fake.reply("-", 200, &close.to_string());
+        let line = only(identified(&data, &fake));
+        assert_eq!(
             (&line["step"], &line["outcome"]),
-            (&Value::Null, &json!("nothing"))
+            (&json!("toc"), &json!("attached"))
+        );
+        assert_eq!(
+            line["edition"]["value"],
+            "00000000-0000-4000-8000-0000000000c1"
+        );
+        assert_eq!(line["owned"], false);
+    }
+
+    #[test]
+    fn match_in_an_answer_that_was_cut_off_is_asked_about() {
+        let (_scratch, data) = library(&["Tin Weather"]);
+        let fake = FakeMusicBrainz::start();
+        let one = &reply()["releases"][0];
+        let pressings = (0..25).map(|number| {
+            let mut release = one.clone();
+            release["id"] = json!(format!("{number:08}-0000-4000-8000-0000000000c1"));
+            release
+        });
+        let pressings: Vec<Value> = pressings.collect();
+        let close = json!({"release-count": 25, "release-offset": 0, "releases": pressings});
+        fake.reply("-", 200, &close.to_string());
+        let line = only(identified(&data, &fake));
+        assert_eq!(
+            (&line["step"], &line["outcome"]),
+            (&json!("toc"), &json!("asked"))
+        );
+        assert_eq!(line["reason"], "incomplete_answer");
+        assert_eq!(
+            line["album"]["value"],
+            "00000000-0000-4000-8000-0000000000b1"
+        );
+    }
+
+    #[test]
+    fn release_without_a_log_has_no_evidence() {
+        let scratch = Scratch::new();
+        let folder = scratch.path().join("music/Tin Weather");
+        write_disc_as(&folder, "Tin Weather");
+        std::fs::remove_file(folder.join("Tin Weather.log")).unwrap();
+        let (core, scratch, session) = scanned(scratch, None, Arc::new(SystemClock));
+        drop((core, session));
+        let fake = FakeMusicBrainz::start();
+        let line = only(identified(&scratch.path().join("data"), &fake));
+        assert_eq!(
+            (&line["step"], &line["reason"]),
+            (&Value::Null, &json!("no_evidence"))
         );
         assert!(fake.seen().is_empty());
     }

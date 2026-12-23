@@ -8,13 +8,15 @@ Identification decides whether a release that an online service describes is the
 library ──► Releases::evidence ──► identify (engine), step by step:
               file_identifier   identifiers_to_try ──► CreditSource ──► candidate ──────► identify (domain)
               disc_id           each disc's IDs ─────► DiscSource ────► disc_candidate ──► DiscSearch
+              toc               a disc's lengths ────► DiscSource ────► disc_candidate ──► DiscSearch
           ──► Attach, Ask, Tie or Nothing
 ```
 
-1. `Releases` reads the library once, on a connection that writes nothing. `Releases::evidence` gives what one release is identified by: its files in playing order, with the title, artist and length of each, the names they give the album and its artists, the identifiers they carry, and the disc IDs of its discs.
+1. `Releases` reads the library once, on a connection that writes nothing. `Releases::evidence` gives what one release is identified by: its files in playing order, with the title, artist and length of each, the names they give the album and its artists, the identifiers they carry, and the tables of contents of its discs.
 2. `identify` in the engine tries the policy's steps in order. A step with nothing to go by is passed over. The first that may attach a release that fits ends the search, and so does a tie.
-3. A failure of a provider is an error and no answer. The search ends there, because a later step might attach what the failed one would have ruled out.
+3. A failure of a provider is an error and no answer. It says which step was asking (`Failed`). The search ends there, because a later step might attach what the failed one would have ruled out.
 4. When the files alone do not say enough to tell a release by (there are too few, or one has no known length), nothing is asked.
+5. When no release is found, the reason tells whether one was asked for (`NoCandidate`) or no step had anything to go by (`NoEvidence`). An identifier that no provider takes is nothing to go by.
 
 ### By identifier
 
@@ -28,15 +30,25 @@ A disc ID is computed from the layout that a rip log or CUE sheet gives a folder
 
 1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, or when an edition comes without an identifier of its album, the answers cannot be gone by, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
 2. An edition must pass the fit test, as any other.
-3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found.
+3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found, or while none is known yet.
 4. The editions that are left are grouped by album. Those of one album are its pressings, and the files are that album. Editions of two albums or more are a tie, which attaches nothing.
 5. One of them stands for the album. The files are known to be of that very edition (`owned`) only when no other is left and every disc of the album is known, as shown by its rip log or CUE sheet.
 
 The release that stands for the album is chosen by the policy's `representative`. Its one rule, `earliest`, takes the release of the earliest year, those without a known year last, and of several the one with the lowest identifier. The rule is provisional.
 
+### By table of contents
+
+A disc whose ID the source does not know may be a pressing that nobody has entered. `toc` asks for the releases that have a disc of about the same track lengths, from the same discs as `disc_id`. Many albums have a disc of about the same lengths as another's, so most of what comes back is often other albums, and the fit test decides alone.
+
+- **It runs only when no step before it found a release to test** (`only_without_candidate`). A release that was found and did not fit keeps it from running, and so does a set of which one disc is known. A tie and a release that was attached end the search before it.
+- **The rules are those of `disc_id`.** The answer does not say which medium is close, so any may be. The numbered tracks of one of them must be that disc's files, for each known disc. Pressings are grouped by album, and two albums are a tie.
+- **An answer that may be incomplete suggests, and never attaches.** An album that was left out may fit as well as the one that was found, and nobody would see the tie. So a single album that fits is then left to the listener (`ask`), whatever the policy says of the step. Two albums are still a tie, and none is still nothing. The source says whether its answer is complete (`CloseReleases`). MusicBrainz's is not when it counts exactly 25 releases: it looks for no more than the 25 closest, and no later page has the rest. With another count, every page is fetched and the answer is complete. A page whose count differs from the first's, or that does not begin where the last one ended, is a failure. Of a set, the answer that the release was found in is the one that counts.
+- **The edition is never owned.** Only a disc ID shows that it is that very disc.
+- **One answer is often enough.** Every release found is tested against all the discs, whichever disc it was found by. The next disc is asked about only while none fits.
+
 ## The policy
 
-`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version and a list of steps. There are two kinds of step: `file_identifier` tries the identifiers in the files, and `disc_id` the IDs of the album's discs. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only proposed (`ask`, as a match that may not be the only one always is), and the thresholds of the fit test. `file_identifier` also says which identifier schemes to try and in what order, and `disc_id` which of several pressings stands for the album. The file has a comment for each setting.
+`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version and a list of steps. There are three kinds of step: `file_identifier` tries the identifiers in the files, `disc_id` the IDs of the album's discs, and `toc` their tables of contents. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only proposed (`ask`, as a match that may not be the only one always is), and the thresholds of the fit test. `file_identifier` also says which identifier schemes to try and in what order, `disc_id` and `toc` which of several pressings stands for the album, and `toc` whether it waits for the others to find nothing. The file has a comment for each setting.
 
 `Policy::effective` lays overrides over the shipped policy. They are a table for each step, by its kind, with only the settings that change:
 
@@ -48,7 +60,7 @@ fit.titles = 0.95
 
 An unknown step or setting, a value of the wrong type or form, or a number out of range is an error, in the file and in an override. `Policy::effective` is the only way to make a `Policy`, and a `Policy` the only source of a `Step`, so the rules never run on settings that were not checked.
 
-`Policy::recorded_version` is what to record with a release that was attached: the shipped version, a hyphen, and the SHA-1 of every setting in force, such as `3-ffd5…`. It is made from the settings and not from how they were written, so an override that changes nothing gives the shipped value.
+`Policy::recorded_version` is what to record with a release that was attached: the shipped version, a hyphen, and the SHA-1 of every setting in force, such as `4-a94d…`. It is made from the settings and not from how they were written, so an override that changes nothing gives the shipped value.
 
 ## The fit test
 
@@ -65,7 +77,7 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 | The album's name is at least 0.8 alike to the release's title or its album's. | `Album` |
 | The files' names for the album say the same kinds of version (live, acoustic, demo, remix or karaoke) as the release does in its titles and notes, or neither says any. | `Version` |
 
-The steps add `NoCandidate`, when there is nothing to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `SeveralFit`, when releases that cannot be told apart fit. When nothing fits, the reason is that of what came nearest.
+The steps add `NoEvidence`, when there is nothing to look a release up by, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `SeveralFit`, when releases that cannot be told apart fit. When nothing fits, the reason is that of what came nearest.
 
 - **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s".
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side.
@@ -90,6 +102,7 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 - **Either ID of one disc is enough.** Logs that differ describe the same files, so at most one of their IDs is the disc's. A release need not have them all.
 - **Discs are in order.** The files are in playing order and the fit test compares them with the release's tracks in order, so each disc must be a later medium than the one before. That follows from comparing a disc's files with the tracks of the medium that its ID names.
 - **A disc without a rip log or CUE sheet does not keep an album from being told.** The other discs and the fit test tell it. It does keep an edition from being owned, as another set may differ in just that disc.
+- **A close table of contents attaches only what fits as a whole.** It finds candidates and is no evidence of its own.
 - **Answers that differ in what identification uses are a failure.** Taking the first thing said would let the order of a reply decide, and leaving the edition out could hide a tie.
 - **Releases by identifier are not grouped by album.** A provider's credits do not say which album a release is an edition of, so two that fit are still a tie.
 - **An identifier in the files does not show which edition is owned.** A tagger may have picked any pressing, and no other was looked at.
@@ -108,7 +121,12 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 - One file that holds a whole disc is not split into tracks by the scan, so its release has too few files.
 - Files without an album tag are on no release of the library, so nothing is looked up for them.
 - An album with two copies of a track in one release has more files than tracks.
-- A disc that MusicBrainz knows no ID of is not looked for by its track lengths, and there is no search by name.
+- A release without a rip log or CUE sheet is not looked up by its files' lengths. That would take a table of contents made up from them, which is good to a few sectors and never gives a disc ID, and a rule for which files are one disc.
+- A disc for which MusicBrainz counts exactly 25 close releases, as for much-released albums, only suggests an album by its table of contents.
+- A set of which only some discs are known by their IDs is not looked up by its tables of contents.
+- MusicBrainz finds no disc of 80 minutes or more by its table of contents, nor one with a track of unknown length.
+- An album whose tags give a shortened name does not fit a release with the fuller name, even when a CUE sheet beside the files has the fuller one.
+- There is no search by name.
 - Files that hold some of a release's hidden tracks and not others do not fit.
 - One track without a length keeps a release from fitting. Discogs leaves out many.
 - Discogs gives no version note and no title of the album apart from the release's, so for its releases a version is read from the title alone.

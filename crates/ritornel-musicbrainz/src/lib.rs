@@ -40,7 +40,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
-pub use crate::disc::read_disc;
+pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, read_release};
 
 /// Where MusicBrainz's web service is.

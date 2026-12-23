@@ -6,13 +6,14 @@
 use ritornel_catalog::identification::Evidence;
 pub use ritornel_catalog::identification::Releases;
 use ritornel_domain::identify::{
-    self, Candidate, CandidateTrack, DiscCandidate, DiscId, DiscSearch, FileIdentifier, Misfit,
-    Outcome, Step,
+    self, Candidate, CandidateTrack, DiscCandidate, DiscMatch, DiscSearch, Discs, FileIdentifier,
+    Misfit, Outcome, Step,
 };
 pub use ritornel_domain::identify::{Identifier, Policy};
+use ritornel_domain::layout;
 use ritornel_source::{
-    Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Priority,
-    ReleaseCredits, Track, TrackKind,
+    Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Medium,
+    NamedBy, Priority, ReleaseCredits, Toc, Track, TrackKind,
 };
 
 /// The services to ask.
@@ -28,11 +29,20 @@ pub struct Services<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identified {
     /// The step that decided it, as the policy names it: of those that found
-    /// nothing, the one that came nearest. None had anything to go by where
+    /// nothing, the last that came nearest. None had anything to go by where
     /// there is none.
     pub step: Option<&'static str>,
     /// What the step decided.
     pub decision: Decision,
+}
+
+/// A service failed, and the step that asked it, as the policy names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// The step.
+    pub step: &'static str,
+    /// Why.
+    pub error: Error,
 }
 
 /// What is to be done with a release.
@@ -74,16 +84,28 @@ pub async fn identify(
     evidence: &Evidence,
     policy: &Policy,
     services: Services<'_>,
-) -> Result<Identified, Error> {
+) -> Result<Identified, Failed> {
     let mut nearest = Identified {
         step: None,
-        decision: Decision::Nothing(Misfit::NoCandidate),
+        decision: Decision::Nothing(Misfit::NoEvidence),
     };
     for step in policy.steps() {
+        let none_yet = matches!(
+            nearest.decision,
+            Decision::Nothing(Misfit::NoEvidence | Misfit::NoCandidate)
+        );
+        if step.only_without_candidate() && !none_yet {
+            continue;
+        }
         let found = match step {
-            Step::FileIdentifier(step) => by_file_identifier(evidence, step, services).await?,
-            Step::DiscId(step) => by_discs(evidence, step, services).await?,
+            Step::FileIdentifier(step) => by_file_identifier(evidence, step, services).await,
+            Step::DiscId(step) => by_disc_id(evidence, step, services).await,
+            Step::Toc(step) => by_toc(evidence, step, services).await,
         };
+        let found = found.map_err(|error| Failed {
+            step: step.name(),
+            error,
+        })?;
         let decision = match (found, step.outcome()) {
             (None, _) => continue,
             (Some(Ok(found)), Outcome::Attach) if found.complete => Decision::Attach(found),
@@ -93,9 +115,7 @@ pub async fn identify(
         };
         let nearer = match (&nearest.decision, &decision) {
             (_, Decision::Attach(_) | Decision::Tie) => true,
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => {
-                nearest.step.is_none() || misfit > had
-            }
+            (Decision::Nothing(had), Decision::Nothing(misfit)) => misfit >= had,
             (Decision::Nothing(_), Decision::Ask(_)) => true,
             _ => false,
         };
@@ -163,9 +183,9 @@ fn unusable(service: &Description) -> Error {
 
 /// Asks about one disc after another, for as long as a release that has them
 /// all may fit.
-async fn by_discs(
+async fn by_disc_id(
     evidence: &Evidence,
-    step: DiscId<'_>,
+    step: Discs<'_>,
     services: Services<'_>,
 ) -> Result<Found, Error> {
     if evidence.discs.is_empty() {
@@ -178,24 +198,87 @@ async fn by_discs(
     let mut found = Err(Misfit::NoCandidate);
     for disc in &evidence.discs {
         let mut releases = Vec::new();
-        for id in &disc.ids {
-            let known = services.discs.disc_releases(id, Priority::Background);
+        for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
+            let known = services.discs.disc_releases(&id, Priority::Background);
             releases.extend(known.await?);
         }
-        let releases = releases.iter().map(disc_candidate);
-        let added = search.add(&disc.files, releases);
-        added.map_err(|_| unusable(services.discs.description()))?;
+        add(&mut search, &disc.files, &releases, services)?;
         found = search.found();
-        if found.as_ref().is_err_and(|of| *of != Misfit::SeveralFit) {
+        // Another disc may yet be known, and may yet settle a tie.
+        let open = [Misfit::NoCandidate, Misfit::SeveralFit];
+        if found.as_ref().is_err_and(|misfit| !open.contains(misfit)) {
+            break;
+        }
+    }
+    Ok(Some(found.map(Match::from)))
+}
+
+/// Asks for the releases close to one disc after another, until one of all
+/// those found fits. Every disc must be one of its media, whichever disc it
+/// was found by. The answer that a release was found in says whether that is
+/// a complete match.
+async fn by_toc(
+    evidence: &Evidence,
+    step: Discs<'_>,
+    services: Services<'_>,
+) -> Result<Found, Error> {
+    if evidence.discs.is_empty() {
+        return Ok(None);
+    }
+    if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
+        return Ok(Some(Err(misfit)));
+    }
+    let mut releases = Vec::new();
+    let mut found = Err(Misfit::NoCandidate);
+    let mut complete = true;
+    for disc in &evidence.discs {
+        // Those of one disc have the same lengths, which are what is compared.
+        let Some(toc) = disc.tocs.first() else {
+            continue;
+        };
+        let toc = Toc {
+            starts: toc.starts.clone(),
+            lead_out: toc.lead_out,
+        };
+        let close = services.discs.close_releases(&toc, Priority::Background);
+        let close = close.await?;
+        complete = close.complete;
+        releases.extend(close.releases);
+        let mut search = DiscSearch::new(&evidence.album, step);
+        for disc in &evidence.discs {
+            add(&mut search, &disc.files, &releases, services)?;
+        }
+        found = search.found();
+        if matches!(found, Ok(_) | Err(Misfit::SeveralFit)) {
             break;
         }
     }
     Ok(Some(found.map(|of| Match {
-        album: Some(of.album),
-        edition: of.edition,
-        owned: of.owned,
-        complete: true,
+        complete,
+        ..Match::from(of)
     })))
+}
+
+/// Adds a disc of these files and the releases named for it.
+fn add(
+    search: &mut DiscSearch<'_>,
+    files: &[usize],
+    releases: &[DiscRelease],
+    services: Services<'_>,
+) -> Result<(), Error> {
+    let added = search.add(files, releases.iter().map(disc_candidate));
+    added.map_err(|_| unusable(services.discs.description()))
+}
+
+impl From<DiscMatch> for Match {
+    fn from(found: DiscMatch) -> Self {
+        Self {
+            album: Some(found.album),
+            edition: found.edition,
+            owned: found.owned,
+            complete: true,
+        }
+    }
 }
 
 /// The release that a provider returned. The service may have merged the one
@@ -211,10 +294,12 @@ pub fn candidate(release: &ReleaseCredits) -> Candidate {
     }
 }
 
-/// A release named for a disc, and the places of its media that are the disc.
+/// A release named for a disc, and the places of its media that may be the
+/// disc: any, when it is named by a table of contents.
 fn disc_candidate(on: &DiscRelease) -> (DiscCandidate, Vec<usize>) {
     let media: Vec<_> = on.media.iter().map(|of| music(&of.tracks)).collect();
-    let is_disc = (0..).zip(&on.media).filter(|(_, medium)| medium.is_disc);
+    let may_be = |of: &Medium| on.by == NamedBy::Toc || of.is_disc;
+    let is_disc = (0..).zip(&on.media).filter(|(_, medium)| may_be(medium));
     let candidate = DiscCandidate {
         media: media.iter().map(Vec::len).collect(),
         release: Candidate {
