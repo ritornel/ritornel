@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use flac_codec::byteorder::LittleEndian;
 use flac_codec::encode::{FlacByteWriter, Options};
@@ -36,6 +37,10 @@ pub struct About<'a> {
     pub when: &'a str,
 }
 
+/// Writing an album takes seconds, so a folder in the making this old was left
+/// by a program that stopped.
+const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// A folder that is taken away again unless it is kept. It is made as any other
 /// is, with the rights new folders have, since it becomes the album's.
 struct Stage(Option<PathBuf>);
@@ -44,9 +49,14 @@ impl Stage {
     fn new(above: &Path) -> io::Result<Self> {
         for number in 0..1000 {
             let path = above.join(format!(".ripping-{number}"));
+            // One that was cut short is no one's any more.
+            let made = fs::metadata(&path).and_then(|about| about.modified());
+            if made.is_ok_and(|made| made.elapsed().is_ok_and(|age| age > ABANDONED)) {
+                fs::remove_dir_all(&path)?;
+            }
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(Some(path))),
-                // Another rip's, or one that was cut short.
+                // Another rip's.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -58,8 +68,11 @@ impl Stage {
         self.0.as_deref().unwrap_or(Path::new(""))
     }
 
-    fn keep(mut self) -> PathBuf {
-        self.0.take().unwrap_or_default()
+    /// Moves it to its place, where it stays.
+    fn keep(&mut self, place: &Path) -> io::Result<()> {
+        fs::rename(self.path(), place)?;
+        self.0 = None;
+        Ok(())
     }
 }
 
@@ -83,7 +96,7 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
     let place = library.join(folder(rip, about.album));
     let above = place.parent().unwrap_or(library).to_owned();
     fs::create_dir_all(&above)?;
-    let stage = Stage::new(&above)?;
+    let mut stage = Stage::new(&above)?;
 
     let mut picture = None;
     if let Some(cover) = about.cover {
@@ -152,7 +165,6 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
         cue(rip, about.album, &names),
     )?;
 
-    let made = stage.keep();
     for copy in 1.. {
         let mut place = place.clone();
         if copy > 1 {
@@ -162,7 +174,7 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
         if place.exists() {
             continue;
         }
-        fs::rename(&made, &place)?;
+        stage.keep(&place)?;
         return Ok(place);
     }
     Err(io::Error::other("no name is free for the album's folder"))

@@ -61,8 +61,9 @@ pub(super) struct Drives {
     pub(super) view: View,
     /// The release chosen for a disc, by its disc ID, until it is ripped.
     chosen: HashMap<String, String>,
-    /// The cover of a disc, by its disc ID.
-    cover: Option<(String, Option<Arc<Image>>)>,
+    /// The cover of each disc that has one, by its disc ID: `None` until it is
+    /// read.
+    covers: HashMap<String, Option<Arc<Image>>>,
     /// Whether a command is on its way.
     asking: bool,
     watching: Option<Task<()>>,
@@ -98,7 +99,7 @@ impl Drives {
             open: None,
             view: View::default(),
             chosen: HashMap::new(),
-            cover: None,
+            covers: HashMap::new(),
             asking: false,
             watching: None,
             _link: followed,
@@ -114,6 +115,8 @@ impl Drives {
         self.watching = None;
         let Some(net) = self.disc_net().filter(|_| watched) else {
             if watched {
+                // What an earlier server had is not this one's.
+                self.list.clear();
                 // Asked again when a server that has drives answers.
                 self.watching = Some(Task::ready(()));
             }
@@ -145,23 +148,27 @@ impl Drives {
             return;
         }
         self.list = list;
-        let wanted = self.list.iter().find_map(|drive| {
-            let disc = drive.disc.as_ref().filter(|disc| disc.has_cover)?;
-            let had = self
-                .cover
-                .as_ref()
-                .is_some_and(|(of, _)| *of == disc.disc_id);
-            (!had).then(|| (drive.drive.clone(), disc.disc_id.clone()))
-        });
-        if let Some((drive, disc)) = wanted {
-            self.read_cover(drive, disc, cx);
+        let with_covers: Vec<(String, String)> = self
+            .list
+            .iter()
+            .filter_map(|drive| {
+                let disc = drive.disc.as_ref().filter(|disc| disc.has_cover)?;
+                Some((drive.drive.clone(), disc.disc_id.clone()))
+            })
+            .collect();
+        self.covers
+            .retain(|had, _| with_covers.iter().any(|(_, disc)| disc == had));
+        for (drive, disc) in with_covers {
+            if !self.covers.contains_key(&disc) {
+                self.read_cover(drive, disc, cx);
+            }
         }
         cx.notify();
     }
 
     fn read_cover(&mut self, drive: String, disc: String, cx: &mut Context<Self>) {
         let Some(net) = self.disc_net() else { return };
-        self.cover = Some((disc, None));
+        self.covers.insert(disc, None);
         let client = Arc::clone(&net.client);
         let read = net
             .rt()
@@ -176,10 +183,8 @@ impl Drives {
                 return;
             };
             let _ = this.update(cx, |drives, cx| {
-                drives.cover = Some((
-                    cover.disc_id,
-                    Some(Arc::new(Image::from_bytes(format, bytes))),
-                ));
+                let image = Arc::new(Image::from_bytes(format, bytes));
+                drives.covers.insert(cover.disc_id, Some(image));
                 cx.notify();
             });
         })
@@ -524,10 +529,7 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> Div {
         let drives = self.drives.read(cx);
-        let cover = disc
-            .zip(drives.cover.as_ref())
-            .filter(|((disc, _), (of, _))| disc.disc_id == *of)
-            .and_then(|(_, (_, cover))| cover.clone());
+        let cover = disc.and_then(|(disc, _)| drives.covers.get(&disc.disc_id)?.clone());
         let art: AnyElement = match cover {
             Some(cover) => img(cover)
                 .size(px(72.))

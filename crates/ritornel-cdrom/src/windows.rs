@@ -231,6 +231,9 @@ impl mmc::Send for Device {
         if done == 0 {
             return Err(failed(io::Error::last_os_error()));
         }
+        if (returned as usize) < size_of::<SCSI_PASS_THROUGH_DIRECT>() {
+            return Err(Failed::Unreadable);
+        }
         if ask.command.ScsiStatus != 0 {
             return Ok(Sent::Complaint(ask.sense));
         }

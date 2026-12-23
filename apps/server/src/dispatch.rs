@@ -1009,7 +1009,7 @@ impl Core {
     }
 
     /// The runtime the server runs on.
-    #[cfg(any(feature = "portable-sync", feature = "lastfm"))]
+    #[cfg(any(feature = "portable-sync", feature = "lastfm", feature = "discs"))]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }

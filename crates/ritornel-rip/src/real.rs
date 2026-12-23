@@ -36,8 +36,9 @@ pub fn toc(disc: &str) -> Result<DiscToc, Fault> {
     table(&Disc::open(disc).map_err(fault)?)
 }
 
-/// Lets go of a disc and opens the drive.
+/// Lets go of a disc and opens the drive, unless a rip is reading it.
 pub fn eject(disc: &str) -> Result<(), Fault> {
+    let _claim = claim(&std::env::temp_dir(), disc)?;
     ritornel_cdrom::eject(disc).map_err(fault)
 }
 

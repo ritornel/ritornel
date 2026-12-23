@@ -778,6 +778,13 @@ impl Server {
         }
         let core = Arc::clone(&self.core);
         run_blocking(move || playback::deliver_final(&core, run_id)).await?;
+        // Before the watcher and the worker, which a rip being written ends with.
+        #[cfg(feature = "discs")]
+        {
+            let core = Arc::clone(&self.core);
+            let wait = phase2_remaining();
+            run_blocking(move || core.discs().close(wait)).await?;
+        }
         // The watcher first, so that it queues no scan the worker would
         // leave behind.
         self.watcher.stop().await;

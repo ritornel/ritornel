@@ -18,7 +18,7 @@ use hyper::header::HOST;
 use hyper_util::rt::TokioIo;
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Client, EventReceiver};
-use ritornel_contract::methods::{MediaTokenCall, ServerStatus as ServerStatusCall};
+use ritornel_contract::methods::{DiscsList, MediaTokenCall, ServerStatus as ServerStatusCall};
 use ritornel_contract::{
     CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, ErrorReason, HelloParams, Id, LibraryId,
     MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic,
@@ -131,13 +131,9 @@ impl Capabilities {
                 .as_deref()
                 .is_none_or(|hub| hub.iter().any(|flag| flag == capability::DEVICES));
         let devices = has_devices && reads_library;
-        // On a satellite they are its hub's, which it says while it answers.
-        let discs = reads_library
-            && (descriptor.server.has(capability::DISCS)
-                || descriptor
-                    .hub_capabilities
-                    .as_deref()
-                    .is_some_and(|hub| hub.iter().any(|flag| flag == capability::DISCS)));
+        // On a satellite they are its hub's, and it passes the calls on only if
+        // it knows them too.
+        let discs = reads_library && descriptor.can::<DiscsList>();
         Self {
             players,
             devices,

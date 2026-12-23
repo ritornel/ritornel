@@ -223,8 +223,9 @@ impl mmc::Send for Device {
             (_, NOT_CONNECTED) => Err(Failed::Gone),
             (_, host) if host != 0 => Err(Failed::Unreadable),
             (0, _) => {
-                let left = usize::try_from(ask.left_over).unwrap_or(0);
-                Ok(Sent::Done(answer.len().saturating_sub(left)))
+                let left = usize::try_from(ask.left_over).ok();
+                let given = left.and_then(|left| answer.len().checked_sub(left));
+                given.map(Sent::Done).ok_or(Failed::Unreadable)
             }
             _ if ask.sense_length > 0 => Ok(Sent::Complaint(sense)),
             _ => Err(Failed::Unreadable),

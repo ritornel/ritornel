@@ -3,18 +3,27 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use ritornel_contract::methods::{DiscsEject, DiscsKeep, DiscsRip, DiscsStop, Method};
 use ritornel_contract::{
-    DiscCommandParams, DiscCover, DiscCoverParams, DiscDrives, DiscRipParams, DiscsParams,
-    ErrorCode, ErrorReason, Id, Receipt, RpcError, SourcesAddParams, hex,
+    CommandId, DiscCommandParams, DiscCover, DiscCoverParams, DiscDrives, DiscRipParams,
+    DiscsParams, ErrorCode, ErrorReason, Id, Permission, Receipt, RpcError, SourcesAddParams, hex,
 };
+use ritornel_engine::Command;
 
 use super::calls::in_library;
-use super::{Core, Stores};
+use super::{Core, Stores, fingerprint};
 use crate::discs::{Discs, Place, Refusal, holder};
 use crate::session::Session;
 
 /// What the source of the library that rips go in is called.
 const ROOT: &str = "Ritornel Rips";
+
+fn command<M: Method>(id: CommandId, params: &M::Params) -> Result<Command, RpcError> {
+    Ok(Command {
+        id: id.into(),
+        fingerprint: fingerprint::<M>(params)?,
+    })
+}
 
 fn refused(refusal: Refusal) -> RpcError {
     match refusal {
@@ -28,7 +37,18 @@ fn refused(refusal: Refusal) -> RpcError {
         Refusal::NothingToDo => {
             RpcError::new(ErrorCode::Conflict, "the drive is not in a state for that")
         }
+        Refusal::Reused => RpcError::new(
+            ErrorCode::IdempotencyMismatch,
+            "that command ID was used for another command",
+        ),
     }
+}
+
+fn not_set_up() -> RpcError {
+    RpcError::new(
+        ErrorCode::Forbidden,
+        "There is no folder for rips yet. Rip a first disc in Ritornel on the computer that has the drive.",
+    )
 }
 
 impl Core {
@@ -78,17 +98,26 @@ impl Core {
         session: &Session,
         params: &DiscRipParams,
     ) -> Result<Receipt, RpcError> {
+        let command = command::<DiscsRip>(params.command_id, params)?;
+        let done = Receipt::accepted(params.command_id, None);
+        if !self
+            .discs
+            .may_write(&command, &params.drive)
+            .map_err(refused)?
+        {
+            return Ok(done);
+        }
         let into = self.place_for_rips(stores, session)?;
         Discs::rip(
             &self.whole()?,
-            params.command_id.into(),
+            command,
             &params.drive,
             &params.disc_id,
             params.edition.as_deref(),
             into,
         )
         .map_err(refused)?;
-        Ok(Receipt::accepted(params.command_id, None))
+        Ok(done)
     }
 
     pub(super) fn discs_keep(
@@ -97,27 +126,36 @@ impl Core {
         session: &Session,
         params: &DiscCommandParams,
     ) -> Result<Receipt, RpcError> {
+        let command = command::<DiscsKeep>(params.command_id, params)?;
+        let done = Receipt::accepted(params.command_id, None);
+        if !self
+            .discs
+            .may_write(&command, &params.drive)
+            .map_err(refused)?
+        {
+            return Ok(done);
+        }
         let into = self.place_for_rips(stores, session)?;
-        Discs::keep(
-            &self.whole()?,
-            params.command_id.into(),
-            &params.drive,
-            into,
-        )
-        .map_err(refused)?;
-        Ok(Receipt::accepted(params.command_id, None))
+        Discs::keep(&self.whole()?, command, &params.drive, into).map_err(refused)?;
+        Ok(done)
     }
 
     pub(super) fn discs_stop(&self, params: &DiscCommandParams) -> Result<Receipt, RpcError> {
         self.discs
-            .stop(params.command_id.into(), &params.drive)
+            .stop(
+                command::<DiscsStop>(params.command_id, params)?,
+                &params.drive,
+            )
             .map_err(refused)?;
         Ok(Receipt::accepted(params.command_id, None))
     }
 
     pub(super) fn discs_eject(&self, params: &DiscCommandParams) -> Result<Receipt, RpcError> {
         self.discs
-            .eject(params.command_id.into(), &params.drive)
+            .eject(
+                command::<DiscsEject>(params.command_id, params)?,
+                &params.drive,
+            )
             .map_err(refused)?
             .map_err(|fault| {
                 RpcError::new(
@@ -141,6 +179,11 @@ impl Core {
             .discs
             .folder()
             .ok_or_else(|| unusable("this account has no home folder.".to_owned()))?;
+        // Making it one of the library's is for whoever may add folders.
+        let sets_up = session.has(&Permission::FoldersManage);
+        if !sets_up && !folder.is_dir() {
+            return Err(not_set_up());
+        }
         std::fs::create_dir_all(&folder).map_err(|error| unusable(error.to_string()))?;
         let path = folder
             .to_str()
@@ -165,6 +208,9 @@ impl Core {
         };
         if let Some(place) = find()? {
             return Ok(place);
+        }
+        if !sets_up {
+            return Err(not_set_up());
         }
         let command: Id =
             ritornel_engine::new_id(self.now_ms(), &*self.entropy).map_err(in_library)?;

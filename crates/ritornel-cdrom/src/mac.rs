@@ -133,6 +133,13 @@ pub(crate) fn eject(disc: &str) -> Result<(), Failed> {
     if !is_disk(disc) {
         return Err(invalid("not the name of a disk"));
     }
+    // The system gives a name out again, and it can be any disk's by now.
+    let there = drives()
+        .iter()
+        .any(|drive| drive.disc.as_deref() == Some(disc));
+    if !there {
+        return Err(Failed::Gone);
+    }
     let done = Command::new("/usr/sbin/diskutil")
         .args(["eject", disc])
         .output()

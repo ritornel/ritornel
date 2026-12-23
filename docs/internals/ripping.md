@@ -28,9 +28,9 @@ A sector is read with the drive's C2 error pointers and the raw subchannel besid
 2. **Look for other pressings.** A pressing holds the same audio some samples earlier or later. A track that matches at another shift is vouched for as well.
 3. **Read again** what nothing vouches for, after reading enough elsewhere to turn the drive's cache over. A sector that reads the same twice with no error flagged is settled.
 4. **Settle** what the drive flagged, could not read, or read differently. The sector is read up to 40 times, at full speed, then at 8× and 4×, then at full speed again, until 3 readings agree, or 5 on a drive that flags no errors. Where no whole reading is good enough, its samples are voted on one by one.
-5. **Repair** from CTDB's parity, a Reed–Solomon code over the disc, if an entry that at least 2 people ripped has it. A repair is kept only if the whole disc then has that entry's checksum.
+5. **Repair** from CTDB's parity, a Reed–Solomon code over the disc, if an entry that at least 2 people ripped has it. A repair is kept only if the whole disc then has that entry's checksum, and only if it changes nothing that is already vouched for.
 
-A track is *sure* if a database vouches for it, or if every sector of it was settled and it is not the odd one out: the one track that matches nothing on a disc that otherwise does.
+A track is *sure* if none of it is in doubt and it is not the odd one out. A database's sum vouches only for the samples it covers: AccurateRip leaves out 5 sectors at each end of the disc, and CTDB 10 and what is over after a whole number of rows. What a sum leaves out has to be settled like a track that no one else has ripped. A track is the odd one out if rips by at least 2 people are the same as this one in another track and differ in this one. Track 1 answers for the audio hidden before it.
 
 The audio goes to an unnamed file as it is read. It is 0.8 GB at most, and on Linux it is kept in `/var/tmp`, because `/tmp` is often held in memory.
 
@@ -56,7 +56,9 @@ A drive tells no one when a disc goes in, so a client asks `discs.list` again an
 
 A held rip waits for a choice. `discs.rip` reads its unsure tracks again, such as once the disc has been cleaned, and `discs.keep` adds the album as it is. If reading again fails or is stopped, the rip is held as it was.
 
-Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder that `rips_dir` in `config.toml` or `RITORNEL_RIPS_DIR` names. The first rip makes the folder a source of the library, unless a source already holds it.
+A command is done once, however often it is sent, for as long as the server runs. A server that stops ends the rips under way, and gives one that is being written a few seconds to finish.
+
+Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder that `rips_dir` in `config.toml` or `RITORNEL_RIPS_DIR` names. The first rip makes the folder a source of the library, unless a source already holds it. That takes the `folders:manage` permission, which a session on another computer may lack.
 
 `ritornelctl discs` does the same from a terminal, such as for a hub with no screen: `list`, `rip` (which follows the rip to its end), `stop`, `keep` and `eject`.
 
@@ -72,9 +74,14 @@ Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder tha
 - **One copy of Ritornel reads a drive at a time.** It holds a lock on a file in the system's temporary folder, which the system gives up with the process. Two readers would pull the drive back and forth across the disc.
 - **A disc is not ripped until it is identified.** The rip would otherwise have no names and nothing to be checked against. If a service does not answer, the disc can be ripped without it, and the server asks again every 20 seconds until the rip begins.
 
+- **What the services say is kept within bounds.** An offset too large to be checked is not believed, and parity is fetched from CTDB's own hosts alone. AccurateRip is asked over HTTPS. CTDB answers only HTTP, as every ripper asks it, so its word can be forged on the way, but a forged repair cannot change a track that AccurateRip vouches for.
+- **Looking at a disc looks it up.** Identifying a disc sends its table of contents to MusicBrainz, AccurateRip and CTDB, whether or not lookups are turned on for the library, because that is what a drive with a disc in it is opened for.
+
 ## Known limits
 
 - A held rip is lost when the server stops or another disc goes in.
 - Only the drives of the hub's own machine are offered, and not those of a satellite.
 - A drive missing from AccurateRip's list is read as though its offset were 0. Its tracks can still match at another shift.
 - A mixed-mode or enhanced CD gives its audio tracks only.
+- AccurateRip's older sum (v1) misses an error in the highest bits of some samples. One that the drive does not flag either passes as verified.
+- A disc shorter than about a minute can fit in a drive's cache, so without a database's word its tracks stay uncertain.
