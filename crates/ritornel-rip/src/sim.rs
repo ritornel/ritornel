@@ -24,6 +24,8 @@ pub enum Damage {
     Dead(Range<u32>),
     /// Makes the drive go away each time it is read, to be back at once.
     Deadly(Range<u32>),
+    /// Makes the drive go away for good.
+    Gone(Range<u32>),
 }
 
 #[derive(Debug)]
@@ -58,7 +60,7 @@ pub const IMAGE_OFFSET: i32 = 6;
 impl std::str::FromStr for Damage {
     type Err = io::Error;
 
-    /// `dead:`, `lies:` or `flaky:`, then the sectors, as `100-200`.
+    /// The kind, then the sectors, as `dead:100-200`.
     fn from_str(text: &str) -> io::Result<Self> {
         let parts = || {
             let (kind, sectors) = text.split_once(':')?;
@@ -67,6 +69,7 @@ impl std::str::FromStr for Damage {
             Some(match kind {
                 "dead" => Self::Dead(sectors),
                 "deadly" => Self::Deadly(sectors),
+                "gone" => Self::Gone(sectors),
                 "lies" => Self::Lies(sectors),
                 "flaky" => Self::Flaky {
                     sectors,
@@ -78,7 +81,7 @@ impl std::str::FromStr for Damage {
         };
         parts().ok_or_else(|| {
             io::Error::other(format!(
-                "{text} is not damage: dead:100-200, lies:100-200 or flaky:100-200"
+                "{text} is not damage: dead, deadly, gone, lies or flaky, as dead:100-200"
             ))
         })
     }
@@ -226,18 +229,17 @@ impl Drive for SimDrive {
         }
         let asked = sector..sector + count;
         let over = |s: &Range<u32>| s.start < asked.end && asked.start < s.end;
-        if self
-            .damage
-            .iter()
-            .any(|d| matches!(d, Damage::Deadly(s) if over(s)))
-        {
-            self.gone = 1;
+        let gone = self.damage.iter().find_map(|damage| match damage {
+            Damage::Deadly(s) if over(s) => Some(1),
+            Damage::Gone(s) if over(s) => Some(u32::MAX),
+            _ => None,
+        });
+        if let Some(gone) = gone {
+            self.gone = gone;
             return Err(Fault::Gone);
         }
-        let dead = self
-            .damage
-            .iter()
-            .any(|d| matches!(d, Damage::Dead(s) if s.start < asked.end && asked.start < s.end));
+        let dead = |damage: &Damage| matches!(damage, Damage::Dead(s) if over(s));
+        let dead = self.damage.iter().any(dead);
         self.steps = match self.steps {
             _ if count != 1 || extras != Extras::default() => (asked.end, 0),
             (next, steps) if next == sector => (asked.end, steps + 1),
@@ -288,7 +290,9 @@ impl Drive for SimDrive {
         }
     }
 
-    fn wait(&mut self) {}
+    fn wait(&mut self) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 impl SimDrive {

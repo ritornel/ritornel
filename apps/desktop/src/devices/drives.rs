@@ -304,6 +304,7 @@ pub(super) fn state(drive: &DiscDrive) -> (Mark, String) {
         return says(Status::Need, "Waiting for the drive");
     }
     match &drive.state {
+        DiscDriveState::Empty if drive.problem.is_some() => says(Status::Fail, "Not available"),
         DiscDriveState::Empty => (Mark::away(Status::Quiet), "No disc".to_owned()),
         DiscDriveState::Identifying => says(Status::Working, "Identifying"),
         DiscDriveState::Ready => says(Status::Quiet, "Ready to rip"),
@@ -688,11 +689,20 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let asking = self.drives.read(cx).asking;
-        if drive.state != DiscDriveState::Held {
-            let problem = drive.problem.clone()?;
+        if drive.away {
+            const AWAY: &str =
+                "It is often back within seconds. If not, plug it in again and the rip goes on.";
             return Some(
-                crate::controls::notice_with(Status::Fail, "Not ripped", problem, []).mb(px(12.)),
+                crate::controls::notice_with(Status::Need, "The drive went away", AWAY, [])
+                    .debug_selector(|| "cd-away".into())
+                    .mb(px(12.)),
             );
+        }
+        let wrong = drive.problem.clone().map(|problem| {
+            crate::controls::notice_with(Status::Fail, "Not ripped", problem, []).mb(px(12.))
+        });
+        if drive.state != DiscDriveState::Held {
+            return wrong;
         }
         let doubtful: Vec<&DiscTrack> = disc
             .tracks
@@ -724,24 +734,23 @@ impl DevicesPage {
                 .disabled(!may_change || asking)
                 .on_click(cx.listener(move |page, _, _, cx| page.act(act, &drive, cx)))
         };
-        Some(
-            crate::controls::notice_with(
-                Status::Need,
-                title,
-                what,
-                [
-                    button(
-                        "cd-keep",
-                        "Add Anyway".to_owned(),
-                        Role::Secondary,
-                        Act::Keep,
-                    ),
-                    button("cd-again", again, Role::Primary, Act::Rip),
-                ],
-            )
-            .debug_selector(|| "cd-held".into())
-            .mb(px(12.)),
+        let held = crate::controls::notice_with(
+            Status::Need,
+            title,
+            what,
+            [
+                button(
+                    "cd-keep",
+                    "Add Anyway".to_owned(),
+                    Role::Secondary,
+                    Act::Keep,
+                ),
+                button("cd-again", again, Role::Primary, Act::Rip),
+            ],
         )
+        .debug_selector(|| "cd-held".into())
+        .mb(px(12.));
+        Some(div().children(wrong).child(held))
     }
 
     fn drive_tiles(

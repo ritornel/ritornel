@@ -100,7 +100,8 @@ pub struct Image {
     /// Each track's start, then the lead-out.
     pub toc: Vec<u32>,
     /// What is wrong with it, the first time it is read. Each time after,
-    /// it has been cleaned.
+    /// it has been cleaned. `denied` is a drive the account may not use, and
+    /// `in-use` one that another copy of Ritornel is reading.
     pub damage: Vec<String>,
 }
 
@@ -1008,6 +1009,10 @@ mod simulated {
                 ejected: AtomicBool::new(false),
             }
         }
+
+        fn is(&self, word: &str) -> bool {
+            self.image.damage.iter().any(|damage| damage == word)
+        }
     }
 
     impl Host for Simulated {
@@ -1023,6 +1028,9 @@ mod simulated {
         }
 
         fn toc(&self, _disc: &str) -> Result<DiscToc, Fault> {
+            if self.is("denied") {
+                return Err(Fault::Denied);
+            }
             table(&self.image.toc).ok_or(Fault::Unreadable)
         }
 
@@ -1034,6 +1042,9 @@ mod simulated {
         ) -> Result<Box<dyn Drive>, Fault> {
             let again = self.opened.swap(true, Ordering::AcqRel);
             let damage: &[String] = if again { &[] } else { &self.image.damage };
+            if !again && self.is("in-use") {
+                return Err(Fault::InUse);
+            }
             SimDrive::of_image(&self.image.audio, &self.image.toc, damage)
                 .map(|drive| Box::new(drive) as Box<dyn Drive>)
                 .map_err(|error| Fault::Refused(error.to_string()))
@@ -1272,6 +1283,45 @@ mod tests {
         // Sent again, as after a lost reply, it adds nothing more.
         rig.ok("discs.keep", keep);
         assert_eq!(rig.albums().len(), 1);
+    }
+
+    #[test]
+    fn rip_waits_for_a_drive_that_went_away_until_it_is_stopped() {
+        let rig = Rig::new(&["gone:250-260"]);
+        rig.rip(&rig.once("ready"));
+        let deadline = Instant::now() + WAIT;
+        let drive = loop {
+            let drive = rig.once("ripping");
+            if drive["away"] == true {
+                break drive;
+            }
+            assert!(Instant::now() < deadline, "the drive never went away");
+            std::thread::sleep(Duration::from_millis(20)); // sleep: a drive tells no one
+        };
+        rig.ok("discs.stop", json!({ "drive": drive["drive"] }));
+        let drive = rig.once("ready");
+        assert_eq!(drive["away"], false);
+        assert_eq!(states(&drive), ["waiting"; 3]);
+        rig.rip(&drive);
+        rig.once("added");
+    }
+
+    #[test]
+    fn drive_that_may_not_be_used_says_so() {
+        let rig = Rig::new(&["denied"]);
+        let drive = rig.once("empty");
+        assert_eq!(drive["problem"], DENIED);
+    }
+
+    #[test]
+    fn drive_in_use_elsewhere_is_not_ripped_from() {
+        let rig = Rig::new(&["in-use"]);
+        rig.rip(&rig.once("ready"));
+        let drive = rig.once("failed");
+        let problem = drive["problem"].as_str().unwrap();
+        assert!(problem.starts_with("Another copy of Ritornel"), "{problem}");
+        rig.rip(&drive);
+        rig.once("added");
     }
 
     #[test]
