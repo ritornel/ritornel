@@ -26,7 +26,7 @@ A disc ID is computed from the layout that a rip log or CUE sheet gives a folder
 
 `DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
-1. Everything said of one edition must be the same, whichever answer it is in. When it is not, the answers cannot be gone by, which is a failure.
+1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, the answers cannot be gone by, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
 2. An edition must pass the fit test, as any other.
 3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found.
 4. The editions that are left are grouped by album. Those of one album are its pressings, and the files are that album. Editions of two albums or more are a tie, which attaches nothing.
@@ -90,7 +90,7 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 - **Either ID of one disc is enough.** Logs that differ describe the same files, so at most one of their IDs is the disc's. A release need not have them all.
 - **Discs are in order.** The files are in playing order and the fit test compares them with the release's tracks in order, so each disc must be a later medium than the one before. That follows from comparing a disc's files with the tracks of the medium that its ID names.
 - **A disc without a rip log or CUE sheet does not keep an album from being told.** The other discs and the fit test tell it. It does keep an edition from being owned, as another set may differ in just that disc.
-- **An answer that contradicts itself is a failure.** Taking the first thing said would let the order of a reply decide, and leaving the edition out could hide a tie.
+- **Answers that differ in what identification uses are a failure.** Taking the first thing said would let the order of a reply decide, and leaving the edition out could hide a tie.
 - **Releases by identifier are not grouped by album.** A provider's credits do not say which album a release is an edition of, so two that fit are still a tie.
 - **An identifier in the files does not show which edition is owned.** A tagger may have picked any pressing, and no other was looked at.
 - **Files often carry an identifier of each service.** Both name the album, so the first scheme that settles it is enough.
