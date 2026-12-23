@@ -16,21 +16,9 @@ pub struct Toc {
     pub lead_out: u64,
 }
 
-/// What a release is named for a disc by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NamedBy {
-    /// The disc's ID: the release has this very disc.
-    DiscId,
-    /// Its table of contents: the release has a disc of about these lengths,
-    /// which may be another's.
-    Toc,
-}
-
 /// One release that a source names for a disc.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscRelease {
-    /// What it is named by.
-    pub by: NamedBy,
     /// The release.
     pub edition: ExternalId,
     /// The album it is an edition of, by which its other pressings are told
@@ -57,8 +45,8 @@ pub struct DiscRelease {
 /// One disc of a [`DiscRelease`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Medium {
-    /// Whether it is the disc that was asked about, by its ID. Which medium is
-    /// close to a table of contents is not said.
+    /// Whether it is the disc that was asked about, in the answer about a disc
+    /// ID. Which medium is close to a table of contents is not said.
     pub is_disc: bool,
     /// Its tracks, in order.
     pub tracks: Vec<Track>,

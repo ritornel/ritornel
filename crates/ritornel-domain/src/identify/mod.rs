@@ -228,6 +228,8 @@ pub struct DiscSearch<'a> {
     editions: BTreeMap<Identifier, Edition>,
     /// The files of the discs so far.
     files: BTreeSet<usize>,
+    /// Whether every release was named by a disc's ID.
+    exact: bool,
     discs: usize,
 }
 
@@ -255,17 +257,19 @@ impl<'a> DiscSearch<'a> {
             step,
             editions: BTreeMap::new(),
             files: BTreeSet::new(),
+            exact: true,
             discs: 0,
         }
     }
 
     /// Adds a disc: the places of its files in the album, from 0, and the
-    /// releases named for it, each with the places among its media of those
-    /// that may be the disc.
+    /// releases named for it. One named by the disc's ID comes with the places
+    /// among its media of those that are the disc. One named for being close
+    /// comes without: any may be it, and none makes the edition owned.
     pub fn add(
         &mut self,
         files: &[usize],
-        releases: impl IntoIterator<Item = (DiscCandidate, Vec<usize>)>,
+        releases: impl IntoIterator<Item = (DiscCandidate, Option<Vec<usize>>)>,
     ) -> Result<(), Unusable> {
         for (told, is_disc) in releases {
             let (album, limits) = (self.album, self.step.limits());
@@ -282,10 +286,9 @@ impl<'a> DiscSearch<'a> {
             if edition.told != told || nameless {
                 return Err(Unusable);
             }
-            if is_disc
-                .iter()
-                .any(|medium| told.on(*medium, album) == files)
-            {
+            self.exact &= is_disc.is_some();
+            let may_be = is_disc.unwrap_or_else(|| (0..told.media.len()).collect());
+            if may_be.iter().any(|medium| told.on(*medium, album) == files) {
                 edition.discs.insert(self.discs);
             }
         }
@@ -323,7 +326,7 @@ impl<'a> DiscSearch<'a> {
         Ok(DiscMatch {
             album: stands.album.clone(),
             edition: stands.release.clone(),
-            owned: self.step.exact && fitting.len() == 1 && self.files.len() == numbered.count(),
+            owned: self.exact && fitting.len() == 1 && self.files.len() == numbered.count(),
         })
     }
 }

@@ -11,8 +11,8 @@ use ritornel_domain::identify::Misfit;
 use ritornel_domain::layout::Toc;
 use ritornel_source::{
     BoxFuture, CloseReleases, Contributor, CreditDescription, CreditSource, Description,
-    DiscRelease, DiscSource, Error, ExternalId, Medium, NamedBy, Pressing, Priority,
-    ReleaseCredits, Resolves, Track, TrackKind,
+    DiscRelease, DiscSource, Error, ExternalId, Medium, Pressing, Priority, ReleaseCredits,
+    Resolves, Track, TrackKind,
 };
 
 use crate::Id;
@@ -402,7 +402,6 @@ fn tracks(songs: &[Song]) -> Vec<Track> {
 /// "Tin Weather" on these discs, the first being the one asked about.
 fn pressing(edition: &str, album: &str, year: u16, media: &[&[Song]]) -> DiscRelease {
     DiscRelease {
-        by: NamedBy::DiscId,
         edition: ExternalId::new("musicbrainz:release", edition),
         album: ExternalId::new("musicbrainz:release-group", album),
         title: "Tin Weather".to_owned(),
@@ -426,7 +425,6 @@ fn pressing(edition: &str, album: &str, year: u16, media: &[&[Song]]) -> DiscRel
 fn close(releases: &[DiscRelease]) -> Fake {
     let mut releases = releases.to_vec();
     for release in &mut releases {
-        release.by = NamedBy::Toc;
         release.media.iter_mut().for_each(|of| of.is_disc = false);
     }
     let of = |songs: &[Song]| (disc_id(songs), releases.clone());
@@ -720,7 +718,7 @@ async fn nothing_is_asked_without_enough_to_go_by() {
     assert_eq!(found(&none, &fake).await, nothing(None, Misfit::NoEvidence));
     let (mut few, _) = tagged(&FIRST);
     few.album.files.pop();
-    let short = nothing(Some("disc_id"), Misfit::TooFewFiles);
+    let short = nothing(Some("toc"), Misfit::TooFewFiles);
     assert_eq!(found(&few, &fake).await, short);
     assert!(fake.asked.lock().unwrap().is_empty());
 }
@@ -1188,4 +1186,15 @@ async fn cue_sheets_title_is_no_name_of_the_album() {
             assert_eq!(found, nothing(Some(step), Misfit::Album), "{sheets:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn step_that_asked_for_nothing_does_not_keep_the_toc_out() {
+    // Under this policy the tagged identifier is not even looked up.
+    let few = "file_identifier.fit.min_files = 4";
+    let (evidence, mut fake) = tagged(&FIRST);
+    fake.discs.clear();
+    fake.close = close(&[pressing("1", "g", 1987, &[&FIRST])]).close;
+    let found = found_by(few, &evidence, &fake).await.unwrap();
+    assert_eq!(attached(found).0, "toc");
 }

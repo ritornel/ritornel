@@ -12,8 +12,8 @@ use ritornel_domain::identify::{
 pub use ritornel_domain::identify::{Identifier, Policy};
 use ritornel_domain::layout;
 use ritornel_source::{
-    Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Medium,
-    NamedBy, Priority, ReleaseCredits, Toc, Track, TrackKind,
+    Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Priority,
+    ReleaseCredits, Toc, Track, TrackKind,
 };
 
 /// The services to ask.
@@ -89,18 +89,19 @@ pub async fn identify(
         step: None,
         decision: Decision::Nothing(Misfit::NoEvidence),
     };
+    // Whether a service named any release to test.
+    let mut seen = false;
     for step in policy.steps() {
-        let none_yet = matches!(
-            nearest.decision,
-            Decision::Nothing(Misfit::NoEvidence | Misfit::NoCandidate)
-        );
-        if step.only_without_candidate() && !none_yet {
-            continue;
-        }
         let found = match step {
-            Step::FileIdentifier(step) => by_file_identifier(evidence, step, services).await,
-            Step::DiscId(step) => by_disc_id(evidence, step, services).await,
-            Step::Toc(step) => by_toc(evidence, step, services).await,
+            Step::Toc {
+                only_without_candidate: true,
+                ..
+            } if seen => continue,
+            Step::FileIdentifier(step) => {
+                by_file_identifier(evidence, step, services, &mut seen).await
+            }
+            Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen).await,
+            Step::Toc { discs, .. } => by_toc(evidence, discs, services).await,
         };
         let found = found.map_err(|error| Failed {
             step: step.name(),
@@ -139,6 +140,7 @@ async fn by_file_identifier(
     evidence: &Evidence,
     step: FileIdentifier<'_>,
     services: Services<'_>,
+    seen: &mut bool,
 ) -> Result<Found, Error> {
     let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
     let taker = |id: &ExternalId| services.releases.iter().find(|of| of.takes(id));
@@ -166,6 +168,7 @@ async fn by_file_identifier(
             candidates.push(told);
         }
     }
+    *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
     Ok(Some(found.map(|edition| Match {
         album: None,
@@ -187,6 +190,7 @@ async fn by_disc_id(
     evidence: &Evidence,
     step: Discs<'_>,
     services: Services<'_>,
+    seen: &mut bool,
 ) -> Result<Found, Error> {
     if evidence.discs.is_empty() {
         return Ok(None);
@@ -202,7 +206,15 @@ async fn by_disc_id(
             let known = services.discs.disc_releases(&id, Priority::Background);
             releases.extend(known.await?);
         }
-        add(&mut search, &disc.files, &releases, services)?;
+        *seen |= !releases.is_empty();
+        let named = releases.iter().map(|on| {
+            let media = (0..).zip(&on.media);
+            let is_disc = media.filter(|(_, medium)| medium.is_disc);
+            let places = is_disc.map(|(place, _)| place).collect();
+            (disc_candidate(on), Some(places))
+        });
+        let added = search.add(&disc.files, named);
+        added.map_err(|_| unusable(services.discs.description()))?;
         found = search.found();
         // Another disc may yet be known, and may yet settle a tie.
         let open = [Misfit::NoCandidate, Misfit::SeveralFit];
@@ -228,7 +240,7 @@ async fn by_toc(
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
         return Ok(Some(Err(misfit)));
     }
-    let mut releases = Vec::new();
+    let mut releases: Vec<DiscCandidate> = Vec::new();
     let mut found = Err(Misfit::NoCandidate);
     let mut complete = true;
     for disc in &evidence.discs {
@@ -243,10 +255,12 @@ async fn by_toc(
         let close = services.discs.close_releases(&toc, Priority::Background);
         let close = close.await?;
         complete = close.complete;
-        releases.extend(close.releases);
+        releases.extend(close.releases.iter().map(disc_candidate));
         let mut search = DiscSearch::new(&evidence.album, step);
         for disc in &evidence.discs {
-            add(&mut search, &disc.files, &releases, services)?;
+            let named = releases.iter().map(|of| (of.clone(), None));
+            let added = search.add(&disc.files, named);
+            added.map_err(|_| unusable(services.discs.description()))?;
         }
         found = search.found();
         if matches!(found, Ok(_) | Err(Misfit::SeveralFit)) {
@@ -257,17 +271,6 @@ async fn by_toc(
         complete,
         ..Match::from(of)
     })))
-}
-
-/// Adds a disc of these files and the releases named for it.
-fn add(
-    search: &mut DiscSearch<'_>,
-    files: &[usize],
-    releases: &[DiscRelease],
-    services: Services<'_>,
-) -> Result<(), Error> {
-    let added = search.add(files, releases.iter().map(disc_candidate));
-    added.map_err(|_| unusable(services.discs.description()))
 }
 
 impl From<DiscMatch> for Match {
@@ -294,13 +297,10 @@ pub fn candidate(release: &ReleaseCredits) -> Candidate {
     }
 }
 
-/// A release named for a disc, and the places of its media that may be the
-/// disc: any, when it is named by a table of contents.
-fn disc_candidate(on: &DiscRelease) -> (DiscCandidate, Vec<usize>) {
+/// A release named for a disc.
+fn disc_candidate(on: &DiscRelease) -> DiscCandidate {
     let media: Vec<_> = on.media.iter().map(|of| music(&of.tracks)).collect();
-    let may_be = |of: &Medium| on.by == NamedBy::Toc || of.is_disc;
-    let is_disc = (0..).zip(&on.media).filter(|(_, medium)| may_be(medium));
-    let candidate = DiscCandidate {
+    DiscCandidate {
         media: media.iter().map(Vec::len).collect(),
         release: Candidate {
             id: identifier(&on.edition),
@@ -312,8 +312,7 @@ fn disc_candidate(on: &DiscRelease) -> (DiscCandidate, Vec<usize>) {
         },
         album: identifier(&on.album),
         year: on.pressing.year,
-    };
-    (candidate, is_disc.map(|(place, _)| place).collect())
+    }
 }
 
 fn identifier(of: &ExternalId) -> Identifier {

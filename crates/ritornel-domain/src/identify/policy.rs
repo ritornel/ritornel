@@ -24,7 +24,13 @@ pub enum Step<'a> {
     /// Tries the IDs of an album's discs.
     DiscId(Discs<'a>),
     /// Tries the tables of contents of an album's discs.
-    Toc(Discs<'a>),
+    Toc {
+        /// How.
+        discs: Discs<'a>,
+        /// Whether to try it only when no step before it found a release to
+        /// test.
+        only_without_candidate: bool,
+    },
 }
 
 /// The step that tries the identifiers in an album's files.
@@ -37,10 +43,6 @@ pub struct Discs<'a> {
     outcome: Outcome,
     pub(super) representative: Representative,
     fit: &'a Thresholds,
-    /// Whether a release that it finds has the very discs, and not only some
-    /// of about their lengths.
-    pub(super) exact: bool,
-    only_without_candidate: bool,
 }
 
 /// When a release fits, by one step of a [`Policy`].
@@ -53,7 +55,7 @@ impl Step<'_> {
         match self {
             Self::FileIdentifier(_) => "file_identifier",
             Self::DiscId(_) => "disc_id",
-            Self::Toc(_) => "toc",
+            Self::Toc { .. } => "toc",
         }
     }
 
@@ -61,15 +63,7 @@ impl Step<'_> {
     pub fn outcome(self) -> Outcome {
         match self {
             Self::FileIdentifier(step) => step.0.outcome,
-            Self::DiscId(step) | Self::Toc(step) => step.outcome,
-        }
-    }
-
-    /// Whether to try it only when no step before it found a release to test.
-    pub fn only_without_candidate(self) -> bool {
-        match self {
-            Self::FileIdentifier(_) => false,
-            Self::DiscId(step) | Self::Toc(step) => step.only_without_candidate,
+            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.outcome,
         }
     }
 }
@@ -257,16 +251,15 @@ impl Policy {
                 outcome: step.outcome,
                 representative: step.representative,
                 fit: &step.fit,
-                exact: true,
-                only_without_candidate: false,
             })),
-            StepSettings::Toc(step) => step.on.then_some(Step::Toc(Discs {
-                outcome: step.outcome,
-                representative: step.representative,
-                fit: &step.fit,
-                exact: false,
+            StepSettings::Toc(step) => step.on.then_some(Step::Toc {
+                discs: Discs {
+                    outcome: step.outcome,
+                    representative: step.representative,
+                    fit: &step.fit,
+                },
                 only_without_candidate: step.only_without_candidate,
-            })),
+            }),
         })
     }
 
@@ -414,7 +407,7 @@ mod tests {
         let policy = effective(overrides).unwrap();
         let found = policy.steps().find_map(|step| match step {
             Step::FileIdentifier(step) => Some(step.settings().clone()),
-            Step::DiscId(_) | Step::Toc(_) => None,
+            Step::DiscId(_) | Step::Toc { .. } => None,
         });
         found.unwrap()
     }
@@ -460,14 +453,23 @@ mod tests {
         let shipped = shipped();
         let outcomes: Vec<_> = shipped.steps().map(Step::outcome).collect();
         assert_eq!(outcomes, [Outcome::Attach; 3]);
-        let last: Vec<_> = shipped.steps().map(Step::only_without_candidate).collect();
-        assert_eq!(last, [false, false, true]);
+        let last = shipped.steps().last();
+        let waits = |step| {
+            matches!(
+                step,
+                Step::Toc {
+                    only_without_candidate: true,
+                    ..
+                }
+            )
+        };
+        assert!(last.is_some_and(waits));
         // A release fits by the same limits, however it was found.
         let limits: Vec<_> = shipped
             .steps()
             .map(|step| match step {
                 Step::FileIdentifier(step) => step.limits(),
-                Step::DiscId(step) | Step::Toc(step) => step.limits(),
+                Step::DiscId(step) | Step::Toc { discs: step, .. } => step.limits(),
             })
             .collect();
         assert!(limits.iter().all(|of| *of == limits[0]));

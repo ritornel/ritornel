@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::fmt;
 
 use ritornel_source::{
-    BoxFuture, Catalogue, CloseReleases, Description, DiscRelease, DiscSource, Error, NamedBy,
-    Pressing, Priority, Reply, Toc,
+    BoxFuture, Catalogue, CloseReleases, Description, DiscRelease, DiscSource, Error, Pressing,
+    Priority, Reply, Toc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -149,7 +149,6 @@ impl Release {
         let mut version_notes = group.secondary_types;
         version_notes.extend(Some(self.disambiguation).filter(|note| !note.is_empty()));
         Ok(DiscRelease {
-            by: disc_id.map_or(NamedBy::Toc, |_| NamedBy::DiscId),
             edition: known(RELEASE, &self.id)?,
             album: known(RELEASE_GROUP, &group.id)?,
             album_title: Some(group.title).filter(|title| *title != self.title),
@@ -227,8 +226,9 @@ impl MusicBrainz {
 
     /// A page ends early when its releases have many tracks, so it is the
     /// count that says whether another follows. MusicBrainz stops looking at
-    /// the 25 closest releases, and counts no more than those: a count of just
-    /// that many may have left some out, and no page has them.
+    /// the 25 closest releases, and counts no more than those: a count of that
+    /// many may have left some out, and no page has them. So may a higher one,
+    /// should the limit ever be raised.
     async fn ask_close(&self, toc: &Toc, priority: Priority) -> Result<CloseReleases, Error> {
         if !can_be_a_disc(toc) {
             return Err(Error::source(
@@ -259,7 +259,7 @@ impl MusicBrainz {
                 }
                 return Ok(CloseReleases {
                     releases,
-                    complete: count != CLOSEST,
+                    complete: count < CLOSEST,
                 });
             }
             if ended || releases.len() > count {
@@ -564,11 +564,8 @@ mod tests {
              &inc=artist-credits+release-groups+recordings&fmt=json&limit=25&offset=0"
         );
         // It is of this very disc, which the answer does not say.
-        assert_eq!((close.len(), close[0].by), (1, NamedBy::Toc));
+        assert_eq!(close.len(), 1);
         assert!(close[0].media.iter().all(|medium| !medium.is_disc));
-        fake.reply(DISC, 200, TIN_WEATHER);
-        let known = asked(&fake).await.unwrap();
-        assert!(known.iter().all(|of| of.by == NamedBy::DiscId));
     }
 
     #[tokio::test]
@@ -650,13 +647,26 @@ mod tests {
 
     #[tokio::test]
     async fn as_many_as_are_looked_for_may_not_be_all() {
-        for (count, complete) in [(24, true), (25, false), (26, true), (30, true)] {
+        for (count, complete) in [(24, true), (25, false), (26, false), (30, false)] {
             let pages = (0..count).step_by(20);
             let pages = pages.map(|at| (at, page(count, at, at..count.min(at + 20))));
             let (close, _) = close_in(&pages.collect::<Vec<_>>()).await;
             let close = close.unwrap();
             assert_eq!((close.releases.len(), close.complete), (count, complete));
         }
+    }
+
+    #[tokio::test]
+    async fn pages_have_a_ceiling() {
+        let pages = |count| (0..count).map(move |at| (at, page(count, at, at..at + 1)));
+        let (close, asked) = close_in(&pages(MAX_PAGES).collect::<Vec<_>>()).await;
+        assert_eq!(
+            (close.unwrap().releases.len(), asked),
+            (MAX_PAGES, MAX_PAGES)
+        );
+        let (close, asked) = close_in(&pages(MAX_PAGES + 1).collect::<Vec<_>>()).await;
+        close.unwrap_err();
+        assert_eq!(asked, MAX_PAGES);
     }
 
     #[tokio::test]
