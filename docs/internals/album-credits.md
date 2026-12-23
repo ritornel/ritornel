@@ -9,12 +9,12 @@ The merge turns what online sources say about an album's releases into one list 
 ### Evidence
 
 - **Editions** say what was printed. Each is one vote, on the track list it has.
-- **Recordings** say who made them, whatever an edition prints. A reader gives each relationship once, and puts one to a recording, or to a work that is performed, on every track that holds it. The merge relies on that. A release with none of the listener's titles is set aside before anything else, so it does not say who is who either.
+- **Recordings** say who made them, whatever an edition prints. A reader gives each relationship once, and puts one to a recording, or to a work that is performed, on every track that holds it. The merge relies on that. A release is set aside before anything else when none of its titles is matched to one of the listener's, so it does not say who is who either. Titles are also matched by place in lists of one length (see "Titles"), so an unrelated release with as many titles is not set aside, and its credits count.
 - **An edition is its identifier.** Of two copies with one identifier, one is kept. Which one depends on what they say and not on the order that they say it in, nor on the order of the editions. All that they say is compared, also acts without an identifier.
 
 ### Titles
 
-Editions spell titles differently, so titles are compared in a plain form (`normalise`): letters and digits, without case, accents, a leading "the", a featured artist, or notes in brackets. A note that names a version is kept apart, so `Relay (Live)` is `relay|live` and never the same as `Relay`. A remix keeps its whole note, because an album may have several.
+Editions spell titles differently, so titles are compared in a plain form (`normalise`): letters, digits and `_`, without case, accents, a leading "the", a featured artist, or notes in brackets. A note that names a version is kept apart, so `Relay (Live)` is `relay|live` and never the same as `Relay`. A remix keeps its whole note, because an album may have several.
 
 `match_titles` pairs the listener's titles with those of a list: first the same titles, then spellings at least 0.8 alike, and then, in lists of one length, titles in the same place. The likeness is Ratcliff and Obershelp's, by shared blocks of characters. It is not the likeness that identification uses, which has lengths to go by as well.
 

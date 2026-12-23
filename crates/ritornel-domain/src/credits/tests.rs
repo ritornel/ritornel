@@ -132,6 +132,10 @@ fn titles_are_normalised() {
         // The same song by another name for it.
         ("Relay (Album Version)", "relay"),
         ("Relay (Original Mix)", "relay"),
+        ("Relay (LP Version)", "relay"),
+        ("Relay (Explicit Version)", "relay"),
+        ("Relay (Clean Mix)", "relay"),
+        ("Relay (Extended Version)", "relay|version"),
         ("Relay (Live Remaster)", "relay"),
         // A remix goes by its whole note.
         ("Relay (Quarry Re-Mix)", "relay|quarryremix"),
