@@ -18,7 +18,7 @@ use crate::{ARTIST, MASTER, RELEASE, roles};
 
 /// The version of both readers here. It goes up when either would read the
 /// same reply differently.
-pub(crate) const READER_VERSION: u32 = 2;
+pub(crate) const READER_VERSION: u32 = 3;
 
 /// The parts of a release that are read. What Discogs always gives is
 /// required, so that a reply without it is a failure and never a release

@@ -9,24 +9,30 @@ impl Positions {
         Self(positions.into_iter().map(plain).collect())
     }
 
-    /// The places of the lines that `text` names, in order and from 0. What
-    /// cannot be read in it is left out, and may be all of it.
+    /// The places of the lines that `text` names, in order and from 0. Commas
+    /// or the word `and` are between its elements. What cannot be read in it
+    /// is left out, and may be all of it.
     pub(crate) fn read(&self, text: &str) -> Vec<usize> {
-        let mut places: Vec<usize> = text
-            .split(',')
-            .flat_map(|element| self.element(element.trim()))
-            .collect();
+        let mut places = Vec::new();
+        for element in text.split(',') {
+            let words: Vec<&str> = element.split_whitespace().collect();
+            for element in words.split(|word| word.eq_ignore_ascii_case("and")) {
+                places.extend(self.element(element));
+            }
+        }
         places.sort_unstable();
         places.dedup();
         places
     }
 
-    /// One position or range.
-    fn element(&self, element: &str) -> Vec<usize> {
-        if let Some(line) = element.strip_prefix('#') {
-            return self.numbered(line).into_iter().collect();
+    /// One position or range, by its words.
+    fn element(&self, words: &[&str]) -> Vec<usize> {
+        if let [word, rest @ ..] = words
+            && let Some(line) = word.strip_prefix('#')
+        {
+            let line = self.numbered(line).filter(|_| rest.is_empty());
+            return line.into_iter().collect();
         }
-        let words: Vec<&str> = element.split_whitespace().collect();
         let mut ends = words.split(|word| word.eq_ignore_ascii_case("to"));
         match (ends.next(), ends.next(), ends.next()) {
             (Some(only), None, _) => {
@@ -93,7 +99,7 @@ impl Positions {
     }
 
     /// The lines with this position; or else, for a side such as `A`, those
-    /// on it; or else, for a track such as `14`, its parts, such as `14a`
+    /// on it, such as `A1` or `A-I`; or else, for a track such as `14`, its parts, such as `14a`
     /// and `14-1`.
     fn named(&self, position: &str) -> Vec<usize> {
         if position.is_empty() {
@@ -109,7 +115,7 @@ impl Positions {
         {
             let on_side = self.having(|line| {
                 let number = line.strip_prefix(side);
-                number.is_some_and(|number| number.starts_with(is_digit))
+                number.is_some_and(|number| number.starts_with(|c| c == '-' || is_digit(c)))
             });
             if !on_side.is_empty() {
                 return on_side;
@@ -192,10 +198,10 @@ mod tests {
     }
 
     #[test]
-    fn side_has_the_lines_that_are_its_letter_and_a_digit() {
+    fn side_has_the_lines_that_are_its_letter_and_a_number() {
         let lines = ["A1", "A²", "AⅣ", "A½", "A", "AB1", "A-1", "Aside"];
         // A line that is `A` alone is the first choice.
-        names(&lines, &[("A", &[4]), ("Side A", &[0, 1])]);
+        names(&lines, &[("A", &[4]), ("Side A", &[0, 1, 6])]);
         let raised = [
             "A⁰", "A¹", "A²", "A³", "A⁴", "A⁵", "A⁶", "A⁷", "A⁸", "A⁹", "Aⁿ",
         ];
@@ -225,6 +231,50 @@ mod tests {
         // A hyphen may join two tracks, or a disc and a track.
         names(&["1", "2", "3", "4"], &[("1-3", &[0, 1, 2]), ("01", &[0])]);
         names(&["CD1-1", "CD1-2"], &[("CD1-1 to CD1-2", &[0, 1])]);
+    }
+
+    #[test]
+    fn side_may_number_its_lines_after_a_hyphen() {
+        names(
+            &["", "A-I", "A-II", "A-III", "B1", "B2", "B3"],
+            &[
+                ("A", &[1, 2, 3]),
+                ("A to B2", &[1, 2, 3, 4, 5]),
+                ("A to B1, B3", &[1, 2, 3, 4, 6]),
+                ("A-II to B1, B3", &[2, 3, 4, 6]),
+                // A side is still no end of a range with a hyphen, and a
+                // number in another form is no line's.
+                ("A-B2", &[]),
+                ("A-1 to A-III", &[]),
+            ],
+        );
+        names(
+            &["CD-1-I", "CD-1-II", "CD-2", "CD-3"],
+            &[("1-I to 3", &[]), ("CD-2 to CD-3", &[2, 3])],
+        );
+    }
+
+    #[test]
+    fn and_is_between_elements_as_a_comma_is() {
+        let lines = ["1-1", "1-2", "1-3", "2-1", "2-2", "3-1", "3-2", "3-3"];
+        names(
+            &lines,
+            &[
+                ("1-1 to 1-2, 2-1 to 2-2 and 3-2 to 3-3", &[0, 1, 3, 4, 6, 7]),
+                ("1-1 and 3-1", &[0, 5]),
+                ("1-1 AND 2-1 And 3-1", &[0, 3, 5]),
+                ("1-1, and 3-1", &[0, 5]),
+                ("#1 and #8", &[0, 7]),
+                // What cannot be read beside it is left out.
+                ("1-1 and 9-9", &[0]),
+                // It is a word of its own.
+                ("1-1and3-1", &[]),
+                ("1-1 and3-1", &[]),
+                ("band", &[]),
+            ],
+        );
+        // A line number has nothing after it.
+        names(&lines, &[("# 1", &[]), ("#1 to #3", &[]), ("#1 2-1", &[])]);
     }
 
     #[test]
