@@ -48,12 +48,10 @@ fn pick((dark, light): Token) -> Rgba {
     }
 }
 
-// Both palettes are of one family: greys that lean toward the accent's
-// blue, lightly, so the ink, the grounds and the accent read as one.
-const BG: Token = (0x191c22ff, 0xf7f8faff);
-const BAR_BG: Token = (0x1e2028ff, 0xf1f3f6ff);
-const SURF: Token = (0x21242cff, 0xedeff3ff);
-const RAISED: Token = (0x2a2e37ff, 0xffffffff);
+const BG: Token = (0x1b1c1fff, 0xf7f8faff);
+const BAR_BG: Token = (0x202125ff, 0xf1f3f6ff);
+const SURF: Token = (0x232428ff, 0xedeff3ff);
+const RAISED: Token = (0x2d2e33ff, 0xffffffff);
 /// The app's own accent, where the system leaves it one: an indigo, and in
 /// the dark that indigo as `DARK_LOOK` wears any accent, which a test holds
 /// it to.
@@ -73,20 +71,20 @@ pub fn raised() -> Rgba {
     pick(RAISED)
 }
 /// A neutral control's ground, as a secondary button's.
-const FILL: Token = (0xd6deff12, 0x1c22300f);
+const FILL: Token = (0xffffff12, 0x1c22300f);
 
 pub fn fill() -> Rgba {
     pick(FILL)
 }
 pub fn fill2() -> Rgba {
-    pick((0xd6deff26, 0x1c223024))
+    pick((0xffffff26, 0x1c223024))
 }
 pub fn line() -> Rgba {
-    pick((0xd6deff17, 0x1c22301a))
+    pick((0xffffff17, 0x1c22301a))
 }
-const INK: Token = (0xe1e4edff, 0x1c2230ff);
-const DIM: Token = (0xa1a8baff, 0x5a6273ff);
-const FAINT: Token = (0x888fa1ff, 0x616979ff);
+const INK: Token = (0xe9e9ecff, 0x1c2230ff);
+const DIM: Token = (0xa8a9b0ff, 0x5a6273ff);
+const FAINT: Token = (0x8d8e97ff, 0x616979ff);
 
 pub fn ink() -> Rgba {
     pick(INK)
@@ -101,9 +99,9 @@ pub fn faint() -> Rgba {
 /// Overlay scrollbar palette for the active appearance.
 pub fn scrollbar() -> crate::ScrollbarStyle {
     crate::ScrollbarStyle {
-        thumb: pick((0xe1e4ed4d, 0x1c223047)),
-        thumb_hover: pick((0xe1e4ed80, 0x1c223073)),
-        track_hover: pick((0xd6deff0a, 0x1c22300a)),
+        thumb: pick((0xe9e9ec4d, 0x1c223047)),
+        thumb_hover: pick((0xe9e9ec80, 0x1c223073)),
+        track_hover: pick((0xffffff0a, 0x1c22300a)),
     }
 }
 
@@ -207,7 +205,8 @@ const PRIMARY_DARK: u32 = 0x616ad2ff;
 const PRIMARY_HOVER: f32 = 0.12;
 /// How much red a red thing takes as its ground under the pointer or the
 /// keys, a destructive button or a place whose output failed: as much as
-/// keeps its words at 4.5:1, and its mark at 3:1, on every ground.
+/// keeps its words at 4.5:1, and its mark at 3:1, on every ground. The
+/// neutral `fill` would not, on a raised surface in the dark.
 const FAIL_HOVER: f32 = 0.08;
 
 pub(crate) fn on_accent() -> Rgba {

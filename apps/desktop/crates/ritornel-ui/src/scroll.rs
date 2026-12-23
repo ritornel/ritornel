@@ -687,9 +687,9 @@ mod tests {
 
     fn test_style() -> ScrollbarStyle {
         ScrollbarStyle {
-            thumb: rgba(0xe1e4ed4d),
-            thumb_hover: rgba(0xe1e4ed80),
-            track_hover: rgba(0xd6deff0a),
+            thumb: rgba(0xe9e9ec4d),
+            thumb_hover: rgba(0xe9e9ec80),
+            track_hover: rgba(0xffffff0a),
         }
     }
 

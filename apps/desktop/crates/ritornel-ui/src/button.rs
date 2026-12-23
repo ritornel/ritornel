@@ -81,6 +81,8 @@ fn look(role: Role) -> Look {
             edge: None,
             arc: theme::working(),
         },
+        // No neutral ground: on a raised surface in the dark, the red words
+        // would fall under 4.5:1 on one.
         Role::Destructive => Look {
             ground: None,
             words: theme::fail_text(),
