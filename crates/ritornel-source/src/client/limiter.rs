@@ -15,15 +15,6 @@ use crate::Priority;
 /// header would otherwise end every lookup until a restart.
 const LONGEST_REST: Duration = Duration::from_secs(300);
 
-/// How long a service is to be left alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rest {
-    /// As long as it says.
-    Advised(Duration),
-    /// It does not say: longer after each refusal in a row.
-    BackOff,
-}
-
 /// Hands out turns to send a request: an interactive lookup's before a
 /// background one's, and in the order they were asked for among equals.
 #[derive(Debug)]
@@ -95,16 +86,12 @@ impl Limiter {
         next_start.saturating_duration_since(Instant::now())
     }
 
-    /// Starts no request until the service has had this rest, whoever it is
-    /// for. A longer one that it has already stays.
-    fn rest(&self, schedule: &mut Schedule, rest: Rest) {
-        let wait = match rest {
-            Rest::Advised(wait) => wait,
-            Rest::BackOff => {
-                let step = self.backoff.get(schedule.refusals);
-                step.or(self.backoff.last()).copied().unwrap_or_default()
-            }
-        };
+    /// Starts no request, whoever it is for, until the service has had the
+    /// rest that it advises, or without advice the one after this many
+    /// refusals in a row. A longer one that it has already stays.
+    fn rest(&self, schedule: &mut Schedule, advice: Option<Duration>, refusals: usize) {
+        let step = self.backoff.get(refusals).or(self.backoff.last());
+        let wait = advice.or(step.copied()).unwrap_or_default();
         let chance = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
         let wait = wait.saturating_add(self.jitter.mul_f64(chance));
         let until = Instant::now() + wait.min(LONGEST_REST);
@@ -136,8 +123,8 @@ impl<'a> Place<'a> {
     }
 
     /// Waits for this lookup's next turn. The request it is for is under
-    /// way until the turn is dropped. `None` as soon as no request may start
-    /// before `latest`.
+    /// way until the turn is dropped. `None` as soon as it is clear that this
+    /// one cannot start by `latest`, and at `latest` whatever it waits for.
     pub(crate) async fn turn(&mut self, latest: Option<Instant>) -> Option<Turn<'_, 'a>> {
         let Limiter {
             pace,
@@ -147,22 +134,22 @@ impl<'a> Place<'a> {
         } = self.limiter;
         let mut changes = schedule.subscribe();
         loop {
-            // When this lookup may start, once only time is in its way.
-            let mut opens = None;
+            // When to look again if nothing changes: once this lookup may
+            // start, if only time is in its way, or else at `latest`.
+            let mut again = latest;
             let mut too_late = false;
             let started = schedule.send_if_modified(|schedule| {
-                too_late = latest.is_some_and(|latest| schedule.next_start > latest);
-                if too_late {
-                    return false;
-                }
-                if schedule.running >= *concurrency
-                    || schedule.waiting.first() != Some(&self.ticket)
-                {
-                    return false;
-                }
                 let now = Instant::now();
+                let blocked = schedule.running >= *concurrency
+                    || schedule.waiting.first() != Some(&self.ticket);
+                too_late = latest.is_some_and(|latest| {
+                    now.max(schedule.next_start) > latest || (blocked && now == latest)
+                });
+                if too_late || blocked {
+                    return false;
+                }
                 if now < schedule.next_start {
-                    opens = Some(schedule.next_start);
+                    again = Some(schedule.next_start);
                     return false;
                 }
                 schedule.waiting.remove(&self.ticket);
@@ -177,7 +164,7 @@ impl<'a> Place<'a> {
                 return None;
             }
             // The sender is in the limiter, so it outlives every wait on it.
-            if let Some(at) = opens {
+            if let Some(at) = again {
                 let _ = tokio::time::timeout_at(at, changes.changed()).await;
             } else {
                 let _ = changes.changed().await;
@@ -202,24 +189,27 @@ pub(crate) struct Turn<'p, 'a> {
 
 impl Turn<'_, '_> {
     /// The service refused the request, or could not answer it.
-    pub(crate) fn refused(&self, rest: Rest) {
+    pub(crate) fn refused(&self, advice: Option<Duration>) {
         let limiter = self.place.limiter;
         limiter.schedule.send_modify(|schedule| {
-            limiter.rest(schedule, rest);
+            limiter.rest(schedule, advice, schedule.refusals);
             schedule.refusals += 1;
         });
     }
 
-    /// The service answered, and takes no other request before `rest` if it
-    /// says so.
-    pub(crate) fn answered(&self, rest: Option<Rest>) {
+    /// The service takes no other request for now, whatever it makes of this
+    /// one.
+    pub(crate) fn spent(&self, advice: Option<Duration>) {
         let limiter = self.place.limiter;
-        limiter.schedule.send_modify(|schedule| {
-            schedule.refusals = 0;
-            if let Some(rest) = rest {
-                limiter.rest(schedule, rest);
-            }
-        });
+        limiter
+            .schedule
+            .send_modify(|schedule| limiter.rest(schedule, advice, 0));
+    }
+
+    /// The service answered.
+    pub(crate) fn answered(&self) {
+        let schedule = &self.place.limiter.schedule;
+        schedule.send_modify(|schedule| schedule.refusals = 0);
     }
 }
 
@@ -240,6 +230,7 @@ impl Drop for Turn<'_, '_> {
 #[allow(clippy::disallowed_methods, reason = "each test has a runtime")]
 mod tests {
     use std::sync::Arc;
+    use std::sync::mpsc::SyncSender;
 
     use tokio::task::JoinHandle;
 
@@ -288,7 +279,7 @@ mod tests {
         format!("{thing}?page={page}")
     }
 
-    const BACKOFF: &[Duration] = &[secs(2), secs(4), secs(8)];
+    const BACKOFF: &[Duration] = &[secs(2), secs(4), secs(8), secs(16), secs(30)];
 
     /// A client of a service that takes a request a second, a fake to ask,
     /// and the time it began.
@@ -364,6 +355,11 @@ mod tests {
             assert_eq!(seen[nth - 1].path, format!("/{}", path(thing, page)));
         }
 
+        /// Waits for the service to be left alone for this long from now.
+        async fn rests(&self, rest: Duration) {
+            until("left it alone", || self.client.limiter.rests() == rest).await;
+        }
+
         /// Checks that the `nth` request starts `at` after the beginning,
         /// and not a millisecond sooner.
         async fn starts(&self, nth: usize, thing: &str, page: usize, at: Duration) {
@@ -421,6 +417,11 @@ mod tests {
             ),
             (503, &[("X-RateLimit-Reset-In", "5")], 5),
             (503, &[now, ("X-RateLimit-Reset", "1772618406")], 6),
+            (
+                503,
+                &[("Retry-After", "0"), ("X-RateLimit-Reset-In", "5")],
+                5,
+            ),
         ] {
             order_after_a_refusal(status, headers, secs(wait)).await;
         }
@@ -440,10 +441,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_rest_is_longer_than_five_minutes() {
-        let far = ("Retry-After", "Fri, 01 Jan 9999 00:00:00 GMT");
-        for headers in [&[("Retry-After", "3600")], &[far]] {
+        for wait in [
+            "3600",
+            "Fri, 01 Jan 9999 00:00:00 GMT",
+            // More milliseconds than 64 bits hold: 384 of them are left over.
+            "18446744073709552",
+            "18446744073709551615",
+        ] {
             let service = Service::start();
-            service.refuse(MOSS, 503, headers);
+            service.refuse(MOSS, 503, &[("Retry-After", wait)]);
             let refused = service.ask(MOSS, Background);
             service.sees(1, MOSS, 1).await;
             service.starts(2, MOSS, 1, secs(300)).await;
@@ -457,7 +463,7 @@ mod tests {
         service.reply(MOSS, 1, 503, "slow down");
         let refused = service.ask(MOSS, Background);
         service.sees(1, MOSS, 1).await;
-        for (nth, at) in [(2, 2), (3, 6), (4, 14), (5, 22)] {
+        for (nth, at) in [(2, 2), (3, 6), (4, 14), (5, 30)] {
             service.starts(nth, MOSS, 1, secs(at)).await;
         }
         // Five are all, and the caller is told how long the service rests.
@@ -466,15 +472,50 @@ mod tests {
             busy.to_string(),
             "Tin Weather is busy (503): ask again later"
         );
-        assert_eq!(busy.retry_after(), Some(secs(8)));
+        assert_eq!(busy.retry_after(), Some(secs(30)));
 
-        let answered = service.queue(GLASS, Interactive).await;
-        service.starts(6, GLASS, 1, secs(30)).await;
+        // The longest is for every refusal after it too.
+        let again = service.queue(MOSS, Background).await;
+        service.starts(6, MOSS, 1, secs(60)).await;
+        until("ended the request", || service.running() == 0).await;
+        again.abort();
+        until("left the queue", || service.waiting(Background) == 0).await;
+        let answered = service.queue(GLASS, Background).await;
+        service.starts(7, GLASS, 1, secs(90)).await;
         ended(answered).await.unwrap();
         let again = service.queue(MOSS, Background).await;
-        service.starts(7, MOSS, 1, secs(31)).await;
-        service.starts(8, MOSS, 1, secs(33)).await;
+        service.starts(8, MOSS, 1, secs(91)).await;
+        service.starts(9, MOSS, 1, secs(93)).await;
         again.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_with_advice_counts_towards_the_rest_without() {
+        let service = Service::start();
+        service.refuse(MOSS, 503, &[("Retry-After", "7")]);
+        service.refuse(MOSS, 503, &[]);
+        let refused = service.ask(MOSS, Background);
+        service.sees(1, MOSS, 1).await;
+        service.starts(2, MOSS, 1, secs(7)).await;
+        service.starts(3, MOSS, 1, secs(11)).await;
+        assert_eq!(ended(refused).await, Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answer_that_says_none_remain_ends_the_refusals_in_a_row() {
+        let service = Service::start();
+        let headers = [&JSON[..], &[("X-RateLimit-Remaining", "0")]].concat();
+        service.fake.reply(path(MOSS, 1), 200, &headers, "{}");
+        service.refuse(MOSS, 503, &[]);
+        let answered = service.ask(MOSS, Background);
+        service.sees(1, MOSS, 1).await;
+        service.starts(2, MOSS, 1, secs(2)).await;
+        assert_eq!(ended(answered).await, Ok(1));
+        service.refuse(FERN, 503, &[]);
+        let refused = service.queue(FERN, Background).await;
+        service.starts(3, FERN, 1, secs(4)).await;
+        service.starts(4, FERN, 1, secs(6)).await;
+        ended(refused).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -502,7 +543,7 @@ mod tests {
         service.reply(MOSS, 1, 429, "slow down");
         let refused = service.ask(MOSS, Interactive);
         service.sees(1, MOSS, 1).await;
-        // A fifth would start after 22 seconds.
+        // A fifth would start after 30 seconds.
         for (nth, at) in [(2, 2), (3, 6), (4, 14)] {
             service.starts(nth, MOSS, 1, secs(at)).await;
         }
@@ -511,7 +552,7 @@ mod tests {
             failed.to_string(),
             "Tin Weather is busy (429): ask again later"
         );
-        assert_eq!(failed.retry_after(), Some(secs(8)));
+        assert_eq!(failed.retry_after(), Some(secs(16)));
         assert_eq!(service.fake.seen().len(), 4);
     }
 
@@ -553,6 +594,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn listener_gives_up_behind_a_request_that_takes_too_long() {
+        let service = Service::start();
+        let _held = service.fake.hold(&path(MOSS, 1));
+        let _slow = service.ask(MOSS, Background);
+        service.sees(1, MOSS, 1).await;
+        let waiting = service.queue(GLASS, Interactive).await;
+        // sleep: a paused clock moves only once every other task waits, here
+        // for the reply that is held.
+        tokio::time::sleep(secs(19)).await;
+        assert!(!waiting.is_finished());
+        // sleep: as above.
+        tokio::time::sleep(secs(6)).await;
+        assert!(waiting.is_finished());
+        let failed = ended(waiting).await.unwrap_err();
+        assert_eq!(failed.to_string(), "Tin Weather is busy: ask again later");
+        assert_eq!(service.fake.seen().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_listener_gives_up_behind_a_request_that_takes_too_long() {
+        let service = Service::start();
+        service.refuse(MOSS, 429, &[("Retry-After", "2")]);
+        let first = service.fake.hold(&path(MOSS, 1));
+        let refused = service.ask(MOSS, Interactive);
+        service.sees(1, MOSS, 1).await;
+        let next = service.queue(GLASS, Interactive).await;
+        let held = service.fake.hold(&path(GLASS, 1));
+        drop(first);
+        service.starts(2, GLASS, 1, secs(2)).await;
+        // sleep: a paused clock moves only once every other task waits, here
+        // for the reply that is held.
+        tokio::time::sleep(secs(24)).await;
+        assert!(refused.is_finished());
+        drop(held);
+        ended(next).await.unwrap();
+        let failed = ended(refused).await.unwrap_err();
+        assert_eq!(
+            failed.to_string(),
+            "Tin Weather is busy (429): ask again later"
+        );
+        assert_eq!(service.fake.seen().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_whose_turn_the_clock_jumps_past_gives_up() {
+        let service = Service::start();
+        service.refuse(MOSS, 503, &[("Retry-After", "15")]);
+        let refused = service.ask(MOSS, Interactive);
+        service.sees(1, MOSS, 1).await;
+        until("ended the request", || service.running() == 0).await;
+        assert_eq!(service.waiting(Interactive), 1);
+        tokio::time::advance(secs(25)).await;
+        ended(refused).await.unwrap_err();
+        assert_eq!(service.fake.seen().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn failure_of_the_service_is_tried_twice() {
         for status in [500, 502, 504] {
             let service = Service::start();
@@ -564,6 +662,14 @@ mod tests {
             assert_eq!(failed.to_string(), format!("Tin Weather failed ({status})"));
             assert_eq!(failed.retry_after(), Some(secs(4)));
             assert_eq!(service.fake.seen().len(), 2);
+
+            // After the rest it advises, if it does.
+            let service = Service::start();
+            service.refuse(MOSS, status, &[("Retry-After", "7")]);
+            let failing = service.ask(MOSS, Background);
+            service.sees(1, MOSS, 1).await;
+            service.starts(2, MOSS, 1, secs(7)).await;
+            assert_eq!(ended(failing).await, Ok(1));
         }
     }
 
@@ -582,12 +688,31 @@ mod tests {
         tokio::time::sleep(secs(31)).await;
         let failed = ended(slow).await.unwrap_err();
         assert_eq!(failed.to_string(), "Tin Weather did not answer in time");
+        // Longer after the second than after the first.
+        assert_eq!(failed.retry_after(), Some(secs(4)));
         assert_eq!(service.fake.seen().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reply_whose_body_runs_out_of_time_is_tried_twice() {
+        let service = Service::start();
+        let headers = [&JSON[..], &[("X-RateLimit-Remaining", "0")]].concat();
+        service.fake.reply(path(MOSS, 1), 200, &headers, "{}");
+        let _cut = service.fake.cut(&path(MOSS, 1));
+        let slow = service.ask(MOSS, Background);
+        // The rest that it starts shows that the head of the reply is in.
+        service.rests(secs(2)).await;
+        assert_eq!(service.running(), 1);
+        // sleep: a paused clock moves only once every other task waits, here
+        // for the body that does not come.
+        tokio::time::sleep(secs(31)).await;
+        service.starts(2, MOSS, 1, secs(32)).await;
+        assert_eq!(ended(slow).await, Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn request_that_the_service_will_not_take_is_sent_once() {
-        for status in [400, 401, 403, 422, 501] {
+        for status in [400, 401, 403, 408, 418, 422, 501] {
             let service = Service::start();
             service.reply(MOSS, 1, status, "no");
             let failed = ended(service.ask(MOSS, Background)).await.unwrap_err();
@@ -625,6 +750,16 @@ mod tests {
                 5,
             ),
             (&[("X-RateLimit-Remaining", "0")], 2),
+            (&[("X-RateLimit-Remaining", "00")], 2),
+            (
+                &[
+                    ("X-RateLimit-Remaining", "1"),
+                    ("X-RateLimit-Remaining", "0"),
+                ],
+                2,
+            ),
+            (&[("X-RateLimit-Remaining", "1, 0")], 2),
+            (&[("X-RateLimit-Remaining", "none")], 1),
             (&[("X-Discogs-Ratelimit-Remaining", "0")], 2),
             (
                 &[
@@ -635,14 +770,72 @@ mod tests {
             ),
             (&[("X-Discogs-Ratelimit-Remaining", "10")], 1),
         ] {
+            for status in [200, 404, 403] {
+                let service = Service::start();
+                let headers = [&JSON[..], headers].concat();
+                service.fake.reply(path(MOSS, 1), status, &headers, "{}");
+                let answered = ended(service.ask(MOSS, Interactive)).await;
+                assert_eq!(answered.is_ok(), status != 403);
+                let next = service.queue(GLASS, Interactive).await;
+                service.starts(2, GLASS, 1, secs(at)).await;
+                ended(next).await.unwrap();
+            }
+        }
+    }
+
+    /// A reply that says no requests remain for 90 seconds.
+    const SPENT: [(&str, &str); 3] = [
+        JSON[0],
+        ("X-RateLimit-Remaining", "0"),
+        ("X-RateLimit-Reset-In", "90"),
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn service_rests_once_it_takes_no_more_whatever_becomes_of_the_reply() {
+        let ends: [fn(&Service, Asking, SyncSender<()>); 2] = [
+            // The connection closes short of the body.
+            |_, _, cut| drop(cut),
+            // The caller goes away.
+            |_, asking, cut| {
+                asking.abort();
+                std::mem::forget(cut);
+            },
+        ];
+        for end in ends {
             let service = Service::start();
-            let headers = [&JSON[..], headers].concat();
-            service.fake.reply(path(MOSS, 1), 200, &headers, "{}");
-            assert_eq!(ended(service.ask(MOSS, Interactive)).await, Ok(1));
-            let next = service.queue(GLASS, Interactive).await;
-            service.starts(2, GLASS, 1, secs(at)).await;
+            service.fake.reply(path(MOSS, 1), 200, &SPENT, "{}");
+            let cut = service.fake.cut(&path(MOSS, 1));
+            let asking = service.ask(MOSS, Background);
+            // While the request still has its turn.
+            service.rests(secs(90)).await;
+            assert_eq!(service.running(), 1);
+            end(&service, asking, cut);
+            let next = until_refused(&service, service.queue(GLASS, Background)).await;
+            service.starts(2, GLASS, 1, secs(90)).await;
             ended(next).await.unwrap();
         }
+
+        // A body one byte too large.
+        let service = Service::start();
+        let over = "1".repeat(1025);
+        service.fake.reply(path(MOSS, 1), 200, &SPENT, over);
+        let failed = ended(service.ask(MOSS, Background)).await.unwrap_err();
+        assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
+        let next = service.queue(GLASS, Background).await;
+        service.starts(2, GLASS, 1, secs(90)).await;
+        ended(next).await.unwrap();
+
+        // A body that never comes, which does not shorten the rest.
+        let service = Service::start();
+        service.fake.reply(path(MOSS, 1), 200, &SPENT, "{}");
+        let _cut = service.fake.cut(&path(MOSS, 1));
+        let slow = service.ask(MOSS, Background);
+        service.rests(secs(90)).await;
+        // sleep: a paused clock moves only once every other task waits, here
+        // for the body.
+        tokio::time::sleep(secs(31)).await;
+        service.starts(2, MOSS, 1, secs(90)).await;
+        ended(slow).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -802,10 +995,11 @@ mod tests {
         let mut place = limiter.join(Interactive);
         let began = Instant::now();
         let turn = in_time(place.turn(None)).await.unwrap().unwrap();
-        turn.refused(Rest::Advised(secs(9)));
-        turn.refused(Rest::Advised(secs(2)));
-        turn.refused(Rest::BackOff);
-        turn.answered(Some(Rest::BackOff));
+        turn.refused(Some(secs(9)));
+        turn.refused(Some(secs(2)));
+        turn.refused(None);
+        turn.spent(Some(secs(3)));
+        turn.answered();
         assert_eq!(limiter.rests(), secs(9));
         drop(turn);
         in_time(place.turn(None)).await.unwrap();
@@ -820,11 +1014,11 @@ mod tests {
             let limiter = Limiter::new(Duration::ZERO, 1, &[], half);
             let mut place = limiter.join(Interactive);
             let turn = in_time(place.turn(None)).await.unwrap().unwrap();
-            turn.refused(Rest::Advised(secs(7)));
+            turn.refused(Some(secs(7)));
             let rest = limiter.rests();
             assert!((secs(7)..=secs(7) + half).contains(&rest), "{rest:?}");
             rests.insert(rest);
-            turn.refused(Rest::Advised(secs(300)));
+            turn.refused(Some(secs(300)));
             assert_eq!(limiter.rests(), secs(300));
         }
         assert!(rests.len() > 1);

@@ -308,9 +308,10 @@ pub trait CreditSource: fmt::Debug + Send + Sync {
 
     /// Asks for a release's credits, once the service's limits and the
     /// requests ahead of it allow. `None` is an answer: the service has no
-    /// such release. Nothing is sent again after a failure: that is the
-    /// caller's to decide, by [`Error::retry_after`]. An identifier in a
-    /// scheme it does not resolve is refused, and nothing is sent.
+    /// such release. The client may have asked a few times before it returns
+    /// an error. Nothing is sent again after that: it is the caller's to
+    /// decide, by [`Error::retry_after`]. An identifier in a scheme it does
+    /// not resolve is refused, and nothing is sent.
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,

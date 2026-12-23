@@ -56,6 +56,9 @@ struct State {
     once: HashMap<String, VecDeque<Recorded>>,
     /// Keys whose next reply waits for the other end to be dropped.
     held: HashMap<String, Receiver<()>>,
+    /// Keys whose next reply never has its body, and ends when the other end
+    /// is dropped.
+    cut: HashMap<String, Receiver<()>>,
     seen: Vec<Seen>,
 }
 
@@ -128,6 +131,14 @@ impl Fake {
         release
     }
 
+    /// Sends the next reply to what goes by `key` without its body. The
+    /// connection ends once what this returns is dropped.
+    pub fn cut(&self, key: &str) -> SyncSender<()> {
+        let (release, cut) = sync_channel(0);
+        self.state().cut.insert(key.to_owned(), cut);
+        release
+    }
+
     /// Every request answered so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         self.state().seen.clone()
@@ -169,7 +180,7 @@ fn answer(stream: TcpStream, root: &str, keys: fn(&str) -> Vec<String>, state: &
         }
     }
     let keys = path.strip_prefix(root).map(keys).unwrap_or_default();
-    let (reply, held) = {
+    let (reply, held, cut) = {
         let mut state = state.lock().unwrap();
         state.seen.push(seen);
         let once = keys
@@ -177,7 +188,8 @@ fn answer(stream: TcpStream, root: &str, keys: fn(&str) -> Vec<String>, state: &
             .find_map(|key| state.once.get_mut(key)?.pop_front());
         let reply = once.or_else(|| keys.iter().find_map(|key| state.replies.get(key)).cloned());
         let held = keys.iter().find_map(|key| state.held.remove(key));
-        (reply, held)
+        let cut = keys.iter().find_map(|key| state.cut.remove(key));
+        (reply, held, cut)
     };
     if let Some(held) = held {
         let _ = held.recv();
@@ -197,6 +209,10 @@ fn answer(stream: TcpStream, root: &str, keys: fn(&str) -> Vec<String>, state: &
         "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
+    if let Some(cut) = cut {
+        let _ = cut.recv();
+        return;
+    }
     let _ = stream.write_all(&body);
 }
 

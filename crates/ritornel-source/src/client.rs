@@ -5,15 +5,18 @@
 
 mod limiter;
 
+use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flate2::read::MultiGzDecoder;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, DATE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, DATE, HeaderMap,
+    HeaderName, HeaderValue, RETRY_AFTER,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use self::limiter::{Limiter, Place, Rest};
+use self::limiter::{Limiter, Place, Turn};
 use crate::{Description, Error, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
@@ -46,13 +49,14 @@ const REMAINING: [&str; 2] = ["x-ratelimit-remaining", "x-discogs-ratelimit-rema
 /// Why a request has no reply.
 enum Failure {
     /// Sending it again would change nothing.
-    Lasting(Error),
+    Final(Error),
     /// It may have one later.
-    Passing {
+    Retryable {
         message: String,
         /// How often it is worth sending in all.
         attempts: usize,
-        rest: Rest,
+        /// How long the service asks to be left alone first, if it says.
+        advice: Option<Duration>,
     },
 }
 
@@ -121,6 +125,7 @@ impl Client {
         } = *description;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         if let Some(authorization) = authorization {
             let mut value = HeaderValue::from_str(authorization)
                 .map_err(|_| Error::source(format!("{name}'s credential cannot be sent")))?;
@@ -184,18 +189,18 @@ impl Client {
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
             // every later request back before the turn is given up.
-            match self.fetch(path, max_bytes).await {
-                Ok((reply, rest)) => {
-                    turn.answered(rest);
+            match self.fetch(&turn, path, max_bytes).await {
+                Ok(reply) => {
+                    turn.answered();
                     return Ok(reply);
                 }
-                Err(Failure::Lasting(error)) => return Err(error),
-                Err(Failure::Passing {
+                Err(Failure::Final(error)) => return Err(error),
+                Err(Failure::Retryable {
                     message,
                     attempts,
-                    rest,
+                    advice,
                 }) => {
-                    turn.refused(rest);
+                    turn.refused(advice);
                     why = message;
                     if sent >= attempts {
                         break;
@@ -206,52 +211,56 @@ impl Client {
         Err(Error::busy(why, Some(self.limiter.rests())))
     }
 
-    /// Sends one request. A reply comes with the rest that the service needs
-    /// if this was the last that it takes for now.
-    async fn fetch(&self, path: &str, max_bytes: usize) -> Result<(Reply, Option<Rest>), Failure> {
+    /// Sends one request on this turn.
+    async fn fetch(
+        &self,
+        turn: &Turn<'_, '_>,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Reply, Failure> {
         let url = format!("{}{path}", self.base_url);
         let no_reply = |error: &reqwest::Error, otherwise: &str| {
             if !error.is_timeout() {
-                return Failure::Lasting(self.failed(otherwise));
+                return Failure::Final(self.failed(otherwise));
             }
-            Failure::Passing {
+            Failure::Retryable {
                 message: format!("{} did not answer in time", self.name),
                 attempts: FAILED_ATTEMPTS,
-                rest: Rest::BackOff,
+                advice: None,
             }
         };
         let sent = self.http.get(url).send().await;
         let mut response = sent.map_err(|error| no_reply(&error, "could not be reached"))?;
         let status = response.status().as_u16();
         let headers = response.headers();
-        let rest = advice(headers).map_or(Rest::BackOff, Rest::Advised);
+        let advice = advice(headers);
+        // Before the body is read: that may fail, or never end.
+        if none_remain(headers) {
+            turn.spent(advice);
+        }
         match status {
             200 | 404 => {}
             503 | 429 => {
                 let limit = limit(headers);
-                return Err(Failure::Passing {
+                return Err(Failure::Retryable {
                     message: format!("{} is busy ({status}{limit}): ask again later", self.name),
                     attempts: BUSY_ATTEMPTS,
-                    rest,
+                    advice,
                 });
             }
             500 | 502 | 504 => {
-                return Err(Failure::Passing {
+                return Err(Failure::Retryable {
                     message: format!("{} failed ({status})", self.name),
                     attempts: FAILED_ATTEMPTS,
-                    rest,
+                    advice,
                 });
             }
             400..=499 => {
                 let what = format!("will not take this request ({status})");
-                return Err(Failure::Lasting(self.failed(&what)));
+                return Err(Failure::Final(self.failed(&what)));
             }
-            _ => return Err(Failure::Lasting(self.failed(&format!("failed ({status})")))),
+            _ => return Err(Failure::Final(self.failed(&format!("failed ({status})")))),
         }
-        let spent = REMAINING
-            .iter()
-            .any(|name| headers.get(*name).is_some_and(|value| value == "0"));
-        let rest = spent.then_some(rest);
         // Only JSON is a reply: a page from something between here and the
         // service is a failure.
         let json = headers
@@ -259,12 +268,12 @@ impl Client {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json"));
         let name = self.name;
-        let unusable =
-            |what: &str| Failure::Lasting(Error::source(format!("{name}'s reply {what}")));
+        let unusable = |what: &str| Failure::Final(Error::source(format!("{name}'s reply {what}")));
         if !json {
             return Err(unusable(&format!("({status}) was not JSON")));
         }
-        // Each chunk is as it was before the service compressed it.
+        let gzip = headers.get(CONTENT_ENCODING);
+        let gzip = gzip.is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -276,8 +285,21 @@ impl Client {
             }
             bytes.extend_from_slice(&chunk);
         }
+        if gzip {
+            // One byte more than allowed is enough to tell.
+            let most = (max_bytes as u64).saturating_add(1);
+            let mut plain = Vec::new();
+            MultiGzDecoder::new(bytes.as_slice())
+                .take(most)
+                .read_to_end(&mut plain)
+                .map_err(|_| unusable("could not be decompressed"))?;
+            if plain.len() > max_bytes {
+                return Err(unusable("was too large"));
+            }
+            bytes = plain;
+        }
         let body = String::from_utf8(bytes).map_err(|_| unusable("was not UTF-8"))?;
-        Ok((Reply { status, body }, rest))
+        Ok(Reply { status, body })
     }
 }
 
@@ -290,15 +312,16 @@ pub struct Lookup<'a> {
 
 impl Lookup<'_> {
     /// Sends one request on this lookup's next turn and returns the reply:
-    /// JSON, with status 200 or 404, of `max_bytes` at most once it is
-    /// decompressed.
+    /// JSON, with status 200 or 404, of `max_bytes` at most, as it is sent
+    /// and once it is decompressed.
     ///
     /// A service that is busy (429 or 503) holds every later request back for
     /// as long as it asks, or longer each time if it does not say, and never
     /// for more than five minutes. The request is then sent again, 5 times in
-    /// all at most, and a listener's only while it can start within 20
-    /// seconds. One that the service fails to answer (500, 502, 504 or no
-    /// reply in time) is sent twice. Anything else is a failure at once.
+    /// all at most. One that the service fails to answer (500, 502, 504 or no
+    /// reply in time) is sent twice, after a rest of the same kind. Anything
+    /// else is a failure at once. A listener's request never starts later
+    /// than 20 seconds after it was asked for, whatever it waited for.
     pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
         let Self { client, place } = self;
         let mut stopped = client.stopped.subscribe();
@@ -342,7 +365,7 @@ fn loopback(url: &str) -> Result<String, Error> {
 /// MusicBrainz has beside it, the seconds until its limit resets or the time
 /// when it does. A time is read against the reply's own `Date`, or this
 /// machine's clock when it has none that can be read. No time at all is no
-/// advice.
+/// advice, so a `Retry-After` of 0 leaves it to the headers after it.
 fn advice(headers: &HeaderMap) -> Option<Duration> {
     let text = |name: HeaderName| headers.get(name)?.to_str().ok();
     let number = |text: &str| text.parse::<u64>().ok().map(Duration::from_secs);
@@ -362,6 +385,15 @@ fn advice(headers: &HeaderMap) -> Option<Duration> {
     ];
     let mut waits = in_reply.into_iter().flatten();
     waits.find(|wait| !wait.is_zero())
+}
+
+/// Whether a reply says that the service takes no more requests for now.
+fn none_remain(headers: &HeaderMap) -> bool {
+    let values = REMAINING.iter().flat_map(|name| headers.get_all(*name));
+    values
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|left| left.trim().parse() == Ok(0_u64))
 }
 
 /// Whose limit was reached, in words of our own, where MusicBrainz names one
@@ -498,10 +530,16 @@ mod tests {
                 Some("search"),
                 "Tin Weather is busy (503, too many searches): ask again later",
             ),
-            // Nothing that the reply says is repeated.
+            // Nothing that the reply says is repeated, or taken for one that
+            // it is only like.
             (
                 503,
                 Some("SENTINEL"),
+                "Tin Weather is busy (503): ask again later",
+            ),
+            (
+                503,
+                Some("global-search"),
                 "Tin Weather is busy (503): ask again later",
             ),
         ] {
@@ -537,6 +575,36 @@ mod tests {
         assert_eq!(fake.seen()[0].accept_encoding, "gzip");
         let failed = get(&client, "over").await.unwrap_err();
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
+    }
+
+    #[tokio::test]
+    async fn compressed_reply_is_read_to_its_end() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Content-Encoding", "gzip"),
+        ];
+        // `printf 1 | gzip -9n`, a second member of its own.
+        let one = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x33, 0x04, 0x00, 0xb7,
+            0xef, 0xdc, 0x83, 0x01, 0x00, 0x00, 0x00,
+        ][..];
+        fake.reply("two".to_owned(), 200, &headers, [one, one].concat());
+        assert_eq!(get(&client, "two").await.unwrap().body, "11");
+        for (path, body, why) in [
+            ("over", [MOST, one].concat(), "was too large"),
+            (
+                "more",
+                [one, b"SENTINEL"].concat(),
+                "could not be decompressed",
+            ),
+            ("less", one[..20].to_vec(), "could not be decompressed"),
+        ] {
+            fake.reply(path.to_owned(), 200, &headers, body);
+            let failed = get(&client, path).await.unwrap_err();
+            assert_eq!(failed.to_string(), format!("Tin Weather's reply {why}"));
+        }
     }
 
     #[test]

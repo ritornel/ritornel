@@ -271,7 +271,8 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
     /// Asks a question and returns the reply, once the catalogue's limits
     /// and the requests ahead of it allow. A failure is an error of the
     /// source: the catalogue could not be reached, was busy, or refused.
-    /// Nothing is sent again after one: that is the caller's to decide, by
+    /// The client may have asked a few times by then. Nothing is sent again
+    /// after the error: that is the caller's to decide, by
     /// [`Error::retry_after`].
     fn ask<'a>(
         &'a self,
