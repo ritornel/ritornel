@@ -100,6 +100,9 @@ forbid("ritornel-engine", "ritornel-lastfm", "scrobl")
 only("ritornel-musicbrainz", "ritornel-source")
 forbid("ritornel-musicbrainz", "rusqlite")
 forbid("ritornel-engine", "ritornel-musicbrainz", "reqwest")
+only("ritornel-discogs", "ritornel-source")
+forbid("ritornel-discogs", "rusqlite")
+forbid("ritornel-engine", "ritornel-discogs")
 
 # A device family builds on these traits and on nothing of the core's, and
 # the core builds on no family but the folder, which it holds itself.

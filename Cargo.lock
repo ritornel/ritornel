@@ -2495,6 +2495,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-discogs"
+version = "0.3.0"
+dependencies = [
+ "regex-lite",
+ "ritornel-source",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ritornel-domain"
 version = "0.3.0"
 dependencies = [

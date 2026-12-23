@@ -1,0 +1,236 @@
+//! Reads which lines of a track list a credit is for, from text such as
+//! `A1 to A4, B2`.
+
+/// The positions of a track list's lines, as [`plain`] makes them.
+pub(crate) struct Positions(Vec<String>);
+
+impl Positions {
+    pub(crate) fn new<'a>(positions: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(positions.into_iter().map(plain).collect())
+    }
+
+    /// The places of the lines that `text` names, in order and from 0. What
+    /// cannot be read in it is left out, and may be all of it.
+    pub(crate) fn read(&self, text: &str) -> Vec<usize> {
+        let mut places: Vec<usize> = text
+            .split(',')
+            .flat_map(|element| self.element(element.trim()))
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        places
+    }
+
+    /// One position or range.
+    fn element(&self, element: &str) -> Vec<usize> {
+        if let Some(line) = element.strip_prefix('#') {
+            return self.numbered(line).into_iter().collect();
+        }
+        let words: Vec<&str> = element.split_whitespace().collect();
+        let mut ends = words.split(|word| word.eq_ignore_ascii_case("to"));
+        match (ends.next(), ends.next(), ends.next()) {
+            (Some(only), None, _) => {
+                let only = plain(&only.concat());
+                let named = self.named(&only);
+                if named.is_empty() {
+                    self.hyphenated(&only)
+                } else {
+                    named
+                }
+            }
+            (Some(first), Some(last), None) => self
+                .between(&plain(&first.concat()), &plain(&last.concat()))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `#3` is the third line, whatever its position.
+    fn numbered(&self, line: &str) -> Option<usize> {
+        let digits = !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit());
+        let place = line.parse::<usize>().ok()?.checked_sub(1)?;
+        (digits && place < self.0.len()).then_some(place)
+    }
+
+    /// A range written `A1-A4`, at the first hyphen with a line either side.
+    fn hyphenated(&self, range: &str) -> Vec<usize> {
+        range
+            .match_indices('-')
+            .find_map(|(at, _)| self.between(range.get(..at)?, range.get(at + 1..)?))
+            .unwrap_or_default()
+    }
+
+    /// Every line from the first that either end names to the last, if both
+    /// name one.
+    fn between(&self, first: &str, last: &str) -> Option<Vec<usize>> {
+        let (first, last) = (self.named(first), self.named(last));
+        if first.is_empty() || last.is_empty() {
+            return None;
+        }
+        let ends = first.iter().chain(&last);
+        let (from, to) = (ends.clone().min()?, ends.max()?);
+        Some((*from..=*to).collect())
+    }
+
+    /// The lines with this position; or else, for a side such as `A`, those
+    /// on it; or else, for a track such as `14`, its parts, such as `14a`
+    /// and `14-1`.
+    fn named(&self, position: &str) -> Vec<usize> {
+        if position.is_empty() {
+            return Vec::new();
+        }
+        let having = |has: &dyn Fn(&str) -> bool| -> Vec<usize> {
+            let lines = self.0.iter().enumerate().filter(|(_, line)| has(line));
+            lines.map(|(place, _)| place).collect()
+        };
+        let exact = having(&|line| line == position);
+        if !exact.is_empty() {
+            return exact;
+        }
+        let side = position.strip_prefix("side").unwrap_or(position);
+        if let [letter] = side.as_bytes()
+            && letter.is_ascii_alphabetic()
+        {
+            let on_side = having(&|line| {
+                let number = line.strip_prefix(side);
+                number.is_some_and(|number| number.starts_with(char::is_numeric))
+            });
+            if !on_side.is_empty() {
+                return on_side;
+            }
+        }
+        if !position.ends_with(char::is_numeric) {
+            return Vec::new();
+        }
+        having(&|line| {
+            let part = line.strip_prefix(position);
+            part.is_some_and(|part| part.starts_with(|c: char| c == '-' || c.is_alphabetic()))
+        })
+    }
+}
+
+/// A position in one spelling: lower case with no spaces, `1.12` as `1-12`,
+/// and `1-03` as `1-3`.
+fn plain(position: &str) -> String {
+    let text: Vec<char> = position
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let digit = |at: Option<usize>| {
+        let c = at.and_then(|at| text.get(at));
+        c.is_some_and(|c| c.is_ascii_digit())
+    };
+    let mut plain = String::new();
+    for (at, c) in text.iter().enumerate() {
+        let (before, after) = (digit(at.checked_sub(1)), digit(Some(at + 1)));
+        if matches!(c, '.' | '-') && before && after {
+            plain.push('-');
+        } else if *c == '0' && after && !plain.ends_with(|c: char| c.is_ascii_digit()) {
+            // A leading zero.
+        } else {
+            plain.push(*c);
+        }
+    }
+    plain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks what each text names, by place, among lines at these
+    /// positions.
+    fn names(positions: &[&str], expected: &[(&str, &[usize])]) {
+        let positions = Positions::new(positions.iter().copied());
+        for (text, places) in expected {
+            assert_eq!(positions.read(text), *places, "{text}");
+        }
+    }
+
+    #[test]
+    fn tracks_and_ranges_on_sides() {
+        names(
+            &["A1", "A2", "A3", "B1", "B2"],
+            &[
+                ("A1", &[0]),
+                ("a 1", &[0]),
+                ("A1, B2", &[0, 4]),
+                ("A2 to B1", &[1, 2, 3]),
+                ("A2 TO B1", &[1, 2, 3]),
+                ("B1 to A2", &[1, 2, 3]),
+                ("A1-A3", &[0, 1, 2]),
+                ("A1 - A3", &[0, 1, 2]),
+                ("A1 to A2, B2, A1", &[0, 1, 4]),
+                ("A", &[0, 1, 2]),
+                ("Side B", &[3, 4]),
+                ("A to B", &[0, 1, 2, 3, 4]),
+            ],
+        );
+    }
+
+    #[test]
+    fn tracks_and_ranges_on_discs() {
+        names(
+            &["1-1", "1-2", "1-10", "2-1", "2.02", "2-3"],
+            &[
+                ("2-3", &[5]),
+                ("1.02", &[1]),
+                ("2-02", &[4]),
+                ("1-2 to 2-1", &[1, 2, 3]),
+                ("1-1-1-10", &[0, 1, 2]),
+                ("1", &[0, 1, 2]),
+                ("2", &[3, 4, 5]),
+            ],
+        );
+        // A hyphen may join two tracks, or a disc and a track.
+        names(&["1", "2", "3", "4"], &[("1-3", &[0, 1, 2]), ("01", &[0])]);
+        names(&["CD1-1", "CD1-2"], &[("CD1-1 to CD1-2", &[0, 1])]);
+    }
+
+    #[test]
+    fn track_names_its_parts() {
+        names(
+            &["13", "14a", "14b", "140", "15-1", "15-2"],
+            &[
+                ("14", &[1, 2]),
+                ("14b", &[2]),
+                ("15", &[4, 5]),
+                ("13 to 14", &[0, 1, 2]),
+            ],
+        );
+    }
+
+    #[test]
+    fn line_goes_by_its_number() {
+        names(
+            &["", "A1", "A2"],
+            &[
+                ("#1", &[0]),
+                ("#3, A1", &[1, 2]),
+                ("#0", &[]),
+                ("#4", &[]),
+                ("#", &[]),
+                ("#+1", &[]),
+            ],
+        );
+    }
+
+    #[test]
+    fn unreadable_text_names_nothing() {
+        names(
+            &["", "A1", "A2", "A3"],
+            &[
+                ("C1", &[]),
+                ("A1 to", &[]),
+                ("A1 to C9", &[]),
+                ("A1 to A2 to A3", &[]),
+                ("see the notes", &[]),
+                (" , ", &[]),
+                ("-", &[]),
+                // What can be read beside it is kept.
+                ("C1, A2", &[2]),
+            ],
+        );
+    }
+}

@@ -1,0 +1,59 @@
+//! A fake Discogs on a loopback socket, for tests: recorded replies about
+//! releases and masters' editions, and what it was asked. What it has no
+//! reply for is not found.
+
+use std::sync::mpsc::SyncSender;
+
+use ritornel_source::fake::Fake;
+pub use ritornel_source::fake::Seen;
+
+/// A fake Discogs. Its thread serves until the test process ends.
+#[derive(Debug)]
+pub struct FakeDiscogs(Fake);
+
+const JSON: [(&str, &str); 1] = [("Content-Type", "application/json")];
+
+fn versions(master: u64, page: usize) -> String {
+    format!("masters/{master}/versions?page={page}&per_page=100")
+}
+
+impl FakeDiscogs {
+    /// Starts serving, with no replies yet.
+    pub fn start() -> Self {
+        Self(Fake::start("/", |path| vec![path.to_owned()]))
+    }
+
+    /// The root to point a client at.
+    pub fn base_url(&self) -> String {
+        self.0.base_url()
+    }
+
+    /// Answers a request for a release with this body from now on.
+    pub fn release(&self, id: u64, body: &str) {
+        self.0.reply(format!("releases/{id}"), 200, &JSON, body);
+    }
+
+    /// Answers a request for a page of a master's editions with this body
+    /// from now on.
+    pub fn versions(&self, master: u64, page: usize, body: &str) {
+        self.0.reply(versions(master, page), 200, &JSON, body);
+    }
+
+    /// Answers a request for a release with this status and these headers
+    /// from now on.
+    pub fn refuse(&self, id: u64, status: u16, headers: &[(&str, &str)]) {
+        let key = format!("releases/{id}");
+        self.0.reply(key, status, headers, r#"{"message":"No."}"#);
+    }
+
+    /// Holds the next reply about a release back until what this returns is
+    /// dropped. The request is seen all the same.
+    pub fn hold(&self, id: u64) -> SyncSender<()> {
+        self.0.hold(&format!("releases/{id}"))
+    }
+
+    /// Every request answered so far, in order.
+    pub fn seen(&self) -> Vec<Seen> {
+        self.0.seen()
+    }
+}
