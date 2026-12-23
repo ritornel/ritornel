@@ -17,10 +17,10 @@ It checks that the binary:
 
 - holds no `RITORNEL_TEST_` variable name, so no test hook or fail point is
   in it;
-- refuses `invent` and `serve --invent-churn` as unknown arguments, and
-  writes nothing to the data directory it was given;
+- refuses `invent`, `identify` and `serve --invent-churn` as unknown
+  arguments, and writes nothing to the data directory it was given;
 - lists `--no-volumes`, `--no-media-session` and `--no-watch` in its help, and not
-  `invent`;
+  `invent` or `identify`;
 - starts with all three switches on a new data directory, says it is ready,
   answers `GET /v1/descriptor` at the address `server.json` names while its
   standard input is still open, and stops cleanly once it closes, as
@@ -200,6 +200,7 @@ def check_refused(server: Path, scratch: Path) -> None:
             ["invent", "--data-dir", str(data_dir), "--root", str(scratch / "root")]
             + ["--albums", "1"],
         ),
+        ("identify", ["identify", "--data-dir", str(data_dir)]),
         ("serve --invent-churn", ["serve", "--data-dir", str(data_dir), "--invent-churn", "1"]),
     ):
         done = run(server, *args)
@@ -219,8 +220,9 @@ def check_help(server: Path) -> None:
     for option in ("--no-volumes", "--no-media-session", "--no-watch"):
         if option not in done.stdout:
             fail(f"--help does not list {option}")
-    if "invent" in done.stdout:
-        fail("--help mentions invent")
+    for command in ("invent", "identify"):
+        if command in done.stdout:
+            fail(f"--help mentions {command}")
 
 
 def check_serves(server: Path, scratch: Path) -> None:

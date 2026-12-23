@@ -678,7 +678,7 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ritornel_contract::{CommandId, ProposalId};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -695,8 +695,9 @@ mod tests {
     use crate::testing::{Scratch, SetClock};
 
     /// The engine's invented disc: three tracks of 75, 120 and 90 sectors.
-    const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
-    const REPLY: &str = include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
+    pub(crate) const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
+    pub(crate) const REPLY: &str =
+        include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
 
     /// What the catalogues of these tests say they are.
     const RECORDED: Description = Description {
@@ -710,7 +711,7 @@ mod tests {
     /// A catalogue of recorded replies: what it was asked, and whether it
     /// fails.
     #[derive(Debug, Default)]
-    struct Recorded {
+    pub(crate) struct Recorded {
         replies: Mutex<HashMap<String, (u16, String)>>,
         asked: Mutex<Vec<String>>,
         failing: Mutex<bool>,
@@ -891,7 +892,7 @@ mod tests {
 
     /// A hub with a library of one folder: the invented disc and its log,
     /// scanned. The catalogue is recorded, so nothing is sent anywhere.
-    fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
+    pub(crate) fn hub(catalogue: Option<Arc<Recorded>>) -> (Arc<Core>, Scratch, Arc<Session>) {
         hub_with_clock(
             catalogue.map(|catalogue| catalogue as Arc<dyn Catalogue>),
             Arc::new(SystemClock),

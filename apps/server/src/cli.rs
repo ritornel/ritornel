@@ -153,6 +153,20 @@ Exit codes:
   3    The data directory is in use by another server
 ";
 
+/// The end of the help in a build with the `identify` command, which no
+/// shipped one is.
+#[cfg(all(feature = "invent", feature = "musicbrainz"))]
+const DEVELOPER_USAGE: &str = "
+For developers, and in no shipped build:
+  ritornel-server identify --data-dir <dir>
+                     Try to identify every release of the library there at
+                     MusicBrainz, and print what came of each as a line of
+                     JSON. It exists so that a test run can score
+                     identification before a server stores what it finds or
+                     does it in the background. It changes nothing in the
+                     library, and runs while no server does
+";
+
 /// The command line, as clap reads it.
 #[derive(Debug, PartialEq, Parser)]
 #[command(name = "ritornel-server", version = env!("RITORNEL_VERSION_DISPLAY"), propagate_version = true)]
@@ -176,6 +190,11 @@ enum Command {
     #[cfg(feature = "invent")]
     #[command(hide = true)]
     Invent(crate::invent::InventArgs),
+    /// Developer-only: says what identifying each release finds. See
+    /// `crate::identify`.
+    #[cfg(all(feature = "invent", feature = "musicbrainz"))]
+    #[command(hide = true)]
+    Identify(crate::identify::IdentifyArgs),
 }
 
 #[derive(Debug, PartialEq, Subcommand)]
@@ -336,9 +355,17 @@ fn try_run(
         Ok(Cli {
             command: Command::Invent(args),
         }) => crate::invent::run(&args, env, out),
+        #[cfg(all(feature = "invent", feature = "musicbrainz"))]
+        Ok(Cli {
+            command: Command::Identify(args),
+        }) => crate::identify::run(&args, env, out),
         // Help wins wherever it is, and it is the same help.
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
-            out.write_all(USAGE.as_bytes()).map_err(Error::Output)
+            out.write_all(USAGE.as_bytes()).map_err(Error::Output)?;
+            #[cfg(all(feature = "invent", feature = "musicbrainz"))]
+            out.write_all(DEVELOPER_USAGE.as_bytes())
+                .map_err(Error::Output)?;
+            Ok(())
         }
         Err(error) if error.kind() == ErrorKind::DisplayVersion => writeln!(
             out,
