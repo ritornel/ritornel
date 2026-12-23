@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use ritornel_domain::layout;
-use serde::Serialize;
 
 /// Samples in one sector, each a left and a right value of 16 bits.
 pub const SECTOR_SAMPLES: usize = 588;
@@ -18,8 +17,7 @@ pub const LEAD_IN: u32 = 150;
 const SESSION_GAP: u32 = 11_400;
 
 /// One entry of the table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub number: u8,
     /// Its first sector, counted from the end of the lead-in.
@@ -27,12 +25,10 @@ pub struct Entry {
     pub data: bool,
     /// The treble was boosted in mastering, and a player is asked to cut it.
     pub pre_emphasis: bool,
-    pub copy_permitted: bool,
 }
 
 /// What a disc says it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscToc {
     /// Every track, data tracks too, in order.
     pub entries: Vec<Entry>,
@@ -43,7 +39,7 @@ pub struct DiscToc {
 }
 
 /// The three numbers AccurateRip files a disc under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccurateRipId {
     pub tracks: u8,
     pub id1: u32,
@@ -81,7 +77,6 @@ impl DiscToc {
                         start: at.checked_sub(LEAD_IN)?,
                         data: flags & 0b0100 != 0,
                         pre_emphasis: flags & 0b0101 == 0b0001,
-                        copy_permitted: flags & 0b0010 != 0,
                     },
                 )),
                 0xA2 => {
@@ -230,7 +225,6 @@ mod tests {
             start,
             data,
             pre_emphasis: false,
-            copy_permitted: false,
         }
     }
 
@@ -260,7 +254,7 @@ mod tests {
             [0, 22_510, 56_400]
         );
         assert!(toc.entries[0].pre_emphasis);
-        assert!(toc.entries[1].copy_permitted && !toc.entries[1].pre_emphasis);
+        assert!(!toc.entries[1].pre_emphasis);
         assert!(toc.entries[2].data && !toc.entries[2].pre_emphasis);
         // The audio ends where the first session does.
         assert_eq!(toc.audio().last().unwrap().1, 45_000);

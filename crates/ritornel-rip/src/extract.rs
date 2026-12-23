@@ -19,8 +19,6 @@ use std::fmt;
 use std::io;
 use std::ops::Range;
 
-use serde::Serialize;
-
 use crate::accuraterip::{self, Match, Place, Pressing, Sums};
 use crate::ctdb::{self, Checking, Checks};
 use crate::drive::{Block, C2_BYTES, Drive, Extras, Fault, Sector};
@@ -79,8 +77,7 @@ pub struct Known {
 }
 
 /// Where one sector stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Unread,
     /// Read once.
@@ -98,8 +95,7 @@ pub enum State {
 }
 
 /// What is being done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Reading,
     ReadingAgain,
@@ -124,8 +120,7 @@ pub trait Watch {
 }
 
 /// What vouches for a track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Proof {
     pub accurate_rip: Option<Match>,
     /// How many rips in CTDB have the same checksum.
@@ -138,8 +133,7 @@ impl Proof {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Track {
     pub entry: Entry,
     /// The sector after its last.
@@ -1195,6 +1189,7 @@ impl Ripper<'_> {
             None
         };
         let mut tracks = Vec::new();
+        let mut before = 0;
         for (track, (entry, end)) in self.audio.clone().into_iter().enumerate() {
             let samples = self.samples_of(track);
             let (sums, _) = self.sum(track, 0)?;
@@ -1232,11 +1227,13 @@ impl Ripper<'_> {
                     .kept
                     .notes
                     .gap(entry.number)
-                    .filter(|gap| *gap < entry.start),
+                    // Not before the track that it is at the end of.
+                    .filter(|gap| (before..entry.start).contains(gap)),
                 indexes: self.kept.notes.later_indexes(entry.number),
                 isrc: self.kept.notes.isrc(entry.number).map(str::to_owned),
                 pre_emphasis: entry.pre_emphasis || self.kept.notes.pre_emphasis(entry.number),
             });
+            before = entry.start;
         }
         let disc_crc = self.disc_crc()?;
         Ok(Rip {

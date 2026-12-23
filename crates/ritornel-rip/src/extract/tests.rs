@@ -14,7 +14,6 @@ fn toc() -> DiscToc {
         start: *start,
         data: false,
         pre_emphasis: false,
-        copy_permitted: false,
     };
     DiscToc::checked((1..).zip(&STARTS).map(entry).collect(), LEAD_OUT).unwrap()
 }

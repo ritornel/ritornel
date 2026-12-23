@@ -25,7 +25,7 @@ use crate::album::{Album, Credit};
 use crate::drive::Model;
 use crate::extract::{Rip, Track, bytes};
 use crate::lookup::Cover;
-use crate::toc::{SECTOR_SAMPLES, msf};
+use crate::toc::{Entry, SECTOR_SAMPLES, msf};
 
 /// Everything a rip's folder is made from.
 #[derive(Debug)]
@@ -37,6 +37,9 @@ pub struct About<'a> {
     pub when: &'a str,
 }
 
+/// The most sectors held in memory at once while files are encoded: ten
+/// minutes, or 100 MB, unless one track is longer.
+const AT_ONCE: u32 = 45_000;
 /// Writing an album takes seconds, so a folder in the making this old was left
 /// by a program that stopped.
 const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
@@ -128,9 +131,17 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
         wanted.push((name.clone(), track.entry.start, track.end, tags));
     }
     // Reading the spool is quick and encoding is not, so each file is encoded
-    // on a thread of its own, a few at a time.
+    // on a thread of its own, as many at a time as there is room for.
     let threads = std::thread::available_parallelism().map_or(2, usize::from);
-    for files in wanted.chunks(threads.clamp(1, 8)) {
+    let mut left = wanted.as_slice();
+    while !left.is_empty() {
+        let mut sectors = 0;
+        let fits = left.iter().take(threads.clamp(1, 8)).take_while(|file| {
+            sectors += file.2 - file.1;
+            sectors <= AT_ONCE
+        });
+        let (files, rest) = left.split_at(fits.count().max(1));
+        left = rest;
         let mut ready = Vec::new();
         for (name, start, end, tags) in files {
             let from = i64::from(*start) * SECTOR_SAMPLES as i64;
@@ -439,12 +450,14 @@ pub fn log(rip: &Rip, about: &About<'_>, names: &[String]) -> String {
     text.push_str("     Track |   Start  |  Length  | Start sector | End sector\n");
     text.push_str("    ---------------------------------------------------------\n");
     let audio = rip.toc.audio();
+    let next = |entry: &Entry| rip.toc.entries.iter().find(|e| e.start > entry.start);
     for entry in &rip.toc.entries {
-        let end = audio
-            .iter()
-            .find(|(audio, _)| audio.number == entry.number)
-            .map_or(rip.toc.lead_out, |(_, end)| *end);
+        let own = audio.iter().find(|(e, _)| e.number == entry.number);
         // A data track ends the disc, or runs to the next.
+        let end = match own {
+            Some((_, end)) => *end,
+            None => next(entry).map_or(rip.toc.lead_out, |next| next.start),
+        };
         let _ = writeln!(
             text,
             "       {:>2}  | {} | {} |    {:>6}    |   {:>6}{}",
@@ -635,7 +648,6 @@ mod tests {
             start,
             data: false,
             pre_emphasis: number == 2,
-            copy_permitted: false,
         };
         let toc = DiscToc::checked((1..).zip(starts).map(entry).collect(), 1200).unwrap();
         let audio = (0..1200 * SECTOR_SAMPLES as u32)
@@ -662,7 +674,6 @@ mod tests {
         let artist = Credit {
             text: "Orla Finch".to_owned(),
             sort: "Finch, Orla".to_owned(),
-            names: vec!["Orla Finch".to_owned()],
             ids: vec!["a1".to_owned()],
         };
         let song = |title: &str| Song {
@@ -748,6 +759,20 @@ mod tests {
                 assert_eq!(scanned(&rip, &names, "a.cue", text), (id, Method::Cue));
             }
         }
+    }
+
+    #[test]
+    fn log_ends_a_data_track_where_the_audio_starts() {
+        let (mut rip, model) = ripped([0, 300, 700]);
+        rip.toc.entries[0].data = true;
+        let about = About {
+            album: None,
+            cover: None,
+            drive: &model,
+            when: "",
+        };
+        let text = log(&rip, &about, &[]);
+        assert!(text.contains(" 299   (data)\n"), "{text}");
     }
 
     #[test]

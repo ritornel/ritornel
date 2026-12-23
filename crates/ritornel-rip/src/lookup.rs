@@ -6,8 +6,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use ritornel_musicbrainz::{MusicBrainz, USER_AGENT};
+use reqwest::redirect::Policy;
 use ritornel_source::Catalogue;
+use tokio::sync::OnceCell;
 
 use crate::accuraterip;
 use crate::album::{self, Album};
@@ -16,6 +17,11 @@ use crate::drive::Model;
 use crate::extract::Known;
 use crate::toc::DiscToc;
 
+const USER_AGENT: &str = concat!(
+    "Ritornel/",
+    env!("CARGO_PKG_VERSION"),
+    " ( https://ritornel.app )"
+);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 /// The most a reply may hold: a cover is the largest.
@@ -25,7 +31,10 @@ const DRIVE_OFFSETS: &str = "https://www.accuraterip.com/accuraterip/DriveOffset
 #[derive(Debug)]
 pub struct Lookup {
     client: reqwest::Client,
-    musicbrainz: MusicBrainz,
+    /// For the services that send no one on to another address.
+    direct: reqwest::Client,
+    /// AccurateRip's list of drives, once it has been had.
+    offsets: OnceCell<Vec<u8>>,
 }
 
 /// A lookup that got no answer, and what was asked.
@@ -49,43 +58,24 @@ pub struct Cover {
 
 impl Lookup {
     pub fn new() -> Result<Self, Failed> {
-        let failed = |error: String| Failed("the network", error);
-        Ok(Self {
-            client: reqwest::Client::builder()
+        let client = |redirects| {
+            reqwest::Client::builder()
                 .user_agent(USER_AGENT)
                 .timeout(TIMEOUT)
+                .redirect(redirects)
                 .build()
-                .map_err(|error| failed(error.to_string()))?,
-            musicbrainz: MusicBrainz::new(None).map_err(|error| failed(error.to_string()))?,
+                .map_err(|error| Failed("the network", error.to_string()))
+        };
+        Ok(Self {
+            client: client(Policy::default())?,
+            direct: client(Policy::none())?,
+            offsets: OnceCell::new(),
         })
     }
 
-    /// A reply's body and type. `None` if there is no such thing there.
+    /// What AccurateRip or CTDB answers.
     async fn get(&self, of: &'static str, url: &str) -> Result<Option<Cover>, Failed> {
-        patiently(async || self.get_once(of, url).await).await
-    }
-
-    async fn get_once(&self, of: &'static str, url: &str) -> Result<Option<Cover>, Failed> {
-        let failed = |error: reqwest::Error| Failed(of, error.without_url().to_string());
-        let mut reply = self.client.get(url).send().await.map_err(failed)?;
-        if reply.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        reply = reply.error_for_status().map_err(failed)?;
-        let mime = reply
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|mime| mime.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = reply.chunk().await.map_err(failed)? {
-            if bytes.len() + chunk.len() > MAX_BYTES {
-                return Err(Failed(of, "the reply is too large".to_owned()));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(Some(Cover { bytes, mime }))
+        patiently(async || get(&self.direct, of, url).await).await
     }
 
     /// What AccurateRip and CTDB hold of the disc. One that does not answer
@@ -121,13 +111,17 @@ impl Lookup {
     }
 
     /// The releases that hold the disc.
-    pub async fn albums(&self, toc: &DiscToc) -> Result<Vec<Album>, Failed> {
+    pub async fn albums(
+        &self,
+        catalogue: &dyn Catalogue,
+        toc: &DiscToc,
+    ) -> Result<Vec<Album>, Failed> {
         let Some(disc_id) = toc.musicbrainz() else {
             return Ok(Vec::new());
         };
-        let question = self.musicbrainz.disc(&disc_id);
+        let question = catalogue.disc(&disc_id);
         let reply = patiently(async || {
-            let reply = self.musicbrainz.ask(&question).await;
+            let reply = catalogue.ask(&question).await;
             reply.map_err(|error| Failed("MusicBrainz", error.to_string()))
         })
         .await?;
@@ -145,7 +139,8 @@ impl Lookup {
             .map(|id| format!("release-group/{id}"));
         for of in [release, group].into_iter().flatten() {
             let url = format!("https://coverartarchive.org/{of}/front-1200");
-            if let Some(cover) = self.get("the Cover Art Archive", &url).await?
+            if let Some(cover) =
+                patiently(async || get(&self.client, "the Cover Art Archive", &url).await).await?
                 && cover.mime.starts_with("image/")
             {
                 return Ok(Some(cover));
@@ -157,10 +152,44 @@ impl Lookup {
     /// How many samples late a drive reads, from AccurateRip's list. One off by
     /// more than its sums allow for is not believed.
     pub async fn offset(&self, model: &Model) -> Result<Option<i32>, Failed> {
-        let list = self.get("AccurateRip", DRIVE_OFFSETS).await?;
-        let offset = list.and_then(|list| find_offset(&list.bytes, model));
+        let list = self.offsets.get_or_try_init(async || {
+            let list = self.get("AccurateRip", DRIVE_OFFSETS).await?;
+            Ok(list.map_or_else(Vec::new, |list| list.bytes))
+        });
+        let offset = find_offset(list.await?, model);
         Ok(offset.filter(|offset| offset.unsigned_abs() as usize <= accuraterip::REACH))
     }
+}
+
+/// A reply's body and type. `None` if there is no such thing there.
+async fn get(
+    client: &reqwest::Client,
+    of: &'static str,
+    url: &str,
+) -> Result<Option<Cover>, Failed> {
+    let failed = |error: reqwest::Error| Failed(of, error.without_url().to_string());
+    let mut reply = client.get(url).send().await.map_err(failed)?;
+    if reply.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    reply = reply.error_for_status().map_err(failed)?;
+    if !reply.status().is_success() {
+        return Err(Failed(of, format!("it answered {}", reply.status())));
+    }
+    let mime = reply
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|mime| mime.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = reply.chunk().await.map_err(failed)? {
+        if bytes.len() + chunk.len() > MAX_BYTES {
+            return Err(Failed(of, "the reply is too large".to_owned()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(Cover { bytes, mime }))
 }
 
 /// Asks again, twice at most and after a pause, when there was no answer: a

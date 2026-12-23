@@ -95,7 +95,6 @@ pub fn table(sectors: &[u32]) -> Option<DiscToc> {
         start: *start,
         data: false,
         pre_emphasis: false,
-        copy_permitted: false,
     };
     DiscToc::checked((1..).zip(starts).map(entry).collect(), *lead_out)
 }

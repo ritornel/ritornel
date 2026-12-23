@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use ritornel_musicbrainz::MusicBrainz;
 use ritornel_rip::album::{self, Album};
 use ritornel_rip::drive::Drive;
 use ritornel_rip::extract::{self, Event, Options, Phase, Rip, State, Watch};
@@ -78,19 +79,24 @@ fn run(args: &Args) -> Result<bool, Failure> {
         .enable_all()
         .build()?;
     let lookup = Lookup::new()?;
+    let musicbrainz = MusicBrainz::new(None)?;
     let mut drive = open(args)?;
     let toc = drive.toc()?;
     let extras = drive.extras();
     let simulated = args.image.is_some();
 
     let ((known, failed), albums, listed) = runtime.block_on(async {
-        tokio::join!(lookup.known(&toc), lookup.albums(&toc), async {
-            match args.offset {
-                Some(offset) => Ok(Some(offset)),
-                None if simulated => Ok(Some(IMAGE_OFFSET)),
-                None => lookup.offset(drive.model()).await,
+        tokio::join!(
+            lookup.known(&toc),
+            lookup.albums(&musicbrainz, &toc),
+            async {
+                match args.offset {
+                    Some(offset) => Ok(Some(offset)),
+                    None if simulated => Ok(Some(IMAGE_OFFSET)),
+                    None => lookup.offset(drive.model()).await,
+                }
             }
-        })
+        )
     });
     for failure in &failed {
         println!("! {failure}");
@@ -165,7 +171,7 @@ fn run(args: &Args) -> Result<bool, Failure> {
     screen.draw();
     println!("\nRead in {}\n", clock(began.elapsed()));
 
-    if unnamed && let Ok(found) = runtime.block_on(lookup.albums(&toc)) {
+    if unnamed && let Ok(found) = runtime.block_on(lookup.albums(&musicbrainz, &toc)) {
         albums = found;
     }
     album::rank(&mut albums, rip.barcode.as_deref());

@@ -1,20 +1,17 @@
 //! Which album a disc is, from MusicBrainz's reply about its disc ID.
 
-use serde::Serialize;
 use serde_json::Value;
 
 /// Who something is credited to.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Credit {
     /// As it is printed, join phrases and all.
     pub text: String,
     pub sort: String,
-    pub names: Vec<String>,
     pub ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Song {
     pub title: String,
     pub artist: Credit,
@@ -23,8 +20,7 @@ pub struct Song {
 }
 
 /// One release that holds the disc.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Album {
     pub release_id: String,
     pub group_id: Option<String>,
@@ -85,6 +81,11 @@ fn text(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A MusicBrainz ID, which goes on into addresses and tags.
+fn id(value: &Value) -> Option<String> {
+    ritornel_domain::extract::mbid(value.get("id")?.as_str()?)
+}
+
 fn album(release: &Value, disc_id: &str, tracks: usize) -> Option<Album> {
     let media = release.get("media")?.as_array()?;
     let medium = media.iter().find(|medium| {
@@ -132,8 +133,8 @@ fn album(release: &Value, disc_id: &str, tracks: usize) -> Option<Album> {
             .filter_map(|kind| kind.as_str().map(str::to_owned)),
     );
     Some(Album {
-        release_id: text(release, "id")?,
-        group_id: group.and_then(|g| text(g, "id")),
+        release_id: id(release)?,
+        group_id: group.and_then(id),
         title: text(release, "title")?,
         artist,
         date: text(release, "date"),
@@ -172,7 +173,6 @@ fn credit(value: Option<&Value>) -> Credit {
         credit.text.push_str(join);
         credit.sort.push_str(&sort);
         credit.sort.push_str(join);
-        credit.names.push(name);
         credit.ids.extend(artist.and_then(|a| text(a, "id")));
     }
     credit
@@ -183,9 +183,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn release(id: &str, barcode: &str, date: &str, status: &str) -> Value {
+    fn mbid(number: u32) -> String {
+        format!("{number:08x}-0000-4000-8000-000000000000")
+    }
+
+    fn release(id: u32, barcode: &str, date: &str, status: &str) -> Value {
         json!({
-            "id": id, "title": "Paper Tides", "date": date, "status": status,
+            "id": mbid(id), "title": "Paper Tides", "date": date, "status": status,
             "barcode": barcode, "country": "XE",
             "artist-credit": [
                 {"name": "Orla Finch", "joinphrase": " & ",
@@ -193,7 +197,7 @@ mod tests {
                 {"name": "The Lanterns", "joinphrase": "",
                  "artist": {"id": "a2", "name": "The Lanterns", "sort-name": "Lanterns, The"}}
             ],
-            "release-group": {"id": "g1", "primary-type": "Album",
+            "release-group": {"id": mbid(9), "primary-type": "Album",
                 "secondary-types": ["Live"], "first-release-date": "1999-05-01"},
             "cover-art-archive": {"front": true},
             "media": [
@@ -207,7 +211,7 @@ mod tests {
 
     #[test]
     fn release_is_read_for_the_medium_the_disc_is() {
-        let reply = json!({"releases": [release("r", "1", "2001", "Official")]}).to_string();
+        let reply = json!({"releases": [release(1, "1", "2001", "Official")]}).to_string();
         let albums = read(&reply, "disc", 1);
         let album = &albums[0];
         assert_eq!((album.disc, album.discs), (2, 2));
@@ -218,21 +222,24 @@ mod tests {
         // A release that lists other tracks than the disc has says nothing.
         assert!(read(&reply, "disc", 2).is_empty());
         assert!(read(&reply, "unknown", 1).is_empty());
+        // An ID goes on into addresses, so it is one or it is nothing.
+        let reply = reply.replace(&mbid(1), "../1");
+        assert!(read(&reply, "disc", 1).is_empty());
     }
 
     #[test]
     fn disc_with_a_barcode_picks_its_own_edition() {
         let reply = json!({"releases": [
-            release("early", "111111111111", "1999", "Official"),
-            release("late", "222222222222", "2005", "Official"),
-            release("fake", "", "1990", "Bootleg"),
+            release(1, "111111111111", "1999", "Official"),
+            release(2, "222222222222", "2005", "Official"),
+            release(3, "", "1990", "Bootleg"),
         ]})
         .to_string();
         let mut albums = read(&reply, "disc", 1);
         rank(&mut albums, None);
-        assert_eq!(albums[0].release_id, "early");
+        assert_eq!(albums[0].release_id, mbid(1));
         rank(&mut albums, Some("0222222222222"));
-        assert_eq!(albums[0].release_id, "late");
-        assert_eq!(albums[2].release_id, "fake");
+        assert_eq!(albums[0].release_id, mbid(2));
+        assert_eq!(albums[2].release_id, mbid(3));
     }
 }

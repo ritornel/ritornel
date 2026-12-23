@@ -2,8 +2,6 @@
 
 use std::fmt;
 
-use serde::Serialize;
-
 use crate::subcode::{self, SUBCODE_BYTES};
 use crate::toc::{DiscToc, SECTOR_BYTES};
 
@@ -12,7 +10,7 @@ use crate::toc::{DiscToc, SECTOR_BYTES};
 pub const C2_BYTES: usize = SECTOR_BYTES / 8;
 
 /// A drive, as it names itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     pub vendor: String,
     pub product: String,
@@ -26,7 +24,7 @@ impl fmt::Display for Model {
 }
 
 /// What to read beside the audio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Extras {
     pub c2: bool,
     pub subcode: bool,
@@ -44,8 +42,7 @@ impl Extras {
 /// says the error pointers; some drives, or what is between them and here,
 /// put the subchannel first. Taking one for the other makes every sector of
 /// a perfect disc look damaged, so it is found out and never assumed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
     C2First,
     SubcodeFirst,
@@ -76,11 +73,15 @@ pub struct Block {
 
 impl Block {
     pub fn sectors(&self) -> impl Iterator<Item = Sector<'_>> {
+        self.sectors_in(self.order)
+    }
+
+    fn sectors_in(&self, order: Order) -> impl Iterator<Item = Sector<'_>> {
         self.bytes
             .chunks_exact(self.extras.sector_bytes())
-            .map(|sector| {
+            .map(move |sector| {
                 let (audio, rest) = sector.split_at(SECTOR_BYTES);
-                let (c2, subcode) = match (self.extras.c2, self.extras.subcode, self.order) {
+                let (c2, subcode) = match (self.extras.c2, self.extras.subcode, order) {
                     (true, true, Order::C2First) => {
                         let (c2, subcode) = rest.split_at(C2_BYTES);
                         (Some(c2), Some(subcode))
@@ -101,12 +102,7 @@ impl Block {
     /// subchannel frames whose checksums agree. `None` if neither does.
     pub fn find_order(&self) -> Option<Order> {
         let good = |order| {
-            let block = Block {
-                order,
-                ..self.clone()
-            };
-            block
-                .sectors()
+            self.sectors_in(order)
                 .filter(|sector| sector.subcode.and_then(subcode::decode).is_some())
                 .count()
         };

@@ -11,8 +11,6 @@
 
 use std::ops::Range;
 
-use serde::Serialize;
-
 use crate::toc::{AccurateRipId, SECTOR_SAMPLES};
 
 /// The sectors at each end of a disc that no sum covers, since many drives
@@ -39,14 +37,14 @@ pub struct Pressing {
     pub tracks: Vec<Entry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sums {
     pub v1: u32,
     pub v2: u32,
 }
 
 /// A track found in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Match {
     pub confidence: u32,
     /// Which sum agreed.

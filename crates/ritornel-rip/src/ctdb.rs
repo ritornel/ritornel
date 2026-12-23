@@ -9,8 +9,6 @@
 
 use std::ops::Range;
 
-use serde::Serialize;
-
 use crate::gf::{Field, Times};
 use crate::toc::DiscToc;
 
@@ -21,7 +19,7 @@ pub const ROW_WORDS: usize = ROW_SAMPLES * 2;
 const ROW_SAMPLES: usize = 10 * crate::toc::SECTOR_SAMPLES;
 
 /// One rip, or many that agree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     /// How many people's rips gave these sums.
@@ -259,7 +257,6 @@ mod tests {
             start,
             data: false,
             pre_emphasis: false,
-            copy_permitted: false,
         };
         DiscToc::checked(vec![entry(1, 0), entry(2, 400)], 803).unwrap()
     }
