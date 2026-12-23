@@ -230,6 +230,8 @@ impl MusicBrainz {
                 return Ok(first);
             }
             if page_len < PAGE_LIMIT {
+                // No request follows, so those waiting need not wait for this.
+                drop(place);
                 return encode_merged(state.merged).await;
             }
         }
@@ -327,8 +329,8 @@ impl MusicBrainz {
 
 /// How long a busy reply asks to be left alone: `Retry-After` in seconds,
 /// or as a date, which is read against the reply's own `Date`, or this
-/// machine's clock when it has none that can be read. Anything else, seconds
-/// past 32 bits among it, is no advice.
+/// machine's clock when it has none that can be read. Anything else is no
+/// advice, and nor is a wait of more seconds than 32 bits hold.
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let text = |name: HeaderName| headers.get(name)?.to_str().ok();
     let advice = text(RETRY_AFTER)?;
@@ -340,7 +342,8 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let replied = text(DATE)
         .and_then(|date| httpdate::parse_http_date(date).ok())
         .unwrap_or_else(SystemTime::now);
-    Some(until.duration_since(replied).unwrap_or_default())
+    let delay = until.duration_since(replied).unwrap_or_default();
+    (delay.as_secs() <= u32::MAX.into()).then_some(delay)
 }
 
 struct PageState {
@@ -726,11 +729,11 @@ mod tests {
         // A date that has passed asks for no wait.
         assert_eq!(dated("Wed, 04 Mar 2026 09:00:00 GMT"), Some(0));
         // With no date of its own to compare, the reply came now.
-        let undated = read(&[(RETRY_AFTER, "Fri, 01 Jan 9999 00:00:00 GMT")]);
-        assert!(undated.unwrap() > 7_000 * 365 * 24 * 60 * 60);
+        let undated = read(&[(RETRY_AFTER, "Fri, 01 Jan 2100 00:00:00 GMT")]);
+        assert!(undated.unwrap() > 365 * 24 * 60 * 60);
 
         assert_eq!(read(std::slice::from_ref(&now)), None);
-        for malformed in [
+        for refused in [
             "",
             "soon",
             "-1",
@@ -738,8 +741,9 @@ mod tests {
             "1.5",
             "4294967296",
             "Wed, 04 Mar",
+            "Fri, 01 Jan 9999 00:00:00 GMT",
         ] {
-            assert_eq!(dated(malformed), None, "{malformed}");
+            assert_eq!(dated(refused), None, "{refused}");
         }
     }
 }

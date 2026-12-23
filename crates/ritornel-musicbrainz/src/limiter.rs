@@ -447,6 +447,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stopped_client_takes_no_open_turn() {
+        let service = Service::start();
+        service.client.stop();
+        // Many, as a select with no order of its own would pick at random.
+        for _ in 0..32 {
+            let stopped = ended(service.ask(MOSS, Interactive)).await.unwrap_err();
+            assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
+        }
+        // A turn taken would have put the next one a second off.
+        let next_start = service.client.limiter.schedule.borrow().next_start;
+        assert_eq!(next_start, service.began);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stopping_interrupts_pacing() {
         let service = Service::start();
         ended(service.ask(MOSS, Interactive)).await.unwrap();
@@ -491,6 +505,19 @@ mod tests {
     /// runs such a wait out at once.
     async fn in_time<T>(waited_for: impl Future<Output = T>) -> Option<T> {
         tokio::time::timeout(secs(60), waited_for).await.ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shorter_cooldown_leaves_a_longer_one() {
+        let limiter = Limiter::new(Duration::ZERO, 1);
+        let mut place = limiter.join(Interactive);
+        let began = Instant::now();
+        let turn = in_time(place.turn()).await.unwrap();
+        turn.cool_down(secs(7));
+        turn.cool_down(secs(2));
+        drop(turn);
+        in_time(place.turn()).await.unwrap();
+        assert_eq!(began.elapsed(), secs(7));
     }
 
     #[tokio::test(start_paused = true)]

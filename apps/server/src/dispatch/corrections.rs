@@ -415,8 +415,10 @@ impl Core {
     }
 
     /// `library.setSettings`: the change and its receipt are kept in the
-    /// library together. Once this has returned with lookups off, no further
-    /// request starts, and a lookup that is waiting ends as `lookups_off`.
+    /// library together. Turning lookups off signals the lookup before this
+    /// returns, and one that is waiting ends as `lookups_off`. A request may
+    /// still start if the lookup has already checked for that signal in its
+    /// current poll.
     pub(super) fn library_set_settings(
         &self,
         stores: &Stores,
@@ -443,7 +445,7 @@ impl Core {
                 .map_err(refused)
         })?;
         // The change is committed before the lookup is told of it, so a
-        // request whose turn opens in between is still sent.
+        // request whose turn opens in between may still be sent.
         if !enabled && !written.replayed {
             self.lookups_off.send_replace(());
         }
@@ -1370,6 +1372,27 @@ mod tests {
         assert_eq!(details["reason"], "lookups_off");
     }
 
+    #[tokio::test]
+    async fn replayed_switch_off_leaves_a_waiting_lookup() {
+        let catalogue = Arc::new(Recorded::default());
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (open, gate) = tokio::sync::oneshot::channel();
+        *catalogue.gate.lock().unwrap() = Some((entered, gate));
+        let (core, _scratch, session) = hub(Some(catalogue));
+        switch(&core, &session, 2, false);
+        switch(&core, &session, 3, true);
+        let looking = tokio::spawn({
+            let (core, session) = (Arc::clone(&core), Arc::clone(&session));
+            async move { lookup(&core, &session, 4, false).await }
+        });
+        waiting.await.expect("lookup never reached the catalogue");
+        // The first command again: it changes nothing, and lookups stay on.
+        switch(&core, &session, 2, false);
+        open.send(()).unwrap();
+        let done = looking.await.unwrap().unwrap();
+        assert_eq!(done["discs"][0]["outcome"], "not_found");
+    }
+
     /// The client, a fake for it to ask and a hub, for tests that pause
     /// the clock. Lookups are on.
     #[cfg(feature = "musicbrainz")]
@@ -1423,7 +1446,8 @@ mod tests {
     /// request may be under way but one the fake holds.
     #[cfg(feature = "musicbrainz")]
     async fn pass(seconds: u64) {
-        // sleep: a paused clock moves only once every other task waits.
+        // sleep: a paused clock moves only once every other task waits and no
+        // blocking one runs, so a lookup has reached its wait by then.
         tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
     }
 
