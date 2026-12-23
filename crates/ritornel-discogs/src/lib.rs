@@ -33,14 +33,14 @@ mod token;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use ritornel_source::client::Client;
+use ritornel_source::client::{Client, Lookup};
 use ritornel_source::{
     BoxFuture, CreditDescription, CreditSource, Description, Edition, EditionSource, Error,
     Evidence, ExternalId, Priority, ReleaseCredits, Resolves,
 };
 
 pub use crate::reply::read_release;
-use crate::reply::{read_editions, unexpected};
+use crate::reply::{Pagination, read_editions, unexpected};
 pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};
 
 /// Where Discogs's web service is.
@@ -113,9 +113,9 @@ impl Discogs {
         priority: Priority,
     ) -> Result<Option<ReleaseCredits>, Error> {
         let path = format!("releases/{}", id_in(RELEASE, release)?);
-        let mut place = self.client.join(priority);
-        let reply = self.client.get(&mut place, &path, MAX_REPLY_BYTES).await?;
-        drop(place);
+        let mut lookup = self.client.join(priority);
+        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+        drop(lookup);
         if reply.status == 404 {
             return Ok(None);
         }
@@ -128,27 +128,22 @@ impl Discogs {
         priority: Priority,
     ) -> Result<Option<Vec<Edition>>, Error> {
         let id = id_in(MASTER, master)?;
-        let incomplete = || unexpected("versions", "a list without all its editions");
-        let mut place = self.client.join(priority);
-        let mut editions: Vec<Edition> = Vec::new();
+        let mut lookup = self.client.join(priority);
+        let Some((all, first)) = ask_page(&mut lookup, id, 1).await? else {
+            return Ok(None);
+        };
+        if all.pages > MAX_PAGES {
+            return Err(unexpected("versions", "too many pages"));
+        }
+        if all.pages != all.items.div_ceil(PER_PAGE).max(1) {
+            return Err(unexpected(
+                "versions",
+                "more or fewer editions than its pages hold",
+            ));
+        }
+        let mut editions = Vec::new();
         let mut listed = HashSet::new();
-        for page in 1..=MAX_PAGES {
-            let path = format!("masters/{id}/versions?page={page}&per_page={PER_PAGE}");
-            let reply = self.client.get(&mut place, &path, MAX_REPLY_BYTES).await?;
-            if reply.status == 404 {
-                return if page == 1 {
-                    Ok(None)
-                } else {
-                    Err(incomplete())
-                };
-            }
-            let (pagination, found) = read_editions(&reply.body)?;
-            if pagination.page != page {
-                return Err(unexpected(
-                    "versions",
-                    "another page than the one asked for",
-                ));
-            }
+        let mut add = |found: Vec<Edition>| {
             for edition in found {
                 if !listed.insert(edition.id.value.clone()) {
                     // The list changed between two pages, and may lack one.
@@ -156,17 +151,47 @@ impl Discogs {
                 }
                 editions.push(edition);
             }
-            if page >= pagination.pages {
-                let whole = editions.len() == pagination.items;
-                return if whole {
-                    Ok(Some(editions))
-                } else {
-                    Err(incomplete())
-                };
-            }
+            Ok(())
+        };
+        add(first)?;
+        for page in 2..=all.pages {
+            let next = ask_page(&mut lookup, id, page).await?;
+            let same = |next: &Pagination| (next.pages, next.items) == (all.pages, all.items);
+            let Some((_, found)) = next.filter(|(next, _)| same(next)) else {
+                return Err(unexpected("versions", "a list that changed between pages"));
+            };
+            add(found)?;
         }
-        Err(unexpected("versions", "too many pages"))
+        if editions.len() != all.items {
+            return Err(unexpected("versions", "a list without all its editions"));
+        }
+        Ok(Some(editions))
     }
+}
+
+/// One page of a master's editions and where it is in their list, or `None`
+/// if there is no such page.
+async fn ask_page(
+    lookup: &mut Lookup<'_>,
+    master: &str,
+    page: usize,
+) -> Result<Option<(Pagination, Vec<Edition>)>, Error> {
+    let path = format!("masters/{master}/versions?page={page}&per_page={PER_PAGE}");
+    let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+    if reply.status == 404 {
+        return Ok(None);
+    }
+    let (pagination, editions) = read_editions(&reply.body)?;
+    if pagination.page != page || pagination.per_page != PER_PAGE {
+        return Err(unexpected(
+            "versions",
+            "another page than the one asked for",
+        ));
+    }
+    if editions.len() > PER_PAGE {
+        return Err(unexpected("versions", "more editions than a page holds"));
+    }
+    Ok(Some((pagination, editions)))
 }
 
 /// The number that `id` holds, if it is one of this scheme: only that is

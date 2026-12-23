@@ -12,14 +12,15 @@
 )]
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// One request the fake answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One request the fake answered. `Debug` does not show its Authorization.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Seen {
     /// The path and query.
     pub path: String,
@@ -29,15 +30,24 @@ pub struct Seen {
     pub authorization: String,
 }
 
+impl fmt::Debug for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Seen")
+            .field("path", &self.path)
+            .field("user_agent", &self.user_agent)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A reply to give: its status, its header lines and its body.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Recorded {
     status: u16,
     headers: String,
     body: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     replies: HashMap<String, Recorded>,
     /// Keys whose next reply waits for the other end to be dropped.
@@ -45,12 +55,18 @@ struct State {
     seen: Vec<Seen>,
 }
 
-/// A fake service. Its thread serves until the test process ends.
-#[derive(Debug)]
+/// A fake service. Its thread serves until the test process ends. `Debug`
+/// shows its address, and nothing that it was sent.
 pub struct Fake {
     addr: SocketAddr,
     root: &'static str,
     state: Arc<Mutex<State>>,
+}
+
+impl fmt::Debug for Fake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Fake").field(&self.base_url()).finish()
+    }
 }
 
 impl Fake {

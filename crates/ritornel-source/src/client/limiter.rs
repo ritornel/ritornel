@@ -74,7 +74,7 @@ impl Limiter {
 
 /// A lookup's place in the queue, held for all its requests.
 #[derive(Debug)]
-pub struct Place<'a> {
+pub(crate) struct Place<'a> {
     limiter: &'a Limiter,
     ticket: Ticket,
 }
@@ -195,10 +195,10 @@ mod tests {
 
     /// Asks for a thing's first page, and for the next while there is one.
     async fn look_up(client: &Client, thing: &str, priority: Priority) -> Result<usize, Error> {
-        let mut place = client.join(priority);
+        let mut lookup = client.join(priority);
         let mut page = 1;
         loop {
-            let reply = client.get(&mut place, &path(thing, page), 1024).await?;
+            let reply = lookup.get(&path(thing, page), 1024).await?;
             if reply.body != MORE {
                 return Ok(page);
             }

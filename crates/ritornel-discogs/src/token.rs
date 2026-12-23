@@ -17,6 +17,9 @@ pub const TOKEN_VARIABLE: &str = "RITORNEL_DISCOGS_TOKEN";
 /// nothing else.
 pub const TOKEN_FILE: &str = "discogs.token";
 
+/// The most that the file may hold. A token is some 40 letters.
+const MOST_BYTES: u64 = 1024;
+
 /// A personal access token. It has no `Display`, and `Debug` does not show
 /// it.
 #[derive(Clone)]
@@ -47,20 +50,26 @@ impl Token {
         // `Debug` keeps an odd path on one line.
         let unusable = |why: &str| NoToken::Unusable(format!("{path:?} {why}"));
         let unread = |error: std::io::Error| unusable(&format!("cannot be read: {}", error.kind()));
-        let mut file = match std::fs::File::open(&path) {
-            Ok(file) => file,
+        // Looked at before it is opened: opening a pipe would wait for its
+        // other end.
+        match std::fs::metadata(&path) {
+            Ok(file) if file.is_file() => {}
+            Ok(_) => return Err(unusable("is not a regular file")),
             Err(error) if error.kind() == ErrorKind::NotFound => return Err(NoToken::Missing),
             Err(error) => return Err(unread(error)),
-        };
-        let metadata = file.metadata().map_err(unread)?;
-        if !metadata.is_file() {
-            return Err(unusable("is not a regular file"));
         }
-        if crate::platform::others_can_read(&metadata) {
-            return Err(unusable("can be read by other users: run chmod 600 on it"));
+        let file = std::fs::File::open(&path).map_err(unread)?;
+        if crate::platform::open_to_others(&file.metadata().map_err(unread)?) {
+            return Err(unusable("is open to other users: run chmod 600 on it"));
         }
-        let mut text = String::new();
-        file.read_to_string(&mut text).map_err(unread)?;
+        let mut text = Vec::new();
+        file.take(MOST_BYTES + 1)
+            .read_to_end(&mut text)
+            .map_err(unread)?;
+        if text.len() as u64 > MOST_BYTES {
+            return Err(unusable("is too large to be a token"));
+        }
+        let text = String::from_utf8(text).map_err(|_| unusable("is not text"))?;
         from(text).ok_or(NoToken::Missing)
     }
 
@@ -138,6 +147,19 @@ mod tests {
         let unusable = Token::find(|_| None, dir.path()).unwrap_err();
         assert!(unusable.to_string().contains(TOKEN_FILE), "{unusable}");
         assert!(matches!(unusable, NoToken::Unusable(_)));
+    }
+
+    #[test]
+    fn file_is_read_up_to_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let most = "S".repeat(1024);
+        write_token(dir.path(), &most);
+        let found = Token::find(|_| None, dir.path()).unwrap();
+        assert_eq!(found.authorization(), format!("Discogs token={most}"));
+        write_token(dir.path(), &format!("{most}\n"));
+        let refused = Token::find(|_| None, dir.path()).unwrap_err().to_string();
+        assert!(refused.ends_with("is too large to be a token"), "{refused}");
+        assert!(!refused.contains("SS"), "{refused}");
     }
 
     #[test]

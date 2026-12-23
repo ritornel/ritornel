@@ -23,7 +23,7 @@
 #[cfg(feature = "client")]
 pub mod client;
 mod credits;
-#[cfg(feature = "fake")]
+#[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
 use std::fmt;

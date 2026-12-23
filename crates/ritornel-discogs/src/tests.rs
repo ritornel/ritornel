@@ -32,8 +32,9 @@ fn release(id: u64) -> String {
 }
 
 /// A page of a list of this many pages and editions, with these on it.
-fn page(page: usize, pages: usize, items: usize, ids: std::ops::Range<u64>) -> String {
+fn page(page: usize, pages: usize, items: usize, ids: impl IntoIterator<Item = u64>) -> String {
     let rows: Vec<_> = ids
+        .into_iter()
         .map(|id| json!({"id": id, "major_formats": ["CD"], "country": "UK", "released": "1987"}))
         .collect();
     let pagination = json!({"page": page, "pages": pages, "per_page": 100, "items": items});
@@ -101,10 +102,16 @@ async fn editions_are_read_across_pages() {
 }
 
 #[tokio::test]
-async fn incomplete_list_of_editions_is_a_failure() {
+async fn list_that_is_not_whole_or_changes_is_a_failure() {
     let first = page(1, 2, 150, 1000..1100);
+    let changed = "a list that changed between pages";
     for (second, why) in [
-        (None, "a list without all its editions"),
+        (None, changed),
+        // One edition fewer, which the pages hold between them.
+        (Some(page(2, 2, 149, 1100..1149)), changed),
+        // No second page any more, and as many as the first held.
+        (Some(page(2, 1, 100, 0..0)), changed),
+        (Some(page(2, 3, 150, 1100..1150)), changed),
         (
             Some(page(2, 2, 150, 1100..1149)),
             "a list without all its editions",
@@ -123,6 +130,65 @@ async fn incomplete_list_of_editions_is_a_failure() {
             format!("Discogs's versions reply is not as expected: {why}")
         );
     }
+}
+
+#[tokio::test]
+async fn list_of_editions_has_100_pages_at_most() {
+    let fake = FakeDiscogs::start();
+    for nth in 1..=100 {
+        let first = 100 * nth as u64;
+        fake.versions(ALBUM, nth, &page(nth, 100, 10_000, first..first + 100));
+    }
+    let listed = list(&discogs(&fake), ALBUM, Interactive).await.unwrap();
+    assert_eq!(listed.len(), 10_000);
+}
+
+#[tokio::test]
+async fn first_page_that_cannot_be_right_is_the_last_asked_for() {
+    let full = || 1000..1100;
+    let wrong_totals = "more or fewer editions than its pages hold";
+    let wrong_page = "another page than the one asked for";
+    // Another size of page than was asked for, whatever it holds.
+    let of_one = page(1, 2, 2, 1000..1002).replace(r#""per_page":100"#, r#""per_page":1"#);
+    for (reply, why) in [
+        (page(1, 101, 10_100, full()), "too many pages"),
+        (page(1, 100, 10_001, full()), wrong_totals),
+        (page(1, 100, 9_900, full()), wrong_totals),
+        (page(1, 1, 101, full()), wrong_totals),
+        (page(1, 2, 100, full()), wrong_totals),
+        (page(1, 0, 0, 0..0), wrong_totals),
+        (
+            page(1, 100, 10_000, full().take(99).chain([1000])),
+            "an edition listed twice",
+        ),
+        (
+            page(1, 2, 101, 1000..1101),
+            "more editions than a page holds",
+        ),
+        (
+            page(1, 1, 10_001, 1000..11_001),
+            "more editions than a page holds",
+        ),
+        (page(2, 2, 150, full()), wrong_page),
+        (of_one, wrong_page),
+    ] {
+        let fake = FakeDiscogs::start();
+        fake.versions(ALBUM, 1, &reply);
+        let failed = list(&discogs(&fake), ALBUM, Interactive).await.unwrap_err();
+        assert_eq!(
+            failed.to_string(),
+            format!("Discogs's versions reply is not as expected: {why}")
+        );
+        assert_eq!(fake.seen().len(), 1, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn master_without_editions_has_an_empty_page() {
+    let fake = FakeDiscogs::start();
+    fake.versions(ALBUM, 1, &page(1, 1, 0, 0..0));
+    let listed = list(&discogs(&fake), ALBUM, Interactive).await;
+    assert_eq!(listed, Ok(Vec::new()));
 }
 
 #[tokio::test]
@@ -145,7 +211,9 @@ async fn busy_and_refused_requests_are_failures_without_the_token() {
         failures[1].to_string(),
         "Discogs will not take this request (401)"
     );
-    for shown in [format!("{failures:?}"), format!("{discogs:?}")] {
+    let fakes = [format!("{fake:?}"), format!("{:?}", fake.seen())];
+    let clients = [format!("{failures:?}"), format!("{discogs:?}")];
+    for shown in clients.into_iter().chain(fakes) {
         assert!(!shown.contains("SENTINEL"), "{shown}");
     }
     let elsewhere = Discogs::new(&token(), Some("https://example.com/")).unwrap_err();
@@ -160,6 +228,8 @@ async fn only_a_number_of_the_right_scheme_is_sent() {
         (MASTER, "70020001"),
         ("musicbrainz:release", "70010001"),
         (RELEASE, "0"),
+        // The same release, but another ID as text.
+        (RELEASE, "070010001"),
         (RELEASE, ""),
         (RELEASE, "1/../2"),
         (RELEASE, "70010001?page=2"),
@@ -206,8 +276,9 @@ async fn releases_and_versions_keep_one_pace() {
         asking.await.unwrap().unwrap();
         assert_eq!(fake.seen().len(), nth as usize);
     }
-    // No more than 60 start in any minute, and none before the last ends.
-    assert!(DESCRIPTION.pace * 60 >= Duration::from_secs(60));
+    // No more than 60 start in any minute, with some to spare for one that
+    // arrives sooner than it was sent, and none before the last ends.
+    assert!(DESCRIPTION.pace * 60 > Duration::from_secs(62));
     assert_eq!(DESCRIPTION.concurrency, 1);
 }
 

@@ -267,6 +267,8 @@ mod tests {
             ("Bass", "player"),
             ("Recorder", "player"),
             ("Chorus Master", "player"),
+            ("Concert Master", "player"),
+            ("Concertmaster", "player"),
             ("Arranged By", "player"),
             ("Conductor", "player"),
             ("Recorded By", "recording"),

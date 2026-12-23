@@ -5,11 +5,12 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::others_can_read;
+pub(crate) use unix::open_to_others;
 
-/// On Windows, file privacy comes from the per-user `%LOCALAPPDATA%` directory
-/// rather than custom per-file ACLs.
+/// On Windows a file is as private as the folder it is in, and its own access
+/// rules are not looked at. The default data directory is in the user's
+/// `%LOCALAPPDATA%`, which is private to them. Another one may not be.
 #[cfg(not(unix))]
-pub(crate) fn others_can_read(_: &std::fs::Metadata) -> bool {
+pub(crate) fn open_to_others(_: &std::fs::Metadata) -> bool {
     false
 }

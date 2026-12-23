@@ -489,10 +489,9 @@ impl MusicBrainz {
             ));
         }
         let path = format!("release/{}?inc={RELEASE_INCLUDES}&fmt=json", release.value);
-        let reply = self
-            .client
-            .get(&mut self.client.join(priority), &path, MAX_REPLY_BYTES)
-            .await?;
+        let mut lookup = self.client.join(priority);
+        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+        drop(lookup);
         if reply.status == 404 {
             return Ok(None);
         }

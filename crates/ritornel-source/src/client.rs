@@ -11,8 +11,7 @@ use reqwest::header::{
 };
 use tokio::sync::watch;
 
-use self::limiter::Limiter;
-pub use self::limiter::Place;
+use self::limiter::{Limiter, Place};
 use crate::{Description, Error, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
@@ -105,38 +104,10 @@ impl Client {
 
     /// Queues a lookup, which keeps its place for as many requests as it
     /// sends.
-    pub fn join(&self, priority: Priority) -> Place<'_> {
-        self.limiter.join(priority)
-    }
-
-    /// Sends one request on this lookup's next turn and returns the reply:
-    /// JSON, with status 200 or 404, of `max_bytes` at most. Anything else
-    /// is a failure, and one from a busy service holds every later request
-    /// back for as long as it asks.
-    pub async fn get(
-        &self,
-        place: &mut Place<'_>,
-        path: &str,
-        max_bytes: usize,
-    ) -> Result<Reply, Error> {
-        let mut stopped = self.stopped.subscribe();
-        tokio::select! {
-            biased;
-            _ = stopped.wait_for(|stopped| *stopped) => {
-                Err(self.failed("lookup stopped"))
-            }
-            result = async {
-                // The turn is held until the reply is in, and a busy reply
-                // holds every later request back before the turn is given up.
-                let turn = place.turn().await;
-                let result = self.fetch(path, max_bytes).await;
-                if let Err(error) = &result
-                    && let Some(delay) = error.retry_after()
-                {
-                    turn.cool_down(delay);
-                }
-                result
-            } => result,
+    pub fn join(&self, priority: Priority) -> Lookup<'_> {
+        Lookup {
+            client: self,
+            place: self.limiter.join(priority),
         }
     }
 
@@ -202,6 +173,42 @@ impl Client {
     }
 }
 
+/// A lookup queued with one client, for one request or several.
+#[derive(Debug)]
+pub struct Lookup<'a> {
+    client: &'a Client,
+    place: Place<'a>,
+}
+
+impl Lookup<'_> {
+    /// Sends one request on this lookup's next turn and returns the reply:
+    /// JSON, with status 200 or 404, of `max_bytes` at most. Anything else
+    /// is a failure, and one from a busy service holds every later request
+    /// back for as long as it asks.
+    pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
+        let Self { client, place } = self;
+        let mut stopped = client.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => {
+                Err(client.failed("lookup stopped"))
+            }
+            result = async {
+                // The turn is held until the reply is in, and a busy reply
+                // holds every later request back before the turn is given up.
+                let turn = place.turn().await;
+                let result = client.fetch(path, max_bytes).await;
+                if let Err(error) = &result
+                    && let Some(delay) = error.retry_after()
+                {
+                    turn.cool_down(delay);
+                }
+                result
+            } => result,
+        }
+    }
+}
+
 /// A test's address, if it is plain HTTP to a loopback host with no
 /// credentials in it, ending in `/`.
 fn loopback(url: &str) -> Result<String, Error> {
@@ -263,8 +270,7 @@ mod tests {
     }
 
     async fn get(client: &Client, path: &str) -> Result<Reply, Error> {
-        let mut place = client.join(Priority::Interactive);
-        client.get(&mut place, path, 1024).await
+        client.join(Priority::Interactive).get(path, 1024).await
     }
 
     #[tokio::test]
@@ -288,6 +294,32 @@ mod tests {
             broken.unwrap_err().to_string(),
             "Tin Weather's credential cannot be sent"
         );
+    }
+
+    #[tokio::test]
+    async fn fake_does_not_show_what_it_was_sent() {
+        let fake = fake();
+        let secret = Some("Token SENTINEL");
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), secret).unwrap();
+        get(&client, "nothing").await.unwrap();
+        let seen = fake.seen();
+        for shown in [format!("{fake:?}"), format!("{seen:?}")] {
+            assert!(!shown.contains("SENTINEL"), "{shown}");
+        }
+        assert!(format!("{seen:?}").contains("/api/nothing"));
+    }
+
+    #[tokio::test]
+    async fn reply_is_no_larger_than_allowed() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let json = [("Content-Type", "application/json")];
+        for (path, bytes) in [("most", 1024), ("over", 1025)] {
+            fake.reply(path.to_owned(), 200, &json, &"1".repeat(bytes));
+        }
+        assert_eq!(get(&client, "most").await.unwrap().body.len(), 1024);
+        let failed = get(&client, "over").await.unwrap_err();
+        assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
     }
 
     #[tokio::test]

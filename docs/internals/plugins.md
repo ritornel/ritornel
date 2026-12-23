@@ -41,7 +41,7 @@ Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind`
 
 ### The shared client
 
-The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz and Discogs use one implementation. Without the feature the crate has no dependencies, and `ritornel-history` and `ritornel-engine` never ask for it.
+The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz and Discogs use one implementation. Without the feature the crate has no dependencies. `ritornel-history` and `ritornel-engine` never ask for it, but Cargo builds one `ritornel-source` for all of a server, so in a build with `musicbrainz` they link the one that has it.
 
 - **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, gives a listener's request its turn before a background one, and holds every request back for as long as a busy reply (429 or 503) asks. A lookup of several pages keeps its `Place` in the queue.
 - **One request is sent once, to one host.** Redirects are not followed and nothing is retried. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
@@ -90,14 +90,14 @@ Nothing in the server calls a credit source yet.
 
 #### Discogs
 
-Discogs answers no request without a credential. `Token::find` takes the listener's personal access token from `RITORNEL_DISCOGS_TOKEN`, or from the file `discogs.token` in the data directory, which must be readable by its owner alone. A `Discogs` is made from a `Token`, so without one there is no source to ask, and `NoToken` says why.
+Discogs answers no request without a credential. `Token::find` takes the listener's personal access token from `RITORNEL_DISCOGS_TOKEN`, or from the file `discogs.token` in the data directory. On Unix the file is refused if its mode gives anybody but its owner any access. On Windows its access rules are not checked: it is as private as the data directory. The default one, in `%LOCALAPPDATA%`, is private to the user. A custom `--data-dir` keeps whatever access it was given, so a token belongs there only if that folder is private. The file must be a regular one, of 1,024 bytes at most. A `Discogs` is made from a `Token`, so without one there is no source to ask, and `NoToken` says why.
 
 Every request goes through one limiter, 1.05 seconds apart, which stays within the 60 a minute that Discogs allows one credential.
 
 - **A release** is one request. `read_release` reads its credits as evidence of an edition.
-- **The editions of a master** are read across pages of 100. A list that changes between pages, or lacks an edition it counted, is a failure.
+- **The editions of a master** are read across pages of 100. The first page says how many pages and editions there are. A later page that says otherwise, an edition listed twice, a page of another size, or a total that does not add up is a failure, and so is a list of more than 100 pages. A list in which one edition took the place of another between two requests is not noticed when the total stays the same and none is listed twice.
 - **Lines:** the track list includes headings and the names of works with parts, marked `TrackKind::Heading` when they have no position but others do.
-- **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`), a line (`#3`), a range (`A1 to A4`) or a list of these. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
+- **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`, which is every line at an `A` and a digit), a line (`#3`), a range (`A1 to A4`) or a list of these. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
 - **Roles:** the text is split at commas outside brackets, and what the brackets say qualifies the role, so `Guitar [Lead]` is `Guitar` qualified by `Lead`. `KINDS` and `PATTERNS` in `roles.rs` give each role its class. A role that no pattern matches is a `player`.
 - **Names** are as printed on the release, without the number Discogs tells artists of one name apart by. An artist with no page there has no ID.
 - **Album artists** are the release's own.

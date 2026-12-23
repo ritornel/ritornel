@@ -144,10 +144,9 @@ impl MusicBrainz {
         {
             return Err(Error::source("MusicBrainz is asked only about a disc ID"));
         }
-        let mut place = self.client.join(priority);
-        let first = self
-            .client
-            .get(&mut place, &Self::disc_path(question, 0), MAX_REPLY_BYTES)
+        let mut lookup = self.client.join(priority);
+        let first = lookup
+            .get(&Self::disc_path(question, 0), MAX_REPLY_BYTES)
             .await?;
         if first.status != 200 {
             return Ok(first);
@@ -162,9 +161,8 @@ impl MusicBrainz {
         let mut fetched_bytes = first.body.len();
         for page in 1..MAX_PAGES {
             let budget = MAX_REPLY_BYTES.saturating_sub(fetched_bytes);
-            let next = self
-                .client
-                .get(&mut place, &Self::disc_path(question, state.offset), budget)
+            let next = lookup
+                .get(&Self::disc_path(question, state.offset), budget)
                 .await?;
             if next.status != 200 {
                 return Err(Error::source(format!(
@@ -184,7 +182,7 @@ impl MusicBrainz {
             }
             if page_len < PAGE_LIMIT {
                 // No request follows, so those waiting need not wait for this.
-                drop(place);
+                drop(lookup);
                 return encode_merged(state.merged).await;
             }
         }

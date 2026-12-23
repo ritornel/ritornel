@@ -93,13 +93,13 @@ impl Positions {
         {
             let on_side = having(&|line| {
                 let number = line.strip_prefix(side);
-                number.is_some_and(|number| number.starts_with(char::is_numeric))
+                number.is_some_and(|number| number.starts_with(is_digit))
             });
             if !on_side.is_empty() {
                 return on_side;
             }
         }
-        if !position.ends_with(char::is_numeric) {
+        if !position.ends_with(is_digit) {
             return Vec::new();
         }
         having(&|line| {
@@ -107,6 +107,12 @@ impl Positions {
             part.is_some_and(|part| part.starts_with(|c: char| c == '-' || c.is_alphabetic()))
         })
     }
+}
+
+/// Whether a character counts tracks: a digit, raised or not, and no other
+/// number, such as `Ⅳ` or `½`.
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '⁰' | '¹' | '²' | '³' | '⁴'..='⁹')
 }
 
 /// A position in one spelling: lower case with no spaces, `1.12` as `1-12`,
@@ -166,6 +172,23 @@ mod tests {
                 ("Side B", &[3, 4]),
                 ("A to B", &[0, 1, 2, 3, 4]),
             ],
+        );
+    }
+
+    #[test]
+    fn side_has_the_lines_that_are_its_letter_and_a_digit() {
+        let lines = ["A1", "A²", "AⅣ", "A½", "A", "AB1", "A-1", "Aside"];
+        // A line that is `A` alone is the first choice.
+        names(&lines, &[("A", &[4]), ("Side A", &[0, 1])]);
+        let raised = [
+            "A⁰", "A¹", "A²", "A³", "A⁴", "A⁵", "A⁶", "A⁷", "A⁸", "A⁹", "Aⁿ",
+        ];
+        names(&raised, &[("A", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])]);
+        names(&["B1", "BⅣ", "B½", "Bx"], &[("B", &[0])]);
+        // No other number has parts, either.
+        names(
+            &["Ⅳa", "½-1", "4a", "²a"],
+            &[("Ⅳ", &[]), ("½", &[]), ("4", &[2]), ("²", &[3])],
         );
     }
 

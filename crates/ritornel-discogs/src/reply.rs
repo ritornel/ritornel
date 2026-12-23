@@ -3,6 +3,7 @@
 //! same.
 
 use std::fmt;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ritornel_source::{
@@ -24,7 +25,7 @@ pub(crate) const READER_VERSION: u32 = 1;
 /// without credits.
 #[derive(Deserialize)]
 struct Release {
-    id: u64,
+    id: NonZeroU64,
     title: String,
     artists: Vec<Artist>,
     extraartists: Vec<ExtraArtist>,
@@ -189,16 +190,19 @@ fn without_number(name: &str) -> &str {
 /// A length such as `3:36` or `1:02:03`. Discogs has it as free text, and
 /// none is given for what is not one.
 fn length(text: &str) -> Option<Duration> {
-    let mut seconds = 0_u64;
-    let mut parts = 0;
-    for part in text.trim().split(':') {
-        if part.is_empty() || part.len() > 4 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        seconds = seconds * 60 + part.parse::<u64>().ok()?;
-        parts += 1;
-    }
-    ((2..=3).contains(&parts) && seconds > 0).then(|| Duration::from_secs(seconds))
+    let number = |part: &str| {
+        let digits = (1..=4).contains(&part.len()) && part.bytes().all(|of| of.is_ascii_digit());
+        part.parse::<u64>().ok().filter(|_| digits)
+    };
+    let mut parts = text.trim().split(':').map(number);
+    let first = parts.next()??;
+    let rest = parts.collect::<Option<Vec<u64>>>()?;
+    let seconds = match rest[..] {
+        [seconds] if seconds < 60 => first * 60 + seconds,
+        [minutes, seconds] if minutes < 60 && seconds < 60 => (first * 60 + minutes) * 60 + seconds,
+        _ => return None,
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
 /// One page of a master's editions.
@@ -214,13 +218,15 @@ pub(crate) struct Pagination {
     /// This page, from 1.
     pub(crate) page: usize,
     pub(crate) pages: usize,
+    /// The most editions that a page holds.
+    pub(crate) per_page: usize,
     /// How many editions all the pages hold.
     pub(crate) items: usize,
 }
 
 #[derive(Deserialize)]
 struct Version {
-    id: u64,
+    id: NonZeroU64,
     /// What it is on. The `format` beside it holds only what describes that,
     /// such as `LP, Album`.
     major_formats: Vec<String>,
@@ -518,8 +524,33 @@ mod tests {
 
     #[test]
     fn length_is_read_or_unknown() {
-        assert_eq!(length("1:02:03"), Some(Duration::from_secs(3_723)));
-        for text in ["", "0:00", "216", "3:", "about 3:36", "1:2:3:4", "99999:00"] {
+        for (text, seconds) in [
+            ("3:36", 216),
+            ("1:02:03", 3_723),
+            // Only the first part may be 60 or more.
+            ("90:59", 5_459),
+            ("9999:59:59", 35_999_999),
+        ] {
+            assert_eq!(length(text), Some(Duration::from_secs(seconds)), "{text}");
+        }
+        let long = vec!["9999"; 40].join(":");
+        for text in [
+            "",
+            "0:00",
+            "216",
+            "3:",
+            ":36",
+            "+3:36",
+            "about 3:36",
+            "1:60",
+            "1:67",
+            "1:60:00",
+            "1:02:60",
+            "1:2:3:4",
+            "1:2:3:4:5:6:7:8:9:10:11:12",
+            long.as_str(),
+            "99999:00",
+        ] {
             assert_eq!(length(text), None, "{text}");
         }
     }
@@ -561,6 +592,18 @@ mod tests {
                 edition("70010004", &["CD"], Some("Japan"), None),
             ]
         );
+    }
+
+    #[test]
+    fn id_of_zero_is_unexpected() {
+        let mut release = reply(&[], &[]);
+        release["id"] = json!(0);
+        read_release(&release.to_string()).unwrap_err();
+        for (id, fine) in [(70010001, true), (0, false)] {
+            let row = json!({"id": id, "major_formats": [], "country": "", "released": ""});
+            let read = read_editions(&versions(&[row]).to_string());
+            assert_eq!(read.is_ok(), fine, "{id}");
+        }
     }
 
     #[test]

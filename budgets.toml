@@ -59,10 +59,10 @@
 # Release credits add 500 lines: 111 for their types in the plugin boundary and
 # 389 for MusicBrainz's release request and reply reader.
 # Keeping a release's barcode and what each of its media is adds 19.
-# Discogs as a second credit source adds 847 lines: 736 in its crate, and 363
+# Discogs as a second credit source adds 884 lines: 771 in its crate, and 368
 # in the plugin boundary, which takes the HTTP client and limiter that leave
-# MusicBrainz's (252 lines fewer), and gains editions and pressings.
-max_shipped_loc = 230358
+# MusicBrainz's (255 lines fewer), and gains editions and pressings.
+max_shipped_loc = 230395
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -250,8 +250,8 @@ shipped = true
 # the table of role classes, add 389 lines (475 -> 864).
 # Reading its barcode and the format of each medium adds 13.
 # The HTTP client and the limiter move to `ritornel-source`, and a release's
-# formats, country and year are read: 252 lines fewer (864 -> 612).
-max_loc = 625
+# formats, country and year are read: 255 lines fewer (864 -> 609).
+max_loc = 622
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -259,7 +259,7 @@ shipped = true
 # The token, two requests, their readers, and the tables and rules for roles
 # and track positions.
 # Keeping a release's pictures, labels, genres and styles adds 60.
-max_loc = 749
+max_loc = 771
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -276,8 +276,8 @@ shipped = true
 # The trait and types for release credits add 111 lines (162 -> 273).
 # What is kept of a release beside its credits adds 6.
 # The HTTP client and limiter that providers share, moved from
-# `ritornel-musicbrainz`, and editions and pressings add 363 (273 -> 636).
-max_loc = 642
+# `ritornel-musicbrainz`, and editions and pressings add 368 (273 -> 641).
+max_loc = 647
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
