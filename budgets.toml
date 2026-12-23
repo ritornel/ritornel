@@ -71,12 +71,12 @@
 # own name and whether it stands for nobody in particular (28).
 # Leaving a service alone that refuses a request, and sending it again, adds
 # 189: 175 in the shared client and 14 in the providers' own numbers.
-# Identifying an album by its discs adds 878: the policy's second step in the
-# domain (221), the steps in order in the engine (175), what a release is
+# Identifying an album by its discs adds 880: the policy's second step in the
+# domain (223), the steps in order in the engine (175), what a release is
 # identified by in the catalogue (160), which releases have a disc in the
 # plugin boundary (31) and in MusicBrainz's reader (155), which identifiers
 # Discogs takes (3), and the developer's `identify` command (133).
-max_shipped_loc = 232957
+max_shipped_loc = 232959
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -230,8 +230,8 @@ max_loc = 4200
 baseline_loc = 9709
 shipped = true
 # The merge of album credits adds 723 lines (11584 -> 12307).
-# Identifying an album by its discs adds 221 (12307 -> 12528).
-max_loc = 12528
+# Identifying an album by its discs adds 223 (12307 -> 12530).
+max_loc = 12530
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0

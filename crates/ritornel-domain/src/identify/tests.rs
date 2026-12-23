@@ -855,8 +855,12 @@ fn album_without_an_identifier_is_no_album() {
         Step::DiscId(step) => Some(step),
         Step::FileIdentifier(_) => None,
     });
-    for unnamed in ["", " "] {
-        let both = ["1", "2"].map(|id| on_disc((id, unnamed, None)));
+    for (scheme, value) in [("tin-album", ""), ("tin-album", " "), ("", "a"), (" ", "a")] {
+        let both = ["1", "2"].map(|id| {
+            let (mut told, is_disc) = on_disc((id, "a", None));
+            told.album = identifier(scheme, value);
+            (told, is_disc)
+        });
         let mut search = DiscSearch::new(&album, step.unwrap());
         assert_eq!(search.add(&[0, 1, 2, 3], both), Err(Unusable));
     }

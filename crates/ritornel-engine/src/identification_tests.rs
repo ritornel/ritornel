@@ -733,7 +733,7 @@ const TEN: [Song; 10] = [
     ("Jetty", 105),
 ];
 
-/// [`TEN`] in files without a number, so that the library has them by title,
+/// [`TEN`] in files without a number, found in one scan, which has them by name,
 /// and logs that have them in these orders.
 fn unnumbered(logs: &[&[Song]]) -> Rig {
     let mut rig = Rig::new();
@@ -872,4 +872,45 @@ fn disc_that_two_logs_agree_on_is_known_once() {
     }
     rig.scan();
     assert_eq!(only(&rig).discs, [disc(&FIRST, 0)]);
+}
+
+#[test]
+fn files_without_numbers_are_in_the_order_they_were_found() {
+    let mut rig = Rig::new();
+    // By name in one scan, and after those of the scans before.
+    for (seed, found) in [(1, &["Brook", "Dune"][..]), (9, &["Copper", "Amber"])] {
+        for (more, title) in (0..).zip(found) {
+            let bytes = aiff(
+                75 + 5 * (seed + more),
+                seed + more,
+                &[("TALB", "Tin Weather")],
+            );
+            write(&mut rig, &format!("a/{title}.aiff"), &bytes);
+        }
+        rig.scan();
+    }
+    let files = only(&rig).album.files;
+    let titles: Vec<_> = files.iter().map(|of| of.title.as_str()).collect();
+    assert_eq!(titles, ["Brook", "Dune", "Amber", "Copper"]);
+}
+
+#[tokio::test]
+async fn discs_without_numbers_in_one_folder_fit_nothing() {
+    let mut rig = Rig::new();
+    for (name, songs, seed) in [("1", FIRST, 10), ("2", SECOND, 20)] {
+        files(&mut rig, "a", &songs, seed, &[("TALB", "Tin Weather")]);
+        write(
+            &mut rig,
+            &format!("a/{name}.log"),
+            log(&songs, 0).as_bytes(),
+        );
+    }
+    rig.scan();
+    // Their tracks take turns, and each log has its own in order.
+    let evidence = only(&rig);
+    let places: Vec<_> = evidence.discs.iter().map(|of| of.files.clone()).collect();
+    assert_eq!(places, [[0, 3, 5], [1, 2, 4]]);
+    let fake = known(&[pressing("1", "g", 1987, &[&FIRST, &SECOND])]);
+    let found = found(&evidence, &fake).await;
+    assert!(matches!(found.decision, Decision::Nothing(_)), "{found:?}");
 }

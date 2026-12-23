@@ -61,6 +61,8 @@ impl Releases {
     /// Reads them on `connection`, which writes nothing.
     pub fn read(connection: &Connection) -> Result<Self, Error> {
         let mut files: BTreeMap<Id, Vec<i64>> = BTreeMap::new();
+        // Tracks without a number come last, in the order they were found:
+        // scan by scan, and in one scan by the names of their files.
         for (release, file) in rows(
             connection,
             "SELECT r.public_uuid, si.id

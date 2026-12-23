@@ -274,7 +274,9 @@ impl<'a> DiscSearch<'a> {
                     told: told.clone(),
                     discs: BTreeSet::new(),
                 });
-            if edition.told != told || told.album.value.trim().is_empty() {
+            let Identifier { scheme, value } = &told.album;
+            let nameless = [scheme, value].iter().any(|of| of.trim().is_empty());
+            if edition.told != told || nameless {
                 return Err(Unusable);
             }
             if is_disc

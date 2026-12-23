@@ -101,7 +101,8 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 - An edition counts as owned when no other fits, so files of one disc of a larger set count as the edition that is that disc alone.
 - Rip logs of which two share some files, such as one of a compilation made from two discs, leave their album without known discs.
 - Of two disc IDs for one disc, one may be another album's. When releases of both albums fit, that is a tie.
-- Files without track numbers are in the library in the order of their names, and have no known disc unless that is the disc's order.
+- Files without track numbers are in the library in the order they were found, which is by name within one scan, with those of a later scan after them. They have no known disc unless that is the disc's order.
+- Two discs in one folder whose files have no disc numbers take turns track by track. Each rip log then has its files in order but not next to each other, so its disc is looked up and no release fits.
 - Files whose discs are numbered in another order than the release's do not fit it.
 - Two pressings of one album that the files' tags both name are a tie, as `file_identifier` does not group releases by album. A match by that step names no album.
 - One file that holds a whole disc is not split into tracks by the scan, so its release has too few files.
