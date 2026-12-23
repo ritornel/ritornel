@@ -108,6 +108,10 @@ fn send<M: Method<Params = DiscCommandParams, Result = Receipt>>(
 /// Every drive, once the server has found them and knows what is in them.
 async fn drives(client: &Client) -> Result<Vec<DiscDrive>, ritornel_client::Error> {
     let began = Instant::now();
+    // The server looks at its drives because it is asked, and answers at once
+    // with how they stood before.
+    client.call::<DiscsList>(&NoParams {}).await?;
+    tokio::time::sleep(LOOK).await;
     loop {
         let drives = client.call::<DiscsList>(&NoParams {}).await?.drives;
         let identifying = drives
@@ -169,7 +173,6 @@ fn rip(args: &RipArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), E
             if !matches!(now.state, DiscDriveState::Ripping | DiscDriveState::Adding) {
                 return Ok(now);
             }
-            tokio::time::sleep(LOOK).await;
         }
     })?;
     said.map_err(Error::Output)?;

@@ -52,6 +52,7 @@ const _: () = {
 
 const SG_IO: libc::c_int = 0x2285;
 const CDROM_EJECT: libc::c_int = 0x5309;
+const CDROM_LOCKDOOR: libc::c_int = 0x5329;
 const CDROM_SELECT_SPEED: libc::c_int = 0x5322;
 const FROM_DRIVE: libc::c_int = -3;
 const NO_DATA: libc::c_int = -1;
@@ -114,12 +115,10 @@ fn is_drive(name: &str) -> bool {
 
 pub(crate) fn eject(disc: &str) -> Result<(), Failed> {
     let device = Device::open(disc)?;
-    // SAFETY: the device is a CD drive's, and the call takes no argument.
-    let done = unsafe { libc::ioctl(device.0.as_raw_fd(), CDROM_EJECT as _, 0) };
-    if done < 0 {
-        return Err(failed(io::Error::last_os_error()));
-    }
-    Ok(())
+    // `udev` locks the door of a drive as a disc goes in. If it cannot be
+    // unlocked, as while the disc is mounted, ejecting it says so.
+    device.ask(CDROM_LOCKDOOR, 0).ok();
+    device.ask(CDROM_EJECT, 0)
 }
 
 /// Always a CD drive's: another kind of device could take the same ioctl
@@ -162,14 +161,21 @@ impl Device {
     pub(crate) fn set_speed(&self, times: Option<u16>) -> Result<(), Failed> {
         // The kernel's own call, since it keeps the command from a device
         // opened only for reading. 0 is the fastest.
-        let times = libc::c_int::from(times.unwrap_or(0));
+        self.ask(CDROM_SELECT_SPEED, times.unwrap_or(0).into())
+    }
+
+    /// One of the kernel's calls for CD drives that take a number: `request`
+    /// is never one that takes a pointer.
+    fn ask(&self, request: libc::c_int, number: libc::c_int) -> Result<(), Failed> {
         // SAFETY: the device is a CD drive's, and the call takes a number and
-        // no pointer.
-        let done = unsafe { libc::ioctl(self.0.as_raw_fd(), CDROM_SELECT_SPEED as _, times) };
-        if done < 0 {
-            return Err(failed(io::Error::last_os_error()));
+        // no pointer, as above.
+        match unsafe { libc::ioctl(self.0.as_raw_fd(), request as _, number) } {
+            0 => Ok(()),
+            // The status the drive refused with, which is no error to the
+            // kernel.
+            1.. => Err(Failed::Other(io::Error::other("the drive refused"))),
+            _ => Err(failed(io::Error::last_os_error())),
         }
-        Ok(())
     }
 }
 
