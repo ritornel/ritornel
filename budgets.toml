@@ -72,12 +72,12 @@
 # Leaving a service alone that refuses a request, and sending it again, adds
 # 189: 175 in the shared client and 14 in the providers' own numbers.
 # 186: 172 in the shared client and 14 in the providers' own numbers.
-# Identifying an album by its discs adds 835: the policy's second step in the
+# Identifying an album by its discs adds 837: the policy's second step in the
 # domain (197), the steps in order in the engine (165), what a release is
 # identified by in the catalogue (162), which releases have a disc in the
 # plugin boundary (30) and in MusicBrainz's reader (152), and the developer's
-# `identify` command (129).
-max_shipped_loc = 232911
+# `identify` command (131).
+max_shipped_loc = 232913
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

@@ -163,8 +163,10 @@ For developers, and in no shipped build:
                      MusicBrainz, and print what came of each as a line of
                      JSON. It exists so that a test run can score
                      identification before a server stores what it finds or
-                     does it in the background. It changes nothing in the
-                     library, and runs while no server does
+                     does it in the background. It runs while no server
+                     does, and changes nothing in the library. In the data
+                     directory it writes the lock file, and SQLite may make
+                     an index (-shm) beside a database with a pending log
 ";
 
 /// The command line, as clap reads it.

@@ -10,8 +10,9 @@
 //! It takes the data directory's lock, as `serve` does, so it runs while no
 //! server does. It changes nothing in the library. What it writes beside it is
 //! the lock file, and the `-shm` index that SQLite needs to read a database
-//! left with a pending log. Each run asks MusicBrainz again, at the pace of work nobody waits for. What it
-//! sends is disc IDs and the release IDs that files are tagged with.
+//! left with a pending log. Each run asks MusicBrainz again, at the pace of
+//! work nobody waits for. What it sends is disc IDs and the release IDs that
+//! files are tagged with.
 //!
 //! Each release with files gives one line of JSON:
 //!
@@ -333,5 +334,9 @@ mod tests {
             help.contains("before a server stores what it finds"),
             "{help}"
         );
+        // And what it writes.
+        for written in ["lock file", "-shm"] {
+            assert!(help.contains(written), "{written}: {help}");
+        }
     }
 }
