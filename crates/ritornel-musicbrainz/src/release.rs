@@ -515,6 +515,10 @@ impl CreditSource for MusicBrainz {
         &CREDITS
     }
 
+    fn takes(&self, release: &ExternalId) -> bool {
+        release.scheme == RELEASE && is_mbid(&release.value)
+    }
+
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,
@@ -534,7 +538,7 @@ impl MusicBrainz {
         release: &ExternalId,
         priority: Priority,
     ) -> Result<Option<ReleaseCredits>, Error> {
-        if release.scheme != RELEASE || !is_mbid(&release.value) {
+        if !self.takes(release) {
             return Err(Error::source(
                 "MusicBrainz is asked for credits only by a release ID",
             ));

@@ -543,11 +543,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 2", "version = 0", "counts from 1"),
-            ("version = 2", "", "missing field `version`"),
+            ("version = 3", "version = 0", "counts from 1"),
+            ("version = 3", "", "missing field `version`"),
             (
-                "version = 2",
-                "version = 2\nname = \"x\"",
+                "version = 3",
+                "version = 3\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -587,7 +587,7 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("2", 40));
+        assert_eq!((version, digest.len()), ("3", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
@@ -625,9 +625,9 @@ mod tests {
             );
         }
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 2", "version = 3", 1);
+        let next = SHIPPED.replacen("version = 3", "version = 4", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("3-"));
+        assert!(next.recorded_version().starts_with("4-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
@@ -637,7 +637,7 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "2-37041602093e70788ae4c96b70a596707ff3de12"
+            "3-ffd5d4446594c2fc6785c84c706180022b9d3d30"
         );
     }
 }

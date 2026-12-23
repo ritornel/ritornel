@@ -105,8 +105,7 @@ pub struct DiscMatch {
 
 /// Why no release fits. They are in the order they are found in, so of
 /// several the last came nearest to fitting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Misfit {
     /// There is no release to test.
     NoCandidate,
@@ -134,17 +133,44 @@ pub enum Misfit {
     SeveralFit,
 }
 
-/// The identifiers to look up for an album whose files each carry `claims`:
-/// by scheme as the step orders them, and in each scheme the one that most
-/// files carry first.
-pub fn identifiers_to_try(claims: &[Vec<Identifier>], step: FileIdentifier<'_>) -> Vec<Identifier> {
+impl Misfit {
+    /// A plain name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoCandidate => "no_candidate",
+            Self::TooFewFiles => "too_few_files",
+            Self::UnknownLength => "unknown_length",
+            Self::TrackCount => "track_count",
+            Self::Lengths => "lengths",
+            Self::Titles => "titles",
+            Self::Artist => "artist",
+            Self::Album => "album",
+            Self::Version => "version",
+            Self::Discs => "discs",
+            Self::SeveralFit => "several_fit",
+        }
+    }
+}
+
+/// The identifiers to look up for an album whose files each carry `claims`,
+/// of those that can be looked up: by scheme as the step orders them, and in
+/// each scheme the one that most files carry first. And whether they are all
+/// of them, or only as many as the step allows.
+pub fn identifiers_to_try(
+    claims: &[Vec<Identifier>],
+    step: FileIdentifier<'_>,
+    can_be: impl Fn(&Identifier) -> bool,
+) -> (Vec<Identifier>, bool) {
     let step = step.settings();
     let mut to_try = Vec::new();
     for scheme in &step.schemes {
         // Each with the files that carry it, in the order first met.
         let mut carried: Vec<(&Identifier, BTreeSet<usize>)> = Vec::new();
         for (file, claims) in claims.iter().enumerate() {
-            for claim in claims.iter().filter(|claim| claim.scheme == *scheme) {
+            for claim in claims
+                .iter()
+                .filter(|of| of.scheme == *scheme && can_be(of))
+            {
                 match carried.iter_mut().find(|(known, _)| *known == claim) {
                     Some((_, files)) => {
                         files.insert(file);
@@ -156,8 +182,9 @@ pub fn identifiers_to_try(claims: &[Vec<Identifier>], step: FileIdentifier<'_>) 
         carried.sort_by_key(|(_, files)| std::cmp::Reverse(files.len()));
         to_try.extend(carried.into_iter().map(|(claim, _)| claim.clone()));
     }
+    let all = to_try.len() <= step.max_identifiers;
     to_try.truncate(step.max_identifiers);
-    to_try
+    (to_try, all)
 }
 
 /// The release among `candidates` that is the album: that of the first scheme,
@@ -211,10 +238,11 @@ struct Edition {
     discs: BTreeSet<usize>,
 }
 
-/// A service said different things of one edition, so nothing it said of it
-/// can be gone by.
+/// What a service said of an edition cannot be gone by: it said another thing
+/// of it elsewhere, or not of which album it is, by which the pressings of one
+/// album are told from two albums.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Contradiction;
+pub struct Unusable;
 
 impl<'a> DiscSearch<'a> {
     /// The search for the album of these files, with no disc known.
@@ -235,7 +263,7 @@ impl<'a> DiscSearch<'a> {
         &mut self,
         files: &[usize],
         releases: impl IntoIterator<Item = (DiscCandidate, Vec<usize>)>,
-    ) -> Result<(), Contradiction> {
+    ) -> Result<(), Unusable> {
         for (told, is_disc) in releases {
             let (album, limits) = (self.album, self.step.limits());
             let edition = self
@@ -246,8 +274,8 @@ impl<'a> DiscSearch<'a> {
                     told: told.clone(),
                     discs: BTreeSet::new(),
                 });
-            if edition.told != told {
-                return Err(Contradiction);
+            if edition.told != told || told.album.value.trim().is_empty() {
+                return Err(Unusable);
             }
             if is_disc
                 .iter()

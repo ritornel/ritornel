@@ -155,8 +155,10 @@ fn most_first(names: impl Iterator<Item = String>) -> Vec<String> {
 /// one of its files. One that may not be the disc's, or that is of a single
 /// file with the whole disc in it, is left out.
 ///
-/// Layouts of the very same files are of one disc. Two that share only some
-/// cannot both be right, so a release with such a pair has no known disc.
+/// Layouts of the very same files, in the same order, are of one disc. Two that
+/// share files in any other way cannot both be right, so a release with such a
+/// pair has no known disc. Nor is one that has its files in another order than
+/// they are played in a disc of the release.
 fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, Vec<Disc>> {
     let mut places: HashMap<i64, (Id, usize)> = HashMap::new();
     for (release, files) in files {
@@ -166,7 +168,7 @@ fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, V
                 .map(|(place, file)| (*file, (*release, place))),
         );
     }
-    // By their files, so in playing order.
+    // By their files, in the order of the disc.
     let mut found: HashMap<Id, BTreeMap<Vec<usize>, Vec<String>>> = HashMap::new();
     for layout in layouts
         .iter()
@@ -182,19 +184,17 @@ fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, V
         else {
             continue;
         };
-        let mut files: Vec<usize> = on.iter().map(|(_, place)| *place).collect();
-        files.sort_unstable();
-        let ids = found.entry(*release).or_default().entry(files).or_default();
-        if !ids.contains(&layout.disc_id) {
-            ids.push(layout.disc_id.clone());
-        }
+        let files: Vec<usize> = on.iter().map(|(_, place)| *place).collect();
+        let discs = found.entry(*release).or_default();
+        discs.entry(files).or_default().push(layout.disc_id.clone());
     }
     found.retain(|_, discs| {
         let mut taken = HashSet::new();
         discs.keys().flatten().all(|file| taken.insert(*file))
     });
     let discs = found.into_iter().map(|(release, discs)| {
-        let discs = discs.into_iter().map(|(files, ids)| Disc { files, ids });
+        let discs = discs.into_iter().filter(|(files, _)| files.is_sorted());
+        let discs = discs.map(|(files, ids)| Disc { files, ids });
         (release, discs.collect())
     });
     discs.collect()

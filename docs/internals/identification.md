@@ -18,15 +18,15 @@ library ──► Releases::evidence ──► identify (engine), step by step:
 
 ### By identifier
 
-`identifiers_to_try` picks the identifiers to look up from those the files carry: by scheme in the policy's order, and in each scheme the one that most files carry first. The domain's `identify` tests the releases that come back scheme by scheme and gives the release of the first scheme in which exactly one fits. A scheme in which none fits passes to the next. One in which several fit is a tie. Two identifiers of one release count once.
+`identifiers_to_try` picks the identifiers to look up from those that the files carry and a provider takes (`CreditSource::takes`): by scheme in the policy's order, and in each scheme the one that most files carry first. When there are more than the policy lets it try, a release that fits is only asked about, as one that was not tried may fit too. The domain's `identify` tests the releases that come back scheme by scheme and gives the release of the first scheme in which exactly one fits. A scheme in which none fits passes to the next. One in which several fit is a tie. Two identifiers of one release count once, and it is a failure when the provider gives two accounts of it that differ.
 
 ### By disc
 
-A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share some files and not others contradict each other, and the step then has no disc to go by for that release.
+A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files in the same order. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share files in any other way contradict each other, and the step then has no disc to go by for that release. A layout that has the files in another order than the release plays them is no disc of it either.
 
 `DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
-1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, the answers cannot be gone by, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
+1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, or when an edition comes without an identifier of its album, the answers cannot be gone by, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
 2. An edition must pass the fit test, as any other.
 3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found.
 4. The editions that are left are grouped by album. Those of one album are its pressings, and the files are that album. Editions of two albums or more are a tie, which attaches nothing.
@@ -36,7 +36,7 @@ The release that stands for the album is chosen by the policy's `representative`
 
 ## The policy
 
-`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version and a list of steps. There are two kinds of step: `file_identifier` tries the identifiers in the files, and `disc_id` the IDs of the album's discs. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only proposed (`ask`), and the thresholds of the fit test. `file_identifier` also says which identifier schemes to try and in what order, and `disc_id` which of several pressings stands for the album. The file has a comment for each setting.
+`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version and a list of steps. There are two kinds of step: `file_identifier` tries the identifiers in the files, and `disc_id` the IDs of the album's discs. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only proposed (`ask`, as a match that may not be the only one always is), and the thresholds of the fit test. `file_identifier` also says which identifier schemes to try and in what order, and `disc_id` which of several pressings stands for the album. The file has a comment for each setting.
 
 `Policy::effective` lays overrides over the shipped policy. They are a table for each step, by its kind, with only the settings that change:
 
@@ -48,7 +48,7 @@ fit.titles = 0.95
 
 An unknown step or setting, a value of the wrong type or form, or a number out of range is an error, in the file and in an override. `Policy::effective` is the only way to make a `Policy`, and a `Policy` the only source of a `Step`, so the rules never run on settings that were not checked.
 
-`Policy::recorded_version` is what to record with a release that was attached: the shipped version, a hyphen, and the SHA-1 of every setting in force, such as `2-3704…`. It is made from the settings and not from how they were written, so an override that changes nothing gives the shipped value.
+`Policy::recorded_version` is what to record with a release that was attached: the shipped version, a hyphen, and the SHA-1 of every setting in force, such as `3-ffd5…`. It is made from the settings and not from how they were written, so an override that changes nothing gives the shipped value.
 
 ## The fit test
 
@@ -79,7 +79,7 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 
 ## The `identify` command
 
-`ritornel-server identify --data-dir <dir>` tries to identify every release of a library at MusicBrainz and prints a line of JSON for each: the release, the step that decided, the outcome (`attached`, `asked`, `tie`, `nothing` or `failed`) and its reason, the album, the edition, and whether it is owned. It exists so that a test run can score identification before there is anywhere to store a match and a background job to look for them. It asks at background priority, and changes nothing in the library. In the data directory it writes the lock file, and SQLite may make or update the `-shm` index beside a database that was left with a pending log. Only a build with the `invent` and `musicbrainz` features has it, which no shipped one is.
+`ritornel-server identify --data-dir <dir>` tries to identify every release of a library at MusicBrainz and prints a line of JSON for each: the release, the step that decided, the outcome (`attached`, `asked`, `tie`, `nothing` or `failed`) and its reason, which is `incomplete_answer` for a match that was asked about because another was not looked at, the album, the edition, and whether it is owned. It exists so that a test run can score identification before there is anywhere to store a match and a background job to look for them. It asks at background priority, and changes nothing in the library. In the data directory it writes the lock file, and SQLite may make or update the `-shm` index beside a database that was left with a pending log. Only a build with the `invent` and `musicbrainz` features has it, which no shipped one is.
 
 ## Decisions
 
@@ -97,10 +97,11 @@ A fit rests on the `Candidate`, which is what the service said. It can be stored
 
 ## Known limits
 
-- Files that are one disc of a larger release do not fit it, also when the disc is known. The rest may be a DVD that was never ripped.
+- Files that are one disc of a larger release do not fit it, also when the disc is known. The rest may be a DVD that was never ripped, whose tracks count as any others. A medium of data tracks alone, or of none, does not count, so the CD beside it fits and can be owned.
 - An edition counts as owned when no other fits, so files of one disc of a larger set count as the edition that is that disc alone.
 - Rip logs of which two share some files, such as one of a compilation made from two discs, leave their album without known discs.
 - Of two disc IDs for one disc, one may be another album's. When releases of both albums fit, that is a tie.
+- Files without track numbers are in the library in the order of their names, and have no known disc unless that is the disc's order.
 - Files whose discs are numbered in another order than the release's do not fit it.
 - Two pressings of one album that the files' tags both name are a tie, as `file_identifier` does not group releases by album. A match by that step names no album.
 - One file that holds a whole disc is not split into tracks by the scan, so its release has too few files.

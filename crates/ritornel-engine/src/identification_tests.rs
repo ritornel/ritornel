@@ -15,7 +15,9 @@ use ritornel_source::{
 };
 
 use crate::Id;
-use crate::identification::{Decision, Identified, Policy, Releases, Services, identify};
+use crate::identification::{
+    Decision, Identified, Identifier, Policy, Releases, Services, identify,
+};
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
 
@@ -265,6 +267,9 @@ struct Fake {
     discs: BTreeMap<String, Vec<DiscRelease>>,
     releases: Vec<ReleaseCredits>,
     broken: Option<String>,
+    /// Whether it answers with its releases in turn, whatever is asked for, as
+    /// a service does that has made one release of several.
+    merged: bool,
     asked: Mutex<Vec<String>>,
 }
 
@@ -318,6 +323,9 @@ impl DiscSource for Fake {
     }
 }
 
+/// An identifier that the fake cannot be asked by.
+const UNUSABLE: &str = "not an ID";
+
 impl CreditSource for Fake {
     fn description(&self) -> &'static Description {
         &FAKE
@@ -327,6 +335,10 @@ impl CreditSource for Fake {
         &FAKE_CREDITS
     }
 
+    fn takes(&self, release: &ExternalId) -> bool {
+        release.scheme == "musicbrainz:release" && release.value != UNUSABLE
+    }
+
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,
@@ -334,6 +346,13 @@ impl CreditSource for Fake {
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>> {
         Box::pin(async move {
             self.ask(&release.value, priority)?;
+            if release.value == UNUSABLE {
+                return Err(Error::source("refused"));
+            }
+            if self.merged {
+                let nth = self.asked.lock().unwrap().len() - 1;
+                return Ok(Some(self.releases[nth % self.releases.len()].clone()));
+            }
             let mut known = self.releases.iter();
             Ok(known.find(|of| of.edition == *release).cloned())
         })
@@ -698,4 +717,159 @@ fn library_is_read_in_place() {
     assert!(releases.evidence(Id::from_bytes([9; 16])).is_none());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     Releases::open(&scratch.path().join("none.db")).unwrap_err();
+}
+
+/// Ten tracks in the order of their titles, no two of one length.
+const TEN: [Song; 10] = [
+    ("Amber", 60),
+    ("Brook", 65),
+    ("Copper", 70),
+    ("Dune", 75),
+    ("Ember", 80),
+    ("Fern", 85),
+    ("Gale", 90),
+    ("Harbour", 95),
+    ("Iris", 100),
+    ("Jetty", 105),
+];
+
+/// [`TEN`] in files without a number, so that the library has them by title,
+/// and logs that have them in these orders.
+fn unnumbered(logs: &[&[Song]]) -> Rig {
+    let mut rig = Rig::new();
+    for (seed, (title, sectors)) in (1..).zip(TEN) {
+        let tags = [
+            ("TIT2", title),
+            ("TPE1", "Moss Arcade"),
+            ("TALB", "Tin Weather"),
+        ];
+        let bytes = aiff(sectors, seed, &tags);
+        write(&mut rig, &format!("{FOLDER}/{title}.aiff"), &bytes);
+    }
+    for (number, songs) in (1..).zip(logs) {
+        write(
+            &mut rig,
+            &format!("{FOLDER}/{number}.log"),
+            log(songs, 0).as_bytes(),
+        );
+    }
+    rig.scan();
+    rig
+}
+
+#[tokio::test]
+async fn layout_in_another_order_than_the_files_gives_no_disc() {
+    let mut swapped = TEN;
+    swapped.swap(8, 9);
+    assert_eq!(only(&unnumbered(&[&TEN])).discs, [disc(&TEN, 0)]);
+    // Nine titles in ten are in order, and every length is near enough.
+    let evidence = only(&unnumbered(&[&swapped]));
+    assert_eq!(evidence.discs, []);
+    let fake = Fake {
+        discs: BTreeMap::from([(
+            disc_id(&swapped),
+            vec![pressing("1", "g", 1987, &[&swapped])],
+        )]),
+        ..Fake::default()
+    };
+    let found = found(&evidence, &fake).await;
+    assert_eq!((found.step, fake.asked.lock().unwrap().len()), (None, 0));
+    // Two orders contradict each other, and neither is taken.
+    for logs in [[&TEN, &swapped], [&swapped, &TEN]] {
+        let logs = logs.map(|songs| &songs[..]);
+        assert_eq!(only(&unnumbered(&logs)).discs, []);
+    }
+}
+
+#[test]
+fn retired_file_is_not_the_albums() {
+    let mut rig = ripped();
+    // Another song takes its place, on another album.
+    let tags = [
+        ("TIT2", "Vane"),
+        ("TPE1", "Fern Depot"),
+        ("TALB", "Copper Hours"),
+    ];
+    let path = format!("{FOLDER}/03 Relay.aiff");
+    write(&mut rig, &path, &aiff(400, 99, &tags));
+    rig.scan();
+    let retired = "SELECT count(*) FROM source_item WHERE retired_at_ms IS NOT NULL";
+    assert_eq!(rig.one(retired), "1");
+    assert_eq!(evidence(&rig)["Tin Weather"].album.files.len(), 2);
+}
+
+/// Evidence that carries these identifiers on every file, and no disc.
+fn carrying(identifiers: &[(&str, &str)]) -> Evidence {
+    let mut evidence = only(&ripped());
+    evidence.discs.clear();
+    for of in &mut evidence.identifiers {
+        let all = identifiers.iter().map(|(scheme, value)| Identifier {
+            scheme: (*scheme).to_owned(),
+            value: (*value).to_owned(),
+        });
+        of.extend(all);
+    }
+    evidence
+}
+
+const MUSICBRAINZ: &str = "musicbrainz:release";
+
+/// The release that [`tagged`] tags the files with, by other identifiers.
+fn releases(values: &[&str]) -> Fake {
+    let one = tagged(&FIRST).1.releases.remove(0);
+    let releases = values.iter().map(|value| ReleaseCredits {
+        edition: ExternalId::new(MUSICBRAINZ, *value),
+        ..one.clone()
+    });
+    Fake {
+        releases: releases.collect(),
+        ..Fake::default()
+    }
+}
+
+#[tokio::test]
+async fn identifiers_left_untried_leave_a_match_to_ask_about() {
+    let ids = ["a", "b", "c", "d", "e"];
+    let carried = ids.map(|id| (MUSICBRAINZ, id));
+    let fake = releases(&["a"]);
+    let few = found(&carrying(&carried[..4]), &fake).await;
+    assert!(matches!(few.decision, Decision::Attach(_)), "{few:?}");
+    let many = found(&carrying(&carried), &fake).await;
+    assert!(matches!(many.decision, Decision::Ask(_)), "{many:?}");
+}
+
+#[tokio::test]
+async fn identifiers_that_no_service_takes_are_no_tries() {
+    let mut carried = vec![(MUSICBRAINZ, UNUSABLE)];
+    carried.extend(["1", "2", "3", "4"].map(|id| ("discogs:release", id)));
+    carried.push((MUSICBRAINZ, "a"));
+    let (evidence, fake) = (carrying(&carried), releases(&["a"]));
+    let discogs_first = "file_identifier.schemes = [\"discogs:release\", \"musicbrainz:release\"]";
+    let found = found_by(discogs_first, &evidence, &fake).await.unwrap();
+    assert_eq!(attached(found).2, "a");
+    assert_eq!(*fake.asked.lock().unwrap(), ["a"]);
+}
+
+#[tokio::test]
+async fn two_accounts_of_one_tagged_release_are_a_failure() {
+    let evidence = carrying(&[(MUSICBRAINZ, "a"), (MUSICBRAINZ, "b")]);
+    // Both are now known as one.
+    let mut fake = releases(&["c", "c"]);
+    fake.merged = true;
+    assert_eq!(attached(found(&evidence, &fake).await).2, "c");
+    fake.releases[1].version_notes.push("Live".to_owned());
+    found_by("", &evidence, &fake).await.unwrap_err();
+    fake.releases.reverse();
+    found_by("", &evidence, &fake).await.unwrap_err();
+}
+
+#[test]
+fn disc_that_two_logs_agree_on_is_known_once() {
+    let mut rig = ripped();
+    for path in ["again.log", "Misc/rip.log", "../rip.log"] {
+        let path = format!("{FOLDER}/{path}").replace("Tin Weather/../", "");
+        write(&mut rig, &path, log(&FIRST, 0).as_bytes());
+    }
+    rig.scan();
+    assert_eq!(only(&rig).discs, [disc(&FIRST, 0)]);
 }

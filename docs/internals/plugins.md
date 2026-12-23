@@ -32,7 +32,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 
 - **`HistorySource`** (`sync<'a>(&'a self, sink: &'a mut dyn Sink, full: bool) -> BoxFuture<'a, Result<Synced, Error>>`) — Reads plays and loved tracks from an external source and delivers them in batches to the core.
 - **`Catalogue`** (`description() -> &'static Description`, `disc(disc_id) -> Question`, `ask<'a>(&'a self, question: &'a Question, priority: Priority) -> BoxFuture<'a, Result<Reply, Error>>`) — Its `Description` gives the stable key its replies are stored under, its display name, and the pace and concurrency it keeps to. `ask` asks a catalogue one question and returns its `Reply`: the HTTP status (200, or 404 for a thing it does not know) and the JSON body (verbatim for a single-page reply, or with paged `releases` merged). `Priority` says whether a listener waits for the answer (`Interactive`) or nobody does (`Background`), and the catalogue sends the first kind first. It only fetches: the core keeps the reply and reads it itself (see [`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
-- **`CreditSource`** (`description() -> &'static Description`, `credit_description() -> &'static CreditDescription`, `release_credits<'a>(&'a self, release: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>`) — Says who made one release. It stands apart from `Catalogue`, and a plugin implements either or both. See "Credits" below.
+- **`CreditSource`** (`description() -> &'static Description`, `credit_description() -> &'static CreditDescription`, `takes(&self, release: &ExternalId) -> bool`, `release_credits<'a>(&'a self, release: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>`) — Says who made one release. It stands apart from `Catalogue`, and a plugin implements either or both. See "Credits" below.
 - **`DiscSource`** (`description() -> &'static Description`, `reader_version() -> u32`, `disc_releases<'a>(&'a self, disc_id: &'a str, priority: Priority) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>`) — Says which releases have a CD, to identify an album by. See "Discs" below.
 - **`Sink`** — The handle the core passes into `HistorySource::sync`. It reads the source's last stored cursor (`cursor`), commits a `Batch` of `ImportRecord` values together with a `Span` and new opaque `cursor` in a single transaction (`commit`), reconciles the current `Love` list (`loves`), reports `Progress`, and exposes cancellation (`stopping`).
 
@@ -64,7 +64,7 @@ A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescri
 - **`supplies`:** the schemes of the links it returns.
 - **`reader_version`:** the version of how it reads its service's replies. It goes up when the same reply would read differently.
 
-`release_credits` has three outcomes:
+`takes` says whether it can be asked by an identifier: in a scheme that it resolves, and in that scheme's form. `release_credits` has three outcomes:
 
 | Outcome | Value |
 |---|---|

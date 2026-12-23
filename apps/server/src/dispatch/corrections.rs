@@ -821,7 +821,7 @@ pub(crate) mod tests {
 
     /// An AIFF file of CD audio exactly `sectors` long, tagged in an ID3
     /// chunk with its title, artist, album and track.
-    fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
         let frames = sectors * 588;
         let mut frames_of_tags = Vec::new();
         for (id, text) in tags {

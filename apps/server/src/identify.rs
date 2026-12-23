@@ -22,9 +22,11 @@
 //!  "edition":{"scheme":"musicbrainz:release","value":"…"},"owned":false}
 //! ```
 //!
-//! `outcome` is `attached`, `asked` (a match that the policy leaves to the
-//! listener), `tie`, `nothing`, or `failed` when MusicBrainz gave no answer,
-//! and `reason` is why for the last two. `step` is the step of the policy
+//! `outcome` is `attached`, `asked` (a match that is left to the listener),
+//! `tie`, `nothing`, or `failed` when MusicBrainz gave no answer, and `reason`
+//! is why for the last two. A match is `asked` for the reason
+//! `incomplete_answer` when another that may be as good was not looked at, and
+//! without a reason when the policy says to. `step` is the step of the policy
 //! that decided, or null when none had anything to go by. See
 //! docs/internals/identification.md.
 
@@ -56,7 +58,7 @@ struct Line {
     release: ReleaseId,
     step: Option<&'static str>,
     outcome: &'static str,
-    reason: Option<serde_json::Value>,
+    reason: Option<String>,
     album: Option<Identifier>,
     edition: Option<Identifier>,
     owned: bool,
@@ -96,7 +98,7 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
                 line.step = step;
                 line.say(decision);
             }
-            Err(error) => line.reason = Some(error.to_string().into()),
+            Err(error) => line.reason = Some(error.to_string()),
         }
         let text = serde_json::to_string(&line).map_err(|error| other(&error))?;
         writeln!(out, "{text}").map_err(Error::Output)?;
@@ -113,6 +115,7 @@ impl Line {
             }
             Decision::Ask(found) => {
                 self.outcome = "asked";
+                self.reason = (!found.complete).then(|| "incomplete_answer".to_owned());
                 found
             }
             Decision::Tie => {
@@ -121,7 +124,7 @@ impl Line {
             }
             Decision::Nothing(misfit) => {
                 self.outcome = "nothing";
-                self.reason = serde_json::to_value(misfit).ok();
+                self.reason = Some(misfit.name().to_owned());
                 return;
             }
         };
@@ -129,6 +132,7 @@ impl Line {
             album,
             edition,
             owned,
+            ..
         } = found;
         (self.album, self.edition, self.owned) = (album, Some(edition.id), owned);
     }
@@ -160,7 +164,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::dispatch::corrections::tests::{DISC, REPLY, scanned, write_disc_as};
+    use crate::dispatch::corrections::tests::{DISC, REPLY, aiff, scanned, write_disc_as};
     use crate::testing::{Scratch, env};
 
     /// A data directory whose library is the invented disc and its log, as
@@ -298,6 +302,35 @@ mod tests {
             failed["reason"],
             "MusicBrainz will not take this request (400)"
         );
+    }
+
+    #[test]
+    fn log_in_another_order_than_the_files_is_not_asked_about() {
+        let scratch = Scratch::new();
+        let folder = scratch.path().join("music/Tin Weather");
+        std::fs::create_dir_all(&folder).unwrap();
+        // Without numbers, the library has the files by name.
+        for (seed, (name, sectors)) in (1..).zip([("a", 75), ("b", 120), ("c", 90)]) {
+            let tags = [
+                ("TIT2", name),
+                ("TPE1", "Moss Arcade"),
+                ("TALB", "Tin Weather"),
+            ];
+            let bytes = aiff(sectors, seed, &tags);
+            std::fs::write(folder.join(name).with_extension("aiff"), bytes).unwrap();
+        }
+        let log = "Exact Audio Copy\n 1 | 0:00.00 | 0:01.00 | 0 | 74\n \
+                   2 | 0:01.00 | 0:01.15 | 75 | 164\n 3 | 0:02.15 | 0:01.45 | 165 | 284\n";
+        std::fs::write(folder.join("rip.log"), log).unwrap();
+        let (core, scratch, session) = scanned(scratch, None, Arc::new(SystemClock));
+        drop((core, session));
+        let fake = FakeMusicBrainz::start();
+        let line = only(identified(&scratch.path().join("data"), &fake));
+        assert_eq!(
+            (&line["step"], &line["outcome"]),
+            (&Value::Null, &json!("nothing"))
+        );
+        assert!(fake.seen().is_empty());
     }
 
     #[test]

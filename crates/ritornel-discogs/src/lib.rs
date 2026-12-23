@@ -230,6 +230,10 @@ impl CreditSource for Discogs {
         &CREDITS
     }
 
+    fn takes(&self, release: &ExternalId) -> bool {
+        id_in(RELEASE, release).is_ok()
+    }
+
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,

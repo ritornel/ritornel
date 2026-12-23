@@ -306,12 +306,16 @@ pub trait CreditSource: fmt::Debug + Send + Sync {
     /// What its credits are, and the identifiers it goes by.
     fn credit_description(&self) -> &'static CreditDescription;
 
+    /// Whether this is an identifier that it can be asked by: in a scheme that
+    /// it resolves, and in that scheme's form.
+    fn takes(&self, release: &ExternalId) -> bool;
+
     /// Asks for a release's credits, once the service's limits and the
     /// requests ahead of it allow. `None` is an answer: the service has no
     /// such release. The client may have asked a few times before it returns
     /// an error. Nothing is sent again after that: it is the caller's to
-    /// decide, by [`Error::retry_after`]. An identifier in a scheme it does
-    /// not resolve is refused, and nothing is sent.
+    /// decide, by [`Error::retry_after`]. One that it does not
+    /// [take](Self::takes) is refused, and nothing is sent.
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,

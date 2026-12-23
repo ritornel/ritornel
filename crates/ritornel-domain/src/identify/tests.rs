@@ -592,10 +592,12 @@ fn identifiers_are_tried_by_scheme_and_then_by_files() {
     let first = |claims: &[Vec<Identifier>], schemes: &str, most: usize| {
         let changes = format!("schemes = {schemes}\nmax_identifiers = {most}");
         let policy = policy(&format!("[file_identifier]\n{changes}"));
-        identifiers_to_try(claims, file_identifier(&policy))
+        identifiers_to_try(claims, file_identifier(&policy), |of| of.value != "0")
     };
     let tried = |schemes, most| -> Vec<String> {
-        let tried = first(&claims, schemes, most).into_iter();
+        let (tried, all) = first(&claims, schemes, most);
+        assert_eq!(all, most >= 4);
+        let tried = tried.into_iter();
         tried
             .map(|of| format!("{}:{}", of.scheme, of.value))
             .collect()
@@ -608,8 +610,15 @@ fn identifiers_are_tried_by_scheme_and_then_by_files() {
     // Of two that as many files carry, the one met first goes first.
     let level = [vec![identifier("tin", "8")], vec![identifier("tin", "4")]];
     let expected = [identifier("tin", "8"), identifier("tin", "4")];
-    assert_eq!(first(&level, both, 9), expected);
-    assert_eq!(first(&[], both, 9), []);
+    assert_eq!(first(&level, both, 9), (expected.to_vec(), true));
+    assert_eq!(first(&[], both, 9), (vec![], true));
+    // One that cannot be looked up takes no other's place.
+    let mut with_none = claims.to_vec();
+    with_none
+        .iter_mut()
+        .for_each(|of| of.push(identifier("tin", "0")));
+    assert_eq!(first(&with_none, both, 4), first(&claims, both, 4));
+    assert!(first(&with_none, both, 4).1);
 }
 
 /// A release named for a disc, with the media that are the disc.
@@ -727,7 +736,7 @@ fn edition_is_told_of_in_one_way() {
             let mut search = DiscSearch::new(&album, step.unwrap());
             let [first, second] = both.map(|of| [of.clone()]);
             search.add(&[0, 1], first).unwrap();
-            assert_eq!(search.add(&[2, 3], second), Err(Contradiction));
+            assert_eq!(search.add(&[2, 3], second), Err(Unusable));
         }
     }
 }
@@ -836,4 +845,39 @@ fn files_tell_enough_or_none_is_asked_for() {
         album.files[1].length_ms = None;
         assert_eq!(tells_enough(&album, limits), Err(Misfit::UnknownLength));
     }
+}
+
+#[test]
+fn album_without_an_identifier_is_no_album() {
+    let policy = policy("");
+    let album = files(4);
+    let step = policy.steps().find_map(|step| match step {
+        Step::DiscId(step) => Some(step),
+        Step::FileIdentifier(_) => None,
+    });
+    for unnamed in ["", " "] {
+        let both = ["1", "2"].map(|id| on_disc((id, unnamed, None)));
+        let mut search = DiscSearch::new(&album, step.unwrap());
+        assert_eq!(search.add(&[0, 1, 2, 3], both), Err(Unusable));
+    }
+}
+
+#[test]
+fn misfits_have_names_of_their_own() {
+    let names = [
+        Misfit::NoCandidate,
+        Misfit::TooFewFiles,
+        Misfit::UnknownLength,
+        Misfit::TrackCount,
+        Misfit::Lengths,
+        Misfit::Titles,
+        Misfit::Artist,
+        Misfit::Album,
+        Misfit::Version,
+        Misfit::Discs,
+        Misfit::SeveralFit,
+    ]
+    .map(Misfit::name);
+    let distinct: BTreeSet<_> = names.iter().collect();
+    assert_eq!(distinct.len(), names.len());
 }

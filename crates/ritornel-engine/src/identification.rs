@@ -11,7 +11,7 @@ use ritornel_domain::identify::{
 };
 pub use ritornel_domain::identify::{Identifier, Policy};
 use ritornel_source::{
-    Contributor, CreditSource, DiscRelease, DiscSource, Error, ExternalId, Priority,
+    Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Priority,
     ReleaseCredits, Track, TrackKind,
 };
 
@@ -40,7 +40,8 @@ pub struct Identified {
 pub enum Decision {
     /// It is this album.
     Attach(Match),
-    /// It seems to be this album, which the policy leaves to the listener.
+    /// It seems to be this album, which is left to the listener: by the
+    /// policy, or because the match is not [complete](Match::complete).
     Ask(Match),
     /// Releases that cannot be told apart fit it, so nothing is attached and
     /// no later step was tried.
@@ -60,6 +61,9 @@ pub struct Match {
     /// the files' tags name may be any pressing that their tagger picked, so
     /// it is not.
     pub owned: bool,
+    /// Whether every release that a service might have named was looked at.
+    /// Otherwise another album may fit as well, which nobody would see.
+    pub complete: bool,
 }
 
 /// Tries the steps of `policy` in order, up to the first that attaches a
@@ -82,8 +86,8 @@ pub async fn identify(
         };
         let decision = match (found, step.outcome()) {
             (None, _) => continue,
-            (Some(Ok(found)), Outcome::Attach) => Decision::Attach(found),
-            (Some(Ok(found)), Outcome::Ask) => Decision::Ask(found),
+            (Some(Ok(found)), Outcome::Attach) if found.complete => Decision::Attach(found),
+            (Some(Ok(found)), _) => Decision::Ask(found),
             (Some(Err(Misfit::SeveralFit)), _) => Decision::Tie,
             (Some(Err(misfit)), _) => Decision::Nothing(misfit),
         };
@@ -116,32 +120,45 @@ async fn by_file_identifier(
     step: FileIdentifier<'_>,
     services: Services<'_>,
 ) -> Result<Found, Error> {
-    let to_try = identify::identifiers_to_try(&evidence.identifiers, step);
+    let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
+    let taker = |id: &ExternalId| services.releases.iter().find(|of| of.takes(id));
+    let (to_try, all) = identify::identifiers_to_try(&evidence.identifiers, step, |of| {
+        taker(&id_of(of)).is_some()
+    });
     if to_try.is_empty() {
         return Ok(None);
     }
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
         return Ok(Some(Err(misfit)));
     }
-    let mut candidates = Vec::new();
-    for Identifier { scheme, value } in to_try {
-        let knows = |of: &&&dyn CreditSource| {
-            let mut schemes = of.credit_description().resolves.iter();
-            schemes.any(|resolves| resolves.scheme == scheme)
-        };
-        let Some(service) = services.releases.iter().find(knows) else {
-            continue;
-        };
-        let id = ExternalId::new(&scheme, value);
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for id in to_try.iter().map(id_of) {
+        let Some(service) = taker(&id) else { continue };
         let release = service.release_credits(&id, Priority::Background).await?;
-        candidates.extend(release.as_ref().map(candidate));
+        for told in release.iter().map(candidate) {
+            // A service may have made one release of two.
+            if candidates
+                .iter()
+                .any(|had| had.id == told.id && *had != told)
+            {
+                return Err(unusable(service.description()));
+            }
+            candidates.push(told);
+        }
     }
     let found = identify::identify(&evidence.album, &candidates, step);
     Ok(Some(found.map(|edition| Match {
         album: None,
         edition: edition.clone(),
         owned: false,
+        complete: all,
     })))
+}
+
+/// The failure of a service whose answers cannot be gone by.
+fn unusable(service: &Description) -> Error {
+    let name = service.name;
+    Error::source(format!("{name} says of one release what cannot be gone by"))
 }
 
 /// Asks about one disc after another, for as long as a release that has them
@@ -166,10 +183,8 @@ async fn by_discs(
             releases.extend(known.await?);
         }
         let releases = releases.iter().map(disc_candidate);
-        search.add(&disc.files, releases).map_err(|_| {
-            let name = services.discs.description().name;
-            Error::source(format!("{name} says different things of one release"))
-        })?;
+        let added = search.add(&disc.files, releases);
+        added.map_err(|_| unusable(services.discs.description()))?;
         found = search.found();
         if found.as_ref().is_err_and(|of| *of != Misfit::SeveralFit) {
             break;
@@ -179,6 +194,7 @@ async fn by_discs(
         album: Some(of.album),
         edition: of.edition,
         owned: of.owned,
+        complete: true,
     })))
 }
 

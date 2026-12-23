@@ -1,7 +1,7 @@
 # How an album's release is identified at an online service. The steps are
 # tried in order. Raise `version` with any change: what is attached to an album
 # records it.
-version = 2
+version = 3
 
 # A release that the album's files name by its ID at a service.
 [[step]]
@@ -11,7 +11,8 @@ on = true
 outcome = "attach"
 # The kinds of ID to try, in this order.
 schemes = ["musicbrainz:release", "discogs:release"]
-# The most IDs of one album to look up.
+# The most IDs of one album to look up. When the files have more, a release
+# that fits is only asked about, whatever `outcome` says.
 max_identifiers = 4
 
 # When a release fits the files. Shares and likenesses are from 0 to 1, and
