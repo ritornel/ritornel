@@ -52,6 +52,8 @@ mod credits;
 
 const MEASURE: f32 = 1400.;
 const COVER_TOP: f32 = 30.;
+/// Where the header ends in the window, once it is the compact strip.
+const HEADER_FOOT: f32 = TITLE_BAR + banner::STRIP;
 /// Between the cover and the picture of your years under it.
 const YEARS_GAP: f32 = 30.;
 /// How many of the artist's other records are read for the row at the foot.
@@ -1056,6 +1058,22 @@ impl Layout {
             size(px(self.side), px(self.side)),
         )
     }
+
+    /// How long the line under the header is, with the cover there. It is as
+    /// wide as the tracks while the cover is beside them, and comes across the
+    /// gap between the two as the cover goes up. Once the cover is past the
+    /// line it has the whole width: the rest of it was behind the cover.
+    fn line(&self, cover: Bounds<Pixels>) -> f32 {
+        let pinned = TITLE_BAR + COVER_TOP;
+        let gone = (pinned - f32::from(cover.top())) / (pinned + self.side - HEADER_FOOT);
+        if !self.beside {
+            self.content
+        } else if gone < 1. {
+            self.tracks_width() + gone.max(0.) * COLUMN_GAP
+        } else {
+            self.content
+        }
+    }
 }
 
 fn gutter(width: f32) -> f32 {
@@ -1375,6 +1393,12 @@ impl Render for Album {
             expects_portrait: false,
             portrait: None,
             picture: (1., 1.),
+            // In the light the header is a band of its own, to both edges.
+            line: if theme::dark() {
+                layout.line(layout.bounds(top, self.leaves.get()))
+            } else {
+                tracks_width
+            },
         };
         let actions = Actions {
             up: Rc::new(|page: &mut Self, cx: &mut Context<Self>| page.up_to_artist(cx)),
@@ -2166,6 +2190,40 @@ mod tests {
                 let header = px((banner::HEIGHT - top).max(banner::STRIP));
                 assert_eq!(at(cx, "album-years-area").top(), header, "at {top}");
             });
+        }
+    }
+
+    /// Dark, the header has no edge but this line.
+    #[gpui::test]
+    fn line_under_the_header_follows_the_cover_out(cx: &mut gpui::TestAppContext) {
+        assert!(theme::dark());
+        for (window, tracks, content) in [(1100., 676., 1020.), (1400., 900., 1320.)] {
+            let (page, _, _, cx) = laid_out(30, 3, true, (window, 760.), cx);
+            let (mut before, mut during, mut after) = (0, 0, 0);
+            let mut across = px(0.);
+            go_through(&page, cx, |top, cx| {
+                let (line, cover) = (at(cx, "banner-line"), at(cx, "album-cover"));
+                assert_eq!(line.left(), px(40.));
+                if cover.bottom() <= line.bottom() - px(1.) {
+                    after += 1;
+                    assert_eq!(line.size.width, px(content), "at {top}");
+                } else if near(cover.top(), px(COVER_TOP)) {
+                    before += 1;
+                    assert!(near(line.size.width, px(tracks)), "at {top}");
+                } else if cover.bottom() > line.bottom() + px(1.) {
+                    // Its end is in the gap, and the cover hides what is to come.
+                    during += 1;
+                    across = across.max(line.size.width - px(tracks));
+                    let gap = px(40. + tracks)..=cover.left();
+                    assert!(gap.contains(&line.right()), "{line:?} {cover:?} at {top}");
+                }
+            });
+            // It has come nearly all of the way by then.
+            assert!(across > px(COLUMN_GAP * 0.8), "{across:?} at {window}");
+            assert!(
+                before > 5 && during > 5 && after > 5,
+                "{before} {during} {after}"
+            );
         }
     }
 

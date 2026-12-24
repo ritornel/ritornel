@@ -57,6 +57,8 @@ pub(crate) struct Banner {
     pub portrait: Option<(Arc<RenderImage>, Instant)>,
     /// The picture's opacity and scale, for an artist's entrance.
     pub picture: (f32, f32),
+    /// How long the line at its foot is, from the page's margin.
+    pub line: f32,
 }
 
 /// What the way out does.
@@ -324,13 +326,14 @@ impl Banner {
             full
         };
         let words_right = column + (full - column) * ((p - 0.8) / 0.2).max(0.);
-        if !self.artist {
+        if self.line > 0. {
             banner = banner.child(
                 div()
+                    .debug_selector(|| "banner-line".into())
                     .absolute()
                     .left(px(gutter))
                     .bottom_0()
-                    .w(px(full - gutter))
+                    .w(px(self.line))
                     .h(px(1.))
                     .bg(theme::on_media::line()),
             );
@@ -570,6 +573,7 @@ mod tests {
                 expects_portrait: true,
                 portrait: None,
                 picture: (1., 1.),
+                line: 0.,
             };
             let actions = Actions {
                 up: Rc::new(|_: &mut Self, _: &mut Context<Self>| {}),
