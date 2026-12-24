@@ -455,7 +455,7 @@ fn identification_is_shown_in_a_terminal() {
     assert!(shown.starts_with("Online lookups: on\n"), "{shown}");
     let shown = ok(&["identification", "lookups", "--json"]);
     let shown: Value = serde_json::from_str(&shown).unwrap();
-    assert_eq!(shown, json!({ "lookups": true }));
+    assert_eq!(shown, json!({ "automaticLookups": true }));
 
     let list = ok(&["identification", "list", "--outcome", "suggested"]);
     assert_eq!(list, "Nothing is decided about any of these.\n");

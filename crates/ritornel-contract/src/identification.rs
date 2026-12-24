@@ -149,10 +149,9 @@ pub struct IdentificationList {
     /// The library revision it read.
     pub library_revision: u64,
     /// Whether the hub looks its albums up at online services by itself in
-    /// this run, as its configuration says. It is apart from
-    /// `library.settings`' `lookups`, which is for what a listener asks to
-    /// have looked up.
-    pub lookups: bool,
+    /// this run, as its configuration says. What a listener asks to have
+    /// looked up is allowed by `lookups` of `library.settings`.
+    pub automatic_lookups: bool,
     /// Each decision, that of the release that came last first.
     pub identifications: Vec<Identification>,
     /// The `beforeReleaseId` that reads the next page, while there is one.

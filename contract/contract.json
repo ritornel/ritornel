@@ -7333,6 +7333,10 @@
         "IdentificationList": {
           "description": "The result of `identification.list`: one page of what was decided. A release that is not in it, asked for alone, has yet to be identified.",
           "properties": {
+            "automaticLookups": {
+              "description": "Whether the hub looks its albums up at online services by itself in this run, as its configuration says. What a listener asks to have looked up is allowed by `lookups` of `library.settings`.",
+              "type": "boolean"
+            },
             "identifications": {
               "description": "Each decision, that of the release that came last first.",
               "items": {
@@ -7346,10 +7350,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "lookups": {
-              "description": "Whether the hub looks its albums up at online services by itself in this run, as its configuration says. It is apart from `library.settings`' `lookups`, which is for what a listener asks to have looked up.",
-              "type": "boolean"
-            },
             "nextReleaseId": {
               "description": "The `beforeReleaseId` that reads the next page, while there is one.",
               "pattern": "^release_[0-9a-f]{32}$",
@@ -7359,7 +7359,7 @@
           },
           "required": [
             "libraryRevision",
-            "lookups",
+            "automaticLookups",
             "identifications"
           ],
           "type": "object"

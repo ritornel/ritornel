@@ -6810,14 +6810,14 @@ public struct Identification: Codable, Hashable, Sendable {
 }
 
 public struct IdentificationList: Codable, Hashable, Sendable {
+    public var automaticLookups: Bool
     public var identifications: [Identification]
     public var libraryRevision: Int64
-    public var lookups: Bool
     public var nextReleaseId: RitornelID<IDKinds.release>?
-    public init(identifications: [Identification], libraryRevision: Int64, lookups: Bool, nextReleaseId: RitornelID<IDKinds.release>? = nil) {
+    public init(automaticLookups: Bool, identifications: [Identification], libraryRevision: Int64, nextReleaseId: RitornelID<IDKinds.release>? = nil) {
+        self.automaticLookups = automaticLookups
         self.identifications = identifications
         self.libraryRevision = libraryRevision
-        self.lookups = lookups
         self.nextReleaseId = nextReleaseId
     }
 }

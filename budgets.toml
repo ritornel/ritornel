@@ -93,10 +93,10 @@
 # in the engine.
 # A stored form of its own for a match adds 101 in the catalogue.
 # Listing the decisions, and saying whether lookups are on, over the wire adds
-# 393: the call in the server (21), its types (96), two commands (150), the
+# 394: the call in the server (21), its types (96), two commands (151), the
 # paged read in the catalogue (90) and what is shown of a match in the domain
 # (36).
-max_shipped_loc = 234851
+max_shipped_loc = 234852
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -204,8 +204,8 @@ baseline_loc = 8152
 shipped = true
 # Commands for the contract-20 History reads.
 # Naming the releases that a job could not look up adds 3.
-# Showing the decisions about albums, and whether they are looked up, adds 150.
-max_loc = 8942
+# Showing the decisions about albums, and whether they are looked up, adds 151.
+max_loc = 8943
 
 [crates."apps/server"]
 baseline_loc = 37911

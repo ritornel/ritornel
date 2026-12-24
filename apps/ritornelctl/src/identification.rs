@@ -59,8 +59,9 @@ fn params(args: &IdentificationListArgs) -> Result<IdentificationListParams, Err
 
 /// Whether the hub looks albums up by itself.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Lookups {
-    lookups: bool,
+    automatic_lookups: bool,
 }
 
 fn lookups(args: &ServerArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
@@ -73,13 +74,13 @@ fn lookups(args: &ServerArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resul
         client.call::<IdentificationListCall>(&params).await
     })?;
     let lookups = Lookups {
-        lookups: list.lookups,
+        automatic_lookups: list.automatic_lookups,
     };
     server::print(args, out, &lookups, render_lookups)
 }
 
 fn render_lookups(of: &Lookups) -> String {
-    let (state, what) = if of.lookups {
+    let (state, what) = if of.automatic_lookups {
         (
             "on",
             "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs.",
@@ -194,7 +195,7 @@ mod tests {
         };
         let list = IdentificationList {
             library_revision: 1,
-            lookups: true,
+            automatic_lookups: true,
             identifications: vec![
                 found,
                 Identification {
@@ -242,7 +243,7 @@ mod tests {
     fn empty_list_says_so() {
         let list = IdentificationList {
             library_revision: 1,
-            lookups: true,
+            automatic_lookups: true,
             identifications: Vec::new(),
             next_release_id: None,
         };
@@ -280,7 +281,7 @@ mod tests {
 
     #[test]
     fn lookups_say_what_is_sent() {
-        let shown = |lookups| render_lookups(&Lookups { lookups });
+        let shown = |automatic_lookups| render_lookups(&Lookups { automatic_lookups });
         assert!(shown(true).starts_with("Online lookups: on\nMusicBrainz is sent"));
         assert!(shown(false).starts_with("Online lookups: off\nNo album is looked up"));
     }

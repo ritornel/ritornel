@@ -1911,6 +1911,6 @@ async fn list_says_whether_lookups_are_on() {
     for lookups in [true, false] {
         rig.crash_to("", lookups).await;
         let list = rig.call("identification.list", json!({}));
-        assert_eq!(list["lookups"], lookups);
+        assert_eq!(list["automaticLookups"], lookups);
     }
 }

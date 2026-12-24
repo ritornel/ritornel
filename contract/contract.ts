@@ -5866,11 +5866,10 @@ export type IdentificationList = {
   libraryRevision: number,
   /**
    * Whether the hub looks its albums up at online services by itself in
-   * this run, as its configuration says. It is apart from
-   * `library.settings`' `lookups`, which is for what a listener asks to
-   * have looked up.
+   * this run, as its configuration says. What a listener asks to have
+   * looked up is allowed by `lookups` of `library.settings`.
    */
-  lookups: boolean,
+  automaticLookups: boolean,
   /**
    * Each decision, that of the release that came last first.
    */
