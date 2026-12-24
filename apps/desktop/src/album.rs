@@ -1,11 +1,12 @@
 //! An album's page: a reading page of 1,400 points, centred, that stays
 //! about the album. The banner is the artist's banner to the point
 //! (`banner.rs`), with the way back to the artist. The cover is large and
-//! stays beside the tracks while they scroll. Under the cover, one picture
-//! of your years with it; at the left, tracks by disc when there is
-//! more than one, with the other versions of the record under them. Last,
-//! under a rule each, one quiet row of the artist's other records and who made
-//! the album (`credits.rs`).
+//! stays beside the tracks while they scroll, and under it one picture of
+//! your years with it. At the left are the tracks, by disc when there is more
+//! than one, with the other versions of the record under them. Then the cover
+//! goes up with them, and the rest has the whole width, each part under a
+//! rule: one quiet row of the artist's other records, and who made the album
+//! (`credits.rs`).
 //!
 //! What it reads: `albums.get` and `history.album`, and the artist's records
 //! for the row at the foot, read through a view that is closed at once, and
@@ -17,6 +18,7 @@
 //! from the 128-pixel cover (`blur.rs`); a record with no cover has its
 //! soft colours blurred instead.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AppContext, Bounds, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, linear_color_stop, linear_gradient, point,
+    Subscription, Task, Window, canvas, div, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder, px, size,
 };
 use ritornel_contract::methods::{AlbumsGet, AlbumsList, HistoryAlbum};
@@ -50,6 +52,8 @@ mod credits;
 
 const MEASURE: f32 = 1400.;
 const COVER_TOP: f32 = 30.;
+/// Between the cover and the picture of your years under it.
+const YEARS_GAP: f32 = 30.;
 /// How many of the artist's other records are read for the row at the foot.
 const MORE: u64 = 40;
 /// The row at the foot: its covers, and the least gap between them.
@@ -156,6 +160,9 @@ pub(crate) struct Album {
     pub blur: crate::blur::Shown,
     banner_blur: crate::blur::Shown,
     pub(crate) scroll: Entity<ScrollState>,
+    /// How far the page has scrolled when the cover starts to go up with it,
+    /// by the last layout. None while nothing follows the tracks: it stays.
+    leaves: Rc<Cell<Option<f32>>>,
     /// Whether the cover is somewhere else for now: travelling.
     pub cover_away: bool,
     /// How it shows while it arrives or leaves, as the stage moves it.
@@ -270,6 +277,7 @@ impl Album {
             blur: None,
             banner_blur: None,
             scroll,
+            leaves: Rc::default(),
             cover_away: false,
             look: crate::moves::Look::default(),
             _subs: [followed, credited, scrolled],
@@ -755,7 +763,24 @@ impl Album {
     /// width, less Up next's rail when the card moves the page over.
     pub(crate) fn cover_bounds(&self, width: f32, height: f32, cx: &gpui::App) -> Bounds<Pixels> {
         let layout = Layout::new(width, height - TITLE_BAR - PLAYER_BAR);
-        layout.bounds(self.scroll.read(cx).shown())
+        layout.bounds(self.scroll.read(cx).shown(), self.leaves.get())
+    }
+
+    /// Notes when the cover leaves by how tall its parent, the part beside the
+    /// cover, is laid out. The page is drawn again when that has changed.
+    fn measured(&self, layout: Layout, years: bool, cx: &Context<Self>) -> gpui::Canvas<()> {
+        let (cell, page) = (Rc::clone(&self.leaves), cx.entity_id());
+        canvas(
+            move |bounds, _, cx| {
+                let leaves = Some(layout.leaves(f32::from(bounds.size.height), years));
+                if cell.replace(leaves) != leaves {
+                    cx.defer(move |cx| cx.notify(page));
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
     }
 
     /// The best cover there is now, for the journey back.
@@ -927,6 +952,7 @@ impl Album {
         }
         Some(
             div()
+                .debug_selector(|| "album-more".into())
                 .mt(px(64.))
                 .pt(px(26.))
                 .border_t_1()
@@ -955,6 +981,7 @@ impl Album {
 }
 
 /// One layout for the page and the shared picture transition.
+#[derive(Clone, Copy)]
 struct Layout {
     gutter: f32,
     content: f32,
@@ -997,9 +1024,30 @@ impl Layout {
         }
     }
 
-    fn bounds(&self, top: f32) -> Bounds<Pixels> {
+    /// The most that the cover takes with the picture of your years under it,
+    /// which has a gap, a heading and a labelled axis of its own.
+    fn column(&self, years: bool) -> f32 {
+        self.side + if years { 100. + self.chart } else { 0. }
+    }
+
+    /// How tall the part beside the cover is at the least, for what follows it
+    /// to start under the cover as well.
+    fn least(&self, years: bool) -> f32 {
+        (COVER_TOP + self.column(years) - banner::HEIGHT).max(0.)
+    }
+
+    /// How far the page has scrolled when the end of a part beside the cover,
+    /// this tall, comes to the end of the cover's column.
+    fn leaves(&self, part: f32, years: bool) -> f32 {
+        (banner::HEIGHT + part - COVER_TOP - self.column(years)).max(0.)
+    }
+
+    /// Where the cover is with the page scrolled this far: it stays in place
+    /// until it leaves, and from there goes up as the page does.
+    fn bounds(&self, top: f32, leaves: Option<f32>) -> Bounds<Pixels> {
         let (x, y) = if self.beside {
-            (self.gutter + self.content - self.side, COVER_TOP)
+            let gone = leaves.map_or(0., |leaves| (top - leaves).max(0.));
+            (self.gutter + self.content - self.side, COVER_TOP - gone)
         } else {
             (self.gutter, banner::HEIGHT + banner::BELOW - top)
         };
@@ -1082,10 +1130,10 @@ impl Render for Album {
         let layout = Layout::new(width - rail, viewport);
         let Layout {
             gutter,
+            content,
             beside,
             side,
             chart,
-            ..
         } = layout;
         let tracks_width = layout.tracks_width();
         let right = width - gutter - tracks_width;
@@ -1172,7 +1220,7 @@ impl Render for Album {
 
         let mut body = div()
             .pl(px(gutter))
-            .pr(px(right))
+            .pr(px(width - gutter - content))
             .w(px(width))
             .flex()
             .flex_col();
@@ -1194,19 +1242,30 @@ impl Render for Album {
                 )
             })
         });
+        // Only the part of the page below the header can paint or answer input.
+        // The cover alone lies over it.
+        let mask = (banner::HEIGHT - top).max(banner::STRIP);
+        let has_years = years.is_some();
         let mut fixed = None;
         if beside {
-            fixed = Some(
+            let at = layout.bounds(top, self.leaves.get()).origin;
+            let y = f32::from(at.y) - TITLE_BAR;
+            let place = |y: f32| div().absolute().top(px(y)).left(at.x).w(px(side));
+            let years = years.map(|years| {
                 div()
+                    .debug_selector(|| "album-years-area".into())
                     .absolute()
-                    .top(px(COVER_TOP))
-                    .left(layout.bounds(top).origin.x)
-                    .w(px(side))
-                    .flex()
-                    .flex_col()
-                    .child(cover_box)
-                    .children(years.map(|years| div().mt(px(30.)).child(years))),
-            );
+                    .inset_0()
+                    .top(px(mask))
+                    .overflow_hidden()
+                    .child(
+                        place(y + side + YEARS_GAP - mask)
+                            .debug_selector(|| "album-years".into())
+                            .child(years),
+                    )
+            });
+            let cover = place(y).debug_selector(|| "album-cover".into());
+            fixed = Some((years, cover.child(cover_box)));
         } else {
             body = body.child(
                 div()
@@ -1231,12 +1290,24 @@ impl Render for Album {
             });
             let tracks = self.tracks.clone();
             let versions = self.versions(page, cx);
-            self.more_pictures(more_columns(tracks_width), window.scale_factor(), cx);
-            body = body
+            self.more_pictures(more_columns(content), window.scale_factor(), cx);
+            let more = self.more(page, content, window, cx);
+            let credits = self.credits_section(page, content, cx);
+            let follows = more.is_some() || credits.is_some();
+            let mut part = div()
+                .debug_selector(|| "album-tracks".into())
+                .relative()
+                .w(px(tracks_width))
                 .child(tracks)
-                .children(versions)
-                .children(self.more(page, tracks_width, window, cx))
-                .children(self.credits_section(page, tracks_width, cx));
+                .children(versions);
+            if beside && follows {
+                part = part
+                    .min_h(px(layout.least(has_years)))
+                    .child(self.measured(layout, has_years, cx));
+            } else {
+                self.leaves.set(None);
+            }
+            body = body.child(part).children(more).children(credits);
         } else {
             let notice = self.problem.as_ref().map(|problem| {
                 problem.notice(
@@ -1329,8 +1400,6 @@ impl Render for Album {
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
         .wrap_content(move |area| {
-            // Only the part below the header can paint or answer input.
-            let mask = (banner::HEIGHT - top).max(banner::STRIP);
             let content = div()
                 .absolute()
                 .inset_0()
@@ -1345,12 +1414,19 @@ impl Render for Album {
                 .size_full()
                 .opacity(self.look.banner)
                 .child(crate::frost::faded(self.look.banner, banner))
-                .children(fixed.map(|column| crate::frost::faded(self.look.banner, column))),
+                .children(fixed.map(|(years, cover)| {
+                    let column = div().absolute().inset_0().children(years).child(cover);
+                    crate::frost::faded(self.look.banner, column)
+                })),
         )
     }
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "a JSON value's index answers null for what is not there"
+)]
 mod tests {
     use super::*;
     use crate::places::tests::{Answers, hub, until};
@@ -1501,11 +1577,11 @@ mod tests {
     #[test]
     fn more_columns_matches_visible_row_width() {
         assert_eq!(more_columns(100.), 1);
-        let columns = |width| more_columns(Layout::new(width, 772.).tracks_width());
+        let columns = |width| more_columns(Layout::new(width, 772.).content);
         assert_eq!(columns(860.), 6);
-        assert_eq!(columns(900.), 3);
-        assert_eq!(columns(1400.), 6);
-        assert_eq!(columns(3000.), 6);
+        assert_eq!(columns(900.), 6);
+        assert_eq!(columns(1400.), 10);
+        assert_eq!(columns(3000.), 10);
     }
 
     pub(super) fn open_with_link(
@@ -1881,14 +1957,342 @@ mod tests {
         for width in [900., 1180., 1260., 1400., 3400.] {
             for viewport in [432., 617., 772.] {
                 let layout = Layout::new(width, viewport);
-                let cover = layout.bounds(0.);
-                assert_eq!(cover, layout.bounds(banner::SLIDE + 200.));
+                let cover = layout.bounds(0., None);
+                assert_eq!(cover, layout.bounds(banner::SLIDE + 200., None));
                 assert_eq!(cover.right(), px(width - layout.gutter));
                 assert!(layout.tracks_width() >= 476.);
                 // The chart has a 30 pt gap, a heading and a labelled axis.
                 assert!(cover.bottom() + px(100. + layout.chart) < px(TITLE_BAR + viewport));
             }
         }
+    }
+
+    /// The page of an invented album of this many tracks, with years of plays,
+    /// in a window of this size.
+    fn laid_out(
+        tracks: u8,
+        others: usize,
+        credited: bool,
+        window: (f32, f32),
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<Album>,
+        Entity<Link>,
+        Answers,
+        &mut gpui::VisualTestContext,
+    ) {
+        use gpui::VisualContext as _;
+        let answers = Answers::default();
+        plan_album(&answers, 5, tracks);
+        let tile = |n: usize| {
+            let id = Id::from_bytes([n as u8 + 20; 16]);
+            serde_json::json!({
+                "ref": AlbumRef::ReleaseGroup { id: id.into() }, "title": format!("Other {n}"),
+                "trackCount": 9, "durationMs": 0, "versionCount": 1, "year": 1987,
+            })
+        };
+        let list = serde_json::json!({
+            "items": (0..others).map(tile).collect::<Vec<_>>(), "total": others,
+            "offset": 0, "libraryRevision": 5, "catalogRevision": 5,
+        });
+        let span = serde_json::json!([{ "first": 0, "last": tracks - 1 }]);
+        let person = |n: usize| {
+            let role = serde_json::json!({"text": "Guitar", "tracks": span, "implied": false});
+            serde_json::json!({
+                "name": format!("Player {n}"), "tracks": span, "roles": [role], "moreRoles": 0,
+            })
+        };
+        let release = ritornel_contract::ReleaseId::from(Id::from_bytes([7; 16]));
+        let sections = serde_json::json!([{
+            "heading": "performers", "secondary": false,
+            "entries": (0..12).map(person).collect::<Vec<_>>(),
+        }]);
+        let credits = serde_json::json!({
+            "releaseId": release, "providers": [], "moreEntries": 0, "libraryRevision": 5,
+            "identification": {
+                "releaseId": release, "seen": "s", "outcome": "pending", "tied": [],
+                "decidedAtMs": 1, "dormantChoices": [], "moreDormantChoices": 0,
+                "refusals": [], "moreRefusals": 0,
+            },
+            "trackIds": (0..tracks).map(track_id).collect::<Vec<_>>(),
+            "sections": if credited { sections } else { serde_json::json!([]) },
+        });
+        plan(&answers, "albums.list", list);
+        plan(&answers, "albums.credits", credits);
+        let (client, _) = crate::places::tests::scripted(Arc::clone(&answers), None);
+        let net = Net::test_session(client, ritornel_contract::ServerRole::Hub);
+        let (page, link, cx) = open_with_link(net, cx);
+        cx.simulate_window_resize(cx.window_handle(), size(px(window.0), px(window.1)));
+        until(cx, "read the page", |cx| {
+            page.read_with(cx, |page, _| {
+                page.page.is_some() && page.more.len() == others
+            })
+        });
+        if credited {
+            until(cx, "read the credits", |cx| {
+                page.read_with(cx, |page, _| page.credits.is_shown())
+            });
+        }
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        (page, link, answers, cx)
+    }
+
+    fn plan(answers: &Answers, method: &str, answer: serde_json::Value) {
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((method.into(), Ok(answer)));
+    }
+
+    fn track_id(n: u8) -> ritornel_contract::TrackId {
+        Id::from_bytes([n + 100; 16]).into()
+    }
+
+    /// The next read of the album has this many tracks, and years of plays.
+    fn plan_album(answers: &Answers, revision: u64, tracks: u8) {
+        let mut album = album_json(revision, "Invented Album");
+        let row = |n: u8| {
+            serde_json::json!({
+                "trackId": track_id(n),
+                "recordingId": ritornel_contract::RecordingId::from(Id::from_bytes([n + 50; 16])),
+                "releaseId": album["releaseId"], "disc": 1, "track": n + 1, "title": "A Song",
+                "playCount": 0, "copies": [], "loved": false,
+            })
+        };
+        let rows: Vec<serde_json::Value> = (0..tracks).map(row).collect();
+        album["tracks"] = rows.into();
+        let artist = ritornel_contract::ArtistId::from(Id::from_bytes([9; 16]));
+        album["artistCredit"] =
+            serde_json::json!({"text": "Invented Artist", "artistIds": [artist]});
+        let mut history = history_json(revision, 5);
+        history["years"] = serde_json::json!([{"year": 2020, "plays": 5}]);
+        history["span"] = serde_json::json!({"fromYear": 2018, "toYear": 2022});
+        plan(answers, "albums.get", album);
+        plan(answers, "history.album", history);
+    }
+
+    /// Where a part of the page is drawn. The page has the window to itself in
+    /// these tests, without the title bar over it.
+    fn at(cx: &mut gpui::VisualTestContext, part: &'static str) -> Bounds<Pixels> {
+        let bounds = cx.debug_bounds(part);
+        assert!(bounds.is_some(), "{part} is not drawn");
+        bounds.unwrap_or_default()
+    }
+
+    /// Scrolls by this much, and says how far the page has gone.
+    fn scroll(page: &Entity<Album>, dy: f32, cx: &mut gpui::VisualTestContext) -> f32 {
+        let state = page.read_with(cx, |page, _| page.scroll.clone());
+        cx.update(|window, cx| {
+            let viewport = viewport_of(window).1;
+            state.update(cx, |state, cx| state.jump(dy, viewport, cx));
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| state.shown())
+    }
+
+    /// Goes down the whole page and up again, and looks at each step.
+    fn go_through(
+        page: &Entity<Album>,
+        cx: &mut gpui::VisualTestContext,
+        mut look: impl FnMut(f32, &mut gpui::VisualTestContext),
+    ) {
+        for step in [23., -31.] {
+            let mut top = scroll(page, 0., cx);
+            loop {
+                look(top, cx);
+                let next = scroll(page, step, cx);
+                if (next - top).abs() < f32::EPSILON {
+                    break;
+                }
+                top = next;
+            }
+        }
+    }
+
+    fn near(a: Pixels, b: Pixels) -> bool {
+        (f32::from(a) - f32::from(b)).abs() < 0.6
+    }
+
+    #[gpui::test]
+    fn cover_stays_beside_the_tracks_and_leaves_with_them(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 3, true, (1400., 760.), cx);
+        let pinned = px(COVER_TOP);
+        let (mut stayed, mut left) = (0, 0);
+        let mut last: Option<(f32, Pixels)> = None;
+        go_through(&page, cx, |top, cx| {
+            let (cover, tracks) = (at(cx, "album-cover"), at(cx, "album-tracks"));
+            let years = at(cx, "album-years");
+            assert!(near(years.top(), cover.bottom() + px(YEARS_GAP)));
+            assert!(years.bottom() <= at(cx, "album-more").top(), "at {top}");
+            if near(cover.top(), pinned) {
+                stayed += 1;
+            } else {
+                // It went only once the tracks had come to its end.
+                assert!(cover.top() < pinned && tracks.bottom() < pinned + px(620.));
+                left += 1;
+            }
+            // It never goes further than the page does, or the other way.
+            if let Some((before, y)) = last {
+                let (scrolled, went) = (top - before, f32::from(y - cover.top()));
+                let between = 0_f32.min(scrolled) - 0.6..=0_f32.max(scrolled) + 0.6;
+                assert!(between.contains(&went), "{went} for {scrolled} at {top}");
+            }
+            last = Some((top, cover.top()));
+        });
+        assert!(stayed > 20 && left > 5, "{stayed} and {left}");
+    }
+
+    #[gpui::test]
+    fn cover_goes_as_the_page_does_once_it_leaves(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 3, true, (1100., 760.), cx);
+        let mut apart: Option<Pixels> = None;
+        go_through(&page, cx, |top, cx| {
+            let (cover, more) = (at(cx, "album-cover"), at(cx, "album-more"));
+            if cover.top() < px(COVER_TOP - 1.) {
+                let gap = more.top() - cover.top();
+                assert!(near(gap, *apart.get_or_insert(gap)), "{gap:?} at {top}");
+            }
+        });
+        assert!(apart.is_some());
+    }
+
+    /// Its words are the page's, and would not be read on the header.
+    #[gpui::test]
+    fn picture_of_your_years_goes_under_the_header(cx: &mut gpui::TestAppContext) {
+        for tracks in [2, 30] {
+            let (page, _, _, cx) = laid_out(tracks, 3, true, (1400., 760.), cx);
+            go_through(&page, cx, |top, cx| {
+                let header = px((banner::HEIGHT - top).max(banner::STRIP));
+                assert_eq!(at(cx, "album-years-area").top(), header, "at {top}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn wheel_moves_the_cover_with_the_page(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 3, true, (1400., 760.), cx);
+        let leaves = page.read_with(cx, |page, _| page.leaves.get());
+        assert!(leaves.is_some_and(|leaves| leaves > 0.));
+        for (dy, steps) in [(-40., 60), (40., 60)] {
+            for _ in 0..steps {
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: point(px(200.), px(500.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+                let shown = page.read_with(cx, |page, cx| page.scroll.read(cx).shown());
+                let gone = (shown - leaves.unwrap_or_default()).max(0.);
+                assert!(near(at(cx, "album-cover").top(), px(COVER_TOP - gone)));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn what_follows_a_short_list_starts_under_the_cover(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(2, 3, true, (1400., 760.), cx);
+        let mut apart: Option<Pixels> = None;
+        go_through(&page, cx, |top, cx| {
+            let gap = at(cx, "album-more").top() - at(cx, "album-years").bottom();
+            assert!(gap > px(0.), "at {top}");
+            // There is no list for it to stay beside.
+            assert!(near(gap, *apart.get_or_insert(gap)), "{gap:?} at {top}");
+        });
+    }
+
+    #[gpui::test]
+    fn what_follows_the_tracks_has_the_whole_width(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(12, 12, true, (1100., 760.), cx);
+        for (window, content, tracks, across) in [(1100., 1020., 676., 3), (1400., 1320., 900., 4)]
+        {
+            use gpui::VisualContext as _;
+            cx.simulate_window_resize(cx.window_handle(), size(px(window), px(760.)));
+            scroll(&page, 0., cx);
+            assert_eq!(at(cx, "album-tracks").size.width, px(tracks));
+            for part in ["album-more", "credits"] {
+                assert_eq!(at(cx, part).size.width, px(content), "{part} at {window}");
+                assert_eq!(at(cx, part).left(), px(40.));
+            }
+            // The first row of the credits, and the one after it.
+            let first = at(cx, "credit-Player 0").top();
+            let rows = ["credit-Player 2", "credit-Player 3", "credit-Player 4"];
+            let in_first = rows.map(|part| at(cx, part).top() == first);
+            assert_eq!(in_first, [true, across > 3, false], "at {window}");
+        }
+    }
+
+    #[gpui::test]
+    fn cover_that_nothing_follows_stays(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 0, false, (1400., 760.), cx);
+        go_through(&page, cx, |_, cx| {
+            assert_eq!(at(cx, "album-cover").top(), px(COVER_TOP));
+        });
+        // Nor is there room kept under a short list, for a page that fits.
+        let short = page.read_with(cx, |page, _| page.leaves.get());
+        assert_eq!(short, None);
+    }
+
+    #[gpui::test]
+    fn narrow_page_has_the_cover_above_the_tracks(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(12, 3, true, (860., 760.), cx);
+        assert!(cx.debug_bounds("album-cover").is_none());
+        assert_eq!(page.read_with(cx, |page, _| page.leaves.get()), None);
+        for part in ["album-tracks", "album-more", "credits"] {
+            assert_eq!(at(cx, part).size.width, px(780.), "{part}");
+        }
+        let cover = |page: &Album, cx: &gpui::App| page.cover_bounds(860., 760., cx);
+        let before = page.read_with(cx, cover);
+        assert_eq!(
+            before.bottom() + px(30.) - px(TITLE_BAR),
+            at(cx, "album-tracks").top()
+        );
+        let top = scroll(&page, 100., cx);
+        assert_eq!(page.read_with(cx, cover).top(), before.top() - px(top));
+    }
+
+    /// The cover's journey to a wall or a record starts where it is drawn.
+    #[gpui::test]
+    fn journey_starts_where_the_cover_has_gone(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 3, true, (1400., 760.), cx);
+        let cover = |page: &Album, cx: &gpui::App| page.cover_bounds(1400., 760., cx);
+        for dy in [0., 900., 200., -150.] {
+            scroll(&page, dy, cx);
+            let (drawn, from) = (at(cx, "album-cover"), page.read_with(cx, cover));
+            assert!(near(drawn.top(), from.top() - px(TITLE_BAR)));
+            assert_eq!(drawn.left(), from.left());
+        }
+        // Another page over this one, and Back to it.
+        let (top, drawn) = (scroll(&page, 0., cx), at(cx, "album-cover"));
+        assert!(drawn.top() < px(0.));
+        page.update(cx, |page, cx| page.seen(false, cx));
+        page.update(cx, |page, cx| page.seen(true, cx));
+        assert_eq!(scroll(&page, 0., cx), top);
+        assert_eq!(at(cx, "album-cover"), drawn);
+    }
+
+    /// A read that has other tracks moves what follows them, with nobody there
+    /// to scroll.
+    #[gpui::test]
+    fn cover_follows_a_list_that_has_changed(cx: &mut gpui::TestAppContext) {
+        let (page, link, answers, cx) = laid_out(30, 3, true, (1400., 760.), cx);
+        scroll(&page, 900., cx);
+        let before = at(cx, "album-cover").top();
+        plan_album(&answers, 6, 36);
+        let event = ritornel_contract::LibraryEvent {
+            library_revision: 6,
+            catalog_revision: 6,
+            changed: vec![LibraryChange::Stats],
+        };
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(event)))
+        });
+        until(cx, "read the six tracks more", |cx| {
+            page.read_with(cx, |page, _| page.revision == 6)
+        });
+        let after = at(cx, "album-cover").top();
+        // Six rows of 40 points, less what brings it back to its place.
+        assert!(near(after, (before + px(6. * 40.)).min(px(COVER_TOP))));
     }
 
     #[gpui::test]

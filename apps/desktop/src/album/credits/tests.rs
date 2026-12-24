@@ -258,8 +258,8 @@ fn refused_row(standing: &[DecisionId], more: u32) -> Value {
 }
 
 #[test]
-fn columns_follow_the_width_of_the_tracks() {
-    let across = |window: f32| columns(super::super::Layout::new(window, 772.).tracks_width());
+fn columns_follow_the_width_of_the_page() {
+    let across = |window: f32| columns(super::super::Layout::new(window, 772.).content);
     assert_eq!(across(1100.), 3);
     assert_eq!(across(1400.), 4);
     assert_eq!(across(2600.), 4);

@@ -25,8 +25,8 @@ use crate::theme;
 use crate::words::credits::{self as words, Printed};
 
 /// The least width of an entry, and the gaps between entries: three fit across
-/// the tracks in a window of 1,100 points, and four from about 1,400.
-const ENTRY: f32 = 190.;
+/// the page in a window of 1,100 points, and four in one of 1,400.
+const ENTRY: f32 = 244.;
 const ACROSS: f32 = 24.;
 const DOWN: f32 = 16.;
 const MOST_ACROSS: usize = 4;
@@ -649,6 +649,11 @@ impl Credits {
             Subject::Refusal(removed) => self.removed.as_ref() == Some(removed),
         };
         self.trouble = self.trouble.take().filter(|of| is_there(&of.about));
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_shown(&self) -> bool {
+        self.shown.is_some()
     }
 
     /// A read under way is not to land: it is of an old session, or may be from
