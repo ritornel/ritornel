@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::support::{Ended, Scratch, Server, WAIT, logs, ritornelctl_command as ritornelctl, run};
+use super::support::{
+    Ended, Scratch, Server, WAIT, logs, null_output_command, ritornelctl_command as ritornelctl,
+    run,
+};
 
 /// The exit code `ritornelctl` keeps for "no server is running".
 const NO_SERVER: i32 = 4;
@@ -422,6 +425,58 @@ fn server_stop_stops_the_server_cleanly_and_then_finds_none() {
     let none = run(command);
     assert_eq!(none.code, Some(NO_SERVER), "{none:?}");
     assert_eq!(none.stderr, no_server(&data_dir));
+}
+
+#[test]
+fn identification_is_shown_in_a_terminal() {
+    let scratch = scratch();
+    let data_dir = scratch.data_dir();
+    let ctl = |args: &[&str]| {
+        let mut command = ritornelctl(args);
+        command.arg("--data-dir").arg(&data_dir);
+        run(command)
+    };
+    let ok = |args: &[&str]| {
+        let ended = ctl(args);
+        assert_eq!(ended.code, Some(0), "{ended:?}");
+        ended.stdout
+    };
+    // The library is empty, and nothing could be sent anywhere but here.
+    let nowhere = ("RITORNEL_TEST_MUSICBRAINZ_URL", "http://127.0.0.1:9/ws/2/");
+    let with = |variable: &str, flags: &[&str]| {
+        let variables = [nowhere, ("RITORNEL_NO_LOOKUPS", variable)];
+        let mut command = null_output_command(&data_dir, &variables);
+        command.args(flags);
+        Server::start_command(command, true)
+    };
+    let server = with("0", &[]);
+    ok(&["library", "create"]);
+    let shown = ok(&["identification", "lookups"]);
+    assert!(shown.starts_with("Online lookups: on\n"), "{shown}");
+    let shown = ok(&["identification", "lookups", "--json"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown, json!({ "lookups": true }));
+
+    let list = ok(&["identification", "list", "--outcome", "suggested"]);
+    assert_eq!(list, "Nothing is decided about any of these.\n");
+    let list = ok(&["identification", "list", "--json"]);
+    let list: Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list["identifications"], json!([]));
+    assert_eq!(
+        ctl(&["identification", "list", "--outcome", "maybe"]).code,
+        Some(2)
+    );
+    let stopped = server.end("TERM");
+    assert_eq!(stopped.code, Some(0), "{stopped:?}");
+
+    // For one run, by the flag or by its variable.
+    for (variable, flags) in [("0", &["--no-lookups"][..]), ("1", &[])] {
+        let server = with(variable, flags);
+        let shown = ok(&["identification", "lookups"]);
+        assert!(shown.starts_with("Online lookups: off\n"), "{shown}");
+        let stopped = server.end("TERM");
+        assert_eq!(stopped.code, Some(0), "{stopped:?}");
+    }
 }
 
 #[test]

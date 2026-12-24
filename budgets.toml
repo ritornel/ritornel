@@ -92,7 +92,11 @@
 # setting add 195: 145 in the server, 30 in the domain, 17 in the store and 3
 # in the engine.
 # A stored form of its own for a match adds 101 in the catalogue.
-max_shipped_loc = 234458
+# Listing the decisions, and saying whether lookups are on, over the wire adds
+# 404: the calls in the server (37), their types (104), two commands (139),
+# the paged read in the catalogue (88) and what is shown of a match in the
+# domain (36).
+max_shipped_loc = 234862
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -145,14 +149,16 @@ max_replica_virtual_tables = 1
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
 # Contract 20 adds seven History reads.
-max_rpcs = 123
+# Contract 21 adds two identification calls.
+max_rpcs = 125
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
 # Contract 20 adds the types of its History reads.
-max_wire_types = 539
+# Contract 21 adds the seven types of its identification calls.
+max_wire_types = 546
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -198,7 +204,8 @@ baseline_loc = 8152
 shipped = true
 # Commands for the contract-20 History reads.
 # Naming the releases that a job could not look up adds 3.
-max_loc = 8792
+# Showing the decisions about albums, and whether they are looked up, adds 139.
+max_loc = 8931
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -228,7 +235,8 @@ shipped = false
 baseline_loc = 7641
 shipped = true
 # The types of the contract-20 History reads.
-max_loc = 10210
+# The types of the contract-21 identification calls bring it to 10,314.
+max_loc = 10314
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -256,7 +264,8 @@ shipped = true
 # What a person tells pressings apart by, and an album without a release, add
 # 10 beyond what one set of limits takes away. The order of the steps, and the
 # fewest files that each needs, add 30.
-max_loc = 12617
+# What is shown of a match adds 36.
+max_loc = 12653
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0

@@ -6,12 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use ritornel_contract::{
+    DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
+    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS,
+};
 use ritornel_domain::identify::{Candidate, Identifier};
-use ritornel_store::{InvalidationSet, WriteScope};
-use rusqlite::Connection;
+use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::identification::{Evidence, EvidenceHashes, Releases};
-use crate::resolver_task::{EvidenceKey, evidence_key, rows};
+use crate::resolver_task::{EvidenceKey, evidence_key, rows, unsigned};
 use crate::stored_match::StoredMatch;
 use crate::{Catalog, Error, Id, WriteRequest};
 
@@ -143,6 +147,23 @@ fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
     })
 }
 
+/// Reads one row with its release's public ID, or nothing, and logs it, when
+/// what the row holds cannot be read.
+fn readable(row: &rusqlite::Row<'_>) -> Result<Option<(Id, StoredDecision)>, Error> {
+    let release = Id::from_bytes(row.get("public_uuid")?);
+    match decision(row) {
+        Ok(decision) => Ok(Some((release, decision))),
+        // Also one that SQLite cannot give as what its column holds.
+        Err(error) => {
+            tracing::warn!(
+                %release, %error,
+                "a stored decision cannot be read, and counts as none"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// Every decision that can be read, by the release's public ID.
 fn decisions(connection: &Connection) -> Result<BTreeMap<Id, StoredDecision>, Error> {
     let mut statement = connection.prepare(
@@ -152,22 +173,90 @@ fn decisions(connection: &Connection) -> Result<BTreeMap<Id, StoredDecision>, Er
     let mut found = statement.query([])?;
     let mut all = BTreeMap::new();
     while let Some(row) = found.next()? {
-        let release = Id::from_bytes(row.get("public_uuid")?);
-        match decision(row) {
-            Ok(decision) => {
-                all.insert(release, decision);
-            }
-            // Also one that SQLite cannot give as what its column holds.
-            Err(error) => tracing::warn!(
-                %release, %error,
-                "a stored decision cannot be read, and counts as none"
-            ),
-        }
+        all.extend(readable(row)?);
     }
     Ok(all)
 }
 
+fn external(of: Identifier) -> ExternalId {
+    ExternalId {
+        scheme: of.scheme,
+        value: of.value,
+    }
+}
+
 impl Catalog {
+    /// `identification.list`: the decisions, a page at a time, that about the
+    /// release that came into the library last first.
+    pub fn identifications(
+        &self,
+        params: &IdentificationListParams,
+    ) -> Result<IdentificationList, Error> {
+        let limit = params.limit.unwrap_or(DEFAULT_IDENTIFICATIONS);
+        if !(1..=MAX_IDENTIFICATIONS).contains(&limit) {
+            return Err(Error::Invalid("`limit` is from 1 to 500"));
+        }
+        self.read_snapshot(|connection| {
+            // A release's row is its age: IDs are given in order, and one that
+            // is no more keeps its own.
+            let before = match params.before_release_id {
+                None => i64::MAX,
+                Some(release) => connection
+                    .query_row(
+                        "SELECT id FROM entity WHERE public_uuid = ?1 AND kind = 'release'",
+                        [release.as_bytes()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Error::NotFound("no such release"))?,
+            };
+            let mut statement = connection.prepare_cached(
+                "SELECT e.public_uuid, i.*
+                 FROM release_identification i JOIN entity e ON e.id = i.release_id
+                 WHERE i.release_id < ?1
+                   AND (?2 IS NULL OR e.public_uuid = ?2)
+                   AND (?3 IS NULL OR i.outcome = ?3)
+                 ORDER BY i.release_id DESC",
+            )?;
+            let mut found = statement.query((
+                before,
+                params.release_id.as_ref().map(|of| of.as_bytes()),
+                params.outcome.as_ref().map(IdentificationOutcome::as_str),
+            ))?;
+            let mut identifications: Vec<Identification> = Vec::new();
+            let mut next_release_id = None;
+            while let Some(row) = found.next()? {
+                let Some((release, decision)) = readable(row)? else {
+                    continue;
+                };
+                if identifications.len() == limit as usize {
+                    next_release_id = identifications.last().map(|of| of.release_id);
+                    break;
+                }
+                let title = decision.matched.as_ref().map(|of| of.title.clone());
+                let ids = decision.matched.map(|of| (of.album, of.edition));
+                let (album, edition) = ids.unwrap_or_default();
+                identifications.push(Identification {
+                    release_id: release.into(),
+                    outcome: IdentificationOutcome::parse(decision.outcome.as_str()),
+                    step: decision.step,
+                    reason: decision.reason,
+                    album: album.map(external),
+                    edition: edition.map(external),
+                    title,
+                    owned: false,
+                    decided_at_ms: unsigned(row.get("decided_at_ms")?),
+                });
+            }
+            let (library_revision, _) = list_catalog_revisions(connection)?;
+            Ok(IdentificationList {
+                library_revision,
+                next_release_id,
+                identifications,
+            })
+        })
+    }
+
     /// How far the library has come, or `None` while the catalog has yet to
     /// show the last change to it.
     pub fn identification_mark(&self) -> Result<Option<Mark>, Error> {

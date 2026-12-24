@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 20
+public let CONTRACT_VERSION = 21
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -317,6 +317,8 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historySpan = "history.span"
     case historyStream = "history.stream"
     case historyTimeZones = "history.timeZones"
+    case identificationList = "identification.list"
+    case identificationSettings = "identification.settings"
     case imagesFolders = "images.folders"
     case imagesImport = "images.import"
     case importsGet = "imports.get"
@@ -491,6 +493,8 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historySpan: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .identificationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
+    .identificationSettings: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -1600,6 +1604,45 @@ public enum HistorySubject: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("song", forKey: .tag)
+        }
+    }
+}
+
+public struct IdentificationListParams: Codable, Hashable, Sendable {
+    public var beforeReleaseId: RitornelID<IDKinds.release>?
+    public var limit: Int64?
+    public var outcome: IdentificationOutcome?
+    public var releaseId: RitornelID<IDKinds.release>?
+    public init(beforeReleaseId: RitornelID<IDKinds.release>? = nil, limit: Int64? = nil, outcome: IdentificationOutcome? = nil, releaseId: RitornelID<IDKinds.release>? = nil) {
+        self.beforeReleaseId = beforeReleaseId
+        self.limit = limit
+        self.outcome = outcome
+        self.releaseId = releaseId
+    }
+}
+
+public enum IdentificationOutcome: RawRepresentable, Codable, Hashable, Sendable {
+    case attached
+    case suggested
+    case tie
+    case nothing
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "attached": self = .attached
+        case "suggested": self = .suggested
+        case "tie": self = .tie
+        case "nothing": self = .nothing
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .attached: return "attached"
+        case .suggested: return "suggested"
+        case .tie: return "tie"
+        case .nothing: return "nothing"
+        case let .unrecognized(s): return s
         }
     }
 }
@@ -6030,6 +6073,15 @@ public enum Event: Codable, Hashable, Sendable {
     }
 }
 
+public struct ExternalId: Codable, Hashable, Sendable {
+    public var scheme: String
+    public var value: String
+    public init(scheme: String, value: String) {
+        self.scheme = scheme
+        self.value = value
+    }
+}
+
 public struct Fact: Codable, Hashable, Sendable {
     public var head: [Phrase]
     public var kind: FactKind
@@ -6739,6 +6791,47 @@ public struct HubStatus: Codable, Hashable, Sendable {
         self.routes = routes
         self.serverId = serverId
         self.sinceAtMs = sinceAtMs
+    }
+}
+
+public struct Identification: Codable, Hashable, Sendable {
+    public var album: ExternalId?
+    public var decidedAtMs: Int64
+    public var edition: ExternalId?
+    public var outcome: IdentificationOutcome
+    public var owned: Bool
+    public var reason: String?
+    public var releaseId: RitornelID<IDKinds.release>
+    public var step: String?
+    public var title: String?
+    public init(album: ExternalId? = nil, decidedAtMs: Int64, edition: ExternalId? = nil, outcome: IdentificationOutcome, owned: Bool, reason: String? = nil, releaseId: RitornelID<IDKinds.release>, step: String? = nil, title: String? = nil) {
+        self.album = album
+        self.decidedAtMs = decidedAtMs
+        self.edition = edition
+        self.outcome = outcome
+        self.owned = owned
+        self.reason = reason
+        self.releaseId = releaseId
+        self.step = step
+        self.title = title
+    }
+}
+
+public struct IdentificationList: Codable, Hashable, Sendable {
+    public var identifications: [Identification]
+    public var libraryRevision: Int64
+    public var nextReleaseId: RitornelID<IDKinds.release>?
+    public init(identifications: [Identification], libraryRevision: Int64, nextReleaseId: RitornelID<IDKinds.release>? = nil) {
+        self.identifications = identifications
+        self.libraryRevision = libraryRevision
+        self.nextReleaseId = nextReleaseId
+    }
+}
+
+public struct IdentificationSettings: Codable, Hashable, Sendable {
+    public var lookups: Bool
+    public init(lookups: Bool) {
+        self.lookups = lookups
     }
 }
 

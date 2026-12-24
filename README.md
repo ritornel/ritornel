@@ -65,7 +65,7 @@ To add music, open **Settings › Library** in the desktop app and add a music f
 
 ## MusicBrainz
 
-From its first start, a hub looks its albums up at [MusicBrainz](https://musicbrainz.org) in the background to find out which release each is. Upgrading an existing hub starts it too. It sends the MusicBrainz release IDs in your files' tags, and the disc IDs and track lengths (tables of contents) of discs that a rip log or CUE sheet describes, and no file name or path. What it finds is a suggestion, and changes neither your files nor what is shown.
+From its first start, a hub looks its albums up at [MusicBrainz](https://musicbrainz.org) in the background to find out which release each is. Upgrading an existing hub starts it too. It sends the MusicBrainz release IDs in your files' tags, and the disc IDs and track lengths (tables of contents) of discs that a rip log or CUE sheet describes, and no file name or path. What it finds is a suggestion (`ritornelctl identification list`), and changes neither your files nor what is shown.
 
 To stop it, put this in `config.toml` in the data directory and start the server again:
 

@@ -1126,6 +1126,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         HeardFilter,
         HeardOrder,
         HistorySubject,
+        IdentificationOutcome,
         ImportAction,
         ImportProblem,
         InspectedEntity,

@@ -5327,6 +5327,24 @@
           ],
           "x-ritornel-enum-class": "open"
         },
+        "ExternalId": {
+          "description": "What a thing is called at an online service.",
+          "properties": {
+            "scheme": {
+              "description": "The service and the kind of thing, such as `musicbrainz:release`. A client shows one it does not know as it came.",
+              "type": "string"
+            },
+            "value": {
+              "description": "The ID there.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scheme",
+            "value"
+          ],
+          "type": "object"
+        },
         "Fact": {
           "description": "One thing worth saying about what is playing, as Lean back sets it: a line in large type and a smaller one under it.",
           "properties": {
@@ -7273,6 +7291,133 @@
           ],
           "type": "object"
         },
+        "Identification": {
+          "description": "What was decided about one release.",
+          "properties": {
+            "album": {
+              "$ref": "#/$defs/fromServer/$defs/ExternalId",
+              "description": "The album at the service. Left out when none was found, and when the step does not tell it, as a release ID in the files' tags does not."
+            },
+            "decidedAtMs": {
+              "description": "When it was decided, as Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "edition": {
+              "$ref": "#/$defs/fromServer/$defs/ExternalId",
+              "description": "The edition there that fits the files, and stands for the album. An `attached` or `suggested` release has one, also when its album is not told, and no other does."
+            },
+            "outcome": {
+              "$ref": "#/$defs/fromServer/$defs/IdentificationOutcome",
+              "description": "What came of it."
+            },
+            "owned": {
+              "description": "Whether the files are known to be of that very edition.",
+              "type": "boolean"
+            },
+            "reason": {
+              "description": "Why no album was found, or why this one is only suggested, where there is more to say: a word, such as `no_candidate` or `incomplete_answer`.",
+              "type": "string"
+            },
+            "releaseId": {
+              "description": "The release of the library.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "step": {
+              "description": "How the album was looked up, or what was tried last: a word, such as `file_identifier`, `disc_id` or `toc`. Left out when there was nothing to look it up by.",
+              "type": "string"
+            },
+            "title": {
+              "description": "That edition's title there.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "releaseId",
+            "outcome",
+            "owned",
+            "decidedAtMs"
+          ],
+          "type": "object"
+        },
+        "IdentificationList": {
+          "description": "The result of `identification.list`: one page of what was decided. A release that is not in it, asked for alone, has yet to be identified.",
+          "properties": {
+            "identifications": {
+              "description": "Each decision, that of the release that came last first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/Identification"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "The library revision it read.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "nextReleaseId": {
+              "description": "The `beforeReleaseId` that reads the next page, while there is one.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            }
+          },
+          "required": [
+            "libraryRevision",
+            "identifications"
+          ],
+          "type": "object"
+        },
+        "IdentificationOutcome": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "attached",
+                  "description": "The release is this album.",
+                  "type": "string"
+                },
+                {
+                  "const": "suggested",
+                  "description": "It seems to be this album, which is for the listener to say.",
+                  "type": "string"
+                },
+                {
+                  "const": "tie",
+                  "description": "Albums that cannot be told apart fit it, so none is named.",
+                  "type": "string"
+                },
+                {
+                  "const": "nothing",
+                  "description": "No album was found.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What came of identifying a release.\n\nThe set is open where a server writes it: a client shows a word a newer server adds as it came. A server refuses one it does not know in params.",
+          "x-ritornel-enum-class": "open"
+        },
+        "IdentificationSettings": {
+          "description": "The result of `identification.settings`.",
+          "properties": {
+            "lookups": {
+              "description": "Whether the hub looks its albums up at online services by itself in this run, as its configuration says. It is apart from `library.settings`' `lookups`, which is for what a listener asks to have looked up.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "lookups"
+          ],
+          "type": "object"
+        },
         "ImageFolder": {
           "description": "One picture folder the library takes artists' portraits from.",
           "properties": {
@@ -8815,7 +8960,7 @@
               "type": "string"
             },
             "item": {
-              "description": "What the item was. For a scan, a path relative to the root.",
+              "description": "What the item was. For a scan, a path relative to the root, and for an identification of albums, the ID of a release.",
               "type": "string"
             }
           },
@@ -19323,6 +19468,76 @@
             }
           ]
         },
+        "IdentificationListParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.list`.",
+          "properties": {
+            "beforeReleaseId": {
+              "description": "The releases that came into the library before this one; from the newest when left out.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "release"
+            },
+            "limit": {
+              "description": "How many at most, from 1 to 500: 50 when left out.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/IdentificationOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only decisions of this outcome."
+            },
+            "releaseId": {
+              "description": "Only what was decided about this release.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "release"
+            }
+          },
+          "type": "object"
+        },
+        "IdentificationOutcome": {
+          "description": "What came of identifying a release.\n\nThe set is open where a server writes it: a client shows a word a newer server adds as it came. A server refuses one it does not know in params.",
+          "oneOf": [
+            {
+              "const": "attached",
+              "description": "The release is this album.",
+              "type": "string"
+            },
+            {
+              "const": "suggested",
+              "description": "It seems to be this album, which is for the listener to say.",
+              "type": "string"
+            },
+            {
+              "const": "tie",
+              "description": "Albums that cannot be told apart fit it, so none is named.",
+              "type": "string"
+            },
+            {
+              "const": "nothing",
+              "description": "No album was found.",
+              "type": "string"
+            }
+          ]
+        },
         "ImportAction": {
           "description": "What `imports.run` does to a staged run.",
           "oneOf": [
@@ -24335,7 +24550,7 @@
       "since": 18
     }
   },
-  "contractVersion": 20,
+  "contractVersion": 21,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -25286,6 +25501,44 @@
         "$ref": "#/$defs/fromServer/$defs/TimeZonePeriods"
       },
       "since": 18
+    },
+    "identification.list": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationListParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/IdentificationList"
+      },
+      "since": 21
+    },
+    "identification.settings": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/NoParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/IdentificationSettings"
+      },
+      "since": 21
     },
     "images.folders": {
       "kind": "query",

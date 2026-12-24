@@ -228,6 +228,9 @@ enum Command {
     /// Review and correct album matches.
     #[command(subcommand)]
     Curation(CurationCommand),
+    /// Show which online album each release was found to be.
+    #[command(subcommand)]
+    Identification(IdentificationCommand),
     /// Replace the queue and play tracks, a folder or an album.
     #[command(arg = on_arg(PLAYER_TARGET))]
     Play(PlayArgs),
@@ -949,6 +952,37 @@ enum CurationCommand {
     Answer(AnswerArgs),
 }
 
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum IdentificationCommand {
+    /// List what was decided, newest releases first.
+    List(IdentificationListArgs),
+    /// Show whether the hub looks albums up online by itself.
+    ///
+    /// Lookups send release IDs from your files' tags, disc IDs and the track
+    /// lengths of discs. File names and paths stay on the server. `lookups =
+    /// false` under `[identification]` in the hub's config.toml stops them.
+    Lookups(ServerArgs),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct IdentificationListArgs {
+    /// Only this outcome: `attached`, `suggested`, `tie` or `nothing`.
+    #[arg(long, value_name = "outcome")]
+    pub(crate) outcome: Option<String>,
+    /// Only this release, by its ID.
+    #[arg(long, value_name = "release")]
+    pub(crate) release: Option<String>,
+    /// The releases older than this one, as the last page's `--before`
+    /// said; from the newest when left out.
+    #[arg(long, value_name = "release")]
+    pub(crate) before: Option<String>,
+    /// How many at most, up to 500.
+    #[arg(long, value_name = "n")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct DeclineArgs {
     /// The proposal, by its ID.
@@ -1262,6 +1296,9 @@ fn try_run(
         Command::Images(ImagesCommand::Import(args)) => artists::pictures(&args, env, out),
         Command::Jobs(args) => jobs::jobs(&args, env, out),
         Command::Curation(command) => curation(command, env, out),
+        Command::Identification(command) => {
+            crate::identification::identification(&command, env, out)
+        }
         Command::History(args) => history::history(&args, env, out),
         Command::Show(args) => lastfm::show(&args, env, out),
         Command::Lastfm(command) => lastfm::lastfm(&command, env, out, err),
