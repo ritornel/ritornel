@@ -187,8 +187,9 @@ pub(crate) struct Link {
 
 impl EventEmitter<LinkEvent> for Link {}
 
-/// The credits of some album may have changed. It is apart from `LinkEvent`, as
-/// it moves no revision and only an album's page has anything to read again.
+/// The credits of some album may have changed, and nothing else has. It is apart
+/// from `LinkEvent`, as only an album's page has anything to read again. An event
+/// that says more is a `LinkEvent` as it came.
 pub(crate) struct CreditsChanged;
 
 impl EventEmitter<CreditsChanged> for Link {}
@@ -563,13 +564,12 @@ impl Link {
                         continue;
                     }
                 };
-                let (event, credits) = without_matches(event);
                 if link
                     .update(cx, |link, cx| {
-                        if credits {
+                        if is_of_credits_alone(&event) {
                             cx.emit(CreditsChanged);
+                            return;
                         }
-                        let Some(event) = event else { return };
                         let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
                         cx.emit(LinkEvent::Server(event));
                         if restated {
@@ -602,22 +602,18 @@ impl Link {
     }
 }
 
-/// Takes the words out of an event that say that an album was matched, that a
-/// match was decided about, or that credits changed, and says whether it had
-/// any. What is left is for everyone, and `None` when nothing is. A library
-/// whose albums are being looked up sends one every half a minute, and only an
-/// album's page shows anything of it.
-fn without_matches(mut event: Event) -> (Option<Event>, bool) {
-    let Event::Library(library) = &mut event else {
-        return (Some(event), false);
+/// Whether a change is only to what albums are matched to, or to their credits.
+pub(crate) fn is_of_credits(of: &LibraryChange) -> bool {
+    matches!(of, LibraryChange::Identification | LibraryChange::Credits)
+}
+
+/// Whether an event says nothing else. A library whose albums are being looked
+/// up sends one every half a minute, and only an album's page shows any of it.
+fn is_of_credits_alone(event: &Event) -> bool {
+    let Event::Library(event) = event else {
+        return false;
     };
-    let words = library.changed.len();
-    library
-        .changed
-        .retain(|of| !matches!(of, LibraryChange::Identification | LibraryChange::Credits));
-    let had = library.changed.len() < words;
-    let left = !had || !library.changed.is_empty();
-    (left.then_some(event), had)
+    !event.changed.is_empty() && event.changed.iter().all(is_of_credits)
 }
 
 pub(crate) type ServerStop = Shared<BoxFuture<'static, ()>>;
@@ -1147,7 +1143,7 @@ mod tests {
 
         /// Everyone else would read again for nothing.
         #[gpui::test]
-        fn matches_and_credits_are_told_apart_from_the_rest(cx: &mut gpui::TestAppContext) {
+        fn credits_alone_are_told_apart_from_the_rest(cx: &mut gpui::TestAppContext) {
             cx.executor().allow_parking();
             let (net, events, to_client) = rt().block_on(async {
                 let (to_server, _from_client) = mpsc::channel::<String>(16);
@@ -1199,13 +1195,16 @@ mod tests {
                 heard.borrow().last().is_some_and(|last| last.0 == 7)
             });
             let expected = [
-                (2, vec![LibraryChange::Metadata]),
-                (5, vec![LibraryChange::Stats]),
+                (
+                    2,
+                    vec![LibraryChange::Metadata, LibraryChange::Identification],
+                ),
+                (5, vec![LibraryChange::Stats, LibraryChange::Credits]),
                 (6, vec![LibraryChange::Membership]),
                 (7, vec![]),
             ];
             assert_eq!(*heard.borrow(), expected);
-            assert_eq!(credits.get(), 5);
+            assert_eq!(credits.get(), 3);
         }
     }
 }

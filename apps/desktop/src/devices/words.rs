@@ -1191,7 +1191,7 @@ pub(crate) fn refused(reason: ErrorReason) -> Option<&'static str> {
         ErrorReason::RulesStale => "Its rules were changed elsewhere. They’ve been refreshed.",
         ErrorReason::ActionsExpired => "That run’s details are no longer kept.",
         ErrorReason::ReplayGainUnread => "The library’s volume levels are still being read.",
-        ErrorReason::HubUnreachable => "The hub doesn’t answer.",
+        ErrorReason::HubUnreachable => crate::words::HUB_SILENT,
         ErrorReason::NoDevices => "This server syncs no devices.",
         ErrorReason::NotBuilt => "This server was built without device sync.",
         _ => return None,

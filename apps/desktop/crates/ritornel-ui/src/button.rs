@@ -103,6 +103,8 @@ const GLYPH: f32 = 14.;
 pub struct Button {
     id: ElementId,
     label: SharedString,
+    /// What it is called where its label alone does not tell it from others.
+    name: Option<SharedString>,
     role: Role,
     icon: Option<&'static str>,
     busy: bool,
@@ -127,6 +129,7 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            name: None,
             role,
             icon: None,
             busy: false,
@@ -137,6 +140,13 @@ impl Button {
             menu_open: false,
             on_click: None,
         }
+    }
+
+    /// The accessible name, for a label that others on the page have too. It
+    /// begins with the label, for whoever speaks what they see.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// The icon before its label, by name (`icons.rs`).
@@ -303,7 +313,7 @@ impl RenderOnce for Button {
                 .when_some(edge, |button, edge| button.border_1().border_color(edge))
                 .when(self.disabled, |button| button.opacity(theme::DISABLED))
                 .role(A11yRole::Button)
-                .aria_label(self.label.clone())
+                .aria_label(self.name.unwrap_or_else(|| self.label.clone()))
                 .when(!busy && !self.disabled, |button| {
                     button
                         .keyboard_focus(match role {

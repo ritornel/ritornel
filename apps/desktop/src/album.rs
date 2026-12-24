@@ -36,7 +36,7 @@ use ritornel_contract::{
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner};
-use crate::link::{CreditsChanged, Link, LinkEvent};
+use crate::link::{CreditsChanged, Link, LinkEvent, is_of_credits};
 use crate::net::{Net, NoArt};
 use crate::player::{Doing, Player};
 use crate::problem::Problem;
@@ -209,14 +209,24 @@ impl Album {
                     page.more_covers.reset_retries();
                     false
                 }
-                LinkEvent::Server(Event::Library(event))
-                    if event.library_revision > page.revision =>
-                {
-                    !event.changed.is_empty()
+                LinkEvent::Server(Event::Library(event)) => {
+                    let credits = event.changed.iter().any(is_of_credits);
+                    let newer = event.library_revision > page.revision;
+                    let plays_only = !event.changed.is_empty()
                         && event
                             .changed
                             .iter()
-                            .all(|change| *change == LibraryChange::Stats)
+                            .all(|of| *of == LibraryChange::Stats || is_of_credits(of));
+                    // A read of the whole page reads the credits too. A
+                    // service's state moves no revision, so there is none to
+                    // compare for them.
+                    if credits && (plays_only || !newer) {
+                        page.read_credits(cx);
+                    }
+                    if !newer {
+                        return;
+                    }
+                    plays_only
                 }
                 _ => return,
             };
@@ -224,7 +234,6 @@ impl Album {
                 page.read(plays_only, cx);
             }
         });
-        // The event moves no revision, so there is none to compare.
         let credited = cx.subscribe(link, |page: &mut Self, _, _: &CreditsChanged, cx| {
             if !page.gone {
                 page.read_credits(cx);
@@ -496,6 +505,7 @@ impl Album {
             self.row = Arc::new(TileRow::of_album(read.page.tile.clone()));
         }
         self.page = Some(read.page);
+        self.arrange_credits();
         self.problem = None;
     }
 
@@ -1226,7 +1236,7 @@ impl Render for Album {
                 .child(tracks)
                 .children(versions)
                 .children(self.more(page, tracks_width, window, cx))
-                .children(self.credits_section(tracks_width, cx));
+                .children(self.credits_section(page, tracks_width, cx));
         } else {
             let notice = self.problem.as_ref().map(|problem| {
                 problem.notice(

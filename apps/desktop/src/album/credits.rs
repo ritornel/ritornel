@@ -14,7 +14,7 @@ use gpui::{
 use ritornel_client::Error;
 use ritornel_contract::methods::{AlbumsCredits, IdentificationRefuse, IdentificationUndo, Method};
 use ritornel_contract::{
-    AlbumCredits, AlbumGetParams, CommandId, CreditEntry, CreditState, DecisionId, Identification,
+    AlbumCredits, AlbumGetParams, AlbumPage, CommandId, CreditEntry, CreditState, DecisionId,
     IdentificationRefuseParams, IdentificationUndoParams, NamedId, ReleaseId,
 };
 use ritornel_ui::InteractiveExt as _;
@@ -22,7 +22,7 @@ use ritornel_ui::InteractiveExt as _;
 use super::Album;
 use crate::button::{Button, Role};
 use crate::theme;
-use crate::words::credits as words;
+use crate::words::credits::{self as words, Printed};
 
 /// The least width of an entry, and the gaps between entries: three fit across
 /// the tracks in a window of 1,100 points, and four from about 1,400.
@@ -38,6 +38,10 @@ const PAD: f32 = theme::space::LG;
 /// The credits of an album's page, and what is open of them.
 #[derive(Default)]
 pub(super) struct Credits {
+    /// The last answer. It stays when a later read fails.
+    answer: Option<AlbumCredits>,
+    /// The answer as it is shown, while it is about the release that the page
+    /// shows. A group can be set to show another between two reads.
     shown: Option<Shown>,
     reading: Option<Task<()>>,
     /// Whether something changed while nothing could be read.
@@ -48,14 +52,12 @@ pub(super) struct Credits {
     later: bool,
     /// The listener's word about the match, on its way to the server.
     deciding: Option<Task<()>>,
-    /// The refusal made here, while no other match has come.
-    removed: Option<DecisionId>,
-    /// Why the server did not do what was last asked of it.
-    trouble: Option<SharedString>,
+    /// The refusal made here, while it stands and no other match has come.
+    removed: Option<Removed>,
+    trouble: Option<Trouble>,
 }
 
 /// An answer of `albums.credits` in the words that the page says it in.
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     matched: Option<Match>,
     sections: Vec<Section>,
@@ -67,72 +69,98 @@ struct Shown {
 }
 
 /// The match that is in force.
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Match {
     how: &'static str,
     title: SharedString,
     facts: SharedString,
     link: Option<String>,
-    /// What refusing it names, and the row that the listener was shown.
-    named: Option<NamedId>,
-    release: ReleaseId,
+    /// Which match it is, when the service has an ID for it.
+    named: Option<Named>,
+    /// The row that the listener was shown.
     seen: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A match of a release: what refusing it names.
+#[derive(Clone, PartialEq)]
+struct Named {
+    release: ReleaseId,
+    id: NamedId,
+}
+
+/// A match that was refused here.
+#[derive(Clone, Copy, PartialEq)]
+struct Removed {
+    release: ReleaseId,
+    decision: DecisionId,
+}
+
+/// What the listener last asked for, when the server did not do it.
+struct Trouble {
+    about: Subject,
+    words: SharedString,
+}
+
+#[derive(Clone, PartialEq)]
+enum Subject {
+    Match(Named),
+    Refusal(Removed),
+}
+
 struct Section {
     heading: &'static str,
     later: bool,
     entries: Vec<Entry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     name: SharedString,
     roles: SharedString,
     coverage: Option<SharedString>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Source {
     name: SharedString,
     page: Option<String>,
 }
 
 impl Match {
-    fn of(row: Identification) -> Option<Self> {
+    fn of(answer: &AlbumCredits) -> Option<Self> {
+        let row = &answer.identification;
         let how = words::how(&row.outcome)?;
-        let matched = row.matched?;
+        let matched = row.matched.as_ref()?;
+        let named = |id: &ritornel_contract::ExternalId| Named {
+            release: answer.release_id,
+            id: id.clone().into(),
+        };
         Some(Self {
             how,
-            facts: words::facts(&matched).into(),
-            named: matched.id().cloned().map(Into::into),
-            title: matched.title.into(),
-            link: matched.link,
-            release: row.release_id,
-            seen: row.seen,
+            title: matched.title.clone().into(),
+            facts: words::facts(matched).into(),
+            link: matched.link.clone(),
+            named: matched.id().map(named),
+            seen: row.seen.clone(),
         })
     }
 }
 
 impl Entry {
-    fn of(entry: &CreditEntry, tracks: usize) -> Self {
+    fn of(entry: &CreditEntry, printed: &Printed) -> Self {
         Self {
             name: entry.name.clone().into(),
-            roles: words::roles(entry, tracks).into(),
-            coverage: words::coverage(&entry.tracks, tracks).map(Into::into),
+            roles: words::roles(entry, printed).into(),
+            coverage: words::coverage(entry, printed).map(Into::into),
         }
     }
 }
 
 impl Shown {
-    fn of(answer: AlbumCredits) -> Self {
-        let tracks = answer.track_ids.len();
+    fn of(answer: &AlbumCredits, tracks: &[ritornel_contract::TrackRow]) -> Self {
+        let printed = Printed::of(&answer.track_ids, tracks);
         let section = |of: &ritornel_contract::CreditSection| {
             Some(Section {
                 heading: words::heading(&of.heading)?,
                 later: of.secondary,
-                entries: of.entries.iter().map(|e| Entry::of(e, tracks)).collect(),
+                entries: of.entries.iter().map(|e| Entry::of(e, &printed)).collect(),
             })
         };
         let fetched = || {
@@ -150,7 +178,7 @@ impl Shown {
                 })
                 .collect(),
             discogs: fetched().any(|of| of.key == "discogs"),
-            matched: Match::of(answer.identification),
+            matched: Match::of(answer),
         }
     }
 
@@ -188,6 +216,11 @@ fn fold(count: usize, columns: usize, open: bool) -> (usize, Option<String>) {
     } else {
         (limit, Some(words::show_all(count)))
     }
+}
+
+/// What stands between two things on a line.
+fn dot() -> Div {
+    div().text_color(theme::faint()).child("\u{a0}·\u{a0}")
 }
 
 /// Opens a service's page in the browser. The address comes from the service.
@@ -282,7 +315,8 @@ impl Album {
             // What could not be read leaves what is shown as it was.
             let Ok(Ok(answer)) = read.await else { return };
             let _ = page.update(cx, |page, cx| {
-                page.credits.took(answer);
+                page.credits.answer = Some(answer);
+                page.arrange_credits();
                 cx.notify();
             });
         }));
@@ -297,28 +331,36 @@ impl Album {
         }
     }
 
+    /// Works out what is shown, once the album or its credits were read.
+    pub(super) fn arrange_credits(&mut self) {
+        if let Some(page) = &self.page {
+            self.credits.arrange(page);
+        }
+    }
+
     /// The match is not this album.
     fn refuse_match(&mut self, cx: &mut Context<Self>) {
-        let matched = self
-            .credits
-            .shown
-            .as_ref()
-            .and_then(|of| of.matched.as_ref());
-        let Some((matched, named)) = matched.and_then(|of| of.named.clone().map(|id| (of, id)))
-        else {
+        let shown = self.credits.shown.as_ref();
+        let Some(matched) = shown.and_then(|of| of.matched.as_ref()) else {
             return;
         };
-        let (release_id, seen) = (matched.release, matched.seen.clone());
+        let Some(named) = matched.named.clone() else {
+            return;
+        };
+        let (release, id, seen) = (named.release, named.id.clone(), matched.seen.clone());
         self.decide::<IdentificationRefuse>(
+            Subject::Match(named),
             |command_id| IdentificationRefuseParams {
                 command_id,
-                release_id,
+                release_id: release,
                 seen,
-                named,
+                named: id,
             },
-            |credits, done| {
-                credits.removed = Some(done.decision_id);
-                credits.shown = None;
+            move |credits, done| {
+                let decision = done.decision_id;
+                credits.removed = Some(Removed { release, decision });
+                // What is known of the release has the match.
+                credits.answer = credits.answer.take().filter(|of| of.release_id != release);
             },
             words::not_removed,
             cx,
@@ -326,14 +368,12 @@ impl Album {
     }
 
     /// Takes the refusal back, which has the hub look for the album again.
-    fn undo_refusal(&mut self, cx: &mut Context<Self>) {
-        let Some(decision_id) = self.credits.removed else {
-            return;
-        };
+    fn undo_refusal(&mut self, removed: Removed, cx: &mut Context<Self>) {
         self.decide::<IdentificationUndo>(
+            Subject::Refusal(removed),
             |command_id| IdentificationUndoParams {
                 command_id,
-                decision_id,
+                decision_id: removed.decision,
             },
             |credits, _| credits.removed = None,
             words::not_undone,
@@ -342,9 +382,11 @@ impl Album {
     }
 
     /// Tells the server about the match, one thing at a time, and then reads
-    /// what it has made of it.
+    /// what it has made of it. A read that is under way may be from before, so
+    /// it is let go.
     fn decide<M: Method>(
         &mut self,
+        about: Subject,
         params: impl FnOnce(CommandId) -> M::Params,
         done: impl FnOnce(&mut Credits, M::Result) + 'static,
         failed: fn(&Error) -> String,
@@ -358,13 +400,18 @@ impl Album {
         }
         self.credits.trouble = None;
         cx.notify();
+        let trouble = move |error: &Error| {
+            let words = failed(error).into();
+            Some(Trouble { about, words })
+        };
         let params = match ritornel_client::idempotency_key() {
             Ok(key) => params(key.into()),
             Err(error) => {
-                self.credits.trouble = Some(failed(&error).into());
+                self.credits.trouble = trouble(&error);
                 return;
             }
         };
+        self.credits.drop_read();
         let client = Arc::clone(&self.net.client);
         let told = self
             .net
@@ -372,16 +419,14 @@ impl Album {
             .spawn(async move { client.call::<M>(&params).await });
         self.credits.deciding = Some(cx.spawn(async move |page, cx| {
             let answer = told.await;
+            let answer = answer.unwrap_or_else(|join| Err(Error::Transport(join.to_string())));
             let _ = page.update(cx, |page, cx| {
                 page.credits.deciding = None;
                 match answer {
-                    Ok(Ok(answer)) => done(&mut page.credits, answer),
-                    Ok(Err(error)) => page.credits.trouble = Some(failed(&error).into()),
-                    Err(error) => {
-                        let error = Error::Transport(error.to_string());
-                        page.credits.trouble = Some(failed(&error).into());
-                    }
+                    Ok(answer) => done(&mut page.credits, answer),
+                    Err(error) => page.credits.trouble = trouble(&error),
                 }
+                page.arrange_credits();
                 page.read_credits(cx);
                 cx.notify();
             });
@@ -390,10 +435,17 @@ impl Album {
 
     /// The section, `width` points across, or nothing for an album without a
     /// match and credits.
-    pub(super) fn credits_section(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
-        let credits = &self.credits;
-        let shown = credits.shown.as_ref().filter(|shown| !shown.is_empty());
-        if shown.is_none() && credits.removed.is_none() && credits.trouble.is_none() {
+    pub(super) fn credits_section(
+        &self,
+        page: &AlbumPage,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let shown = self.credits.shown.as_ref();
+        let shown = shown.filter(|shown| !shown.is_empty());
+        let removed = self.credits.removed;
+        let removed = removed.filter(|of| of.release == page.release_id);
+        if shown.is_none() && removed.is_none() {
             return None;
         }
         Some(
@@ -404,14 +456,14 @@ impl Album {
                 .border_t_1()
                 .border_color(theme::line())
                 .child(theme::text::PANEL_TITLE.tracked(words::TITLE, theme::ink()))
-                .child(self.match_line(cx))
+                .child(self.match_line(removed, cx))
                 .children(shown.map(|shown| self.credited(shown, width, cx))),
         )
     }
 
     /// Which album it was matched to, how, and the way to say that it is
     /// another, or to take that back.
-    fn match_line(&self, cx: &mut Context<Self>) -> Div {
+    fn match_line(&self, removed: Option<Removed>, cx: &mut Context<Self>) -> Div {
         let credits = &self.credits;
         let line = div()
             .mt(px(2.))
@@ -426,7 +478,6 @@ impl Album {
                 .busy(credits.deciding.is_some())
         };
         let line = if let Some(of) = credits.shown.as_ref().and_then(|of| of.matched.as_ref()) {
-            let dot = || div().text_color(theme::faint()).child("\u{a0}·\u{a0}");
             line.child(of.how)
                 .child(dot())
                 .child(
@@ -443,19 +494,21 @@ impl Album {
                     let button = button("not-this-album", words::NOT_THIS);
                     line.child(button.on_click(cx.listener(|page, _, _, cx| page.refuse_match(cx))))
                 })
-        } else if credits.removed.is_some() {
+        } else if let Some(removed) = removed {
             let button = button("undo-not-this-album", words::UNDO);
             line.child(words::REMOVED)
-                .child(button.on_click(cx.listener(|page, _, _, cx| page.undo_refusal(cx))))
+                .child(button.on_click(cx.listener(move |page, _, _, cx| {
+                    page.undo_refusal(removed, cx);
+                })))
         } else {
             line
         };
-        line.children(credits.trouble.clone().map(|trouble| {
+        line.children(credits.trouble.as_ref().map(|trouble| {
             div()
                 .debug_selector(|| "credits-trouble".into())
                 .max_w_full()
                 .text_color(theme::fail_text())
-                .child(trouble)
+                .child(trouble.words.clone())
         }))
     }
 
@@ -505,7 +558,7 @@ impl Album {
             .children(later)
             .children(left_out.map(|words| quiet("credits-left-out").child(words)))
             .children(state.map(|words| quiet("credits-state").child(words)))
-            .when(shown.has_credits() && !shown.sources.is_empty(), |all| {
+            .when(!shown.sources.is_empty(), |all| {
                 all.child(sources(shown, quiet("credits-sources")))
             })
     }
@@ -522,21 +575,20 @@ impl Album {
         let (count, label) = fold(section.entries.len(), columns, is_open);
         let entries = section.entries.get(..count).unwrap_or_default();
         let button = label.map(|label| {
-            Button::new(
-                SharedString::from(format!("all-{name}")),
-                label,
-                Role::Quiet,
-            )
-            .compact()
-            .on_click(cx.listener(move |page, _, _, cx| {
-                let open = &mut page.credits.open;
-                if open.contains(&name) {
-                    open.retain(|other| *other != name);
-                } else {
-                    open.push(name);
-                }
-                cx.notify();
-            }))
+            let id = SharedString::from(format!("all-{name}"));
+            let named = words::of_heading(&label, name);
+            Button::new(id, label, Role::Quiet)
+                .name(named)
+                .compact()
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    let open = &mut page.credits.open;
+                    if open.contains(&name) {
+                        open.retain(|other| *other != name);
+                    } else {
+                        open.push(name);
+                    }
+                    cx.notify();
+                }))
         });
         heading(name, button).child(grid(entries, columns, width))
     }
@@ -564,7 +616,6 @@ fn heading(name: &'static str, button: Option<Button>) -> Div {
 }
 
 fn sources(shown: &Shown, line: Div) -> Div {
-    let dot = || div().text_color(theme::faint()).child("\u{a0}·\u{a0}");
     let mut line = line
         .flex()
         .flex_wrap()
@@ -584,17 +635,41 @@ fn sources(shown: &Shown, line: Div) -> Div {
 }
 
 impl Credits {
-    fn took(&mut self, answer: AlbumCredits) {
-        let shown = Shown::of(answer);
-        if shown.matched.is_some() {
+    fn arrange(&mut self, page: &AlbumPage) {
+        let answer = self.answer.as_ref();
+        let answer = answer.filter(|of| of.release_id == page.release_id);
+        self.shown = answer.map(|of| Shown::of(of, &page.tracks));
+        if answer.is_some_and(|of| self.removed.is_some_and(|removed| !removed.stands(of))) {
             self.removed = None;
         }
-        self.shown = Some(shown);
+        // What went wrong is said for as long as what it was about is there.
+        let matched = self.shown.as_ref().and_then(|of| of.matched.as_ref());
+        let is_there = |about: &Subject| match about {
+            Subject::Match(named) => matched.and_then(|of| of.named.as_ref()) == Some(named),
+            Subject::Refusal(removed) => self.removed.as_ref() == Some(removed),
+        };
+        self.trouble = self.trouble.take().filter(|of| is_there(&of.about));
     }
 
-    /// A new session, or the hub back with a library that may be another copy.
+    /// A read under way is not to land: it is of an old session, or may be from
+    /// before what the listener has decided. Another follows.
     pub(super) fn drop_read(&mut self) {
         self.reading = None;
+    }
+}
+
+impl Removed {
+    /// Whether the refusal is there to be undone by what the server says now. A
+    /// row with many refusals leaves some out, and counts them.
+    fn stands(self, answer: &AlbumCredits) -> bool {
+        let row = &answer.identification;
+        self.release != answer.release_id
+            || words::how(&row.outcome).is_none()
+                && (row.more_refusals > 0
+                    || row
+                        .refusals
+                        .iter()
+                        .any(|of| of.decision_id == self.decision))
     }
 }
 

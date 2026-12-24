@@ -7,6 +7,9 @@ use ritornel_contract::{
     AlbumPage, DominantColor, HistoryOf, RecordType, Shelf, YearPlays, YearSpan,
 };
 
+/// Why a call was not answered while the hub is away.
+pub(crate) const HUB_SILENT: &str = "The hub doesn’t answer.";
+
 /// A count with its thousands set apart: "1,200".
 pub(crate) fn thousands(count: u64) -> String {
     let digits = count.to_string();
@@ -272,13 +275,15 @@ pub(crate) mod artist {
 /// album it was matched to, and where the credits are from. See
 /// docs/internals/album-credits.md for what the server sends.
 pub(crate) mod credits {
+    use std::collections::{HashMap, HashSet};
+
     use ritornel_client::Error;
     use ritornel_contract::{
-        CreditEntry, CreditHeading, CreditProvider, CreditState, ErrorCode, IdentificationOutcome,
-        MatchedRelease, TrackSpan,
+        CreditEntry, CreditHeading, CreditProvider, CreditState, ErrorCode, ErrorReason,
+        IdentificationOutcome, MatchedRelease, TrackId, TrackRow, TrackSpan,
     };
 
-    use super::plural;
+    use super::{HUB_SILENT, plural};
 
     pub(crate) const TITLE: &str = "Credits";
     pub(crate) const SHOW_LESS: &str = "Show less";
@@ -314,63 +319,104 @@ pub(crate) mod credits {
         format!("Show {}", plural(count as u64, "more credit"))
     }
 
+    /// The accessible name of a button that others beside it are labelled as.
+    pub(crate) fn of_heading(label: &str, heading: &str) -> String {
+        format!("{label}: {heading}")
+    }
+
     /// The entries that the server left out.
     pub(crate) fn left_out(count: u32) -> Option<String> {
         (count > 0).then(|| format!("and {} more", super::thousands(count.into())))
     }
 
-    /// How many tracks some spans hold, each counted once. They come in order.
-    fn held(spans: &[TrackSpan]) -> u64 {
-        let mut next = 0;
-        let mut count = 0;
-        for span in spans {
-            let end = u64::from(span.last) + 1;
-            count += end.saturating_sub(next.max(span.first.into()));
-            next = next.max(end);
+    /// The number and the disc that the page's track list has for each track of
+    /// an answer, in the order of the answer.
+    pub(crate) struct Printed {
+        each: Vec<Option<(i64, i64)>>,
+        several_discs: bool,
+    }
+
+    impl Printed {
+        pub(crate) fn of(answered: &[TrackId], listed: &[TrackRow]) -> Self {
+            use crate::tracks::{disc, number};
+            let listed: HashMap<TrackId, &TrackRow> =
+                listed.iter().map(|song| (song.track_id, song)).collect();
+            let discs: HashSet<i64> = listed.values().map(|song| disc(song)).collect();
+            let place = |id: &TrackId| {
+                let song = listed.get(id)?;
+                Some((disc(song), number(song)?))
+            };
+            Self {
+                each: answered.iter().map(place).collect(),
+                several_discs: discs.len() > 1,
+            }
         }
-        count
+
+        fn total(&self) -> usize {
+            self.each.len()
+        }
+
+        /// How many tracks some spans hold, where they are some of the album's:
+        /// not all of them, and not none, which is that nobody knows which.
+        fn partial(&self, spans: &[TrackSpan]) -> Option<usize> {
+            let held = |span: &TrackSpan| (span.last - span.first) as usize + 1;
+            let count: usize = spans.iter().map(held).sum();
+            (count > 0 && count < self.total()).then_some(count)
+        }
+
+        /// Some of the album's tracks as the list has them: "track 3", "tracks
+        /// 1–2, 4", or "disc 1, track 3; disc 2, tracks 1–2". `None` for all of
+        /// them, and where the list has no number for one.
+        fn reference(&self, spans: &[TrackSpan]) -> Option<String> {
+            self.partial(spans)?;
+            let mut discs: Vec<(i64, Vec<(i64, i64)>)> = Vec::new();
+            for place in spans.iter().flat_map(|span| span.first..=span.last) {
+                let (disc, number) = (*self.each.get(place as usize)?)?;
+                if discs.last().is_none_or(|last| last.0 != disc) {
+                    discs.push((disc, Vec::new()));
+                }
+                let (_, runs) = discs.last_mut()?;
+                match runs.last_mut() {
+                    Some((_, last)) if *last + 1 == number => *last = number,
+                    _ => runs.push((number, number)),
+                }
+            }
+            let said = discs.iter().map(|(disc, runs)| {
+                let each = runs.iter().map(|(first, last)| match first == last {
+                    true => first.to_string(),
+                    false => format!("{first}–{last}"),
+                });
+                let numbers = each.collect::<Vec<_>>().join(", ");
+                let one = matches!(runs[..], [(first, last)] if first == last);
+                let noun = if one { "track" } else { "tracks" };
+                match self.several_discs {
+                    true => format!("disc {disc}, {noun} {numbers}"),
+                    false => format!("{noun} {numbers}"),
+                }
+            });
+            Some(said.collect::<Vec<_>>().join("; "))
+        }
     }
 
-    /// Whether they are some of an album's tracks: not all of them, and not
-    /// none, which is that nobody knows which.
-    fn some_of(spans: &[TrackSpan], total: usize) -> bool {
-        !spans.is_empty() && held(spans) < total as u64
-    }
-
-    /// "3 of 12 tracks", for somebody who is not on all of them.
-    pub(crate) fn coverage(spans: &[TrackSpan], total: usize) -> Option<String> {
-        some_of(spans, total)
-            .then(|| format!("{} of {}", held(spans), plural(total as u64, "track")))
-    }
-
-    /// "track 3" or "tracks 1–2, 4", by their places on the album from 1.
-    fn places(spans: &[TrackSpan]) -> String {
-        let number = |place: u32| u64::from(place) + 1;
-        let each: Vec<String> = spans
-            .iter()
-            .map(|span| match (number(span.first), number(span.last)) {
-                (first, last) if first == last => first.to_string(),
-                (first, last) => format!("{first}–{last}"),
-            })
-            .collect();
-        let noun = if held(spans) == 1 { "track" } else { "tracks" };
-        format!("{noun} {}", each.join(", "))
+    /// "3 of 12 tracks", for somebody who is not on all of them. It is left out
+    /// where every role has just those tracks after it already.
+    pub(crate) fn coverage(entry: &CreditEntry, printed: &Printed) -> Option<String> {
+        let count = printed.partial(&entry.tracks)?;
+        let says_it = !entry.roles.is_empty()
+            && entry.roles.iter().all(|role| role.tracks == entry.tracks)
+            && printed.reference(&entry.tracks).is_some();
+        let total = plural(printed.total() as u64, "track");
+        (!says_it).then(|| format!("{count} of {total}"))
     }
 
     /// What somebody did, each role with its tracks where those are not all of
     /// the album's, and how many more roles there are.
-    pub(crate) fn roles(entry: &CreditEntry, total: usize) -> String {
-        let mut said: Vec<String> = entry
-            .roles
-            .iter()
-            .map(|role| {
-                if some_of(&role.tracks, total) {
-                    format!("{} ({})", role.text, places(&role.tracks))
-                } else {
-                    role.text.clone()
-                }
-            })
-            .collect();
+    pub(crate) fn roles(entry: &CreditEntry, printed: &Printed) -> String {
+        let role = |role: &ritornel_contract::CreditRole| match printed.reference(&role.tracks) {
+            Some(tracks) => format!("{} ({tracks})", role.text),
+            None => role.text.clone(),
+        };
+        let mut said: Vec<String> = entry.roles.iter().map(role).collect();
         if entry.more_roles > 0 {
             said.push(format!("+{}", entry.more_roles));
         }
@@ -408,9 +454,11 @@ pub(crate) mod credits {
         let name = &of.name;
         match of.state {
             CreditState::Waiting => Some("Looking up credits…".to_owned()),
-            CreditState::Failed => Some(format!("Couldn't reach {name}. It will be tried again.")),
-            CreditState::TokenRefused => Some(format!("{name} refused the token.")),
-            CreditState::Unreadable => Some(format!("Couldn't read what {name} sent.")),
+            CreditState::Failed => Some(format!(
+                "Couldn’t get credits from {name}. Trying again within an hour."
+            )),
+            CreditState::TokenRefused => Some(format!("{name} rejected the access token.")),
+            CreditState::Unreadable => Some(format!("Couldn’t read the credits from {name}.")),
             _ => None,
         }
     }
@@ -427,22 +475,24 @@ pub(crate) mod credits {
     }
 
     pub(crate) fn not_removed(error: &Error) -> String {
-        format!("Couldn't remove the match: {}", reason(error))
+        failure("Couldn’t remove the match", error)
     }
 
     pub(crate) fn not_undone(error: &Error) -> String {
-        format!("Couldn't undo: {}", reason(error))
+        failure("Couldn’t undo", error)
     }
 
-    /// Why the server did not do it, in its own words, but for the one refusal
-    /// that is worded for a list.
-    fn reason(error: &Error) -> String {
+    /// Why a call about the match failed. The server's own words are for when it
+    /// refused, and say nothing to a person of a row that is out of date.
+    fn failure(what: &str, error: &Error) -> String {
         match error {
             Error::Call(refused) if refused.kind() == ErrorCode::PlanStale => {
-                "the album has changed. Try again.".to_owned()
+                "The match changed. Check the album and try again.".to_owned()
             }
-            Error::Call(refused) => format!("{}.", refused.message.trim_end_matches('.')),
-            other => format!("{other}."),
+            Error::Call(refused) if refused.reason() != Some(ErrorReason::HubUnreachable) => {
+                format!("{what}: {}.", refused.message.trim_end_matches('.'))
+            }
+            _ => HUB_SILENT.to_owned(),
         }
     }
 }
@@ -698,19 +748,23 @@ mod credit_tests {
     use ritornel_client::Error;
     use ritornel_contract::{
         CreditEntry, CreditHeading, CreditProvider, CreditState, ErrorCode, IdentificationOutcome,
-        MatchedRelease, RpcError, TrackSpan,
+        MatchedRelease, RpcError, TrackId, TrackRow, TrackSpan,
     };
     use serde_json::json;
 
     use super::credits::*;
 
-    fn spans(of: &[(u32, u32)]) -> Vec<TrackSpan> {
+    /// Tracks by their places from 0, and a role with the ones it is on.
+    type On<'a> = &'a [(u32, u32)];
+    type OnTracks<'a> = (&'a str, On<'a>);
+
+    fn spans(of: On<'_>) -> Vec<TrackSpan> {
         let span = |&(first, last): &(u32, u32)| TrackSpan { first, last };
         of.iter().map(span).collect()
     }
 
-    fn entry(roles: &[(&str, &[(u32, u32)])], more: u32) -> CreditEntry {
-        let role = |(text, on): &(&str, &[(u32, u32)])| ritornel_contract::CreditRole {
+    fn entry(roles: &[OnTracks<'_>], more: u32) -> CreditEntry {
+        let role = |(text, on): &OnTracks<'_>| ritornel_contract::CreditRole {
             text: (*text).to_owned(),
             tracks: spans(on),
             implied: false,
@@ -723,11 +777,34 @@ mod credit_tests {
         }
     }
 
+    /// What the list has for an album of these discs and numbers.
+    fn listed(songs: &[(Option<i64>, Option<i64>)]) -> Printed {
+        let bytes = |n: usize| ritornel_contract::Id::from_bytes([n as u8; 16]);
+        let row = |(n, (disc, track)): (usize, &(Option<i64>, Option<i64>))| {
+            json!({
+                "trackId": TrackId::from(bytes(n)), "disc": disc, "track": track,
+                "recordingId": ritornel_contract::RecordingId::from(bytes(n)),
+                "releaseId": ritornel_contract::ReleaseId::from(bytes(1)),
+                "playCount": 0, "copies": [], "loved": false,
+            })
+        };
+        let rows: Vec<serde_json::Value> = songs.iter().enumerate().map(row).collect();
+        let rows: Vec<TrackRow> = serde_json::from_value(rows.into()).unwrap_or_default();
+        assert_eq!(rows.len(), songs.len());
+        let ids: Vec<TrackId> = rows.iter().map(|row| row.track_id).collect();
+        Printed::of(&ids, &rows)
+    }
+
+    /// An album of this many tracks on one disc.
+    fn one_disc(tracks: i64) -> Printed {
+        let songs: Vec<_> = (1..=tracks).map(|n| (Some(1), Some(n))).collect();
+        listed(&songs)
+    }
+
     #[test]
     fn role_says_its_tracks_unless_it_is_on_all_or_nobody_knows() {
-        let said = |on: &[(u32, u32)]| roles(&entry(&[("Cello", on)], 0), 12);
+        let said = |on: On<'_>| roles(&entry(&[("Cello", on)], 0), &one_disc(12));
         assert_eq!(said(&[(0, 11)]), "Cello");
-        assert_eq!(said(&[(0, 5), (6, 11)]), "Cello");
         assert_eq!(said(&[]), "Cello");
         assert_eq!(said(&[(2, 2)]), "Cello (track 3)");
         assert_eq!(said(&[(0, 1)]), "Cello (tracks 1–2)");
@@ -739,11 +816,39 @@ mod credit_tests {
     }
 
     #[test]
+    fn role_goes_by_the_numbers_of_the_track_list() {
+        let on = |on: On<'_>, printed: &Printed| roles(&entry(&[("Cello", on)], 0), printed);
+        let disc = |disc, tracks| (1..=tracks).map(move |n| (Some(disc), Some(n)));
+        let two: Vec<_> = disc(1, 3).chain(disc(2, 5)).collect();
+        let two = listed(&two);
+        assert_eq!(on(&[(3, 6)], &two), "Cello (disc 2, tracks 1–4)");
+        assert_eq!(on(&[(1, 1)], &two), "Cello (disc 1, track 2)");
+        assert_eq!(
+            on(&[(2, 4)], &two),
+            "Cello (disc 1, track 3; disc 2, tracks 1–2)"
+        );
+        assert_eq!(on(&[(0, 7)], &two), "Cello");
+        // A folder that lacks the third song, on a disc that is only the second.
+        let gap = listed(&[
+            (Some(2), Some(1)),
+            (Some(2), Some(2)),
+            (Some(2), Some(4)),
+            (Some(2), Some(5)),
+        ]);
+        assert_eq!(on(&[(1, 2)], &gap), "Cello (tracks 2, 4)");
+        // The list has a dot for a song without a number.
+        let bare = listed(&[(None, Some(1)), (None, None), (None, Some(3))]);
+        assert_eq!(on(&[(0, 0)], &bare), "Cello (track 1)");
+        assert_eq!(on(&[(0, 1)], &bare), "Cello");
+    }
+
+    #[test]
     fn roles_follow_one_another_as_they_came() {
         let two = [("Viola", &[(0, 3)][..]), ("Alto", &[(1, 1)][..])];
-        assert_eq!(roles(&entry(&two, 0), 4), "Viola · Alto (track 2)");
-        assert_eq!(roles(&entry(&two, 7), 4), "Viola · Alto (track 2) · +7");
-        assert_eq!(roles(&entry(&[], 0), 4), "");
+        let four = one_disc(4);
+        assert_eq!(roles(&entry(&two, 0), &four), "Viola · Alto (track 2)");
+        assert_eq!(roles(&entry(&two, 7), &four), "Viola · Alto (track 2) · +7");
+        assert_eq!(roles(&entry(&[], 0), &four), "");
     }
 
     /// The server's own word for somebody is shown as any other.
@@ -751,26 +856,41 @@ mod credit_tests {
     fn implied_role_is_worded_as_any_other() {
         let mut of = entry(&[("Performer", &[(0, 0)])], 0);
         of.roles.iter_mut().for_each(|role| role.implied = true);
-        assert_eq!(roles(&of, 2), "Performer (track 1)");
+        assert_eq!(roles(&of, &one_disc(2)), "Performer (track 1)");
     }
 
     #[test]
-    fn coverage_counts_each_track_once() {
-        let said = |on: &[(u32, u32)], total| coverage(&spans(on), total);
-        assert_eq!(said(&[(0, 0)], 12).as_deref(), Some("1 of 12 tracks"));
-        assert_eq!(
-            said(&[(0, 2), (5, 5)], 12).as_deref(),
-            Some("4 of 12 tracks")
-        );
-        assert_eq!(
-            said(&[(0, 4), (2, 5)], 12).as_deref(),
-            Some("6 of 12 tracks")
-        );
-        assert_eq!(said(&[(0, 11)], 12), None);
-        assert_eq!(said(&[(0, 7), (4, 11)], 12), None);
-        assert_eq!(said(&[(0, 0)], 1), None);
-        // Nobody knows which, which is not the whole album.
-        assert_eq!(said(&[], 12), None);
+    fn coverage_is_said_only_where_no_role_does() {
+        let said = |on: On<'_>, roles: &[OnTracks<'_>]| {
+            let mut entry = entry(roles, 0);
+            entry.tracks = spans(on);
+            coverage(&entry, &one_disc(12))
+        };
+        let count = |text: &str| Some(text.to_owned());
+        let (some, all): (On<'_>, On<'_>) = (&[(2, 9)], &[(0, 11)]);
+        // All of the tracks, and tracks that nobody knows.
+        assert_eq!(said(all, &[("Cello", all)]), None);
+        assert_eq!(said(&[], &[("Cello", &[])]), None);
+        // One role, or two on the same tracks, have the tracks after them.
+        assert_eq!(said(some, &[("Cello", some)]), None);
+        assert_eq!(said(some, &[("Cello", some), ("Viola", some)]), None);
+        let apart: &[OnTracks<'_>] = &[("Vocals", some), ("Piano", &[(2, 4), (8, 8)])];
+        assert_eq!(said(some, apart), count("8 of 12 tracks"));
+        let apart: &[OnTracks<'_>] = &[("Cello", &[(0, 0)]), ("Oboe", &[(5, 5)])];
+        assert_eq!(said(&[(0, 0), (5, 5)], apart), count("2 of 12 tracks"));
+        // On the whole album, whatever one role was on.
+        assert_eq!(said(all, &[("Bass", all), ("Cello", &[(0, 0)])]), None);
+        // Nobody says for what on some of them.
+        assert_eq!(said(some, &[("Cello", &[(2, 2)])]), count("8 of 12 tracks"));
+        assert_eq!(said(some, &[]), count("8 of 12 tracks"));
+    }
+
+    #[test]
+    fn coverage_stands_in_for_tracks_without_numbers() {
+        let mut one = entry(&[("Cello", &[(1, 1)])], 0);
+        one.tracks = spans(&[(1, 1)]);
+        let bare = listed(&[(None, Some(1)), (None, None), (None, Some(3))]);
+        assert_eq!(coverage(&one, &bare).as_deref(), Some("1 of 3 tracks"));
     }
 
     #[test]
@@ -813,15 +933,15 @@ mod credit_tests {
         assert_eq!(said(CreditState::Waiting), line("Looking up credits…"));
         assert_eq!(
             said(CreditState::Failed),
-            line("Couldn't reach Discogs. It will be tried again.")
+            line("Couldn’t get credits from Discogs. Trying again within an hour.")
         );
         assert_eq!(
             said(CreditState::TokenRefused),
-            line("Discogs refused the token.")
+            line("Discogs rejected the access token.")
         );
         assert_eq!(
             said(CreditState::Unreadable),
-            line("Couldn't read what Discogs sent.")
+            line("Couldn’t read the credits from Discogs.")
         );
         for silent in [
             CreditState::Fetched,
@@ -845,7 +965,7 @@ mod credit_tests {
         let mixed = of(CreditState::Unreadable, CreditState::Waiting);
         assert_eq!(
             mixed.as_deref(),
-            Some("Couldn't read what MusicBrainz sent. Looking up credits…")
+            Some("Couldn’t read the credits from MusicBrainz. Looking up credits…")
         );
     }
 
@@ -894,17 +1014,36 @@ mod credit_tests {
         let busy = refused(ErrorCode::Invalid, "that release has no files");
         assert_eq!(
             not_removed(&busy),
-            "Couldn't remove the match: that release has no files."
+            "Couldn’t remove the match: that release has no files."
         );
         assert_eq!(
             not_undone(&busy),
-            "Couldn't undo: that release has no files."
+            "Couldn’t undo: that release has no files."
         );
         let stale = refused(ErrorCode::PlanStale, "list it again");
         assert_eq!(
             not_removed(&stale),
-            "Couldn't remove the match: the album has changed. Try again."
+            "The match changed. Check the album and try again."
         );
+    }
+
+    /// Nothing of the call itself is for a person to read.
+    #[test]
+    fn call_that_got_no_answer_says_so_plainly() {
+        let slow = Error::Timeout {
+            method: "identification.refuse".to_owned(),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        for lost in [slow, Error::Transport("broken pipe".to_owned())] {
+            assert_eq!(not_removed(&lost), "The hub doesn’t answer.");
+            assert_eq!(not_undone(&lost), "The hub doesn’t answer.");
+        }
+    }
+
+    #[test]
+    fn button_that_others_are_labelled_as_is_told_apart_by_its_heading() {
+        assert_eq!(of_heading(&show_all(9), "Writing"), "Show all 9: Writing");
+        assert_eq!(of_heading(SHOW_LESS, "Artwork"), "Show less: Artwork");
     }
 
     /// Discogs's terms ask for exactly these.
