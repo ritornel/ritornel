@@ -48,15 +48,16 @@ const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
 /// is, with the rights new folders have, since it becomes the album's.
 struct Stage(Option<PathBuf>);
 
+/// What the name of one starts with. It says whose it is, since one that was
+/// left behind is deleted.
+const STAGE: &str = ".ritornel-rip-";
+
 impl Stage {
-    fn new(above: &Path) -> io::Result<Self> {
+    /// Makes one in the folder for rips.
+    fn new(library: &Path) -> io::Result<Self> {
+        fs::create_dir_all(library)?;
         for number in 0..1000 {
-            let path = above.join(format!(".ripping-{number}"));
-            // One that was cut short is no one's any more.
-            let made = fs::metadata(&path).and_then(|about| about.modified());
-            if made.is_ok_and(|made| made.elapsed().is_ok_and(|age| age > ABANDONED)) {
-                fs::remove_dir_all(&path)?;
-            }
+            let path = library.join(format!("{STAGE}{number}"));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(Some(path))),
                 // Another rip's.
@@ -65,6 +66,19 @@ impl Stage {
             }
         }
         Err(io::Error::other("no name is free for a rip in the making"))
+    }
+
+    /// Deletes those older than `age`.
+    fn clear(library: &Path, age: Duration) -> io::Result<()> {
+        for entry in fs::read_dir(library)?.flatten() {
+            let made = entry.metadata().and_then(|about| about.modified());
+            let old = made.is_ok_and(|made| made.elapsed().is_ok_and(|since| since > age));
+            if old && entry.file_name().to_string_lossy().starts_with(STAGE) {
+                // One that stays is no reason not to write an album.
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        Ok(())
     }
 
     fn path(&self) -> &Path {
@@ -97,9 +111,8 @@ pub fn now() -> String {
 /// Writes the rip under `library` and gives the folder.
 pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<PathBuf> {
     let place = library.join(folder(rip, about.album));
-    let above = place.parent().unwrap_or(library).to_owned();
-    fs::create_dir_all(&above)?;
-    let mut stage = Stage::new(&above)?;
+    let mut stage = Stage::new(library)?;
+    Stage::clear(library, ABANDONED)?;
 
     let mut picture = None;
     if let Some(cover) = about.cover {
@@ -176,6 +189,8 @@ pub fn write(rip: &mut Rip, about: &About<'_>, library: &Path) -> io::Result<Pat
         cue(rip, about.album, &names),
     )?;
 
+    // Not before, or a scan would find an artist's folder with nothing in it.
+    fs::create_dir_all(place.parent().unwrap_or(library))?;
     for copy in 1.. {
         let mut place = place.clone();
         if copy > 1 {
@@ -401,7 +416,7 @@ pub fn log(rip: &Rip, about: &About<'_>, names: &[String]) -> String {
         "Drive",
         format!("{} ({})", about.drive, about.drive.revision.trim()),
     );
-    line("Read offset", format!("{:+} samples", rip.options.offset));
+    line("Read offset", samples(rip.options.offset));
     let used = |on| {
         if on {
             "used"
@@ -415,15 +430,15 @@ pub fn log(rip: &Rip, about: &About<'_>, names: &[String]) -> String {
         line(
             "Out of reach",
             format!(
-                "{} samples at the disc's edge, left silent",
-                rip.beyond_reach
+                "{} at the disc's edge, left silent",
+                count(rip.beyond_reach, "sample")
             ),
         );
     }
     if rip.times_away > 0 {
         line(
             "Drive lost",
-            format!("{} times, and resumed", rip.times_away),
+            format!("{}, and resumed", count(rip.times_away, "time")),
         );
     }
     line("", String::new());
@@ -479,17 +494,30 @@ pub fn log(rip: &Rip, about: &About<'_>, names: &[String]) -> String {
     text
 }
 
+fn count(number: u32, of: &str) -> String {
+    format!("{number} {of}{}", if number == 1 { "" } else { "s" })
+}
+
+fn samples(off: i32) -> String {
+    let sign = if off < 0 { '-' } else { '+' };
+    format!("{sign}{}", count(off.unsigned_abs(), "sample"))
+}
+
 fn verdict(rip: &Rip) -> String {
+    let tracks = |of: fn(&Track) -> bool| rip.tracks.iter().filter(|t| of(t)).count() as u32;
     let all = rip.tracks.len();
-    let proven = rip.tracks.iter().filter(|t| t.proof.found()).count();
-    let doubtful = rip.tracks.iter().filter(|t| !t.sure()).count();
+    let proven = tracks(|t| t.proof.found());
+    let doubtful = tracks(|t| !t.sure());
     if doubtful > 0 {
-        format!("{doubtful} of {all} tracks are not certain")
-    } else if proven == all {
-        format!("all {all} tracks match other people's rips")
+        format!("{} of {all} not certain", count(doubtful, "track"))
+    } else if proven as usize == all {
+        "every track matched by other people's rips".to_owned()
+    } else if proven == 0 {
+        "no track matched by other people's rips, but each settled by reading it again".to_owned()
     } else {
         format!(
-            "{proven} of {all} tracks match other people's rips, and the rest read the same every time"
+            "{} of {all} matched by other people's rips, and the rest settled by reading them again",
+            count(proven, "track")
         )
     }
 }
@@ -514,10 +542,13 @@ fn track_lines(track: &Track, name: &str) -> Vec<(&'static str, String)> {
             track.sums.v1,
             track.sums.v2,
             match track.proof.accurate_rip {
-                Some(found) if found.shift == 0 => format!("the same as {} rips", found.confidence),
+                Some(found) if found.shift == 0 => {
+                    format!("the same as {}", count(found.confidence, "rip"))
+                }
                 Some(found) => format!(
-                    "the same as {} rips of a pressing {:+} samples off",
-                    found.confidence, found.shift
+                    "the same as {} of a pressing {} off",
+                    count(found.confidence, "rip"),
+                    samples(found.shift)
                 ),
                 None => "not found".to_owned(),
             }
@@ -527,23 +558,24 @@ fn track_lines(track: &Track, name: &str) -> Vec<(&'static str, String)> {
         "CTDB",
         match track.proof.ctdb {
             0 => "not found".to_owned(),
-            rips => format!("the same as {rips} rips"),
+            rips => format!("the same as {}", count(rips, "rip")),
         },
     ));
     let mut read = match track.reread {
         0 if track.proof.found() => "once, with nothing in doubt".to_owned(),
         0 => "twice, the same both times".to_owned(),
-        sectors => format!("{sectors} sectors again and again"),
+        sectors => format!("{} again and again", count(sectors, "sector")),
     };
     if track.voted > 0 {
         let _ = write!(read, ", {} settled sample by sample", track.voted);
     }
     lines.push(("Read", read));
     if track.repaired > 0 {
-        lines.push(("Repaired", format!("{} samples from CTDB", track.repaired)));
+        let repaired = count(track.repaired, "sample");
+        lines.push(("Repaired", format!("{repaired} from CTDB")));
     }
     if track.doubtful > 0 {
-        lines.push(("In doubt", format!("{} sectors", track.doubtful)));
+        lines.push(("In doubt", count(track.doubtful, "sector")));
     } else if track.odd_one_out {
         lines.push((
             "In doubt",
@@ -759,6 +791,74 @@ mod tests {
                 assert_eq!(scanned(&rip, &names, "a.cue", text), (id, Method::Cue));
             }
         }
+    }
+
+    #[test]
+    fn log_counts_one_of_a_thing_as_one() {
+        let (mut rip, model) = ripped([0, 300, 700]);
+        rip.times_away = 1;
+        rip.options.offset = -1;
+        rip.beyond_reach = 1;
+        rip.tracks[0].proof.ctdb = 1;
+        rip.tracks[1].proof.ctdb = 2;
+        rip.tracks[1].reread = 1;
+        for (track, doubtful) in rip.tracks.iter_mut().zip([0, 0, 1]) {
+            track.doubtful = doubtful;
+        }
+        let about = About {
+            album: None,
+            cover: None,
+            drive: &model,
+            when: "",
+        };
+        let names = vec![String::new(); 3];
+        let text = log(&rip, &about, &names);
+        for line in [
+            "Read offset       -1 sample\n",
+            "Out of reach      1 sample at the disc's edge, left silent\n",
+            "Drive lost        1 time, and resumed\n",
+            "Result            1 track of 3 not certain\n",
+            "CTDB          the same as 1 rip\n",
+            "CTDB          the same as 2 rips\n",
+            "Read          1 sector again and again\n",
+            "In doubt      1 sector\n",
+        ] {
+            assert!(text.contains(line), "{line:?} is not in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn album_in_the_making_is_kept_where_no_scan_looks() {
+        let files = tempfile::tempdir().unwrap();
+        let library = files.path().join("rips");
+        let (mut rip, model) = ripped([0, 300, 700]);
+        let album = album();
+        let about = About {
+            album: Some(&album),
+            cover: None,
+            drive: &model,
+            when: "",
+        };
+        // A file is in the way of the album's folder, so it cannot be moved.
+        fs::create_dir(&library).unwrap();
+        fs::write(library.join("Orla Finch"), "").unwrap();
+        assert!(write(&mut rip, &about, &library).is_err());
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+
+        fs::remove_file(library.join("Orla Finch")).unwrap();
+        let stage = Stage::new(&library).unwrap();
+        assert_eq!(stage.path(), library.join(".ritornel-rip-0"));
+        let place = write(&mut rip, &about, &library).unwrap();
+        assert_eq!(place, library.join(folder(&rip, Some(&album))));
+        assert_eq!(fs::read_dir(place).unwrap().count(), 5);
+
+        // A folder that is not one of these stays, however old.
+        fs::create_dir(library.join(".ripping")).unwrap();
+        Stage::clear(&library, ABANDONED).unwrap();
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 3);
+        Stage::clear(&library, Duration::ZERO).unwrap();
+        assert!(!stage.path().exists());
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 2);
     }
 
     #[test]

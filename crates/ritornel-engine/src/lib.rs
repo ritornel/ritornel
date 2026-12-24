@@ -167,7 +167,7 @@ pub use store_bridge::{LibraryStore, ServerStore};
 
 /// The version of the play rule in force, which a dry run's report records.
 pub const PLAY_RULE_VERSION: i64 = ritornel_domain::history::PlayRule::CURRENT.version;
-pub use walk::{FolderId, folder_id, is_hidden_name};
+pub use walk::{FolderId, folder_id, holds_no_audio, is_hidden_name};
 
 /// The copy of an appearance on `server` to send in `profile`, by
 /// [`ritornel_transcode::choose_source`], with what the scan recorded of it.

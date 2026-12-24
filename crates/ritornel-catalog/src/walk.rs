@@ -103,6 +103,36 @@ fn is_audio(name: &str) -> bool {
     })
 }
 
+/// Whether a folder can be read and has no audio in it, by a quick look: one
+/// with more than a hundred other things in it may have some.
+pub fn holds_no_audio(folder: &Path) -> bool {
+    const MOST: usize = 100;
+    let look = || -> std::io::Result<bool> {
+        let (mut left, mut seen) = (vec![folder.to_owned()], 0);
+        while let Some(folder) = left.pop() {
+            for entry in std::fs::read_dir(folder)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                seen += 1;
+                if seen > MOST {
+                    return Ok(false);
+                }
+                if is_hidden_name(&name) {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    left.push(entry.path());
+                } else if is_audio(&name) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+    look().unwrap_or(false)
+}
+
 /// Names the folder `rel` as one the walk could not read, and drops what
 /// it found in it before it was refused: all of it is left as it was.
 fn unreadable(walked: &mut Walked, rel: &str) {

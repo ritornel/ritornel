@@ -36,7 +36,7 @@ The audio goes to an unnamed file as it is read. It is 0.8 GB at most, and on Li
 
 ## Writing an album
 
-`write::write` encodes the tracks with `flac-codec`, several at once, and reads each file back with Symphonia, the decoder that plays it. The folder is made under a `.ripping-` name beside its place and moved there whole, so a scan never finds half an album. Nothing that is already there is written over: a second rip of an album gets a number after its name.
+`write::write` encodes the tracks with `flac-codec`, several at once, and reads each file back with Symphonia, the decoder that plays it. The folder is made as `.ritornel-rip-` and a number in the folder for rips, and moved to its place whole, so a scan never finds half an album. One that a stopped program left behind is deleted after a day. Nothing that is already there is written over: a second rip of an album gets a number after its name.
 
 An album takes its names from the MusicBrainz release that has the disc ID: the one that was chosen, else the one with the barcode that is on the disc, else the likeliest, and its cover from the Cover Art Archive. The folder also holds the rip's log and its CUE sheet, which give the library the disc ID, the gaps between tracks and the ISRCs. Audio hidden before track 1 is kept as track 0.
 
@@ -69,6 +69,7 @@ Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder tha
 - **The encoder is linked in.** Ripping needs no program installed on any system. The transcoder's encoders stay separate programs, since it needs them for formats that have no such library.
 - **A file is read back by another decoder than the encoder's own.** An encoder and decoder that share a mistake would agree with each other.
 - **A rip waits for its drive.** A drive powered over USB can drop off the bus as it spins up or while it reads. The rip goes on where it was once the drive is back, and waits until then or until it is stopped.
+- **A drive may turn the server away at first.** Linux lists a drive that was just plugged in up to a second before it says who may use it, so a rip that begins just then tries 5 times before it says that it lacks permission.
 - **A disc is known by its table of contents,** not by its drive's name or model. A drive can come back under another name, and there can be two of one model.
 - **A drive that went away is let go of before it is looked for.** macOS keeps it listed, marked inactive, for as long as anything holds it open.
 - **One copy of Ritornel reads a drive at a time.** It holds a lock on a file in the system's temporary folder, which the system gives up with the process. Two readers would pull the drive back and forth across the disc.
