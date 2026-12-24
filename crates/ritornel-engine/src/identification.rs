@@ -24,6 +24,8 @@ use ritornel_source::{
 };
 
 use crate::Id;
+use crate::album_credits::identifier;
+use crate::credit_sources::{Document, documents};
 
 /// The services to ask.
 #[derive(Debug, Clone, Copy)]
@@ -246,12 +248,14 @@ fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> boo
 /// earlier one would have ruled out.
 ///
 /// `unanswered` counts the lookups in a row, over any number of calls, that
-/// the service gave no usable answer to.
+/// the service gave no usable answer to. What was said of any release goes into
+/// `said`, whatever comes of it: it says who made it too.
 pub async fn identify(
     evidence: &Evidence,
     policy: &Policy,
     services: Services<'_>,
     unanswered: &mut u32,
+    said: &mut Vec<Document>,
 ) -> Result<Identified, Failed> {
     let mut nearest = Identified {
         step: None,
@@ -266,7 +270,7 @@ pub async fn identify(
                 ..
             } if seen => continue,
             Step::FileIdentifier(step) => {
-                by_file_identifier(evidence, step, services, &mut seen, unanswered).await
+                by_file_identifier(evidence, step, services, &mut seen, unanswered, said).await
             }
             Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen, unanswered).await,
             Step::Toc { discs, .. } => by_toc(evidence, discs, services, unanswered).await,
@@ -352,6 +356,7 @@ async fn by_file_identifier(
     services: Services<'_>,
     seen: &mut bool,
     unanswered: &mut u32,
+    said: &mut Vec<Document>,
 ) -> Result<Tried, Error> {
     let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
     let taker = |id: &ExternalId| services.releases.iter().find(|of| of.takes(id));
@@ -369,9 +374,16 @@ async fn by_file_identifier(
         return Ok(Some(Err(misfit.into())));
     }
     let mut candidates: Vec<Candidate> = Vec::new();
-    for id in to_try.iter().map(id_of) {
+    for asked in &to_try {
+        let id = id_of(asked);
         let Some(service) = taker(&id) else { continue };
         let release = service.release_credits(&id, Priority::Background).await?;
+        said.extend(documents(
+            service.description().key,
+            service.credit_description(),
+            asked,
+            release.as_ref(),
+        ));
         let told = release.iter();
         let told = told.map(|of| candidate(of, service.page(&of.edition)));
         for told in told.filter(|told| refusals.allow_release(told)) {
@@ -512,20 +524,25 @@ async fn by_toc(
 /// fit the files as `policy` compares them, if it does not, which is for the
 /// listener to know: they have decided already. `None` is that the service has
 /// no such release. The service may have joined the one that was named to
-/// another, which the answer is then.
+/// another, which the answer is then. It comes with what was said, to keep.
 pub async fn named(
     id: &Identifier,
     evidence: &Evidence,
     policy: &Policy,
     service: &dyn CreditSource,
-) -> Result<Option<(Candidate, Option<Misfit>)>, Error> {
-    let id = ExternalId::new(&id.scheme, &id.value);
-    let release = service.release_credits(&id, Priority::Interactive).await?;
-    Ok(release.map(|release| {
+) -> Result<(Vec<Document>, Option<(Candidate, Option<Misfit>)>), Error> {
+    let asked = ExternalId::new(&id.scheme, &id.value);
+    let release = service
+        .release_credits(&asked, Priority::Interactive)
+        .await?;
+    let key = service.description().key;
+    let said = documents(key, service.credit_description(), id, release.as_ref());
+    let named = release.map(|release| {
         let named = candidate(&release, service.page(&release.edition));
         let misfit = identify::fit(&evidence.album, &named, policy.limits()).err();
         (named, misfit)
-    }))
+    });
+    Ok((said, named))
 }
 
 /// The release that a provider returned. The service may have merged the one
@@ -575,13 +592,6 @@ fn disc_candidate(on: &DiscRelease, from: &dyn DiscSource) -> DiscCandidate {
             artists: all_names(&on.artists, &on.album_artists),
             tracks: media.into_iter().flatten().collect(),
         },
-    }
-}
-
-fn identifier(of: &ExternalId) -> Identifier {
-    Identifier {
-        scheme: of.scheme.clone(),
-        value: of.value.clone(),
     }
 }
 

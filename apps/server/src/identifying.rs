@@ -16,51 +16,34 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ritornel_contract::ReleaseId;
+use ritornel_engine::credit_sources::{Document, store};
 use ritornel_engine::identification::{
     Candidate, Evidence, EvidenceHashes, Failed, Identifier, Mark, Misfit, Policy, Services,
     StoredDecision, Versions, check, identify, named,
 };
-use ritornel_engine::{
-    Command, Error, Fingerprint, Id, Job, JobCancel, JobState, JobStop, LibraryStore, NewJob,
-    Progress, ServerStore,
-};
+use ritornel_engine::{Error, Id, Job, JobCancel, LibraryStore, Progress};
 use ritornel_source::{CreditSource, DiscSource, ExternalId};
-use tokio::sync::Notify;
-use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, warn};
 
+#[cfg(feature = "musicbrainz")]
+use crate::config::Lookups;
+#[cfg(feature = "musicbrainz")]
+use crate::crediting::CreditServices;
 use crate::dispatch::{Core, lock, stopped};
+use crate::lookup_job::{
+    End, Handover, LOOK_EVERY, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of, carried,
+    ended_by, finish, start_job,
+};
 
 /// The kind of the job, as it is stored.
 pub(crate) const JOB: &str = "identify";
-
-/// How long after a job began or ended the task looks again, while releases
-/// are left to identify. The client has tried each lookup a few times by then,
-/// so what is left is an outage or a lost connection, which last from minutes
-/// to hours. Each time costs one read of the library, and
-/// [`UNANSWERED_IN_A_ROW`] lookups when nothing has changed.
-const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
-
-/// How many lookups in a row may get no usable answer before a job ends: a
-/// service that is down gives none to any. There is no usable answer when the
-/// service cannot be reached, refuses or does not reply in time, once the
-/// client has tried as often as it does, or when its reply cannot be read or
-/// contradicts itself. That it has no such disc or release is an answer.
-const UNANSWERED_IN_A_ROW: u32 = 5;
 
 /// How long a job collects decisions before it stores them together, and how
 /// many at most. A crash loses no more than these, and they are looked up
 /// again.
 const STORE_EVERY: Duration = Duration::from_secs(30);
 const STORE_AT: usize = 200;
-
-/// How long until the end of a job is written again, where that failed.
-const WRITE_AGAIN_AFTER: Duration = Duration::from_secs(60);
-
-/// How often it looks for what sends no signal: a job asked to stop, and a
-/// scan or a projection that has ended.
-const LOOK_EVERY: Duration = Duration::from_millis(200);
 
 /// The services that are asked, and the policy that decides by what they say.
 /// They share their clients with every other caller, and so the services'
@@ -96,20 +79,41 @@ impl Online {
 
     /// Decides about one release. `ritornel-server identify` does it by this
     /// too, so what it prints is what the job stores. `unanswered` counts the
-    /// lookups in a row that got no usable answer.
+    /// lookups in a row that got no usable answer. What was said of releases
+    /// goes into `said`, to keep.
     pub(crate) async fn identify(
         &self,
         evidence: &Evidence,
         unanswered: &mut u32,
+        said: &mut Vec<Document>,
     ) -> Result<Result<StoredDecision, Failed>, Error> {
         let services = Services {
             releases: &[&*self.releases],
             discs: &*self.discs,
         };
-        match identify(evidence, &self.policy, services, unanswered).await {
+        match identify(evidence, &self.policy, services, unanswered, said).await {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
             Err(failed) => Ok(Err(failed)),
         }
+    }
+
+    /// Who is asked who made the albums that are identified by this. `editions`
+    /// is what is asked about the editions that the service links to, and
+    /// `lookups` says which of them is asked.
+    #[cfg(feature = "musicbrainz")]
+    pub(crate) fn credits(
+        &self,
+        editions: Option<Arc<dyn CreditSource>>,
+        lookups: Lookups,
+    ) -> CreditServices {
+        let sources = [Arc::clone(&self.releases)].into_iter().chain(editions);
+        let switches = [
+            ("musicbrainz", lookups.musicbrainz),
+            ("discogs", lookups.discogs),
+        ];
+        let off = switches.into_iter().filter(|(_, is_on)| !is_on);
+        let off = off.map(|(key, _)| key).collect();
+        CreditServices::new(sources.collect(), off, Arc::clone(&self.policy))
     }
 
     /// Whether a listener can choose the release that this names.
@@ -118,12 +122,13 @@ impl Online {
     }
 
     /// Looks up the release that a listener names for files with this
-    /// evidence, or finds that there is none.
+    /// evidence, or finds that there is none. It comes with what was said, to
+    /// keep.
     pub(crate) async fn named(
         &self,
         release: &Identifier,
         evidence: &Evidence,
-    ) -> Result<Option<(Candidate, Option<Misfit>)>, ritornel_source::Error> {
+    ) -> Result<(Vec<Document>, Option<(Candidate, Option<Misfit>)>), ritornel_source::Error> {
         named(release, evidence, &self.policy, &*self.releases).await
     }
 }
@@ -131,9 +136,7 @@ impl Online {
 /// What the task shares with the rest of the server.
 #[derive(Debug, Default)]
 pub(crate) struct Identifying {
-    wake: Notify,
-    /// The job the worker claimed, until the task takes it.
-    claimed: Mutex<Option<(Job, Arc<AtomicBool>)>>,
+    pub(crate) handover: Handover,
     /// How often it was woken. A job reads the library again once this has
     /// changed.
     wakes: AtomicU64,
@@ -151,7 +154,7 @@ impl Identifying {
     /// Has the task look at whether there is anything to do.
     pub(crate) fn wake(&self) {
         self.wakes.fetch_add(1, Ordering::AcqRel);
-        self.wake.notify_one();
+        self.handover.wake.notify_one();
     }
 
     /// Says which catalog a commit to the library left.
@@ -159,12 +162,6 @@ impl Identifying {
         if self.catalog.swap(catalog, Ordering::AcqRel) != catalog {
             self.wake();
         }
-    }
-
-    /// Hands over a job that the worker claimed.
-    pub(crate) fn claim(&self, job: Job, shutdown: &Arc<AtomicBool>) {
-        *lock(&self.claimed) = Some((job, Arc::clone(shutdown)));
-        self.wake();
     }
 }
 
@@ -217,8 +214,7 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut stop = core.shutdown_signal();
     let mut state = State::default();
     while !*stop.borrow() {
-        let claimed = lock(&core.identifying().claimed).take();
-        if let Some((job, shutdown)) = claimed {
+        if let Some((job, shutdown)) = core.identifying().handover.take() {
             run_job(&core, job, shutdown, &mut state).await;
             continue;
         }
@@ -232,7 +228,7 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
         tokio::select! {
             biased;
             () = stopped(&mut stop) => return,
-            () = core.identifying().wake.notified() => {}
+            () = core.identifying().handover.wake.notified() => {}
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
                 if retry_at.is_some() => state.look_now(),
         }
@@ -306,7 +302,7 @@ fn look(
         let had = left.get(release).map(|of| of.evidence);
         if had != Some(evidence.hashes()?) {
             if !hold {
-                start_job(core)?;
+                start_job(core, JOB)?;
             }
             return Ok(Some((mark, Work::New)));
         }
@@ -369,56 +365,9 @@ fn check_library(
     }
 }
 
-/// Queues a job, unless one is queued or running.
-fn start_job(core: &Core) -> Result<(), Error> {
-    let started = core.with_stores(|stores| {
-        let command = Command {
-            id: core.new_id()?,
-            fingerprint: Fingerprint::of(JOB, &[]),
-        };
-        let new = NewJob {
-            kind: JOB,
-            dedupe_key: "library".to_owned(),
-            target: core.server_id(),
-            target_kind: "server",
-            params_json: "{}".to_owned(),
-            session: None,
-        };
-        let (job, created) = stores.server().start_job(command, JOB, new)?;
-        if created {
-            core.publish_stored_job(stores, &job);
-        }
-        Ok::<_, Error>(())
-    });
-    started.transpose()?;
-    core.jobs().wake();
-    Ok(())
-}
-
-/// How a job ended.
-#[derive(Debug)]
-enum End {
-    /// Every release was tried.
-    Done,
-    /// It is a retry, and something was decided by an answer.
-    Answered,
-    /// It is a retry, and the library has new work, which is for a job.
-    Overtaken,
-    /// It was asked to stop, or this run asks no service.
-    Cancelled,
-    /// The server is stopping. The next run takes the job up again.
-    Stopping,
-    /// It could not go on.
-    Failed(String),
-}
-
 /// Runs a claimed job to its end.
 async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &mut State) {
-    let (row, job_id) = (job.id, job.public_id);
-    let cancel = core
-        .run_in_flight(move |core| crate::jobs::cancel_handle(core, row, &shutdown))
-        .await;
-    let Some(Some(cancel)) = cancel else {
+    let Some(cancel) = cancel_of(core, job.id, shutdown).await else {
         return;
     };
     let mut unanswered = Vec::new();
@@ -427,7 +376,7 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
         // A run that had lookups on left it.
         (_, None) => End::Cancelled,
         (Ok(cancel), Some(online)) => {
-            let pass = Pass::new(core, Some((row, cancel)), online);
+            let pass = Pass::new(core, Some((job.id, cancel)), online);
             let Some((end, failed)) = carry(pass, state).await else {
                 return;
             };
@@ -436,36 +385,16 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
             end
         }
     };
-    let (job_state, why) = match end {
-        End::Stopping => return,
-        // Only a retry ends as the last two, and it has no job.
-        End::Done | End::Answered | End::Overtaken => (JobState::Succeeded, None),
-        End::Cancelled => (JobState::Canceled, None),
-        End::Failed(why) => {
-            warn!(job_id = %job_id, error = %why, "albums could not all be identified");
-            (JobState::Failed, Some(why))
-        }
-    };
-    write_end(core, job_id, move |server| {
-        server.add_job_items(row, unanswered.clone())?;
-        Ok(None)
-    })
-    .await;
-    write_end(core, job_id, move |server| {
-        server.finish_job(row, job_state, why.clone()).map(Some)
-    })
-    .await;
+    finish(core, (job.id, job.public_id), end, unanswered).await;
 }
 
 /// Carries out a pass, and remembers what it left. Returns how it ended, and
 /// the releases that a lookup failed for, or nothing as the server stops.
 async fn carry(pass: Pass, state: &mut State) -> Option<(End, BTreeMap<Id, String>)> {
-    // In a task of its own, so that one that panics ends as failed and the
-    // next one runs.
-    let mut running = JoinSet::new();
-    running.spawn(pass.run());
-    let (end, failed) = match running.join_next().await? {
-        Ok((end, pass)) => {
+    let (end, failed) = match carried(pass.run()).await {
+        (End::Stopping, None) => return None,
+        (end, None) => (end, BTreeMap::new()),
+        (end, Some(pass)) => {
             if let Some(mark) = pass.mark {
                 state.seen = Some(mark);
                 let had = std::mem::take(&mut state.left);
@@ -479,60 +408,16 @@ async fn carry(pass: Pass, state: &mut State) -> Option<(End, BTreeMap<Id, Strin
             }
             (end, pass.failed)
         }
-        Err(failed) => (End::Failed(failed.to_string()), BTreeMap::new()),
     };
     let is_done = matches!(end, End::Done) && failed.is_empty();
     state.retry_at = (!is_done).then(|| Instant::now() + RETRY_AFTER);
     Some((end, failed))
 }
 
-/// Writes part of a job's end, again and again until it is written or the
-/// server stops: nothing else ends a job that this task claimed, and while it
-/// runs no other can start.
-async fn write_end(
-    core: &Arc<Core>,
-    job_id: Id,
-    write: impl Fn(&ServerStore) -> Result<Option<Job>, Error> + Clone + Send + 'static,
-) {
-    let mut stop = core.shutdown_signal();
-    loop {
-        let write = write.clone();
-        let written = core.run_in_flight(move |core| {
-            core.with_stores(|stores| {
-                let ended = write(stores.server())?;
-                if let Some(job) = &ended {
-                    core.publish_stored_job(stores, job);
-                }
-                Ok::<_, Error>(ended)
-            })
-        });
-        match written.await.flatten() {
-            Some(Ok(Some(job))) => {
-                info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
-                return;
-            }
-            Some(Ok(None)) => return,
-            Some(Err(failed)) => {
-                error!(job_id = %job_id, error = %failed, "a job's end could not be saved yet");
-            }
-            // It panicked, or the stores are closed as the server stops.
-            None => {}
-        }
-        tokio::select! {
-            biased;
-            () = stopped(&mut stop) => return,
-            () = tokio::time::sleep(WRITE_AGAIN_AFTER) => {}
-        }
-    }
-}
-
 /// One go through the releases to identify: a job, or a retry of what one left.
 struct Pass {
-    core: Arc<Core>,
-    /// The job's row, and what stops it. A retry has none.
-    job: Option<(i64, JobCancel)>,
+    running: Running,
     online: Online,
-    progress: Progress,
     /// How far the library had come when it was last read.
     mark: Option<Mark>,
     /// How often the task had been woken before that.
@@ -553,10 +438,12 @@ struct Pass {
 impl Pass {
     fn new(core: &Arc<Core>, job: Option<(i64, JobCancel)>, online: Online) -> Self {
         Self {
-            core: Arc::clone(core),
-            job,
+            running: Running {
+                core: Arc::clone(core),
+                job,
+                progress: Progress::default(),
+            },
             online,
-            progress: Progress::default(),
             mark: None,
             wakes: 0,
             left: BTreeMap::new(),
@@ -592,16 +479,22 @@ impl Pass {
     /// it before that.
     async fn identify_all(&mut self) -> Result<(), End> {
         // A retry comes after a lookup that got no answer.
-        let mut unanswered = u32::from(self.job.is_none());
+        let mut unanswered = u32::from(self.running.job.is_none());
         loop {
             let (mark, mut pending) = self.read().await?;
             self.have_read(mark, &pending)?;
             pending.retain(|(id, _)| !self.failed.contains_key(id) && !self.batch.contains_key(id));
-            self.progress.total = Some(self.progress.done + pending.len() as i64);
-            self.save_progress().await?;
+            self.running.progress.total = Some(self.running.progress.done + pending.len() as i64);
+            self.running.save_progress().await?;
             let mut current = true;
             for (release, evidence) in pending {
-                current = self.wakes == self.core.identifying().wakes.load(Ordering::Acquire)
+                current = self.wakes
+                    == self
+                        .running
+                        .core
+                        .identifying()
+                        .wakes
+                        .load(Ordering::Acquire)
                     && (!self.store_is_due() || self.store().await?);
                 if !current {
                     break;
@@ -622,24 +515,29 @@ impl Pass {
         evidence: &Evidence,
         unanswered: &mut u32,
     ) -> Result<(), End> {
-        *lock(&self.core.identifying().last_attempted) = Some(release);
+        *lock(&self.running.core.identifying().last_attempted) = Some(release);
+        let mut said = Vec::new();
         let found = tokio::select! {
             // Looked at first, each time this goes on, so that nothing is
             // sent once it is to stop.
             biased;
-            end = self.stopped() => return Err(end),
-            found = self.online.identify(evidence, unanswered) => found,
+            end = self.running.stopped() => Err(end),
+            found = self.online.identify(evidence, unanswered, &mut said) => Ok(found),
         };
-        if let Some(stop) = self.is_stopped() {
+        // Whatever comes of it, it says who made the album too.
+        let keep = |_: &Core, library: &LibraryStore| store(library, said);
+        self.running.library(keep).await?;
+        let found = found?;
+        if let Some(stop) = self.running.is_stopped() {
             return Err(stop);
         }
-        self.progress.done += 1;
+        self.running.progress.done += 1;
         let mut end = Ok(());
         match found.map_err(|failed| End::Failed(failed.to_string()))? {
             Ok(decision) => {
                 Arc::make_mut(&mut self.batch).insert(release, decision);
                 self.pending.remove(&release);
-                if self.job.is_none() && *unanswered == 0 {
+                if self.running.job.is_none() && *unanswered == 0 {
                     end = Err(End::Answered);
                 }
             }
@@ -648,26 +546,31 @@ impl Pass {
                 let album = evidence.album.names.first().map_or("", String::as_str);
                 self.failed
                     .insert(release, format!("{album}: {error} ({step})"));
-                self.progress.failed += 1;
+                self.running.progress.failed += 1;
                 if *unanswered >= UNANSWERED_IN_A_ROW {
                     end = Err(End::Failed(error.to_string()));
                 }
             }
         }
-        self.save_progress().await?;
+        self.running.save_progress().await?;
         end
     }
 
     /// Checks the library, once no scan runs and the catalog shows it all.
     async fn read(&mut self) -> Result<(Mark, Pending), End> {
         loop {
-            self.wakes = self.core.identifying().wakes.load(Ordering::Acquire);
+            self.wakes = self
+                .running
+                .core
+                .identifying()
+                .wakes
+                .load(Ordering::Acquire);
             if let Some(read) = self.check().await? {
                 return Ok(read);
             }
             tokio::select! {
                 biased;
-                end = self.stopped() => return Err(end),
+                end = self.running.stopped() => return Err(end),
                 () = tokio::time::sleep(LOOK_EVERY) => {}
             }
         }
@@ -675,7 +578,8 @@ impl Pass {
 
     async fn check(&self) -> Result<Option<(Mark, Pending)>, End> {
         let policy = Arc::clone(&self.online.policy);
-        self.library(move |core, library| check_library(core, library, &policy))
+        self.running
+            .library(move |core, library| check_library(core, library, &policy))
             .await
     }
 
@@ -687,7 +591,7 @@ impl Pass {
         let hashes = pending.iter().map(|(id, now)| Ok((*id, now.hashes()?)));
         let hashes: Result<BTreeMap<_, _>, Error> = hashes.collect();
         self.pending = ended_by(Some(hashes))?;
-        if self.job.is_none() {
+        if self.running.job.is_none() {
             let left = &self.left;
             self.pending
                 .retain(|id, now| left.get(id).is_some_and(|of| of.evidence == *now));
@@ -722,7 +626,7 @@ impl Pass {
             let batch = Arc::clone(&self.batch);
             let store =
                 move |_: &Core, library: &LibraryStore| library.store_decisions(mark, batch);
-            if !self.library(store).await? {
+            if !self.running.library(store).await? {
                 return Ok(false);
             }
             self.batch = Arc::default();
@@ -730,79 +634,7 @@ impl Pass {
         self.stored_at = Instant::now();
         Ok(true)
     }
-
-    async fn save_progress(&self) -> Result<(), End> {
-        let Some((job, _)) = self.job else {
-            return Ok(());
-        };
-        let progress = self.progress.clone();
-        let saved = self
-            .core
-            .run_in_flight(move |core| {
-                core.with_stores(|stores| {
-                    let job = stores.server().save_progress(job, progress)?;
-                    core.publish_stored_job(stores, &job);
-                    Ok(())
-                })
-            })
-            .await;
-        ended_by(saved.flatten())
-    }
-
-    /// Runs `work` on the library, off the async workers.
-    async fn library<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Core, &LibraryStore) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, End> {
-        let done = self
-            .core
-            .run_in_flight(move |core| core.with_library(|_, library| work(core, library)));
-        ended_by(done.await.flatten())
-    }
-
-    /// How this ends if the job is asked to stop, or the server is.
-    fn is_stopped(&self) -> Option<End> {
-        let job = self.job.as_ref().and_then(|(_, cancel)| cancel.stopped());
-        let is_stopping = *self.core.shutdown_signal().borrow();
-        job.map(End::from)
-            .or_else(|| is_stopping.then_some(End::Stopping))
-    }
-
-    /// Resolves once it is to stop.
-    async fn stopped(&self) -> End {
-        let mut stop = self.core.shutdown_signal();
-        loop {
-            if let Some(end) = self.is_stopped() {
-                return end;
-            }
-            tokio::select! {
-                biased;
-                () = stopped(&mut stop) => return End::Stopping,
-                () = tokio::time::sleep(LOOK_EVERY) => {}
-            }
-        }
-    }
-}
-
-impl From<JobStop> for End {
-    fn from(stop: JobStop) -> Self {
-        match stop {
-            JobStop::Cancelled => Self::Cancelled,
-            JobStop::Shutdown => Self::Stopping,
-        }
-    }
-}
-
-/// What a use of the stores gave, or how it ends the job. They are closed
-/// once the server is stopping.
-fn ended_by<T>(done: Option<Result<T, Error>>) -> Result<T, End> {
-    match done {
-        Some(Ok(done)) => Ok(done),
-        Some(Err(Error::JobStopped(stop))) => Err(stop.into()),
-        Some(Err(failed)) => Err(End::Failed(failed.to_string())),
-        None => Err(End::Stopping),
-    }
 }
 
 #[cfg(all(test, feature = "musicbrainz"))]
-mod tests;
+pub(crate) mod tests;

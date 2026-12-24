@@ -12,6 +12,7 @@ use ritornel_contract::{
     IdentificationListParams, IdentificationRefuseParams, IdentificationUndoParams, MatchChosen,
     MatchRefused, MatchUndone, NamedId, Receipt, RpcError,
 };
+use ritornel_engine::credit_sources::store;
 use ritornel_engine::identification::{Decided, Identifier, Undone, matched};
 use ritornel_engine::{LibraryStore, WriteRequest, Written};
 
@@ -129,10 +130,13 @@ impl Core {
                 library.evidence_of(release, &seen).map_err(match_refused)
             })
             .await?;
-        let found = online.named(&edition, &evidence).await.map_err(|error| {
+        let (said, found) = online.named(&edition, &evidence).await.map_err(|error| {
             let message = format!("the release could not be looked up: {error}");
             RpcError::new(ErrorCode::Unavailable, message)
         })?;
+        // It says who made the release too.
+        self.lookup_library_async(move |library| store(library, said).map_err(match_refused))
+            .await?;
         let (named, misfit) = found.ok_or_else(|| {
             RpcError::new(
                 ErrorCode::NotFound,

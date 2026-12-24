@@ -1,0 +1,230 @@
+//! What switches the requests off, by a server that is set up as `serve` sets
+//! one up: from its `config.toml`, its flags and its environment.
+
+use ritornel_client::Client;
+use ritornel_contract::methods::{LibraryCreate, LibraryScan, SourcesAdd};
+
+use super::*;
+use crate::identifying::tests::at;
+
+/// A server on `data`, by the settings there and in this environment.
+async fn served(data: &Path, no_lookups: bool, env: &[(&str, &str)]) -> crate::Server {
+    let held = crate::HeldDir::take(data.to_owned()).unwrap();
+    let env = crate::testing::env(env);
+    let flags = crate::config::Flags {
+        no_lookups,
+        no_volumes: true,
+        no_media_session: true,
+        no_watch: true,
+        ..Default::default()
+    };
+    let settings = crate::config::load(data, &flags, &env).unwrap();
+    crate::Server::start_run(
+        held,
+        crate::Listen::on_port(0),
+        Arc::new(SystemClock),
+        Arc::new(ritornel_engine::OsEntropy),
+        crate::Bounds::default(),
+        crate::Run {
+            keep_awake: false,
+            discogs: crate::serve::discogs(&env, data),
+            ..crate::serve::configured(&settings)
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Makes a library of the music in this folder.
+async fn scanned(server: &crate::Server, music: &Path) {
+    let (outgoing, incoming) = server.connect_in_memory(ritornel_contract::TokenRole::Owner);
+    let client = Client::over_memory(outgoing, incoming);
+    let hello = json!({"name": "test", "kind": "cli", "version": "1",
+        "contractVersion": ritornel_contract::CONTRACT_VERSION,
+        "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION});
+    let hello = serde_json::from_value(hello).unwrap();
+    client.hello(&hello).await.unwrap();
+    fn params<T: serde::de::DeserializeOwned>(key: u8, mut params: Value) -> T {
+        params["commandId"] = json!(CommandId::from(Id::from_bytes([key; 16])));
+        serde_json::from_value(params).unwrap()
+    }
+    let create = params(1, json!({}));
+    client.call::<LibraryCreate>(&create).await.unwrap();
+    let add = params(2, json!({"name": "music", "path": music.to_str().unwrap()}));
+    let added = client.call::<SourcesAdd>(&add).await.unwrap();
+    let scan = params(3, json!({"sourceId": added.source.source_id}));
+    client.call::<LibraryScan>(&scan).await.unwrap();
+}
+
+/// The states of the jobs that fetched credits, in the `server.db` on `data`.
+fn jobs_on(data: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(data.join("server.db")).unwrap();
+    let mut all = db
+        .prepare("SELECT state FROM job WHERE kind = ?1 ORDER BY id")
+        .unwrap();
+    let all = all.query_map([JOB], |row| row.get(0)).unwrap();
+    all.collect::<Result<_, _>>().unwrap()
+}
+
+/// What two fakes were asked by a server, and the states of its jobs.
+struct Asked {
+    musicbrainz: usize,
+    discogs: usize,
+    jobs: Vec<String>,
+}
+
+/// Stops a server while it waits for Discogs, and runs another on the same
+/// data, with `file` in its `config.toml`. Both have a token. It ends once all
+/// that is `wanted` of the two was asked, or once a job was cancelled.
+async fn asked_by_the_next(file: &str, no_lookups: bool, wanted: (usize, usize)) -> Asked {
+    let scratch = Scratch::new();
+    let [data, music] = ["data", "music"].map(|name| scratch.path().join(name));
+    std::fs::create_dir(&data).unwrap();
+    write_tagged(&music, "Album 1", &release_id(1));
+    let (musicbrainz, discogs) = (FakeMusicBrainz::start(), FakeDiscogs::start());
+    let first = edition(1, 1);
+    let links = [format!("release/{first}")];
+    musicbrainz.release(&release_id(1), &described(1, &links));
+    let held = discogs.hold(first);
+    let config = |more: &str| {
+        let config = format!("{more}{}", at(&musicbrainz));
+        std::fs::write(data.join("config.toml"), config).unwrap();
+    };
+    let url = discogs.base_url();
+    let env = [
+        ("RITORNEL_DISCOGS_TOKEN", "SENTINEL"),
+        ("RITORNEL_TEST_DISCOGS_URL", url.as_str()),
+    ];
+    config("");
+    let server = served(&data, false, &env).await;
+    scanned(&server, &music).await;
+    until("asked Discogs", || !discogs.seen().is_empty()).await;
+    server.stop().await.unwrap();
+    drop(held);
+    assert_eq!(jobs_on(&data).last().unwrap(), "running");
+    // The next run has everything to ask.
+    let library = rusqlite::Connection::open(data.join("library.db")).unwrap();
+    library.execute("DELETE FROM credit_document", []).unwrap();
+    drop(library);
+    for nth in 1..=2 {
+        discogs.release(edition(1, nth), &printed(1, edition(1, nth), 3));
+    }
+    let listed = [(first, 1987), (edition(1, 2), 1988)];
+    discogs.versions(master(1), 1, &versions(&listed));
+    let before = (musicbrainz.seen().len(), discogs.seen().len());
+
+    config(file);
+    let server = served(&data, no_lookups, &env).await;
+    let asked = || {
+        let (musicbrainz, discogs) = (musicbrainz.seen().len(), discogs.seen().len());
+        (musicbrainz - before.0, discogs - before.1)
+    };
+    until("ended every job", || {
+        let jobs = jobs_on(&data);
+        let have_ended = jobs.iter().all(|of| of != "queued" && of != "running");
+        have_ended && (jobs.last().unwrap() == "canceled" || asked() == wanted)
+    })
+    .await;
+    server.stop().await.unwrap();
+    let (musicbrainz, discogs) = asked();
+    Asked {
+        musicbrainz,
+        discogs,
+        jobs: jobs_on(&data),
+    }
+}
+
+#[tokio::test]
+async fn neither_service_is_asked_once_lookups_are_off() {
+    let off = "[lookups]\nenabled = false\n";
+    for (file, no_lookups) in [(off, false), ("", true)] {
+        let asked = asked_by_the_next(file, no_lookups, (0, 0)).await;
+        assert_eq!((asked.musicbrainz, asked.discogs), (0, 0), "{file}");
+        assert_eq!(asked.jobs.last().unwrap(), "canceled", "{file}");
+    }
+}
+
+/// The same server asks both with lookups on.
+#[tokio::test]
+async fn both_services_are_asked_with_lookups_on() {
+    let asked = asked_by_the_next("", false, (1, 3)).await;
+    assert_eq!((asked.musicbrainz, asked.discogs), (1, 3));
+    assert_eq!(asked.jobs.last().unwrap(), "succeeded");
+}
+
+/// A switch of its own turns each off. Without what MusicBrainz says, Discogs has
+/// nothing to be asked by.
+#[tokio::test]
+async fn each_service_has_a_switch() {
+    let file = "[lookups]\ndiscogs = false\n";
+    let asked = asked_by_the_next(file, false, (1, 0)).await;
+    assert_eq!((asked.musicbrainz, asked.discogs), (1, 0));
+    assert_eq!(asked.jobs.last().unwrap(), "succeeded");
+    let file = "[lookups]\nmusicbrainz = false\n";
+    let asked = asked_by_the_next(file, false, (0, 0)).await;
+    assert_eq!((asked.musicbrainz, asked.discogs), (0, 0));
+}
+
+/// Runs a server on `data` until every job has ended, with no token but the one
+/// in the file there.
+async fn run_with_file(
+    data: &Path,
+    discogs: &FakeDiscogs,
+    before_it_ends: impl AsyncFn(&crate::Server),
+) {
+    let url = discogs.base_url();
+    let server = served(data, false, &[("RITORNEL_TEST_DISCOGS_URL", &url)]).await;
+    before_it_ends(&server).await;
+    until("ended every job", || {
+        let jobs = jobs_on(data);
+        let have_ended = jobs.iter().all(|of| of != "queued" && of != "running");
+        have_ended && !discogs.seen().is_empty()
+    })
+    .await;
+    server.stop().await.unwrap();
+}
+
+/// The token of the file in the data directory counts as the one of the
+/// environment does. One that was refused is not used again, and another one is
+/// once the server starts with it.
+#[tokio::test]
+async fn token_is_read_from_its_file_at_each_start() {
+    let scratch = Scratch::new();
+    let [data, music] = ["data", "music"].map(|name| scratch.path().join(name));
+    std::fs::create_dir(&data).unwrap();
+    write_tagged(&music, "Album 1", &release_id(1));
+    let (musicbrainz, discogs) = (FakeMusicBrainz::start(), FakeDiscogs::start());
+    let first = edition(1, 1);
+    let links = [format!("release/{first}")];
+    musicbrainz.release(&release_id(1), &described(1, &links));
+    std::fs::write(data.join("config.toml"), at(&musicbrainz)).unwrap();
+    // As its owner alone may read it.
+    let write_token = |token: &str| {
+        let mut file = tempfile::NamedTempFile::new_in(&data).unwrap();
+        std::io::Write::write_all(&mut file, token.as_bytes()).unwrap();
+        file.persist(data.join(ritornel_discogs::TOKEN_FILE))
+            .unwrap();
+    };
+    write_token("OLD\n");
+    discogs.refuse(first, 401, &[]);
+    run_with_file(&data, &discogs, async |server| {
+        scanned(server, &music).await
+    })
+    .await;
+    let sent = || -> Vec<String> {
+        let seen = discogs.seen().into_iter();
+        seen.map(|seen| seen.authorization).collect()
+    };
+    assert_eq!(sent(), ["Discogs token=OLD"]);
+    assert_eq!(jobs_on(&data).last().unwrap(), "failed");
+
+    write_token("NEW\n");
+    discogs.release(first, &printed(1, first, 3));
+    discogs.versions(master(1), 1, &versions(&[(first, 1987)]));
+    run_with_file(&data, &discogs, async |_| {
+        until("asked for the list", || discogs.seen().len() == 3).await;
+    })
+    .await;
+    assert_eq!(sent()[1..], ["Discogs token=NEW", "Discogs token=NEW"]);
+    assert_eq!(jobs_on(&data).last().unwrap(), "succeeded");
+}

@@ -24,6 +24,7 @@ use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
 
 mod by_hand;
+mod credits;
 mod list_size;
 
 const FOLDER: &str = "Moss Arcade/Tin Weather";
@@ -461,7 +462,7 @@ async fn by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> Result<Identif
         releases: &[fake],
         discs: fake,
     };
-    identify(evidence, policy, services, &mut 0).await
+    identify(evidence, policy, services, &mut 0, &mut Vec::new()).await
 }
 
 async fn found(evidence: &Evidence, fake: &Fake) -> Identified {
@@ -844,18 +845,32 @@ fn rows(path: &std::path::Path) -> BTreeMap<String, Vec<String>> {
 fn library_gains_an_empty_table_and_nothing_else() {
     let scratch = crate::testing::Scratch::new();
     let path = library_of_version_2(scratch.path());
+    let mut connection = rusqlite::Connection::open(&path).unwrap();
+    // The listener's answers, one of them taken back, and a gap in the IDs.
+    connection
+        .execute_batch(
+            "INSERT INTO curation_decision
+               (id, public_uuid, kind, decision_origin, actor_kind, record, withdraws_id,
+                decided_at_ms, rev)
+             VALUES (3, randomblob(16), 'decline', 'actor', 'person', '{\"a\": 1}', NULL, 5, 1),
+                    (4, randomblob(16), 'confirm', 'resolver', NULL, '{}', NULL, 6, 1),
+                    (9, randomblob(16), 'withdraw', 'actor', 'agent', '{}', 3, 7, 1);",
+        )
+        .unwrap();
     let before = rows(&path);
     assert_eq!(
         (before["source_item"].len(), before["release"].len()),
         (2, 2)
     );
-    let mut connection = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(before["curation_decision"].len(), 3);
     let clock = crate::testing::FixedClock::at(0);
     let this = &crate::migrate::LIBRARY[..3];
     let done = crate::migrate::run(&mut connection, this, &clock).unwrap();
     assert_eq!((done.applied, done.version), (1, 3));
     let mut after = rows(&path);
-    assert_eq!(after.remove("release_identification"), Some(Vec::new()));
+    for table in ["release_identification", "credit_document", "credit_album"] {
+        assert_eq!(after.remove(table), Some(Vec::new()), "{table}");
+    }
     assert_eq!(after, before);
     crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &clock).unwrap();
     assert!(Releases::open(&path).unwrap().ids().next().is_some());
@@ -1485,7 +1500,14 @@ async fn unanswered_lookups_are_counted_in_a_row() {
         };
         let policy = Policy::effective(&policy.parse().unwrap()).unwrap();
         let mut unanswered = 3;
-        let _ = identify(evidence, &policy, services, &mut unanswered).await;
+        let _ = identify(
+            evidence,
+            &policy,
+            services,
+            &mut unanswered,
+            &mut Vec::new(),
+        )
+        .await;
         unanswered
     };
     let count = async |evidence: &Evidence, fake: &Fake| count_by("", evidence, fake).await;

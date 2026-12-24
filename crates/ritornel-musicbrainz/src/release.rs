@@ -315,7 +315,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
 /// A failure to read the reply. `what` says where, and never holds anything
 /// the reply says, as the message is logged.
 fn unexpected(what: impl fmt::Display) -> Error {
-    Error::source(format!(
+    Error::unreadable(format!(
         "MusicBrainz's release reply is not as expected: {what}"
     ))
 }
@@ -327,7 +327,7 @@ fn without_relations(tracks: &[(TrackKind, &ReleaseTrack)]) -> Error {
         .map(|(_, track)| track.recording.id.as_str())
         .collect();
     if recordings.len() > MOST_RECORDINGS {
-        return Error::source(format!(
+        return Error::unreadable(format!(
             "MusicBrainz gives no recording credits for a release of more than \
              {MOST_RECORDINGS} recordings"
         ));

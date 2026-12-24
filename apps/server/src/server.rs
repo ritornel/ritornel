@@ -375,11 +375,15 @@ impl Server {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let enabled = run.lookups.enabled;
         let policy = Arc::new(run.identification.policy()?);
-        let services = run
-            .lookups
-            .musicbrainz
-            .then(|| crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)));
-        let (catalogue, online) = services.flatten().unzip();
+        let (catalogue, online) =
+            crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)).unzip();
+        #[cfg(feature = "musicbrainz")]
+        let credits = online
+            .as_ref()
+            .filter(|_| enabled)
+            .map(|online| online.credits(run.discogs.service(), run.lookups));
+        #[cfg(not(feature = "musicbrainz"))]
+        let credits = None;
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -399,8 +403,9 @@ impl Server {
                 audio_pace: run.audio_pace,
                 lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
                 musicbrainz_off: !run.lookups.musicbrainz,
-                catalogue,
-                online: online.filter(|_| enabled),
+                catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
+                online: online.filter(|_| enabled && run.lookups.musicbrainz),
+                credits,
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
                 #[cfg(feature = "transcode")]
@@ -454,6 +459,7 @@ impl Server {
         background.spawn(Arc::clone(&core).run_color_fill());
         background.spawn(crate::search_warm::run(Arc::clone(&core)));
         background.spawn(crate::identifying::run(Arc::clone(&core), policy));
+        background.spawn(crate::crediting::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(

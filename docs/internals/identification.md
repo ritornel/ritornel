@@ -237,8 +237,9 @@ enabled = false
 ```
 
 - **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says. `identification.list` and `ritornelctl identification lookups` say which it is.
-- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. `enabled` is about what the hub looks up by itself alone.
+- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled` is about what the hub looks up by itself alone.
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
+- **It counts for album credits too.** What is asked about who made an album, at MusicBrainz and at Discogs, goes by the same settings and the same switch (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)).
 - **With lookups off** no request is sent and no job is started, and decisions are still checked. A listener can accept or refuse a match, and choose no other. A job that an earlier run left ends as cancelled.
 - **It is not `curation.lookups`,** which allows the disc lookups that a listener asks for, and is off until a call turns it on ([`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
 - **No test asks MusicBrainz.** The client of a server built with the test hooks refuses a request whose host is not a loopback address, whatever server it was given, `localhost` included (the `fake` feature of `ritornel-source`). Such a server also has lookups off unless its `config.toml` names a MusicBrainz server, which in a test is a loopback fake. What starts a server in the tests, the scripts and the desktop app's tests passes the switch as well.
@@ -294,7 +295,7 @@ pace_ms = 0
 
 ## Known limits
 
-- No page of a client shows what is stored, and nothing uses it.
+- No page of a client shows what is stored. The hub fetches an album's credits by it.
 - An album that misses a track for good, as when it was deleted, is not looked up by the hub. A listener can still say which album it is.
 - A decision by hand makes a `curation.apply` that was planned before it stale, as any answer does.
 - A release that is chosen is not compared again when its files' tags change.

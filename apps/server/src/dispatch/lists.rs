@@ -50,6 +50,8 @@ pub(crate) struct Fanout {
     search_warm: Arc<crate::search_warm::SearchWarmer>,
     /// What looks at whether an album is to be identified.
     identifying: Arc<crate::identifying::Identifying>,
+    /// What looks at whether an album's credits are to be fetched.
+    crediting: Arc<crate::crediting::Crediting>,
 }
 
 impl Fanout {
@@ -58,12 +60,14 @@ impl Fanout {
         #[cfg(feature = "portable-sync")] devices: Arc<crate::devices::Lines>,
         search_warm: Arc<crate::search_warm::SearchWarmer>,
         identifying: Arc<crate::identifying::Identifying>,
+        crediting: Arc<crate::crediting::Crediting>,
     ) -> Self {
         Self {
             #[cfg(feature = "portable-sync")]
             devices,
             search_warm,
             identifying,
+            crediting,
             ..Self::default()
         }
     }
@@ -89,6 +93,13 @@ impl Fanout {
         }
         self.identifying
             .committed(committed.projected_catalog_revision);
+        // What an album is matched to is all that this goes by.
+        if committed
+            .touched
+            .contains(ritornel_engine::InvalidationSet::IDENTIFICATION)
+        {
+            self.crediting.wake();
+        }
         let changed = committed.touched.library_changes();
         if changed.is_empty() {
             return;

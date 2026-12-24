@@ -31,6 +31,7 @@ mod bounds;
 mod cli;
 mod config;
 mod credential;
+mod crediting;
 mod data_dir;
 #[cfg(feature = "portable-sync")]
 pub(crate) mod devices;
@@ -52,6 +53,7 @@ mod link;
 mod listener;
 mod lock;
 mod logs;
+mod lookup_job;
 mod masters;
 mod media;
 #[cfg(feature = "media-session")]
@@ -84,6 +86,7 @@ pub use config::{
     ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
     TranscodeConfig,
 };
+pub use crediting::DiscogsRun;
 pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]
 pub use devices::SystemMtp;

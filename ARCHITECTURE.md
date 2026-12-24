@@ -25,7 +25,7 @@ A **hub** is the single `ritornel-server` allowed to write a `library.db` (enfor
 
 `ritornel-server` supports trimmed feature profiles:
 
-- **Headless Linux hub** (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`): no audio output, media session, Last.fm, UPnP/DLNA discovery, or system library beyond libc.
+- **Headless Linux hub** (`--no-default-features --features musicbrainz,discogs,portable-sync,extra-image-formats`): no audio output, media session, Last.fm, UPnP/DLNA discovery, or system library beyond libc.
 - **Headless Linux player** (`--no-default-features --features audio-output`): ALSA playback without media session, Last.fm, portable sync, transcode, or extra image formats.
 - **Embedded iOS player** (`aarch64-apple-ios`, `--no-default-features --features audio-output`): Core Audio playback and in-memory client transport without portable sync, transcode, UPnP, or extra image formats.
 
@@ -53,7 +53,7 @@ The main Cargo workspace (`Cargo.toml`) holds 20 shipped library crates, 2 shipp
 | `crates/ritornel-sync` | Portable sync registry: registers compiled-in device families (Zune behind `mtp`) and re-exports `ritornel-device`, so `ritornel-server` names no family directly. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue`, `CreditSource` and `DiscSource` behind the server's `musicbrainz` feature. |
-| `crates/ritornel-discogs` | Discogs plugin implementing `ritornel-source`'s `CreditSource` and `EditionSource` with the listener's own token. The server does not use it yet. |
+| `crates/ritornel-discogs` | Discogs plugin implementing `ritornel-source`'s `CreditSource` and `EditionSource` with the listener's own token. |
 | `crates/ritornel-windows` | Safe wrappers around the Win32 and WinRT calls the standard library cannot make (byte-range locks, file identity, relative folder traversal, durable renames, interrupt clock, machine GUID/name, locale, hidden shutdown window, and System Media Transport Controls behind `media`). Empty on non-Windows. |
 | `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
@@ -77,8 +77,7 @@ ritornel-store    ◄── ritornel-diff
 ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui, ritornel-server
 ritornel-ui       ◄── ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-history, ritornel-engine, ritornel-server
-ritornel-source   ◄── ritornel-lastfm, ritornel-musicbrainz ◄── ritornel-server (optional)
-ritornel-source   ◄── ritornel-discogs
+ritornel-source   ◄── ritornel-lastfm, ritornel-musicbrainz, ritornel-discogs ◄── ritornel-server (optional)
 ritornel-device   ◄── ritornel-history (optional), ritornel-engine (optional)
 ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional)
 ritornel-device   ◄── ritornel-device-zune    ◄── ritornel-sync (optional)

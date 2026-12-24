@@ -1,5 +1,6 @@
 -- What was decided about which album at an online service each release is: by
--- the server in a table of its own, and by hand in the curation ledger.
+-- the server in a table of its own, and by hand in the curation ledger. And
+-- who made those albums.
 
 CREATE TABLE release_identification (
   release_id       INTEGER PRIMARY KEY REFERENCES entity(id),   -- the durable identity, which a rebuild of the catalog keeps
@@ -26,6 +27,36 @@ CREATE TABLE release_identification (
   CHECK (tied_json IS NULL OR json_valid(tied_json)),
   CHECK ((album_value IS NULL) = (album_scheme IS NULL)),
   CHECK (step IS NOT NULL OR outcome = 'nothing')
+) STRICT;
+
+-- Who made each album, as online services say it: their replies as they were
+-- read, and which editions of an album its credits are taken from. Both go by
+-- the services' own IDs, so two releases of the library that are one album
+-- share them.
+
+CREATE TABLE credit_document (
+  source          TEXT NOT NULL CHECK (length(source) > 0),   -- the key of the source that was asked, such as `discogs`
+  scheme          TEXT NOT NULL CHECK (length(scheme) > 0),   -- what it was asked about: a release, or an album whose editions could not be listed
+  value           TEXT NOT NULL CHECK (length(value) > 0),
+  outcome         TEXT NOT NULL CHECK (outcome IN ('found', 'absent', 'unreadable')),   -- absent: the source has no such thing. unreadable: the reader could not read its reply
+  reader_version  INTEGER NOT NULL,   -- of the reader that the outcome is of, and of the stored format, in one number
+  asked_version   INTEGER NOT NULL,   -- the same of the reader that asked last; only a reply that can be read takes the place of one that still can be
+  snapshot        TEXT CHECK (length(snapshot) > 0),   -- the state of the source that was asked last, and not the one that the document is of; null for a live service
+  fetched_at_ms   INTEGER NOT NULL,
+  rev             INTEGER NOT NULL,
+  document_zstd   BLOB,   -- what was read, as JSON that says its own format
+  PRIMARY KEY (source, scheme, value),
+  CHECK ((document_zstd IS NOT NULL) = (outcome = 'found'))
+) STRICT;
+
+CREATE TABLE credit_album (
+  match_scheme    TEXT NOT NULL CHECK (length(match_scheme) > 0),   -- what an album is matched to
+  match_value     TEXT NOT NULL CHECK (length(match_value) > 0),
+  source          TEXT NOT NULL CHECK (length(source) > 0),   -- the key of the source of the documents
+  documents_json  TEXT NOT NULL,   -- those of its documents that were chosen for the match, by scheme and value
+  basis           TEXT NOT NULL,   -- what the choice was made under, in the source's own form; it is made again under any other
+  rev             INTEGER NOT NULL,
+  PRIMARY KEY (match_scheme, match_value, source)
 ) STRICT;
 
 -- The curation ledger takes the kinds `match_choice` and `match_refusal`.

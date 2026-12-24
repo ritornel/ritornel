@@ -40,7 +40,7 @@ fn undone(_: i64, undo: Undone) -> String {
     undo.undoes.to_string()
 }
 
-type Done = Result<Id, StoreError>;
+pub(super) type Done = Result<Id, StoreError>;
 
 fn id_in(done: Result<Written, StoreError>) -> Done {
     Ok(done?.result_json.parse().unwrap())
@@ -70,7 +70,7 @@ fn accept_as(library: &LibraryStore, number: u8, shown: (Id, String), value: &st
     id_in(library.accept_match(request(number), shown, edition(value), kept))
 }
 
-fn refuse(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
+pub(super) fn refuse(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
     refuse_as(library, number, (of, seen(library, of)), value)
 }
 
@@ -78,12 +78,12 @@ fn refuse_as(library: &LibraryStore, number: u8, shown: (Id, String), value: &st
     id_in(library.refuse_match(request(number), shown, edition(value), kept))
 }
 
-fn undo(library: &LibraryStore, number: u8, decision: Id) -> Done {
+pub(super) fn undo(library: &LibraryStore, number: u8, decision: Id) -> Done {
     id_in(library.undo_match_decision(request(number), decision, undone))
 }
 
 /// Chooses a release of this ID, as if it had been looked up.
-fn choose(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
+pub(super) fn choose(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
     choose_as(library, number, (of, seen(library, of)), value)
 }
 
@@ -128,7 +128,7 @@ fn edition_in(row: &Identification) -> &str {
 }
 
 /// The releases that are to be looked at in the background, by album.
-fn open(rig: &Rig) -> BTreeMap<String, Id> {
+pub(super) fn open(rig: &Rig) -> BTreeMap<String, Id> {
     let read = rig.library.identifiable().unwrap().unwrap();
     let named = read
         .releases
@@ -145,14 +145,14 @@ fn only_named(rig: &Rig, album: &str) -> Evidence {
 }
 
 /// The only release, with "1" of album "g" stored as its match.
-async fn matched(policy: &Policy) -> (Rig, Id) {
+pub(super) async fn matched(policy: &Policy) -> (Rig, Id) {
     let rig = ripped();
     let release = open(&rig)["Tin Weather"];
     store(&rig, decided_by(policy, &only(&rig), &one()).await);
     (rig, release)
 }
 
-async fn attached_match() -> (Rig, Id) {
+pub(super) async fn attached_match() -> (Rig, Id) {
     matched(&attaching("")).await
 }
 

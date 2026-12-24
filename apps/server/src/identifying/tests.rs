@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ritornel_contract::{CommandId, Frame, Request, RequestId};
 use ritornel_engine::identification::{DecisionOutcome, Identifiable};
-use ritornel_engine::{OsEntropy, ScanSettings, SystemClock};
+use ritornel_engine::{JobState, OsEntropy, ScanSettings, SystemClock};
 use ritornel_musicbrainz::MusicBrainz;
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
 use ritornel_source::Priority;
@@ -41,7 +41,7 @@ struct Rig {
     boots: u8,
 }
 
-fn policy(overrides: &str) -> Arc<Policy> {
+pub(crate) fn policy(overrides: &str) -> Arc<Policy> {
     Arc::new(Policy::effective(&overrides.parse().unwrap()).unwrap())
 }
 
@@ -56,7 +56,7 @@ fn services(fake: &FakeMusicBrainz, overrides: &str) -> CoreServices {
 }
 
 /// What sends every request to `fake`, in `config.toml`.
-fn at(fake: &FakeMusicBrainz) -> String {
+pub(crate) fn at(fake: &FakeMusicBrainz) -> String {
     format!(
         "[musicbrainz]\nurl = \"{}\"\npace_ms = 0\n",
         fake.base_url()
@@ -64,7 +64,7 @@ fn at(fake: &FakeMusicBrainz) -> String {
 }
 
 /// Writes an album of three files that names this release at MusicBrainz.
-fn write_tagged(music: &Path, album: &str, release: &str) {
+pub(crate) fn write_tagged(music: &Path, album: &str, release: &str) {
     let folder = music.join(album);
     std::fs::create_dir_all(&folder).unwrap();
     let id = format!("MusicBrainz Album Id\0{release}");
@@ -83,7 +83,7 @@ fn write_tagged(music: &Path, album: &str, release: &str) {
     }
 }
 
-fn release_id(number: u32) -> String {
+pub(crate) fn release_id(number: u32) -> String {
     format!("00000000-0000-4000-8000-{number:012}")
 }
 
@@ -147,32 +147,7 @@ impl Rig {
             self.core.wait_in_flight().await;
             worker.stop();
         }
-        let path = self.scratch.path().join("data");
-        let dir = DataDir::prepare(path).unwrap();
-        let server = self
-            .core
-            .with_stores(|stores| stores.server_handle())
-            .unwrap();
-        let identity = server.identity().unwrap().unwrap();
-        let library = ritornel_engine::LibraryStore::open(
-            &dir.library_db(),
-            identity.server_id,
-            Arc::new(SystemClock),
-            Arc::new(OsEntropy),
-        );
-        let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), None).unwrap();
-        self.core = Core::new(
-            OpenedStores::new(server, Some(library.unwrap())),
-            &identity,
-            &dir,
-            verifier,
-            Arc::new(SystemClock),
-            Arc::new(OsEntropy),
-            services,
-        )
-        .unwrap();
-        self.session = self.core.open_session(SessionGrant::OWNER).unwrap();
-        self.session.greet();
+        (self.core, self.session) = reopened(&self.core, &self.scratch, services);
     }
 
     /// Starts it again with lookups on or off.
@@ -322,8 +297,41 @@ impl Rig {
     }
 }
 
+/// Opens the databases of a core that has ended again, for one that is yet to
+/// run anything.
+pub(crate) fn reopened(
+    core: &Core,
+    scratch: &Scratch,
+    services: CoreServices,
+) -> (Arc<Core>, Arc<Session>) {
+    let path = scratch.path().join("data");
+    let dir = DataDir::prepare(path).unwrap();
+    let server = core.with_stores(|stores| stores.server_handle()).unwrap();
+    let identity = server.identity().unwrap().unwrap();
+    let library = ritornel_engine::LibraryStore::open(
+        &dir.library_db(),
+        identity.server_id,
+        Arc::new(SystemClock),
+        Arc::new(OsEntropy),
+    );
+    let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), None).unwrap();
+    let core = Core::new(
+        OpenedStores::new(server, Some(library.unwrap())),
+        &identity,
+        &dir,
+        verifier,
+        Arc::new(SystemClock),
+        Arc::new(OsEntropy),
+        services,
+    )
+    .unwrap();
+    let session = core.open_session(SessionGrant::OWNER).unwrap();
+    session.greet();
+    (core, session)
+}
+
 /// Looks until `done`, and says what never happened.
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + WAIT;
     while !done() {
         assert!(std::time::Instant::now() < deadline, "never {what}");
@@ -807,9 +815,16 @@ async fn job_and_listener_ask_through_one_client() {
     let rig = Rig::new("");
     let evidence = rig.read().releases.remove(0).1;
     let online = rig.core.services.online.clone().unwrap();
-    online.identify(&evidence, &mut 0).await.unwrap().unwrap();
+    online
+        .identify(&evidence, &mut 0, &mut Vec::new())
+        .await
+        .unwrap()
+        .unwrap();
     rig.core.services.catalogue.as_ref().unwrap().stop();
-    let ended = online.identify(&evidence, &mut 0).await.unwrap();
+    let ended = online
+        .identify(&evidence, &mut 0, &mut Vec::new())
+        .await
+        .unwrap();
     ended.unwrap_err();
     assert_eq!(rig.asked().len(), 1);
 }
@@ -1162,7 +1177,12 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     let taken = std::path::PathBuf::from(taken.unwrap().backup.path.unwrap());
     server.stop().await.unwrap();
     assert_eq!(outcomes(&data), ["attached"]);
-    assert_eq!(fake.seen().len(), 1);
+    // Its credits are asked for besides.
+    let discs = || {
+        let seen = fake.seen().into_iter();
+        seen.filter(|seen| seen.path.contains("/discid/")).count()
+    };
+    assert_eq!(discs(), 1);
 
     // A restored hub does as any other. Nothing is decided in it, so that
     // there is something to ask about.
@@ -1177,7 +1197,7 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     until("identified", || outcomes(&restored).len() == 1).await;
     server.stop().await.unwrap();
     assert_eq!(outcomes(&restored), ["attached"]);
-    assert_eq!(fake.seen().len(), 2);
+    assert_eq!(discs(), 2);
 }
 
 /// Whatever it is told, such a build asks nobody beyond this machine. There is
@@ -1204,7 +1224,7 @@ async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
 }
 
 /// The release that the files of `write_tagged` are, by this ID.
-fn fitting_release(id: &str) -> Value {
+pub(crate) fn fitting_release(id: &str) -> Value {
     let artist = json!([{"name": "Fern Depot",
         "artist": {"id": release_id(9), "name": "Fern Depot"}}]);
     let track = |number: u32| {
@@ -1270,11 +1290,11 @@ async fn listener_and_background_keep_one_pace() {
     let server = crate::MusicBrainzServer::new(Some(&url), Some(1_000)).unwrap();
     let (catalogue, online) = catalogue(&server, policy("")).unwrap();
     let question = catalogue.disc(DISC);
-    let mut unanswered = 0;
+    let (mut unanswered, mut said) = (0, Vec::new());
     let began = Instant::now();
     let (listener, background) = tokio::join!(
         catalogue.ask(&question, Priority::Interactive),
-        online.identify(&evidence, &mut unanswered),
+        online.identify(&evidence, &mut unanswered, &mut said),
     );
     listener.unwrap();
     background.unwrap().unwrap();

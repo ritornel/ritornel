@@ -4121,7 +4121,7 @@ mod tests {
                             );
                         }
                         assert_eq!(
-                            durable_checked, 44,
+                            durable_checked, 46,
                             "checked {durable_checked} durable tables"
                         );
                         assert_eq!(
@@ -4453,7 +4453,7 @@ mod tests {
                                 &format!("DELETE {name}"),
                             );
                         }
-                        assert_eq!(durable_checked, 44);
+                        assert_eq!(durable_checked, 46);
                         assert_eq!(catalog_checked, 10);
                         assert_auth_denied(
                             conn.execute("PRAGMA foreign_keys = OFF", []),

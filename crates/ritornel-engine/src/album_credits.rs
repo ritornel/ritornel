@@ -60,7 +60,8 @@ fn person(contributor: &Contributor) -> Person {
     }
 }
 
-fn identifier(id: &ExternalId) -> Identifier {
+/// An ID of a service's, as the library has it.
+pub fn identifier(id: &ExternalId) -> Identifier {
     Identifier {
         scheme: id.scheme.clone(),
         value: id.value.clone(),

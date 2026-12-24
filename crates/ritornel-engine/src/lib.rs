@@ -42,6 +42,8 @@ mod artist_pictures_tests;
 pub mod backup;
 #[cfg(test)]
 mod covers_tests;
+mod credit_format;
+pub mod credit_sources;
 #[cfg(test)]
 mod credit_tests;
 #[cfg(test)]

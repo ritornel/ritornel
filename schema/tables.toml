@@ -264,6 +264,18 @@ layer = "decision"
 backup = true
 replica = false
 
+[library.credit_document]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.credit_album]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
 [library.source_item_facts]
 role = "derived_catalog"
 layer = "rebuildable"

@@ -37,6 +37,7 @@ const TODAY: Today = Today {
 const WHEN_MARKED: &[&str] = &[
     "crates/ritornel-catalog/src/artist_pictures.rs import_pictures",
     "crates/ritornel-catalog/src/covers/mod.rs remember_image_colors",
+    "crates/ritornel-catalog/src/credit_store.rs write_credits",
     "crates/ritornel-catalog/src/curation_store.rs confirm",
     "crates/ritornel-catalog/src/curation_store.rs decline",
     "crates/ritornel-catalog/src/curation_store.rs keep_apart",

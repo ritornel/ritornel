@@ -224,7 +224,7 @@ pub(crate) fn render(detail: &JobDetail) -> String {
     }
     if !detail.failed_items.is_empty() {
         text.push_str(match job.kind.as_str() {
-            "identify" => "\nCould not be looked up:\n",
+            "credits" | "identify" => "\nCould not be looked up:\n",
             _ => "\nCould not be read:\n",
         });
         for item in &detail.failed_items {

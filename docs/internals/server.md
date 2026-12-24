@@ -157,7 +157,7 @@ Ritornel uses ordinary SQLite tables with idempotent command receipts and per-tr
 ## Jobs and outbox
 
 - **Outbox (`observation_outbox` in `server.db`):** Combines open listen staging (`ended_at_ms IS NULL`, at most one open row per player via `observation_outbox_open`) with post-close delivery (`next_attempt_at_ms IS NOT NULL`). Finishing a track closes the row and schedules delivery in one transaction. The delivery worker ingests locally into `library.db` or delivers from satellites via `link.observation` (deduplicated by endpoint + source key), removing rows only once the hub has answered (at-least-once delivery), with bounded exponential backoff up to `MAX_BACKOFF_MS` (5 minutes), reschedules transient rows when the hub reconnects (`Core::reschedule_deliveries`), and quarantines permanent payload rejections and staged rows it cannot read by setting `quarantined_at_ms`; a destination's own failure, its corruption included, is retried. `ritornel-server outbox` (`list`, `export`, `retry`, `discard`, taking `server.lock` while stopped) inspects or manages stuck rows.
-- **Jobs (`job` in `server.db`):** Background work (scans, imports, Last.fm syncs) runs on a dedicated worker thread (`apps/server/src/jobs.rs`) independent of connected clients, deduplicated by `(kind, dedupe_key)`, claimed under `boot_id`, checkpointing progress roughly every second (`SAVE_EVERY = 1s`). `ServerStore::start_job_upgrading` upgrades queued/running job params atomically (`Error::JobEnding` if canceling). Device sync jobs are claimed here and handed to their own thread ("Sync runs"), and `identify` jobs to the task that started them (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job)).
+- **Jobs (`job` in `server.db`):** Background work (scans, imports, Last.fm syncs) runs on a dedicated worker thread (`apps/server/src/jobs.rs`) independent of connected clients, deduplicated by `(kind, dedupe_key)`, claimed under `boot_id`, checkpointing progress roughly every second (`SAVE_EVERY = 1s`). `ServerStore::start_job_upgrading` upgrades queued/running job params atomically (`Error::JobEnding` if canceling). Device sync jobs are claimed here and handed to their own thread ("Sync runs"), and `identify` and `credits` jobs to the tasks that started them (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job), ["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)).
 - **No transactions across I/O; crash recovery and cancellation:** Workers perform file and network I/O outside transactions and commit batches under deterministic step command IDs. Startup requeues jobs claimed by older `boot_id`s to resume from checkpoints via command receipts. `jobs.cancel` sets `cancel_requested_at_ms` and updates the active-cancel set before returning; job writes check `JobCancel` inside `BEGIN IMMEDIATE` before mutating, and `ServerStore::finish_job` never turns a canceling job into `succeeded`.
 
 ## Record health
@@ -181,11 +181,12 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Player volume curve | `--volume-curve` | `RITORNEL_VOLUME_CURVE` | `cubic` (`cubic` or `log`) |
 | Online lookups | `--no-lookups` for one run (`lookups.enabled` in the file) | `RITORNEL_NO_LOOKUPS` | On (`true`) |
 | MusicBrainz | None (`lookups.musicbrainz` in the file) | None | On (`true`) |
+| Discogs | None (`lookups.discogs` in the file) | None | On (`true`) |
 | Identification policy | None (`[identification.policy]`) | None | The shipped policy |
 | MusicBrainz server | None (`musicbrainz.url` in the file) | None | `https://musicbrainz.org/ws/2` |
 | MusicBrainz pace | None (`musicbrainz.pace_ms` in the file) | None | `1100` milliseconds |
 
-Only a hub uses the last five. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
+Only a hub uses the last six. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 
@@ -194,7 +195,7 @@ Four switches isolate one run, so that a second server can run beside another on
 | Switch | Flag | Env var | Effect |
 |---|---|---|---|
 | No watch | `--no-watch` | `RITORNEL_NO_WATCH` | Skips automatic folder watching and rescans for this run. The stored watching preference is preserved. |
-| No lookups | `--no-lookups` | `RITORNEL_NO_LOOKUPS` | No album is looked up online by the server itself, whatever `lookups.enabled` in `config.toml` says. What was decided before is checked all the same. |
+| No lookups | `--no-lookups` | `RITORNEL_NO_LOOKUPS` | No album is looked up online by the server itself, nor who made it, whatever `lookups.enabled` in `config.toml` says. What was decided before is checked all the same. |
 | No volumes | `--no-volumes` | `RITORNEL_NO_VOLUMES` | No `SystemVolumes` or `SystemMtp` host: the machine's mounted players, cards and USB players are not watched, listed or synced to |
 | No media session | `--no-media-session` | `RITORNEL_NO_MEDIA_SESSION` | The player is not shown in Now Playing, MPRIS or the media transport controls, and takes no media keys |
 

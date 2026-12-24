@@ -353,7 +353,7 @@ fn parse<T: DeserializeOwned>(what: &str, body: &str) -> Result<T, Error> {
 /// A failure to read a reply. `problem` never holds anything the reply says,
 /// as the message is logged.
 pub(crate) fn unexpected(what: &str, problem: impl fmt::Display) -> Error {
-    Error::source(format!(
+    Error::unreadable(format!(
         "Discogs's {what} reply is not as expected: {problem}"
     ))
 }
