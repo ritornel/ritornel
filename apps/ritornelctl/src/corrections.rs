@@ -70,15 +70,22 @@ pub(crate) fn musicbrainz(
             .await
     })?;
     server::print(&args.server, out, &set, |set: &LibrarySettingsSet| {
-        if set.settings.lookups.value {
-            "MusicBrainz may be asked about this library, one album or folder at a time, \
-                 with `ritornelctl curation lookup`. Nothing is asked by itself.\n"
-                .to_owned()
-        } else {
-            "MusicBrainz is not asked about this library.\n".to_owned()
-        }
+        disc_lookups(set.settings.lookups.value)
     })
 }
+
+/// What the switch is about, which is not what the hub looks up by itself.
+fn disc_lookups(on: bool) -> String {
+    let what = if on {
+        "On: `ritornelctl curation lookup` asks MusicBrainz about one album or folder at a time."
+    } else {
+        "Off: `ritornelctl curation lookup` asks MusicBrainz nothing."
+    };
+    format!("{what}\n{HUB_LOOKUPS}\n")
+}
+
+const HUB_LOOKUPS: &str = "The hub looks albums up by itself as its config.toml says, whatever \
+                           this is: see `ritornelctl identification lookups`.";
 
 pub(crate) fn lookup(
     args: &LookupArgs,
@@ -947,6 +954,17 @@ mod tests {
     use ritornel_client::contract::DiscFile;
 
     use super::*;
+
+    /// Neither way says that nothing at all is asked about the library.
+    #[test]
+    fn disc_lookup_switch_says_that_the_hub_looks_albums_up_apart_from_it() {
+        assert!(disc_lookups(true).starts_with("On: `ritornelctl curation lookup` asks"));
+        assert!(disc_lookups(false).starts_with("Off: `ritornelctl curation lookup` asks"));
+        for on in [true, false] {
+            let text = disc_lookups(on);
+            assert!(text.contains("The hub looks albums up by itself as its config.toml says"));
+        }
+    }
 
     #[test]
     fn unknown_verb_and_method_are_shown_escaped() {

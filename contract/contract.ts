@@ -7601,8 +7601,9 @@ export type LibraryRevisionsPage = {
 export type LibrarySettings = {
   /**
    * Whether MusicBrainz may be asked about the library's discs: one album
-   * or folder at a time, when `curation.lookup` asks. Nothing is asked
-   * by itself. Off by default, until a call turns it on.
+   * or folder at a time, when `curation.lookup` asks. Off by default,
+   * until a call turns it on. What the hub looks up by itself, to identify
+   * albums, is apart from it.
    */
   lookups: Setting<boolean>,
 };

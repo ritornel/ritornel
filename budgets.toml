@@ -99,7 +99,8 @@
 # Asking a MusicBrainz server that the settings name, at a pace of its own, adds
 # 144: 98 in MusicBrainz's crate, which holds the rules for its address and pace,
 # and 46 in the server. Following a redirect within a service adds 20.
-max_shipped_loc = 235016
+# Saying what the switch for disc lookups is about adds 4.
+max_shipped_loc = 235020
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -208,7 +209,8 @@ shipped = true
 # Commands for the contract-20 History reads.
 # Naming the releases that a job could not look up adds 3.
 # Showing the decisions about albums, and whether they are looked up, adds 151.
-max_loc = 8943
+# Saying what the switch for disc lookups is about adds 4.
+max_loc = 8947
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -346,7 +348,7 @@ shipped = true
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
 # The question by a table of contents adds 15. Following a redirect within a
 # service adds 20.
-max_loc = 912
+max_loc = 911
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
