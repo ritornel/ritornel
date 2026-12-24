@@ -2345,12 +2345,6 @@ impl Core {
                     self.identification_list(stores, &p)
                 })
             }
-            MethodId::IdentificationSettingsCall => self
-                .run_stored::<methods::IdentificationSettingsCall>(
-                    external,
-                    params,
-                    |stores, _| self.identification_settings(stores),
-                ),
             MethodId::ArtistsList => {
                 self.run_stored::<methods::ArtistsList>(external, params, |stores, p| {
                     self.read_list(stores, |l| l.list_artists(&p))

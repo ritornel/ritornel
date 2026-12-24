@@ -201,7 +201,6 @@ export const METHODS = {
   "curation.answers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "curation.answer": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "identification.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
-  "identification.settings": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "ops.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -333,7 +332,6 @@ export type MethodMap = {
   "curation.answers": { params: AnswersParams; result: AnswerList };
   "curation.answer": { params: AnswerParams; result: AnswerGot };
   "identification.list": { params: IdentificationListParams; result: IdentificationList };
-  "identification.settings": { params: NoParams; result: IdentificationSettings };
   "ops.db": { params: NoParams; result: DbInspection };
   "ops.table": { params: OpsTableParams; result: TablePage };
   "ops.entity": { params: OpsEntityParams; result: EntityProvenance };
@@ -5867,6 +5865,13 @@ export type IdentificationList = {
    */
   libraryRevision: number,
   /**
+   * Whether the hub looks its albums up at online services by itself in
+   * this run, as its configuration says. It is apart from
+   * `library.settings`' `lookups`, which is for what a listener asks to
+   * have looked up.
+   */
+  lookups: boolean,
+  /**
    * Each decision, that of the release that came last first.
    */
   identifications: Array<Identification>,
@@ -5906,19 +5911,6 @@ export type IdentificationListParams = {
  * server adds as it came. A server refuses one it does not know in params.
  */
 export type IdentificationOutcome = "attached" | "suggested" | "tie" | "nothing";
-
-/**
- * The result of `identification.settings`.
- */
-export type IdentificationSettings = {
-  /**
-   * Whether the hub looks its albums up at online services by itself in
-   * this run, as its configuration says. It is apart from
-   * `library.settings`' `lookups`, which is for what a listener asks to
-   * have looked up.
-   */
-  lookups: boolean,
-};
 
 /**
  * One picture folder the library takes artists' portraits from.

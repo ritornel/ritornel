@@ -1906,11 +1906,11 @@ async fn list_passes_over_what_cannot_be_read() {
 
 /// As its configuration says, and off where it has nobody to ask.
 #[tokio::test]
-async fn settings_say_whether_lookups_are_on() {
+async fn list_says_whether_lookups_are_on() {
     let mut rig = Rig::new("");
     for lookups in [true, false] {
         rig.crash_to("", lookups).await;
-        let settings = rig.call("identification.settings", json!({}));
-        assert_eq!(settings, json!({ "lookups": lookups }));
+        let list = rig.call("identification.list", json!({}));
+        assert_eq!(list["lookups"], lookups);
     }
 }

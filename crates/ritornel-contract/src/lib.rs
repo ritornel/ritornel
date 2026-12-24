@@ -124,8 +124,7 @@ pub use id::{
 };
 pub use identification::{
     DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
-    IdentificationListParams, IdentificationOutcome, IdentificationSettings, MAX_IDENTIFICATIONS,
-    MatchedRelease,
+    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS, MatchedRelease,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{

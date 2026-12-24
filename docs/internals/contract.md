@@ -738,20 +738,19 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
 | Imports | `imports.stage`, `imports.run`, `imports.get`, `imports.list` |
 | Curation | `curation.discs`, `curation.lookup`, `curation.list`, `curation.get`, `curation.preview`, `curation.apply`, `curation.answers`, `curation.answer`, `library.editMetadata` |
-| Identification | `identification.list`, `identification.settings` |
+| Identification | `identification.list` |
 | Devices | `devices.list`, `devices.get`, `devices.formats`, `devices.actions`, `devices.music`, `devices.unmanaged`, `devices.plays`, `devices.set`, `devices.addFolder`, `devices.resolve`, `devices.sync`, `devices.eject`, `devices.forget` |
 | Inspection | `ops.db`, `ops.table`, `ops.entity`, `ops.play`, `ops.conflicts`, `ops.runtime`, `ops.revisions` |
 
 ## Identification calls
 
-Contract 21 adds two calls, which only read, and changes no shape that contract 20 has. What they are about is in [`docs/internals/identification.md`](identification.md).
+Contract 21 adds a call, which only reads, and changes no shape that contract 20 has. What they are about is in [`docs/internals/identification.md`](identification.md).
 
-- **`identification.list`** (query, `library:read`, forwarded) gives the decisions about which album at an online service each release is, that about the release that came into the library last first. `releaseId` asks about one release and `outcome` for one outcome. `limit` is from 1 to 500, 50 when left out, and one out of range is refused as `invalid`. `beforeReleaseId`, the `nextReleaseId` of the page before, gives the next page. A match (`matched`) is an album at a service: a release of it (`edition`), the album (`album`), or both, with what tells two pressings of one name apart: the year, country, formats, number of tracks and the service's page (`link`). A client shows those, and needs no ID to. A release's place does not change when it is decided about again, so a list read in pages misses none that was there from the start. A decision that cannot be read is left out.
-- **`identification.settings`** (query, `library:read`, forwarded) says whether the hub looks albums up by itself in this run (`lookups`). It is `false` as well when the hub cannot ask MusicBrainz. No call changes it: it is a setting of the hub's `config.toml` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)).
+- **`identification.list`** (query, `library:read`, forwarded) gives the decisions about which album at an online service each release is, that about the release that came into the library last first. `releaseId` asks about one release and `outcome` for one outcome. `limit` is from 1 to 500, 50 when left out, and one out of range is refused as `invalid`. `beforeReleaseId`, the `nextReleaseId` of the page before, gives the next page. A match (`matched`) is an album at a service: a release of it (`edition`), the album (`album`), or both, with what tells two pressings of one name apart: the year, country, formats, number of tracks and the service's page (`link`). A client shows those, and needs no ID to. A release's place does not change when it is decided about again, so a list read in pages misses none that was there from the start. A decision that cannot be read is left out. `lookups` says whether the hub looks albums up by itself in this run. It is `false` as well when the hub cannot ask MusicBrainz. No call changes it: it is a setting of the hub's `config.toml` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)).
 
 No event says that a decision has changed: a client asks for the list when it shows it. While a job runs, its `jobs` events tell how far it has come.
 
-A client of contract 21 on an older server, or on a satellite whose hub is one, finds none of the calls there: `Descriptor::can` says so before a call.
+A client of contract 21 on an older server, or on a satellite whose hub is one, does not find the call there: `Descriptor::can` says so before a call.
 
 ## Decisions
 

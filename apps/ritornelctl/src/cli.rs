@@ -959,8 +959,8 @@ pub(crate) enum IdentificationCommand {
     /// Show whether the hub looks albums up online by itself.
     ///
     /// Lookups send release IDs from your files' tags, disc IDs and the track
-    /// lengths of discs. File names and paths stay on the server. `lookups =
-    /// false` under `[identification]` in the hub's config.toml stops them.
+    /// lengths of discs. File names and paths stay on the server. `enabled =
+    /// false` under `[lookups]` in the hub's config.toml stops them.
     Lookups(ServerArgs),
 }
 

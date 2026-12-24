@@ -318,7 +318,6 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historyStream = "history.stream"
     case historyTimeZones = "history.timeZones"
     case identificationList = "identification.list"
-    case identificationSettings = "identification.settings"
     case imagesFolders = "images.folders"
     case imagesImport = "images.import"
     case importsGet = "imports.get"
@@ -494,7 +493,6 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .identificationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
-    .identificationSettings: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -6814,18 +6812,13 @@ public struct Identification: Codable, Hashable, Sendable {
 public struct IdentificationList: Codable, Hashable, Sendable {
     public var identifications: [Identification]
     public var libraryRevision: Int64
+    public var lookups: Bool
     public var nextReleaseId: RitornelID<IDKinds.release>?
-    public init(identifications: [Identification], libraryRevision: Int64, nextReleaseId: RitornelID<IDKinds.release>? = nil) {
+    public init(identifications: [Identification], libraryRevision: Int64, lookups: Bool, nextReleaseId: RitornelID<IDKinds.release>? = nil) {
         self.identifications = identifications
         self.libraryRevision = libraryRevision
-        self.nextReleaseId = nextReleaseId
-    }
-}
-
-public struct IdentificationSettings: Codable, Hashable, Sendable {
-    public var lookups: Bool
-    public init(lookups: Bool) {
         self.lookups = lookups
+        self.nextReleaseId = nextReleaseId
     }
 }
 

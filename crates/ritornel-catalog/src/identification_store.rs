@@ -202,10 +202,12 @@ pub fn matched(of: Summary) -> MatchedRelease {
 
 impl Catalog {
     /// `identification.list`: the decisions, a page at a time, that about the
-    /// release that came into the library last first.
+    /// release that came into the library last first. `lookups` says whether
+    /// the hub looks albums up by itself, which the library does not know.
     pub fn identifications(
         &self,
         params: &IdentificationListParams,
+        lookups: bool,
     ) -> Result<IdentificationList, Error> {
         let limit = params.limit.unwrap_or(DEFAULT_IDENTIFICATIONS);
         if !(1..=MAX_IDENTIFICATIONS).contains(&limit) {
@@ -261,6 +263,7 @@ impl Catalog {
             let (library_revision, _) = list_catalog_revisions(connection)?;
             Ok(IdentificationList {
                 library_revision,
+                lookups,
                 next_release_id,
                 identifications,
             })

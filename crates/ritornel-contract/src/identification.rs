@@ -148,22 +148,15 @@ pub struct IdentificationListParams {
 pub struct IdentificationList {
     /// The library revision it read.
     pub library_revision: u64,
+    /// Whether the hub looks its albums up at online services by itself in
+    /// this run, as its configuration says. It is apart from
+    /// `library.settings`' `lookups`, which is for what a listener asks to
+    /// have looked up.
+    pub lookups: bool,
     /// Each decision, that of the release that came last first.
     pub identifications: Vec<Identification>,
     /// The `beforeReleaseId` that reads the next page, while there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub next_release_id: Option<ReleaseId>,
-}
-
-/// The result of `identification.settings`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct IdentificationSettings {
-    /// Whether the hub looks its albums up at online services by itself in
-    /// this run, as its configuration says. It is apart from
-    /// `library.settings`' `lookups`, which is for what a listener asks to
-    /// have looked up.
-    pub lookups: bool,
 }

@@ -4,12 +4,13 @@
 
 use std::io::Write;
 
-use ritornel_client::contract::methods::{IdentificationListCall, IdentificationSettingsCall};
+use ritornel_client::contract::methods::IdentificationListCall;
 use ritornel_client::contract::{
     ExternalId, Identification, IdentificationList, IdentificationListParams,
-    IdentificationOutcome, IdentificationSettings, MatchedRelease, NoParams, ReleaseId,
+    IdentificationOutcome, MatchedRelease, ReleaseId,
 };
 use ritornel_client::local;
+use serde::Serialize;
 
 use crate::cli::{Error, IdentificationCommand, IdentificationListArgs, ServerArgs};
 use crate::server::{self, safe_text};
@@ -56,16 +57,29 @@ fn params(args: &IdentificationListArgs) -> Result<IdentificationListParams, Err
     })
 }
 
-fn lookups(args: &ServerArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
-    let settings = server::ask(args, env, async |client| {
-        let settings = client.call::<IdentificationSettingsCall>(&NoParams {});
-        settings.await
-    })?;
-    server::print(args, out, &settings, render_lookups)
+/// Whether the hub looks albums up by itself.
+#[derive(Debug, Serialize)]
+struct Lookups {
+    lookups: bool,
 }
 
-fn render_lookups(settings: &IdentificationSettings) -> String {
-    let (state, what) = if settings.lookups {
+fn lookups(args: &ServerArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    // The list says so whatever is in it.
+    let params = IdentificationListParams {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let list = server::ask(args, env, async |client| {
+        client.call::<IdentificationListCall>(&params).await
+    })?;
+    let lookups = Lookups {
+        lookups: list.lookups,
+    };
+    server::print(args, out, &lookups, render_lookups)
+}
+
+fn render_lookups(of: &Lookups) -> String {
+    let (state, what) = if of.lookups {
         (
             "on",
             "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs.",
@@ -180,6 +194,7 @@ mod tests {
         };
         let list = IdentificationList {
             library_revision: 1,
+            lookups: true,
             identifications: vec![
                 found,
                 Identification {
@@ -227,6 +242,7 @@ mod tests {
     fn empty_list_says_so() {
         let list = IdentificationList {
             library_revision: 1,
+            lookups: true,
             identifications: Vec::new(),
             next_release_id: None,
         };
@@ -264,7 +280,7 @@ mod tests {
 
     #[test]
     fn lookups_say_what_is_sent() {
-        let shown = |lookups| render_lookups(&IdentificationSettings { lookups });
+        let shown = |lookups| render_lookups(&Lookups { lookups });
         assert!(shown(true).starts_with("Online lookups: on\nMusicBrainz is sent"));
         assert!(shown(false).starts_with("Online lookups: off\nNo album is looked up"));
     }

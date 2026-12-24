@@ -7346,6 +7346,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "lookups": {
+              "description": "Whether the hub looks its albums up at online services by itself in this run, as its configuration says. It is apart from `library.settings`' `lookups`, which is for what a listener asks to have looked up.",
+              "type": "boolean"
+            },
             "nextReleaseId": {
               "description": "The `beforeReleaseId` that reads the next page, while there is one.",
               "pattern": "^release_[0-9a-f]{32}$",
@@ -7355,6 +7359,7 @@
           },
           "required": [
             "libraryRevision",
+            "lookups",
             "identifications"
           ],
           "type": "object"
@@ -7391,19 +7396,6 @@
           ],
           "description": "What came of identifying a release.\n\nThe set is open where a server writes it: a client shows a word a newer server adds as it came. A server refuses one it does not know in params.",
           "x-ritornel-enum-class": "open"
-        },
-        "IdentificationSettings": {
-          "description": "The result of `identification.settings`.",
-          "properties": {
-            "lookups": {
-              "description": "Whether the hub looks its albums up at online services by itself in this run, as its configuration says. It is apart from `library.settings`' `lookups`, which is for what a listener asks to have looked up.",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "lookups"
-          ],
-          "type": "object"
         },
         "ImageFolder": {
           "description": "One picture folder the library takes artists' portraits from.",
@@ -25561,25 +25553,6 @@
       "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/IdentificationList"
-      },
-      "since": 21
-    },
-    "identification.settings": {
-      "kind": "query",
-      "linkAccess": "satellite_to_hub",
-      "linkOnly": false,
-      "needs": [
-        "library:read"
-      ],
-      "onSatellite": "forward",
-      "params": {
-        "$ref": "#/$defs/toServer/$defs/NoParams"
-      },
-      "playerRouted": false,
-      "requiresCapability": null,
-      "requiresHub": false,
-      "result": {
-        "$ref": "#/$defs/fromServer/$defs/IdentificationSettings"
       },
       "since": 21
     },

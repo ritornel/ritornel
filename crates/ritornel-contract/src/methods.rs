@@ -919,14 +919,10 @@ methods! {
     AnswerParams => AnswerGot, on_satellite: Forward;
 
     /// `identification.list`: what was decided about which album at an online
-    /// service each release is, a page at a time.
+    /// service each release is, a page at a time, and whether the hub looks
+    /// albums up by itself.
     IdentificationListCall: "identification.list", Query, needs: [LibraryRead],
     IdentificationListParams => IdentificationList, on_satellite: Forward, since: 21;
-
-    /// `identification.settings`: whether the hub looks its albums up by
-    /// itself in this run. A satellite answers with its hub's.
-    IdentificationSettingsCall: "identification.settings", Query, needs: [LibraryRead],
-    NoParams => IdentificationSettings, on_satellite: Forward, since: 21;
 
     /// `ops.db`: read-only summary of `server.db` and (on a hub)
     /// `library.db`—file/WAL sizes, migration checksums, tables grouped by
@@ -1174,7 +1170,6 @@ mod tests {
                 "curation.answers",
                 "curation.answer",
                 "identification.list",
-                "identification.settings",
                 "ops.db",
                 "ops.table",
                 "ops.entity",
