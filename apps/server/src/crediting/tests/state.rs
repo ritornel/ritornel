@@ -767,6 +767,51 @@ async fn failure_that_lasts_leaves_one_job() {
     rig.stop().await;
 }
 
+/// A match that comes while something is tried again is new work, and has a job
+/// as any other. The try does not take it along.
+#[tokio::test]
+async fn match_that_comes_during_a_try_has_a_job() {
+    let mut rig = Rig::new(2, With::Token);
+    let second = edition(1, 2);
+    rig.discogs.refuse(second, 400, &[]);
+    rig.start();
+    rig.settled(2).await;
+    let set = |outcome: &str| {
+        rig.tamper(&format!(
+            "UPDATE release_identification SET outcome = '{outcome}'
+             WHERE edition_value = '{}'",
+            release_id(2)
+        ));
+    };
+    // The other album is no match yet, and was never asked about.
+    set("suggested");
+    rig.tamper(&format!(
+        "DELETE FROM credit_album WHERE match_value = '{0}';
+         DELETE FROM credit_document WHERE value = '{0}'",
+        release_id(2)
+    ));
+    let (jobs, asked) = (rig.jobs().len(), rig.asked().len());
+    let held = rig.discogs.hold(second);
+    let tries = || {
+        let asked = rig.asked_discogs().into_iter();
+        asked.filter(|path| *path == release(second)).count()
+    };
+    let before = tries();
+    rig.pass_time(HOUR).await;
+    until("tried again", || tries() > before).await;
+    assert_eq!(rig.jobs().len(), jobs);
+    set("attached");
+    rig.core.crediting().wake();
+    drop(held);
+    until("chosen for the other", || rig.editions(2).is_some()).await;
+    rig.settled(2).await;
+    let after = rig.jobs();
+    assert_eq!((after.len(), rig.asked().len()), (jobs + 1, asked + 1));
+    // Its release and its editions, and not what was tried again.
+    assert_eq!((after[0].done, after[0].failed), (2, 0));
+    rig.stop().await;
+}
+
 /// Two albums that are matched to the two IDs of one release are asked about at
 /// once.
 #[tokio::test]
