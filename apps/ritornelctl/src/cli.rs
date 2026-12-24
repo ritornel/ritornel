@@ -228,6 +228,9 @@ enum Command {
     /// Review and correct album matches.
     #[command(subcommand)]
     Curation(CurationCommand),
+    /// Show who made an album.
+    #[command(subcommand)]
+    Album(AlbumCommand),
     /// Show which online album each release was found to be.
     #[command(subcommand)]
     Identification(IdentificationCommand),
@@ -953,6 +956,24 @@ enum CurationCommand {
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum AlbumCommand {
+    /// Show who made an album, as MusicBrainz and Discogs say it.
+    ///
+    /// What the server has yet to ask about this album, it asks next.
+    Credits(AlbumCreditsArgs),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct AlbumCreditsArgs {
+    /// The release, by its ID, as `identification list` shows it, or its
+    /// release group.
+    #[arg(value_name = "album")]
+    pub(crate) album: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum IdentificationCommand {
     /// List what was found and decided, newest releases first.
     List(IdentificationListArgs),
@@ -1343,6 +1364,7 @@ fn try_run(
         Command::Images(ImagesCommand::Import(args)) => artists::pictures(&args, env, out),
         Command::Jobs(args) => jobs::jobs(&args, env, out),
         Command::Curation(command) => curation(command, env, out),
+        Command::Album(command) => crate::album::album(&command, env, out),
         Command::Identification(command) => {
             crate::identification::identification(&command, env, out)
         }

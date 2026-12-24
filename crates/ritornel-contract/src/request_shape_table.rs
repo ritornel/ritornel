@@ -2,6 +2,7 @@
 
 fn method_shape(method: &str) -> &'static Shape {
     match method {
+        "albums.credits" => &ALBUM_GET_PARAMS,
         "albums.get" => &ALBUM_GET_PARAMS,
         "albums.list" => &LIST_PARAMS,
         "albums.locate" => &ALBUMS_LOCATE_PARAMS,

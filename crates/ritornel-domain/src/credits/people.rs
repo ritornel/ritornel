@@ -84,6 +84,11 @@ impl<'a> Identities<'a> {
     /// it, neither source names both, and nothing else tells them apart. Names
     /// are compared in plain form, as services write the same one with another
     /// accent, hyphen or space.
+    ///
+    /// **It holds for this album alone.** A shared name is no proof that the two
+    /// are one person, so nothing may take a pair from here to another album,
+    /// store it, or follow it from an artist at one service to one at another.
+    /// Whatever goes across albums joins people by verified identifiers only.
     fn pairs(
         &self,
         editions: &[&'a Release],
@@ -237,11 +242,13 @@ impl<'a> Mentions<'a> {
         self.0.get(key).map(Mentioned::name).unwrap_or_default()
     }
 
-    /// Whether that is the name of somebody else, too.
-    pub(super) fn is_shared(&self, key: &Key) -> bool {
-        let name = self.name(key);
-        let same = self.0.values().filter(|of| of.name() == name);
-        same.count() > 1
+    /// How many of these people print each name.
+    pub(super) fn names(&self, of: &BTreeSet<Key>) -> BTreeMap<&'a str, usize> {
+        let mut names = BTreeMap::new();
+        for key in of {
+            *names.entry(self.name(key)).or_default() += 1;
+        }
+        names
     }
 
     /// Where the credits of somebody came from.

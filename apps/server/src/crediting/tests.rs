@@ -25,6 +25,7 @@ use crate::jobs::Worker;
 use crate::session::Session;
 use crate::testing::Scratch;
 
+mod read;
 mod state;
 mod wiring;
 
@@ -115,6 +116,7 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         catalogue: Some(catalogue),
         online: (lookups.enabled && lookups.musicbrainz).then_some(online),
         credits: lookups.enabled.then_some(credits),
+        policy: Some(policy("")),
         ..CoreServices::default()
     }
 }

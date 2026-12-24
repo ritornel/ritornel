@@ -268,6 +268,7 @@ public let EVENT_METHOD = "event"
 public let PERMISSIONS: [String] = ["library:read", "library:write", "playback:control", "status:read", "folders:manage", "server:manage", "services:connect", "access:manage"]
 
 public enum MethodName: String, CaseIterable, Sendable {
+    case albumsCredits = "albums.credits"
     case albumsGet = "albums.get"
     case albumsList = "albums.list"
     case albumsLocate = "albums.locate"
@@ -446,6 +447,7 @@ public let CAPABILITY_INFO: [Capability: CapabilityInfo] = [
 ]
 
 public let METHODS: [MethodName: MethodInfo] = [
+    .albumsCredits: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .albumsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .albumsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .albumsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -3834,6 +3836,25 @@ public struct Acknowledged: Codable, Hashable, Sendable {
     }
 }
 
+public struct AlbumCredits: Codable, Hashable, Sendable {
+    public var identification: Identification
+    public var libraryRevision: Int64
+    public var moreEntries: Int64
+    public var providers: [CreditProvider]
+    public var releaseId: RitornelID<IDKinds.release>
+    public var sections: [CreditSection]
+    public var trackIds: [RitornelID<IDKinds.track>]
+    public init(identification: Identification, libraryRevision: Int64, moreEntries: Int64, providers: [CreditProvider], releaseId: RitornelID<IDKinds.release>, sections: [CreditSection], trackIds: [RitornelID<IDKinds.track>]) {
+        self.identification = identification
+        self.libraryRevision = libraryRevision
+        self.moreEntries = moreEntries
+        self.providers = providers
+        self.releaseId = releaseId
+        self.sections = sections
+        self.trackIds = trackIds
+    }
+}
+
 public struct AlbumPage: Codable, Hashable, Sendable {
     public var artistCredit: Credit?
     public var catalogRevision: Int64
@@ -4320,6 +4341,134 @@ public struct Credit: Codable, Hashable, Sendable {
     public init(artistIds: [RitornelID<IDKinds.artist>], text: String) {
         self.artistIds = artistIds
         self.text = text
+    }
+}
+
+public struct CreditEntry: Codable, Hashable, Sendable {
+    public var moreRoles: Int64
+    public var name: String
+    public var roles: [CreditRole]
+    public var tracks: [TrackSpan]
+    public init(moreRoles: Int64, name: String, roles: [CreditRole], tracks: [TrackSpan]) {
+        self.moreRoles = moreRoles
+        self.name = name
+        self.roles = roles
+        self.tracks = tracks
+    }
+}
+
+public enum CreditHeading: RawRepresentable, Codable, Hashable, Sendable {
+    case performers
+    case writing
+    case productionAndSound
+    case assistants
+    case artwork
+    case business
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "performers": self = .performers
+        case "writing": self = .writing
+        case "production_and_sound": self = .productionAndSound
+        case "assistants": self = .assistants
+        case "artwork": self = .artwork
+        case "business": self = .business
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .performers: return "performers"
+        case .writing: return "writing"
+        case .productionAndSound: return "production_and_sound"
+        case .assistants: return "assistants"
+        case .artwork: return "artwork"
+        case .business: return "business"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct CreditPage: Codable, Hashable, Sendable {
+    public var url: String
+    public init(url: String) {
+        self.url = url
+    }
+}
+
+public struct CreditProvider: Codable, Hashable, Sendable {
+    public var key: String
+    public var name: String
+    public var pages: [CreditPage]
+    public var state: CreditState
+    public init(key: String, name: String, pages: [CreditPage], state: CreditState) {
+        self.key = key
+        self.name = name
+        self.pages = pages
+        self.state = state
+    }
+}
+
+public struct CreditRole: Codable, Hashable, Sendable {
+    public var implied: Bool
+    public var text: String
+    public var tracks: [TrackSpan]
+    public init(implied: Bool, text: String, tracks: [TrackSpan]) {
+        self.implied = implied
+        self.text = text
+        self.tracks = tracks
+    }
+}
+
+public struct CreditSection: Codable, Hashable, Sendable {
+    public var entries: [CreditEntry]
+    public var heading: CreditHeading
+    public var secondary: Bool
+    public init(entries: [CreditEntry], heading: CreditHeading, secondary: Bool) {
+        self.entries = entries
+        self.heading = heading
+        self.secondary = secondary
+    }
+}
+
+public enum CreditState: RawRepresentable, Codable, Hashable, Sendable {
+    case fetched
+    case waiting
+    case failed
+    case blocked
+    case lookupsOff
+    case noToken
+    case tokenRefused
+    case absent
+    case unreadable
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "fetched": self = .fetched
+        case "waiting": self = .waiting
+        case "failed": self = .failed
+        case "blocked": self = .blocked
+        case "lookups_off": self = .lookupsOff
+        case "no_token": self = .noToken
+        case "token_refused": self = .tokenRefused
+        case "absent": self = .absent
+        case "unreadable": self = .unreadable
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .fetched: return "fetched"
+        case .waiting: return "waiting"
+        case .failed: return "failed"
+        case .blocked: return "blocked"
+        case .lookupsOff: return "lookups_off"
+        case .noToken: return "no_token"
+        case .tokenRefused: return "token_refused"
+        case .absent: return "absent"
+        case .unreadable: return "unreadable"
+        case let .unrecognized(s): return s
+        }
     }
 }
 
@@ -7449,6 +7598,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
     case stats
     case ratings
     case identification
+    case credits
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -7457,6 +7607,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case "stats": self = .stats
         case "ratings": self = .ratings
         case "identification": self = .identification
+        case "credits": self = .credits
         default: self = .unrecognized(rawValue)
         }
     }
@@ -7467,6 +7618,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case .stats: return "stats"
         case .ratings: return "ratings"
         case .identification: return "identification"
+        case .credits: return "credits"
         case let .unrecognized(s): return s
         }
     }
@@ -9762,6 +9914,15 @@ public struct TrackRow: Codable, Hashable, Sendable {
         self.track = track
         self.trackId = trackId
         self.year = year
+    }
+}
+
+public struct TrackSpan: Codable, Hashable, Sendable {
+    public var first: Int64
+    public var last: Int64
+    public init(first: Int64, last: Int64) {
+        self.first = first
+        self.last = last
     }
 }
 

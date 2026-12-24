@@ -387,7 +387,7 @@ mod tests {
             (InvalidationSet::IDENTIFICATION, vec![Identification]),
             (
                 InvalidationSet::ALL_VISIBLE | InvalidationSet::IDENTIFICATION,
-                LibraryChange::ALL.to_vec(),
+                vec![Membership, Metadata, Stats, Ratings, Identification],
             ),
         ] {
             // A writer whose name once meant nothing shown.

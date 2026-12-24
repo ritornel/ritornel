@@ -122,6 +122,7 @@ export const METHODS = {
   "tracks.locate": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "library.search": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "albums.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
+  "albums.credits": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "artists.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "media.token": { kind: "session", needs: ["library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "playback.get": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "bidirectional", playerRouted: true, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 18 },
@@ -256,6 +257,7 @@ export type MethodMap = {
   "tracks.locate": { params: TracksLocateParams; result: Located };
   "library.search": { params: SearchParams; result: SearchResults };
   "albums.get": { params: AlbumGetParams; result: AlbumPage };
+  "albums.credits": { params: AlbumGetParams; result: AlbumCredits };
   "artists.get": { params: ArtistGetParams; result: ArtistPage };
   "media.token": { params: NoParams; result: MediaToken };
   "playback.get": { params: PlaybackGetParams; result: PlaybackState };
@@ -476,6 +478,43 @@ export type AddDeviceFolderParams = {
    * What it is for.
    */
   purpose?: DevicePurpose,
+};
+
+/**
+ * The result of `albums.credits`.
+ */
+export type AlbumCredits = {
+  /**
+   * The release that this is of: for a group, the one it is set to show.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * Which album it is, as the row that a page of `identification.list` gives for it. It
+   * has credits while a match is in force, which is the outcomes `attached`
+   * and `chosen`.
+   */
+  identification: Identification,
+  /**
+   * The services, in the order they are asked. None without a match.
+   */
+  providers: Array<CreditProvider>,
+  /**
+   * The album's tracks, in the order of `albums.get`. None without sections.
+   */
+  trackIds: Array<`track_${string}`>,
+  /**
+   * The headings, in order and without empty ones.
+   */
+  sections: Array<CreditSection>,
+  /**
+   * How many more entries there are under these headings and the ones after
+   * them, where the answer would have become too large.
+   */
+  moreEntries: number,
+  /**
+   * The library revision this was read at.
+   */
+  libraryRevision: number,
 };
 
 /**
@@ -1630,6 +1669,115 @@ export type Credit = {
    */
   artistIds: Array<`artist_${string}`>,
 };
+
+/**
+ * Somebody under a heading.
+ */
+export type CreditEntry = {
+  /**
+   * Their name. More than 200 characters are cut, and end in an ellipsis.
+   */
+  name: string,
+  /**
+   * The tracks that they are credited on: every one for the whole album, and
+   * none when it is not known which. There may be more than their roles
+   * have.
+   */
+  tracks: Array<TrackSpan>,
+  /**
+   * What they did, fifty at most.
+   */
+  roles: Array<CreditRole>,
+  /**
+   * How many more there are.
+   */
+  moreRoles: number,
+};
+
+/**
+ * What the people of a [`CreditSection`] are under, in the order that a
+ * page has them.
+ */
+export type CreditHeading = "performers" | "writing" | "production_and_sound" | "assistants" | "artwork" | "business" | (string & {});
+
+/**
+ * A page at a service that credits are from.
+ */
+export type CreditPage = {
+  /**
+   * Its address, for people.
+   */
+  url: string,
+};
+
+/**
+ * A service that is asked who made the album.
+ */
+export type CreditProvider = {
+  /**
+   * What it goes by: `musicbrainz` or `discogs`. It never changes.
+   */
+  key: string,
+  /**
+   * Its name, as in "Data provided by Discogs".
+   */
+  name: string,
+  /**
+   * What came of it.
+   */
+  state: Open<CreditState>,
+  /**
+   * The pages that the credits in this answer are from. None for a service that
+   * was read and has no part in what is shown.
+   */
+  pages: Array<CreditPage>,
+};
+
+/**
+ * One thing that somebody did.
+ */
+export type CreditRole = {
+  /**
+   * The words for it. More than 200 characters are cut, and end in an
+   * ellipsis.
+   */
+  text: string,
+  /**
+   * On which tracks. None when it is not known which.
+   */
+  tracks: Array<TrackSpan>,
+  /**
+   * Whether nobody says what they did. `text` is only the server's word for
+   * anybody under the heading then, such as "Performer".
+   */
+  implied: boolean,
+};
+
+/**
+ * A heading with whoever is under it.
+ */
+export type CreditSection = {
+  /**
+   * The heading.
+   */
+  heading: Open<CreditHeading>,
+  /**
+   * Whether it is of less interest than the ones before it, and may be
+   * folded away.
+   */
+  secondary: boolean,
+  /**
+   * Whoever is under it, in order. Never empty.
+   */
+  entries: Array<CreditEntry>,
+};
+
+/**
+ * What came of asking a service who made an album.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type CreditState = "fetched" | "waiting" | "failed" | "blocked" | "lookups_off" | "no_token" | "token_refused" | "absent" | "unreadable" | (string & {});
 
 /**
  * The params of `curation.apply`: the answer it records.
@@ -7594,7 +7742,7 @@ export type LayoutMethod = "log" | "cue" | "renamed_cue" | "accuraterip" | "cddb
  * What kind of change a library write made, for a client deciding what to
  * read again.
  */
-export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | (string & {});
+export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | "credits" | (string & {});
 
 /**
  * The params of `library.create`.
@@ -13649,6 +13797,21 @@ export type TrackRow = {
    * Whether its recording is loved, here or at a service.
    */
   loved: boolean,
+};
+
+/**
+ * Tracks next to one another, by their places in
+ * [`AlbumCredits::track_ids`] from 0. Both ends are included.
+ */
+export type TrackSpan = {
+  /**
+   * The first of them.
+   */
+  first: number,
+  /**
+   * The last of them.
+   */
+  last: number,
 };
 
 /**

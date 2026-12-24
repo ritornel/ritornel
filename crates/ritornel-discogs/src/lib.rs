@@ -50,6 +50,13 @@ const BASE_URL: &str = "https://api.discogs.com/";
 pub const ROLE_WORDS: &str = include_str!("words.toml");
 
 const RELEASE: &str = "discogs:release";
+
+/// What it goes by, which never changes.
+pub const KEY: &str = "discogs";
+
+/// What it is called.
+pub const NAME: &str = "Discogs";
+
 const MASTER: &str = "discogs:master";
 const ARTIST: &str = "discogs:artist";
 
@@ -60,8 +67,8 @@ const ARTIST: &str = "discogs:artist";
 /// for unasked
 /// (<https://www.discogs.com/developers#page:home,header:home-rate-limiting>).
 const DESCRIPTION: Description = Description {
-    key: "discogs",
-    name: "Discogs",
+    key: KEY,
+    name: NAME,
     pace: Duration::from_millis(1_100),
     concurrency: 1,
     backoff: &[

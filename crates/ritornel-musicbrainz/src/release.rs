@@ -534,7 +534,7 @@ impl CreditSource for MusicBrainz {
 }
 
 /// The page about a release at MusicBrainz itself, whichever server is asked.
-pub(crate) fn page(release: &ExternalId) -> Option<String> {
+pub fn page(release: &ExternalId) -> Option<String> {
     let is_release = release.scheme == RELEASE;
     is_release.then(|| format!("https://musicbrainz.org/release/{}", release.value))
 }

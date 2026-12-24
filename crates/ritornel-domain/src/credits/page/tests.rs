@@ -144,7 +144,9 @@ fn worded(scheme: &str, class: &str, text: &str) -> (String, Rank) {
 #[test]
 fn each_class_has_its_heading() {
     let page = page(&[
+        // Work on one pressing is under none for now.
         ("pressing", "Una#10", "Lacquer Cut By", WHOLE),
+        ("pressing", "Una#10", "Liner Notes", WHOLE),
         ("business", "Tove#9", "A&R", WHOLE),
         ("artwork", "Sten#8", "Design", WHOLE),
         ("recording", "Runa#7", "Engineer [Assistant]", WHOLE),
@@ -168,7 +170,6 @@ fn each_class_has_its_heading() {
         (Heading::Assistants, vec!["Runa"]),
         (Heading::Artwork, vec!["Sten"]),
         (Heading::Business, vec!["Tove"]),
-        (Heading::ThisPressing, vec!["Una"]),
     ];
     assert_eq!(names(&page), expected);
 }
@@ -208,6 +209,77 @@ fn people_of_one_name_have_their_own_entries() {
             ("Ida", "Cello", true, false),
             ("[traditional]", "Lute", false, true),
         ]
+    );
+}
+
+/// Whoever is on no page is nobody that a reader could take for another there.
+#[test]
+fn name_is_shared_only_with_people_who_are_shown() {
+    let shares = |other: (&str, &str)| {
+        let (class, role) = other;
+        let page = page(&[
+            ("player", "Ida#1", "Zither", WHOLE),
+            (class, "Ida#2", role, WHOLE),
+        ]);
+        page.first[0].entries[0].same_name
+    };
+    assert!(!shares(("other", "Thanks To")));
+    assert!(!shares(("pressing", "Lacquer Cut By")));
+    assert!(!shares(("weather", "Barometer")));
+    assert!(shares(("artwork", "Design")));
+}
+
+/// The words for a class are marked, unless somebody says the same.
+#[test]
+fn role_that_nobody_names_is_implied() {
+    let implied = |credits: &[Said]| {
+        let page = page(credits);
+        let roles = only(&page).roles.iter();
+        roles
+            .map(|of| (of.text.clone(), of.implied))
+            .collect::<Vec<_>>()
+    };
+    let role = |text: &str, is_implied| (text.to_owned(), is_implied);
+    assert_eq!(
+        implied(&[("player", "Ida#1", "Performer", WHOLE)]),
+        [role("Performer", true)]
+    );
+    assert_eq!(
+        implied(&[("player", "Ida#1", "Cello", WHOLE)]),
+        [role("Cello", false)]
+    );
+    assert_eq!(
+        implied(&[("artwork", "Ida#1", "Artwork", WHOLE)]),
+        [role("Artwork", false)]
+    );
+}
+
+/// The releases of an entry are those whose credits put it there.
+#[test]
+fn entry_is_from_the_releases_that_say_so() {
+    let ida = || ("player", "Ida#1", "Cello", WHOLE);
+    let vague = || ("player", "Ida#1", "Performer", WHOLE);
+    let una = || ("player", "Una#2", "Lute", WHOLE);
+    let from = |printed: &[&[Said]], recorded: &[Said]| {
+        let tape = release(TAPE, "9", &TITLES, recorded);
+        let page = page_of(&editions(printed), Some(&tape));
+        let entries = &page.first[0].entries;
+        let entry = entries.iter().find(|of| of.name == "Ida").unwrap();
+        let releases = entry.releases.iter().map(|of| of.value.clone());
+        releases.collect::<Vec<_>>()
+    };
+    // Two editions credit her, and one says nothing of her. What the recordings
+    // say too is not what put her here.
+    assert_eq!(
+        from(&[&[ida()], &[ida(), una()], &[una()]], &[ida()]),
+        ["1", "2"]
+    );
+    // They name what the editions leave open.
+    assert_eq!(from(&[&[vague()]], &[ida()]), ["1", "9"]);
+    // They alone credit her.
+    assert_eq!(
+        from(&[&[("artwork", "Una#2", "Design", WHOLE)]], &[ida()]),
+        ["9"]
     );
 }
 
@@ -258,10 +330,6 @@ fn assistants_are_those_who_did_nothing_else_in_a_class() {
             &[("business", "Producer [Assistant]")],
             &[Heading::Business],
         ),
-        (
-            &[("pressing", "Mastered By [Assistant]")],
-            &[Heading::ThisPressing],
-        ),
         // Nor does a word do what only a mark does.
         (
             &[("recording", "Assistant Vane")],
@@ -305,6 +373,8 @@ fn role_has_its_own_tracks_and_basis() {
         text: text.to_owned(),
         tracks: at(tracks),
         basis: basis.iter().copied().collect(),
+        // The word for the class.
+        implied: text == "Performer",
     };
     let entry = |printed: &[Said], recorded: &[Said]| {
         let recorded = release(TAPE, "1", &TITLES, recorded);
@@ -403,7 +473,7 @@ fn headings_of_less_interest_come_later() {
         ("writer", "Ada#1", "Written-By", WHOLE),
         ("recording", "Bo#2", "Recorded By", WHOLE),
         ("recording", "Fay#6", "Engineer [Assistant]", WHOLE),
-        ("pressing", "Eli#5", "Compiled By", WHOLE),
+        ("artwork", "Eli#5", "Design", WHOLE),
     ]);
     let headings = |of: &[Section]| of.iter().map(|of| of.heading).collect::<Vec<_>>();
     assert_eq!(
@@ -412,7 +482,7 @@ fn headings_of_less_interest_come_later() {
     );
     assert_eq!(
         headings(&page.later),
-        [Heading::Assistants, Heading::ThisPressing]
+        [Heading::Assistants, Heading::Artwork]
     );
 }
 
@@ -1117,6 +1187,24 @@ fn place_of_a_role_is_that_with_its_marks() {
         roles(&[&both, &cello, &cello, &zither], &[]),
         ["Zither", "Cello"]
     );
+}
+
+/// Each of the first two hundred is compared with every other. What comes after
+/// them is kept too, in the order that it is first printed in.
+#[test]
+fn many_roles_are_not_all_compared() {
+    let texts_of: Vec<String> = (0..2_000).map(|at| format!("Zither {at:04}")).collect();
+    let forward: Vec<&str> = texts_of.iter().map(String::as_str).collect();
+    let back: Vec<&str> = forward.iter().rev().copied().collect();
+    let [forward_said, back_said] = [&forward, &back].map(|of| plays(of));
+    let page = page_of(&editions(&[&forward_said, &back_said, &back_said]), None);
+    let shown = texts(only(&page));
+    // Two of three editions print them backwards, and the two hundred are the ones
+    // that any of them begins with.
+    let ends = back[..100].iter().chain(&back[1_900..]).copied();
+    assert_eq!(shown[..200], ends.collect::<Vec<_>>());
+    let after = (100..1_000).flat_map(|at| [forward[at], back[at]]);
+    assert_eq!(shown[200..], after.collect::<Vec<_>>());
 }
 
 #[test]

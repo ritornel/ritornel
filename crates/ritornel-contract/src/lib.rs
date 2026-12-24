@@ -29,6 +29,7 @@
 
 #[macro_use]
 mod open;
+mod album_credits;
 mod command;
 mod corrections;
 mod device;
@@ -51,6 +52,10 @@ pub mod local;
 mod media;
 pub mod methods;
 pub mod transcode;
+pub use album_credits::{
+    AlbumCredits, CreditEntry, CreditHeading, CreditPage, CreditProvider, CreditRole,
+    CreditSection, CreditState, MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackSpan,
+};
 pub use transcode::{
     JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome, TranscodeParams,
     TranscodePruneParams, TranscodeRunParams,

@@ -36,7 +36,7 @@ fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
-fn not_found(what: &str) -> RpcError {
+pub(super) fn not_found(what: &str) -> RpcError {
     RpcError::new(
         ErrorCode::NotFound,
         format!("the library has no such {what}"),

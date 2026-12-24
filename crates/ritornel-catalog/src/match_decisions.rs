@@ -165,8 +165,8 @@ fn releases_of(connection: &Connection, files: &[i64]) -> Result<BTreeSet<i64>, 
     Ok(releases)
 }
 
-/// The standing decisions, by the row of each release they are about now.
-pub(crate) fn by_hand(connection: &Connection) -> Result<BTreeMap<i64, ByHand>, Error> {
+/// The standing decisions, the oldest first, and whether each is a refusal.
+fn standing(connection: &Connection) -> Result<Vec<(Standing, bool)>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT d.id, d.public_uuid, d.kind, d.record, d.decided_at_ms
          FROM curation_decision d
@@ -176,7 +176,7 @@ pub(crate) fn by_hand(connection: &Connection) -> Result<BTreeMap<i64, ByHand>, 
     )?;
     let refusal = DecisionKind::MatchRefusal.as_str();
     let mut found = statement.query([DecisionKind::MatchChoice.as_str(), refusal])?;
-    let mut all: BTreeMap<i64, ByHand> = BTreeMap::new();
+    let mut all = Vec::new();
     while let Some(row) = found.next()? {
         let standing = Standing {
             row: row.get("id")?,
@@ -184,19 +184,54 @@ pub(crate) fn by_hand(connection: &Connection) -> Result<BTreeMap<i64, ByHand>, 
             at_ms: row.get("decided_at_ms")?,
             record: serde_json::from_str(&row.get::<_, String>("record")?)?,
         };
-        let is_refusal = row.get::<_, String>("kind")? == refusal;
+        all.push((standing, row.get::<_, String>("kind")? == refusal));
+    }
+    Ok(all)
+}
+
+impl ByHand {
+    /// Adds a decision about some of the files of a release, which has these by
+    /// now.
+    fn add(&mut self, standing: Standing, is_refusal: bool, files: &[i64]) {
+        if is_refusal {
+            self.refuse(standing);
+        } else if files == standing.record.items {
+            self.dormant.extend(self.chosen.replace(standing));
+        } else {
+            self.dormant.push(standing);
+        }
+    }
+}
+
+/// The standing decisions, by the row of each release they are about now.
+pub(crate) fn by_hand(connection: &Connection) -> Result<BTreeMap<i64, ByHand>, Error> {
+    let mut all: BTreeMap<i64, ByHand> = BTreeMap::new();
+    for (standing, is_refusal) in standing(connection)? {
         for release in releases_of(connection, &standing.record.items)? {
+            let files = files_of(connection, release)?;
             let on = all.entry(release).or_default();
-            if is_refusal {
-                on.refuse(standing.clone());
-            } else if files_of(connection, release)? == standing.record.items {
-                on.dormant.extend(on.chosen.replace(standing.clone()));
-            } else {
-                on.dormant.push(standing.clone());
-            }
+            on.add(standing.clone(), is_refusal, &files);
         }
     }
     Ok(all)
+}
+
+/// The standing decisions about one release. The files of no other are looked
+/// up.
+pub(crate) fn by_hand_about(connection: &Connection, release: i64) -> Result<ByHand, Error> {
+    let files = files_of(connection, release)?;
+    let mut on = ByHand::default();
+    for (standing, is_refusal) in standing(connection)? {
+        if standing
+            .record
+            .items
+            .iter()
+            .any(|item| files.binary_search(item).is_ok())
+        {
+            on.add(standing, is_refusal, &files);
+        }
+    }
+    Ok(on)
 }
 
 /// A choice or a refusal that was made.
@@ -228,7 +263,7 @@ pub(crate) fn as_seen(connection: &Connection, release: Id, seen: &str) -> Resul
         return Err(Error::PlanStale);
     }
     let release = release_row(connection, release)?;
-    let on = by_hand(connection)?.remove(&release).unwrap_or_default();
+    let on = by_hand_about(connection, release)?;
     let found = found(connection, release, &on)?;
     let row = RowReader::new(connection)?.read(release, found, on)?;
     if row.seen()? != seen {

@@ -555,7 +555,7 @@ impl Link {
                         continue;
                     }
                 };
-                if is_identification_alone(&event) {
+                if is_of_matches_alone(&event) {
                     continue;
                 }
                 if link
@@ -593,10 +593,15 @@ impl Link {
 }
 
 /// Whether an event says only that an album was matched, or a match decided
-/// about, which nothing in this app shows. A library that is being identified
-/// sends one every half a minute.
-fn is_identification_alone(event: &Event) -> bool {
-    matches!(event, Event::Library(event) if event.changed == [LibraryChange::Identification])
+/// about, or that its credits changed, which nothing in this app shows. A
+/// library whose albums are being looked up sends one every half a minute.
+fn is_of_matches_alone(event: &Event) -> bool {
+    let is_of_matches =
+        |of: &LibraryChange| matches!(of, LibraryChange::Identification | LibraryChange::Credits);
+    let Event::Library(event) = event else {
+        return false;
+    };
+    !event.changed.is_empty() && event.changed.iter().all(is_of_matches)
 }
 
 pub(crate) type ServerStop = Shared<BoxFuture<'static, ()>>;
@@ -1150,8 +1155,9 @@ mod tests {
             let changes = [
                 json!(["identification"]),
                 json!(["metadata", "identification"]),
-                json!(["identification"]),
-                json!(["stats"]),
+                json!(["credits"]),
+                json!(["identification", "credits"]),
+                json!(["stats", "credits"]),
             ];
             rt().block_on(async {
                 for (revision, changed) in (1..).zip(changes) {
@@ -1163,8 +1169,8 @@ mod tests {
                     assert!(to_client.send(frame.encode()).await.is_ok());
                 }
             });
-            wait_for(cx, |_| heard.borrow().last() == Some(&4));
-            assert_eq!(*heard.borrow(), [2, 4]);
+            wait_for(cx, |_| heard.borrow().last() == Some(&5));
+            assert_eq!(*heard.borrow(), [2, 5]);
         }
     }
 }

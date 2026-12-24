@@ -153,6 +153,13 @@ open_enum! {
         /// What `identification.list` gives changed, and nothing that any other
         /// call does. Since contract 21.
         Identification = "identification",
+        /// What `albums.credits` gives changed for some album, and nothing that any
+        /// other call does. How far a service is belongs to it and is not stored,
+        /// so a client reads the credits that it shows again whatever the
+        /// revision, and once it is connected again. Which album a release is
+        /// decides on its credits too, so `identification` may mean the same.
+        /// Since contract 21.
+        Credits = "credits",
     }
 }
 

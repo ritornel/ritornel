@@ -72,6 +72,66 @@
             }
           ]
         },
+        "AlbumCredits": {
+          "description": "The result of `albums.credits`.",
+          "properties": {
+            "identification": {
+              "$ref": "#/$defs/fromServer/$defs/Identification",
+              "description": "Which album it is, as the row that a page of `identification.list` gives for it. It has credits while a match is in force, which is the outcomes `attached` and `chosen`."
+            },
+            "libraryRevision": {
+              "description": "The library revision this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "moreEntries": {
+              "description": "How many more entries there are under these headings and the ones after them, where the answer would have become too large.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "providers": {
+              "description": "The services, in the order they are asked. None without a match.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditProvider"
+              },
+              "type": "array"
+            },
+            "releaseId": {
+              "description": "The release that this is of: for a group, the one it is set to show.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "sections": {
+              "description": "The headings, in order and without empty ones.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditSection"
+              },
+              "type": "array"
+            },
+            "trackIds": {
+              "description": "The album's tracks, in the order of `albums.get`. None without sections.",
+              "items": {
+                "pattern": "^track_[0-9a-f]{32}$",
+                "type": "string",
+                "x-ritornel-id-prefix": "track"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "releaseId",
+            "identification",
+            "providers",
+            "trackIds",
+            "sections",
+            "moreEntries",
+            "libraryRevision"
+          ],
+          "type": "object"
+        },
         "AlbumPage": {
           "description": "The result of `albums.get`: one release, with what an album's page shows of it.",
           "properties": {
@@ -1477,6 +1537,239 @@
             "artistIds"
           ],
           "type": "object"
+        },
+        "CreditEntry": {
+          "description": "Somebody under a heading.",
+          "properties": {
+            "moreRoles": {
+              "description": "How many more there are.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "description": "Their name. More than 200 characters are cut, and end in an ellipsis.",
+              "type": "string"
+            },
+            "roles": {
+              "description": "What they did, fifty at most.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditRole"
+              },
+              "type": "array"
+            },
+            "tracks": {
+              "description": "The tracks that they are credited on: every one for the whole album, and none when it is not known which. There may be more than their roles have.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/TrackSpan"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "name",
+            "tracks",
+            "roles",
+            "moreRoles"
+          ],
+          "type": "object"
+        },
+        "CreditHeading": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "performers",
+                  "description": "Whoever played, sang, conducted or arranged.",
+                  "type": "string"
+                },
+                {
+                  "const": "writing",
+                  "description": "Whoever wrote the music or the words.",
+                  "type": "string"
+                },
+                {
+                  "const": "production_and_sound",
+                  "description": "Whoever produced, recorded, mixed or mastered it.",
+                  "type": "string"
+                },
+                {
+                  "const": "assistants",
+                  "description": "Whoever only assisted with that.",
+                  "type": "string"
+                },
+                {
+                  "const": "artwork",
+                  "description": "Whoever made the sleeve.",
+                  "type": "string"
+                },
+                {
+                  "const": "business",
+                  "description": "Whoever did the business around it.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What the people of a [`CreditSection`] are under, in the order that a page has them.",
+          "x-ritornel-enum-class": "open"
+        },
+        "CreditPage": {
+          "description": "A page at a service that credits are from.",
+          "properties": {
+            "url": {
+              "description": "Its address, for people.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        },
+        "CreditProvider": {
+          "description": "A service that is asked who made the album.",
+          "properties": {
+            "key": {
+              "description": "What it goes by: `musicbrainz` or `discogs`. It never changes.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Its name, as in \"Data provided by Discogs\".",
+              "type": "string"
+            },
+            "pages": {
+              "description": "The pages that the credits in this answer are from. None for a service that was read and has no part in what is shown.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditPage"
+              },
+              "type": "array"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/CreditState",
+              "description": "What came of it."
+            }
+          },
+          "required": [
+            "key",
+            "name",
+            "state",
+            "pages"
+          ],
+          "type": "object"
+        },
+        "CreditRole": {
+          "description": "One thing that somebody did.",
+          "properties": {
+            "implied": {
+              "description": "Whether nobody says what they did. `text` is only the server's word for anybody under the heading then, such as \"Performer\".",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "The words for it. More than 200 characters are cut, and end in an ellipsis.",
+              "type": "string"
+            },
+            "tracks": {
+              "description": "On which tracks. None when it is not known which.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/TrackSpan"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "text",
+            "tracks",
+            "implied"
+          ],
+          "type": "object"
+        },
+        "CreditSection": {
+          "description": "A heading with whoever is under it.",
+          "properties": {
+            "entries": {
+              "description": "Whoever is under it, in order. Never empty.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditEntry"
+              },
+              "type": "array"
+            },
+            "heading": {
+              "$ref": "#/$defs/fromServer/$defs/CreditHeading",
+              "description": "The heading."
+            },
+            "secondary": {
+              "description": "Whether it is of less interest than the ones before it, and may be folded away.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "heading",
+            "secondary",
+            "entries"
+          ],
+          "type": "object"
+        },
+        "CreditState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "fetched",
+                  "description": "What it said counts in the credits. It may be asked again, and that stays until something else takes its place.",
+                  "type": "string"
+                },
+                {
+                  "const": "waiting",
+                  "description": "It is yet to be asked, or yet to answer all that it is asked.",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "description": "It failed, and is asked again within the hour.",
+                  "type": "string"
+                },
+                {
+                  "const": "blocked",
+                  "description": "It is asked by what the service before it says of the album. That one has failed, is switched off, or has nothing that can be read.",
+                  "type": "string"
+                },
+                {
+                  "const": "lookups_off",
+                  "description": "It is not asked, as online lookups are off, or its own switch is.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_token",
+                  "description": "It answers nobody without a token, and the listener has given none.",
+                  "type": "string"
+                },
+                {
+                  "const": "token_refused",
+                  "description": "It refuses the listener's token, and is not asked again before the server restarts.",
+                  "type": "string"
+                },
+                {
+                  "const": "absent",
+                  "description": "It has no such album, or nothing leads to one there.",
+                  "type": "string"
+                },
+                {
+                  "const": "unreadable",
+                  "description": "It answered with nothing that this server can read.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What came of asking a service who made an album.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
         },
         "CurationList": {
           "description": "The result of `curation.list`: where curation stands, and every open proposal, by group, then root and folder.",
@@ -9578,6 +9871,11 @@
                   "const": "identification",
                   "description": "What `identification.list` gives changed, and nothing that any other call does. Since contract 21.",
                   "type": "string"
+                },
+                {
+                  "const": "credits",
+                  "description": "What `albums.credits` gives changed for some album, and nothing that any other call does. How far a service is belongs to it and is not stored, so a client reads the credits that it shows again whatever the revision, and once it is connected again. Which album a release is decides on its credits too, so `identification` may mean the same. Since contract 21.",
+                  "type": "string"
                 }
               ]
             },
@@ -17090,6 +17388,28 @@
             "playCount",
             "copies",
             "loved"
+          ],
+          "type": "object"
+        },
+        "TrackSpan": {
+          "description": "Tracks next to one another, by their places in [`AlbumCredits::track_ids`] from 0. Both ends are included.",
+          "properties": {
+            "first": {
+              "description": "The first of them.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "last": {
+              "description": "The last of them.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "first",
+            "last"
           ],
           "type": "object"
         },
@@ -25036,6 +25356,25 @@
   "maxClientText": 100,
   "mediaTokenParam": "token",
   "methods": {
+    "albums.credits": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/AlbumGetParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/AlbumCredits"
+      },
+      "since": 21
+    },
     "albums.get": {
       "kind": "query",
       "linkAccess": "satellite_to_hub",

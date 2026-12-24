@@ -15,7 +15,7 @@ mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]
 pub use open::hot_list_queries;
-mod pages;
+pub(crate) mod pages;
 mod rows;
 mod search;
 #[cfg(feature = "test-helpers")]

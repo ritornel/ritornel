@@ -1,10 +1,17 @@
 //! Which albums credits are wanted of, and what is stored for them.
 
+use std::time::Instant;
+
 use ritornel_catalog::credit_store::{Choice, Credited, Document, Said, Subject};
+use ritornel_contract::{AlbumCredits, AlbumRef, MAX_CREDITS_BYTES};
+use ritornel_source::{Credit, Qualifier, Role, Scope};
 
 use super::by_hand::{attached_match, choose, matched, open, refuse, undo};
 use super::*;
 use crate::LibraryStore;
+use crate::album_credits::identifier;
+use crate::credit_page::{Counted, Words, fill, links_in};
+use crate::credit_sources::{credits_in, documents, store as keep};
 use crate::invent::testing::tamper;
 
 fn release_of(value: &str) -> Identifier {
@@ -301,5 +308,188 @@ async fn snapshot_is_the_one_that_was_asked_last() {
             .unwrap();
         // The document stays, of whichever snapshot it was.
         assert_eq!(library.credit_document(&of.of).unwrap(), Some(of.clone()));
+    }
+}
+
+/// The keys of the services.
+const SOURCES: [&str; 2] = ["musicbrainz", "discogs"];
+
+/// How the services word their roles.
+fn words() -> Words {
+    let files = [
+        include_str!("../../../ritornel-musicbrainz/src/words.toml"),
+        include_str!("../../../ritornel-discogs/src/words.toml"),
+    ];
+    Words::read(&files).unwrap()
+}
+
+/// A release of this scheme with these titles, on which each of `people`
+/// plays, on the tracks of every `step`th place.
+fn played_by(scheme: &str, id: usize, titles: &[String], people: usize) -> Document {
+    let mut release = releases(&["1"]).releases.remove(0);
+    release.edition = ExternalId::new(format!("{scheme}:release"), id.to_string());
+    let tracks = titles.iter().map(|title| ritornel_source::Track {
+        title: title.clone(),
+        length: Some(Duration::from_secs(200)),
+        kind: ritornel_source::TrackKind::Ordinary,
+        recording: None,
+    });
+    release.tracks = tracks.collect();
+    let classes = [
+        "player",
+        "writer",
+        "producer",
+        "recording",
+        "mixing",
+        "artwork",
+    ];
+    release.credits = (0..people)
+        .map(|person| Credit {
+            contributor: Contributor {
+                name: format!("Player Number {person}"),
+                own_name: None,
+                ids: vec![ExternalId::new(
+                    format!("{scheme}:artist"),
+                    person.to_string(),
+                )],
+                placeholder: false,
+            },
+            class: classes[person % classes.len()].to_owned(),
+            role: Role {
+                name: format!("Role {}", person % 40),
+                qualifiers: vec![Qualifier {
+                    name: "Lead".to_owned(),
+                    credited_as: None,
+                    value: None,
+                }],
+            },
+            scope: if person % 3 == 0 {
+                Scope::Album
+            } else {
+                Scope::Tracks((0..titles.len()).step_by(person % 5 + 1).collect())
+            },
+        })
+        .collect();
+    let description = ritornel_source::CreditDescription {
+        evidence: ritornel_source::Evidence::Editions,
+        supplies: &[],
+        reader_version: 1,
+    };
+    let asked = identifier(&release.edition);
+    documents(scheme, &description, &asked, Some(&release)).remove(0)
+}
+
+/// The credits follow the titles that the tracks have when they are read.
+#[test]
+fn page_goes_by_the_titles_of_now() {
+    let titles = ["Paper Tides", "Low Sun"].map(str::to_owned);
+    let counted = Counted {
+        release: credits_in(&played_by("musicbrainz", 1, &titles, 2)),
+        ..Counted::default()
+    };
+    let on = |now: [&str; 2]| {
+        let mut sections = counted.page(&now, &words()).first.into_iter();
+        let writing = sections.find(|section| section.entries[0].name.ends_with('1'));
+        writing.map(|section| section.entries[0].tracks.clone())
+    };
+    // They wrote the first of the two there, wherever that is here.
+    assert_eq!(on(["Paper Tides", "Low Sun"]), Some([0].into()));
+    assert_eq!(on(["Low Sun", "Paper Tides"]), Some([1].into()));
+}
+
+/// An edition counts once by the ID that it has now.
+#[tokio::test]
+async fn editions_count_once_each() {
+    let (rig, release) = attached_match().await;
+    let library = &rig.library;
+    let titles = ["Paper Tides".to_owned()];
+    let of = |id| played_by("discogs", id, &titles, 1);
+    let mut merged = of(2);
+    merged.of.id.value = "9".to_owned();
+    let editions = [of(1), merged, of(2)];
+    let choice = Choice {
+        documents: editions.iter().map(|of| of.of.id.clone()).collect(),
+        linked: None,
+        basis: "1".to_owned(),
+    };
+    library
+        .store_credit_choice(release_of("1"), "discogs".to_owned(), choice)
+        .unwrap();
+    keep(library, editions.to_vec()).unwrap();
+    let album = AlbumRef::Release { id: release.into() };
+    let evidence = library
+        .credit_evidence(album, &SOURCES, links_in)
+        .unwrap()
+        .unwrap();
+    let counted = Counted::of(&evidence.matched.unwrap(), None).editions;
+    let ids: Vec<_> = counted.iter().map(|of| &*of.edition.value).collect();
+    assert_eq!(ids, ["1", "2"]);
+    // Nothing is made from a source that is not among those that count.
+    let evidence = library.credit_evidence(album, &["musicbrainz"], links_in);
+    let matched = evidence.unwrap().unwrap().matched.unwrap();
+    assert!(matched.album.choices.is_empty() && matched.documents.is_empty());
+}
+
+/// Prints what reading a page costs, for an album of 20 tracks with eight
+/// editions of 150 credits each, and for one with far more than any has. Run it
+/// with
+///
+/// ```text
+/// cargo test --release -p ritornel-engine album_credits_cost -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "measures; run it by name with --ignored"]
+#[allow(clippy::print_stderr)]
+async fn album_credits_cost() {
+    let (rig, release) = attached_match().await;
+    let library = &rig.library;
+    let (words, policy) = (words(), attaching(""));
+    let titles: Vec<String> = (0..20).map(|at| format!("Paper Tides Nr {at}")).collect();
+    for (what, people, printed) in [("many", 300, 150), ("too many", 6_000, 6_000)] {
+        let mut documents = vec![played_by("musicbrainz", 1, &titles, people)];
+        let editions = (1..=8).map(|id| played_by("discogs", id, &titles, printed));
+        documents.extend(editions);
+        let choice = Choice {
+            documents: documents[1..].iter().map(|of| of.of.id.clone()).collect(),
+            linked: None,
+            basis: "1".to_owned(),
+        };
+        keep(library, documents).unwrap();
+        library
+            .store_credit_choice(release_of("1"), "discogs".to_owned(), choice)
+            .unwrap();
+        for _ in 0..3 {
+            let began = Instant::now();
+            let album = AlbumRef::Release { id: release.into() };
+            let evidence = library
+                .credit_evidence(album, &SOURCES, links_in)
+                .unwrap()
+                .unwrap();
+            let read = began.elapsed();
+            let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+            let began = Instant::now();
+            let matched = evidence.matched.unwrap();
+            let page = Counted::of(&matched, Some(&policy)).page(&titles, &words);
+            let mut answer = AlbumCredits {
+                release_id: release.into(),
+                identification: evidence.identification,
+                providers: Vec::new(),
+                track_ids: Vec::new(),
+                sections: Vec::new(),
+                more_entries: 0,
+                library_revision: evidence.library_revision,
+            };
+            let tracks = evidence.tracks.iter().map(|(id, _)| (*id).into());
+            fill(&mut answer, tracks.collect(), page).unwrap();
+            let made = began.elapsed();
+            let entries: usize = answer.sections.iter().map(|of| of.entries.len()).sum();
+            let more = answer.more_entries;
+            let bytes = serde_json::to_vec(&answer).unwrap().len();
+            assert!(bytes <= MAX_CREDITS_BYTES);
+            eprintln!(
+                "{what}: read in {read:?}, made in {made:?}: {entries} entries and {more} more, \
+                 {bytes} bytes"
+            );
+        }
     }
 }

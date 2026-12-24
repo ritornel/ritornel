@@ -78,12 +78,13 @@ fn versions(connection: &Connection, group: i64) -> Result<Vec<Version>, Error> 
     Ok(found)
 }
 
-/// One album's page: the release `album` names, or the one its group is set
-/// to show, with its tracks and the group's other versions. `None` if the
-/// library has no such record, or no live release of it.
-pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<AlbumPage>, Error> {
-    // The group, and the release shown.
-    let (group_key, release_key) = match album {
+/// The rows of an album's group and of the release that is shown of it, if the
+/// library has it. A release that has nothing left in it is not there.
+pub(crate) fn group_and_release(
+    connection: &Connection,
+    album: AlbumRef,
+) -> Result<Option<(i64, i64)>, Error> {
+    let found = match album {
         AlbumRef::ReleaseGroup { id } => {
             let Some(key) = super::canonical_id(connection, "release_group", id.into())? else {
                 return Ok(None);
@@ -100,7 +101,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
                     "SELECT c.id, c.release_group_id FROM release r
                      LEFT JOIN entity_successor s ON s.entity_id = r.id
                      JOIN release c ON c.id = coalesce(s.successor_id, r.id)
-                     WHERE r.public_uuid = ?1",
+                     WHERE r.public_uuid = ?1 AND c.tile_key IS NOT NULL",
                     [id.as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -110,6 +111,36 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
             };
             (group, release)
         }
+    };
+    Ok(Some(found))
+}
+
+/// The tracks of the release of this row, in disc and track order, each with
+/// its ID and its title. One without a number comes after those with one.
+pub(crate) fn tracks_of(
+    connection: &Connection,
+    release: i64,
+) -> Result<Vec<(i64, Id, Option<String>)>, Error> {
+    let tracks = connection
+        .prepare_cached(
+            "SELECT id, public_uuid, display_title FROM track
+             WHERE release_id = ?1 AND filed_title IS NOT NULL
+             ORDER BY display_disc_number IS NULL, display_disc_number,
+                      display_track_number IS NULL, display_track_number, id",
+        )?
+        .query_map([release], |row| {
+            Ok((row.get(0)?, Id::from_bytes(row.get(1)?), row.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(tracks)
+}
+
+/// One album's page: the release `album` names, or the one its group is set
+/// to show, with its tracks and the group's other versions. `None` if the
+/// library has no such record, or no live release of it.
+pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<AlbumPage>, Error> {
+    let Some((group_key, release_key)) = group_and_release(connection, album)? else {
+        return Ok(None);
     };
     let Some(group) = group(connection, group_key)? else {
         return Ok(None);
@@ -137,17 +168,10 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
 
     // Its tracks, in disc and track order; a track with no number after
     // those with one.
-    let mut statement = connection.prepare(
-        "SELECT id FROM track
-         WHERE release_id = ?1 AND filed_title IS NOT NULL
-         ORDER BY display_disc_number IS NULL, display_disc_number,
-                  display_track_number IS NULL, display_track_number, id",
-    )?;
-    let mut keys = Vec::new();
-    let mut found = statement.query([release_key])?;
-    while let Some(row) = found.next()? {
-        keys.push(row.get::<_, i64>(0)?);
-    }
+    let keys: Vec<i64> = tracks_of(connection, release_key)?
+        .into_iter()
+        .map(|(key, ..)| key)
+        .collect();
     let tracks = rows::songs(connection, &keys)?
         .into_iter()
         .flatten()

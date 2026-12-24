@@ -912,6 +912,18 @@ fn nobody_in_particular_stays_so_when_joined() {
     assert!(nobody.is_some_and(|of| of.placeholder));
 }
 
+/// One service prints "Traditional" and another "[traditional]", which is one
+/// name in plain form. So it is one writer, who is still nobody in particular.
+#[test]
+fn traditional_of_two_services_is_one() {
+    let mut print = edition(&[("writer", "Traditional#1", WHOLE)]);
+    print.credits[0].person.placeholder = true;
+    let tape = recorded(&[("writer", "[traditional]#9", WHOLE)]);
+    let merged = merge_all(&[print, tape]);
+    let writer = only(&merged, "writer");
+    assert_eq!((writer.keys.len(), writer.placeholder), (2, true));
+}
+
 #[test]
 fn doubtful_twins_stay_apart() {
     let tape = recorded(&[("writer", "Ada Quill#7", WHOLE)]);
