@@ -5846,24 +5846,11 @@ export type Identification = {
    */
   reason?: string,
   /**
-   * The album at the service. Left out when none was found, and when the
-   * step does not tell it, as a release ID in the files' tags does not.
+   * The album that it is. An `attached` or `suggested` release has one, and
+   * no other does. Its `edition` stands for the album: which pressing the
+   * files are of is not known.
    */
-  album?: ExternalId,
-  /**
-   * The edition there that fits the files, and stands for the album. An
-   * `attached` or `suggested` release has one, also when its album is not
-   * told, and no other does.
-   */
-  edition?: ExternalId,
-  /**
-   * That edition's title there.
-   */
-  title?: string,
-  /**
-   * Whether the files are known to be of that very edition.
-   */
-  owned: boolean,
+  matched?: MatchedRelease,
   /**
    * When it was decided, as Unix milliseconds.
    */
@@ -8469,6 +8456,54 @@ export type MasterPullSample = {
    * Transfer duration in milliseconds.
    */
   durationMs: number,
+};
+
+/**
+ * An album at an online service, as the service told of it: one release of it,
+ * or the album alone. A name of more than 200 characters is cut, and ends in
+ * an ellipsis.
+ */
+export type MatchedRelease = {
+  /**
+   * The release's ID there. Left out when the service knows the album by no
+   * release, and then it has an `album`.
+   */
+  edition?: ExternalId,
+  /**
+   * The album's ID there. Left out when the service did not tell it, as for
+   * a release ID in the files' tags, and then it has an `edition`.
+   */
+  album?: ExternalId,
+  /**
+   * Its title.
+   */
+  title: string,
+  /**
+   * Who it is by.
+   */
+  artist: string,
+  /**
+   * The year it came out, where the service knows.
+   */
+  year?: number,
+  /**
+   * The country or region it came out in, as the service has it, such as
+   * `JP`, where it knows.
+   */
+  country?: string,
+  /**
+   * What it is on, in the service's words, such as `CD`, each named once
+   * and ten at most. Empty when the service does not say.
+   */
+  formats: Array<string>,
+  /**
+   * How many tracks it has.
+   */
+  trackCount: number,
+  /**
+   * The address of the service's page about it, if it has one.
+   */
+  link?: string,
 };
 
 /**

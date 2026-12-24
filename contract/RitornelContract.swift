@@ -6795,25 +6795,19 @@ public struct HubStatus: Codable, Hashable, Sendable {
 }
 
 public struct Identification: Codable, Hashable, Sendable {
-    public var album: ExternalId?
     public var decidedAtMs: Int64
-    public var edition: ExternalId?
+    public var matched: MatchedRelease?
     public var outcome: IdentificationOutcome
-    public var owned: Bool
     public var reason: String?
     public var releaseId: RitornelID<IDKinds.release>
     public var step: String?
-    public var title: String?
-    public init(album: ExternalId? = nil, decidedAtMs: Int64, edition: ExternalId? = nil, outcome: IdentificationOutcome, owned: Bool, reason: String? = nil, releaseId: RitornelID<IDKinds.release>, step: String? = nil, title: String? = nil) {
-        self.album = album
+    public init(decidedAtMs: Int64, matched: MatchedRelease? = nil, outcome: IdentificationOutcome, reason: String? = nil, releaseId: RitornelID<IDKinds.release>, step: String? = nil) {
         self.decidedAtMs = decidedAtMs
-        self.edition = edition
+        self.matched = matched
         self.outcome = outcome
-        self.owned = owned
         self.reason = reason
         self.releaseId = releaseId
         self.step = step
-        self.title = title
     }
 }
 
@@ -7707,6 +7701,29 @@ public enum LookupOutcome: String, Codable, Hashable, Sendable {
     case notFound = "not_found"
     case kept = "kept"
     case failed = "failed"
+}
+
+public struct MatchedRelease: Codable, Hashable, Sendable {
+    public var album: ExternalId?
+    public var artist: String
+    public var country: String?
+    public var edition: ExternalId?
+    public var formats: [String]
+    public var link: String?
+    public var title: String
+    public var trackCount: Int64
+    public var year: Int64?
+    public init(album: ExternalId? = nil, artist: String, country: String? = nil, edition: ExternalId? = nil, formats: [String], link: String? = nil, title: String, trackCount: Int64, year: Int64? = nil) {
+        self.album = album
+        self.artist = artist
+        self.country = country
+        self.edition = edition
+        self.formats = formats
+        self.link = link
+        self.title = title
+        self.trackCount = trackCount
+        self.year = year
+    }
 }
 
 public struct MediaTarget: Codable, Hashable, Sendable {

@@ -1786,11 +1786,15 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
         row,
         json!({
             "releaseId": suggested["releaseId"], "outcome": "suggested", "step": "disc_id",
-            "album": {"scheme": "musicbrainz:release-group",
-                      "value": "00000000-0000-4000-8000-0000000000b1"},
-            "edition": {"scheme": "musicbrainz:release",
-                        "value": "00000000-0000-4000-8000-0000000000c1"},
-            "title": "Tin Weather", "owned": true,
+            "matched": {
+                "album": {"scheme": "musicbrainz:release-group",
+                          "value": "00000000-0000-4000-8000-0000000000b1"},
+                "edition": {"scheme": "musicbrainz:release",
+                            "value": "00000000-0000-4000-8000-0000000000c1"},
+                "title": "Tin Weather", "artist": "Moss Arcade", "year": 2004,
+                "country": "XW", "formats": ["CD"], "trackCount": 3,
+                "link": "https://musicbrainz.org/release/00000000-0000-4000-8000-0000000000c1",
+            },
         })
     );
 
@@ -1860,6 +1864,33 @@ async fn list_refuses_what_it_cannot_read() {
         let list = rig.call("identification.list", params);
         assert_eq!(list["identifications"], json!([]));
     }
+}
+
+/// An album that a service knows by no release is listed by its own ID.
+#[tokio::test]
+async fn list_has_an_album_without_a_release() {
+    let rig = decided_four().await;
+    let suggested = json!({"outcome": "suggested"});
+    let listed = || rig.call("identification.list", suggested.clone())["identifications"].clone();
+    let mut expected = listed();
+    rig.tamper(
+        "UPDATE release_identification SET edition_scheme = NULL, edition_value = NULL,
+           album_scheme = 'discogs:master', album_value = '70020002'
+         WHERE outcome = 'suggested'",
+    );
+    let matched = expected[0]["matched"].as_object_mut().unwrap();
+    matched.remove("edition").unwrap();
+    matched["album"] = json!({"scheme": "discogs:master", "value": "70020002"});
+    assert_eq!(listed(), expected);
+    // A release that was joined to another is no album of its own.
+    rig.tamper(
+        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT i.release_id, 'release', o.release_id, 1
+         FROM release_identification i JOIN release_identification o ON o.outcome = 'nothing'
+         WHERE i.outcome = 'suggested' LIMIT 1",
+    );
+    assert_eq!(listed(), json!([]));
+    rig.stop().await;
 }
 
 /// A row that cannot be read is in no page, and ends none.

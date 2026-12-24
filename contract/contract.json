@@ -7294,27 +7294,19 @@
         "Identification": {
           "description": "What was decided about one release.",
           "properties": {
-            "album": {
-              "$ref": "#/$defs/fromServer/$defs/ExternalId",
-              "description": "The album at the service. Left out when none was found, and when the step does not tell it, as a release ID in the files' tags does not."
-            },
             "decidedAtMs": {
               "description": "When it was decided, as Unix milliseconds.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
-            "edition": {
-              "$ref": "#/$defs/fromServer/$defs/ExternalId",
-              "description": "The edition there that fits the files, and stands for the album. An `attached` or `suggested` release has one, also when its album is not told, and no other does."
+            "matched": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The album that it is. An `attached` or `suggested` release has one, and no other does. Its `edition` stands for the album: which pressing the files are of is not known."
             },
             "outcome": {
               "$ref": "#/$defs/fromServer/$defs/IdentificationOutcome",
               "description": "What came of it."
-            },
-            "owned": {
-              "description": "Whether the files are known to be of that very edition.",
-              "type": "boolean"
             },
             "reason": {
               "description": "Why no album was found, or why this one is only suggested, where there is more to say: a word, such as `no_candidate` or `incomplete_answer`.",
@@ -7329,16 +7321,11 @@
             "step": {
               "description": "How the album was looked up, or what was tried last: a word, such as `file_identifier`, `disc_id` or `toc`. Left out when there was nothing to look it up by.",
               "type": "string"
-            },
-            "title": {
-              "description": "That edition's title there.",
-              "type": "string"
             }
           },
           "required": [
             "releaseId",
             "outcome",
-            "owned",
             "decidedAtMs"
           ],
           "type": "object"
@@ -10556,6 +10543,62 @@
           "required": [
             "bytes",
             "durationMs"
+          ],
+          "type": "object"
+        },
+        "MatchedRelease": {
+          "description": "An album at an online service, as the service told of it: one release of it, or the album alone. A name of more than 200 characters is cut, and ends in an ellipsis.",
+          "properties": {
+            "album": {
+              "$ref": "#/$defs/fromServer/$defs/ExternalId",
+              "description": "The album's ID there. Left out when the service did not tell it, as for a release ID in the files' tags, and then it has an `edition`."
+            },
+            "artist": {
+              "description": "Who it is by.",
+              "type": "string"
+            },
+            "country": {
+              "description": "The country or region it came out in, as the service has it, such as `JP`, where it knows.",
+              "type": "string"
+            },
+            "edition": {
+              "$ref": "#/$defs/fromServer/$defs/ExternalId",
+              "description": "The release's ID there. Left out when the service knows the album by no release, and then it has an `album`."
+            },
+            "formats": {
+              "description": "What it is on, in the service's words, such as `CD`, each named once and ten at most. Empty when the service does not say.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "link": {
+              "description": "The address of the service's page about it, if it has one.",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": "string"
+            },
+            "trackCount": {
+              "description": "How many tracks it has.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "year": {
+              "description": "The year it came out, where the service knows.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "title",
+            "artist",
+            "formats",
+            "trackCount"
           ],
           "type": "object"
         },

@@ -88,6 +88,22 @@ impl Candidate {
         self.edition.as_ref().or(self.album.as_ref())
     }
 
+    /// It, to show.
+    pub fn summary(&self) -> Summary {
+        let formats = self.formats.iter().take(MOST_FORMATS).cloned();
+        Summary {
+            edition: self.edition.clone(),
+            album: self.album.clone(),
+            title: shortened(self.title.clone()),
+            artist: shortened(self.artist.clone()),
+            year: self.year,
+            country: self.country.clone().map(shortened),
+            formats: formats.map(shortened).collect(),
+            link: self.link.clone(),
+            track_count: self.tracks.iter().filter(|track| !track.hidden).count(),
+        }
+    }
+
     /// Whether a service says the same in two answers, in all that it is
     /// identified by. What is only shown may differ.
     pub fn agrees(&self, other: &Self) -> bool {
@@ -99,6 +115,48 @@ impl Candidate {
         let names = (&self.title, &self.artist, &self.artists, &self.album_title);
         (ids, names, self.year, &self.version_notes, &self.tracks)
     }
+}
+
+/// How many characters of a name are shown. Real ones are shorter, and nothing
+/// that a service sends may make a list too heavy to give.
+pub const MOST_SHOWN: usize = 200;
+
+/// How many formats are shown.
+const MOST_FORMATS: usize = 10;
+
+/// A name to show, cut after [`MOST_SHOWN`] characters, of which the last is
+/// then an ellipsis.
+pub fn shortened(name: String) -> String {
+    if name.chars().nth(MOST_SHOWN).is_none() {
+        return name;
+    }
+    let mut start: String = name.chars().take(MOST_SHOWN - 1).collect();
+    start.push('…');
+    start
+}
+
+/// A [`Candidate`] in the few words that a person tells it by, each cut to be
+/// [`shortened`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    /// What the release is called at the service, if it is of one.
+    pub edition: Option<Identifier>,
+    /// What the album is called there, where that is known.
+    pub album: Option<Identifier>,
+    /// Its title.
+    pub title: String,
+    /// Its artists as they are credited together.
+    pub artist: String,
+    /// The year it came out, where that is known.
+    pub year: Option<u16>,
+    /// The country it came out in, where that is known.
+    pub country: Option<String>,
+    /// What it is on, such as `CD`: ten at most.
+    pub formats: Vec<String>,
+    /// The page about it at the service, if there is one.
+    pub link: Option<String>,
+    /// How many tracks it has, without the hidden ones.
+    pub track_count: usize,
 }
 
 /// One track of a [`Candidate`].

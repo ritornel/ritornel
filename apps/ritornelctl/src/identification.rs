@@ -7,7 +7,7 @@ use std::io::Write;
 use ritornel_client::contract::methods::{IdentificationListCall, IdentificationSettingsCall};
 use ritornel_client::contract::{
     ExternalId, Identification, IdentificationList, IdentificationListParams,
-    IdentificationOutcome, IdentificationSettings, NoParams, ReleaseId,
+    IdentificationOutcome, IdentificationSettings, MatchedRelease, NoParams, ReleaseId,
 };
 use ritornel_client::local;
 
@@ -89,9 +89,6 @@ fn render(list: &IdentificationList) -> String {
 
 fn line(of: &Identification) -> String {
     let mut text = format!("{}  {}", of.release_id, safe_text(of.outcome.as_str()));
-    if let Some(title) = &of.title {
-        text.push_str(&format!("  {}", safe_text(title)));
-    }
     let why: Vec<String> = [&of.step, &of.reason]
         .into_iter()
         .flatten()
@@ -101,15 +98,39 @@ fn line(of: &Identification) -> String {
         text.push_str(&format!("  ({})", why.join(", ")));
     }
     text.push('\n');
-    let external = |id: &ExternalId| format!("{} {}", safe_text(&id.scheme), safe_text(&id.value));
-    if let Some(album) = &of.album {
-        text.push_str(&format!("    {}\n", external(album)));
-    }
-    if let Some(edition) = &of.edition {
-        let owned = if of.owned { ", owned" } else { "" };
-        text.push_str(&format!("    {}{owned}\n", external(edition)));
+    if let Some(matched) = &of.matched {
+        text.push_str(&format!("    match: {}\n", in_full(matched)));
     }
     text
+}
+
+/// An album at a service, with what tells it from others of its name.
+fn in_full(of: &MatchedRelease) -> String {
+    let mut parts = vec![named(of)];
+    parts.extend(of.year.map(|year| year.to_string()));
+    parts.extend(of.country.as_deref().map(safe_text));
+    if !of.formats.is_empty() {
+        parts.push(safe_text(&of.formats.join(" + ")));
+    }
+    parts.push(tracks(of.track_count));
+    parts.extend(of.link.as_deref().map(safe_text));
+    parts.join(", ")
+}
+
+/// An album at a service: its title, artist and ID there.
+fn named(of: &MatchedRelease) -> String {
+    let (title, artist) = (safe_text(&of.title), safe_text(&of.artist));
+    let id = of.id().map_or_else(String::new, external);
+    format!("\"{title}\" by {artist} ({id})")
+}
+
+fn external(id: &ExternalId) -> String {
+    format!("{} {}", safe_text(&id.scheme), safe_text(&id.value))
+}
+
+fn tracks(count: u32) -> String {
+    let tracks = if count == 1 { "track" } else { "tracks" };
+    format!("{count} {tracks}")
 }
 
 #[cfg(test)]
@@ -122,31 +143,39 @@ mod tests {
         Id::from_bytes([byte; 16]).into()
     }
 
+    /// "Tin Weather" on this disc at a service, as one country had it.
+    fn there(edition: &str, country: &str) -> MatchedRelease {
+        MatchedRelease {
+            edition: Some(ExternalId {
+                scheme: "musicbrainz:release".to_owned(),
+                value: edition.to_owned(),
+            }),
+            album: None,
+            title: "Tin Weather".to_owned(),
+            artist: "Moss Arcade".to_owned(),
+            year: Some(1987),
+            country: Some(country.to_owned()),
+            formats: vec!["CD".to_owned(), "DVD".to_owned()],
+            track_count: 3,
+            link: Some(format!("https://tin.example/{edition}")),
+        }
+    }
+
     fn decided(outcome: IdentificationOutcome) -> Identification {
         Identification {
             release_id: release(1),
             outcome,
             step: Some("disc_id".to_owned()),
             reason: None,
-            album: None,
-            edition: None,
-            title: None,
-            owned: false,
+            matched: None,
             decided_at_ms: 0,
         }
     }
 
     #[test]
     fn suggestion_says_what_and_from_where() {
-        let id = |kind: &str, value: &str| ExternalId {
-            scheme: format!("musicbrainz:{kind}"),
-            value: value.to_owned(),
-        };
         let found = Identification {
-            album: Some(id("release-group", "b1")),
-            edition: Some(id("release", "c1")),
-            title: Some("Tin Weather".to_owned()),
-            owned: true,
+            matched: Some(there("c1", "JP")),
             ..decided(IdentificationOutcome::Suggested)
         };
         let list = IdentificationList {
@@ -165,13 +194,32 @@ mod tests {
         assert_eq!(
             render(&list),
             format!(
-                "{}  suggested  Tin Weather  (disc_id)\n    musicbrainz:release-group b1\n    \
-                 musicbrainz:release c1, owned\n{}  nothing  (toc, no_candidate)\n\nMore with \
-                 --before {}\n",
+                "{}  suggested  (disc_id)\n    match: \"Tin Weather\" by Moss Arcade \
+                 (musicbrainz:release c1), 1987, JP, CD + DVD, 3 tracks, \
+                 https://tin.example/c1\n{}  nothing  (toc, no_candidate)\n\nMore with --before \
+                 {}\n",
                 release(1),
                 release(2),
                 release(2)
             )
+        );
+    }
+
+    /// An album that the service knows by no release goes by its own ID, and
+    /// what is not known is left out.
+    #[test]
+    fn album_alone_is_shown_by_its_id() {
+        let mut album = there("c1", "JP");
+        album.edition = None;
+        album.album = Some(ExternalId {
+            scheme: "discogs:master".to_owned(),
+            value: "70020002".to_owned(),
+        });
+        (album.year, album.country, album.link) = (None, None, None);
+        album.formats.clear();
+        assert_eq!(
+            in_full(&album),
+            "\"Tin Weather\" by Moss Arcade (discogs:master 70020002), 3 tracks"
         );
     }
 

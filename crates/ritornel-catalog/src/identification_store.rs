@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use ritornel_contract::{
     DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
-    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS,
+    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS, MatchedRelease,
 };
-use ritornel_domain::identify::{Candidate, Identifier};
+use ritornel_domain::identify::{Candidate, Identifier, Summary};
 use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -185,6 +185,21 @@ fn external(of: Identifier) -> ExternalId {
     }
 }
 
+/// An album at a service, as the contract shows it.
+pub fn matched(of: Summary) -> MatchedRelease {
+    MatchedRelease {
+        edition: of.edition.map(external),
+        album: of.album.map(external),
+        title: of.title,
+        artist: of.artist,
+        year: of.year,
+        country: of.country,
+        formats: of.formats,
+        track_count: u32::try_from(of.track_count).unwrap_or(u32::MAX),
+        link: of.link,
+    }
+}
+
 impl Catalog {
     /// `identification.list`: the decisions, a page at a time, that about the
     /// release that came into the library last first.
@@ -215,6 +230,7 @@ impl Catalog {
                  FROM release_identification i JOIN entity e ON e.id = i.release_id
                  WHERE i.release_id < ?1
                    AND (?2 IS NULL OR e.public_uuid = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = e.id)
                    AND (?3 IS NULL OR i.outcome = ?3)
                  ORDER BY i.release_id DESC",
             )?;
@@ -233,18 +249,12 @@ impl Catalog {
                     next_release_id = identifications.last().map(|of| of.release_id);
                     break;
                 }
-                let title = decision.matched.as_ref().map(|of| of.title.clone());
-                let ids = decision.matched.map(|of| (of.album, of.edition));
-                let (album, edition) = ids.unwrap_or_default();
                 identifications.push(Identification {
                     release_id: release.into(),
                     outcome: IdentificationOutcome::parse(decision.outcome.as_str()),
                     step: decision.step,
                     reason: decision.reason,
-                    album: album.map(external),
-                    edition: edition.map(external),
-                    title,
-                    owned: false,
+                    matched: decision.matched.map(|of| matched(of.summary())),
                     decided_at_ms: unsigned(row.get("decided_at_ms")?),
                 });
             }

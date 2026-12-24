@@ -41,6 +41,51 @@ pub struct ExternalId {
     pub value: String,
 }
 
+/// An album at an online service, as the service told of it: one release of it,
+/// or the album alone. A name of more than 200 characters is cut, and ends in
+/// an ellipsis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct MatchedRelease {
+    /// The release's ID there. Left out when the service knows the album by no
+    /// release, and then it has an `album`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<ExternalId>,
+    /// The album's ID there. Left out when the service did not tell it, as for
+    /// a release ID in the files' tags, and then it has an `edition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<ExternalId>,
+    /// Its title.
+    pub title: String,
+    /// Who it is by.
+    pub artist: String,
+    /// The year it came out, where the service knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    /// The country or region it came out in, as the service has it, such as
+    /// `JP`, where it knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// What it is on, in the service's words, such as `CD`, each named once
+    /// and ten at most. Empty when the service does not say.
+    pub formats: Vec<String>,
+    /// How many tracks it has.
+    pub track_count: u32,
+    /// The address of the service's page about it, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl MatchedRelease {
+    /// What it goes by: the release's ID, or the album's where there is no
+    /// release.
+    pub fn id(&self) -> Option<&ExternalId> {
+        self.edition.as_ref().or(self.album.as_ref())
+    }
+}
+
 /// What was decided about one release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -61,20 +106,11 @@ pub struct Identification {
     /// is more to say: a word, such as `no_candidate` or `incomplete_answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The album at the service. Left out when none was found, and when the
-    /// step does not tell it, as a release ID in the files' tags does not.
+    /// The album that it is. An `attached` or `suggested` release has one, and
+    /// no other does. Its `edition` stands for the album: which pressing the
+    /// files are of is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub album: Option<ExternalId>,
-    /// The edition there that fits the files, and stands for the album. An
-    /// `attached` or `suggested` release has one, also when its album is not
-    /// told, and no other does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edition: Option<ExternalId>,
-    /// That edition's title there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// Whether the files are known to be of that very edition.
-    pub owned: bool,
+    pub matched: Option<MatchedRelease>,
     /// When it was decided, as Unix milliseconds.
     pub decided_at_ms: u64,
 }
