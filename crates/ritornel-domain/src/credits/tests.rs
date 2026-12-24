@@ -924,8 +924,159 @@ fn traditional_of_two_services_is_one() {
     assert_eq!((writer.keys.len(), writer.placeholder), (2, true));
 }
 
+/// A release whose credits print these names, whatever the people's own are.
+fn printing(mut release: Release, names: &[&str]) -> Release {
+    assert_eq!(release.credits.len(), names.len());
+    for (credit, name) in release.credits.iter_mut().zip(names) {
+        credit.person.printed = (*name).to_owned();
+    }
+    release
+}
+
+/// The numbers of whoever the album credits, by the person that they are.
+fn numbers(releases: &[Release]) -> BTreeSet<Vec<String>> {
+    let people = merge_all(releases).into_values().flatten();
+    let number = |key: &Key| match key {
+        Key::Id(id) => id.value.clone(),
+        Key::Name(name) => name.clone(),
+    };
+    people
+        .map(|of| of.keys.iter().map(number).collect())
+        .collect()
+}
+
+fn set(people: &[&[&str]]) -> BTreeSet<Vec<String>> {
+    let people = people.iter();
+    people
+        .map(|keys| keys.iter().map(|&key| key.to_owned()).collect())
+        .collect()
+}
+
+/// A sleeve often has a surname or an initial alone. The source knows the person
+/// by their own name all the same.
 #[test]
-fn doubtful_twins_stay_apart() {
+fn short_printed_name_is_joined_by_the_own_name() {
+    let by_surname = printing(
+        edition(&[
+            ("player", "Ada Quill#1", WHOLE),
+            ("mixing", "Ada Quill#1", WHOLE),
+        ]),
+        &["Quill", "Quill"],
+    );
+    let tape = recorded(&[("writer", "Ada Quill#7", WHOLE)]);
+    assert_eq!(numbers(&[by_surname, tape]), set(&[&["1", "7"]]));
+    // The recordings may have the short one.
+    let print = edition(&[("player", "Áda Quíll#1", WHOLE)]);
+    let credited_as = printing(recorded(&[("writer", "Ada Quill#7", WHOLE)]), &["A. Quill"]);
+    assert_eq!(numbers(&[print, credited_as]), set(&[&["1", "7"]]));
+}
+
+#[test]
+fn seldom_printed_name_joins_two() {
+    let print = edition(&[
+        ("player", "Ada Marsh#1", WHOLE),
+        ("player", "Ada Marsh#1", WHOLE),
+        ("player", "Ada Marsh#1", WHOLE),
+    ]);
+    let tape = recorded(&[
+        ("writer", "Ada Holt#7", WHOLE),
+        ("writer", "Ada Holt#7", on(&[1])),
+        ("writer", "Ada Holt#7", on(&[2])),
+    ]);
+    let print = printing(print, &["Marsh", "Marsh", "Ada Quill"]);
+    let often = recorded(&[("writer", "Ada Quill#7", WHOLE)]);
+    assert_eq!(numbers(&[print.clone(), often]), set(&[&["1", "7"]]));
+    // Neither prints it most.
+    let tape = printing(tape, &["Holt", "Holt", "Ada Quill"]);
+    assert_eq!(numbers(&[print, tape]), set(&[&["1", "7"]]));
+}
+
+/// Whoever has the name that is printed most is the one, and no other joins
+/// them by a name that is printed seldom, of whichever source.
+#[test]
+fn most_printed_name_goes_before_any_other() {
+    let tape = printing(
+        recorded(&[
+            ("writer", "Ada Quill#7", WHOLE),
+            ("writer", "Ada Quill#7", on(&[1])),
+            ("mixing", "Ada Quill#7", WHOLE),
+        ]),
+        &["Ada Quill", "Ada Quill", "Quill"],
+    );
+    let print = edition(&[("player", "Ada Quill#1", WHOLE)]);
+    for source in ["print", "press"] {
+        let mut other = edition(&[
+            ("player", "", WHOLE),
+            ("player", "", WHOLE),
+            ("player", "", WHOLE),
+        ]);
+        other.id.scheme = format!("{source}:release");
+        for credit in &mut other.credits {
+            credit.person = person(source, "Bram Vale#2");
+        }
+        let other = printing(other, &["Bram Vale", "Bram Vale", "Quill"]);
+        let found = numbers(&[print.clone(), other, tape.clone()]);
+        assert_eq!(found, set(&[&["1", "7"], &["2"]]), "{source}");
+    }
+}
+
+/// A name of several joins nobody, also one that is not printed most.
+#[test]
+fn own_name_of_two_joins_nobody() {
+    let two = printing(
+        edition(&[
+            ("player", "Ada Quill#1", WHOLE),
+            ("player", "Ada Quill#2", WHOLE),
+        ]),
+        &["Quill", "A. Quill"],
+    );
+    assert_eq!(numbers(std::slice::from_ref(&two)), set(&[&["1"], &["2"]]));
+    let tape = recorded(&[("writer", "Ada Quill#7", WHOLE)]);
+    assert_eq!(numbers(&[two, tape]), set(&[&["1"], &["2"], &["7"]]));
+}
+
+/// Their own name is compared, and is no name that anything prints.
+#[test]
+fn own_name_is_not_counted_as_printed() {
+    let print = printing(edition(&[("player", "Ada Quill#1", WHOLE)]), &["Quill"]);
+    // Work on one edition names nobody, so the print does.
+    let tape = recorded(&[("artwork", "Ada Quill#7", WHOLE)]);
+    let merged = merge_all(&[print.clone(), tape.clone()]);
+    let player = only(&merged, "player");
+    assert_eq!((player.keys.len(), &*player.name), (2, "Quill"));
+    // It comes first by alphabet, and would be the most printed of two.
+    let mut both = tape;
+    both.credits[0].class = "writer".to_owned();
+    both.credits.push(Credit {
+        person: person("tape", "Quill#8"),
+        ..both.credits[0].clone()
+    });
+    assert_eq!(numbers(&[print, both]), set(&[&["1", "8"], &["7"]]));
+}
+
+/// A sleeve may have a real name where the source has nobody in particular.
+#[test]
+fn nobody_in_particular_is_joined_by_no_seldom_name() {
+    let mut print = printing(
+        edition(&[
+            ("writer", "Traditional#1", on(&[0])),
+            ("writer", "Traditional#1", on(&[1])),
+            ("writer", "Traditional#1", on(&[2])),
+        ]),
+        &["Traditional", "Traditional", "Ada Quill"],
+    );
+    for credit in &mut print.credits {
+        credit.person.placeholder = true;
+    }
+    let tape = recorded(&[("player", "Ada Quill#7", WHOLE)]);
+    let merged = merge_all(&[print, tape]);
+    let [writer, player] = ["writer", "player"].map(|class| only(&merged, class));
+    assert_eq!((writer.keys.len(), writer.placeholder), (1, true));
+    assert_eq!((player.keys.len(), player.placeholder), (1, false));
+}
+
+#[test]
+fn twins_that_no_name_tells_to_be_one_stay_apart() {
     let tape = recorded(&[("writer", "Ada Quill#7", WHOLE)]);
     let apart = |print: Release, tape: &Release| {
         let merged = merge_all(&[print, tape.clone()]);
@@ -975,15 +1126,6 @@ fn doubtful_twins_stay_apart() {
     let named_act = act(recorded(&[]), "Ada Quill");
     let print = edition(&[("player", "Ada Quill#1", WHOLE)]);
     assert_eq!(apart(print.clone(), &named_act), 0);
-    // A name that one source seldom prints for them.
-    let mut often = edition(&[
-        ("player", "Ada Quill#1", WHOLE),
-        ("player", "Ada Quill#1", WHOLE),
-        ("player", "Ada Quill#1", WHOLE),
-    ]);
-    often.credits[0].person.printed = "A. Quill".to_owned();
-    often.credits[1].person.printed = "A. Quill".to_owned();
-    assert_eq!(apart(often, &tape), 0);
     // One key that two sources print two names for, each somebody else's.
     let from = |source: &str, class, service, who| {
         let mut release = edition(&[(class, "", WHOLE)]);
@@ -1001,14 +1143,19 @@ fn doubtful_twins_stay_apart() {
     let people: Vec<_> = merged.into_values().flatten().collect();
     assert_eq!(people.len(), 4);
     assert!(people.iter().all(|of| of.keys.len() == 1), "{people:?}");
-    // Two that print nothing to go by.
+    // Two that print nothing to go by, and whose own names are not one either.
     for nothing in NOTHING {
-        let mut blank = edition(&[("player", "Ada Quill#1", WHOLE)]);
-        blank.credits[0].person.printed = nothing.to_owned();
-        let mut blank_tape = tape.clone();
-        blank_tape.credits[0].person.printed = nothing.to_owned();
-        assert_eq!(apart(blank, &blank_tape), 2, "{nothing:?}");
+        for own in ["Ivo", nothing] {
+            let blank = edition(&[("player", &format!("{own}#1"), WHOLE)]);
+            let blank = printing(blank, &[nothing]);
+            let blank_tape = recorded(&[("writer", &format!("{nothing}#7"), WHOLE)]);
+            assert_eq!(apart(blank, &blank_tape), 2, "{nothing:?}");
+        }
     }
+    // Their own name is something to go by.
+    let blank = printing(edition(&[("player", "Ada Quill#1", WHOLE)]), &["-"]);
+    let blank_tape = printing(tape.clone(), &["-"]);
+    assert_eq!(numbers(&[blank, blank_tape]), set(&[&["1", "7"]]));
 }
 
 /// With this number.

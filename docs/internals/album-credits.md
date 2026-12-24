@@ -27,7 +27,11 @@ These are the rules that [ritornel/atlas](https://github.com/ritornel/atlas) pub
 A person is known by a `Key`: their identifier, or the plain form of their own name when the source gives none. A name without a letter or digit as it is written, such as `_` or `&`, names nobody: it joins no keys, and a credit with such a name and no identifier is left out. Two people with one name stay two. `Identities` settles which keys are one person before anything is counted, so the rule treats them as it treats one identifier. It joins keys in two cases:
 
 - **A name within one source of editions.** Editions leave the identifier out of some credits. Such a credit is given to the person of that source who has the name, when exactly one person with an identifier has it. Their own name and the names printed for them count, in every credit that the source's releases give, whatever its class.
-- **A person that two sources name.** Sources seldom give each other's identifiers. Two keys are joined when exactly those two have a name, they come from different sources, and at least one is an identifier. Names are the same when their plain form is, so "Ada Quill-Farrow" is "Áda Quíll Farrow", and "A. Quill" is not "Ada Quill". A key's name in a source is the one it prints most for them, and the artists that a release is credited to count as well as the people in its credits. Two identifiers of one service are never joined. The person keeps both keys.
+- **A person that two sources name.** Sources seldom give each other's identifiers. Two keys are joined when exactly those two have a name, they come from different sources, and at least one is an identifier. Names are the same when their plain form is, so "Ada Quill-Farrow" is "Áda Quíll Farrow", and "A. Quill" is not "Ada Quill". The artists that a release is credited to count as well as the people in its credits. Two identifiers of one service are never joined. The person keeps both keys. Which names are compared goes in two passes (`Names`):
+  1. The one that each source prints most for a key. That is the surer sign.
+  2. For those who have nobody by that, every name that a source prints for the key, and the person's own name there. A sleeve may have "Quill" throughout for somebody whom Discogs knows as "Ada Quill". The own name is compared and is not counted as printed, so it changes neither which name is printed most nor the one that is shown.
+
+  Nobody whom the first pass joined is joined again in the second, by a third source either, and nobody in particular, such as "Traditional", is joined there: a sleeve may have a real name where the source has them. The names of both still count, so one that two others share with them joins nobody.
 
 **A pair that was joined by name holds for its album alone.** It is there so that an album's page shows one person once, and it can be wrong. Nothing may take it for the same person across albums, store it, or go by it from an artist at one service to one at another. Whatever joins people across albums does so by verified identifiers only.
 
@@ -240,7 +244,7 @@ The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/
 
 **People and names:**
 
-- **A name can join two sources' people,** by its plain form, for one album and under the conditions in "People". The published rules join by ID alone (13.6, 13.7).
+- **A name can join two sources' people,** by its plain form, be it the one that is printed most, one that is seldom printed or their own, for one album and under the conditions in "People". The published rules join by ID alone (13.6, 13.7).
 - **A name without a letter or digit names nobody.** Without an identifier, its credit is left out (13.3).
 - **The name to print** is MusicBrainz's where it credits somebody with studio work, and that of the editions otherwise. The published rules take MusicBrainz's for whoever is in its part (9).
 - **The mark `same_name`** is for two people under headings that are shown. In the published rules everybody in the result counts (9).
