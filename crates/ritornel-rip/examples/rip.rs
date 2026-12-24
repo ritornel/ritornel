@@ -223,7 +223,7 @@ fn open(args: &Args) -> Result<Box<dyn Drive>, Failure> {
         .ok_or("no drive holds an audio CD")?;
     let toc = real::toc(&disc)?;
     let mut said = false;
-    let drive = real::open_when_ready(&model, &toc, || {
+    let drive = real::open_when_ready(&model, &toc, |_| {
         if !std::mem::replace(&mut said, true) {
             println!("The drive is not ready yet, waiting for it");
         }

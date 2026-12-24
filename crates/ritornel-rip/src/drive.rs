@@ -116,7 +116,7 @@ impl Block {
 }
 
 /// Why a read gave nothing.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
     /// The drive tried and could not read there.
     Unreadable,

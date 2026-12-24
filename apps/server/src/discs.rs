@@ -46,7 +46,7 @@ const ASK_AGAIN: Duration = Duration::from_secs(20);
 /// What is said of a drive that this account may not use, which happens on
 /// Linux to a server that no one at the machine is signed in to.
 const DENIED: &str = "Ritornel doesn’t have permission to read this drive. On Linux, add the \
-    server’s user to the cdrom or optical group.";
+    server’s user to the cdrom or optical group, then restart that computer.";
 /// The longest side of the picture of a disc that is shown, which has to fit in
 /// a message.
 const COVER_SIDE: u32 = 400;
@@ -60,7 +60,7 @@ pub(crate) trait Host: std::fmt::Debug + Send + Sync {
         &self,
         model: &Model,
         toc: &DiscToc,
-        waiting: &mut dyn FnMut() -> bool,
+        waiting: &mut dyn FnMut(&Fault) -> bool,
     ) -> Result<Box<dyn Drive>, Fault>;
     fn eject(&self, disc: &str) -> Result<(), Fault>;
 
@@ -86,7 +86,7 @@ impl Host for System {
         &self,
         model: &Model,
         toc: &DiscToc,
-        waiting: &mut dyn FnMut() -> bool,
+        waiting: &mut dyn FnMut(&Fault) -> bool,
     ) -> Result<Box<dyn Drive>, Fault> {
         real::open_when_ready(model, toc, waiting)
     }
@@ -735,8 +735,8 @@ impl Discs {
         let stop = Arc::clone(&job.stop);
         let mut drive = self
             .host
-            .open(&job.model, &job.disc.toc, &mut || {
-                self.with(&job.drive, |slot| slot.away = true);
+            .open(&job.model, &job.disc.toc, &mut |fault| {
+                self.with(&job.drive, |slot| slot.away = *fault == Fault::Gone);
                 !stop.load(Ordering::Acquire)
             })
             .map_err(|fault| match stop.load(Ordering::Acquire) {
@@ -1330,7 +1330,7 @@ mod simulated {
             &self,
             _model: &Model,
             _toc: &DiscToc,
-            _waiting: &mut dyn FnMut() -> bool,
+            _waiting: &mut dyn FnMut(&Fault) -> bool,
         ) -> Result<Box<dyn Drive>, Fault> {
             let again = self.opened.swap(true, Ordering::AcqRel);
             let damage: &[String] = if again { &[] } else { &self.image.damage };

@@ -59,25 +59,50 @@ fn fault(failed: Failed) -> Fault {
 
 /// How long a drive has to be ready.
 const SPIN_UP: Duration = Duration::from_secs(60);
+/// How many times in a row a drive may turn this account away. Linux lists one
+/// that was just plugged in a moment before it says who may use it.
+const TURNED_AWAY: u32 = 5;
 
 /// Opens a disc in a drive of this model, waiting for one that is not ready:
 /// a drive that takes its power from the computer may drop off as it spins
-/// up, and be back with its disc some seconds later. `waiting` is asked now
-/// and then whether to go on.
+/// up, and be back with its disc some seconds later. `waiting` is told why it
+/// is not ready, and asked whether to go on.
 pub fn open_when_ready(
     model: &Model,
     toc: &DiscToc,
-    mut waiting: impl FnMut() -> bool,
+    waiting: impl FnMut(&Fault) -> bool,
 ) -> Result<Box<dyn Drive>, Fault> {
+    let open = || RealDrive::open(model.clone(), toc.clone());
+    let drive = when_ready(open, waiting, Duration::from_secs(1))?;
+    Ok(Box::new(drive))
+}
+
+fn when_ready<T>(
+    mut open: impl FnMut() -> Result<T, Fault>,
+    mut waiting: impl FnMut(&Fault) -> bool,
+    pause: Duration,
+) -> Result<T, Fault> {
     let began = Instant::now();
+    let mut denied = 0;
     loop {
-        match RealDrive::open(model.clone(), toc.clone()) {
-            Err(Fault::Unreadable | Fault::Gone) if began.elapsed() < SPIN_UP && waiting() => {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            Ok(drive) => return Ok(Box::new(drive)),
-            Err(fault) => return Err(fault),
+        let fault = match open() {
+            Ok(opened) => return Ok(opened),
+            Err(fault) => fault,
+        };
+        denied = if fault == Fault::Denied {
+            denied + 1
+        } else {
+            0
+        };
+        let may_pass = match fault {
+            Fault::Unreadable | Fault::Gone => began.elapsed() < SPIN_UP,
+            Fault::Denied => denied < TURNED_AWAY,
+            _ => false,
+        };
+        if !(may_pass && waiting(&fault)) {
+            return Err(fault);
         }
+        std::thread::sleep(pause);
     }
 }
 
@@ -91,24 +116,34 @@ struct Opened {
 /// Opens this disc in whichever drive of this model it is in: one that went
 /// away may be back under another name, and there may be two of a kind.
 fn find(model: &Model, toc: &DiscToc) -> Result<Opened, Fault> {
-    let mut why = Fault::Gone;
     let names = drives(&[])
         .into_iter()
-        .filter(|drive| drive.model == *model);
-    for name in names.filter_map(|drive| drive.disc) {
-        let opened = Disc::open(&name)
-            .map_err(fault)
-            .and_then(|disc| Ok((table(&disc)?, disc)));
-        match opened {
-            Ok((held, disc)) if held == *toc => {
-                let _claim = claim(&std::env::temp_dir(), &name)?;
-                return Ok(Opened { disc, _claim });
+        .filter(|drive| drive.model == *model)
+        .filter_map(|drive| drive.disc);
+    first_open(names.map(|name| {
+        let disc = Disc::open(&name).map_err(fault)?;
+        if table(&disc)? != *toc {
+            return Err(Fault::AnotherDisc);
+        }
+        let _claim = claim(&std::env::temp_dir(), &name)?;
+        Ok(Opened { disc, _claim })
+    }))
+}
+
+/// The first that opens. With none, a drive that could not be looked into says
+/// more than one that has another disc, since it may have this one.
+fn first_open<T>(tried: impl Iterator<Item = Result<T, Fault>>) -> Result<T, Fault> {
+    let mut why = None;
+    for one in tried {
+        match one {
+            Ok(_) | Err(Fault::InUse) => return one,
+            Err(Fault::AnotherDisc) => {
+                why.get_or_insert(Fault::AnotherDisc);
             }
-            Ok(_) => why = Fault::AnotherDisc,
-            Err(fault) => why = fault,
+            Err(fault) => why = Some(fault),
         }
     }
-    Err(why)
+    Err(why.unwrap_or(Fault::Gone))
 }
 
 /// Claims a disc for as long as the file is held, so that two copies of
@@ -238,6 +273,37 @@ impl Drive for RealDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens a drive that says these in turn, and then opens. Gives what came
+    /// of it and how often it was tried.
+    fn opened(says: &[Fault]) -> (Result<(), Fault>, usize) {
+        let mut tries = 0;
+        let open = || {
+            tries += 1;
+            says.get(tries - 1).cloned().map_or(Ok(()), Err)
+        };
+        (when_ready(open, |_| true, Duration::ZERO), tries)
+    }
+
+    #[test]
+    fn drive_just_plugged_in_has_a_moment_to_let_this_account_in() {
+        let mut says = vec![Fault::Gone; 9];
+        says.extend([Fault::Denied, Fault::Denied]);
+        assert_eq!(opened(&says), (Ok(()), 12));
+        // One that never does is not waited for as one that is away.
+        assert_eq!(opened(&vec![Fault::Denied; 9]), (Err(Fault::Denied), 5));
+        assert_eq!(opened(&[Fault::InUse]), (Err(Fault::InUse), 1));
+    }
+
+    #[test]
+    fn drive_that_may_have_the_disc_outweighs_its_twin_with_another() {
+        let why = |tried: &[Fault]| first_open(tried.iter().cloned().map(Err::<(), _>)).err();
+        let (denied, other) = (Fault::Denied, Fault::AnotherDisc);
+        assert_eq!(why(&[denied.clone(), other.clone()]), Some(Fault::Denied));
+        assert_eq!(why(&[other.clone(), denied]), Some(Fault::Denied));
+        assert_eq!(why(&[other]), Some(Fault::AnotherDisc));
+        assert_eq!(why(&[]), Some(Fault::Gone));
+    }
 
     #[test]
     fn disc_is_claimed_by_one_at_a_time() {
