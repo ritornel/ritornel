@@ -97,8 +97,9 @@
 # paged read in the catalogue (90) and what is shown of a match in the domain
 # (36).
 # Asking a MusicBrainz server that the settings name, at a pace of its own, adds
-# 76, all in the server.
-max_shipped_loc = 234928
+# 144: 98 in MusicBrainz's crate, which holds the rules for its address and pace,
+# and 46 in the server. Following a redirect within a service adds 19.
+max_shipped_loc = 235015
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -309,8 +310,8 @@ shipped = true
 # Which releases have a disc, read from the disc lookup's reply, and
 # which identifiers it takes add 155 (642 -> 797).
 # The lookup by a table of contents, with its pages, adds 84. Another server's
-# address and pace add 6.
-max_loc = 902
+# address and pace, with what each may be, add 98 (883 -> 981).
+max_loc = 994
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -343,9 +344,9 @@ shipped = true
 # An artist's own name, and whether it stands for nobody in particular, add 2.
 # Resting after a refusal and sending the request again add 175 (648 -> 823).
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
-# The question by a table of contents adds 15. One way to build a client, for a
-# test or not, takes 6 away.
-max_loc = 885
+# The question by a table of contents adds 15. Following a redirect within a
+# service adds 19.
+max_loc = 910
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

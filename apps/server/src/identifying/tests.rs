@@ -14,8 +14,9 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::data_dir::DataDir;
+use crate::dispatch::corrections::services_over;
 use crate::dispatch::corrections::tests::{DISC, aiff, fitting_reply, scanned_with, write_disc_as};
-use crate::dispatch::{CoreServices, OpenedStores, both};
+use crate::dispatch::{CoreServices, OpenedStores, catalogue};
 use crate::jobs::Worker;
 use crate::session::{Session, SessionGrant};
 use crate::testing::Scratch;
@@ -44,7 +45,7 @@ fn policy(overrides: &str) -> Arc<Policy> {
 
 fn services(fake: &FakeMusicBrainz, overrides: &str) -> CoreServices {
     let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
-    let (catalogue, online) = both(musicbrainz, policy(overrides));
+    let (catalogue, online) = services_over(musicbrainz, policy(overrides));
     CoreServices {
         catalogue: Some(catalogue),
         online: Some(online),
@@ -1032,8 +1033,12 @@ async fn only_the_decisions_are_written() {
 async fn served(data: &Path, no_lookups: bool) -> crate::Server {
     let held = crate::HeldDir::take(data.to_owned()).unwrap();
     let env = crate::testing::env(&[]);
+    // As `serve` would, but for what this machine has.
     let flags = crate::config::Flags {
         no_lookups,
+        no_volumes: true,
+        no_media_session: true,
+        no_watch: true,
         ..Default::default()
     };
     let settings = crate::config::load(data, &flags, &env).unwrap();
@@ -1044,11 +1049,8 @@ async fn served(data: &Path, no_lookups: bool) -> crate::Server {
         Arc::new(OsEntropy),
         crate::Bounds::default(),
         crate::Run {
-            lookups: settings.lookups,
-            identification: settings.identification,
-            musicbrainz: settings.musicbrainz,
-            backup_dir: settings.backup_dir,
-            ..crate::Run::default()
+            keep_awake: false,
+            ..crate::serve::configured(&settings)
         },
     )
     .await
@@ -1204,11 +1206,75 @@ async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
         let asked = catalogue.ask(&question, Priority::Interactive);
         assert_eq!(
             asked.await.unwrap_err().to_string(),
-            "MusicBrainz is not asked by a test build",
+            "MusicBrainz is not asked by a test build (RITORNEL_TEST_LOOPBACK_ONLY)",
             "{file}"
         );
         server.stop().await.unwrap();
     }
+}
+
+/// MusicBrainz has merged the release that the files name into another, and
+/// sends whoever asks for it there.
+#[tokio::test]
+async fn album_tagged_with_a_merged_release_is_the_one_it_became() {
+    let mut rig = Rig::with(ATTACH, |music| {
+        write_tagged(music, "Album 1", &release_id(1))
+    });
+    let there = format!("/ws/2/release/{}?fmt=json", release_id(2));
+    let moved = [("Location", there.as_str())];
+    rig.fake.reply_page_with(&release_id(1), 0, 301, &moved, "");
+    let named = |id: u32, name: &str| json!({"id": release_id(id), "name": name});
+    let artist = json!([{"name": "Fern Depot", "artist": named(9, "Fern Depot")}]);
+    // As long as the files that `write_tagged` writes.
+    let tracks: Vec<Value> = (1..=3)
+        .map(|number| {
+            let recording = json!({"id": release_id(10 + number), "title": "A Song",
+                "relations": []});
+            json!({"title": "A Song", "length": (70 + 5 * number) * 1_000 / 75,
+                "recording": recording})
+        })
+        .collect();
+    let release = json!({
+        "id": release_id(2), "title": "Album 1", "disambiguation": "",
+        "artist-credit": artist, "relations": [],
+        "release-group": {"id": release_id(3), "title": "Album 1", "secondary-types": [],
+            "artist-credit": artist, "relations": []},
+        "media": [{"track-count": 3, "tracks": tracks}],
+    });
+    rig.fake.reply(&release_id(2), 200, &release.to_string());
+    rig.start();
+    rig.ended(1).await;
+    let decided = rig.only();
+    assert_eq!(decided.outcome, DecisionOutcome::Attached, "{decided:?}");
+    assert_eq!(edition(&decided), release_id(2));
+    assert_eq!(rig.asked().len(), 2);
+    // It stands when the library is read again.
+    rig.restart(false).await;
+    rig.rescan().await;
+    assert_eq!(edition(&rig.only()), release_id(2));
+    rig.stop().await;
+}
+
+/// On the real clock, since the requests are on the network. Two clients would
+/// send both at once.
+#[tokio::test]
+async fn listener_and_background_keep_one_pace() {
+    let rig = Rig::new("");
+    let evidence = rig.read().releases.remove(0).1;
+    let url = rig.fake.base_url();
+    let server = crate::MusicBrainzServer::new(Some(&url), Some(1_000)).unwrap();
+    let (catalogue, online) = catalogue(&server, policy("")).unwrap();
+    let question = catalogue.disc(DISC);
+    let mut unanswered = 0;
+    let began = Instant::now();
+    let (listener, background) = tokio::join!(
+        catalogue.ask(&question, Priority::Interactive),
+        online.identify(&evidence, &mut unanswered),
+    );
+    listener.unwrap();
+    background.unwrap().unwrap();
+    assert_eq!(rig.asked().len(), 2);
+    assert!(began.elapsed() >= Duration::from_secs(1));
 }
 
 /// Each release's album, edition, step and outcome are the same by the

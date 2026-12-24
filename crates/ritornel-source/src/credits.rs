@@ -290,7 +290,7 @@ pub struct CreditDescription {
 /// A service that knows who made a release.
 pub trait CreditSource: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to.
-    fn description(&self) -> &'static Description;
+    fn description(&self) -> &Description;
 
     /// What its credits are, and what else it tells.
     fn credit_description(&self) -> &'static CreditDescription;

@@ -183,7 +183,7 @@ enabled = false
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
 - **With lookups off** no request is sent and no job is started, and decisions are still checked. A job that an earlier run left ends as cancelled.
 - **It is not `curation.lookups`,** which allows the disc lookups that a listener asks for, and is off until a call turns it on ([`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
-- **No test asks MusicBrainz.** The client of a server built with the test hooks refuses to send anything beyond loopback, whatever address it was given (the `fake` feature of `ritornel-source`). Such a server also has lookups off unless its `config.toml` names a MusicBrainz server, which in a test is a loopback fake. What starts a server in the tests, the scripts and the desktop app's tests passes the switch as well.
+- **No test asks MusicBrainz.** The client of a server built with the test hooks refuses a request whose host is not a loopback address, whatever server it was given, `localhost` included (the `fake` feature of `ritornel-source`). Such a server also has lookups off unless its `config.toml` names a MusicBrainz server, which in a test is a loopback fake. What starts a server in the tests, the scripts and the desktop app's tests passes the switch as well.
 
 ## The MusicBrainz server
 
@@ -195,10 +195,10 @@ url = "http://mirror.example/ws/2"
 pace_ms = 0
 ```
 
-- **It is for every request:** the background job, the disc lookups that a listener asks for, and the `identify` command. A process makes one client (`dispatch::both`), so there is one limiter and one pace for all that it asks.
-- **`pace_ms` is the least time between the starts of two requests,** 1,100 when it is absent, whichever server is asked. For musicbrainz.org and any host under it, less than 1,000 stops the start, and so does an address with plain `http`. Any other host may be asked as fast as the setting says. Nothing else changes with the address: one request at a time, and the same retries and rests ([`docs/internals/plugins.md`](plugins.md), "The shared client").
+- **It is for every request:** the background job, the disc lookups that a listener asks for, and the `identify` command. A process makes one client, and the services that ask through it in one place (`services_over`), so there is one limiter and one pace for all of them.
+- **`pace_ms` is the least time between the starts of two requests,** 1,100 when it is absent, whichever server is asked. For musicbrainz.org and any host under it, less than 1,000 stops the start, and so does an address with plain `http`. Any other host may be asked as fast as the setting says. The public service is recognised by its name alone: reaching it by an alias or a bare IP address passes for another server, and keeping to its limit is then the operator's responsibility. `ritornel_musicbrainz::Server` holds these rules, and a client can be made from nothing else. Nothing else changes with the address: one request at a time, and the same retries and rests ([`docs/internals/plugins.md`](plugins.md), "The shared client").
 - **A server elsewhere may use plain HTTP,** since a mirror on a home network usually has no certificate. Anyone on the network between can then read and change what is sent and answered.
-- **An address that cannot be asked stops the start** (`ConfigError::MusicBrainzUrl`), and never falls back to musicbrainz.org. It is an `http` or `https` URL with a host, and with no user name, password, query or fragment.
+- **An address that cannot be asked stops the start** (`ConfigError::MusicBrainz`), and never falls back to musicbrainz.org. It is an `http` or `https` URL with a host, and with no space, user name, password, query or fragment. One that a parser would have to correct is refused, since the correction can name another host. A build without MusicBrainz checks neither setting but for its type.
 - **What is stored does not say which server answered.** A mirror's replies and the decisions made from them count as MusicBrainz's, and changing the address asks nothing again.
 
 ## The `identify` command

@@ -14,7 +14,6 @@ use std::ffi::OsString;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ritornel_contract::MAX_CLIENT_TEXT;
 use ritornel_engine::identification::{Policy, PolicyError};
@@ -273,21 +272,21 @@ impl Identification {
     }
 }
 
-/// The host of the public MusicBrainz service.
-const MUSICBRAINZ: &str = "musicbrainz.org";
-
-/// The least pace that service is asked at: it takes one request a second.
-const MUSICBRAINZ_PACE_MS: u32 = 1_000;
-
 /// The MusicBrainz server that a hub asks, and how fast: `[musicbrainz]` in
 /// `config.toml`, and nowhere else.
+#[cfg(feature = "musicbrainz")]
+pub use ritornel_musicbrainz::Server as MusicBrainzServer;
+
+/// Placeholder in a build without MusicBrainz, which asks no server.
+#[cfg(not(feature = "musicbrainz"))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MusicBrainzServer {
-    /// Its web service, ending in `/`. With none it is musicbrainz.org's.
-    pub url: Option<url::Url>,
-    /// The least time between the starts of two requests. With none it is
-    /// 1.1 seconds.
-    pub pace: Option<Duration>,
+pub struct MusicBrainzServer {}
+
+#[cfg(not(feature = "musicbrainz"))]
+impl MusicBrainzServer {
+    fn new(_: Option<&str>, _: Option<u32>) -> Result<Self, &'static str> {
+        Ok(Self {})
+    }
 }
 
 /// The settings a run uses, each already resolved.
@@ -406,54 +405,32 @@ struct IdentificationFile {
     policy: toml::Table,
 }
 
+/// Each value is of any type here, so that one of a wrong type is refused by
+/// its name.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MusicBrainzFile {
-    url: Option<String>,
-    pace_ms: Option<u32>,
+    url: Option<toml::Value>,
+    pace_ms: Option<toml::Value>,
 }
 
 impl MusicBrainzFile {
-    fn server(self) -> Result<MusicBrainzServer, ConfigError> {
-        let url = self.url.as_deref().map(web_service).transpose()?;
-        let host = url.as_ref().and_then(url::Url::host_str);
-        let host = host.map_or(MUSICBRAINZ, |host| host.trim_end_matches('.'));
-        let public = host
-            .strip_suffix(MUSICBRAINZ)
-            .is_some_and(|under| under.is_empty() || under.ends_with('.'));
-        if public && url.as_ref().is_some_and(|url| url.scheme() != "https") {
-            return Err(ConfigError::MusicBrainzPlain);
-        }
-        if public && self.pace_ms.is_some_and(|pace| pace < MUSICBRAINZ_PACE_MS) {
-            return Err(ConfigError::MusicBrainzPace);
-        }
-        let pace = self.pace_ms.map(|pace| Duration::from_millis(pace.into()));
-        Ok(MusicBrainzServer { url, pace })
+    fn server(&self) -> Result<MusicBrainzServer, ConfigError> {
+        let refused = |why: String| ConfigError::MusicBrainz(why);
+        let url = self.url.as_ref().map(|url| {
+            let text = url.as_str();
+            text.ok_or_else(|| refused("url must be text".to_owned()))
+        });
+        let pace_ms = self.pace_ms.as_ref().map(|pace_ms| {
+            let whole = pace_ms.as_integer().and_then(|n| u32::try_from(n).ok());
+            whole.ok_or_else(|| {
+                let most = u32::MAX;
+                refused(format!("pace_ms must be a whole number from 0 to {most}"))
+            })
+        });
+        MusicBrainzServer::new(url.transpose()?, pace_ms.transpose()?)
+            .map_err(|error| refused(error.to_string()))
     }
-}
-
-/// The address of a web service, ending in `/` so that a request goes below
-/// it. Requests add their own path and query to it.
-fn web_service(text: &str) -> Result<url::Url, ConfigError> {
-    let invalid = || ConfigError::MusicBrainzUrl;
-    // A URL without a host, such as `http:///ws/2`, would parse with the
-    // first part of its path as one.
-    let (_, rest) = text.split_once("://").ok_or_else(invalid)?;
-    let mut url = url::Url::parse(text).map_err(|_| invalid())?;
-    if rest.starts_with(['/', '\\'])
-        || !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid());
-    }
-    if !url.path().ends_with('/') {
-        url.set_path(&format!("{}/", url.path()));
-    }
-    Ok(url)
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,12 +532,9 @@ pub enum ConfigError {
     VolumeCurve(Origin),
     /// The identification policy cannot be used.
     Policy(PolicyError),
-    /// The MusicBrainz server's address is not one that can be asked.
-    MusicBrainzUrl,
-    /// It is the public service over plain HTTP.
-    MusicBrainzPlain,
-    /// The pace is faster than the public service takes.
-    MusicBrainzPace,
+    /// The MusicBrainz server cannot be asked, or not as fast. This says why,
+    /// from the name of the setting at fault.
+    MusicBrainz(String),
     /// A switch's environment variable, named here, is not `1`, `true`,
     /// `0` or `false`.
     Switch(&'static str),
@@ -616,19 +590,7 @@ impl fmt::Display for ConfigError {
             Self::Policy(error) => {
                 write!(f, "identification.policy in config.toml: {error}")
             }
-            Self::MusicBrainzUrl => f.write_str(
-                "musicbrainz.url in config.toml must be an http or https address with a host and \
-                 no user name, password, query or fragment, such as http://mirror.example/ws/2",
-            ),
-            Self::MusicBrainzPlain => write!(
-                f,
-                "musicbrainz.url in config.toml must be https for {MUSICBRAINZ}"
-            ),
-            Self::MusicBrainzPace => write!(
-                f,
-                "musicbrainz.pace_ms in config.toml must be {MUSICBRAINZ_PACE_MS} or more for \
-                 {MUSICBRAINZ}"
-            ),
+            Self::MusicBrainz(why) => write!(f, "config.toml: musicbrainz.{why}"),
             Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
             Self::Renamed(old, new) => write!(f, "{old} is no longer read: set {new} instead"),
         }
@@ -649,9 +611,7 @@ impl std::error::Error for ConfigError {
             | Self::Name(_)
             | Self::CacheBudget(_)
             | Self::VolumeCurve(_)
-            | Self::MusicBrainzUrl
-            | Self::MusicBrainzPlain
-            | Self::MusicBrainzPace
+            | Self::MusicBrainz(_)
             | Self::Switch(_)
             | Self::Renamed(..) => None,
         }
@@ -1670,97 +1630,53 @@ mod tests {
         resolved.map(|settings| settings.musicbrainz)
     }
 
+    #[cfg(feature = "musicbrainz")]
     #[test]
     fn musicbrainz_server_is_read_from_the_file() {
         assert_eq!(musicbrainz("").unwrap(), MusicBrainzServer::default());
-        let mirror = "url = \"http://mirror.example:5000/ws/2\"\npace_ms = 0";
         assert_eq!(
-            musicbrainz(mirror).unwrap(),
-            MusicBrainzServer {
-                url: Some("http://mirror.example:5000/ws/2/".parse().unwrap()),
-                pace: Some(Duration::ZERO),
-            }
+            musicbrainz("url = \"http://mirror.example/ws/2\"\npace_ms = 0").unwrap(),
+            MusicBrainzServer::new(Some("http://mirror.example/ws/2"), Some(0)).unwrap()
         );
-        // The slash at its end makes no difference.
+        for (file, why) in [
+            (
+                "url = \"http:/ws/2/http://test\"",
+                "url must be an http or https address, such as http://mirror.example/ws/2, with \
+                 no space, user name, password, query or fragment",
+            ),
+            (
+                "url = \"http://musicbrainz.org/ws/2\"",
+                "url must be https for musicbrainz.org",
+            ),
+            (
+                "pace_ms = 999",
+                "pace_ms must be 1000 or more for musicbrainz.org",
+            ),
+        ] {
+            assert_eq!(
+                musicbrainz(file).unwrap_err().to_string(),
+                format!("config.toml: musicbrainz.{why}")
+            );
+        }
+    }
+
+    #[test]
+    fn musicbrainz_value_of_a_wrong_type_is_refused_by_name() {
         assert_eq!(
-            musicbrainz("url = \"https://mirror.example/ws/2/\"").unwrap(),
-            musicbrainz("url = \"https://mirror.example/ws/2\"").unwrap()
+            musicbrainz("url = 5").unwrap_err().to_string(),
+            "config.toml: musicbrainz.url must be text"
         );
+        for pace in ["-1", "1.5", "\"0\"", "4294967296"] {
+            assert_eq!(
+                musicbrainz(&format!("pace_ms = {pace}"))
+                    .unwrap_err()
+                    .to_string(),
+                "config.toml: musicbrainz.pace_ms must be a whole number from 0 to 4294967295",
+                "{pace}"
+            );
+        }
         let unknown = musicbrainz("pace = 0").unwrap_err().to_string();
         assert!(unknown.contains("unknown field `pace`"), "{unknown}");
-    }
-
-    #[test]
-    fn public_musicbrainz_is_asked_no_faster_than_it_takes() {
-        let paced = |url: &str, pace: u32| {
-            let url = (!url.is_empty()).then(|| format!("url = \"{url}\"\n"));
-            musicbrainz(&format!("{}pace_ms = {pace}", url.unwrap_or_default()))
-        };
-        for public in [
-            "",
-            "https://musicbrainz.org/ws/2",
-            "https://MusicBrainz.org./ws/2",
-            "https://beta.musicbrainz.org/ws/2",
-        ] {
-            for pace in [0, 999] {
-                assert_eq!(
-                    paced(public, pace).unwrap_err().to_string(),
-                    "musicbrainz.pace_ms in config.toml must be 1000 or more for musicbrainz.org",
-                    "{public}"
-                );
-            }
-            let taken = paced(public, 1_000).unwrap();
-            assert_eq!(taken.pace, Some(Duration::from_secs(1)), "{public}");
-        }
-        for other in [
-            "http://mirror.example/ws/2",
-            "https://notmusicbrainz.org/ws/2",
-            "https://musicbrainz.org.mirror.example/ws/2",
-            "http://[::1]:5000/ws/2",
-        ] {
-            let taken = paced(other, 0).unwrap();
-            assert_eq!(taken.pace, Some(Duration::ZERO), "{other}");
-        }
-    }
-
-    #[test]
-    fn public_musicbrainz_is_asked_over_https() {
-        for public in ["http://musicbrainz.org/ws/2", "http://beta.musicbrainz.org"] {
-            assert_eq!(
-                musicbrainz(&format!("url = \"{public}\""))
-                    .unwrap_err()
-                    .to_string(),
-                "musicbrainz.url in config.toml must be https for musicbrainz.org"
-            );
-        }
-    }
-
-    #[test]
-    fn musicbrainz_address_that_cannot_be_asked_is_refused() {
-        for bad in [
-            "",
-            "mirror.example/ws/2",
-            "mirror.example:5000/ws/2",
-            "http://",
-            "http:///ws/2",
-            "http:mirror.example/ws/2",
-            "http://mirror.example:port/ws/2",
-            "ftp://mirror.example/ws/2",
-            "file:///ws/2",
-            "http://name:password@mirror.example/ws/2",
-            "http://name@mirror.example/ws/2",
-            "http://mirror.example/ws/2?fmt=json",
-            "http://mirror.example/ws/2#top",
-        ] {
-            assert_eq!(
-                musicbrainz(&format!("url = \"{bad}\""))
-                    .unwrap_err()
-                    .to_string(),
-                "musicbrainz.url in config.toml must be an http or https address with a host and \
-                 no user name, password, query or fragment, such as http://mirror.example/ws/2",
-                "{bad}"
-            );
-        }
     }
 
     #[test]

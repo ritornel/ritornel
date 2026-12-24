@@ -270,7 +270,7 @@ pub struct Reply {
 /// read again without the plugin or the network.
 pub trait Catalogue: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to.
-    fn description(&self) -> &'static Description;
+    fn description(&self) -> &Description;
     /// The question about a CD with this disc ID, as this catalogue asks it.
     fn disc(&self, disc_id: &str) -> Question;
     /// Asks a question and returns the reply, once the catalogue's limits

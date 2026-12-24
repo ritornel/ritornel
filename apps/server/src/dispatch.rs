@@ -107,8 +107,6 @@ pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
 pub(crate) use corrections::catalogue;
-#[cfg(feature = "musicbrainz")]
-pub(crate) use corrections::{both, musicbrainz};
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
 pub(crate) use external::Slot;

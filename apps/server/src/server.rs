@@ -371,7 +371,7 @@ impl Server {
         // A build with the test hooks identifies albums only where a test
         // names a server. Its client sends nothing beyond loopback.
         #[cfg(any(test, feature = "test-hooks"))]
-        let enabled = run.lookups.enabled && run.musicbrainz.url.is_some();
+        let enabled = run.lookups.enabled && run.musicbrainz != crate::MusicBrainzServer::default();
         #[cfg(not(any(test, feature = "test-hooks")))]
         let enabled = run.lookups.enabled;
         let policy = Arc::new(run.identification.policy()?);

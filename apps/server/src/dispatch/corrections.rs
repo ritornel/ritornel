@@ -50,8 +50,8 @@ pub(crate) fn catalogue(
     server: &MusicBrainzServer,
     policy: Arc<Policy>,
 ) -> Option<(Arc<dyn Catalogue>, Online)> {
-    match musicbrainz(server) {
-        Ok(musicbrainz) => Some(both(musicbrainz, policy)),
+    match MusicBrainz::new(server) {
+        Ok(musicbrainz) => Some(services_over(musicbrainz, policy)),
         Err(error) => {
             tracing::warn!(%error, "MusicBrainz cannot be asked");
             None
@@ -59,18 +59,14 @@ pub(crate) fn catalogue(
     }
 }
 
-/// The client of the MusicBrainz server that the settings name.
+/// The two services that ask through this client: the catalogue for what a
+/// listener looks up, and what identifies albums. This is the one place that
+/// makes them, so that its pace and its rests hold for all that is asked.
 #[cfg(feature = "musicbrainz")]
-pub(crate) fn musicbrainz(
-    server: &MusicBrainzServer,
-) -> Result<MusicBrainz, ritornel_source::Error> {
-    MusicBrainz::new(server.url.as_ref().map(url::Url::as_str), server.pace)
-}
-
-/// One client for both, so that its pace and its rests hold for all that is
-/// asked of its server.
-#[cfg(feature = "musicbrainz")]
-pub(crate) fn both(musicbrainz: MusicBrainz, policy: Arc<Policy>) -> (Arc<dyn Catalogue>, Online) {
+pub(crate) fn services_over(
+    musicbrainz: MusicBrainz,
+    policy: Arc<Policy>,
+) -> (Arc<dyn Catalogue>, Online) {
     let musicbrainz = Arc::new(musicbrainz);
     let online = Online::new(musicbrainz.clone(), musicbrainz.clone(), policy);
     (musicbrainz, online)
@@ -975,12 +971,7 @@ pub(crate) mod tests {
     /// The MusicBrainz that a server asks whose `config.toml` names `url`.
     #[cfg(feature = "musicbrainz")]
     fn musicbrainz(url: &str) -> Option<Arc<dyn Catalogue>> {
-        by_file(&format!("[musicbrainz]\nurl = \"{url}\"\npace_ms = 0\n"))
-    }
-
-    /// The MusicBrainz that a server asks with this `config.toml`.
-    #[cfg(feature = "musicbrainz")]
-    fn by_file(file: &str) -> Option<Arc<dyn Catalogue>> {
+        let file = format!("[musicbrainz]\nurl = \"{url}\"\npace_ms = 0\n");
         let scratch = Scratch::new();
         std::fs::write(scratch.path().join("config.toml"), file).unwrap();
         let env = crate::testing::env(&[]);
@@ -1436,24 +1427,6 @@ pub(crate) mod tests {
         assert_eq!(seen.len(), 1);
         assert!(seen[0].path.starts_with(&format!("/ws/2/discid/{DISC}?")));
         assert_eq!(seen[0].user_agent, USER_AGENT);
-    }
-
-    #[cfg(feature = "musicbrainz")]
-    #[test]
-    fn musicbrainz_is_asked_where_and_as_fast_as_the_file_says() {
-        let mirror = "url = \"http://mirror.example/ws/2\"\npace_ms = 7";
-        for (file, url, pace) in [
-            ("", "https://musicbrainz.org/ws/2/", "1.1s"),
-            (mirror, "http://mirror.example/ws/2/", "7ms"),
-        ] {
-            let asked = by_file(&format!("[musicbrainz]\n{file}")).unwrap();
-            let asked = format!("{asked:?}");
-            assert!(asked.contains(&format!("base_url: \"{url}\"")), "{asked}");
-            assert!(
-                asked.contains(&format!("pace: {pace}, concurrency: 1,")),
-                "{asked}"
-            );
-        }
     }
 
     #[cfg(feature = "musicbrainz")]

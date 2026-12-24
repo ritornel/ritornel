@@ -40,11 +40,12 @@ use std::sync::Arc;
 use clap::Args;
 use ritornel_contract::ReleaseId;
 use ritornel_engine::identification::{Failed, Identifier, Releases, StoredDecision};
+use ritornel_musicbrainz::MusicBrainz;
 use serde::Serialize;
 
 use crate::config::{self, Flags};
 use crate::data_dir::{self, HeldDir};
-use crate::dispatch::{both, musicbrainz};
+use crate::dispatch::corrections::services_over;
 use crate::{Env, Error};
 
 /// The arguments of `ritornel-server identify`. The data directory has no
@@ -76,8 +77,8 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
     if !settings.lookups.musicbrainz {
         return Err(other(&"MusicBrainz is off in config.toml"));
     }
-    let musicbrainz = musicbrainz(&settings.musicbrainz).map_err(|error| other(&error))?;
-    let (_, online) = both(musicbrainz, policy);
+    let musicbrainz = MusicBrainz::new(&settings.musicbrainz).map_err(|error| other(&error))?;
+    let (_, online) = services_over(musicbrainz, policy);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

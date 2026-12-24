@@ -31,6 +31,7 @@ mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod release;
+mod server;
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -42,9 +43,7 @@ use serde_json::Value;
 
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, read_release};
-
-/// Where MusicBrainz's own web service is.
-const BASE_URL: &str = "https://musicbrainz.org/ws/2/";
+pub use crate::server::{Server, ServerError};
 
 /// What a disc lookup asks to be included: each release's credits, its
 /// album, and its tracks' recordings.
@@ -85,33 +84,38 @@ const MAX_PAGES: usize = 100;
 #[derive(Debug)]
 pub struct MusicBrainz {
     client: Client,
+    /// With the pace in force.
+    description: Description,
 }
 
 impl MusicBrainz {
-    /// Builds the client. Nothing is sent. `url` is the web service of a
-    /// server that holds a copy of MusicBrainz, ending in `/`, and `pace` the
-    /// least time between the starts of two requests. Without them it asks
-    /// musicbrainz.org, at the pace that it takes.
-    pub fn new(url: Option<&str>, pace: Option<Duration>) -> Result<Self, Error> {
+    /// The client of this server. Nothing is sent.
+    pub fn new(server: &Server) -> Result<Self, Error> {
         let description = Description {
-            pace: pace.unwrap_or(DESCRIPTION.pace),
+            pace: server.pace(),
             ..DESCRIPTION
         };
-        let client = Client::new(&description, url.unwrap_or(BASE_URL), None)?;
-        Ok(Self { client })
+        let client = Client::new(&description, server.url(), None)?;
+        Ok(Self {
+            client,
+            description,
+        })
     }
 
     /// The client of a fake at a loopback address, with no pause but one it
     /// asks for. Any other address is refused.
     #[cfg(any(test, feature = "fake"))]
     pub fn on_loopback(url: &str) -> Result<Self, Error> {
-        let unpaced = Description {
+        let description = Description {
             pace: Duration::ZERO,
             backoff: &[],
             ..DESCRIPTION
         };
-        let client = Client::on_loopback(&unpaced, url, None)?;
-        Ok(Self { client })
+        let client = Client::on_loopback(&description, url, None)?;
+        Ok(Self {
+            client,
+            description,
+        })
     }
 }
 
@@ -140,8 +144,8 @@ fn is_disc_id(text: &str) -> bool {
 }
 
 impl Catalogue for MusicBrainz {
-    fn description(&self) -> &'static Description {
-        &DESCRIPTION
+    fn description(&self) -> &Description {
+        &self.description
     }
 
     fn disc(&self, disc_id: &str) -> Question {
@@ -472,11 +476,44 @@ mod tests {
         tokio::spawn(async move { lookup(&musicbrainz).await })
     }
 
+    /// The client of a server that the settings name.
+    fn mirror(fake: &FakeMusicBrainz, pace_ms: Option<u32>) -> MusicBrainz {
+        let server = Server::new(Some(&fake.base_url()), pace_ms);
+        MusicBrainz::new(&server.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pace_in_force_is_the_one_declared() {
+        let fake = FakeMusicBrainz::start();
+        for (pace_ms, pace) in [(None, 1_100), (Some(7), 7), (Some(0), 0)] {
+            let musicbrainz = mirror(&fake, pace_ms);
+            for declared in [
+                Catalogue::description(&musicbrainz),
+                ritornel_source::CreditSource::description(&musicbrainz),
+                ritornel_source::DiscSource::description(&musicbrainz),
+            ] {
+                assert_eq!(declared.pace, Duration::from_millis(pace));
+            }
+        }
+    }
+
+    /// On the real clock: the request that is refused is on the network, and
+    /// a paused clock would not wait for it.
+    #[tokio::test]
+    async fn another_server_that_refuses_is_left_alone_too() {
+        let fake = FakeMusicBrainz::start();
+        fake.refuse_once(DISC, 0, 503, &[]);
+        let musicbrainz = mirror(&fake, Some(0));
+        let began = Instant::now();
+        lookup(&musicbrainz).await.unwrap();
+        assert!(began.elapsed() >= Duration::from_secs(2));
+        assert_eq!(fake.seen().len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn another_server_is_asked_as_fast_as_it_allows() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url()), Some(Duration::ZERO));
-        let musicbrainz = Arc::new(musicbrainz.unwrap());
+        let musicbrainz = Arc::new(mirror(&fake, Some(0)));
         let began = Instant::now();
         for _ in 0..3 {
             ended(asks(&musicbrainz)).await;
@@ -488,7 +525,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn default_pace_is_kept_at_another_server() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = Arc::new(MusicBrainz::new(Some(&fake.base_url()), None).unwrap());
+        let musicbrainz = Arc::new(mirror(&fake, None));
         let began = Instant::now();
         ended(asks(&musicbrainz)).await;
         let next = asks(&musicbrainz);

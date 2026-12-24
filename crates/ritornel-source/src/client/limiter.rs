@@ -728,6 +728,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn redirect_is_followed_on_a_turn_of_its_own() {
+        let service = Service::start();
+        let there = path(FERN, 1);
+        let moved = [("Location", there.as_str())];
+        service.fake.reply(path(MOSS, 1), 301, &moved, "");
+        for _ in 0..4 {
+            service.refuse(FERN, 503, &[("Retry-After", "7")]);
+        }
+        let asking = service.ask(MOSS, Background);
+        service.sees(1, MOSS, 1).await;
+        service.starts(2, FERN, 1, secs(1)).await;
+        // It may be sent five times, as any request may.
+        for (nth, at) in [(3, 8), (4, 15), (5, 22), (6, 29)] {
+            service.starts(nth, FERN, 1, secs(at)).await;
+        }
+        assert_eq!(ended(asking).await, Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn refused_later_page_keeps_the_ones_before_it() {
         let service = Service::start();
         service.reply(FERN, 1, 200, MORE);

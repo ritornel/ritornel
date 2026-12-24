@@ -11,10 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flate2::read::MultiGzDecoder;
 use reqwest::header::{
     ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, DATE, HeaderMap,
-    HeaderName, HeaderValue, RETRY_AFTER,
+    HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
+use url::Url;
 
 use self::limiter::{Limiter, Place, Turn};
 use crate::{Description, Error, Priority, Reply};
@@ -36,6 +37,9 @@ const BUSY_ATTEMPTS: usize = 5;
 /// How often it is when the service fails or does not answer in time.
 const FAILED_ATTEMPTS: usize = 2;
 
+/// How many redirects one request follows.
+const MOST_HOPS: usize = 2;
+
 /// How long a listener's request waits at most before it is sent.
 const LISTENER_WAITS: Duration = Duration::from_secs(20);
 
@@ -45,6 +49,12 @@ const JITTER: Duration = Duration::from_millis(500);
 /// What a service calls the number of requests it takes before its limit is
 /// reached: MusicBrainz and Discogs.
 const REMAINING: [&str; 2] = ["x-ratelimit-remaining", "x-discogs-ratelimit-remaining"];
+
+/// What becomes of a request to any host but this machine in a build for
+/// tests. `scripts/check-shipped-server.py` looks for the start of its name,
+/// so that no server ships with it.
+#[cfg(any(test, feature = "fake"))]
+const REFUSED_BY_TESTS: &str = "is not asked by a test build (RITORNEL_TEST_LOOPBACK_ONLY)";
 
 /// Why a request has no reply.
 enum Failure {
@@ -58,6 +68,8 @@ enum Failure {
         /// How long the service asks to be left alone first, if it says.
         advice: Option<Duration>,
     },
+    /// What it asks for is at this address of the same service.
+    Moved(Url),
 }
 
 /// An async HTTP client of one web service, driven on the caller's Tokio
@@ -67,14 +79,16 @@ pub struct Client {
     /// The service's name, for errors.
     name: &'static str,
     http: reqwest::Client,
-    base_url: String,
+    /// Ends in `/`.
+    base_url: Url,
     limiter: Limiter,
     stopped: watch::Sender<bool>,
 }
 
 impl Client {
     /// The client of the service described, within its limits. Nothing is
-    /// sent. `base_url` ends in `/`, and every request goes below it.
+    /// sent. Every request goes below `base_url`, whether or not that ends in
+    /// `/`.
     /// `authorization` is the header of that name, for a service that needs
     /// one.
     pub fn new(
@@ -82,7 +96,7 @@ impl Client {
         base_url: &str,
         authorization: Option<&str>,
     ) -> Result<Self, Error> {
-        Self::build(description, base_url.to_owned(), authorization, JITTER)
+        Self::build(description, base_url, authorization, JITTER)
     }
 
     /// The same for a test, which has a fake service at a loopback address.
@@ -92,12 +106,17 @@ impl Client {
         url: &str,
         authorization: Option<&str>,
     ) -> Result<Self, Error> {
-        Self::build(description, loopback(url)?, authorization, Duration::ZERO)
+        if !Url::parse(url).is_ok_and(|url| on_loopback(&url)) {
+            return Err(Error::source(
+                "a test address must be plain HTTP on loopback",
+            ));
+        }
+        Self::build(description, url, authorization, Duration::ZERO)
     }
 
     fn build(
         description: &Description,
-        base_url: String,
+        base_url: &str,
         authorization: Option<&str>,
         jitter: Duration,
     ) -> Result<Self, Error> {
@@ -108,6 +127,13 @@ impl Client {
             backoff,
             ..
         } = *description;
+        let mut base_url = Url::parse(base_url)
+            .ok()
+            .filter(Url::has_host)
+            .ok_or_else(|| Error::source(format!("{name}'s address cannot be asked")))?;
+        if !base_url.path().ends_with('/') {
+            base_url.set_path(&format!("{}/", base_url.path()));
+        }
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
@@ -119,12 +145,11 @@ impl Client {
         }
         let mut http = reqwest::Client::builder();
         // A loopback address takes no proxy.
-        if loopback(&base_url).is_ok() {
+        if on_loopback(&base_url) {
             http = http.no_proxy();
         }
-        // One request is one request: no redirect is followed, so nothing
-        // goes to another host, and nothing is sent again behind the
-        // limiter's back.
+        // One request is one request: no redirect is followed and nothing is
+        // sent again behind the limiter's back.
         let http = http
             .user_agent(USER_AGENT)
             .default_headers(headers)
@@ -156,6 +181,14 @@ impl Client {
         self.stopped.send_replace(true);
     }
 
+    /// The address of a request: `path` below the service's own address, and
+    /// nowhere else.
+    fn below(&self, path: &str) -> Result<Url, Error> {
+        let url = self.base_url.join(path).ok();
+        url.filter(|url| url.as_str().starts_with(self.base_url.as_str()))
+            .ok_or_else(|| self.failed("has no such address"))
+    }
+
     fn failed(&self, what: &str) -> Error {
         Error::source(format!("{} {what}", self.name))
     }
@@ -173,18 +206,27 @@ impl Client {
             Priority::Interactive => Some(Instant::now() + LISTENER_WAITS),
             Priority::Background => None,
         };
+        let mut url = self.below(path)?;
         let mut why = format!("{} is busy: ask again later", self.name);
-        let mut sent = 0;
+        let (mut sent, mut hops) = (0, 0);
         while let Some(turn) = place.turn(latest).await {
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
             // every later request back before the turn is given up.
-            match self.fetch(&turn, path, max_bytes).await {
+            match self.fetch(&turn, &url, max_bytes).await {
                 Ok(reply) => {
                     turn.answered();
                     return Ok(reply);
                 }
                 Err(Failure::Final(error)) => return Err(error),
+                // Another request, which has all its attempts to come.
+                Err(Failure::Moved(to)) => {
+                    turn.answered();
+                    if hops == MOST_HOPS {
+                        return Err(self.failed("redirected too often"));
+                    }
+                    (url, hops, sent) = (to, hops + 1, 0);
+                }
                 Err(Failure::Retryable {
                     message,
                     attempts,
@@ -206,16 +248,9 @@ impl Client {
     async fn fetch(
         &self,
         turn: &Turn<'_, '_>,
-        path: &str,
+        url: &Url,
         max_bytes: usize,
     ) -> Result<Reply, Failure> {
-        // A build for tests sends nothing beyond this machine, whatever
-        // address it was given.
-        #[cfg(any(test, feature = "fake"))]
-        if loopback(&self.base_url).is_err() {
-            return Err(Failure::Final(self.failed("is not asked by a test build")));
-        }
-        let url = format!("{}{path}", self.base_url);
         let no_reply = |error: &reqwest::Error, otherwise: &str| {
             if !error.is_timeout() {
                 return Failure::Final(self.failed(otherwise));
@@ -226,7 +261,13 @@ impl Client {
                 advice: None,
             }
         };
-        let sent = self.http.get(url).send().await;
+        // A build for tests sends nothing beyond this machine, whatever
+        // address it was given.
+        #[cfg(any(test, feature = "fake"))]
+        if !on_loopback(url) {
+            return Err(Failure::Final(self.failed(REFUSED_BY_TESTS)));
+        }
+        let sent = self.http.get(url.clone()).send().await;
         let mut response = sent.map_err(|error| no_reply(&error, "could not be reached"))?;
         let status = response.status().as_u16();
         let headers = response.headers();
@@ -234,6 +275,11 @@ impl Client {
         // Before the body is read: that may fail, or never end.
         if none_remain(headers) {
             turn.spent(advice);
+        }
+        if matches!(status, 301 | 302 | 307 | 308)
+            && let Some(to) = moved(url, headers)
+        {
+            return Err(Failure::Moved(to));
         }
         match status {
             200 | 404 => {}
@@ -316,8 +362,9 @@ impl Lookup<'_> {
     /// as long as it asks, or longer each time if it does not say, and never
     /// for more than five minutes. The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
-    /// reply in time) is sent twice, after a rest of the same kind. Anything
-    /// else is a failure at once. A listener's request never starts later
+    /// reply in time) is sent twice, after a rest of the same kind. A redirect
+    /// within the service is followed, twice at most, by a request like any
+    /// other. Anything else is a failure at once. A listener's request never starts later
     /// than 20 seconds after it was asked for, whatever it waited for.
     pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
         let Self { client, place } = self;
@@ -332,29 +379,25 @@ impl Lookup<'_> {
     }
 }
 
-/// A test's address, if it is plain HTTP to a loopback host with no
-/// credentials in it, ending in `/`.
-fn loopback(url: &str) -> Result<String, Error> {
-    let refused = || Error::source("a test address must be plain HTTP on loopback");
-    let parsed = reqwest::Url::parse(url).map_err(|_| refused())?;
-    let on_loopback = match parsed.host() {
+/// Whether an address is plain HTTP to this machine, with no credentials in
+/// it. The host has to be a loopback address itself: what a name stands for,
+/// `localhost` too, is up to whoever resolves it.
+fn on_loopback(url: &Url) -> bool {
+    let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(name)) => name == "localhost",
-        None => false,
+        Some(url::Host::Domain(_)) | None => false,
     };
-    if parsed.scheme() != "http"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || !on_loopback
-    {
-        return Err(refused());
-    }
-    let mut url = parsed.to_string();
-    if !url.ends_with('/') {
-        url.push('/');
-    }
-    Ok(url)
+    loopback && url.scheme() == "http" && url.username().is_empty() && url.password().is_none()
+}
+
+/// Where a redirect leads, if that is the same service: the same scheme, host
+/// and port. It has no business anywhere else, where neither the pace nor the
+/// credential is for.
+fn moved(from: &Url, headers: &HeaderMap) -> Option<Url> {
+    let to = from.join(headers.get(LOCATION)?.to_str().ok()?).ok()?;
+    let plain = to.username().is_empty() && to.password().is_none();
+    (plain && to.origin() == from.origin()).then_some(to)
 }
 
 /// How long a reply asks for the service to be left alone, if it says: in
@@ -490,15 +533,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirect_is_a_failure_and_is_not_followed() {
+    async fn redirect_to_elsewhere_is_a_failure_and_is_not_followed() {
         let (fake, elsewhere) = (fake(), fake());
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), Some("Token")).unwrap();
-        let there = format!("{}there", elsewhere.base_url());
-        fake.reply("moved".to_owned(), 302, &[("Location", &there)], "");
-        let failed = get(&client, "moved").await.unwrap_err();
-        assert_eq!(failed.to_string(), "Tin Weather failed (302)");
+        // Another port, and another host that would lead back here.
+        let port = format!("{}there", elsewhere.base_url());
+        let host = format!("{}there", fake.base_url().replace("127.0.0.1", "localhost"));
+        for (nth, there) in [port, host].iter().enumerate() {
+            for status in [301, 302, 307, 308] {
+                fake.reply(format!("moved{nth}"), status, &[("Location", there)], "");
+                let failed = get(&client, &format!("moved{nth}")).await.unwrap_err();
+                assert_eq!(failed.to_string(), format!("Tin Weather failed ({status})"));
+            }
+        }
         assert!(elsewhere.seen().is_empty());
-        assert_eq!(fake.seen().len(), 1);
+        assert!(
+            fake.seen()
+                .iter()
+                .all(|seen| seen.path.starts_with("/api/moved"))
+        );
+        assert_eq!(fake.seen().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn redirect_within_the_service_is_followed() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), Some("Token")).unwrap();
+        let json = [("Content-Type", "application/json")];
+        fake.reply("there?a=b+c".to_owned(), 200, &json, "1");
+        let whole = format!("{}there?a=b+c", fake.base_url());
+        for status in [301, 302, 307, 308] {
+            for there in ["/api/there?a=b+c", "there?a=b+c", &whole] {
+                fake.reply("moved".to_owned(), status, &[("Location", there)], "");
+                assert_eq!(
+                    get(&client, "moved").await.unwrap().body,
+                    "1",
+                    "{status} {there}"
+                );
+                let last = fake.seen().pop().unwrap();
+                assert_eq!(last.path, "/api/there?a=b+c");
+                assert_eq!(last.authorization, "Token");
+            }
+        }
+        // No other status is one, nor is one that does not say where.
+        fake.reply(
+            "moved".to_owned(),
+            303,
+            &[("Location", "/api/there?a=b+c")],
+            "",
+        );
+        assert!(get(&client, "moved").await.is_err());
+        fake.reply("moved".to_owned(), 301, &[], "");
+        let failed = get(&client, "moved").await.unwrap_err();
+        assert_eq!(failed.to_string(), "Tin Weather failed (301)");
+    }
+
+    #[tokio::test]
+    async fn third_redirect_is_not_followed() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        for (from, to) in [("1", "2"), ("2", "3"), ("3", "4")] {
+            fake.reply(from.to_owned(), 301, &[("Location", to)], "");
+        }
+        let json = [("Content-Type", "application/json")];
+        fake.reply("4".to_owned(), 200, &json, "1");
+        let failed = get(&client, "1").await.unwrap_err();
+        assert_eq!(failed.to_string(), "Tin Weather redirected too often");
+        assert_eq!(fake.seen().len(), 3);
+        assert_eq!(get(&client, "2").await.unwrap().body, "1");
+    }
+
+    #[test]
+    fn redirect_keeps_the_scheme_host_and_port() {
+        let leads = |from: &str, to: &'static str| {
+            let headers = [(LOCATION, HeaderValue::from_static(to))];
+            moved(&from.parse().unwrap(), &headers.into_iter().collect()).map(String::from)
+        };
+        let from = "https://mirror.example/ws/2/release/1?fmt=json";
+        for to in [
+            "/ws/2/release/2",
+            "2",
+            "https://mirror.example:443/ws/2/release/2",
+        ] {
+            let there = leads(from, to).unwrap();
+            assert_eq!(there, "https://mirror.example/ws/2/release/2", "{to}");
+        }
+        for to in [
+            "http://mirror.example/ws/2/release/2",
+            "http://mirror.example:443/ws/2/release/2",
+            "https://mirror.example:5000/ws/2/release/2",
+            "https://other.example/ws/2/release/2",
+            "//other.example/ws/2/release/2",
+            "https://mirror.example.other.example/",
+            "https://name@mirror.example/ws/2/release/2",
+            "data:application/json,1",
+            "https://",
+        ] {
+            assert_eq!(leads(from, to), None, "{to}");
+        }
+        assert_eq!(
+            leads("http://mirror.example/", "https://mirror.example/"),
+            None
+        );
     }
 
     #[test]
@@ -509,6 +645,7 @@ mod tests {
             "http://localhost:1@example.com/api/",
             "http://user:secret@127.0.0.1:9/api/",
             "https://127.0.0.1:9/api/",
+            "http://localhost:9/api/",
         ] {
             assert!(
                 Client::on_loopback(&TIN_WEATHER, url, None).is_err(),
@@ -516,23 +653,70 @@ mod tests {
             );
         }
         let six = Client::on_loopback(&TIN_WEATHER, "http://[::1]:9/api", None);
-        assert_eq!(six.unwrap().base_url, "http://[::1]:9/api/");
+        assert_eq!(six.unwrap().base_url.as_str(), "http://[::1]:9/api/");
+    }
+
+    #[test]
+    fn request_goes_below_the_address_and_nowhere_else() {
+        let below = |base: &str, path: &str| {
+            let client = Client::new(&TIN_WEATHER, base, None).unwrap();
+            client.below(path).map(String::from)
+        };
+        for (base, path, expected) in [
+            ("http://localhost", "discid/x", "http://localhost/discid/x"),
+            (
+                "http://127.0.0.1",
+                ".example/api/",
+                "http://127.0.0.1/.example/api/",
+            ),
+            (
+                "http://[::1]:9/ws/2",
+                "discid/x?a=b+c",
+                "http://[::1]:9/ws/2/discid/x?a=b+c",
+            ),
+            (
+                "https://mirror.example/ws/2/",
+                "discid/-",
+                "https://mirror.example/ws/2/discid/-",
+            ),
+        ] {
+            assert_eq!(below(base, path).unwrap(), expected);
+        }
+        for path in [
+            "http://other.example/",
+            "//other.example/",
+            "/elsewhere",
+            "../elsewhere",
+        ] {
+            let refused = below("http://127.0.0.1/ws/2", path).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "Tin Weather has no such address",
+                "{path}"
+            );
+        }
+        for base in ["", "mirror.example/ws/2", "mailto:somebody@mirror.example"] {
+            assert!(Client::new(&TIN_WEATHER, base, None).is_err(), "{base}");
+        }
     }
 
     #[tokio::test]
     async fn test_build_sends_nothing_beyond_loopback() {
-        for url in [
-            "https://mirror.example/ws/2/",
-            "http://mirror.example/ws/2/",
-            "http://192.0.2.1/",
-            "http://localhost.mirror.example/",
+        for (base, path) in [
+            ("https://mirror.example/ws/2/", "discid/x"),
+            ("http://192.0.2.1/", "discid/x"),
+            ("http://localhost:5000/ws/2/", "discid/x"),
+            ("http://localhost", "discid/x"),
+            ("http://localhost.", "discid/x"),
+            ("http://127.0.0.1.example/", "discid/x"),
+            ("https://127.0.0.1:9/", "discid/x"),
         ] {
-            let client = Client::new(&TIN_WEATHER, url, None).unwrap();
-            let failed = get(&client, "nothing").await.unwrap_err();
+            let client = Client::new(&TIN_WEATHER, base, None).unwrap();
+            let failed = get(&client, path).await.unwrap_err();
             assert_eq!(
                 failed.to_string(),
-                "Tin Weather is not asked by a test build",
-                "{url}"
+                format!("Tin Weather {REFUSED_BY_TESTS}"),
+                "{base}"
             );
         }
     }

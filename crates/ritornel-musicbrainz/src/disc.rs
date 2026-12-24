@@ -14,9 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity, page};
-use crate::{
-    DESCRIPTION, DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found,
-};
+use crate::{DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found};
 
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
@@ -176,8 +174,8 @@ impl DiscMedium {
 }
 
 impl DiscSource for MusicBrainz {
-    fn description(&self) -> &'static Description {
-        &DESCRIPTION
+    fn description(&self) -> &Description {
+        &self.description
     }
 
     fn reader_version(&self) -> u32 {

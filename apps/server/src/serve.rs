@@ -77,9 +77,35 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         "starting"
     );
 
-    let mut jobs = Run {
+    let mut jobs = configured(&settings);
+    jobs.boot_id = Some(boot_id);
+    jobs.playback.output = match args.output.as_deref() {
+        Some("default") => Some(Output::Default),
+        Some("null") => Some(Output::Null { speed: 1 }),
+        Some(_) => None,
+        None => Output::has_device().then_some(Output::Default),
+    };
+    #[cfg(feature = "lastfm")]
+    {
+        jobs.lastfm.credentials = lastfm_credentials(env);
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    apply_test_hooks(&mut jobs, env);
+    jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
+    let run = run(held, args, settings, clock, entropy, jobs, out);
+    match &run {
+        Ok(()) => info!("stopped"),
+        Err(error) => error!(%error, "stopped on an error"),
+    }
+    run
+}
+
+/// A run as the settings have it. What only this process knows, such as where
+/// it plays, is still to be filled in.
+pub(crate) fn configured(settings: &Settings) -> Run {
+    let mut run = Run {
         external_players: Some(settings.external_players.clone()),
-        boot_id: Some(boot_id),
+        boot_id: None,
         watch: crate::WatchRun {
             on: !settings.no_watch,
             ..Default::default()
@@ -111,26 +137,8 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
     };
-    jobs.playback.output = match args.output.as_deref() {
-        Some("default") => Some(Output::Default),
-        Some("null") => Some(Output::Null { speed: 1 }),
-        Some(_) => None,
-        None => Output::has_device().then_some(Output::Default),
-    };
-    jobs.playback.volume_curve = settings.volume_curve;
-    jobs.playback.media_session = !settings.no_media_session;
-    #[cfg(feature = "lastfm")]
-    {
-        jobs.lastfm.credentials = lastfm_credentials(env);
-    }
-    #[cfg(any(test, feature = "test-hooks"))]
-    apply_test_hooks(&mut jobs, env);
-    jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
-    let run = run(held, args, settings, clock, entropy, jobs, out);
-    match &run {
-        Ok(()) => info!("stopped"),
-        Err(error) => error!(%error, "stopped on an error"),
-    }
+    run.playback.volume_curve = settings.volume_curve;
+    run.playback.media_session = !settings.no_media_session;
     run
 }
 

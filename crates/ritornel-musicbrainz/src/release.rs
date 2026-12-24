@@ -14,7 +14,7 @@ use ritornel_source::{
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz, is_not_found};
+use crate::{MAX_REPLY_BYTES, MusicBrainz, is_not_found};
 
 /// What a release lookup asks to be included: its tracks' recordings, its
 /// album, and the relationships of each of them and of the works recorded
@@ -499,8 +499,8 @@ pub(crate) fn identity(scheme: &str, id: &str) -> Option<ExternalId> {
 /// Over the client and the limiter that disc lookups use, so stopping
 /// either stops both.
 impl CreditSource for MusicBrainz {
-    fn description(&self) -> &'static Description {
-        &DESCRIPTION
+    fn description(&self) -> &Description {
+        &self.description
     }
 
     fn credit_description(&self) -> &'static CreditDescription {
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn service_is_asked_at_its_own_pace() {
-        let musicbrainz = format!("{:?}", MusicBrainz::new(None, None).unwrap());
+        let musicbrainz = format!("{:?}", MusicBrainz::new(&crate::Server::default()).unwrap());
         assert!(
             musicbrainz.contains(
                 "pace: 1.1s, concurrency: 1, backoff: [2s, 4s, 8s, 16s, 30s], jitter: 500ms,"
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn declares_recording_evidence_by_release_id() {
-        let source: &dyn CreditSource = &MusicBrainz::new(None, None).unwrap();
+        let source: &dyn CreditSource = &MusicBrainz::new(&crate::Server::default()).unwrap();
         let Description {
             key,
             pace,
