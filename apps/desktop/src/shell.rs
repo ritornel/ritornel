@@ -3489,6 +3489,9 @@ mod notice_tests {
     fn hub_away_toast_is_suppressed_at_presentation_time_without_hiding_other_notices(
         cx: &mut gpui::TestAppContext,
     ) {
+        // Connecting starts reads, which are answered from a network thread.
+        // GPUI fails a test for that unless it allows parking.
+        cx.executor().allow_parking();
         let link = cx.update(crate::link::unlinked);
         let link_for_window = link.clone();
         let (root, cx) = cx.add_window_view(|window, cx| {
