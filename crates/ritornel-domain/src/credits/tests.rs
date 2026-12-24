@@ -237,6 +237,39 @@ fn titles_match_by_spelling_and_then_by_place() {
     );
 }
 
+/// Copies of `conformance/normalise.json`, `ratio.json` and `match.json` in
+/// ritornel/atlas at 2cb9427ded8677ab6a0c78b641161a9d038784d3, whose
+/// `docs/HUB-SPEC.md` has the same rules in sections 4 and 5. Its `README.md`
+/// beside them says what each case holds.
+#[test]
+fn titles_are_compared_by_the_published_rules() {
+    type Match = (Vec<String>, Vec<String>, BTreeMap<String, String>, bool);
+    let normalised = include_str!("../../../../fixtures/credits/normalise.json");
+    let normalised: Vec<(Option<String>, String)> = serde_json::from_str(normalised).unwrap();
+    let alike = include_str!("../../../../fixtures/credits/ratio.json");
+    let alike: Vec<(String, String, f64)> = serde_json::from_str(alike).unwrap();
+    let matched = include_str!("../../../../fixtures/credits/match.json");
+    let matched: Vec<Match> = serde_json::from_str(matched).unwrap();
+    assert_eq!((normalised.len(), alike.len(), matched.len()), (59, 13, 13));
+    for (title, expected) in normalised {
+        let title = title.unwrap_or_default();
+        assert_eq!(normalise(&title), expected, "{title:?}");
+    }
+    for (ours, stored, expected) in alike {
+        let likeness = block_likeness(&ours, &stored);
+        assert!((likeness - expected).abs() < 1e-12, "{ours} {stored}");
+    }
+    for (ours, stored, expected, compatible) in matched {
+        let matches = match_titles(&ours, &stored);
+        let all = matches.len() == ours.len() && matches.len() == stored.len();
+        let named: BTreeMap<String, String> = matches
+            .into_iter()
+            .map(|(title, place)| (title, ours[place].clone()))
+            .collect();
+        assert_eq!((named, all), (expected, compatible), "{ours:?} {stored:?}");
+    }
+}
+
 #[test]
 fn half_of_the_editions_that_credit_a_class_are_enough() {
     let wren = [("producer", "Wren#1", WHOLE)];

@@ -331,9 +331,10 @@ mod tests {
         }
     }
 
-    /// A copy of `conformance/roles.json` in ritornel/atlas, whose
-    /// `docs/HUB-SPEC.md` has the same rules in section 13.5: role texts, each
-    /// with the letter of its class, or null for none.
+    /// A copy of `conformance/roles.json` in ritornel/atlas at
+    /// 2cb9427ded8677ab6a0c78b641161a9d038784d3, whose `docs/HUB-SPEC.md` has
+    /// the same rules in section 13.5: role texts, each with the letter of its
+    /// class, or null for none.
     #[test]
     fn classes_are_those_of_the_published_rules() {
         let cases = include_str!("../../../fixtures/discogs/roles.json");
