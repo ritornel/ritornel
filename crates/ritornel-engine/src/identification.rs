@@ -1,20 +1,25 @@
 //! Identifies a release of the library: tries the steps of the policy in
 //! order, asks the services what each needs, and has the domain's fit test
-//! decide. The services' types end here: the domain does not know them. See
-//! docs/internals/identification.md.
+//! decide. The services' types end here: the domain does not know them. It
+//! also checks the stored decisions, and says which releases are to be
+//! identified. See docs/internals/identification.md.
 
-use ritornel_catalog::identification::Evidence;
-pub use ritornel_catalog::identification::Releases;
+pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
+pub use ritornel_catalog::identification_store::{
+    DecisionOutcome, Identifiable, Mark, StoredDecision, Versions,
+};
 use ritornel_domain::identify::{
     self, Candidate, CandidateTrack, DiscCandidate, DiscMatch, DiscSearch, Discs, FileIdentifier,
     Misfit, Outcome, Step,
 };
-pub use ritornel_domain::identify::{Identifier, Policy};
+pub use ritornel_domain::identify::{Identifier, Policy, PolicyError};
 use ritornel_domain::layout;
 use ritornel_source::{
     Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Priority,
     ReleaseCredits, Toc, Track, TrackKind,
 };
+
+use crate::Id;
 
 /// The services to ask.
 #[derive(Debug, Clone, Copy)]
@@ -25,12 +30,33 @@ pub struct Services<'a> {
     pub discs: &'a dyn DiscSource,
 }
 
+impl Services<'_> {
+    /// The versions of how each reads its service's replies, as one text.
+    pub fn reader_version(&self) -> String {
+        let releases = self.releases.iter().map(|of| {
+            let version = of.credit_description().reader_version;
+            format!("{} releases {version}", of.description().key)
+        });
+        let discs = self.discs.description().key;
+        let discs = format!("{discs} discs {}", self.discs.reader_version());
+        releases.chain([discs]).collect::<Vec<_>>().join(", ")
+    }
+
+    /// What a decision by `policy` is made with, when these are asked.
+    pub fn versions(&self, policy: &Policy) -> Versions {
+        Versions {
+            policy: policy.recorded_version(),
+            reader: self.reader_version(),
+        }
+    }
+}
+
 /// What came of identifying a release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identified {
     /// The step that decided it, as the policy names it: of those that found
-    /// nothing, the last that came nearest. None had anything to go by where
-    /// there is none.
+    /// nothing, the last that came nearest. There is none when no step had
+    /// anything to look up.
     pub step: Option<&'static str>,
     /// What the step decided.
     pub decision: Decision,
@@ -76,14 +102,131 @@ pub struct Match {
     pub complete: bool,
 }
 
-/// Tries the steps of `policy` in order, up to the first that attaches a
-/// release or finds a tie. A step that has nothing to go by is passed over. A
-/// service that fails is an error, and never an answer: a later step might
-/// otherwise attach what an earlier one would have ruled out.
+impl Identified {
+    /// The decision to store, or to show, about the release with this
+    /// evidence.
+    pub fn into_stored(
+        self,
+        evidence: &Evidence,
+        versions: Versions,
+    ) -> Result<StoredDecision, crate::Error> {
+        let (outcome, found, reason) = match self.decision {
+            Decision::Attach(found) => (DecisionOutcome::Attached, Some(found), None),
+            Decision::Ask(found) => {
+                let reason = (!found.complete).then_some("incomplete_answer");
+                (DecisionOutcome::Suggested, Some(found), reason)
+            }
+            Decision::Tie => (DecisionOutcome::Tie, None, None),
+            Decision::Nothing(misfit) => (DecisionOutcome::Nothing, None, Some(misfit.name())),
+        };
+        let owned = found.as_ref().is_some_and(|of| of.owned);
+        let (album, edition) = found.map(|of| (of.album, of.edition)).unzip();
+        Ok(StoredDecision {
+            outcome,
+            step: self.step.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+            album: album.flatten(),
+            edition,
+            owned,
+            evidence: evidence.hashes()?,
+            versions,
+        })
+    }
+}
+
+/// What a check of the stored decisions found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// The matches that are suggestions from now on, and no longer owned.
+    pub demoted: Vec<Id>,
+    /// The decisions that say nothing any more, or whose release is no more.
+    pub withdrawn: Vec<Id>,
+    /// The releases to identify, in the order they were read in: those without
+    /// a decision, and those whose decision was made of other evidence, by
+    /// another policy or by another reader.
+    pub pending: Vec<(Id, Evidence)>,
+}
+
+/// Checks each stored decision against what the library says now and the
+/// policy in force, without asking any service. `reader` is the version of how
+/// replies are read now, where a service can be asked at all.
+///
+/// Only a search can show that a release is the one that fits, or the only
+/// pressing. So a match is attached or owned for no longer than the evidence
+/// and the policy are those of its search. After that it is a suggestion, if
+/// the policy might still find it.
+pub fn check(
+    mut read: Identifiable,
+    policy: &Policy,
+    reader: Option<&str>,
+) -> Result<Checked, crate::Error> {
+    let in_force = policy.recorded_version();
+    let is_firm = |of: &StoredDecision| of.outcome == DecisionOutcome::Attached || of.owned;
+    read.decisions
+        .retain(|release, _| !read.gone.contains(release));
+    let mut checked = Checked {
+        withdrawn: read.gone,
+        ..Checked::default()
+    };
+    for (release, evidence) in read.releases {
+        if let Some(decision) = read.decisions.remove(&release) {
+            let now = evidence.hashes()?;
+            if decision.evidence == now && decision.versions.policy == in_force {
+                if reader.is_none_or(|reader| reader == decision.versions.reader) {
+                    continue;
+                }
+            } else if decision.evidence.identifying != now.identifying
+                || decision.edition.is_none() && decision.evidence.describing != now.describing
+                || !might_find(policy, &decision, Some(&evidence))
+            {
+                checked.withdrawn.push(release);
+            } else if is_firm(&decision) {
+                checked.demoted.push(release);
+            }
+        }
+        checked.pending.push((release, evidence));
+    }
+    // Those of releases without files, which there is nothing to look up by.
+    for (release, decision) in read.decisions {
+        if !might_find(policy, &decision, None) {
+            checked.withdrawn.push(release);
+        } else if decision.versions.policy != in_force && is_firm(&decision) {
+            checked.demoted.push(release);
+        }
+    }
+    Ok(checked)
+}
+
+/// Whether the policy might still find what was decided: the step that did is
+/// on and takes the scheme of the release, and that release fits the files,
+/// where there are any.
+fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidence>) -> bool {
+    let Some(name) = &decision.step else {
+        return true;
+    };
+    let Some(step) = policy.steps().find(|step| step.name() == name) else {
+        return false;
+    };
+    decision.edition.as_ref().is_none_or(|edition| {
+        let fits = |of: &Evidence| identify::fit(&of.album, edition, step.limits()).is_ok();
+        step.may_find(&edition.id.scheme) && files.is_none_or(fits)
+    })
+}
+
+/// Tries the steps of `policy` in order, up to the first that finds one album
+/// for certain, or a tie. Whether a step may attach what it finds or only
+/// suggest it changes what the answer is called, and nothing of the search. A
+/// step that has nothing to look up is passed over. A service that fails is an
+/// error, and never an answer: a later step might otherwise find what an
+/// earlier one would have ruled out.
+///
+/// `unanswered` counts the lookups in a row, over any number of calls, that
+/// the service gave no usable answer to.
 pub async fn identify(
     evidence: &Evidence,
     policy: &Policy,
     services: Services<'_>,
+    unanswered: &mut u32,
 ) -> Result<Identified, Failed> {
     let mut nearest = Identified {
         step: None,
@@ -98,27 +241,31 @@ pub async fn identify(
                 ..
             } if seen => continue,
             Step::FileIdentifier(step) => {
-                by_file_identifier(evidence, step, services, &mut seen).await
+                by_file_identifier(evidence, step, services, &mut seen, unanswered).await
             }
-            Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen).await,
-            Step::Toc { discs, .. } => by_toc(evidence, discs, services).await,
+            Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen, unanswered).await,
+            Step::Toc { discs, .. } => by_toc(evidence, discs, services, unanswered).await,
         };
-        let found = found.map_err(|error| Failed {
-            step: step.name(),
-            error,
+        let found = found.map_err(|error| {
+            *unanswered += 1;
+            let step = step.name();
+            Failed { step, error }
         })?;
-        let decision = match (found, step.outcome()) {
-            (None, _) => continue,
-            (Some(Ok(found)), Outcome::Attach) if found.complete => Decision::Attach(found),
-            (Some(Ok(found)), _) => Decision::Ask(found),
-            (Some(Err(Misfit::SeveralFit)), _) => Decision::Tie,
-            (Some(Err(misfit)), _) => Decision::Nothing(misfit),
+        let decision = match found {
+            None => continue,
+            Some(Ok(found)) if found.complete && step.outcome() == Outcome::Attach => {
+                Decision::Attach(found)
+            }
+            Some(Ok(found)) => Decision::Ask(found),
+            Some(Err(Misfit::SeveralFit)) => Decision::Tie,
+            Some(Err(misfit)) => Decision::Nothing(misfit),
         };
-        let nearer = match (&nearest.decision, &decision) {
-            (_, Decision::Attach(_) | Decision::Tie) => true,
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => misfit >= had,
-            (Decision::Nothing(_), Decision::Ask(_)) => true,
-            _ => false,
+        let (ends, nearer) = match (&nearest.decision, &decision) {
+            (_, Decision::Attach(_) | Decision::Tie) => (true, true),
+            (_, Decision::Ask(found)) if found.complete => (true, true),
+            (Decision::Nothing(had), Decision::Nothing(misfit)) => (false, misfit >= had),
+            (Decision::Nothing(_), Decision::Ask(_)) => (false, true),
+            _ => (false, false),
         };
         if nearer {
             nearest = Identified {
@@ -126,7 +273,7 @@ pub async fn identify(
                 decision,
             };
         }
-        if matches!(nearest.decision, Decision::Attach(_) | Decision::Tie) {
+        if ends {
             break;
         }
     }
@@ -134,14 +281,15 @@ pub async fn identify(
 }
 
 /// What a step found, or `None` when it had nothing to go by.
-type Found = Option<Result<Match, Misfit>>;
+type Tried = Option<Result<Match, Misfit>>;
 
 async fn by_file_identifier(
     evidence: &Evidence,
     step: FileIdentifier<'_>,
     services: Services<'_>,
     seen: &mut bool,
-) -> Result<Found, Error> {
+    unanswered: &mut u32,
+) -> Result<Tried, Error> {
     let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
     let taker = |id: &ExternalId| services.releases.iter().find(|of| of.takes(id));
     let (to_try, all) = identify::identifiers_to_try(&evidence.identifiers, step, |of| {
@@ -167,6 +315,7 @@ async fn by_file_identifier(
             }
             candidates.push(told);
         }
+        *unanswered = 0;
     }
     *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
@@ -178,10 +327,17 @@ async fn by_file_identifier(
     })))
 }
 
-/// The failure of a service whose answers cannot be gone by.
+/// The failure of a service whose answers contradict each other.
 fn unusable(service: &Description) -> Error {
     let name = service.name;
-    Error::source(format!("{name} says of one release what cannot be gone by"))
+    Error::source(format!("{name} describes one release in two ways"))
+}
+
+/// Whether there is a disc to look up. A table of contents that no disc can
+/// have is not one.
+fn any_disc(evidence: &Evidence) -> bool {
+    let mut tocs = evidence.discs.iter().flat_map(|disc| &disc.tocs);
+    tocs.any(|toc| toc.disc_id().is_some())
 }
 
 /// Asks about one disc after another, for as long as a release that has them
@@ -191,30 +347,32 @@ async fn by_disc_id(
     step: Discs<'_>,
     services: Services<'_>,
     seen: &mut bool,
-) -> Result<Found, Error> {
-    if evidence.discs.is_empty() {
+    unanswered: &mut u32,
+) -> Result<Tried, Error> {
+    if !any_disc(evidence) {
         return Ok(None);
     }
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
         return Ok(Some(Err(misfit)));
     }
+    let contradicts = |_| unusable(services.discs.description());
     let mut search = DiscSearch::new(&evidence.album, step);
     let mut found = Err(Misfit::NoCandidate);
     for disc in &evidence.discs {
         let mut releases = Vec::new();
         for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
             let known = services.discs.disc_releases(&id, Priority::Background);
-            releases.extend(known.await?);
+            let known: Vec<_> = known.await?.iter().map(on_disc).collect();
+            // It is of use when it does not contradict itself.
+            let mut alone = DiscSearch::new(&evidence.album, step);
+            alone
+                .add(&disc.files, known.iter().cloned())
+                .map_err(contradicts)?;
+            *unanswered = 0;
+            releases.extend(known);
         }
         *seen |= !releases.is_empty();
-        let named = releases.iter().map(|on| {
-            let media = (0..).zip(&on.media);
-            let is_disc = media.filter(|(_, medium)| medium.is_disc);
-            let places = is_disc.map(|(place, _)| place).collect();
-            (disc_candidate(on), Some(places))
-        });
-        let added = search.add(&disc.files, named);
-        added.map_err(|_| unusable(services.discs.description()))?;
+        search.add(&disc.files, releases).map_err(contradicts)?;
         found = search.found();
         // Another disc may yet be known, and may yet settle a tie.
         let open = [Misfit::NoCandidate, Misfit::SeveralFit];
@@ -233,8 +391,9 @@ async fn by_toc(
     evidence: &Evidence,
     step: Discs<'_>,
     services: Services<'_>,
-) -> Result<Found, Error> {
-    if evidence.discs.is_empty() {
+    unanswered: &mut u32,
+) -> Result<Tried, Error> {
+    if !any_disc(evidence) {
         return Ok(None);
     }
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
@@ -245,7 +404,8 @@ async fn by_toc(
     let mut complete = true;
     for disc in &evidence.discs {
         // Those of one disc have the same lengths, which are what is compared.
-        let Some(toc) = disc.tocs.first() else {
+        // One that no disc can have is not sent.
+        let Some(toc) = disc.tocs.iter().find(|toc| toc.disc_id().is_some()) else {
             continue;
         };
         let toc = Toc {
@@ -262,6 +422,7 @@ async fn by_toc(
             let added = search.add(&disc.files, named);
             added.map_err(|_| unusable(services.discs.description()))?;
         }
+        *unanswered = 0;
         found = search.found();
         if matches!(found, Ok(_) | Err(Misfit::SeveralFit)) {
             break;
@@ -295,6 +456,14 @@ pub fn candidate(release: &ReleaseCredits) -> Candidate {
         artists: all_names(&release.artists, &release.album_artists),
         tracks: music(&release.tracks),
     }
+}
+
+/// A release named by a disc's ID, with the places of its media that are the
+/// disc.
+fn on_disc(on: &DiscRelease) -> (DiscCandidate, Option<Vec<usize>>) {
+    let is_disc = (0..).zip(&on.media).filter(|(_, medium)| medium.is_disc);
+    let places = is_disc.map(|(place, _)| place).collect();
+    (disc_candidate(on), Some(places))
 }
 
 /// A release named for a disc.

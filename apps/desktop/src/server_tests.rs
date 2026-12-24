@@ -89,6 +89,8 @@ pub(super) fn server_program() -> Result<Program, String> {
     program.env = vec![
         ("RITORNEL_NO_MEDIA_SESSION".into(), "1".into()),
         ("RITORNEL_NO_VOLUMES".into(), "1".into()),
+        // Built as shipped, it would ask MusicBrainz about the fixtures.
+        ("RITORNEL_NO_LOOKUPS".into(), "1".into()),
     ];
     Ok(program)
 }

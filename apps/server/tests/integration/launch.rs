@@ -41,6 +41,7 @@ fn program() -> Program {
     program.env = vec![
         ("RITORNEL_NO_MEDIA_SESSION".into(), "1".into()),
         ("RITORNEL_NO_VOLUMES".into(), "1".into()),
+        ("RITORNEL_NO_LOOKUPS".into(), "1".into()),
     ];
     program
 }
@@ -151,6 +152,7 @@ async fn a_server_started_by_hand_is_used_and_never_stopped() {
     let data_dir = scratch.data_dir();
     let by_hand = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
         .env("RITORNEL_NO_VOLUMES", "1")
+        .env("RITORNEL_NO_LOOKUPS", "1")
         .arg("serve")
         .arg("--data-dir")
         .arg(&data_dir)

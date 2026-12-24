@@ -24,8 +24,7 @@
 //!
 //! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
-//! Two implement [`CreditSource`], and only a developer's command of the
-//! server calls it yet.
+//! Two implement [`CreditSource`], and the server asks one of them.
 
 #[cfg(feature = "client")]
 pub mod client;

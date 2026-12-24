@@ -17,7 +17,8 @@ use ritornel_source::{
 
 use crate::Id;
 use crate::identification::{
-    Decision, Failed, Identified, Identifier, Policy, Releases, Services, identify,
+    Checked, Decision, DecisionOutcome, Failed, Identified, Identifier, Mark, Policy, Releases,
+    Services, StoredDecision, Versions, check, identify,
 };
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
@@ -441,14 +442,29 @@ fn known(releases: &[DiscRelease]) -> Fake {
     }
 }
 
-/// What comes of identifying by `overrides` of the policy.
+/// The shipped policy, but that each step may attach, with `overrides`.
+fn attaching(overrides: &str) -> Policy {
+    let steps = ["file_identifier", "disc_id", "toc"];
+    let given = |step: &&&str| overrides.contains(&format!("{step}.outcome"));
+    let may: String = steps
+        .iter()
+        .filter(|step| !given(step))
+        .map(|step| format!("{step}.outcome = \"attach\"\n"))
+        .collect();
+    Policy::effective(&format!("{may}{overrides}").parse().unwrap()).unwrap()
+}
+
+/// What comes of identifying by `overrides` of a policy that attaches.
 async fn found_by(overrides: &str, evidence: &Evidence, fake: &Fake) -> Result<Identified, Failed> {
-    let policy = Policy::effective(&overrides.parse().unwrap()).unwrap();
+    by(&attaching(overrides), evidence, fake).await
+}
+
+async fn by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> Result<Identified, Failed> {
     let services = Services {
         releases: &[fake],
         discs: fake,
     };
-    identify(evidence, &policy, services).await
+    identify(evidence, policy, services, &mut 0).await
 }
 
 async fn found(evidence: &Evidence, fake: &Fake) -> Identified {
@@ -695,20 +711,6 @@ async fn tie_or_failure_ends_the_search() {
 }
 
 #[tokio::test]
-async fn match_to_ask_about_leaves_later_steps_to_attach() {
-    let ask = "file_identifier.outcome = \"ask\"";
-    let (evidence, mut fake) = tagged(&FIRST);
-    let found = found_by(ask, &evidence, &fake).await;
-    assert_eq!(attached(found.unwrap()).0, "disc_id");
-    // Nothing later does better.
-    fake.discs.clear();
-    let found = found_by(ask, &evidence, &fake).await;
-    let found = found.unwrap();
-    assert_eq!(found.step, Some("file_identifier"));
-    assert!(matches!(found.decision, Decision::Ask(_)), "{found:?}");
-}
-
-#[tokio::test]
 async fn nothing_is_asked_without_enough_to_go_by() {
     let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
     let none = Evidence {
@@ -735,6 +737,104 @@ fn library_that_has_yet_to_be_migrated_is_refused() {
     drop(connection);
     let refused = Releases::open(&path).unwrap_err().to_string();
     assert!(refused.contains("needs migration"), "{refused}");
+}
+
+/// The library as the version before this table left it.
+fn library_of_version_2(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = crate::testing::scanned_library(dir);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE release_identification;
+             DROP TRIGGER schema_migration_no_delete;
+             DELETE FROM schema_migration WHERE version = 3;",
+        )
+        .unwrap();
+    let schema = |of: &rusqlite::Connection| -> Vec<String> {
+        let mut all = of
+            .prepare(
+                "SELECT sql FROM sqlite_schema
+                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap();
+        let all = all.query_map([], |row| row.get(0)).unwrap();
+        all.collect::<Result<_, _>>().unwrap()
+    };
+    let mut before = rusqlite::Connection::open_in_memory().unwrap();
+    let clock = crate::testing::FixedClock::at(0);
+    crate::migrate::run(&mut before, &crate::migrate::LIBRARY[..2], &clock).unwrap();
+    let trigger = "SELECT sql FROM sqlite_schema WHERE name = 'schema_migration_no_delete'";
+    let trigger: String = before.query_row(trigger, [], |row| row.get(0)).unwrap();
+    connection.execute_batch(&trigger).unwrap();
+    assert_eq!(schema(&connection), schema(&before));
+    path
+}
+
+/// Every row of every table but the ledger, as text.
+fn rows(path: &std::path::Path) -> BTreeMap<String, Vec<String>> {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let mut names = connection
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND name <> 'schema_migration' AND name NOT LIKE 'sqlite_%'
+               AND name NOT LIKE 'search_text%'",
+        )
+        .unwrap();
+    let names = names.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let all = names.map(|name| {
+        let name = name.unwrap();
+        let mut of = connection
+            .prepare(&format!("SELECT * FROM {name}"))
+            .unwrap();
+        let columns = of.column_count();
+        let of = of.query_map([], |row| {
+            let values = (0..columns).map(|at| row.get::<_, rusqlite::types::Value>(at));
+            Ok(format!("{:?}", values.collect::<Result<Vec<_>, _>>()?))
+        });
+        let mut rows: Vec<String> = of.unwrap().collect::<Result<_, _>>().unwrap();
+        rows.sort();
+        (name, rows)
+    });
+    all.collect()
+}
+
+#[test]
+fn library_gains_an_empty_table_and_nothing_else() {
+    let scratch = crate::testing::Scratch::new();
+    let path = library_of_version_2(scratch.path());
+    let before = rows(&path);
+    assert_eq!(
+        (before["source_item"].len(), before["release"].len()),
+        (2, 2)
+    );
+    let mut connection = rusqlite::Connection::open(&path).unwrap();
+    let clock = crate::testing::FixedClock::at(0);
+    let done = crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &clock).unwrap();
+    assert_eq!((done.applied, done.version), (1, 3));
+    drop(connection);
+    let mut after = rows(&path);
+    assert_eq!(after.remove("release_identification"), Some(Vec::new()));
+    assert_eq!(after, before);
+    assert!(Releases::open(&path).unwrap().ids().next().is_some());
+}
+
+/// What only reads takes a library that has yet to be migrated as it did
+/// before, and leaves it at its version.
+#[test]
+fn library_before_this_table_is_read_and_not_changed() {
+    use crate::backup::{self, Database};
+    let scratch = crate::testing::Scratch::new();
+    let path = library_of_version_2(scratch.path());
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(backup::recorded_schema(&path).unwrap(), Some(2));
+    let pending = backup::pending_migrations(&path, Database::Library).unwrap();
+    assert_eq!(pending, Some(backup::Pending { from: 2, to: 3 }));
+    let copy = scratch.path().join("copy.db");
+    backup::copy_database(&path, &copy).unwrap();
+    assert_eq!(backup::recorded_schema(&copy).unwrap(), Some(2));
+    let refused = Releases::open(&path).unwrap_err().to_string();
+    assert!(refused.contains("needs migration"), "{refused}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 /// The library file is read as it is, by its path, and left alone.
@@ -1197,4 +1297,724 @@ async fn step_that_asked_for_nothing_does_not_keep_the_toc_out() {
     fake.close = close(&[pressing("1", "g", 1987, &[&FIRST])]).close;
     let found = found_by(few, &evidence, &fake).await.unwrap();
     assert_eq!(attached(found).0, "toc");
+}
+
+/// Whichever steps may attach, the same lookups find the same album. Whether
+/// the step that found it may attach only says what the answer is called.
+#[tokio::test]
+async fn outcomes_of_the_steps_change_the_label_alone() {
+    let on_disc = pressing("1", "g", 1987, &[&FIRST]);
+    let other = pressing("2", "h", 1987, &[&FIRST]);
+    let one = std::slice::from_ref(&on_disc);
+    // More identifiers than are tried, so that a match by them is incomplete.
+    let many = carrying(&["a", "b", "c", "d", "c9"].map(|id| (MUSICBRAINZ, id)));
+    let mut many_ripped = many.clone();
+    many_ripped.discs = only(&ripped()).discs;
+    let with_disc = |discs: &[DiscRelease]| Fake {
+        discs: known(discs).discs,
+        ..releases(&["a"])
+    };
+    // The disc is of two albums, which a release in the tags spares it.
+    let (named, mut tied) = tagged(&FIRST);
+    tied.discs = known(&[on_disc.clone(), other.clone()]).discs;
+    // The tagged release fits, and no log says anything of a disc.
+    let mut bare = named.clone();
+    bare.discs.clear();
+    let cut_off = Fake {
+        cut_off: vec![disc_id(&FIRST)],
+        ..close(one)
+    };
+    let ripped = only(&ripped());
+    let two = [on_disc.clone(), other];
+    for (name, evidence, fake, step, asked) in [
+        ("tags", &named, tagged(&FIRST).1, "file_identifier", 1),
+        ("tags alone", &bare, tagged(&FIRST).1, "file_identifier", 1),
+        ("tags spare a tie", &named, tied, "file_identifier", 1),
+        ("tags do not fit", &named, tagged(&SECOND).1, "disc_id", 2),
+        ("disc", &ripped, known(one), "disc_id", 1),
+        ("disc of two albums", &ripped, known(&two), "disc_id", 1),
+        ("contents", &ripped, close(one), "toc", 2),
+        ("contents of two albums", &ripped, close(&two), "toc", 2),
+        ("contents cut off", &ripped, cut_off, "toc", 2),
+        ("many tags", &many, releases(&["a"]), "file_identifier", 4),
+        (
+            "disc after many",
+            &many_ripped,
+            with_disc(one),
+            "disc_id",
+            5,
+        ),
+        (
+            "tie after many",
+            &many_ripped,
+            with_disc(&two),
+            "disc_id",
+            5,
+        ),
+        (
+            "no disc after many",
+            &many_ripped,
+            with_disc(&[]),
+            "file_identifier",
+            5,
+        ),
+        ("nothing", &ripped, Fake::default(), "toc", 2),
+    ] {
+        let mut all = Vec::new();
+        for labels in 0..8 {
+            let steps = ["file_identifier", "disc_id", "toc"];
+            let attaches = |at: usize| labels & (1 << at) != 0;
+            let policy: String = (0..3)
+                .map(|at| {
+                    let outcome = if attaches(at) { "attach" } else { "ask" };
+                    format!("{}.outcome = \"{outcome}\"\n", steps[at])
+                })
+                .collect();
+            let policy = Policy::effective(&policy.parse().unwrap()).unwrap();
+            let found = by(&policy, evidence, &fake).await.unwrap();
+            assert_eq!(found.step, Some(step), "{name}, {labels:03b}");
+            let lookups = std::mem::take(&mut *fake.asked.lock().unwrap());
+            assert_eq!(lookups.len(), asked, "{name}, {labels:03b}: {lookups:?}");
+            let by_place = steps.iter().position(|of| *of == step).unwrap();
+            let decision = match found.decision {
+                Decision::Attach(of) => {
+                    assert!(of.complete && attaches(by_place), "{name}, {labels:03b}");
+                    Decision::Ask(of)
+                }
+                Decision::Ask(of) => {
+                    let may = of.complete && attaches(by_place);
+                    assert!(!may, "{name}, {labels:03b}");
+                    Decision::Ask(of)
+                }
+                other => other,
+            };
+            all.push((decision, lookups));
+        }
+        assert!(all.iter().all(|of| *of == all[0]), "{name}: {all:?}");
+    }
+}
+
+/// Only a usable answer starts the count again, whatever comes of the release.
+#[tokio::test]
+async fn unanswered_lookups_are_counted_in_a_row() {
+    let count_by = async |policy: &str, evidence: &Evidence, fake: &Fake| {
+        let services = Services {
+            releases: &[fake],
+            discs: fake,
+        };
+        let policy = Policy::effective(&policy.parse().unwrap()).unwrap();
+        let mut unanswered = 3;
+        let _ = identify(evidence, &policy, services, &mut unanswered).await;
+        unanswered
+    };
+    let count = async |evidence: &Evidence, fake: &Fake| count_by("", evidence, fake).await;
+    let (named, fake) = tagged(&FIRST);
+    assert_eq!(count(&named, &fake).await, 0);
+    // That it knows no such disc is an answer.
+    let ripped = only(&ripped());
+    assert_eq!(count(&ripped, &Fake::default()).await, 0);
+    // Nothing was looked up.
+    let mut bare = ripped.clone();
+    bare.discs.clear();
+    assert_eq!(count(&bare, &fake).await, 3);
+    let broken = |id: String| Fake {
+        broken: Some(id),
+        ..Fake::default()
+    };
+    let disc = disc_id(&FIRST);
+    assert_eq!(count(&ripped, &broken(disc.clone())).await, 4);
+    // The first lookup was answered, and the second was not.
+    let close_to = format!("close to {disc}");
+    assert_eq!(count(&ripped, &broken(close_to)).await, 1);
+    // An answer that contradicts itself is of no use.
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let two = [one.clone(), pressing("1", "h", 1987, &[&FIRST])];
+    assert_eq!(count(&ripped, &known(&two)).await, 4);
+    assert_eq!(count(&ripped, &close(&two)).await, 1);
+    let mut twice = releases(&["c", "c"]);
+    twice.merged = true;
+    twice.releases[1].version_notes.push("Live".to_owned());
+    let both = carrying(&[(MUSICBRAINZ, "a"), (MUSICBRAINZ, "b")]);
+    assert_eq!(count(&both, &twice).await, 1);
+    // The disc has two IDs. An answer about the first is one, whatever comes
+    // of the second.
+    let mut both = ripped.clone();
+    both.discs[0].tocs.push(toc(&FIRST, 30));
+    let only_first = broken(shifted(&FIRST));
+    assert_eq!(count(&both, &only_first).await, 1);
+    let mut contradicts = known(&two[..1]);
+    contradicts.discs.insert(shifted(&FIRST), two[1..].to_vec());
+    assert_eq!(count(&both, &contradicts).await, 1);
+    // No disc can have this, so nothing is sent about it.
+    let mut impossible = ripped.clone();
+    impossible.discs[0].tocs[0].lead_out = 0;
+    let silent = Fake::default();
+    assert_eq!(count(&impossible, &silent).await, 3);
+    assert!(asked(&silent).is_empty());
+    assert_eq!(
+        found(&impossible, &silent).await,
+        nothing(None, Misfit::NoEvidence)
+    );
+    // Nor does it start the count again on the way to a disc that fails.
+    let mut half = only(&set());
+    half.discs[0].tocs[0].lead_out = 0;
+    assert_eq!(count(&half, &broken(disc_id(&SECOND))).await, 4);
+    // By the contents alone.
+    let alone = "disc_id.on = false";
+    assert_eq!(count_by(alone, &ripped, &Fake::default()).await, 0);
+    assert_eq!(count_by(alone, &ripped, &close(&two)).await, 4);
+}
+
+/// What each service is asked for is read by a reader of its own.
+#[test]
+fn decision_is_made_under_the_version_of_every_reader() {
+    let fake = Fake::default();
+    let services = Services {
+        releases: &[&fake, &fake],
+        discs: &fake,
+    };
+    let policy = Policy::shipped().unwrap();
+    let key = DiscSource::description(&fake).key;
+    let releases = fake.credit_description().reader_version;
+    let discs = fake.reader_version();
+    let made = Versions {
+        policy: policy.recorded_version(),
+        reader: format!(
+            "{key} releases {releases}, {key} releases {releases}, {key} discs {discs}"
+        ),
+    };
+    assert_eq!(services.versions(&policy), made);
+}
+
+const READER: &str = "invented 1";
+
+/// Stores this about the only release.
+fn store(rig: &Rig, decision: StoredDecision) -> Mark {
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let all = BTreeMap::from([(read.releases[0].0, decision)]).into();
+    let stored = rig.library.store_decisions(read.mark, all);
+    assert!(stored.unwrap());
+    read.mark
+}
+
+async fn decided(evidence: &Evidence, fake: &Fake) -> StoredDecision {
+    decided_by(&attaching(""), evidence, fake).await
+}
+
+async fn decided_by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> StoredDecision {
+    let versions = Versions {
+        policy: policy.recorded_version(),
+        reader: READER.to_owned(),
+    };
+    let found = by(policy, evidence, fake).await.unwrap();
+    found.into_stored(evidence, versions).unwrap()
+}
+
+/// What a check finds under this policy, with replies now read by `reader`.
+fn checked(rig: &Rig, policy: &Policy, reader: &str) -> Checked {
+    let read = || rig.library.identifiable().unwrap().unwrap();
+    let checked = check(read(), policy, Some(reader)).unwrap();
+    // It is found as well where no service can be asked.
+    let offline = check(read(), policy, None).unwrap();
+    assert_eq!(
+        (&offline.demoted, &offline.withdrawn),
+        (&checked.demoted, &checked.withdrawn)
+    );
+    checked
+}
+
+/// Whether the only decision is demoted, is withdrawn, and is to be made
+/// again, under the policy that attaches with these overrides.
+fn fate(rig: &Rig, overrides: &str) -> (bool, bool, bool) {
+    fate_by(rig, &attaching(overrides), READER)
+}
+
+fn fate_by(rig: &Rig, policy: &Policy, reader: &str) -> (bool, bool, bool) {
+    let found = checked(rig, policy, reader);
+    let some = |many: usize| {
+        assert!(many <= 1);
+        many == 1
+    };
+    (
+        some(found.demoted.len()),
+        some(found.withdrawn.len()),
+        some(found.pending.len()),
+    )
+}
+
+/// Does what the check says, and gives back the decision that is left.
+fn settle(rig: &Rig, policy: &Policy) -> Option<StoredDecision> {
+    let found = checked(rig, policy, READER);
+    let read = || rig.library.identifiable().unwrap().unwrap();
+    let settled = rig
+        .library
+        .settle_decisions(read().mark, found.demoted, found.withdrawn);
+    assert!(settled.unwrap());
+    read().decisions.pop_first().map(|(_, decision)| decision)
+}
+
+const SETTLED: (bool, bool, bool) = (false, false, false);
+const DEMOTED: (bool, bool, bool) = (true, false, true);
+const WITHDRAWN: (bool, bool, bool) = (false, true, true);
+/// It stays as it is until it is made again.
+const DUE: (bool, bool, bool) = (false, false, true);
+
+fn retag(rig: &mut Rig, album: &str) {
+    files(rig, FOLDER, &FIRST, 10, &[("TALB", album)]);
+    rig.scan();
+}
+
+#[tokio::test]
+async fn every_decision_reads_back_as_it_was_stored() {
+    use DecisionOutcome::{Attached, Nothing, Suggested, Tie};
+    let rig = ripped();
+    let evidence = only(&rig);
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let two = [one.clone(), pressing("2", "h", 1987, &[&FIRST])];
+    let one = std::slice::from_ref(&one);
+    let cut_off = Fake {
+        cut_off: vec![disc_id(&FIRST)],
+        ..close(one)
+    };
+    let (named, tagged) = tagged(&FIRST);
+    let none = Evidence::default();
+    for (evidence, fake, outcome, reason) in [
+        (&evidence, &known(one), Attached, None),
+        // Without an album, and not owned.
+        (&named, &tagged, Attached, None),
+        (&evidence, &cut_off, Suggested, Some("incomplete_answer")),
+        (&evidence, &known(&two), Tie, None),
+        (&evidence, &Fake::default(), Nothing, Some("no_candidate")),
+        // Without a step.
+        (&none, &Fake::default(), Nothing, Some("no_evidence")),
+    ] {
+        let decision = decided(evidence, fake).await;
+        assert_eq!(
+            (decision.outcome, decision.reason.as_deref()),
+            (outcome, reason)
+        );
+        store(&rig, decision.clone());
+        let read = rig.library.identifiable().unwrap().unwrap();
+        let stored: Vec<_> = read.decisions.into_values().collect();
+        assert_eq!(stored, [decision]);
+    }
+}
+
+/// Another reader says nothing against a match. It stays till it is made again.
+#[tokio::test]
+async fn another_reader_has_a_release_identified_again() {
+    let rig = ripped();
+    assert_eq!(fate(&rig, ""), DUE);
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    for fake in [Fake::default(), known(&[one])] {
+        store(&rig, decided(&only(&rig), &fake).await);
+        assert_eq!(fate(&rig, ""), SETTLED);
+        assert_eq!(fate_by(&rig, &attaching(""), "invented 2"), DUE);
+    }
+}
+
+/// Two releases on one disc. The files' name is that of the first alone, until
+/// it is halfway between the two.
+async fn retagged_between(second_album: &str) -> (Rig, Fake) {
+    let mut rig = ripped();
+    let first = pressing("1", "g", 1987, &[&FIRST]);
+    let mut second = pressing("2", second_album, 1991, &[&FIRST]);
+    second.title = "Ten Feathers".to_owned();
+    let fake = known(&[first, second]);
+    let before = decided(&only(&rig), &fake).await;
+    assert_eq!(before.outcome, DecisionOutcome::Attached);
+    assert!(before.owned);
+    store(&rig, before);
+    retag(&mut rig, "Tin Feathers");
+    (rig, fake)
+}
+
+/// The release that was found fits still, and is no longer the only one.
+#[tokio::test]
+async fn retag_leaves_no_attachment_that_is_a_tie_now() {
+    let (rig, fake) = retagged_between("h").await;
+    let afresh = decided(&only(&rig), &fake).await;
+    assert_eq!(afresh.outcome, DecisionOutcome::Tie);
+    assert_eq!(fate(&rig, ""), DEMOTED);
+    let left = settle(&rig, &attaching("")).unwrap();
+    assert_eq!(
+        (left.outcome, left.owned),
+        (DecisionOutcome::Suggested, false)
+    );
+    assert_eq!(left.edition.unwrap().id.value, "1");
+}
+
+#[tokio::test]
+async fn retag_leaves_no_edition_owned_that_may_be_another_pressing() {
+    let (rig, fake) = retagged_between("g").await;
+    let afresh = decided(&only(&rig), &fake).await;
+    assert_eq!(
+        (afresh.outcome, afresh.owned),
+        (DecisionOutcome::Attached, false)
+    );
+    // As a suggestion too.
+    let asks = Policy::shipped().unwrap();
+    for policy in [attaching(""), asks] {
+        let mut rig = ripped();
+        store(&rig, decided_by(&policy, &only(&rig), &one()).await);
+        retag(&mut rig, "Tin Weather!");
+        assert_eq!(fate_by(&rig, &policy, READER), DEMOTED);
+        assert!(!settle(&rig, &policy).unwrap().owned);
+    }
+}
+
+fn one() -> Fake {
+    known(&[pressing("1", "g", 1987, &[&FIRST])])
+}
+
+/// A match that was demoted is looked up again whatever becomes of the files
+/// and the policy, and is not demoted twice.
+#[tokio::test]
+async fn demoted_match_is_due_until_it_is_looked_up() {
+    let mut rig = ripped();
+    let before = decided(&only(&rig), &one()).await;
+    store(&rig, before.clone());
+    retag(&mut rig, "Tin Weather!");
+    settle(&rig, &attaching("")).unwrap();
+    assert_eq!(fate(&rig, ""), DUE);
+    retag(&mut rig, "Tin Weather");
+    assert_eq!(fate(&rig, ""), DUE);
+    store(&rig, decided(&only(&rig), &one()).await);
+    assert_eq!(fate(&rig, ""), SETTLED);
+    // One that does not fit is gone.
+    retag(&mut rig, "Copper Hours");
+    assert_eq!(fate(&rig, ""), WITHDRAWN);
+    assert_eq!(settle(&rig, &attaching("")), None);
+}
+
+/// That nothing was found, or a tie, says nothing of files that are described
+/// otherwise.
+#[tokio::test]
+async fn retag_withdraws_what_names_no_album() {
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let two = [one, pressing("2", "h", 1987, &[&FIRST])];
+    for fake in [Fake::default(), known(&two)] {
+        let mut rig = ripped();
+        store(&rig, decided(&only(&rig), &fake).await);
+        retag(&mut rig, "Tin Weather!");
+        assert_eq!(fate(&rig, ""), WITHDRAWN);
+    }
+}
+
+/// Whatever was looked up is no longer what the files say, so what it found
+/// says nothing of them, however well it fits.
+#[tokio::test]
+async fn decision_goes_with_the_evidence_that_identified_it() {
+    let path = |name: &str| format!("{FOLDER}/{name}");
+    // The same tracks in part, which cannot be the disc that the first log is.
+    let conflicting = log(&FIRST[..2], 0);
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let by_id = known(std::slice::from_ref(&one));
+    let by_contents = close(std::slice::from_ref(&one));
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut Rig));
+    let changes: [Change<'_>; 4] = [
+        ("the only log removed", &|rig| {
+            std::fs::remove_file(rig.root().join(path("rip.log"))).unwrap();
+        }),
+        // A disc of another album, by its first track's start.
+        ("the log replaced", &|rig| {
+            write(rig, &path("rip.log"), log(&FIRST, 30).as_bytes());
+        }),
+        ("a conflicting log added", &|rig| {
+            write(rig, &path("other.log"), conflicting.as_bytes());
+        }),
+        ("a release ID tagged", &|rig| {
+            let id = "00000000-0000-4000-8000-0000000000c9";
+            let id = format!("MusicBrainz Album Id\0{id}");
+            let tags = [("TALB", "Tin Weather"), ("TXXX", id.as_str())];
+            files(rig, FOLDER, &FIRST, 10, &tags);
+        }),
+    ];
+    for (name, change) in changes {
+        for fake in [&by_id, &by_contents] {
+            let mut rig = ripped();
+            let decision = decided(&only(&rig), fake).await;
+            let edition = decision.edition.clone().unwrap();
+            store(&rig, decision);
+            change(&mut rig);
+            rig.scan();
+            // It fits as it did.
+            let policy = Policy::shipped().unwrap();
+            let limits = policy.steps().next().unwrap().limits();
+            let album = only(&rig).album;
+            ritornel_domain::identify::fit(&album, &edition, limits).unwrap();
+            assert_eq!(fate(&rig, ""), WITHDRAWN, "{name}");
+        }
+    }
+}
+
+/// The policy in force counts at once, and not only once the release is looked
+/// up again.
+#[tokio::test]
+async fn another_policy_demotes_a_match_or_withdraws_it() {
+    let mut rig = Rig::new();
+    write(
+        &mut rig,
+        &format!("{FOLDER}/rip.log"),
+        log(&FIRST, 0).as_bytes(),
+    );
+    retag(&mut rig, "Tin Weathers");
+    let off = "disc_id.on = false";
+    let two = [
+        pressing("1", "g", 1987, &[&FIRST]),
+        pressing("2", "h", 1987, &[&FIRST]),
+    ];
+    store(&rig, decided(&only(&rig), &one()).await);
+    assert_eq!(fate(&rig, off), WITHDRAWN);
+    assert_eq!(fate(&rig, "disc_id.fit.album = 1.0"), WITHDRAWN);
+    // A policy that may find it still, and so may find another as well. The
+    // one that now only asks attaches nothing.
+    for other in ["toc.fit.album = 1.0", "disc_id.outcome = \"ask\""] {
+        assert_eq!(fate(&rig, other), DEMOTED, "{other}");
+    }
+    store(&rig, decided(&only(&rig), &known(&two)).await);
+    assert_eq!(fate(&rig, "toc.fit.album = 1.0"), DUE);
+    assert_eq!(fate(&rig, off), WITHDRAWN);
+    // No step decided that there is nothing to look up.
+    std::fs::remove_file(rig.root().join(FOLDER).join("rip.log")).unwrap();
+    rig.scan();
+    store(&rig, decided(&only(&rig), &Fake::default()).await);
+    assert_eq!(fate(&rig, off), DUE);
+}
+
+#[tokio::test]
+async fn match_by_a_scheme_that_is_not_tried_is_withdrawn() {
+    let id = "00000000-0000-4000-8000-0000000000c9";
+    let tag = format!("MusicBrainz Album Id\0{id}");
+    let rig = single(&[("TXXX", &tag)], "rip.log", "");
+    let (_, fake) = tagged(&FIRST);
+    let found = decided(&only(&rig), &fake).await;
+    assert_eq!(found.step.as_deref(), Some("file_identifier"));
+    store(&rig, found);
+    let schemes = |all: &str| format!("file_identifier.schemes = [{all}]");
+    assert_eq!(fate(&rig, &schemes("\"discogs:release\"")), WITHDRAWN);
+    assert_eq!(fate(&rig, &schemes("\"musicbrainz:release\"")), DEMOTED);
+}
+
+/// Nothing can be compared or looked up, and the policy counts all the same.
+#[tokio::test]
+async fn policy_counts_for_a_release_whose_files_are_all_away() {
+    let mut rig = ripped();
+    store(&rig, decided(&only(&rig), &one()).await);
+    files(&mut rig, "b", &SECOND, 30, &[("TALB", "Copper Hours")]);
+    std::fs::remove_dir_all(rig.root().join(FOLDER)).unwrap();
+    rig.scan();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let release = *read.decisions.keys().next().unwrap();
+    assert!(read.releases.iter().all(|(id, _)| *id != release));
+    let found = |overrides: &str| {
+        let found = checked(&rig, &attaching(overrides), READER);
+        // The other release.
+        assert_eq!(found.pending.len(), 1);
+        (found.demoted, found.withdrawn)
+    };
+    assert_eq!(found(""), (vec![], vec![]));
+    assert_eq!(found("disc_id.on = false"), (vec![], vec![release]));
+    assert_eq!(found("disc_id.outcome = \"ask\""), (vec![release], vec![]));
+}
+
+#[tokio::test]
+async fn late_write_changes_nothing() {
+    let mut rig = ripped();
+    let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let decision = decided(&only(&rig), &fake).await;
+    let mark = store(&rig, decision.clone());
+    files(&mut rig, "b", &SECOND, 30, &[("TALB", "Copper Hours")]);
+    rig.scan();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    assert_ne!(read.mark, mark);
+    let release = *read.decisions.keys().next().unwrap();
+    let revision = rig.library.meta().unwrap().revision;
+    let all = BTreeMap::from([(release, decision)]).into();
+    assert!(!rig.library.store_decisions(mark, all).unwrap());
+    let withdrawn = rig
+        .library
+        .settle_decisions(mark, Vec::new(), vec![release]);
+    assert!(!withdrawn.unwrap());
+    // Not even a revision.
+    assert_eq!(rig.library.meta().unwrap().revision, revision);
+    let after = rig.library.identifiable().unwrap().unwrap();
+    assert_eq!(after.decisions, read.decisions);
+}
+
+#[tokio::test]
+async fn decision_about_a_release_that_is_no_more_is_withdrawn() {
+    let rig = ripped();
+    let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let mark = store(&rig, decided(&only(&rig), &fake).await);
+    // It is of another release now, as after that one was joined to this.
+    crate::invent::testing::tamper(
+        &rig.library,
+        "INSERT INTO entity (kind, public_uuid, rev)
+         VALUES ('release', x'99999999999999999999999999999999', 1);
+         UPDATE release_identification
+         SET release_id = (SELECT id FROM entity
+                           WHERE public_uuid = x'99999999999999999999999999999999');",
+    );
+    let old = Id::from_bytes([0x99; 16]);
+    let now = checked(&rig, &attaching(""), READER);
+    assert_eq!((now.withdrawn, now.pending.len()), (vec![old], 1));
+    let settled = rig.library.settle_decisions(mark, Vec::new(), vec![old]);
+    assert!(settled.unwrap());
+    assert!(!rig.library.any_decision().unwrap());
+}
+
+/// One damaged row costs its own release a lookup, and no other release
+/// anything.
+#[tokio::test]
+async fn decision_that_cannot_be_read_counts_as_none() {
+    let mut rig = ripped();
+    files(&mut rig, "b", &SECOND, 30, &[("TALB", "Copper Hours")]);
+    rig.scan();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let mut all = BTreeMap::new();
+    for (release, evidence) in &read.releases {
+        all.insert(*release, decided(evidence, &fake).await);
+    }
+    let found = *all.iter().find(|(_, of)| of.edition.is_some()).unwrap().0;
+    let stored = rig.library.store_decisions(read.mark, all.into());
+    assert!(stored.unwrap());
+    // Not what a candidate is, and no text at all.
+    for damaged in ["'{}'", "CAST(x'ff' AS TEXT)"] {
+        let damage = format!(
+            "UPDATE release_identification SET basis_json = {damaged}
+             WHERE basis_json IS NOT NULL"
+        );
+        crate::invent::testing::tamper(&rig.library, &damage);
+        let left = checked(&rig, &attaching(""), READER);
+        let pending: Vec<Id> = left.pending.iter().map(|(release, _)| *release).collect();
+        assert_eq!((left.withdrawn, pending), (Vec::new(), vec![found]));
+    }
+}
+
+#[test]
+fn row_that_contradicts_itself_is_refused() {
+    let rig = ripped();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let release = read.releases[0].0;
+    let tamper = |change: &str| {
+        rig.library.run_on_writer_for_test({
+            let change = change.to_owned();
+            move |connection| {
+                let transaction = connection.transaction()?;
+                transaction.execute(
+                    "INSERT INTO release_identification
+                       (release_id, outcome, step, edition_scheme, edition_value, album_scheme,
+                        album_value, owned, basis_json, identifying_hash, describing_hash,
+                        policy_version, reader_version, decided_at_ms, rev)
+                     SELECT id, 'suggested', 'disc_id', 'a', 'b', 'c', 'd', 1, '{}',
+                            zeroblob(32), zeroblob(32), '1', '1', 1, 1
+                     FROM entity WHERE public_uuid = ?1",
+                    [release.as_bytes()],
+                )?;
+                transaction.execute(&format!("UPDATE release_identification SET {change}"), [])?;
+                Ok(())
+            }
+        })
+    };
+    // Each is one change from a row that is taken.
+    let none = "edition_scheme = NULL, edition_value = NULL, basis_json = NULL";
+    let no_album = "album_scheme = NULL, album_value = NULL";
+    for taken in [
+        "outcome = 'attached'".to_owned(),
+        format!("{no_album}, owned = 0"),
+        format!("outcome = 'tie', {none}, {no_album}, owned = 0"),
+        format!("outcome = 'nothing', {none}, {no_album}, owned = 0, step = NULL"),
+    ] {
+        tamper(&taken).unwrap();
+    }
+    for refused in [
+        format!("outcome = 'other', {none}, {no_album}, owned = 0"),
+        "outcome = 'tie'".to_owned(),
+        "outcome = 'attached', step = NULL".to_owned(),
+        "step = NULL".to_owned(),
+        format!("outcome = 'tie', {none}, {no_album}, owned = 0, step = NULL"),
+        "step = ''".to_owned(),
+        "reason = ''".to_owned(),
+        "edition_scheme = NULL".to_owned(),
+        "edition_value = NULL".to_owned(),
+        "edition_scheme = ''".to_owned(),
+        "edition_value = ''".to_owned(),
+        "basis_json = NULL".to_owned(),
+        "album_scheme = NULL".to_owned(),
+        "album_value = NULL".to_owned(),
+        "album_scheme = ''".to_owned(),
+        "album_value = ''".to_owned(),
+        "owned = 2".to_owned(),
+        // Nothing shows which release it is.
+        no_album.to_owned(),
+        format!("outcome = 'nothing', {none}, owned = 0"),
+        format!("outcome = 'nothing', {none}, {no_album}"),
+        "identifying_hash = zeroblob(31)".to_owned(),
+        "describing_hash = zeroblob(31)".to_owned(),
+        "policy_version = ''".to_owned(),
+        "reader_version = ''".to_owned(),
+        "release_id = NULL".to_owned(),
+    ] {
+        assert!(tamper(&refused).is_err(), "{refused}");
+    }
+}
+
+/// A rebuild of the catalog empties `release`, and never `entity`.
+#[test]
+fn decision_refers_to_the_durable_identity() {
+    let rig = ripped();
+    let target = rig.library.read(|connection| {
+        let list =
+            "SELECT \"table\", \"to\" FROM pragma_foreign_key_list('release_identification')";
+        Ok(connection.query_row(list, [], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?)
+    });
+    assert_eq!(target.unwrap(), ("entity".to_owned(), "id".to_owned()));
+}
+
+/// The release is the same one once the catalog is made again from nothing,
+/// and so is its evidence.
+#[test]
+fn rebuilt_catalog_keeps_every_decision() {
+    let scratch = crate::testing::Scratch::new();
+    let path = crate::testing::scanned_library(scratch.path());
+    let open = || {
+        let clock = std::sync::Arc::new(crate::testing::FixedClock::at(2_000));
+        let entropy = std::sync::Arc::new(crate::OsEntropy);
+        crate::LibraryStore::open(&path, crate::testing::HUB, clock, entropy).unwrap()
+    };
+    let library = open();
+    let read = library.identifiable().unwrap().unwrap();
+    let (release, evidence) = &read.releases[0];
+    let tie = Identified {
+        step: Some("disc_id"),
+        decision: Decision::Tie,
+    };
+    let policy = attaching("");
+    let versions = Versions {
+        policy: policy.recorded_version(),
+        reader: READER.to_owned(),
+    };
+    let decision = tie.into_stored(evidence, versions).unwrap();
+    let all = BTreeMap::from([(*release, decision)]).into();
+    assert!(library.store_decisions(read.mark, all).unwrap());
+    let before = library.identifiable().unwrap().unwrap().decisions;
+    library.close().unwrap();
+    crate::resolver_task_tests::wipe_all_derived_tables(&path);
+    let library = open();
+    // Nothing is read while the catalog is behind.
+    assert!(library.identifiable().unwrap().is_none());
+    assert!(library.catch_up_catalog_unbounded().unwrap().projected);
+    let read = library.identifiable().unwrap().unwrap();
+    assert_eq!(read.decisions, before);
+    let decided = *before.keys().next().unwrap();
+    let found = check(read, &policy, Some(READER)).unwrap();
+    assert_eq!((found.demoted, found.withdrawn), (Vec::new(), Vec::new()));
+    // Only the other release is to be identified.
+    assert_eq!(found.pending.len(), 1);
+    assert_ne!(found.pending[0].0, decided);
+    library.close().unwrap();
 }

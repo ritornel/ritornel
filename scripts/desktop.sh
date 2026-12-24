@@ -141,7 +141,7 @@ serve() {
     # The server stops when its standard input closes: when this script ends.
     exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
     log=$(mktemp)
-    "$server" serve --owned --data-dir "$data" --no-media-session \
+    "$server" serve --owned --data-dir "$data" --no-media-session --no-lookups \
         --listen 127.0.0.1:0 --output null --log-level warn ${RITORNEL_GPUI_SERVE_ARGS:-} <&3 >>"$log" 2> >(tee -a "$log" >&2) &
     served=$!
     trap 'kill $served 2>/dev/null; rm -f "$log"' EXIT

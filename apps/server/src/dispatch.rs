@@ -176,6 +176,7 @@ impl Drop for ScanGuard<'_> {
             && !self.0.is_stopping()
         {
             self.0.wake_color_fill();
+            self.0.identifying.wake();
         }
     }
 }
@@ -264,6 +265,10 @@ pub(crate) struct CoreServices {
     pub(crate) fail_after_ingest: bool,
     pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
     pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
+    /// What the library's albums are identified by, over the catalogue's own
+    /// client where that is the same service. None when online lookups are off
+    /// for this run, or it has no service to ask.
+    pub(crate) online: Option<crate::identifying::Online>,
     pub(crate) watch: Option<crate::watch::Watching>,
     pub(crate) backups: Option<crate::backup::Backups>,
     #[cfg(feature = "transcode")]
@@ -460,6 +465,8 @@ pub(crate) struct Core {
     fanout: Arc<Fanout>,
     /// Background keep-warm trigger for the History search index.
     search_warm: Arc<crate::search_warm::SearchWarmer>,
+    /// What tells the identification of albums that something may be due.
+    identifying: Arc<crate::identifying::Identifying>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
     /// The cover cache.
@@ -581,10 +588,13 @@ impl Core {
             u64::try_from(started_at_ms).unwrap_or(1),
         );
         let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
-        #[cfg(feature = "portable-sync")]
-        let fanout = Arc::new(Fanout::telling(synced.lines(), Arc::clone(&search_warm)));
-        #[cfg(not(feature = "portable-sync"))]
-        let fanout = Arc::new(Fanout::with_search_warm(Arc::clone(&search_warm)));
+        let identifying = Arc::new(crate::identifying::Identifying::default());
+        let fanout = Arc::new(Fanout::telling(
+            #[cfg(feature = "portable-sync")]
+            synced.lines(),
+            Arc::clone(&search_warm),
+            Arc::clone(&identifying),
+        ));
         let signer = stores
             .server
             .signer()
@@ -644,6 +654,7 @@ impl Core {
             disposals: Arc::new(tokio_watch::Sender::new(0)),
             fanout,
             search_warm,
+            identifying,
             #[cfg(feature = "portable-sync")]
             synced,
             #[cfg(feature = "upnp")]
@@ -725,6 +736,16 @@ impl Core {
         });
         core.with_stores(|stores| core.follow_stored_awake(stores));
         Ok(core)
+    }
+
+    /// What tells the identification of albums that something may be due.
+    pub(crate) fn identifying(&self) -> &crate::identifying::Identifying {
+        &self.identifying
+    }
+
+    /// A new ID.
+    pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
+        ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
     }
 
     /// Wakes the background pass that fills missing picture dominant colours.
@@ -921,12 +942,6 @@ impl Core {
     #[cfg(feature = "portable-sync")]
     pub(crate) fn synced(&self) -> &crate::devices::Devices {
         &self.synced
-    }
-
-    /// A new ID.
-    #[cfg(feature = "portable-sync")]
-    pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
-        ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
     }
 
     /// A new ID, for a device to compare.

@@ -26,7 +26,7 @@ pub struct Identifier {
 }
 
 /// What an album's files say.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Album {
     /// The names of the album, the one that most files give first.
     pub names: Vec<String>,
@@ -38,7 +38,7 @@ pub struct Album {
 }
 
 /// What one file says. What it does not say is empty.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct File {
     /// The track's title.
     pub title: String,

@@ -62,7 +62,7 @@ function Start-Served([string]$Data) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $server
     foreach ($arg in @('serve', '--owned', '--data-dir', $Data, '--listen', '127.0.0.1:0',
-            '--output', 'null', '--log-level', 'warn', '--no-media-session')) {
+            '--output', 'null', '--log-level', 'warn', '--no-media-session', '--no-lookups')) {
         $info.ArgumentList.Add($arg)
     }
     $info.UseShellExecute = $false

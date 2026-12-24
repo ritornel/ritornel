@@ -18,6 +18,7 @@ pub mod artist_pictures;
 pub mod covers;
 pub mod curation_store;
 pub mod identification;
+pub mod identification_store;
 pub mod list;
 pub mod lookup_store;
 pub mod media;

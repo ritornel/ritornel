@@ -222,6 +222,12 @@ impl Stores {
     pub(crate) fn server(&self) -> &ServerStore {
         &self.server
     }
+
+    /// The same, to open another core on.
+    #[cfg(all(test, feature = "musicbrainz"))]
+    pub(crate) fn server_handle(&self) -> Arc<ServerStore> {
+        Arc::clone(&self.server)
+    }
 }
 
 impl Core {

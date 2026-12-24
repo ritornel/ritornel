@@ -59,11 +59,29 @@ impl Step<'_> {
         }
     }
 
+    /// Whether it may find a release whose identifier is of this scheme.
+    pub fn may_find(self, scheme: &str) -> bool {
+        match self {
+            Self::FileIdentifier(step) => step.0.schemes.iter().any(|of| of == scheme),
+            Self::DiscId(_) | Self::Toc { .. } => true,
+        }
+    }
+
     /// The most that the step may do with a release that fits.
     pub fn outcome(self) -> Outcome {
         match self {
             Self::FileIdentifier(step) => step.0.outcome,
             Self::DiscId(step) | Self::Toc { discs: step, .. } => step.outcome,
+        }
+    }
+}
+
+impl<'a> Step<'a> {
+    /// When a release fits, by this step.
+    pub fn limits(self) -> Limits<'a> {
+        match self {
+            Self::FileIdentifier(step) => step.limits(),
+            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.limits(),
         }
     }
 }
@@ -263,7 +281,7 @@ impl Policy {
         })
     }
 
-    /// What to record with a release that this policy attached, such as
+    /// What to record with what this policy decided about a release, such as
     /// `1-` and 40 hex digits: the shipped version, and a hash of every
     /// setting in force. The same settings always give the same value, however
     /// they were written, and others give another.
@@ -430,9 +448,9 @@ mod tests {
     }
 
     #[test]
-    fn shipped_policy_attaches_what_the_files_name() {
+    fn shipped_policy_suggests_what_the_files_name() {
         let step = step("");
-        assert_eq!(step.outcome, Outcome::Attach);
+        assert_eq!(step.outcome, Outcome::Ask);
         assert_eq!(step.schemes, ["musicbrainz:release", "discogs:release"]);
         assert_eq!(step.max_identifiers, 4);
         let Thresholds {
@@ -452,7 +470,7 @@ mod tests {
         assert_eq!(names(""), ["file_identifier", "disc_id", "toc"]);
         let shipped = shipped();
         let outcomes: Vec<_> = shipped.steps().map(Step::outcome).collect();
-        assert_eq!(outcomes, [Outcome::Attach; 3]);
+        assert_eq!(outcomes, [Outcome::Ask; 3]);
         let last = shipped.steps().last();
         let waits = |step| {
             matches!(
@@ -465,13 +483,7 @@ mod tests {
         };
         assert!(last.is_some_and(waits));
         // A release fits by the same limits, however it was found.
-        let limits: Vec<_> = shipped
-            .steps()
-            .map(|step| match step {
-                Step::FileIdentifier(step) => step.limits(),
-                Step::DiscId(step) | Step::Toc { discs: step, .. } => step.limits(),
-            })
-            .collect();
+        let limits: Vec<_> = shipped.steps().map(Step::limits).collect();
         assert!(limits.iter().all(|of| *of == limits[0]));
     }
 
@@ -487,13 +499,13 @@ mod tests {
         let changed = step(
             r#"
             [file_identifier]
-            outcome = "ask"
+            outcome = "attach"
             schemes = ["discogs:release"]
             fit.titles = 1
             "#,
         );
         let mut expected = step("");
-        expected.outcome = Outcome::Ask;
+        expected.outcome = Outcome::Attach;
         expected.schemes = vec!["discogs:release".to_owned()];
         expected.fit.titles = 1.0;
         assert_eq!(changed, expected);
@@ -595,11 +607,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 4", "version = 0", "counts from 1"),
-            ("version = 4", "", "missing field `version`"),
+            ("version = 5", "version = 0", "counts from 1"),
+            ("version = 5", "", "missing field `version`"),
             (
-                "version = 4",
-                "version = 4\nname = \"x\"",
+                "version = 5",
+                "version = 5\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -644,7 +656,7 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("4", 40));
+        assert_eq!((version, digest.len()), ("5", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
@@ -656,7 +668,7 @@ mod tests {
         let mut seen = HashSet::from([shipped.clone()]);
         for (setting, value) in [
             ("on", "false"),
-            ("outcome", "\"ask\""),
+            ("outcome", "\"attach\""),
             ("schemes", "[\"discogs:release\", \"musicbrainz:release\"]"),
             ("schemes", "[\"musicbrainz:release\"]"),
             ("max_identifiers", "5"),
@@ -675,26 +687,26 @@ mod tests {
             let changed = recorded(&format!("[file_identifier]\n{setting} = {value}"));
             assert!(seen.insert(changed), "{setting} = {value}");
         }
-        for change in ["on = false", "outcome = \"ask\"", "fit.titles = 0.91"] {
+        for change in ["on = false", "outcome = \"attach\"", "fit.titles = 0.91"] {
             for step in ["disc_id", "toc"] {
                 let changed = recorded(&format!("[{step}]\n{change}"));
                 assert!(seen.insert(changed), "{step}: {change}");
             }
         }
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 4", "version = 5", 1);
+        let next = SHIPPED.replacen("version = 5", "version = 6", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("5-"));
+        assert!(next.recorded_version().starts_with("6-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
-    /// A new value for the same settings would make every album attached
-    /// before look as if another policy had attached it.
+    /// A new value for the same settings would make every album decided
+    /// before look as if another policy had decided it.
     #[test]
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "4-a94dc74a8682fd36538b0299617a0dd15488f092"
+            "5-b43107751983f10a8f8c8bd4a04622fd15b04733"
         );
     }
 }

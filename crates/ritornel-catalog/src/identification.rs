@@ -1,6 +1,7 @@
 //! What an album's release is identified by: what its files say, and the
 //! discs that the rip logs and CUE sheets beside them describe. It only
-//! reads. See docs/internals/identification.md.
+//! reads. `identification_store.rs` stores what was decided by it. See
+//! docs/internals/identification.md.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -10,6 +11,7 @@ use ritornel_domain::identify::{Album, File, Identifier};
 use ritornel_domain::layout::Toc;
 use ritornel_store::{cold, migrate, sqlite};
 use rusqlite::Connection;
+use serde::Serialize;
 
 use crate::resolver_task::{InRamDisc, load_in, read_discs, rows};
 use crate::{Error, Id};
@@ -28,8 +30,30 @@ pub struct Evidence {
     pub discs: Vec<Disc>,
 }
 
+/// A hash of each of the two parts of the evidence. Evidence written in another
+/// form counts as other evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceHashes {
+    /// Of the identifiers and the discs, which are looked up.
+    pub identifying: [u8; 32],
+    /// Of the names, titles, artists and lengths, which are compared.
+    pub describing: [u8; 32],
+}
+
+impl Evidence {
+    /// The hashes that a decision is stored with, to tell what has changed
+    /// since.
+    pub fn hashes(&self) -> Result<EvidenceHashes, Error> {
+        let hash = |json: Vec<u8>| *blake3::hash(&json).as_bytes();
+        Ok(EvidenceHashes {
+            identifying: hash(serde_json::to_vec(&(&self.identifiers, &self.discs))?),
+            describing: hash(serde_json::to_vec(&self.album)?),
+        })
+    }
+}
+
 /// A disc of an album.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Disc {
     /// Which of the album's files are its tracks, by their places from 0.
     pub files: Vec<usize>,

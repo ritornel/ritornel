@@ -1,0 +1,326 @@
+//! The decisions about which album each release is, in
+//! `release_identification`. They are no corrections of the library: nothing
+//! here changes a tag, the catalog or the ledger of a listener's answers. See
+//! "Stored decisions" in docs/internals/identification.md.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ritornel_domain::identify::{Candidate, Identifier};
+use ritornel_store::{InvalidationSet, WriteScope};
+use rusqlite::Connection;
+
+use crate::identification::{Evidence, EvidenceHashes, Releases};
+use crate::resolver_task::{EvidenceKey, evidence_key, rows};
+use crate::{Catalog, Error, Id, WriteRequest};
+
+/// What the writes here are recorded as.
+const METHOD: &str = "library.identify";
+
+/// A decision about a release, as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDecision {
+    /// What was decided.
+    pub outcome: DecisionOutcome,
+    /// The step of the policy that decided it. There is none when no step had
+    /// anything to look up.
+    pub step: Option<String>,
+    /// Why it is not attached, where there is more to say than the outcome.
+    pub reason: Option<String>,
+    /// The album, where the step told it.
+    pub album: Option<Identifier>,
+    /// The release of the album that fits. An attached or suggested release
+    /// has one, and no other does.
+    pub edition: Option<Candidate>,
+    /// Whether the files are known to be of that very release.
+    pub owned: bool,
+    /// The evidence that it rests on.
+    pub evidence: EvidenceHashes,
+    /// The policy and the readers that it was made with.
+    pub versions: Versions,
+}
+
+/// What was decided about a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionOutcome {
+    /// It is this album.
+    Attached,
+    /// It seems to be this album, which is left to the listener.
+    Suggested,
+    /// Albums that cannot be told apart fit it.
+    Tie,
+    /// No album was found.
+    Nothing,
+}
+
+impl DecisionOutcome {
+    /// Its word, as it is stored.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attached => "attached",
+            Self::Suggested => "suggested",
+            Self::Tie => "tie",
+            Self::Nothing => "nothing",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        let mut all = [Self::Attached, Self::Suggested, Self::Tie, Self::Nothing].into_iter();
+        all.find(|outcome| outcome.as_str() == word)
+    }
+}
+
+/// What a decision was made with besides the evidence. Another of either may
+/// decide otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Versions {
+    /// The policy's recorded version.
+    pub policy: String,
+    /// The versions of how the services' replies are read.
+    pub reader: String,
+}
+
+/// How far the library had come when it was read. Nothing a release is
+/// identified by changes without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark(EvidenceKey);
+
+/// The library as one read of it found it: its releases with what each is
+/// identified by, and the decisions about them.
+#[derive(Debug)]
+pub struct Identifiable {
+    /// How far it had come.
+    pub mark: Mark,
+    /// What each release with files is identified by, the most played first,
+    /// and of those played alike the one added last.
+    pub releases: Vec<(Id, Evidence)>,
+    /// The decisions, by release. One may be about a release that has no files
+    /// now, such as one on a drive that is not there. One that cannot be read
+    /// is left out.
+    pub decisions: BTreeMap<Id, StoredDecision>,
+    /// The releases with a decision that are no more: joined to another, or
+    /// undone.
+    pub gone: Vec<Id>,
+}
+
+/// How far the library has come, or `None` while the catalog has yet to show
+/// the last change to it.
+fn mark(connection: &Connection) -> Result<Option<Mark>, Error> {
+    let (_, key) = evidence_key(connection)?;
+    // A reply stored for a correction is no evidence here.
+    let key = EvidenceKey {
+        lookup_id: 0,
+        ..key
+    };
+    Ok((key.catalog_rev == key.projected_catalog_rev).then_some(Mark(key)))
+}
+
+fn identifier(scheme: Option<String>, value: Option<String>) -> Option<Identifier> {
+    let (scheme, value) = scheme.zip(value)?;
+    Some(Identifier { scheme, value })
+}
+
+/// Reads one row of `release_identification`.
+fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
+    let outcome: String = row.get("outcome")?;
+    let basis: Option<String> = row.get("basis_json")?;
+    let id = identifier(row.get("edition_scheme")?, row.get("edition_value")?);
+    Ok(StoredDecision {
+        outcome: DecisionOutcome::parse(&outcome)
+            .ok_or(Error::Corrupt("what a release was identified as"))?,
+        step: row.get("step")?,
+        reason: row.get("reason")?,
+        album: identifier(row.get("album_scheme")?, row.get("album_value")?),
+        edition: basis
+            .map(|basis| serde_json::from_str(&basis))
+            .transpose()?
+            .zip(id)
+            .map(|(basis, id)| Candidate { id, ..basis }),
+        owned: row.get("owned")?,
+        evidence: EvidenceHashes {
+            identifying: row.get("identifying_hash")?,
+            describing: row.get("describing_hash")?,
+        },
+        versions: Versions {
+            policy: row.get("policy_version")?,
+            reader: row.get("reader_version")?,
+        },
+    })
+}
+
+/// Every decision that can be read, by the release's public ID.
+fn decisions(connection: &Connection) -> Result<BTreeMap<Id, StoredDecision>, Error> {
+    let mut statement = connection.prepare(
+        "SELECT e.public_uuid, i.*
+         FROM release_identification i JOIN entity e ON e.id = i.release_id",
+    )?;
+    let mut found = statement.query([])?;
+    let mut all = BTreeMap::new();
+    while let Some(row) = found.next()? {
+        let release = Id::from_bytes(row.get("public_uuid")?);
+        match decision(row) {
+            Ok(decision) => {
+                all.insert(release, decision);
+            }
+            // Also one that SQLite cannot give as what its column holds.
+            Err(error) => tracing::warn!(
+                %release, %error,
+                "a stored decision cannot be read, and counts as none"
+            ),
+        }
+    }
+    Ok(all)
+}
+
+impl Catalog {
+    /// How far the library has come, or `None` while the catalog has yet to
+    /// show the last change to it.
+    pub fn identification_mark(&self) -> Result<Option<Mark>, Error> {
+        self.read(mark)
+    }
+
+    /// Whether there is a decision about any release.
+    pub fn any_decision(&self) -> Result<bool, Error> {
+        self.read(|connection| {
+            Ok(connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM release_identification)",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// Reads the library, or nothing while the catalog has yet to show the
+    /// last change to it. It reads every file's tags, which takes a while on
+    /// a large library.
+    pub fn identifiable(&self) -> Result<Option<Identifiable>, Error> {
+        self.read_snapshot(|connection| {
+            let Some(mark) = mark(connection)? else {
+                return Ok(None);
+            };
+            let releases = Releases::read(connection)?;
+            let ordered = rows(
+                connection,
+                "SELECT public_uuid FROM release ORDER BY plays DESC, added_at_ms DESC, id DESC",
+                |row| Ok(Id::from_bytes(row.get("public_uuid")?)),
+            )?;
+            let decisions = decisions(connection)?;
+            let known: BTreeSet<Id> = ordered.iter().copied().collect();
+            let gone = decisions.keys().filter(|id| !known.contains(id));
+            let gone = gone.copied().collect();
+            let with_files = ordered
+                .into_iter()
+                .filter_map(|id| Some((id, releases.evidence(id)?)));
+            Ok(Some(Identifiable {
+                mark,
+                releases: with_files.collect(),
+                decisions,
+                gone,
+            }))
+        })
+    }
+
+    /// Withdraws the decisions about the releases `withdrawn`, and makes the
+    /// matches of those `demoted` suggestions that are not owned. The hash of
+    /// zeros is of no evidence, so such a release is looked up again also when
+    /// its files or the policy are changed back. Changes nothing, and says so
+    /// with `false`, when the library is no longer as it was at `at`.
+    pub fn settle_decisions(
+        &self,
+        at: Mark,
+        demoted: Vec<Id>,
+        withdrawn: Vec<Id>,
+    ) -> Result<bool, Error> {
+        self.write_decisions(at, move |connection, _, rev| {
+            let mut demote = connection.prepare(
+                "UPDATE release_identification
+                 SET outcome = 'suggested', owned = 0, describing_hash = zeroblob(32), rev = ?2
+                 WHERE release_id = (SELECT id FROM entity WHERE public_uuid = ?1)",
+            )?;
+            for release in &demoted {
+                demote.execute((release.as_bytes(), rev))?;
+            }
+            let mut withdraw = connection.prepare(
+                "DELETE FROM release_identification
+                 WHERE release_id = (SELECT id FROM entity WHERE public_uuid = ?1)",
+            )?;
+            for release in &withdrawn {
+                withdraw.execute([release.as_bytes()])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores these decisions, each in place of the one before about its
+    /// release. The library had their evidence at `at`. Changes nothing, and
+    /// says so with `false`, when it is no longer as it was then.
+    pub fn store_decisions(
+        &self,
+        at: Mark,
+        decisions: Arc<BTreeMap<Id, StoredDecision>>,
+    ) -> Result<bool, Error> {
+        self.write_decisions(at, move |connection, now_ms, rev| {
+            let mut insert = connection.prepare(
+                "INSERT OR REPLACE INTO release_identification
+                   (release_id, outcome, step, reason, album_scheme, album_value,
+                    edition_scheme, edition_value, owned, basis_json, identifying_hash,
+                    describing_hash, policy_version, reader_version, decided_at_ms, rev)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                 FROM entity WHERE public_uuid = ?1",
+            )?;
+            for (release, decision) in &*decisions {
+                let edition = decision.edition.as_ref();
+                let [album, edition_id] = [decision.album.as_ref(), edition.map(|of| &of.id)]
+                    .map(|id| id.map(|id| (&id.scheme, &id.value)).unzip());
+                insert.execute(rusqlite::params![
+                    release.as_bytes(),
+                    decision.outcome.as_str(),
+                    decision.step,
+                    decision.reason,
+                    album.0,
+                    album.1,
+                    edition_id.0,
+                    edition_id.1,
+                    decision.owned,
+                    edition.map(serde_json::to_string).transpose()?,
+                    decision.evidence.identifying,
+                    decision.evidence.describing,
+                    decision.versions.policy,
+                    decision.versions.reader,
+                    now_ms,
+                    rev
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `work` with the time and the revision to stamp, in a transaction
+    /// that finds the library as it was at `at`, or not at all.
+    fn write_decisions(
+        &self,
+        at: Mark,
+        work: impl FnOnce(&Connection, i64, i64) -> Result<(), Error> + Send + 'static,
+    ) -> Result<bool, Error> {
+        let request = WriteRequest {
+            method: METHOD,
+            command: None,
+            client: None,
+        };
+        let scoped = request
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+            .search_when_marked();
+        let written = self.write(scoped, move |write| {
+            if mark(write.connection())? != Some(at) {
+                return Err(Error::Unchanged);
+            }
+            work(write.connection(), write.now_ms(), write.rev())?;
+            Ok(String::new())
+        });
+        match written {
+            Ok(_) => Ok(true),
+            Err(Error::Unchanged) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}

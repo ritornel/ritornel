@@ -372,6 +372,15 @@ impl Server {
         let musicbrainz_url = run.musicbrainz_url.as_deref();
         #[cfg(not(any(test, feature = "test-hooks")))]
         let musicbrainz_url = None;
+        // A build with the test hooks identifies albums against a loopback
+        // fake alone, so that no test reaches the service by default.
+        #[cfg(any(test, feature = "test-hooks"))]
+        let lookups = run.identification.lookups && musicbrainz_url.is_some();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let lookups = run.identification.lookups;
+        let policy = Arc::new(run.identification.policy()?);
+        let (catalogue, online) =
+            crate::dispatch::catalogue(musicbrainz_url, Arc::clone(&policy)).unzip();
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -390,7 +399,8 @@ impl Server {
                 #[cfg(any(test, feature = "test-hooks"))]
                 audio_pace: run.audio_pace,
                 lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
-                catalogue: crate::dispatch::catalogue(musicbrainz_url),
+                catalogue,
+                online: online.filter(|_| lookups),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
                 #[cfg(feature = "transcode")]
@@ -443,6 +453,7 @@ impl Server {
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
         background.spawn(Arc::clone(&core).run_color_fill());
         background.spawn(crate::search_warm::run(Arc::clone(&core)));
+        background.spawn(crate::identifying::run(Arc::clone(&core), policy));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(

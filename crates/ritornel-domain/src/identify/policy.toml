@@ -1,14 +1,18 @@
 # How an album's release is identified at an online service. The steps are
-# tried in order. Raise `version` with any change: what is attached to an album
-# records it.
-version = 4
+# tried in order. Raise `version` with any change: what is decided about an
+# album records it.
+#
+# Every step only suggests what it finds, as a listener has no way yet to
+# refuse a match. `[identification.policy]` in the server's config.toml can
+# change any setting, by the step's kind.
+version = 5
 
 # A release that the album's files name by its ID at a service.
 [[step]]
 kind = "file_identifier"
 on = true
 # The most it may do with a release that fits: `attach` it, or `ask` first.
-outcome = "attach"
+outcome = "ask"
 # The kinds of ID to try, in this order.
 schemes = ["musicbrainz:release", "discogs:release"]
 # The most IDs of one album to look up. When the files have more, a release
@@ -46,7 +50,7 @@ various_files = 3
 [[step]]
 kind = "disc_id"
 on = true
-outcome = "attach"
+outcome = "ask"
 # Which release stands for the album when several of its pressings fit:
 # `earliest`, the one of the earliest year where that is known, and of those
 # the one with the lowest ID.
@@ -74,7 +78,7 @@ various_files = 3
 [[step]]
 kind = "toc"
 on = true
-outcome = "attach"
+outcome = "ask"
 # Whether to try it only when no step before it found a release to test. A tie
 # or an attached release ends the search in any case.
 only_without_candidate = true

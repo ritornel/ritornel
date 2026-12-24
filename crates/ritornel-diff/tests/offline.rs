@@ -93,7 +93,13 @@ impl Restore {
                         'an import found that the service does not have it',20,10,10,6);
                     INSERT INTO service_account VALUES
                     (1,zeroblob(16),'lastfm','Account',1,2,3,10,7);
-                    INSERT INTO library_setting VALUES(4,'scrobbling.restored.old','{}',6);"#,
+                    INSERT INTO library_setting VALUES(4,'scrobbling.restored.old','{}',6);
+                    INSERT INTO entity(id,kind,public_uuid,rev)
+                    VALUES(99,'release',x'99999999999999999999999999999999',7);
+                    INSERT INTO release_identification
+                    (release_id,outcome,owned,identifying_hash,describing_hash,policy_version,
+                     reader_version,decided_at_ms,rev)
+                    VALUES(99,'nothing',0,zeroblob(32),zeroblob(32),'1','1',10,7);"#,
                 )
                 .unwrap();
                 db.execute(

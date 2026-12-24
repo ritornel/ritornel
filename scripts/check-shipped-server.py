@@ -19,9 +19,9 @@ It checks that the binary:
   in it;
 - refuses `invent`, `identify` and `serve --invent-churn` as unknown
   arguments, and writes nothing to the data directory it was given;
-- lists `--no-volumes`, `--no-media-session` and `--no-watch` in its help, and not
-  `invent` or `identify`;
-- starts with all three switches on a new data directory, says it is ready,
+- lists `--no-volumes`, `--no-media-session`, `--no-watch` and `--no-lookups`
+  in its help, and not `invent` or `identify`;
+- starts with all four switches on a new data directory, says it is ready,
   answers `GET /v1/descriptor` at the address `server.json` names while its
   standard input is still open, and stops cleanly once it closes, as
   `--owned` asks.
@@ -217,7 +217,7 @@ def check_help(server: Path) -> None:
     done = run(server, "--help")
     if done.returncode != 0:
         fail(f"--help failed (exit {done.returncode}): {done.stderr.strip()}")
-    for option in ("--no-volumes", "--no-media-session", "--no-watch"):
+    for option in ("--no-volumes", "--no-media-session", "--no-watch", "--no-lookups"):
         if option not in done.stdout:
             fail(f"--help does not list {option}")
     for command in ("invent", "identify"):
@@ -241,6 +241,7 @@ def check_serves(server: Path, scratch: Path) -> None:
             "--no-volumes",
             "--no-media-session",
             "--no-watch",
+            "--no-lookups",
             "--log-level",
             "warn",
         ],

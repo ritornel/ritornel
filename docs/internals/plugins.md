@@ -53,7 +53,7 @@ The `client` feature of `ritornel-source` holds what the clients of web services
 
 Its `fake` feature adds the loopback service that the plugins' tests ask.
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource`, and only the developer's `identify` command calls it yet. `ritornel-device` now serves both mounted-volume families and USB MTP families.
+Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource`, and the server asks one of them, MusicBrainz, to identify albums (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job)). `ritornel-device` now serves both mounted-volume families and USB MTP families.
 
 ### Credits
 
@@ -81,7 +81,7 @@ A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescri
 
 A source that can list an album's editions gives an `EditionSource` from `editions`, which is `None` by default. `editions_of` takes an album's ID in its `album_scheme` and returns each `Edition`, with its ID and `Pressing`.
 
-Only the developer's `identify` command calls a credit source yet.
+The server reads only what tells an album from a release: nothing keeps or shows its credits yet.
 
 #### MusicBrainz
 
@@ -162,7 +162,7 @@ A `DiscSource` answers which releases have a disc, by its MusicBrainz disc ID. T
 
 Each `DiscRelease` has the release's ID and its album's, by which its other pressings are told from other albums, and the titles, version notes, artists and `Pressing` that `ReleaseCredits` has. Its `Medium`s are all its discs in order, each with its tracks and whether it is the disc asked about. See [`docs/internals/identification.md`](identification.md) for what is made of them.
 
-`ritornel-musicbrainz` sends the disc lookup that its `Catalogue` sends, with every page of a long answer, and nothing for each release. `read_disc` reads the reply with no network and no clock, and `reader_version` goes up when it would read the same reply differently. A reply without a field that it reads is a failure, and never a release that says less, and so is one with a release or an album whose ID is no MusicBrainz ID. IDs are read in lower case. For a disc, as for a release, only MusicBrainz's own `Not Found` means that it has none: any other 404 is a failure. For a table of contents it sends the same lookup with `toc` in place of the ID, over media of every format and without CD stubs. MusicBrainz then compares track lengths and gives the 25 closest releases at most, none as an empty list. With a count of 25 or more some may have been left out, so that answer is not `complete`. A page may hold fewer than asked for when its releases have many tracks, so the next is fetched until the reply's `release-count` is reached, and pages that disagree about the count, leave a gap, repeat a release or do not add up are a failure (`read_close`). A table of contents that no CD can have is refused before anything is sent. What `ritornel-domain` reads from the same reply for corrections (`read_disc_reply`) is apart from it. Only the developer's `identify` command asks a disc source yet.
+`ritornel-musicbrainz` sends the disc lookup that its `Catalogue` sends, with every page of a long answer, and nothing for each release. `read_disc` reads the reply with no network and no clock, and `reader_version` goes up when it would read the same reply differently. A reply without a field that it reads is a failure, and never a release that says less, and so is one with a release or an album whose ID is no MusicBrainz ID. IDs are read in lower case. For a disc, as for a release, only MusicBrainz's own `Not Found` means that it has none: any other 404 is a failure. For a table of contents it sends the same lookup with `toc` in place of the ID, over media of every format and without CD stubs. MusicBrainz then compares track lengths and gives the 25 closest releases at most, none as an empty list. With a count of 25 or more some may have been left out, so that answer is not `complete`. A page may hold fewer than asked for when its releases have many tracks, so the next is fetched until the reply's `release-count` is reached, and pages that disagree about the count, leave a gap, repeat a release or do not add up are a failure (`read_close`). A table of contents that no CD can have is refused before anything is sent. What `ritornel-domain` reads from the same reply for corrections (`read_disc_reply`) is apart from it.
 
 ## Shipped crates and Cargo features
 

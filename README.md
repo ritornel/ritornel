@@ -63,6 +63,19 @@ Where installs and data live:
 
 To add music, open **Settings › Library** in the desktop app and add a music folder—the first folder creates the library, and your music folder is only ever read. From the command line (with the desktop app or `ritornel-server serve` running), run `ritornelctl library create` and then `ritornelctl scan <folder>`.
 
+## MusicBrainz
+
+From its first start, a hub looks its albums up at [MusicBrainz](https://musicbrainz.org) in the background to find out which release each is. Upgrading an existing hub starts it too. It sends the MusicBrainz release IDs in your files' tags, and the disc IDs and track lengths (tables of contents) of discs that a rip log or CUE sheet describes, and no file name or path. What it finds is a suggestion, and changes neither your files nor what is shown.
+
+To stop it, put this in `config.toml` in the data directory and start the server again:
+
+```toml
+[identification]
+lookups = false
+```
+
+`ritornel-server serve --no-lookups` leaves it off for one run, such as one on a copy of a library. Looking up a folder yourself to correct its album is another setting (`ritornelctl curation musicbrainz on`), and is off until you turn it on.
+
 ## Last.fm
 
 Importing a history and scrobbling require a Last.fm API key of your own from [last.fm/api](https://www.last.fm/api/account/create). Put the key and secret in `lastfm.env` in the data directory, readable only by you (`chmod 600` on Unix):

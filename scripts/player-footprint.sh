@@ -107,7 +107,7 @@ mkdir "$work/data"
 # Run as the settings in this shell would not have it: on its own data
 # directory, named and logged as a new server is.
 env -u RITORNEL_NAME -u RITORNEL_LOG_LEVEL -u RITORNEL_BACKUP_DIR -u RITORNEL_LISTEN \
-  "$server" serve --data-dir "$work/data" --listen 127.0.0.1:0 --output default >"$work/ready" &
+  "$server" serve --data-dir "$work/data" --no-lookups --listen 127.0.0.1:0 --output default >"$work/ready" &
 pid=$!
 for _ in $(seq 100); do
   grep -q . "$work/ready" && break
