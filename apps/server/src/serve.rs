@@ -138,7 +138,8 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         #[cfg(feature = "discs")]
         discs: crate::DiscsRun {
             folder: settings.rips_dir.clone(),
-            ..crate::DiscsRun::default()
+            #[cfg(any(test, feature = "test-hooks"))]
+            image: None,
         },
         scan: Default::default(),
         playback: Default::default(),
