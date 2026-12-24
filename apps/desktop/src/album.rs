@@ -4,12 +4,14 @@
 //! stays beside the tracks while they scroll. Under the cover, one picture
 //! of your years with it; at the left, tracks by disc when there is
 //! more than one, with the other versions of the record under them. Last,
-//! under a rule, one quiet row of the artist's other records.
+//! under a rule each, one quiet row of the artist's other records and who made
+//! the album (`credits.rs`).
 //!
 //! What it reads: `albums.get` and `history.album`, and the artist's records
-//! for the row at the foot, read through a view that is closed at once. When
-//! the library changes it is read again; after a change of plays alone, only
-//! the album and your history with it.
+//! for the row at the foot, read through a view that is closed at once, and
+//! `albums.credits` apart from them. When the library changes it is read
+//! again; after a change of plays alone, only the album and your history with
+//! it, and after a change of matches or credits alone, only the credits.
 //!
 //! GPUI has no blur for an image, so the banner's and the wash's are made
 //! from the 128-pixel cover (`blur.rs`); a record with no cover has its
@@ -34,7 +36,7 @@ use ritornel_contract::{
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
 use crate::banner::{self, Actions, Banner};
-use crate::link::{Link, LinkEvent};
+use crate::link::{CreditsChanged, Link, LinkEvent};
 use crate::net::{Net, NoArt};
 use crate::player::{Doing, Player};
 use crate::problem::Problem;
@@ -43,6 +45,8 @@ use crate::theme;
 use crate::tracks::Tracks;
 use crate::wall::{PLAYER_BAR, TITLE_BAR, TileRow, viewport_of};
 use crate::words::{self, AlbumColumns, COLUMN_GAP, album_columns, pictured};
+
+mod credits;
 
 const MEASURE: f32 = 1400.;
 const COVER_TOP: f32 = 30.;
@@ -127,6 +131,7 @@ pub(crate) struct Album {
     page: Option<AlbumPage>,
     history: Option<HistoryOf>,
     more: Vec<AlbumTile>,
+    credits: credits::Credits,
     more_covers: crate::covers::ImageCache,
     fetches: crate::covers::FetchBag,
     revision: u64,
@@ -155,7 +160,7 @@ pub(crate) struct Album {
     pub cover_away: bool,
     /// How it shows while it arrives or leaves, as the stage moves it.
     pub look: crate::moves::Look,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl EventEmitter<AlbumEvent> for Album {}
@@ -219,6 +224,12 @@ impl Album {
                 page.read(plays_only, cx);
             }
         });
+        // The event moves no revision, so there is none to compare.
+        let credited = cx.subscribe(link, |page: &mut Self, _, _: &CreditsChanged, cx| {
+            if !page.gone {
+                page.read_credits(cx);
+            }
+        });
         let scroll = cx.new(|_| ScrollState::new());
         let scrolled = cx.observe(&scroll, |_, _, cx| cx.notify());
         let mut page = Self {
@@ -233,6 +244,7 @@ impl Album {
             page: None,
             history: None,
             more: Vec::new(),
+            credits: Default::default(),
             more_covers: crate::covers::ImageCache::default(),
             fetches: crate::covers::FetchBag::default(),
             revision: 0,
@@ -251,7 +263,7 @@ impl Album {
             scroll,
             cover_away: false,
             look: crate::moves::Look::default(),
-            _subs: [followed, scrolled],
+            _subs: [followed, credited, scrolled],
         };
         cx.on_release(|page, cx| {
             page.release_images(cx);
@@ -264,6 +276,7 @@ impl Album {
 
     fn reset_revision_line(&mut self) {
         self.reading = None;
+        self.credits.drop_read();
         self.revision = 0;
     }
 
@@ -334,11 +347,16 @@ impl Album {
         if let Some(plays_only) = self.freshness.shown(seen) {
             self.read(plays_only, cx);
         }
+        self.credits_seen(seen, cx);
     }
 
     /// Reads the page, or after a change of plays alone only the album and
-    /// your history with it, keeping the row at the foot as it was.
+    /// your history with it, keeping the row at the foot and the credits as
+    /// they were.
     fn read(&mut self, plays_only: bool, cx: &mut Context<Self>) {
+        if !plays_only {
+            self.read_credits(cx);
+        }
         let plays_only = plays_only && !self.whole_wanted;
         self.whole_wanted = !plays_only;
         if let Some(problem) = &mut self.problem {
@@ -429,6 +447,7 @@ impl Album {
         self.page = None;
         self.history = None;
         self.more.clear();
+        self.credits = Default::default();
         self.problem = None;
         self.whole_wanted = false;
         self.fetches.clear();
@@ -1203,12 +1222,11 @@ impl Render for Album {
             let tracks = self.tracks.clone();
             let versions = self.versions(page, cx);
             self.more_pictures(more_columns(tracks_width), window.scale_factor(), cx);
-            body = body.child(tracks).children(versions).children(self.more(
-                page,
-                tracks_width,
-                window,
-                cx,
-            ));
+            body = body
+                .child(tracks)
+                .children(versions)
+                .children(self.more(page, tracks_width, window, cx))
+                .children(self.credits_section(tracks_width, cx));
         } else {
             let notice = self.problem.as_ref().map(|problem| {
                 problem.notice(
@@ -1480,7 +1498,7 @@ mod tests {
         assert_eq!(columns(3000.), 6);
     }
 
-    fn open_with_link(
+    pub(super) fn open_with_link(
         net: Net,
         cx: &mut gpui::TestAppContext,
     ) -> (Entity<Album>, Entity<Link>, &mut gpui::VisualTestContext) {
@@ -1529,7 +1547,7 @@ mod tests {
         (page, cx)
     }
 
-    fn album_json(rev: u64, title: &str) -> serde_json::Value {
+    pub(super) fn album_json(rev: u64, title: &str) -> serde_json::Value {
         let id = Id::from_bytes([7; 16]);
         let group = ritornel_contract::ReleaseGroupId::from(id);
         serde_json::json!({
@@ -1541,7 +1559,7 @@ mod tests {
         })
     }
 
-    fn history_json(rev: u64, plays: u64) -> serde_json::Value {
+    pub(super) fn history_json(rev: u64, plays: u64) -> serde_json::Value {
         serde_json::json!({
             "plays": plays, "lastYear": 0, "years": [], "records": [], "sentence": [],
             "libraryRevision": rev,
