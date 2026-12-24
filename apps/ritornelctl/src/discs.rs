@@ -29,6 +29,8 @@ const LOOK: Duration = Duration::from_millis(500);
 const IDENTIFY: Duration = Duration::from_secs(45);
 /// Letting go of a disc can wait on the system.
 const EJECT: Duration = Duration::from_secs(90);
+/// What is said while a rip waits for its drive.
+const AWAY: &str = "The drive disconnected. Waiting for it to come back.\n";
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum DiscsCommand {
@@ -198,7 +200,7 @@ impl Told {
         let mut text = String::new();
         if drive.away != self.away {
             text.push_str(if drive.away {
-                "The drive disconnected. Waiting for it to come back.\n"
+                AWAY
             } else {
                 "The drive is back.\n"
             });
@@ -260,6 +262,9 @@ fn describe(drive: &DiscDrive) -> String {
         safe_text(&drive.drive),
         safe_text(drive.state.as_str())
     );
+    if drive.away {
+        text.push_str(&format!("  {AWAY}"));
+    }
     if let Some(problem) = &drive.problem {
         text.push_str(&format!("  {}\n", safe_text(problem)));
     }
@@ -383,6 +388,15 @@ mod tests {
         assert_eq!(told.of(&done), "");
         done.away = false;
         assert_eq!(told.of(&done), "The drive is back.\n");
+    }
+
+    #[test]
+    fn list_says_when_a_rip_waits_for_its_drive() {
+        let mut drive = drive("drive-0", &[(DiscTrackState::Reading, 0)]);
+        drive.away = true;
+        let text = describe(&drive);
+        let expected = format!("Acme X1 (drive-0): ripping\n  {AWAY}");
+        assert!(text.starts_with(&expected), "{text}");
     }
 
     #[test]
