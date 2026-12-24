@@ -1130,7 +1130,7 @@ mod tests {
     #[tokio::test]
     async fn only_musicbrainzs_own_not_found_is_no_release() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let known = include_str!("../../../fixtures/musicbrainz/not-found.json");
         fake.reply(&mbid(1), 404, known);
         assert_eq!(ask(&musicbrainz, RELEASE, &mbid(1)).await, Ok(None));
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn service_is_asked_at_its_own_pace() {
-        let musicbrainz = format!("{:?}", MusicBrainz::new(None).unwrap());
+        let musicbrainz = format!("{:?}", MusicBrainz::new(None, None).unwrap());
         assert!(
             musicbrainz.contains(
                 "pace: 1.1s, concurrency: 1, backoff: [2s, 4s, 8s, 16s, 30s], jitter: 500ms,"
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn declares_recording_evidence_by_release_id() {
-        let source: &dyn CreditSource = &MusicBrainz::new(None).unwrap();
+        let source: &dyn CreditSource = &MusicBrainz::new(None, None).unwrap();
         let Description {
             key,
             pace,
@@ -1267,7 +1267,7 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         let expected = reply(&[by("producer", &[], 10, "Wren Calloway")], &[], &[]);
         fake.reply(&mbid(1), 200, &expected.to_string());
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let found = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap();
         assert_eq!(found, Some(read(&expected)));
         let paths: Vec<String> = fake.seen().into_iter().map(|seen| seen.path).collect();
@@ -1283,7 +1283,7 @@ mod tests {
         let mut merged = reply(&[], &[], &[]);
         merged["id"] = json!(mbid(5));
         fake.reply(&mbid(1), 200, &merged.to_string());
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let found = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap();
         let edition = ExternalId::new("musicbrainz:release", mbid(5));
         assert_eq!(found.unwrap().edition, edition);
@@ -1296,7 +1296,7 @@ mod tests {
         const FERN: &str = "FernDepot.PaperTides.Disc01-";
 
         let fake = FakeMusicBrainz::start();
-        let source = Arc::new(MusicBrainz::new(Some(&fake.base_url())).unwrap());
+        let source = Arc::new(MusicBrainz::on_loopback(&fake.base_url()).unwrap());
         let disc = |id: &'static str, priority| {
             let source = Arc::clone(&source);
             tokio::spawn(async move {
@@ -1334,7 +1334,7 @@ mod tests {
     async fn busy_reply_says_how_long_to_wait() {
         let fake = FakeMusicBrainz::start();
         fake.reply_page_with(&mbid(1), 0, 503, &[("Retry-After", "30")], "");
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         // For a listener, who does not wait that long.
         let release = ExternalId::new(RELEASE, mbid(1));
         let asked = musicbrainz.release_credits(&release, Priority::Interactive);
@@ -1346,7 +1346,7 @@ mod tests {
     #[tokio::test]
     async fn stopped_source_asks_nothing() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         musicbrainz.stop();
         let stopped = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
         assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
@@ -1356,7 +1356,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_release_is_nothing_there() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         assert_eq!(ask(&musicbrainz, RELEASE, &mbid(1)).await, Ok(None));
         assert_eq!(fake.seen().len(), 1);
     }
@@ -1365,7 +1365,7 @@ mod tests {
     async fn unreadable_release_is_a_failure() {
         let fake = FakeMusicBrainz::start();
         fake.reply(&mbid(1), 200, "{}");
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let failed = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
         assert_eq!(failed.retry_after(), None);
     }
@@ -1373,7 +1373,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_release_id_is_sent() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let slashed = mbid(1).replace("-0000", "/0000");
         let not_hex = mbid(1).replace('4', "g");
         for (scheme, value) in [

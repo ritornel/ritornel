@@ -19,10 +19,13 @@ use ritornel_contract::{
 };
 use ritornel_engine::identification::Policy;
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
+#[cfg(feature = "musicbrainz")]
+use ritornel_musicbrainz::MusicBrainz;
 use ritornel_source::{Catalogue, Priority};
 
 use super::playback::refused;
 use super::{Core, Stores, command_write, fingerprint, lock, revision};
+use crate::MusicBrainzServer;
 use crate::identifying::Online;
 use crate::session::Session;
 
@@ -41,19 +44,14 @@ fn settings(lookups: Option<bool>) -> LibrarySettings {
 }
 
 /// The catalogue this build asks, and what it identifies albums by:
-/// MusicBrainz, when it is built in, for both. They are one, so that its
-/// limits hold for all that is asked of it. `test_url` sends every request to
-/// a loopback address, for the tests.
+/// MusicBrainz, when it is built in, for both.
 #[cfg(feature = "musicbrainz")]
 pub(crate) fn catalogue(
-    test_url: Option<&str>,
+    server: &MusicBrainzServer,
     policy: Arc<Policy>,
 ) -> Option<(Arc<dyn Catalogue>, Online)> {
-    match ritornel_musicbrainz::MusicBrainz::new(test_url).map(Arc::new) {
-        Ok(musicbrainz) => {
-            let online = Online::new(musicbrainz.clone(), musicbrainz.clone(), policy);
-            Some((musicbrainz, online))
-        }
+    match musicbrainz(server) {
+        Ok(musicbrainz) => Some(both(musicbrainz, policy)),
         Err(error) => {
             tracing::warn!(%error, "MusicBrainz cannot be asked");
             None
@@ -61,9 +59,29 @@ pub(crate) fn catalogue(
     }
 }
 
+/// The client of the MusicBrainz server that the settings name.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn musicbrainz(
+    server: &MusicBrainzServer,
+) -> Result<MusicBrainz, ritornel_source::Error> {
+    MusicBrainz::new(server.url.as_ref().map(url::Url::as_str), server.pace)
+}
+
+/// One client for both, so that its pace and its rests hold for all that is
+/// asked of its server.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn both(musicbrainz: MusicBrainz, policy: Arc<Policy>) -> (Arc<dyn Catalogue>, Online) {
+    let musicbrainz = Arc::new(musicbrainz);
+    let online = Online::new(musicbrainz.clone(), musicbrainz.clone(), policy);
+    (musicbrainz, online)
+}
+
 /// The catalogue this build asks: none, in a build without MusicBrainz.
 #[cfg(not(feature = "musicbrainz"))]
-pub(crate) fn catalogue(_: Option<&str>, _: Arc<Policy>) -> Option<(Arc<dyn Catalogue>, Online)> {
+pub(crate) fn catalogue(
+    _: &MusicBrainzServer,
+    _: Arc<Policy>,
+) -> Option<(Arc<dyn Catalogue>, Online)> {
     None
 }
 
@@ -714,6 +732,8 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::Core;
+    #[cfg(feature = "musicbrainz")]
+    use crate::config::Flags;
     use crate::data_dir::DataDir;
     use crate::dispatch::{CoreServices, OpenedStores};
     use crate::session::{Session, SessionGrant};
@@ -952,11 +972,21 @@ pub(crate) mod tests {
         scanned(scratch, catalogue, clock)
     }
 
-    /// What the server asks at MusicBrainz, sent to `url` instead.
+    /// The MusicBrainz that a server asks whose `config.toml` names `url`.
     #[cfg(feature = "musicbrainz")]
     fn musicbrainz(url: &str) -> Option<Arc<dyn Catalogue>> {
-        super::catalogue(Some(url), Arc::new(Policy::shipped().unwrap()))
-            .map(|(catalogue, _)| catalogue)
+        by_file(&format!("[musicbrainz]\nurl = \"{url}\"\npace_ms = 0\n"))
+    }
+
+    /// The MusicBrainz that a server asks with this `config.toml`.
+    #[cfg(feature = "musicbrainz")]
+    fn by_file(file: &str) -> Option<Arc<dyn Catalogue>> {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path().join("config.toml"), file).unwrap();
+        let env = crate::testing::env(&[]);
+        let settings = crate::config::load(scratch.path(), &Flags::default(), &env).unwrap();
+        let policy = Arc::new(Policy::shipped().unwrap());
+        super::catalogue(&settings.musicbrainz, policy).map(|(catalogue, _)| catalogue)
     }
 
     /// A hub whose library is the folder `music` in `scratch`, scanned.
@@ -1406,6 +1436,24 @@ pub(crate) mod tests {
         assert_eq!(seen.len(), 1);
         assert!(seen[0].path.starts_with(&format!("/ws/2/discid/{DISC}?")));
         assert_eq!(seen[0].user_agent, USER_AGENT);
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    #[test]
+    fn musicbrainz_is_asked_where_and_as_fast_as_the_file_says() {
+        let mirror = "url = \"http://mirror.example/ws/2\"\npace_ms = 7";
+        for (file, url, pace) in [
+            ("", "https://musicbrainz.org/ws/2/", "1.1s"),
+            (mirror, "http://mirror.example/ws/2/", "7ms"),
+        ] {
+            let asked = by_file(&format!("[musicbrainz]\n{file}")).unwrap();
+            let asked = format!("{asked:?}");
+            assert!(asked.contains(&format!("base_url: \"{url}\"")), "{asked}");
+            assert!(
+                asked.contains(&format!("pace: {pace}, concurrency: 1,")),
+                "{asked}"
+            );
+        }
     }
 
     #[cfg(feature = "musicbrainz")]

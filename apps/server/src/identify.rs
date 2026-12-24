@@ -40,12 +40,11 @@ use std::sync::Arc;
 use clap::Args;
 use ritornel_contract::ReleaseId;
 use ritornel_engine::identification::{Failed, Identifier, Releases, StoredDecision};
-use ritornel_musicbrainz::MusicBrainz;
 use serde::Serialize;
 
 use crate::config::{self, Flags};
 use crate::data_dir::{self, HeldDir};
-use crate::identifying::Online;
+use crate::dispatch::{both, musicbrainz};
 use crate::{Env, Error};
 
 /// The arguments of `ritornel-server identify`. The data directory has no
@@ -77,9 +76,8 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
     if !settings.lookups.musicbrainz {
         return Err(other(&"MusicBrainz is off in config.toml"));
     }
-    let musicbrainz = MusicBrainz::new(test_url(env).as_deref()).map_err(|error| other(&error))?;
-    let musicbrainz = Arc::new(musicbrainz);
-    let online = Online::new(musicbrainz.clone(), musicbrainz, policy);
+    let musicbrainz = musicbrainz(&settings.musicbrainz).map_err(|error| other(&error))?;
+    let (_, online) = both(musicbrainz, policy);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -126,18 +124,6 @@ fn other(error: &dyn std::fmt::Display) -> Error {
     Error::Runtime(std::io::Error::other(error.to_string()))
 }
 
-/// Where the tests' MusicBrainz is: a loopback address that every request
-/// goes to instead.
-#[cfg(any(test, feature = "test-hooks"))]
-fn test_url(env: Env<'_>) -> Option<String> {
-    env("RITORNEL_TEST_MUSICBRAINZ_URL")?.into_string().ok()
-}
-
-#[cfg(not(any(test, feature = "test-hooks")))]
-fn test_url(_: Env<'_>) -> Option<String> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -167,15 +153,14 @@ mod tests {
 
     /// Runs the command as the program does, against `fake`.
     fn identified(data: &std::path::Path, fake: &FakeMusicBrainz) -> Vec<Value> {
-        let url = fake.base_url();
+        let config = format!(
+            "[musicbrainz]\nurl = \"{}\"\npace_ms = 0\n",
+            fake.base_url()
+        );
+        std::fs::write(data.join("config.toml"), config).unwrap();
         let args = ["identify", "--data-dir", data.to_str().unwrap()];
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = crate::run(
-            args.map(Into::into),
-            &env(&[("RITORNEL_TEST_MUSICBRAINZ_URL", &url)]),
-            &mut out,
-            &mut err,
-        );
+        let code = crate::run(args.map(Into::into), &env(&[]), &mut out, &mut err);
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
         let lines = std::str::from_utf8(&out).unwrap().lines();
         lines

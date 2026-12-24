@@ -82,13 +82,7 @@ impl Client {
         base_url: &str,
         authorization: Option<&str>,
     ) -> Result<Self, Error> {
-        Self::build(
-            description,
-            base_url.to_owned(),
-            authorization,
-            reqwest::Client::builder(),
-            JITTER,
-        )
+        Self::build(description, base_url.to_owned(), authorization, JITTER)
     }
 
     /// The same for a test, which has a fake service at a loopback address.
@@ -98,22 +92,13 @@ impl Client {
         url: &str,
         authorization: Option<&str>,
     ) -> Result<Self, Error> {
-        // A loopback address takes no proxy.
-        let http = reqwest::Client::builder().no_proxy();
-        Self::build(
-            description,
-            loopback(url)?,
-            authorization,
-            http,
-            Duration::ZERO,
-        )
+        Self::build(description, loopback(url)?, authorization, Duration::ZERO)
     }
 
     fn build(
         description: &Description,
         base_url: String,
         authorization: Option<&str>,
-        http: reqwest::ClientBuilder,
         jitter: Duration,
     ) -> Result<Self, Error> {
         let Description {
@@ -131,6 +116,11 @@ impl Client {
                 .map_err(|_| Error::source(format!("{name}'s credential cannot be sent")))?;
             value.set_sensitive(true);
             headers.insert(AUTHORIZATION, value);
+        }
+        let mut http = reqwest::Client::builder();
+        // A loopback address takes no proxy.
+        if loopback(&base_url).is_ok() {
+            http = http.no_proxy();
         }
         // One request is one request: no redirect is followed, so nothing
         // goes to another host, and nothing is sent again behind the
@@ -219,6 +209,12 @@ impl Client {
         path: &str,
         max_bytes: usize,
     ) -> Result<Reply, Failure> {
+        // A build for tests sends nothing beyond this machine, whatever
+        // address it was given.
+        #[cfg(any(test, feature = "fake"))]
+        if loopback(&self.base_url).is_err() {
+            return Err(Failure::Final(self.failed("is not asked by a test build")));
+        }
         let url = format!("{}{path}", self.base_url);
         let no_reply = |error: &reqwest::Error, otherwise: &str| {
             if !error.is_timeout() {
@@ -521,6 +517,24 @@ mod tests {
         }
         let six = Client::on_loopback(&TIN_WEATHER, "http://[::1]:9/api", None);
         assert_eq!(six.unwrap().base_url, "http://[::1]:9/api/");
+    }
+
+    #[tokio::test]
+    async fn test_build_sends_nothing_beyond_loopback() {
+        for url in [
+            "https://mirror.example/ws/2/",
+            "http://mirror.example/ws/2/",
+            "http://192.0.2.1/",
+            "http://localhost.mirror.example/",
+        ] {
+            let client = Client::new(&TIN_WEATHER, url, None).unwrap();
+            let failed = get(&client, "nothing").await.unwrap_err();
+            assert_eq!(
+                failed.to_string(),
+                "Tin Weather is not asked by a test build",
+                "{url}"
+            );
+        }
     }
 
     #[tokio::test]

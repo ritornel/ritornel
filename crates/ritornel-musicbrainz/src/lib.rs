@@ -43,7 +43,7 @@ use serde_json::Value;
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, read_release};
 
-/// Where MusicBrainz's web service is.
+/// Where MusicBrainz's own web service is.
 const BASE_URL: &str = "https://musicbrainz.org/ws/2/";
 
 /// What a disc lookup asks to be included: each release's credits, its
@@ -88,19 +88,29 @@ pub struct MusicBrainz {
 }
 
 impl MusicBrainz {
-    /// Builds the client. Nothing is sent. `test_url` sends every request
-    /// to a loopback address instead, with no pause but one it asks for; any
-    /// other address is refused.
-    pub fn new(test_url: Option<&str>) -> Result<Self, Error> {
+    /// Builds the client. Nothing is sent. `url` is the web service of a
+    /// server that holds a copy of MusicBrainz, ending in `/`, and `pace` the
+    /// least time between the starts of two requests. Without them it asks
+    /// musicbrainz.org, at the pace that it takes.
+    pub fn new(url: Option<&str>, pace: Option<Duration>) -> Result<Self, Error> {
+        let description = Description {
+            pace: pace.unwrap_or(DESCRIPTION.pace),
+            ..DESCRIPTION
+        };
+        let client = Client::new(&description, url.unwrap_or(BASE_URL), None)?;
+        Ok(Self { client })
+    }
+
+    /// The client of a fake at a loopback address, with no pause but one it
+    /// asks for. Any other address is refused.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn on_loopback(url: &str) -> Result<Self, Error> {
         let unpaced = Description {
             pace: Duration::ZERO,
             backoff: &[],
             ..DESCRIPTION
         };
-        let client = match test_url {
-            None => Client::new(&DESCRIPTION, BASE_URL, None),
-            Some(url) => Client::on_loopback(&unpaced, url, None),
-        }?;
+        let client = Client::on_loopback(&unpaced, url, None)?;
         Ok(Self { client })
     }
 }
@@ -308,6 +318,11 @@ async fn encode_merged(merged: Value) -> Result<Reply, Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ritornel_source::fake::until;
+    use tokio::time::Instant;
+
     use super::*;
     use crate::fake::FakeMusicBrainz;
 
@@ -322,7 +337,7 @@ mod tests {
     async fn stopping_interrupts_a_request_waiting_for_the_response() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        let catalogue = std::sync::Arc::new(MusicBrainz::new(Some(&url)).unwrap());
+        let catalogue = std::sync::Arc::new(MusicBrainz::on_loopback(&url).unwrap());
         let asking = catalogue.clone();
         let request = tokio::spawn(async move { lookup(&asking).await });
         let (_unanswered, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
@@ -344,7 +359,7 @@ mod tests {
             200,
             r#"{"id":"49HHV7Eb8UKF3aQiNmu1GR8vKTY-","releases":[]}"#,
         );
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let question = musicbrainz.disc(DISC);
         let reply = musicbrainz
             .ask(&question, Priority::Interactive)
@@ -377,7 +392,7 @@ mod tests {
             "x".repeat(MAX_REPLY_BYTES)
         );
         fake.reply(DISC, 200, &large);
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let failed = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(failed.to_string(), "MusicBrainz's reply was too large");
     }
@@ -386,7 +401,7 @@ mod tests {
     async fn no_such_disc_is_a_reply_and_a_busy_service_is_a_failure() {
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 404, r#"{"error":"Not Found"}"#);
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let reply = lookup(&musicbrainz).await.unwrap();
         assert_eq!(
             (reply.status, reply.body.as_str()),
@@ -419,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_disc_id_is_sent_and_only_to_loopback_in_a_test() {
         let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let wrong = Question {
             kind: "disc",
             key: "../../somewhere?x=1".to_owned(),
@@ -442,7 +457,48 @@ mod tests {
                 .is_err()
         );
         assert!(fake.seen().is_empty());
-        assert!(MusicBrainz::new(Some("https://example.com/ws/2/")).is_err());
+        assert!(MusicBrainz::on_loopback("https://example.com/ws/2/").is_err());
+    }
+
+    /// Waits for the network with the clock standing still: a paused one would
+    /// run out a request's timeout.
+    async fn ended(asking: tokio::task::JoinHandle<Result<Reply, Error>>) {
+        until("ended the lookup", || asking.is_finished()).await;
+        asking.await.unwrap().unwrap();
+    }
+
+    fn asks(musicbrainz: &Arc<MusicBrainz>) -> tokio::task::JoinHandle<Result<Reply, Error>> {
+        let musicbrainz = Arc::clone(musicbrainz);
+        tokio::spawn(async move { lookup(&musicbrainz).await })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_server_is_asked_as_fast_as_it_allows() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url()), Some(Duration::ZERO));
+        let musicbrainz = Arc::new(musicbrainz.unwrap());
+        let began = Instant::now();
+        for _ in 0..3 {
+            ended(asks(&musicbrainz)).await;
+        }
+        assert_eq!((fake.seen().len(), began.elapsed()), (3, Duration::ZERO));
+        assert_eq!(fake.seen()[0].user_agent, USER_AGENT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_pace_is_kept_at_another_server() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = Arc::new(MusicBrainz::new(Some(&fake.base_url()), None).unwrap());
+        let began = Instant::now();
+        ended(asks(&musicbrainz)).await;
+        let next = asks(&musicbrainz);
+        // sleep: a paused clock moves only once every other task waits, so a
+        // request that could start sooner has.
+        tokio::time::sleep_until(began + Duration::from_millis(1_099)).await;
+        assert_eq!(fake.seen().len(), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        ended(next).await;
+        assert_eq!(fake.seen().len(), 2);
     }
 
     fn disc_page(disc_id: &str, range: std::ops::Range<usize>) -> String {
@@ -469,7 +525,7 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
         fake.reply_page(DISC, 25, 200, &disc_page(DISC, 25..30));
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let reply = lookup(&musicbrainz).await.unwrap();
         assert_eq!(reply.status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
@@ -491,7 +547,7 @@ mod tests {
         let first = disc_page(DISC, 0..25);
         fake.reply_page(DISC, 0, 200, &first);
         fake.reply_page(DISC, 25, 200, &disc_page(DISC, 0..0));
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let reply = lookup(&musicbrainz).await.unwrap();
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body, first);
@@ -505,14 +561,14 @@ mod tests {
         // Overlaps release 24 from page 0: shifted pagination must fail instead
         // of silently dropping a release.
         fake.reply_page(DISC, 25, 200, &disc_page(DISC, 24..29));
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let err = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(err.to_string(), "MusicBrainz returned a repeated release");
 
         // A service that ignores `offset` and repeats page 0 fails instead of looping.
         let stuck = FakeMusicBrainz::start();
         stuck.reply(DISC, 200, &disc_page(DISC, 0..25));
-        let musicbrainz = MusicBrainz::new(Some(&stuck.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&stuck.base_url()).unwrap();
         let err = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(err.to_string(), "MusicBrainz returned a repeated release");
     }
@@ -523,7 +579,7 @@ mod tests {
         fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
         fake.reply_page(DISC, 25, 200, &disc_page(DISC, 25..30));
         fake.refuse_once(DISC, 25, 503, &[]);
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let reply = lookup(&musicbrainz).await.unwrap();
         let parsed: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(parsed["releases"].as_array().unwrap().len(), 30);
@@ -537,7 +593,7 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
         fake.reply_page(DISC, 25, 503, "slow down");
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let err = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -574,7 +630,7 @@ mod tests {
         fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
         fake.reply_page(DISC, 25, 200, &disc_page(DISC, 25..50));
         fake.reply_page(DISC, 50, 200, &disc_page(DISC, 50..52));
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let reply = lookup(&musicbrainz).await.unwrap();
         let parsed: Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(parsed["releases"].as_array().unwrap().len(), 52);
@@ -588,7 +644,7 @@ mod tests {
         let oversized = FakeMusicBrainz::start();
         oversized.reply_page(DISC, 0, 200, &page0.to_string());
         oversized.reply_page(DISC, 25, 200, &page1.to_string());
-        let musicbrainz = MusicBrainz::new(Some(&oversized.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&oversized.base_url()).unwrap();
         let err = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(err.to_string(), "MusicBrainz's reply was too large");
     }

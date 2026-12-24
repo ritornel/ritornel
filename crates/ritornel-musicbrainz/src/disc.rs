@@ -487,7 +487,7 @@ mod tests {
     }
 
     async fn asked(fake: &FakeMusicBrainz) -> Result<Vec<DiscRelease>, Error> {
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         musicbrainz.disc_releases(DISC, Priority::Background).await
     }
 
@@ -539,7 +539,7 @@ mod tests {
     };
 
     async fn close_to(fake: &FakeMusicBrainz) -> Result<CloseReleases, Error> {
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let layout = LAYOUT();
         let close = musicbrainz.close_releases(&layout, Priority::Background);
         close.await
@@ -677,7 +677,7 @@ mod tests {
     async fn table_of_contents_that_no_disc_has_is_not_asked_about() {
         let fake = FakeMusicBrainz::start();
         fake.reply("-", 200, &page(0, 0, 0..0));
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         for (starts, lead_out) in [
             (vec![], 9),
             (vec![4, 4], 9),

@@ -442,9 +442,11 @@ fn identification_is_shown_in_a_terminal() {
         ended.stdout
     };
     // The library is empty, and nothing could be sent anywhere but here.
-    let nowhere = ("RITORNEL_TEST_MUSICBRAINZ_URL", "http://127.0.0.1:9/ws/2/");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let nowhere = "[musicbrainz]\nurl = \"http://127.0.0.1:9/ws/2\"\n";
+    std::fs::write(data_dir.join("config.toml"), nowhere).unwrap();
     let with = |variable: &str, flags: &[&str]| {
-        let variables = [nowhere, ("RITORNEL_NO_LOOKUPS", variable)];
+        let variables = [("RITORNEL_NO_LOOKUPS", variable)];
         let mut command = null_output_command(&data_dir, &variables);
         command.args(flags);
         Server::start_command(command, true)
