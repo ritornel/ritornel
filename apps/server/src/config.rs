@@ -350,8 +350,8 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct IdentificationFile {
     lookups: Option<bool>,
-    /// What differs from the shipped policy: a table for each step, by its
-    /// kind.
+    /// What differs from the shipped policy: a table for the limits of the fit
+    /// test, and one for each step by its kind.
     #[serde(default)]
     policy: toml::Table,
 }

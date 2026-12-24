@@ -27,13 +27,9 @@ pub struct StoredDecision {
     pub step: Option<String>,
     /// Why it is not attached, where there is more to say than the outcome.
     pub reason: Option<String>,
-    /// The album, where the step told it.
-    pub album: Option<Identifier>,
-    /// The release of the album that fits. An attached or suggested release
-    /// has one, and no other does.
-    pub edition: Option<Candidate>,
-    /// Whether the files are known to be of that very release.
-    pub owned: bool,
+    /// The album that fits, by a release of it or by itself. An attached or
+    /// suggested release has one, and no other does.
+    pub matched: Option<Candidate>,
     /// The evidence that it rests on.
     pub evidence: EvidenceHashes,
     /// The policy and the readers that it was made with.
@@ -124,19 +120,21 @@ fn identifier(scheme: Option<String>, value: Option<String>) -> Option<Identifie
 fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
     let outcome: String = row.get("outcome")?;
     let basis: Option<String> = row.get("basis_json")?;
-    let id = identifier(row.get("edition_scheme")?, row.get("edition_value")?);
+    let edition = identifier(row.get("edition_scheme")?, row.get("edition_value")?);
+    let album = identifier(row.get("album_scheme")?, row.get("album_value")?);
     Ok(StoredDecision {
         outcome: DecisionOutcome::parse(&outcome)
             .ok_or(Error::Corrupt("what a release was identified as"))?,
         step: row.get("step")?,
         reason: row.get("reason")?,
-        album: identifier(row.get("album_scheme")?, row.get("album_value")?),
-        edition: basis
+        matched: basis
             .map(|basis| serde_json::from_str(&basis))
             .transpose()?
-            .zip(id)
-            .map(|(basis, id)| Candidate { id, ..basis }),
-        owned: row.get("owned")?,
+            .map(|basis| Candidate {
+                edition,
+                album,
+                ..basis
+            }),
         evidence: EvidenceHashes {
             identifying: row.get("identifying_hash")?,
             describing: row.get("describing_hash")?,
@@ -201,7 +199,9 @@ impl Catalog {
             let releases = Releases::read(connection)?;
             let ordered = rows(
                 connection,
-                "SELECT public_uuid FROM release ORDER BY plays DESC, added_at_ms DESC, id DESC",
+                "SELECT public_uuid FROM release r
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+                 ORDER BY plays DESC, added_at_ms DESC, id DESC",
                 |row| Ok(Id::from_bytes(row.get("public_uuid")?)),
             )?;
             let decisions = decisions(connection)?;
@@ -221,10 +221,10 @@ impl Catalog {
     }
 
     /// Withdraws the decisions about the releases `withdrawn`, and makes the
-    /// matches of those `demoted` suggestions that are not owned. The hash of
-    /// zeros is of no evidence, so such a release is looked up again also when
-    /// its files or the policy are changed back. Changes nothing, and says so
-    /// with `false`, when the library is no longer as it was at `at`.
+    /// matches of those `demoted` suggestions. The hash of zeros is of no
+    /// evidence, so such a release is looked up again also when its files or
+    /// the policy are changed back. Changes nothing, and says so with `false`,
+    /// when the library is no longer as it was at `at`.
     pub fn settle_decisions(
         &self,
         at: Mark,
@@ -234,7 +234,7 @@ impl Catalog {
         self.write_decisions(at, move |connection, _, rev| {
             let mut demote = connection.prepare(
                 "UPDATE release_identification
-                 SET outcome = 'suggested', owned = 0, describing_hash = zeroblob(32), rev = ?2
+                 SET outcome = 'suggested', describing_hash = zeroblob(32), rev = ?2
                  WHERE release_id = (SELECT id FROM entity WHERE public_uuid = ?1)",
             )?;
             for release in &demoted {
@@ -263,15 +263,18 @@ impl Catalog {
             let mut insert = connection.prepare(
                 "INSERT OR REPLACE INTO release_identification
                    (release_id, outcome, step, reason, album_scheme, album_value,
-                    edition_scheme, edition_value, owned, basis_json, identifying_hash,
+                    edition_scheme, edition_value, basis_json, identifying_hash,
                     describing_hash, policy_version, reader_version, decided_at_ms, rev)
-                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
                  FROM entity WHERE public_uuid = ?1",
             )?;
             for (release, decision) in &*decisions {
-                let edition = decision.edition.as_ref();
-                let [album, edition_id] = [decision.album.as_ref(), edition.map(|of| &of.id)]
-                    .map(|id| id.map(|id| (&id.scheme, &id.value)).unzip());
+                let matched = decision.matched.as_ref();
+                let [album, edition] = [
+                    matched.and_then(|of| of.album.as_ref()),
+                    matched.and_then(|of| of.edition.as_ref()),
+                ]
+                .map(|id| id.map(|id| (&id.scheme, &id.value)).unzip());
                 insert.execute(rusqlite::params![
                     release.as_bytes(),
                     decision.outcome.as_str(),
@@ -279,10 +282,9 @@ impl Catalog {
                     decision.reason,
                     album.0,
                     album.1,
-                    edition_id.0,
-                    edition_id.1,
-                    decision.owned,
-                    edition.map(serde_json::to_string).transpose()?,
+                    edition.0,
+                    edition.1,
+                    matched.map(serde_json::to_string).transpose()?,
                     decision.evidence.identifying,
                     decision.evidence.describing,
                     decision.versions.policy,

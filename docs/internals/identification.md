@@ -30,7 +30,7 @@ The policy's `outcome` has no part in this. It only says what a complete match i
 
 ### By identifier
 
-`identifiers_to_try` picks the identifiers to look up from those that the files carry and a provider takes (`CreditSource::takes`): by scheme in the policy's order, and in each scheme the one that most files carry first. When there are more than the policy lets it try, a release that fits is only suggested, as one that was not tried may fit too. The domain's `identify` tests the releases that come back scheme by scheme and gives the release of the first scheme in which exactly one fits. A scheme in which none fits passes to the next. One in which several fit is a tie. Two identifiers of one release count once, and it is a failure when the provider gives two accounts of it that differ.
+`identifiers_to_try` picks the identifiers to look up from those that the files carry and a provider takes (`CreditSource::takes`): by scheme in the policy's order, and in each scheme the one that most files carry first. When there are more than the policy lets it try, a release that fits is only suggested, as one that was not tried may fit too. The domain's `identify` tests the releases that come back scheme by scheme and gives the release of the first scheme in which exactly one fits. A scheme in which none fits passes to the next. One in which several fit is a tie. Two identifiers of one release count once, and it is a failure when the provider gives two accounts of it that differ in what is compared.
 
 ### By disc
 
@@ -42,7 +42,7 @@ A disc ID is computed from the layout that a rip log or CUE sheet gives a folder
 2. An edition must pass the fit test, as any other.
 3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found, or while none is known yet.
 4. The editions that are left are grouped by album. Those of one album are its pressings, and the files are that album. Editions of two albums or more are a tie, which attaches nothing.
-5. One of them stands for the album. The files are known to be of that very edition (`owned`) only when no other is left and every disc of the album is known, as shown by its rip log or CUE sheet.
+5. One of them stands for the album. Nothing says that the files are of that very edition: another may have the same discs, and a service need not know them all.
 
 The release that stands for the album is chosen by the policy's `representative`. Its one rule, `earliest`, takes the release of the earliest year, those without a known year last, and of several the one with the lowest identifier. The rule is provisional.
 
@@ -53,19 +53,20 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 - **It runs only when no step before it found a release to test** (`only_without_candidate`). A release that was found and did not fit keeps it from running, and so does a set of which one disc is known. A tie and a complete match end the search before it.
 - **The rules are those of `disc_id`.** The answer does not say which medium is close, so any may be. The numbered tracks of one of them must be that disc's files, for each known disc. Pressings are grouped by album, and two albums are a tie.
 - **An answer that may be incomplete suggests, and never attaches.** An album that was left out may fit as well as the one that was found, and nobody would see the tie. So a single album that fits is then left to the listener (`ask`), whatever the policy says of the step. Two albums are still a tie, and none is still nothing. The source says whether its answer is complete (`CloseReleases`). MusicBrainz's is only when it counts fewer than 25 releases: it looks for no more than the 25 closest, and no later page has the rest. A higher count would mean that this limit was raised, to one that nobody here knows. Every page is fetched in any case. A page whose count differs from the first's, or that does not begin where the last one ended, is a failure. Of a set, the answer that the release was found in is the one that counts.
-- **The edition is never owned.** Only a disc ID shows that it is that very disc.
 - **One answer is often enough.** Every release found is tested against all the discs, whichever disc it was found by. The next disc is asked about only while none fits.
 
 ## The policy
 
-`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version and a list of steps. There are three kinds of step: `file_identifier` tries the identifiers in the files, `disc_id` the IDs of the album's discs, and `toc` their tables of contents. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only suggested (`ask`, as a match that may not be the only one always is), and the thresholds of the fit test. Every step is shipped as `ask`. `file_identifier` also says which identifier schemes to try and in what order, `disc_id` and `toc` which of several pressings stands for the album, and `toc` whether it waits for the others to find nothing. The file has a comment for each setting.
+`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version, the limits of the fit test (`[fit]`), and a list of steps. There are three kinds of step: `file_identifier` tries the identifiers in the files, `disc_id` the IDs of the album's discs, and `toc` their tables of contents. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only suggested (`ask`, as a match that may not be the only one always is). Every step is shipped as `ask`. `file_identifier` also says which identifier schemes to try and in what order, `disc_id` and `toc` which of several pressings stands for the album, and `toc` whether it waits for the others to find nothing. The file has a comment for each setting.
 
-`Policy::effective` lays overrides over the shipped policy. They are a table for each step, by its kind, with only the settings that change. A hub takes them from `[identification.policy]` in its `config.toml`:
+**Every step tests by the same limits.** What fits the files does not depend on how it was found, so a release that one step refuses for its fit is refused by every other.
+
+`Policy::effective` lays overrides over the shipped policy. They are a table `fit` for the limits and one for each step, by its kind, with only the settings that change. A hub takes them from `[identification.policy]` in its `config.toml`:
 
 ```toml
-[identification.policy.file_identifier]
-outcome = "attach"
+[identification.policy]
 fit.titles = 0.95
+file_identifier.outcome = "attach"
 ```
 
 An unknown step or setting, a value of the wrong type or form, or a number out of range is an error, in the file and in an override. A server with such an override does not start, and says what is wrong with it. `Policy::effective` is the only way to make a `Policy`, and a `Policy` the only source of a `Step`, so the rules never run on settings that were not checked.
@@ -74,7 +75,7 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 
 ## The fit test
 
-`fit` compares an `Album`, which is what the files say, with a `Candidate`. All of these must hold, with the shipped thresholds:
+`fit` compares an `Album`, which is what the files say, with a `Candidate`, which is what a service says: a release of an album, or an album that it knows by no release, as a Discogs master may be. Either is compared alike. All of these must hold, with the shipped thresholds:
 
 | Rule | Reason when it fails (`Misfit`) |
 |---|---|
@@ -106,10 +107,9 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 | Column | What reads it |
 |---|---|
 | `outcome` | Everything: `attached`, `suggested`, `tie` or `nothing`. The last two are stored so that the release is not looked up again. |
-| `step`, `reason` | The check, which takes the limits of the step, and whoever asks why. Both are open words. |
+| `step`, `reason` | The check, by whether that step is still on, and whoever asks why. Both are open words. |
 | `album_scheme`, `album_value` | Whoever asks which album it is. They are `NULL` when the step does not tell it, as `file_identifier` does not. |
-| `edition_scheme`, `edition_value` | The same, for the release that stands for the album. |
-| `owned` | The same, for whether the files are known to be of that very release. |
+| `edition_scheme`, `edition_value` | The same, for the release that stands for the album. They are `NULL` when the service knows the album by no release. A match has an album, an edition, or both. |
 | `basis_json` | The check: the `Candidate`. Only Rust reads into it. |
 | `identifying_hash` | The check: a hash of what the release was looked up by, which is the identifiers its files carry and its discs with their tables of contents. |
 | `describing_hash` | The check: a hash of what was compared, which is the names, titles, artists and lengths. It is all zeros in a match that was demoted, so that nothing equals it. |
@@ -124,7 +124,7 @@ The table is apart from the listener's own answers. Nothing here is written to `
 
 `check` in the engine compares every decision with the library as it is and with the policy in force. It asks no service, so it is done with lookups off, and in a build that cannot look anything up.
 
-**A match is attached, or its edition owned, only while nothing has changed that its search went by:** what the release was looked up by, what was compared, and the policy. Once any of these is another, the check does one of two things:
+**A match is attached only while nothing has changed that its search went by:** what the release was looked up by, what was compared, and the policy. Once any of these is another, the check does one of these things:
 
 | What it finds | What becomes of the decision |
 |---|---|
@@ -132,13 +132,16 @@ The table is apart from the listener's own answers. Nothing here is written to `
 | The step that made it is off, or no longer tries the scheme of the identifier it was found by | It is withdrawn. |
 | The release that was found no longer fits the files | It is withdrawn. |
 | It is a tie or nothing, and names, titles, artists or lengths have changed | It is withdrawn. |
-| Anything else has changed | A match is demoted: it is a suggestion from then on, and its edition is not owned. A tie or nothing stays. |
+| Anything else has changed, and the match is of the one release ID that the files name | It stays attached. |
+| Anything else has changed | A match is demoted: it is a suggestion from then on. A tie or nothing stays. |
 
 A withdrawn decision is deleted. The release is pending in every case, so the next job looks it up afresh and stores what it finds. A demoted match is pending until then, also when the change is undone. Another reader of a service's replies makes a release pending as well, and leaves its decision as it is.
 
-**This has a cost.** With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, though most would be attached again. The check cannot spare them. A second album that did not fit the old name may fit the new one, and then the files are a tie. A second pressing may do the same to an edition that was owned. Only the release that was found is stored, and none that was rejected, so only a search can tell.
+**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step still attaches, and the release still fits by the limits in force. The ID is the one it was looked up by, or the decision would be withdrawn. Nothing is asked for this, and it holds with lookups off.
 
-A release of which every file is away, as on a drive that is not there, cannot be compared or looked up. The policy counts for it all the same: its decision is withdrawn when its step is off or its scheme not tried, and demoted under any other policy. A decision about a release that is no more is withdrawn. A row that cannot be read is logged and counts as no decision, and costs no other release anything.
+**Every other match has a cost.** With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, though most would be attached again. The check cannot spare them. A second album that did not fit the old name may fit the new one, and then the files are a tie. Only the release that was found is stored, and none that was rejected, so only a search can tell.
+
+A release of which every file is away, as on a drive that is not there, cannot be compared or looked up. The policy counts for it all the same: its decision is withdrawn when its step is off or its scheme not tried, and demoted under any other policy. A decision about a release that is no more is withdrawn, and so is one about a release that was joined to another. A row that cannot be read is logged and counts as no decision, and costs no other release anything.
 
 ## The background job
 
@@ -175,43 +178,44 @@ lookups = false
 
 ## The `identify` command
 
-`ritornel-server identify --data-dir <dir>` tries to identify every release of a library at MusicBrainz and prints a line of JSON for each: the release, the step that decided, the outcome (`attached`, `suggested`, `tie`, `nothing` or `failed`) and its reason, which is `incomplete_answer` for a match that is only suggested because another was not looked at, the album, the edition, and whether it is owned. It decides by the function that the background job uses (`Online::identify`) and by the policy in the directory's `config.toml`, so the two agree. It stores nothing and asks about everything, whether or not lookups are on, so that a test run can score identification. It asks at background priority, and changes nothing in the library. In the data directory it writes the lock file, and SQLite may make or update the `-shm` index beside a database that was left with a pending log. Only a build with the `invent` and `musicbrainz` features has it, which no shipped one is.
+`ritornel-server identify --data-dir <dir>` tries to identify every release of a library at MusicBrainz and prints a line of JSON for each: the release, the step that decided, the outcome (`attached`, `suggested`, `tie`, `nothing` or `failed`) and its reason, which is `incomplete_answer` for a match that is only suggested because another was not looked at, the album, and the edition. It decides by the function that the background job uses (`Online::identify`) and by the policy in the directory's `config.toml`, so the two agree. It stores nothing and asks about everything, whether or not lookups are on, so that a test run can score identification. It asks at background priority, and changes nothing in the library. In the data directory it writes the lock file, and SQLite may make or update the `-shm` index beside a database that was left with a pending log. Only a build with the `invent` and `musicbrainz` features has it, which no shipped one is.
 
 ## Decisions
 
 - **Lookups are on by default.** Without them a hub finds nothing out, and what is sent names discs and releases, not files. The configuration file is the one place that says otherwise, so what a server does can be read there.
 - **It only suggests as shipped.** A listener has no way yet to say that a match is wrong, and one that was attached could then not be got rid of. The policy can be made to attach.
 - **A decision is data that can be replaced.** It is what a service said and a rule decided, not what the listener did, so it is never written where their answers are.
-- **Only a search attaches.** That a release still fits other tags does not show that no other does. Storing every release that was rejected would, and is not worth it for a match that the next lookup makes again.
+- **Only a search attaches.** That a release still fits other tags does not show that no other does. The exception is a release that the files name by their one ID, as a search would look at no other. Storing every release that was rejected would, and is not worth it for a match that the next lookup makes again.
 - **A match that may still be right is shown as a suggestion meanwhile.** That is what it is, and it says more than nothing would.
 - **A changed policy counts at once.** Turning a step off, or its limits up, is how a listener gets rid of what it found, and that must not wait for a service.
 - **A failure has no table of its own.** The release is still pending, which says all that is needed.
 - **The rules know no provider.** Schemes are words in the policy, and the domain takes a `Candidate` of its own, so `ritornel-domain` does not depend on `ritornel-source`.
+- **One set of limits.** Limits for each step would let a release attach by its disc that its tag was refused by, and nobody could say what fits an album.
+- **An album may be known by no release.** Some catalogues know an album only as such, and what is kept of it is enough to compare it by.
 - **Lengths are required.** Names and titles are shared by other editions, live records and covers. Lengths tell them apart.
 - **Two releases of one scheme that fit are none.** The files name both, and nothing in the test says which they are. A release of a later scheme cannot say either, so it is not asked.
 - **Pressings of one album are not a tie.** The same disc is often sold as several releases. Which of them the listener has does not change which album it is.
 - **Either ID of one disc is enough.** Logs that differ describe the same files, so at most one of their IDs is the disc's. A release need not have them all.
 - **Discs are in order.** The files are in playing order and the fit test compares them with the release's tracks in order, so each disc must be a later medium than the one before. That follows from comparing a disc's files with the tracks of the medium that its ID names.
-- **A disc without a rip log or CUE sheet does not keep an album from being told.** The other discs and the fit test tell it. It does keep an edition from being owned, as another set may differ in just that disc.
+- **A disc without a rip log or CUE sheet does not keep an album from being told.** The other discs and the fit test tell it.
 - **A close table of contents attaches only what fits as a whole.** It finds candidates and is no evidence of its own.
 - **Answers that differ in what identification uses are a failure.** Taking the first thing said would let the order of a reply decide, and leaving the edition out could hide a tie.
 - **Releases by identifier are not grouped by album.** A provider's credits do not say which album a release is an edition of, so two that fit are still a tie.
-- **An identifier in the files does not show which edition is owned.** A tagger may have picked any pressing, and no other was looked at.
-- **Files often carry an identifier of each service.** Both name the album, so the first scheme that settles it is enough.
+- **No match says which pressing the files are of.** A tagger may have picked any, and a disc may be on several.
+- **Only MusicBrainz's release IDs are tried.** They are the only ones that are read from the files. When another service's are, the first scheme that settles the album is enough, as each names it.
 
 ## Known limits
 
 - A match can be neither accepted nor refused, and no other release chosen for an album. Nothing shows what is stored, and nothing uses it.
 - Each look reads every file's tags, also when one album has changed, and so does each start of the server once there is a decision or lookups are on.
 - A decision is withdrawn whenever a rip log or CUE sheet gives the files another table of contents, also when both are of the same album. With lookups off it does not come back.
-- With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup.
+- With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, unless the files name the release by their one ID.
 - Audio that is replaced by other audio is not noticed when the names, tags, lengths and disc layout stay the same.
 - A server from before all this does not start with an `[identification]` section in `config.toml`, nor with a library that has the table. Going back to one takes the section out, and the copy of the library from before the migration.
 - What the files say is their tags, with the album's name, artist, release ID and numbering that a correction confirmed by the listener gives them. A name that was edited in the library alone is not used.
 - An album of which some files are away, as on a drive that is not there, has its decision withdrawn, unless all of them are.
 - A service that fails for one release each time is asked about it each hour.
-- Files that are one disc of a larger release do not fit it, also when the disc is known. The rest may be a DVD that was never ripped, whose tracks count as any others. A medium of data tracks alone, or of none, does not count, so the CD beside it fits and can be owned.
-- An edition counts as owned when no other fits, so files of one disc of a larger set count as the edition that is that disc alone.
+- Files that are one disc of a larger release do not fit it, also when the disc is known. The rest may be a DVD that was never ripped, whose tracks count as any others. A medium of data tracks alone, or of none, does not count, so the CD beside it fits.
 - Rip logs of which two share some files, such as one of a compilation made from two discs, leave their album without known discs.
 - Of two disc IDs for one disc, one may be another album's. When releases of both albums fit, that is a tie.
 - Files without track numbers are in the library in the order they were found, which is by name within one scan, with those of a later scan after them. They have no known disc unless that is the disc's order.

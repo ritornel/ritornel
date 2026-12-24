@@ -329,7 +329,8 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn edition(decision: &StoredDecision) -> &str {
-    &decision.edition.as_ref().unwrap().id.value
+    let matched = decision.matched.as_ref().unwrap();
+    &matched.edition.as_ref().unwrap().value
 }
 
 /// Albums 1 to `count`, each tagged with a release of its own.
@@ -352,8 +353,8 @@ async fn match_is_stored_as_a_suggestion() {
         (Some("disc_id"), &None)
     );
     assert_eq!(edition(&decision), "00000000-0000-4000-8000-0000000000c1");
-    assert_eq!(decision.album.unwrap().scheme, "musicbrainz:release-group");
-    assert!(decision.owned);
+    let album = decision.matched.unwrap().album.unwrap();
+    assert_eq!(album.scheme, "musicbrainz:release-group");
     rig.stop().await;
 }
 
@@ -613,14 +614,14 @@ async fn retag_that_still_fits_demotes_the_match_until_it_is_looked_up() {
     let mut rig = Rig::started(ATTACH);
     rig.ended(1).await;
     let before = rig.only();
-    assert!(before.outcome == DecisionOutcome::Attached && before.owned);
+    assert_eq!(before.outcome, DecisionOutcome::Attached);
     rig.restart(false).await;
     // Alike enough, and described otherwise all the same.
     write_disc_as(&rig.folder(), "Tin Weather!");
     rig.rescan().await;
     until("demoted", || {
         rig.stored().get("Tin Weather!").is_some_and(|now| {
-            now.outcome == DecisionOutcome::Suggested && !now.owned && now.edition == before.edition
+            now.outcome == DecisionOutcome::Suggested && now.matched == before.matched
         })
     })
     .await;
@@ -1117,9 +1118,8 @@ async fn command_and_job_agree() {
             "step": of.step,
             "outcome": of.outcome.as_str(),
             "reason": of.reason,
-            "album": of.album,
-            "edition": of.edition.map(|of| of.id),
-            "owned": of.owned,
+            "album": of.matched.as_ref().and_then(|of| of.album.clone()),
+            "edition": of.matched.and_then(|of| of.edition),
         });
         stored.insert(line["release"].to_string(), line);
     }
@@ -1201,7 +1201,7 @@ async fn stricter_policy_withdraws_what_no_longer_fits() {
     rig.start();
     rig.ended(1).await;
     assert_eq!(rig.stored().len(), 1);
-    rig.crash_to("disc_id.fit.album = 1.0", false).await;
+    rig.crash_to("fit.album = 1.0", false).await;
     rig.start();
     until("withdrawn", || rig.stored().is_empty()).await;
     rig.stop().await;

@@ -4,13 +4,15 @@
 //! also checks the stored decisions, and says which releases are to be
 //! identified. See docs/internals/identification.md.
 
+use std::collections::BTreeSet;
+
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
 pub use ritornel_catalog::identification_store::{
     DecisionOutcome, Identifiable, Mark, StoredDecision, Versions,
 };
 use ritornel_domain::identify::{
-    self, Candidate, CandidateTrack, DiscCandidate, DiscMatch, DiscSearch, Discs, FileIdentifier,
-    Misfit, Outcome, Step,
+    self, Candidate, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Misfit,
+    Outcome, Step,
 };
 pub use ritornel_domain::identify::{Identifier, Policy, PolicyError};
 use ritornel_domain::layout;
@@ -89,14 +91,8 @@ pub enum Decision {
 /// The album that a release of the library is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
-    /// The album, where the step told it.
-    pub album: Option<Identifier>,
-    /// A release of it that fits.
-    pub edition: Candidate,
-    /// Whether the files are known to be of that very release. A release that
-    /// the files' tags name may be any pressing that their tagger picked, so
-    /// it is not.
-    pub owned: bool,
+    /// What fits: a release that stands for the album, or the album alone.
+    pub found: Candidate,
     /// Whether every release that a service might have named was looked at.
     /// Otherwise another album may fit as well, which nobody would see.
     pub complete: bool,
@@ -119,15 +115,11 @@ impl Identified {
             Decision::Tie => (DecisionOutcome::Tie, None, None),
             Decision::Nothing(misfit) => (DecisionOutcome::Nothing, None, Some(misfit.name())),
         };
-        let owned = found.as_ref().is_some_and(|of| of.owned);
-        let (album, edition) = found.map(|of| (of.album, of.edition)).unzip();
         Ok(StoredDecision {
             outcome,
             step: self.step.map(str::to_owned),
             reason: reason.map(str::to_owned),
-            album: album.flatten(),
-            edition,
-            owned,
+            matched: found.map(|of| of.found),
             evidence: evidence.hashes()?,
             versions,
         })
@@ -137,7 +129,7 @@ impl Identified {
 /// What a check of the stored decisions found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Checked {
-    /// The matches that are suggestions from now on, and no longer owned.
+    /// The matches that are suggestions from now on.
     pub demoted: Vec<Id>,
     /// The decisions that say nothing any more, or whose release is no more.
     pub withdrawn: Vec<Id>,
@@ -151,17 +143,18 @@ pub struct Checked {
 /// policy in force, without asking any service. `reader` is the version of how
 /// replies are read now, where a service can be asked at all.
 ///
-/// Only a search can show that a release is the one that fits, or the only
-/// pressing. So a match is attached or owned for no longer than the evidence
-/// and the policy are those of its search. After that it is a suggestion, if
-/// the policy might still find it.
+/// Only a search can show that a release is the one that fits. So a match is
+/// attached for no longer than the evidence and the policy are those of its
+/// search, unless another search could find no other: that is one of files that
+/// [name](is_named) it. After that it is a suggestion, if the policy might
+/// still find it.
 pub fn check(
     mut read: Identifiable,
     policy: &Policy,
     reader: Option<&str>,
 ) -> Result<Checked, crate::Error> {
     let in_force = policy.recorded_version();
-    let is_firm = |of: &StoredDecision| of.outcome == DecisionOutcome::Attached || of.owned;
+    let is_attached = |of: &StoredDecision| of.outcome == DecisionOutcome::Attached;
     read.decisions
         .retain(|release, _| !read.gone.contains(release));
     let mut checked = Checked {
@@ -171,17 +164,22 @@ pub fn check(
     for (release, evidence) in read.releases {
         if let Some(decision) = read.decisions.remove(&release) {
             let now = evidence.hashes()?;
+            let is_read = reader.is_none_or(|reader| reader == decision.versions.reader);
             if decision.evidence == now && decision.versions.policy == in_force {
-                if reader.is_none_or(|reader| reader == decision.versions.reader) {
+                if is_read {
                     continue;
                 }
             } else if decision.evidence.identifying != now.identifying
-                || decision.edition.is_none() && decision.evidence.describing != now.describing
+                || decision.matched.is_none() && decision.evidence.describing != now.describing
                 || !might_find(policy, &decision, Some(&evidence))
             {
                 checked.withdrawn.push(release);
-            } else if is_firm(&decision) {
-                checked.demoted.push(release);
+            } else if is_attached(&decision) {
+                if !is_named(policy, &decision, &evidence) {
+                    checked.demoted.push(release);
+                } else if is_read {
+                    continue;
+                }
             }
         }
         checked.pending.push((release, evidence));
@@ -190,7 +188,7 @@ pub fn check(
     for (release, decision) in read.decisions {
         if !might_find(policy, &decision, None) {
             checked.withdrawn.push(release);
-        } else if decision.versions.policy != in_force && is_firm(&decision) {
+        } else if decision.versions.policy != in_force && is_attached(&decision) {
             checked.demoted.push(release);
         }
     }
@@ -207,10 +205,22 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
     let Some(step) = policy.steps().find(|step| step.name() == name) else {
         return false;
     };
-    decision.edition.as_ref().is_none_or(|edition| {
-        let fits = |of: &Evidence| identify::fit(&of.album, edition, step.limits()).is_ok();
-        step.may_find(&edition.id.scheme) && files.is_none_or(fits)
+    decision.matched.as_ref().is_none_or(|matched| {
+        let fits = |of: &Evidence| identify::fit(&of.album, matched, policy.limits()).is_ok();
+        matched.id().is_some_and(|id| step.may_find(&id.scheme)) && files.is_none_or(fits)
     })
+}
+
+/// Whether a match that still fits is what the files name, so that a search
+/// would look up that release again and no other: their one release ID is what
+/// it was found by, and the step still attaches what that names. The files are
+/// known to have the identifiers that they had then.
+fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> bool {
+    let found_by = policy.steps().find(|step| {
+        matches!(step, Step::FileIdentifier(_)) && decision.step.as_deref() == Some(step.name())
+    });
+    let named: BTreeSet<&Identifier> = files.identifiers.iter().flatten().collect();
+    found_by.is_some_and(|step| step.outcome() == Outcome::Attach) && named.len() == 1
 }
 
 /// Tries the steps of `policy` in order, up to the first that finds one album
@@ -305,11 +315,12 @@ async fn by_file_identifier(
     for id in to_try.iter().map(id_of) {
         let Some(service) = taker(&id) else { continue };
         let release = service.release_credits(&id, Priority::Background).await?;
-        for told in release.iter().map(candidate) {
+        let told = release.iter();
+        for told in told.map(|of| candidate(of, service.page(&of.edition))) {
             // A service may have made one release of two.
             if candidates
                 .iter()
-                .any(|had| had.id == told.id && *had != told)
+                .any(|had| had.id() == told.id() && !had.agrees(&told))
             {
                 return Err(unusable(service.description()));
             }
@@ -319,10 +330,8 @@ async fn by_file_identifier(
     }
     *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
-    Ok(Some(found.map(|edition| Match {
-        album: None,
-        edition: edition.clone(),
-        owned: false,
+    Ok(Some(found.map(|found| Match {
+        found: found.clone(),
         complete: all,
     })))
 }
@@ -362,7 +371,8 @@ async fn by_disc_id(
         let mut releases = Vec::new();
         for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
             let known = services.discs.disc_releases(&id, Priority::Background);
-            let known: Vec<_> = known.await?.iter().map(on_disc).collect();
+            let known = known.await?;
+            let known: Vec<_> = known.iter().map(|of| on_disc(of, services.discs)).collect();
             // It is of use when it does not contradict itself.
             let mut alone = DiscSearch::new(&evidence.album, step);
             alone
@@ -380,7 +390,10 @@ async fn by_disc_id(
             break;
         }
     }
-    Ok(Some(found.map(Match::from)))
+    Ok(Some(found.map(|found| Match {
+        found,
+        complete: true,
+    })))
 }
 
 /// Asks for the releases close to one disc after another, until one of all
@@ -415,7 +428,8 @@ async fn by_toc(
         let close = services.discs.close_releases(&toc, Priority::Background);
         let close = close.await?;
         complete = close.complete;
-        releases.extend(close.releases.iter().map(disc_candidate));
+        let close = close.releases.iter();
+        releases.extend(close.map(|of| disc_candidate(of, services.discs)));
         let mut search = DiscSearch::new(&evidence.album, step);
         for disc in &evidence.discs {
             let named = releases.iter().map(|of| (of.clone(), None));
@@ -428,29 +442,22 @@ async fn by_toc(
             break;
         }
     }
-    Ok(Some(found.map(|of| Match {
-        complete,
-        ..Match::from(of)
-    })))
-}
-
-impl From<DiscMatch> for Match {
-    fn from(found: DiscMatch) -> Self {
-        Self {
-            album: Some(found.album),
-            edition: found.edition,
-            owned: found.owned,
-            complete: true,
-        }
-    }
+    Ok(Some(found.map(|found| Match { found, complete })))
 }
 
 /// The release that a provider returned. The service may have merged the one
-/// asked about into another, and it goes by the one it came with.
-pub fn candidate(release: &ReleaseCredits) -> Candidate {
+/// asked about into another, and it goes by the one it came with. `link` is the
+/// page about it.
+pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
     Candidate {
-        id: identifier(&release.edition),
+        edition: Some(identifier(&release.edition)),
+        album: None,
         title: release.title.clone(),
+        artist: together(&release.artists),
+        year: release.pressing.year,
+        country: release.pressing.country.clone(),
+        formats: release.pressing.formats.clone(),
+        link,
         album_title: release.album_title.clone(),
         version_notes: release.version_notes.clone(),
         artists: all_names(&release.artists, &release.album_artists),
@@ -460,27 +467,31 @@ pub fn candidate(release: &ReleaseCredits) -> Candidate {
 
 /// A release named by a disc's ID, with the places of its media that are the
 /// disc.
-fn on_disc(on: &DiscRelease) -> (DiscCandidate, Option<Vec<usize>>) {
+fn on_disc(on: &DiscRelease, from: &dyn DiscSource) -> (DiscCandidate, Option<Vec<usize>>) {
     let is_disc = (0..).zip(&on.media).filter(|(_, medium)| medium.is_disc);
     let places = is_disc.map(|(place, _)| place).collect();
-    (disc_candidate(on), Some(places))
+    (disc_candidate(on, from), Some(places))
 }
 
 /// A release named for a disc.
-fn disc_candidate(on: &DiscRelease) -> DiscCandidate {
+fn disc_candidate(on: &DiscRelease, from: &dyn DiscSource) -> DiscCandidate {
     let media: Vec<_> = on.media.iter().map(|of| music(&of.tracks)).collect();
     DiscCandidate {
         media: media.iter().map(Vec::len).collect(),
         release: Candidate {
-            id: identifier(&on.edition),
+            edition: Some(identifier(&on.edition)),
+            album: Some(identifier(&on.album)),
             title: on.title.clone(),
+            artist: together(&on.artists),
+            year: on.pressing.year,
+            country: on.pressing.country.clone(),
+            formats: on.pressing.formats.clone(),
+            link: from.page(&on.edition),
             album_title: on.album_title.clone(),
             version_notes: on.version_notes.clone(),
             artists: all_names(&on.artists, &on.album_artists),
             tracks: media.into_iter().flatten().collect(),
         },
-        album: identifier(&on.album),
-        year: on.pressing.year,
     }
 }
 
@@ -521,9 +532,15 @@ fn all_names(artists: &[Contributor], album_artists: &[Contributor]) -> Vec<Stri
 fn names(artists: &[Contributor]) -> Vec<String> {
     let mut names: Vec<String> = artists.iter().map(|artist| artist.name.clone()).collect();
     if names.len() > 1 {
-        names.push(names.join(" & "));
+        names.push(together(artists));
     }
     names
+}
+
+/// The artists, as one tag would have them.
+fn together(artists: &[Contributor]) -> String {
+    let names: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
+    names.join(" & ")
 }
 
 #[cfg(test)]
@@ -577,7 +594,7 @@ mod tests {
 
     #[test]
     fn only_music_is_compared() {
-        let candidate = candidate(&release());
+        let candidate = candidate(&release(), None);
         let tracks: Vec<_> = candidate
             .tracks
             .iter()
@@ -595,15 +612,30 @@ mod tests {
 
     #[test]
     fn titles_and_notes_are_kept() {
-        let candidate = candidate(&release());
+        let candidate = candidate(&release(), None);
         assert_eq!(candidate.title, "Tin Weather");
         assert_eq!(candidate.album_title.as_deref(), Some("Tin Weather Nights"));
         assert_eq!(candidate.version_notes, ["Live"]);
     }
 
+    /// What a person tells two pressings apart by.
+    #[test]
+    fn what_tells_pressings_apart_is_kept() {
+        let mut release = release();
+        release.pressing = Pressing::new(["CD".to_owned()], Some("JP".to_owned()), Some(1987));
+        let candidate = candidate(&release, Some("https://tin.example/2".to_owned()));
+        assert_eq!(candidate.artist, "Moss Arcade & Fern Depot");
+        assert_eq!(
+            (candidate.year, candidate.country.as_deref()),
+            (Some(1987), Some("JP"))
+        );
+        assert_eq!(candidate.formats, ["CD"]);
+        assert_eq!(candidate.link.as_deref(), Some("https://tin.example/2"));
+    }
+
     #[test]
     fn artists_go_by_each_name_and_all() {
-        let candidate = candidate(&release());
+        let candidate = candidate(&release(), None);
         assert_eq!(
             candidate.artists,
             [
@@ -617,7 +649,8 @@ mod tests {
 
     #[test]
     fn release_goes_by_the_id_it_came_with() {
-        let Identifier { scheme, value } = candidate(&release()).id;
-        assert_eq!((&*scheme, &*value), ("tin:release", "2"));
+        let candidate = candidate(&release(), None);
+        let id = candidate.id().unwrap();
+        assert_eq!((&*id.scheme, &*id.value), ("tin:release", "2"));
     }
 }

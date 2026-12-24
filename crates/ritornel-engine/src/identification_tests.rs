@@ -11,8 +11,8 @@ use ritornel_domain::identify::Misfit;
 use ritornel_domain::layout::Toc;
 use ritornel_source::{
     BoxFuture, CloseReleases, Contributor, CreditDescription, CreditSource, Description,
-    DiscRelease, DiscSource, Error, ExternalId, Medium, Pressing, Priority, ReleaseCredits,
-    Resolves, Track, TrackKind,
+    DiscRelease, DiscSource, Error, ExternalId, Medium, Pressing, Priority, ReleaseCredits, Track,
+    TrackKind,
 };
 
 use crate::Id;
@@ -289,10 +289,6 @@ const FAKE: Description = Description {
 
 const FAKE_CREDITS: CreditDescription = CreditDescription {
     evidence: ritornel_source::Evidence::Recordings,
-    resolves: &[Resolves {
-        scheme: "musicbrainz:release",
-        tag_keys: &[],
-    }],
     supplies: &[],
     reader_version: 1,
 };
@@ -471,14 +467,14 @@ async fn found(evidence: &Evidence, fake: &Fake) -> Identified {
     found_by("", evidence, fake).await.unwrap()
 }
 
-/// The step, and the album, edition and whether it is owned, of what was
-/// attached.
-fn attached(found: Identified) -> (&'static str, Option<String>, String, bool) {
+/// The step, and the album and edition of what was attached.
+fn attached(found: Identified) -> (&'static str, Option<String>, String) {
     let Decision::Attach(of) = found.decision else {
         panic!("{found:?}");
     };
-    let album = of.album.map(|album| album.value);
-    (found.step.unwrap(), album, of.edition.id.value, of.owned)
+    let album = of.found.album.map(|album| album.value);
+    let edition = of.found.edition.unwrap().value;
+    (found.step.unwrap(), album, edition)
 }
 
 fn nothing(step: Option<&'static str>, misfit: Misfit) -> Identified {
@@ -496,12 +492,9 @@ async fn pressings_on_a_disc_attach_their_album() {
         pressing("1", "g", 1991, &[&FIRST]),
     );
     let one = attached(found(&evidence, &known(std::slice::from_ref(&later))).await);
-    assert_eq!(one, ("disc_id", Some("g".to_owned()), "1".to_owned(), true));
+    assert_eq!(one, ("disc_id", Some("g".to_owned()), "1".to_owned()));
     let two = attached(found(&evidence, &known(&[later, first])).await);
-    assert_eq!(
-        two,
-        ("disc_id", Some("g".to_owned()), "2".to_owned(), false)
-    );
+    assert_eq!(two, ("disc_id", Some("g".to_owned()), "2".to_owned()));
 }
 
 #[tokio::test]
@@ -584,7 +577,7 @@ async fn release_told_of_in_two_ways_is_a_failure() {
         }
     }
     let twice = attached(found(&only(&ripped()), &known(&[one.clone(), one])).await);
-    assert_eq!((twice.2.as_str(), twice.3), ("1", true));
+    assert_eq!(twice.2, "1");
 }
 
 #[tokio::test]
@@ -596,17 +589,18 @@ async fn medium_that_is_the_disc_has_its_tracks() {
         .media
         .iter_mut()
         .for_each(|of| of.is_disc = !of.is_disc);
-    assert!(attached(found(&only(&ripped()), &known(&[empty])).await).3);
+    let found = attached(found(&only(&ripped()), &known(&[empty])).await);
+    assert_eq!(found.2, "1");
 }
 
 #[tokio::test]
-async fn edition_is_owned_only_with_every_disc_known() {
+async fn set_with_one_disc_known_is_attached() {
     let mut rig = set();
     let both = known(&[pressing("1", "g", 1987, &[&FIRST, &SECOND])]);
     std::fs::remove_file(rig.root().join(FOLDER).join("CD2/rip.log")).unwrap();
     rig.scan();
     let found = attached(found(&only(&rig), &both).await);
-    assert_eq!((found.0, found.3), ("disc_id", false));
+    assert_eq!((found.0, found.2.as_str()), ("disc_id", "1"));
 }
 
 #[tokio::test]
@@ -682,8 +676,8 @@ fn tagged(songs: &[Song]) -> (Evidence, Fake) {
 #[tokio::test]
 async fn identifier_in_the_files_comes_first() {
     let (evidence, fake) = tagged(&FIRST);
-    let (step, album, edition, owned) = attached(found(&evidence, &fake).await);
-    assert_eq!((step, album, owned), ("file_identifier", None, false));
+    let (step, album, edition) = attached(found(&evidence, &fake).await);
+    assert_eq!((step, album), ("file_identifier", None));
     assert!(edition.ends_with("c9"));
     assert_eq!(fake.asked.lock().unwrap().len(), 1);
     // One that does not fit leaves it to the disc.
@@ -1058,8 +1052,7 @@ async fn release_close_to_an_unknown_disc_attaches() {
     let one = pressing("2", "g", 1987, &[&FIRST]);
     let fake = close(std::slice::from_ref(&one));
     let said = attached(found(&evidence, &fake).await);
-    // It is never owned, though no other fits.
-    assert_eq!(said, ("toc", Some("g".to_owned()), "2".to_owned(), false));
+    assert_eq!(said, ("toc", Some("g".to_owned()), "2".to_owned()));
     let first = disc_id(&FIRST);
     assert_eq!(asked(&fake), [first.clone(), format!("close to {first}")]);
     // Several pressings, and a stranger of the same lengths.
@@ -1177,10 +1170,7 @@ async fn incomplete_answer_suggests_and_never_attaches() {
     let Decision::Ask(of) = asked_about.decision else {
         panic!("{asked_about:?}");
     };
-    assert_eq!(
-        (asked_about.step, of.complete, of.owned),
-        (Some("toc"), false, false)
-    );
+    assert_eq!((asked_about.step, of.complete), (Some("toc"), false));
     // Two albums are a tie, and one that does not fit is nothing.
     let mut other = pressing("2", "h", 1987, &[&FIRST]);
     let tie = found(&evidence, &cut_off(&[one, other.clone()])).await;
@@ -1291,11 +1281,11 @@ async fn cue_sheets_title_is_no_name_of_the_album() {
 #[tokio::test]
 async fn step_that_asked_for_nothing_does_not_keep_the_toc_out() {
     // Under this policy the tagged identifier is not even looked up.
-    let few = "file_identifier.fit.min_files = 4";
+    let other = "file_identifier.schemes = [\"tin:release\"]";
     let (evidence, mut fake) = tagged(&FIRST);
     fake.discs.clear();
     fake.close = close(&[pressing("1", "g", 1987, &[&FIRST])]).close;
-    let found = found_by(few, &evidence, &fake).await.unwrap();
+    let found = found_by(other, &evidence, &fake).await.unwrap();
     assert_eq!(attached(found).0, "toc");
 }
 
@@ -1580,7 +1570,7 @@ async fn every_decision_reads_back_as_it_was_stored() {
     let none = Evidence::default();
     for (evidence, fake, outcome, reason) in [
         (&evidence, &known(one), Attached, None),
-        // Without an album, and not owned.
+        // Without an album.
         (&named, &tagged, Attached, None),
         (&evidence, &cut_off, Suggested, Some("incomplete_answer")),
         (&evidence, &known(&two), Tie, None),
@@ -1623,7 +1613,6 @@ async fn retagged_between(second_album: &str) -> (Rig, Fake) {
     let fake = known(&[first, second]);
     let before = decided(&only(&rig), &fake).await;
     assert_eq!(before.outcome, DecisionOutcome::Attached);
-    assert!(before.owned);
     store(&rig, before);
     retag(&mut rig, "Tin Feathers");
     (rig, fake)
@@ -1637,30 +1626,96 @@ async fn retag_leaves_no_attachment_that_is_a_tie_now() {
     assert_eq!(afresh.outcome, DecisionOutcome::Tie);
     assert_eq!(fate(&rig, ""), DEMOTED);
     let left = settle(&rig, &attaching("")).unwrap();
-    assert_eq!(
-        (left.outcome, left.owned),
-        (DecisionOutcome::Suggested, false)
-    );
-    assert_eq!(left.edition.unwrap().id.value, "1");
+    assert_eq!(left.outcome, DecisionOutcome::Suggested);
+    assert_eq!(left.matched.unwrap().edition.unwrap().value, "1");
+}
+
+/// Another pressing of the album may fit the new tags, or stand for it.
+#[tokio::test]
+async fn retag_leaves_a_match_by_disc_as_a_suggestion() {
+    let (rig, _) = retagged_between("g").await;
+    assert_eq!(fate(&rig, ""), DEMOTED);
+    // One that was a suggestion is just looked up again.
+    let asks = Policy::shipped().unwrap();
+    let mut rig = ripped();
+    store(&rig, decided_by(&asks, &only(&rig), &one()).await);
+    retag(&mut rig, "Tin Weather!");
+    assert_eq!(fate_by(&rig, &asks, READER), DUE);
+}
+
+const TAG: &str = "00000000-0000-4000-8000-0000000000c9";
+
+/// The disc, its files tagged with these release IDs and this album title.
+fn named_by(rig: &mut Rig, ids: &[&str; 3], album: &str) {
+    for ((number, (title, sectors)), id) in (1..).zip(FIRST).zip(ids) {
+        let (track, id) = (number.to_string(), format!("MusicBrainz Album Id\0{id}"));
+        let tags = [
+            ("TIT2", title),
+            ("TPE1", "Moss Arcade"),
+            ("TRCK", track.as_str()),
+            ("TALB", album),
+            ("TXXX", id.as_str()),
+        ];
+        let bytes = aiff(sectors, 10 + number, &tags);
+        write(rig, &format!("{FOLDER}/{number:0>2} {title}.aiff"), &bytes);
+    }
+    rig.scan();
+}
+
+/// Files that name the release attached to them, and what the service has.
+async fn attached_by_name() -> Rig {
+    let mut rig = Rig::new();
+    named_by(&mut rig, &[TAG; 3], "Tin Weather");
+    let (_, fake) = tagged(&FIRST);
+    let found = decided(&only(&rig), &fake).await;
+    assert_eq!(found.step.as_deref(), Some("file_identifier"));
+    assert_eq!(found.outcome, DecisionOutcome::Attached);
+    store(&rig, found);
+    rig
+}
+
+/// Another search would look up the same ID and find the same release.
+#[tokio::test]
+async fn retag_leaves_a_match_that_the_files_name() {
+    let mut rig = attached_by_name().await;
+    let before = rig.library.identifiable().unwrap().unwrap().decisions;
+    named_by(&mut rig, &[TAG; 3], "Tin Wether");
+    assert_eq!(fate(&rig, ""), SETTLED);
+    // Under other limits too, if it fits by them.
+    assert_eq!(fate(&rig, "fit.names = 4"), SETTLED);
+    let after = settle(&rig, &attaching("")).unwrap();
+    assert_eq!(Some(&after), before.values().next());
+    // Another reader of the replies still has it looked up again.
+    assert_eq!(fate_by(&rig, &attaching(""), "invented 2"), DUE);
+    // It does not stand where the step only asks, is off, or it does not fit.
+    let ask = "file_identifier.outcome = \"ask\"";
+    assert_eq!(fate(&rig, ask), DEMOTED);
+    assert_eq!(fate(&rig, "file_identifier.on = false"), WITHDRAWN);
+    assert_eq!(fate(&rig, "fit.album = 1.0"), WITHDRAWN);
+    named_by(&mut rig, &[TAG; 3], "Copper Hours");
+    assert_eq!(fate(&rig, ""), WITHDRAWN);
 }
 
 #[tokio::test]
-async fn retag_leaves_no_edition_owned_that_may_be_another_pressing() {
-    let (rig, fake) = retagged_between("g").await;
-    let afresh = decided(&only(&rig), &fake).await;
-    assert_eq!(
-        (afresh.outcome, afresh.owned),
-        (DecisionOutcome::Attached, false)
-    );
-    // As a suggestion too.
-    let asks = Policy::shipped().unwrap();
-    for policy in [attaching(""), asks] {
-        let mut rig = ripped();
-        store(&rig, decided_by(&policy, &only(&rig), &one()).await);
-        retag(&mut rig, "Tin Weather!");
-        assert_eq!(fate_by(&rig, &policy, READER), DEMOTED);
-        assert!(!settle(&rig, &policy).unwrap().owned);
-    }
+async fn retag_does_not_leave_a_match_that_the_files_do_not_name_alone() {
+    const OTHER: &str = "00000000-0000-4000-8000-0000000000c8";
+    let mut rig = attached_by_name().await;
+    // One file named another release then, which did not fit, and does still.
+    let two = |tags: &Rig| {
+        let mut read = tags.library.identifiable().unwrap().unwrap();
+        read.releases[0].1.identifiers[2][0].value = OTHER.to_owned();
+        read
+    };
+    let before = two(&rig).releases[0].1.hashes().unwrap();
+    named_by(&mut rig, &[TAG; 3], "Tin Wether");
+    let mut read = two(&rig);
+    let release = read.releases[0].0;
+    read.decisions.get_mut(&release).unwrap().evidence = before;
+    let found = check(read, &attaching(""), Some(READER)).unwrap();
+    assert_eq!((found.demoted, found.withdrawn), (vec![release], vec![]));
+    // Files that name another release were looked up by another.
+    named_by(&mut rig, &[OTHER; 3], "Tin Wether");
+    assert_eq!(fate(&rig, ""), WITHDRAWN);
 }
 
 fn one() -> Fake {
@@ -1701,6 +1756,35 @@ async fn retag_withdraws_what_names_no_album() {
     }
 }
 
+/// An album that a service knows by no release, as one that is only a master
+/// at Discogs.
+pub(crate) fn album_alone(decision: &StoredDecision) -> StoredDecision {
+    let mut alone = decision.clone();
+    let matched = alone.matched.as_mut().unwrap();
+    matched.edition = None;
+    matched.album = Some(Identifier {
+        scheme: "discogs:master".to_owned(),
+        value: "70020002".to_owned(),
+    });
+    alone
+}
+
+#[tokio::test]
+async fn album_without_a_release_is_attached_and_checked_as_any_other() {
+    let mut rig = ripped();
+    let alone = album_alone(&decided(&only(&rig), &one()).await);
+    store(&rig, alone.clone());
+    let read = rig.library.identifiable().unwrap().unwrap();
+    assert_eq!(read.decisions.into_values().collect::<Vec<_>>(), [alone]);
+    assert_eq!(fate(&rig, ""), SETTLED);
+    retag(&mut rig, "Tin Weather!");
+    assert_eq!(fate(&rig, ""), DEMOTED);
+    let left = settle(&rig, &attaching("")).unwrap();
+    assert_eq!(left.matched.unwrap().id().unwrap().value, "70020002");
+    retag(&mut rig, "Copper Hours");
+    assert_eq!(fate(&rig, ""), WITHDRAWN);
+}
+
 /// Whatever was looked up is no longer what the files say, so what it found
 /// says nothing of them, however well it fits.
 #[tokio::test]
@@ -1734,15 +1818,14 @@ async fn decision_goes_with_the_evidence_that_identified_it() {
         for fake in [&by_id, &by_contents] {
             let mut rig = ripped();
             let decision = decided(&only(&rig), fake).await;
-            let edition = decision.edition.clone().unwrap();
+            let matched = decision.matched.clone().unwrap();
             store(&rig, decision);
             change(&mut rig);
             rig.scan();
             // It fits as it did.
             let policy = Policy::shipped().unwrap();
-            let limits = policy.steps().next().unwrap().limits();
             let album = only(&rig).album;
-            ritornel_domain::identify::fit(&album, &edition, limits).unwrap();
+            ritornel_domain::identify::fit(&album, &matched, policy.limits()).unwrap();
             assert_eq!(fate(&rig, ""), WITHDRAWN, "{name}");
         }
     }
@@ -1766,14 +1849,14 @@ async fn another_policy_demotes_a_match_or_withdraws_it() {
     ];
     store(&rig, decided(&only(&rig), &one()).await);
     assert_eq!(fate(&rig, off), WITHDRAWN);
-    assert_eq!(fate(&rig, "disc_id.fit.album = 1.0"), WITHDRAWN);
+    assert_eq!(fate(&rig, "fit.album = 1.0"), WITHDRAWN);
     // A policy that may find it still, and so may find another as well. The
     // one that now only asks attaches nothing.
-    for other in ["toc.fit.album = 1.0", "disc_id.outcome = \"ask\""] {
+    for other in ["fit.album = 0.7", "disc_id.outcome = \"ask\""] {
         assert_eq!(fate(&rig, other), DEMOTED, "{other}");
     }
     store(&rig, decided(&only(&rig), &known(&two)).await);
-    assert_eq!(fate(&rig, "toc.fit.album = 1.0"), DUE);
+    assert_eq!(fate(&rig, "fit.album = 0.7"), DUE);
     assert_eq!(fate(&rig, off), WITHDRAWN);
     // No step decided that there is nothing to look up.
     std::fs::remove_file(rig.root().join(FOLDER).join("rip.log")).unwrap();
@@ -1793,7 +1876,8 @@ async fn match_by_a_scheme_that_is_not_tried_is_withdrawn() {
     store(&rig, found);
     let schemes = |all: &str| format!("file_identifier.schemes = [{all}]");
     assert_eq!(fate(&rig, &schemes("\"discogs:release\"")), WITHDRAWN);
-    assert_eq!(fate(&rig, &schemes("\"musicbrainz:release\"")), DEMOTED);
+    let both = schemes("\"musicbrainz:release\", \"discogs:release\"");
+    assert_eq!(fate(&rig, &both), SETTLED);
 }
 
 /// Nothing can be compared or looked up, and the policy counts all the same.
@@ -1864,6 +1948,48 @@ async fn decision_about_a_release_that_is_no_more_is_withdrawn() {
     assert!(!rig.library.any_decision().unwrap());
 }
 
+/// A release that was joined to another stays in the catalog, and is no album
+/// of its own.
+#[tokio::test]
+async fn decision_about_a_joined_release_is_withdrawn() {
+    let mut rig = ripped();
+    files(&mut rig, "b", &SECOND, 30, &[("TALB", "Copper Hours")]);
+    rig.scan();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let mut all = BTreeMap::new();
+    for (release, evidence) in &read.releases {
+        all.insert(*release, decided(evidence, &fake).await);
+    }
+    let [(joined, _), (into, _)] = &read.releases[..] else {
+        panic!("{:?}", read.releases);
+    };
+    assert!(rig.library.store_decisions(read.mark, all.into()).unwrap());
+    assert_eq!(checked(&rig, &attaching(""), READER).withdrawn, []);
+    let row = |release: &Id| {
+        let hex: String = release
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("(SELECT id FROM entity WHERE public_uuid = x'{hex}')")
+    };
+    crate::invent::testing::tamper(
+        &rig.library,
+        &format!(
+            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES ({}, 'release', {}, 1);",
+            row(joined),
+            row(into)
+        ),
+    );
+    // The other has the files of both now.
+    assert_eq!(
+        checked(&rig, &attaching(""), READER).withdrawn,
+        [*joined, *into]
+    );
+}
+
 /// One damaged row costs its own release a lookup, and no other release
 /// anything.
 #[tokio::test]
@@ -1877,7 +2003,7 @@ async fn decision_that_cannot_be_read_counts_as_none() {
     for (release, evidence) in &read.releases {
         all.insert(*release, decided(evidence, &fake).await);
     }
-    let found = *all.iter().find(|(_, of)| of.edition.is_some()).unwrap().0;
+    let found = *all.iter().find(|(_, of)| of.matched.is_some()).unwrap().0;
     let stored = rig.library.store_decisions(read.mark, all.into());
     assert!(stored.unwrap());
     // Not what a candidate is, and no text at all.
@@ -1906,9 +2032,9 @@ fn row_that_contradicts_itself_is_refused() {
                 transaction.execute(
                     "INSERT INTO release_identification
                        (release_id, outcome, step, edition_scheme, edition_value, album_scheme,
-                        album_value, owned, basis_json, identifying_hash, describing_hash,
+                        album_value, basis_json, identifying_hash, describing_hash,
                         policy_version, reader_version, decided_at_ms, rev)
-                     SELECT id, 'suggested', 'disc_id', 'a', 'b', 'c', 'd', 1, '{}',
+                     SELECT id, 'suggested', 'disc_id', 'a', 'b', 'c', 'd', '{}',
                             zeroblob(32), zeroblob(32), '1', '1', 1, 1
                      FROM entity WHERE public_uuid = ?1",
                     [release.as_bytes()],
@@ -1919,22 +2045,25 @@ fn row_that_contradicts_itself_is_refused() {
         })
     };
     // Each is one change from a row that is taken.
-    let none = "edition_scheme = NULL, edition_value = NULL, basis_json = NULL";
+    let no_edition = "edition_scheme = NULL, edition_value = NULL";
+    let none = &format!("{no_edition}, basis_json = NULL");
     let no_album = "album_scheme = NULL, album_value = NULL";
     for taken in [
         "outcome = 'attached'".to_owned(),
-        format!("{no_album}, owned = 0"),
-        format!("outcome = 'tie', {none}, {no_album}, owned = 0"),
-        format!("outcome = 'nothing', {none}, {no_album}, owned = 0, step = NULL"),
+        // A match is an album, a release of it, or both.
+        no_album.to_owned(),
+        no_edition.to_owned(),
+        format!("outcome = 'tie', {none}, {no_album}"),
+        format!("outcome = 'nothing', {none}, {no_album}, step = NULL"),
     ] {
         tamper(&taken).unwrap();
     }
     for refused in [
-        format!("outcome = 'other', {none}, {no_album}, owned = 0"),
+        format!("outcome = 'other', {none}, {no_album}"),
         "outcome = 'tie'".to_owned(),
         "outcome = 'attached', step = NULL".to_owned(),
         "step = NULL".to_owned(),
-        format!("outcome = 'tie', {none}, {no_album}, owned = 0, step = NULL"),
+        format!("outcome = 'tie', {none}, {no_album}, step = NULL"),
         "step = ''".to_owned(),
         "reason = ''".to_owned(),
         "edition_scheme = NULL".to_owned(),
@@ -1946,11 +2075,9 @@ fn row_that_contradicts_itself_is_refused() {
         "album_value = NULL".to_owned(),
         "album_scheme = ''".to_owned(),
         "album_value = ''".to_owned(),
-        "owned = 2".to_owned(),
-        // Nothing shows which release it is.
-        no_album.to_owned(),
-        format!("outcome = 'nothing', {none}, owned = 0"),
-        format!("outcome = 'nothing', {none}, {no_album}"),
+        format!("{no_edition}, {no_album}"),
+        format!("outcome = 'nothing', {none}"),
+        format!("outcome = 'nothing', {no_edition}, {no_album}"),
         "identifying_hash = zeroblob(31)".to_owned(),
         "describing_hash = zeroblob(31)".to_owned(),
         "policy_version = ''".to_owned(),

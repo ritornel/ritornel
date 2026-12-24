@@ -7,13 +7,13 @@ use std::collections::HashSet;
 use std::fmt;
 
 use ritornel_source::{
-    BoxFuture, Catalogue, CloseReleases, Description, DiscRelease, DiscSource, Error, Pressing,
-    Priority, Reply, Toc,
+    BoxFuture, Catalogue, CloseReleases, Description, DiscRelease, DiscSource, Error, ExternalId,
+    Pressing, Priority, Reply, Toc,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity};
+use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity, page};
 use crate::{
     DESCRIPTION, DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found,
 };
@@ -182,6 +182,10 @@ impl DiscSource for MusicBrainz {
 
     fn reader_version(&self) -> u32 {
         READER_VERSION
+    }
+
+    fn page(&self, release: &ExternalId) -> Option<String> {
+        page(release)
     }
 
     fn disc_releases<'a>(

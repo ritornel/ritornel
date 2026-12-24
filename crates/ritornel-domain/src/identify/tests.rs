@@ -49,8 +49,14 @@ fn files(count: usize) -> Album {
 fn release(count: usize) -> Candidate {
     let tracks = TITLES.iter().take(count).enumerate();
     Candidate {
-        id: identifier("tin", "1"),
+        edition: Some(identifier("tin", "1")),
+        album: None,
         title: WEATHER.to_owned(),
+        artist: MOSS.to_owned(),
+        year: None,
+        country: None,
+        formats: Vec::new(),
+        link: None,
         album_title: None,
         version_notes: Vec::new(),
         artists: texts(&[MOSS]),
@@ -91,13 +97,13 @@ fn file_identifier(policy: &Policy) -> FileIdentifier<'_> {
 
 /// The test with these settings changed.
 fn judged_by(settings: &str, album: &Album, candidate: &Candidate) -> Result<(), Misfit> {
-    let policy = policy(&format!("[file_identifier]\n{settings}"));
-    let step = file_identifier(&policy).limits();
-    let found = fit(album, candidate, step);
+    let policy = policy(settings);
+    let limits = policy.limits();
+    let found = fit(album, candidate, limits);
     // A release that was kept gives the same answer again.
     let kept = serde_json::to_string(candidate).unwrap();
     let kept: Candidate = serde_json::from_str(&kept).unwrap();
-    assert_eq!(fit(album, &kept, step), found);
+    assert_eq!(fit(album, &kept, limits), found);
     found
 }
 
@@ -522,7 +528,7 @@ fn limits_are_the_policys() {
 /// The release of `count` tracks under this identifier.
 fn named(scheme: &str, value: &str, count: usize) -> Candidate {
     Candidate {
-        id: identifier(scheme, value),
+        edition: Some(identifier(scheme, value)),
         ..release(count)
     }
 }
@@ -532,8 +538,8 @@ fn named(scheme: &str, value: &str, count: usize) -> Candidate {
 fn found(candidates: &[Candidate]) -> Result<String, Misfit> {
     let policy = policy("file_identifier.schemes = [\"tin\", \"fern\"]");
     let step = file_identifier(&policy);
-    let Identifier { scheme, value } = &identify(&files(4), candidates, step)?.id;
-    Ok(format!("{scheme}:{value}"))
+    let id = identify(&files(4), candidates, step)?.id().unwrap();
+    Ok(format!("{}:{}", id.scheme, id.value))
 }
 
 #[test]
@@ -628,17 +634,19 @@ type Named = (DiscCandidate, Option<Vec<usize>>);
 /// medium that is the disc.
 fn on_disc((value, album, year): (&str, &str, Option<u16>)) -> Named {
     let candidate = DiscCandidate {
-        release: named("tin", value, 4),
-        album: identifier("tin-album", album),
-        year,
+        release: Candidate {
+            album: Some(identifier("tin-album", album)),
+            year,
+            ..named("tin", value, 4)
+        },
         media: vec![4],
     };
     (candidate, Some(vec![0]))
 }
 
-/// The album, the release and whether it is owned, of an album of four files
-/// on `discs`: the files of each, and the releases named for it.
-fn by_discs(discs: &[(&[usize], &[Named])]) -> Result<(String, String, bool), Misfit> {
+/// The album and the release that an album of four files is, on `discs`: the
+/// files of each, and the releases named for it.
+fn by_discs(discs: &[(&[usize], &[Named])]) -> Result<(String, String), Misfit> {
     let policy = policy("");
     let step = policy.steps().find_map(|step| match step {
         Step::DiscId(step) => Some(step),
@@ -650,31 +658,28 @@ fn by_discs(discs: &[(&[usize], &[Named])]) -> Result<(String, String, bool), Mi
         search.add(files, releases.to_vec()).unwrap();
     }
     let found = search.found()?;
-    Ok((found.album.value, found.edition.id.value, found.owned))
+    Ok((found.album.unwrap().value, found.edition.unwrap().value))
 }
 
 /// The same, all four files being one disc.
-fn by_disc(releases: &[Named]) -> Result<(String, String, bool), Misfit> {
+fn by_disc(releases: &[Named]) -> Result<(String, String), Misfit> {
     by_discs(&[(&[0, 1, 2, 3], releases)])
 }
 
-fn says(album: &str, edition: &str, owned: bool) -> Result<(String, String, bool), Misfit> {
-    Ok((album.to_owned(), edition.to_owned(), owned))
+fn says(album: &str, edition: &str) -> Result<(String, String), Misfit> {
+    Ok((album.to_owned(), edition.to_owned()))
 }
 
 #[test]
-fn only_release_on_a_disc_is_owned() {
+fn release_that_does_not_fit_is_none_of_a_discs() {
     let one = on_disc(("5", "a", None));
     // The other has a bonus track, so it does not fit.
     let mut longer = on_disc(("4", "a", None));
     longer.0.release.tracks.push(extra(9));
     longer.0.media = vec![5];
-    assert_eq!(
-        by_disc(&[longer.clone(), one.clone()]),
-        says("a", "5", true)
-    );
+    assert_eq!(by_disc(&[longer.clone(), one.clone()]), says("a", "5"));
     // One release named twice is one.
-    assert_eq!(by_disc(&[one.clone(), one]), says("a", "5", true));
+    assert_eq!(by_disc(&[one.clone(), one]), says("a", "5"));
     assert_eq!(by_disc(&[longer]), Err(Misfit::TrackCount));
 }
 
@@ -686,12 +691,12 @@ fn pressings_of_one_album_are_that_album() {
         on_disc(("3", "a", Some(1987))),
         on_disc(("2", "a", Some(1991))),
     ];
-    assert_eq!(by_disc(&pressings), says("a", "3", false));
+    assert_eq!(by_disc(&pressings), says("a", "3"));
     pressings.reverse();
-    assert_eq!(by_disc(&pressings), says("a", "3", false));
+    assert_eq!(by_disc(&pressings), says("a", "3"));
     // With no year known, the lowest identifier.
     let undated = ["8", "7"].map(|id| on_disc((id, "a", None)));
-    assert_eq!(by_disc(&undated), says("a", "7", false));
+    assert_eq!(by_disc(&undated), says("a", "7"));
 }
 
 #[test]
@@ -700,7 +705,7 @@ fn two_albums_on_a_disc_are_a_tie() {
     assert_eq!(by_disc(&tie), Err(Misfit::SeveralFit));
     // One that does not fit is no part of it.
     tie[2].0.release.title = "Copper Hours".to_owned();
-    assert_eq!(by_disc(&tie), says("a", "1", false));
+    assert_eq!(by_disc(&tie), says("a", "1"));
 }
 
 #[test]
@@ -718,14 +723,31 @@ fn edition_is_told_of_in_one_way() {
     let policy = policy("");
     let album = files(4);
     let one = on_disc(("1", "a", None));
-    let changes: [fn(&mut DiscCandidate); 5] = [
-        |of| of.album.value = "b".to_owned(),
-        |of| of.release.title = WEATHER.to_uppercase(),
-        |of| of.release.version_notes.push("Live".to_owned()),
-        |of| of.release.tracks[3].length_ms = length(4),
-        |of| of.media = vec![3, 1],
+    type Change = fn(&mut DiscCandidate);
+    let changes: [(Change, _); 8] = [
+        (
+            |of| of.release.album = Some(identifier("tin-album", "b")),
+            Err(Unusable),
+        ),
+        (
+            |of| of.release.title = WEATHER.to_uppercase(),
+            Err(Unusable),
+        ),
+        (
+            |of| of.release.version_notes.push("Live".to_owned()),
+            Err(Unusable),
+        ),
+        (
+            |of| of.release.tracks[3].length_ms = length(4),
+            Err(Unusable),
+        ),
+        (|of| of.media = vec![3, 1], Err(Unusable)),
+        // What is only shown does not contradict it.
+        (|of| of.release.country = Some("JP".to_owned()), Ok(())),
+        (|of| of.release.formats = texts(&["CD"]), Ok(())),
+        (|of| of.release.link = Some(String::new()), Ok(())),
     ];
-    for change in changes {
+    for (change, expected) in changes {
         let mut other = one.clone();
         change(&mut other.0);
         for both in [[&one, &other], [&other, &one]] {
@@ -736,7 +758,7 @@ fn edition_is_told_of_in_one_way() {
             let mut search = DiscSearch::new(&album, step.unwrap());
             let [first, second] = both.map(|of| [of.clone()]);
             search.add(&[0, 1], first).unwrap();
-            assert_eq!(search.add(&[2, 3], second), Err(Unusable));
+            assert_eq!(search.add(&[2, 3], second), expected);
         }
     }
 }
@@ -764,7 +786,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
     for (discs, expected) in [
         (
             vec![(first, on(&[2, 2], &[0])), (second, on(&[2, 2], &[1]))],
-            says("a", "1", true),
+            says("a", "1"),
         ),
         // A medium without music may stand between them.
         (
@@ -772,7 +794,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
                 (first, on(&[2, 0, 2], &[0])),
                 (second, on(&[2, 0, 2], &[2])),
             ],
-            says("a", "1", true),
+            says("a", "1"),
         ),
         // Two media are alike, and each disc is one of them.
         (
@@ -780,7 +802,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
                 (first, on(&[2, 2], &[0, 1])),
                 (second, on(&[2, 2], &[0, 1])),
             ],
-            says("a", "1", true),
+            says("a", "1"),
         ),
         // Both are the first medium, or each is the other's.
         (
@@ -800,7 +822,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
         (vec![(first, on(&[2, 2], &[]))], Err(Misfit::Discs)),
         (vec![(first, on(&[2, 2], &[2]))], Err(Misfit::Discs)),
         // The second disc is not known, so the release may be another set's.
-        (vec![(first, on(&[2, 2], &[0]))], says("a", "1", false)),
+        (vec![(first, on(&[2, 2], &[0]))], says("a", "1")),
     ] {
         let discs: Vec<_> = discs.iter().map(|(files, on)| (*files, &on[..])).collect();
         assert_eq!(by_discs(&discs), expected, "{discs:?}");
@@ -813,7 +835,7 @@ fn hidden_track_is_not_one_of_the_discs() {
     hidden.0.release.tracks[0].hidden = true;
     // With a file of the hidden track, which no rip log lists.
     let found = by_discs(&[(&[1, 2, 3], &[hidden.clone()])]);
-    assert_eq!(found, says("a", "1", true));
+    assert_eq!(found, says("a", "1"));
     // Without one, the first file is the first track.
     let mut more = hidden.0.release.tracks[3].clone();
     more.length_ms = length(4);
@@ -827,7 +849,7 @@ fn hidden_track_is_not_one_of_the_discs() {
         let Step::DiscId(step) = step else { continue };
         let mut search = DiscSearch::new(&without, step);
         search.add(&[0, 1, 2, 3], [hidden.clone()]).unwrap();
-        assert!(search.found().unwrap().owned);
+        assert_eq!(search.found(), Ok(hidden.0.release.clone()));
     }
 }
 
@@ -858,7 +880,7 @@ fn album_without_an_identifier_is_no_album() {
     for (scheme, value) in [("tin-album", ""), ("tin-album", " "), ("", "a"), (" ", "a")] {
         let both = ["1", "2"].map(|id| {
             let (mut told, is_disc) = on_disc((id, "a", None));
-            told.album = identifier(scheme, value);
+            told.release.album = Some(identifier(scheme, value));
             (told, is_disc)
         });
         let mut search = DiscSearch::new(&album, step.unwrap());
@@ -887,15 +909,45 @@ fn misfits_have_names_of_their_own() {
     assert_eq!(distinct.len(), names.len());
 }
 
+/// A service may know an album and no release of it.
 #[test]
-fn only_the_disc_id_makes_an_edition_owned() {
-    let (told, _) = on_disc(("1", "a", None));
-    let close = [(told, None)];
-    assert_eq!(by_disc(&close), says("a", "1", false));
-    // Nor when only one of two discs is known by it.
-    let mut two = on_disc(("1", "a", None));
-    two.0.media = vec![2, 2];
-    let close = [(two.0.clone(), None)];
-    let discs: [(&[usize], &[Named]); 2] = [(&[0, 1], &[two]), (&[2, 3], &close)];
-    assert_eq!(by_discs(&discs), says("a", "1", false));
+fn album_without_a_release_goes_by_its_own_identifier() {
+    let alone = |value: &str| Candidate {
+        edition: None,
+        album: Some(identifier("tin", value)),
+        ..release(4)
+    };
+    assert_eq!(found(&[alone("7")]), Ok("tin:7".to_owned()));
+    assert_eq!(found(&[alone("7"), alone("8")]), Err(Misfit::SeveralFit));
+}
+
+/// A release that one step refuses for its fit is refused by every step.
+#[test]
+fn every_step_has_the_same_limits() {
+    let policy = policy("fit.album = 1.0\nfile_identifier.schemes = [\"tin\"]");
+    let mut misfit = on_disc(("1", "a", None));
+    misfit.0.release.title = "Tin Weathers".to_owned();
+    let release = misfit.0.release.clone();
+    assert_eq!(judged_by("", &files(4), &release), Ok(()));
+    assert_eq!(
+        fit(&files(4), &release, policy.limits()),
+        Err(Misfit::Album)
+    );
+    let album = files(4);
+    let mut steps = 0;
+    for step in policy.steps() {
+        let found = match step {
+            Step::FileIdentifier(step) => {
+                identify(&album, std::slice::from_ref(&release), step).map(drop)
+            }
+            Step::DiscId(step) | Step::Toc { discs: step, .. } => {
+                let mut search = DiscSearch::new(&album, step);
+                search.add(&[0, 1, 2, 3], [misfit.clone()]).unwrap();
+                search.found().map(drop)
+            }
+        };
+        assert_eq!(found, Err(Misfit::Album), "{}", step.name());
+        steps += 1;
+    }
+    assert_eq!(steps, 3);
 }

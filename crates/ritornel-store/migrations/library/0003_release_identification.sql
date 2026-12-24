@@ -7,21 +7,18 @@ CREATE TABLE release_identification (
   reason           TEXT CHECK (reason IS NULL OR length(reason) > 0),   -- why it is not attached, a word, where there is more to say than the outcome
   album_scheme     TEXT CHECK (album_scheme IS NULL OR length(album_scheme) > 0),   -- the album at the service, where the step told it
   album_value      TEXT CHECK (album_value IS NULL OR length(album_value) > 0),
-  edition_scheme   TEXT CHECK (edition_scheme IS NULL OR length(edition_scheme) > 0),   -- the release of it that stands for the album
+  edition_scheme   TEXT CHECK (edition_scheme IS NULL OR length(edition_scheme) > 0),   -- the release of it that stands for the album; NULL when the service knows the album by no release
   edition_value    TEXT CHECK (edition_value IS NULL OR length(edition_value) > 0),
-  owned            INTEGER NOT NULL CHECK (owned IN (0, 1)),   -- 1 when the files are known to be of that very release
-  basis_json       TEXT,   -- that release as it was compared, to be compared again without the service
+  basis_json       TEXT,   -- the match as it was compared, to be compared again without the service
   identifying_hash BLOB NOT NULL CHECK (length(identifying_hash) = 32),   -- of the identifiers and discs that were looked up
   describing_hash  BLOB NOT NULL CHECK (length(describing_hash) = 32),   -- of the names and lengths that were compared
   policy_version   TEXT NOT NULL CHECK (length(policy_version) > 0),
   reader_version   TEXT NOT NULL CHECK (length(reader_version) > 0),
   decided_at_ms    INTEGER NOT NULL,
   rev              INTEGER NOT NULL,
-  CHECK ((edition_scheme IS NOT NULL) = (outcome IN ('attached', 'suggested'))),
+  CHECK ((edition_scheme IS NOT NULL OR album_scheme IS NOT NULL) = (outcome IN ('attached', 'suggested'))),   -- a match is an album, a release of it, or both
   CHECK ((edition_value IS NULL) = (edition_scheme IS NULL)),
-  CHECK ((basis_json IS NULL) = (edition_scheme IS NULL)),
+  CHECK ((basis_json IS NOT NULL) = (outcome IN ('attached', 'suggested'))),
   CHECK ((album_value IS NULL) = (album_scheme IS NULL)),
-  CHECK (step IS NOT NULL OR outcome = 'nothing'),
-  CHECK (edition_scheme IS NOT NULL OR album_scheme IS NULL),
-  CHECK (album_scheme IS NOT NULL OR owned = 0)   -- the discs that show which release it is name its album too
+  CHECK (step IS NOT NULL OR outcome = 'nothing')
 ) STRICT;

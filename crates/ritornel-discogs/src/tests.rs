@@ -376,17 +376,8 @@ fn declares_edition_evidence_by_release_id() {
     assert_eq!(discogs.description().key, "discogs");
     let declared = discogs.credit_description();
     assert_eq!(declared.evidence, Evidence::Editions);
-    let [release] = declared.resolves else {
-        panic!("not one scheme: {:?}", declared.resolves);
-    };
-    assert_eq!(release.scheme, "discogs:release");
-    // As taggers write it in Vorbis comments, ID3v2 and MP4.
-    let keys = [
-        "DISCOGS_RELEASE_ID",
-        "TXXX:DISCOGS_RELEASE_ID",
-        "com.apple.iTunes:DISCOGS_RELEASE_ID",
-    ];
-    assert_eq!(release.tag_keys, keys);
+    let takes = |scheme| discogs.takes(&ExternalId::new(scheme, "70010001"));
+    assert!(takes("discogs:release") && !takes("discogs:master"));
     assert_eq!(declared.supplies, ["discogs:master"]);
     let editions = discogs.editions().unwrap();
     assert_eq!(editions.album_scheme(), "discogs:master");

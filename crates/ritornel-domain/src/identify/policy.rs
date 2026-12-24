@@ -35,7 +35,10 @@ pub enum Step<'a> {
 
 /// The step that tries the identifiers in an album's files.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FileIdentifier<'a>(&'a FileIdentifierSettings);
+pub struct FileIdentifier<'a> {
+    settings: &'a FileIdentifierSettings,
+    fit: &'a Thresholds,
+}
 
 /// A step that tries an album's discs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,7 +48,8 @@ pub struct Discs<'a> {
     fit: &'a Thresholds,
 }
 
-/// When a release fits, by one step of a [`Policy`].
+/// When a release fits, by a [`Policy`]. Its steps have no limits of their own,
+/// so a release that one refuses for its fit is refused by all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits<'a>(pub(super) &'a Thresholds);
 
@@ -62,7 +66,7 @@ impl Step<'_> {
     /// Whether it may find a release whose identifier is of this scheme.
     pub fn may_find(self, scheme: &str) -> bool {
         match self {
-            Self::FileIdentifier(step) => step.0.schemes.iter().any(|of| of == scheme),
+            Self::FileIdentifier(step) => step.settings.schemes.iter().any(|of| of == scheme),
             Self::DiscId(_) | Self::Toc { .. } => true,
         }
     }
@@ -70,18 +74,8 @@ impl Step<'_> {
     /// The most that the step may do with a release that fits.
     pub fn outcome(self) -> Outcome {
         match self {
-            Self::FileIdentifier(step) => step.0.outcome,
+            Self::FileIdentifier(step) => step.settings.outcome,
             Self::DiscId(step) | Self::Toc { discs: step, .. } => step.outcome,
-        }
-    }
-}
-
-impl<'a> Step<'a> {
-    /// When a release fits, by this step.
-    pub fn limits(self) -> Limits<'a> {
-        match self {
-            Self::FileIdentifier(step) => step.limits(),
-            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.limits(),
         }
     }
 }
@@ -89,11 +83,11 @@ impl<'a> Step<'a> {
 impl<'a> FileIdentifier<'a> {
     /// When a release fits.
     pub fn limits(self) -> Limits<'a> {
-        Limits(&self.0.fit)
+        Limits(self.fit)
     }
 
     pub(super) fn settings(self) -> &'a FileIdentifierSettings {
-        self.0
+        self.settings
     }
 }
 
@@ -109,6 +103,8 @@ impl<'a> Discs<'a> {
 #[serde(deny_unknown_fields)]
 struct Settings {
     version: u32,
+    /// When a release fits, however it was found.
+    fit: Thresholds,
     #[serde(rename = "step")]
     steps: Vec<StepSettings>,
 }
@@ -131,8 +127,6 @@ pub(super) struct FileIdentifierSettings {
     pub schemes: Vec<String>,
     /// The most identifiers of one album to look up.
     pub max_identifiers: usize,
-    /// When a release fits.
-    pub fit: Thresholds,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,7 +135,6 @@ struct DiscIdSettings {
     on: bool,
     outcome: Outcome,
     representative: Representative,
-    fit: Thresholds,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,7 +144,6 @@ struct TocSettings {
     outcome: Outcome,
     only_without_candidate: bool,
     representative: Representative,
-    fit: Thresholds,
 }
 
 /// Which of an album's releases that fit stands for it.
@@ -221,13 +213,14 @@ impl Policy {
     }
 
     /// The policy in force: the shipped one with `overrides` laid over it.
-    /// Those are a table for each step to change, by its kind, with only the
-    /// settings that differ:
+    /// Those are the limits of the fit test, and a table for each step to
+    /// change, by its kind, with only the settings that differ:
     ///
     /// ```toml
-    /// [file_identifier]
-    /// schemes = ["discogs:release"]
     /// fit.titles = 0.95
+    ///
+    /// [file_identifier]
+    /// max_identifiers = 2
     /// ```
     pub fn effective(overrides: &Table) -> Result<Self, PolicyError> {
         Self::read(SHIPPED, overrides)
@@ -236,6 +229,13 @@ impl Policy {
     fn read(policy: &str, overrides: &Table) -> Result<Self, PolicyError> {
         let mut policy: Table = policy.parse().map_err(unreadable)?;
         for (kind, changes) in overrides {
+            if kind == "fit" {
+                lay_over(
+                    &mut policy,
+                    &Table::from_iter([(kind.clone(), changes.clone())]),
+                );
+                continue;
+            }
             let steps = policy.get_mut("step").and_then(Value::as_array_mut);
             let step = steps
                 .into_iter()
@@ -262,23 +262,31 @@ impl Policy {
     /// The steps that are on, in the order to try them.
     pub fn steps(&self) -> impl Iterator<Item = Step<'_>> {
         self.0.steps.iter().filter_map(|step| match step {
-            StepSettings::FileIdentifier(step) => step
-                .on
-                .then_some(Step::FileIdentifier(FileIdentifier(step))),
+            StepSettings::FileIdentifier(step) => {
+                step.on.then_some(Step::FileIdentifier(FileIdentifier {
+                    settings: step,
+                    fit: &self.0.fit,
+                }))
+            }
             StepSettings::DiscId(step) => step.on.then_some(Step::DiscId(Discs {
                 outcome: step.outcome,
                 representative: step.representative,
-                fit: &step.fit,
+                fit: &self.0.fit,
             })),
             StepSettings::Toc(step) => step.on.then_some(Step::Toc {
                 discs: Discs {
                     outcome: step.outcome,
                     representative: step.representative,
-                    fit: &step.fit,
+                    fit: &self.0.fit,
                 },
                 only_without_candidate: step.only_without_candidate,
             }),
         })
+    }
+
+    /// When a release fits, however it was found, or named by a person.
+    pub fn limits(&self) -> Limits<'_> {
+        Limits(&self.0.fit)
     }
 
     /// What to record with what this policy decided about a release, such as
@@ -302,6 +310,7 @@ impl Settings {
         if self.version == 0 {
             return refused("`version` counts from 1");
         }
+        self.fit.check()?;
         if self.steps.is_empty() {
             return refused("there are no steps");
         }
@@ -319,10 +328,8 @@ impl Settings {
                         return refused("`schemes` needs one word at least, and each once");
                     }
                     counts("max_identifiers", step.max_identifiers, 100)?;
-                    step.fit.check()?;
                 }
-                StepSettings::DiscId(step) => step.fit.check()?,
-                StepSettings::Toc(step) => step.fit.check()?,
+                StepSettings::DiscId(_) | StepSettings::Toc(_) => {}
             }
         }
         Ok(())
@@ -451,7 +458,7 @@ mod tests {
     fn shipped_policy_suggests_what_the_files_name() {
         let step = step("");
         assert_eq!(step.outcome, Outcome::Ask);
-        assert_eq!(step.schemes, ["musicbrainz:release", "discogs:release"]);
+        assert_eq!(step.schemes, ["musicbrainz:release"]);
         assert_eq!(step.max_identifiers, 4);
         let Thresholds {
             min_files,
@@ -460,7 +467,7 @@ mod tests {
             artist,
             album,
             ..
-        } = step.fit;
+        } = shipped().0.fit;
         assert_eq!((min_files, length_tolerance_ms), (3, 3_000));
         assert_eq!((titles, artist, album), (0.9, 0.8, 0.8));
     }
@@ -482,9 +489,6 @@ mod tests {
             )
         };
         assert!(last.is_some_and(waits));
-        // A release fits by the same limits, however it was found.
-        let limits: Vec<_> = shipped.steps().map(Step::limits).collect();
-        assert!(limits.iter().all(|of| *of == limits[0]));
     }
 
     #[test]
@@ -496,19 +500,23 @@ mod tests {
 
     #[test]
     fn override_changes_only_what_it_names() {
-        let changed = step(
+        let changed = effective(
             r#"
+            fit.titles = 1
+
             [file_identifier]
             outcome = "attach"
             schemes = ["discogs:release"]
-            fit.titles = 1
             "#,
         );
-        let mut expected = step("");
-        expected.outcome = Outcome::Attach;
-        expected.schemes = vec!["discogs:release".to_owned()];
-        expected.fit.titles = 1.0;
-        assert_eq!(changed, expected);
+        let mut expected = shipped();
+        expected.0.fit.titles = 1.0;
+        let StepSettings::FileIdentifier(step) = &mut expected.0.steps[0] else {
+            panic!("the first step is another");
+        };
+        step.outcome = Outcome::Attach;
+        step.schemes = vec!["discogs:release".to_owned()];
+        assert_eq!(changed, Ok(expected));
     }
 
     #[test]
@@ -519,45 +527,37 @@ mod tests {
             ("file_identifier = true", "no step `file_identifier`"),
             ("[file_identifier]\nkind = \"x\"", "another step"),
             ("[file_identifier]\noff = true", "unknown field `off`"),
-            (
-                "[file_identifier]\nfit.title_share = 1",
-                "unknown field `title_share`",
-            ),
-            ("[file_identifier]\nfit = 1", "invalid type"),
+            ("fit.title_share = 1", "unknown field `title_share`"),
+            ("fit = 1", "invalid type"),
+            // The steps have none of their own.
+            ("[file_identifier]\nfit.titles = 1", "unknown field `fit`"),
+            ("[disc_id]\nfit.titles = 1", "unknown field `fit`"),
+            ("[toc]\nfit.titles = 1", "unknown field `fit`"),
             (
                 "[file_identifier]\noutcome = \"take\"",
                 "unknown variant `take`",
             ),
             ("[file_identifier]\nmax_identifiers = -1", "invalid value"),
             ("[file_identifier]\nmax_identifiers = 0", "from 1 to 100"),
-            ("[file_identifier]\nfit.min_files = 0", "from 1 to 1000"),
-            ("[file_identifier]\nfit.titles = 0", "over 0"),
-            ("[file_identifier]\nfit.album = 1.01", "1 at most"),
-            ("[file_identifier]\nfit.artist = nan", "over 0"),
-            ("[file_identifier]\nfit.names = 0", "`names` is from 1"),
+            ("fit.min_files = 0", "from 1 to 1000"),
+            ("fit.titles = 0", "over 0"),
+            ("fit.album = 1.01", "1 at most"),
+            ("fit.artist = nan", "over 0"),
+            ("fit.names = 0", "`names` is from 1"),
+            ("fit.various_files = 0", "`various_files` is from 1"),
             (
-                "[file_identifier]\nfit.various_files = 0",
+                "fit.various_files = 4611686018427387904",
                 "`various_files` is from 1",
             ),
-            (
-                "[file_identifier]\nfit.various_files = 4611686018427387904",
-                "`various_files` is from 1",
-            ),
-            ("[file_identifier]\nfit.various_over = 1001", "1000 at most"),
-            (
-                "[file_identifier]\nfit.contained_title_over = 1001",
-                "1000 at most",
-            ),
-            (
-                "[file_identifier]\nfit.length_tolerance_ms = 60001",
-                "60000 at most",
-            ),
-            ("[file_identifier]\nfit.without_note = 0", "over 0"),
-            ("[file_identifier]\nfit.without_note = 1.1", "1 at most"),
-            ("[file_identifier]\nfit.title = 1.1", "1 at most"),
+            ("fit.various_over = 1001", "1000 at most"),
+            ("fit.contained_title_over = 1001", "1000 at most"),
+            ("fit.length_tolerance_ms = 60001", "60000 at most"),
+            ("fit.without_note = 0", "over 0"),
+            ("fit.without_note = 1.1", "1 at most"),
+            ("fit.title = 1.1", "1 at most"),
             ("[file_identifier]\noutcome = { ask = [] }", "invalid type"),
             (
-                "[file_identifier]\nfit = [3, 3000, 0.9, 0.8, 0.8, 0.8, 4, 0.97, 3, 2, 3]",
+                "fit = [3, 3000, 0.9, 0.8, 0.8, 0.8, 4, 0.97, 3, 2, 3]",
                 "`fit` is a table",
             ),
             ("[disc_id]\nschemes = [\"a\"]", "unknown field `schemes`"),
@@ -565,15 +565,12 @@ mod tests {
                 "[disc_id]\nrepresentative = \"latest\"",
                 "unknown variant `latest`",
             ),
-            ("[disc_id]\nfit.titles = 0", "over 0"),
-            ("[toc]\nfit.names = 0", "`names` is from 1"),
             ("[toc]\nowned = true", "unknown field `owned`"),
             ("[toc]\nonly_without_candidate = 1", "invalid type"),
             (
                 "[disc_id]\nonly_without_candidate = true",
                 "unknown field `only_without_candidate`",
             ),
-            ("[disc_id]\nfit.names = 0", "`names` is from 1"),
             ("[file_identifier]\nschemes = []", "one word"),
             ("[file_identifier]\nschemes = [\"\"]", "one word"),
             ("[file_identifier]\nschemes = [\"  \"]", "one word"),
@@ -596,7 +593,12 @@ mod tests {
             ("fit.contained_title_over", 1_000),
             ("fit.length_tolerance_ms", 60_000),
         ] {
-            let set = |value: u32| effective(&format!("[file_identifier]\n{setting} = {value}"));
+            let of = if setting.starts_with("fit") {
+                ""
+            } else {
+                "file_identifier."
+            };
+            let set = |value: u32| effective(&format!("{of}{setting} = {value}"));
             set(1).unwrap();
             set(most).unwrap();
             set(most + 1).unwrap_err();
@@ -642,7 +644,7 @@ mod tests {
             assert!(error.to_string().contains(why), "{to}: {error}");
         }
         let (head, step) = SHIPPED.split_once("[[step]]").unwrap();
-        let none = read(&format!("{head}step = []")).unwrap_err();
+        let none = read(&format!("step = []\n{head}")).unwrap_err();
         assert_eq!(none.to_string(), "there are no steps");
         let twice = format!("{head}[[step]]{step}[[step]]{step}");
         assert_eq!(
@@ -660,8 +662,8 @@ mod tests {
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
-            "[file_identifier]\nfit.titles = 0.90\non = true",
-            "file_identifier = { fit = { min_files = 3 } }",
+            "fit.titles = 0.90\nfile_identifier.on = true",
+            "fit = { min_files = 3 }",
         ] {
             assert_eq!(recorded(same), shipped, "{same}");
         }
@@ -670,7 +672,7 @@ mod tests {
             ("on", "false"),
             ("outcome", "\"attach\""),
             ("schemes", "[\"discogs:release\", \"musicbrainz:release\"]"),
-            ("schemes", "[\"musicbrainz:release\"]"),
+            ("schemes", "[\"discogs:release\"]"),
             ("max_identifiers", "5"),
             ("fit.min_files", "4"),
             ("fit.length_tolerance_ms", "3001"),
@@ -684,10 +686,15 @@ mod tests {
             ("fit.various_over", "3"),
             ("fit.various_files", "4"),
         ] {
-            let changed = recorded(&format!("[file_identifier]\n{setting} = {value}"));
+            let of = if setting.starts_with("fit") {
+                ""
+            } else {
+                "file_identifier."
+            };
+            let changed = recorded(&format!("{of}{setting} = {value}"));
             assert!(seen.insert(changed), "{setting} = {value}");
         }
-        for change in ["on = false", "outcome = \"attach\"", "fit.titles = 0.91"] {
+        for change in ["on = false", "outcome = \"attach\""] {
             for step in ["disc_id", "toc"] {
                 let changed = recorded(&format!("[{step}]\n{change}"));
                 assert!(seen.insert(changed), "{step}: {change}");
@@ -706,7 +713,7 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "5-b43107751983f10a8f8c8bd4a04622fd15b04733"
+            "5-e5f4c5fc8a875f371821f1ec6948ef32779db3c0"
         );
     }
 }

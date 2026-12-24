@@ -97,9 +97,9 @@ impl Restore {
                     INSERT INTO entity(id,kind,public_uuid,rev)
                     VALUES(99,'release',x'99999999999999999999999999999999',7);
                     INSERT INTO release_identification
-                    (release_id,outcome,owned,identifying_hash,describing_hash,policy_version,
+                    (release_id,outcome,identifying_hash,describing_hash,policy_version,
                      reader_version,decided_at_ms,rev)
-                    VALUES(99,'nothing',0,zeroblob(32),zeroblob(32),'1','1',10,7);"#,
+                    VALUES(99,'nothing',zeroblob(32),zeroblob(32),'1','1',10,7);"#,
                 )
                 .unwrap();
                 db.execute(

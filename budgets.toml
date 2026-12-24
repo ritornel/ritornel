@@ -84,7 +84,10 @@
 # decisions and the read of the library in the catalogue (261), the check of the
 # decisions in the engine (126), 15 in the domain, 5 in the store and 3 in
 # ritornelctl.
-max_shipped_loc = 234143
+# A match that may be an album without a release, with what a person tells
+# pressings apart by, and that stands through a new tag, adds 18 beyond what
+# one set of limits and no owned edition take away.
+max_shipped_loc = 234161
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -245,7 +248,9 @@ shipped = true
 # The step for tables of contents adds 32.
 # The limits and the schemes of any step, and hashing what an album is
 # identified by, add 15.
-max_loc = 12577
+# What a person tells pressings apart by, and an album without a release, add
+# 10 beyond what one set of limits takes away.
+max_loc = 12587
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -287,7 +292,7 @@ shipped = true
 # Which releases have a disc, read from the disc lookup's reply, and
 # which identifiers it takes add 155 (642 -> 797).
 # The lookup by a table of contents, with its pages, adds 84.
-max_loc = 894
+max_loc = 896
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -298,7 +303,7 @@ shipped = true
 # Keeping a release's pictures, labels, genres and styles adds 60.
 # An artist's own name and the artists that stand for nobody in particular
 # add 10. How long Discogs is left alone adds 6. Which identifiers it takes adds 3.
-max_loc = 871
+max_loc = 863
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -321,7 +326,7 @@ shipped = true
 # Resting after a refusal and sending the request again add 175 (648 -> 823).
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
 # The question by a table of contents adds 15.
-max_loc = 891
+max_loc = 890
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

@@ -21,7 +21,7 @@
 //! ```json
 //! {"release":"…","step":"disc_id","outcome":"suggested","reason":null,
 //!  "album":{"scheme":"musicbrainz:release-group","value":"…"},
-//!  "edition":{"scheme":"musicbrainz:release","value":"…"},"owned":false}
+//!  "edition":{"scheme":"musicbrainz:release","value":"…"}}
 //! ```
 //!
 //! `outcome` is `attached`, `suggested` (a match that is left to the
@@ -65,7 +65,6 @@ struct Line {
     reason: Option<String>,
     album: Option<Identifier>,
     edition: Option<Identifier>,
-    owned: bool,
 }
 
 /// Identifies every release in the library on the data directory, and says
@@ -96,7 +95,6 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
                 reason: Some(error.to_string()),
                 album: None,
                 edition: None,
-                owned: false,
             },
         };
         let text = serde_json::to_string(&line).map_err(|error| other(&error))?;
@@ -107,14 +105,15 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
 
 impl Line {
     fn of(release: ReleaseId, decision: StoredDecision) -> Self {
+        let ids = decision.matched.map(|of| (of.album, of.edition));
+        let (album, edition) = ids.unwrap_or_default();
         Self {
             release,
             step: decision.step,
             outcome: decision.outcome.as_str(),
             reason: decision.reason,
-            album: decision.album,
-            edition: decision.edition.map(|of| of.id),
-            owned: decision.owned,
+            album,
+            edition,
         }
     }
 }
@@ -207,7 +206,6 @@ mod tests {
                           "value": "00000000-0000-4000-8000-0000000000b1"},
                 "edition": {"scheme": "musicbrainz:release",
                             "value": "00000000-0000-4000-8000-0000000000c1"},
-                "owned": true,
             })
         );
         assert_eq!(std::fs::read(data.join("library.db")).unwrap(), before);
@@ -228,12 +226,12 @@ mod tests {
         let lines = identified(&data, &fake);
         let mut said: Vec<_> = lines
             .iter()
-            .map(|line| (line["outcome"].to_string(), &line["reason"], &line["owned"]))
+            .map(|line| (line["outcome"].to_string(), &line["reason"]))
             .collect();
         said.sort_by(|a, b| a.0.cmp(&b.0));
-        let (album, no) = (json!("album"), json!(false));
-        let suggested = ("\"suggested\"".to_owned(), &Value::Null, &no);
-        let nothing = ("\"nothing\"".to_owned(), &album, &no);
+        let album = json!("album");
+        let suggested = ("\"suggested\"".to_owned(), &Value::Null);
+        let nothing = ("\"nothing\"".to_owned(), &album);
         assert_eq!(said, [nothing.clone(), nothing, suggested]);
         let releases: std::collections::HashSet<_> = lines
             .iter()
@@ -248,7 +246,7 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         let said = |step: &str, outcome: &str, reason: Value| {
             json!({"step": step, "outcome": outcome, "reason": reason, "album": null,
-                   "edition": null, "owned": false})
+                   "edition": null})
         };
         let none = json!({"release-count": 0, "release-offset": 0, "releases": []});
         fake.reply("-", 200, &none.to_string());
@@ -321,7 +319,6 @@ mod tests {
             line["edition"]["value"],
             "00000000-0000-4000-8000-0000000000c1"
         );
-        assert_eq!(line["owned"], false);
     }
 
     #[test]

@@ -274,22 +274,11 @@ pub enum Evidence {
     Recordings,
 }
 
-/// A scheme a source can be asked by, and where files carry it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Resolves {
-    /// The scheme.
-    pub scheme: &'static str,
-    /// The keys of the tags that hold such an identifier.
-    pub tag_keys: &'static [&'static str],
-}
-
-/// What a source's credits are, and the identifiers it goes by.
+/// What a source's credits are, and what else it tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreditDescription {
     /// What its credits are evidence of.
     pub evidence: Evidence,
-    /// The schemes [`CreditSource::release_credits`] takes.
-    pub resolves: &'static [Resolves],
     /// The schemes [`ReleaseCredits::links`] may hold.
     pub supplies: &'static [&'static str],
     /// The version of how it reads its service's replies. It goes up
@@ -303,12 +292,18 @@ pub trait CreditSource: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to.
     fn description(&self) -> &'static Description;
 
-    /// What its credits are, and the identifiers it goes by.
+    /// What its credits are, and what else it tells.
     fn credit_description(&self) -> &'static CreditDescription;
 
     /// Whether this is an identifier that it can be asked by: in a scheme that
-    /// it resolves, and in that scheme's form.
+    /// it knows, and in that scheme's form.
     fn takes(&self, release: &ExternalId) -> bool;
+
+    /// The address of the service's page about a release, for a person to
+    /// open, if it has one.
+    fn page(&self, _release: &ExternalId) -> Option<String> {
+        None
+    }
 
     /// Asks for a release's credits, once the service's limits and the
     /// requests ahead of it allow. `None` is an answer: the service has no

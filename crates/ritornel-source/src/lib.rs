@@ -40,8 +40,8 @@ use std::time::Duration;
 
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
-    Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Resolves, Role,
-    Scope, Track, TrackKind, class,
+    Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Role, Scope, Track,
+    TrackKind, class,
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
 

@@ -36,7 +36,7 @@ use std::time::Duration;
 use ritornel_source::client::{Client, Lookup};
 use ritornel_source::{
     BoxFuture, CreditDescription, CreditSource, Description, Edition, EditionSource, Error,
-    Evidence, ExternalId, Priority, ReleaseCredits, Resolves,
+    Evidence, ExternalId, Priority, ReleaseCredits,
 };
 
 pub use crate::reply::read_release;
@@ -70,14 +70,6 @@ const DESCRIPTION: Description = Description {
 
 const CREDITS: CreditDescription = CreditDescription {
     evidence: Evidence::Editions,
-    resolves: &[Resolves {
-        scheme: RELEASE,
-        tag_keys: &[
-            "DISCOGS_RELEASE_ID",
-            "TXXX:DISCOGS_RELEASE_ID",
-            "com.apple.iTunes:DISCOGS_RELEASE_ID",
-        ],
-    }],
     supplies: &[MASTER],
     reader_version: reply::READER_VERSION,
 };
