@@ -49,6 +49,10 @@ fn release(service: &str, titles: &[&str], credits: &[(&str, &str, Scope)]) -> R
             .map(|(class, who, scope)| Credit {
                 person: person(service, who),
                 class: (*class).to_owned(),
+                role: Role {
+                    name: (*class).to_owned(),
+                    qualifiers: Vec::new(),
+                },
                 scope: scope.clone(),
             })
             .collect(),
@@ -435,6 +439,7 @@ fn act_gives_up_the_titles_that_recordings_name_writers_for() {
     let mut both = members(on(&[1]));
     both.credits.push(Credit {
         person: person("print", "Moss Arcade#5"),
+        role: both.credits[0].role.clone(),
         class: "writer".to_owned(),
         scope: on(&[2]),
     });
@@ -1144,4 +1149,65 @@ fn no_evidence_or_no_titles_credits_nobody_on_tracks() {
     ]);
     let merged = merged_for(&["", ""], &[print.clone(), print]);
     assert_eq!(merged.keys().collect::<Vec<_>>(), ["producer"]);
+}
+
+#[test]
+fn roles_do_not_decide_between_copies_that_differ_otherwise() {
+    let copy = |credits: &[(&str, &str, Scope)]| {
+        let credits: Vec<_> = credits
+            .iter()
+            .map(|(who, _, on)| ("player", *who, on.clone()))
+            .collect();
+        edition(&credits)
+    };
+    let check = |one: &[(&str, &str, Scope)], two: &[(&str, &str, Scope)], expected| {
+        let mut copies = [one, two].map(|said| {
+            let mut copy = copy(said);
+            for (credit, (_, role, _)) in copy.credits.iter_mut().zip(said) {
+                credit.role.name = (*role).to_owned();
+            }
+            copy
+        });
+        for copy in &mut copies {
+            copy.id.value = "1".to_owned();
+        }
+        self::check(&copies, "player", expected);
+        copies.reverse();
+        self::check(&copies, "player", expected);
+    };
+    // By what they are credited on, though the other role is first.
+    check(
+        &[("Ada#1", "Zither", WHOLE)],
+        &[("Ada#1", "Cello", on(&[]))],
+        &[("Ada", WHOLE)],
+    );
+    // And by who else is credited.
+    check(
+        &[("Ada#1", "Zither", WHOLE), ("Bea#2", "Harp", WHOLE)],
+        &[("Ada#1", "Cello", WHOLE), ("Cara#3", "Harp", WHOLE)],
+        &[("Ada", WHOLE), ("Bea", WHOLE)],
+    );
+}
+
+#[test]
+fn copies_in_another_order_are_picked_from_without_their_roles() {
+    let copy = |who: [&str; 3], role: &str| {
+        let mut copy = edition(&who.map(|of| ("player", of, WHOLE)));
+        copy.id.value = "1".to_owned();
+        copy.credits[0].role.name = role.to_owned();
+        copy
+    };
+    let one = copy(["Ada#1", "Bea#2", "Cara#3"], "Zither");
+    let two = copy(["Ada#1", "Cara#3", "Bea#2"], "Cello");
+    for copies in [[one.clone(), two.clone()], [two, one]] {
+        let merged = merge_all(&copies);
+        let places = merged["player"].iter().map(|of| of.credits[0].place);
+        assert_eq!(places.collect::<Vec<_>>(), [0, 1, 2]);
+    }
+    // The role decides when nothing else differs.
+    let one = copy(["Ada#1", "Bea#2", "Cara#3"], "Zither");
+    let two = copy(["Ada#1", "Bea#2", "Cara#3"], "Cello");
+    for copies in [[one.clone(), two.clone()], [two, one]] {
+        assert_eq!(each_once(&copies)[0].credits[0].role.name, "Cello");
+    }
 }

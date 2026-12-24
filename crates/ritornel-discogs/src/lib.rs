@@ -46,6 +46,9 @@ pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};
 /// Where Discogs's web service is.
 const BASE_URL: &str = "https://api.discogs.com/";
 
+/// How its roles are worded on an album's page, for the domain's `Words`.
+pub const ROLE_WORDS: &str = include_str!("words.toml");
+
 const RELEASE: &str = "discogs:release";
 const MASTER: &str = "discogs:master";
 const ARTIST: &str = "discogs:artist";

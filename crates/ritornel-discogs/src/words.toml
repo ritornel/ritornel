@@ -1,0 +1,128 @@
+# How the roles of Discogs, which are text with details in brackets, are worded
+# on an album's page. `Vocabulary` in crates/ritornel-domain says what each
+# setting does. A role that is not listed is printed as it is given, in sentence
+# case.
+schemes = ["discogs:release"]
+# Words that keep their capital inside a phrase.
+proper = ["american", "appalachian", "celtic", "fender", "french", "hammond", "irish", "jew's", "moog", "portuguese", "rhodes", "spanish", "wurlitzer"]
+
+# What details say of somebody's rank: any of these words, a word that starts
+# with one, or the first word of them all.
+[marks.second]
+words = ["2nd", "second"]
+not_in = ["player", "writer"]
+
+[marks.assistant]
+words = ["assitant"]
+starts = ["assist", "asst"]
+not_in = ["player", "writer"]
+
+[marks.executive]
+words = ["executive"]
+
+[marks.additional]
+first = ["additional", "further"]
+
+# By role, in lower case.
+[roles]
+"abridged by" = { label = "Abridgement" }
+"accompanied by" = { label = "Accompaniment" }
+"additional music by" = { label = "Additional music" }
+"additional engineer" = { label = "Engineer", person = true, marks = ["additional"], rank = "engineer" }
+"additional producer" = { label = "Producer", person = true, marks = ["additional"], rank = "producer" }
+"arranged and conducted by" = { label = "Arranger and conductor", person = true }
+"arranged by" = { label = "Arranger", person = true }
+"assistant engineer" = { label = "Engineer", person = true, marks = ["assistant"], rank = "engineer" }
+artwork = { in = { artwork = { label = "Artwork" } } }
+"artwork by" = { in = { artwork = { label = "Artwork" } } }
+"beat by" = { label = "Beats" }
+co-producer = { person = true, rank = "co_producer" }
+"collected by" = { label = "Collector" }
+"commentary by" = { label = "Commentary" }
+"commissioned by" = { label = "Commissioning" }
+"compiled by" = { label = "Compiler", person = true }
+"composed by" = { label = "Composer", person = true }
+"concept by" = { label = "Concept" }
+"cover by" = { label = "Cover" }
+"created by" = { label = "Creator" }
+"curated by" = { label = "Curator" }
+"direct metal mastering by" = { label = "Direct metal mastering" }
+"directed by" = { label = "Director", person = true }
+"dj mix" = { label = "DJ mix" }
+"edited by" = { label = "Editor", person = true }
+"executive producer" = { label = "Producer", person = true, marks = ["executive"] }
+executive-producer = { label = "Producer", person = true, marks = ["executive"] }
+featuring = { in = { player = { label = "Featured", kind = "billing" } } }
+"footage by" = { label = "Footage" }
+guest = { in = { player = { label = "Guest", kind = "billing" } } }
+"horns arranged" = { label = "Horn arrangement" }
+"hosted by" = { label = "Host", person = true }
+"instrumentation by" = { in = { player = { label = "Instruments", kind = "presence" } } }
+instruments = { in = { player = { label = "Instruments", kind = "presence" } } }
+"lacquer cut by" = { label = "Lacquer cutter", person = true }
+"lathe cut by" = { label = "Lathe cutter", person = true }
+"libretto by" = { label = "Librettist", person = true }
+"lyrics by" = { label = "Lyricist", person = true }
+mastering = { rank = "mastering" }
+"mastering by" = { in = { mastering = { label = "Mastering engineer", person = true, rank = "mastering" } } }
+"mastering engineer" = { rank = "mastering" }
+mixing = { rank = "mixing" }
+"mixing engineer" = { rank = "mixing" }
+"music by" = { label = "Composer", person = true }
+music-by = { label = "Composer", person = true }
+musician = { in = { player = { label = "Musician", kind = "presence", person = true } } }
+"orchestrated by" = { label = "Orchestrator", person = true }
+"overdubbed by" = { label = "Overdubs" }
+"performed by" = { in = { player = { label = "Performer", kind = "presence", person = true } } }
+performer = { in = { player = { label = "Performer", kind = "presence", person = true } } }
+"photography by" = { label = "Photography" }
+"plated by" = { label = "Plating" }
+"produced by" = { in = { producer = { label = "Producer", person = true, rank = "producer" } } }
+"productions / engineered by" = { label = "Producer and engineer", person = true }
+"programmed by" = { label = "Programming" }
+"read by" = { label = "Reader", person = true }
+"recording engineer" = { rank = "engineer" }
+"remastered by" = { label = "Remastering" }
+"remixed by" = { label = "Remixer", person = true }
+"second engineer" = { label = "Engineer", person = true, marks = ["second"], rank = "engineer" }
+"sequenced by" = { label = "Sequencing" }
+"songs by" = { label = "Songwriter", person = true }
+songwriter = { in = { writer = { label = "Writer", person = true } } }
+"strings arranged" = { label = "String arrangement" }
+"supervised by" = { label = "Supervisor", person = true }
+"tracking by" = { label = "Tracking" }
+"transcription by" = { label = "Transcription" }
+"transferred by" = { label = "Transfer" }
+"translated by" = { label = "Translator", person = true }
+"words by" = { label = "Lyricist", person = true }
+writer = { in = { writer = { label = "Writer", person = true } } }
+"written & composed by" = { label = "Writer and composer", person = true }
+"written by" = { in = { writer = { label = "Writer", person = true } } }
+written-by = { in = { writer = { label = "Writer", person = true } } }
+
+# Roles that mean another thing in each class.
+[roles.engineer.in]
+recording = { label = "Engineer", person = true, rank = "engineer" }
+mixing = { label = "Mixing engineer", person = true, rank = "mixing" }
+mastering = { label = "Mastering engineer", person = true, rank = "mastering" }
+pressing = { label = "Engineer", person = true }
+
+[roles."mastered by".in]
+mastering = { label = "Mastering engineer", person = true, rank = "mastering" }
+pressing = { label = "Mastering engineer", person = true }
+
+[roles."mixed by".in]
+mixing = { label = "Mixing engineer", person = true, rank = "mixing" }
+mastering = { label = "Mixing engineer", person = true, rank = "mixing" }
+pressing = { label = "Mixing engineer", person = true }
+
+[roles.producer.in]
+producer = { label = "Producer", person = true, rank = "producer" }
+business = { label = "Producer", person = true }
+pressing = { label = "Reissue producer", person = true }
+
+[roles."recorded by".in]
+recording = { label = "Engineer", person = true, rank = "engineer" }
+mastering = { label = "Recording engineer", person = true, rank = "engineer" }
+mixing = { label = "Recording engineer", person = true, rank = "engineer" }
+pressing = { label = "Recording engineer", person = true }

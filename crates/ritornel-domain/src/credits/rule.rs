@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::Key;
+use super::{Basis, Key};
 
 const WRITER: &str = "writer";
 
@@ -18,6 +18,9 @@ pub(super) type Titles = Option<BTreeSet<usize>>;
 
 /// The people credited in one class.
 pub(super) type People = BTreeMap<Key, Titles>;
+
+/// Whom a class credits in the end, and what each rests on.
+pub(super) type Decided = BTreeMap<Key, (Titles, Basis)>;
 
 /// The people credited in each class.
 pub(super) type Sheet = BTreeMap<String, People>;
@@ -41,7 +44,7 @@ pub(super) struct Album {
 
 impl Album {
     /// Whether anybody is more than a name for nobody in particular.
-    fn names_somebody(&self, people: &People) -> bool {
+    fn names_somebody<T>(&self, people: &BTreeMap<Key, T>) -> bool {
         people.keys().any(|key| !self.placeholders.contains(key))
     }
 }
@@ -62,20 +65,23 @@ pub(super) fn class_credits(
     editions: &[Edition],
     recorded: People,
     album: &Album,
-) -> People {
+) -> Decided {
     let compatible = editions.iter().filter(|edition| edition.compatible);
-    let mut people = vote(compatible, class, 1);
+    let mut voted = vote(compatible, class, 1);
+    if class == WRITER && album.names_somebody(&recorded) {
+        narrow_acts(&mut voted, &recorded, album);
+    }
+    let mut people = decided(voted, Basis::Compatible);
     if !STUDIO.contains(&class) {
         return people;
     }
+    let recorded = decided(recorded, Basis::Recordings);
     if class == WRITER {
-        if album.names_somebody(&recorded) {
-            narrow_acts(&mut people, &recorded, album);
-        }
         people = over(people, &recorded);
     }
     if !album.names_somebody(&people) {
-        people = over(vote(editions.iter(), class, 2), &people);
+        let voted = vote(editions.iter(), class, 2);
+        people = over(decided(voted, Basis::Editions), &people);
     }
     if class != WRITER && !album.names_somebody(&people) {
         people = over(people, &recorded);
@@ -150,9 +156,14 @@ fn narrow_acts(people: &mut People, writers: &People, album: &Album) {
 
 /// The people of both, each on the titles that `top` has them on if it has
 /// them.
-fn over(mut top: People, under: &People) -> People {
-    for (key, titles) in under {
-        top.entry(key.clone()).or_insert_with(|| titles.clone());
+fn over(mut top: Decided, under: &Decided) -> Decided {
+    for (key, on) in under {
+        top.entry(key.clone()).or_insert_with(|| on.clone());
     }
     top
+}
+
+fn decided(people: People, basis: Basis) -> Decided {
+    let people = people.into_iter();
+    people.map(|(key, titles)| (key, (titles, basis))).collect()
 }
