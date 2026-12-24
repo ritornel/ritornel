@@ -79,17 +79,16 @@ impl Record {
 
     /// What it is about, to show.
     pub(crate) fn summary(&self) -> Summary {
-        let of = self.clone();
         Summary {
-            edition: of.edition,
-            album: of.album,
-            title: of.title.unwrap_or_default(),
-            artist: of.artist.unwrap_or_default(),
-            year: of.year,
-            country: of.country,
-            formats: of.formats,
-            link: of.link,
-            track_count: of.track_count.unwrap_or_default(),
+            edition: self.edition.clone(),
+            album: self.album.clone(),
+            title: self.title.clone().unwrap_or_default(),
+            artist: self.artist.clone().unwrap_or_default(),
+            year: self.year,
+            country: self.country.clone(),
+            formats: self.formats.clone(),
+            link: self.link.clone(),
+            track_count: self.track_count.unwrap_or_default(),
         }
     }
 
