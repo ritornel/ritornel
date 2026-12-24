@@ -977,14 +977,16 @@ impl ServerStore {
     }
 
     /// The newest jobs, at most `limit` of them, and the newest one of the kind
-    /// `kept` for each target, however many came after it. Newest first.
+    /// `kept` for each target, however many came after it. Of those there are
+    /// `limit` at most as well, the newest. All newest first.
     pub fn jobs_keeping(&self, limit: u32, kept: &str) -> Result<Vec<Job>, Error> {
         self.read(|connection| {
             let rows = JobRow::query_all(
                 connection,
                 "FROM job
                  WHERE id IN (SELECT id FROM job ORDER BY id DESC LIMIT ?1)
-                    OR id IN (SELECT max(id) FROM job WHERE kind = ?2 GROUP BY target_uuid)
+                    OR id IN (SELECT max(id) FROM job WHERE kind = ?2
+                              GROUP BY target_uuid ORDER BY max(id) DESC LIMIT ?1)
                  ORDER BY id DESC",
                 (limit, kept),
             )?;
@@ -1276,6 +1278,29 @@ mod tests {
         // One among the newest is listed once.
         assert_eq!(listed(11).len(), 11);
         assert_eq!(listed(20).len(), 12);
+    }
+
+    #[test]
+    fn only_so_many_scans_are_kept_and_the_newest_of_them() {
+        let store = store(&Arc::new(FixedClock::at(T0)));
+        let ended: Vec<Id> = (0..60)
+            .map(|number| {
+                let of = NewJob {
+                    target: id(100 + number),
+                    kind: if number < 40 { "scan" } else { "identify" },
+                    ..scan("main")
+                };
+                let started = store.start_job(command(1 + number, "a"), "test", of);
+                let job = started.unwrap().0;
+                let ended = store.finish_job(job.id, JobState::Succeeded, None);
+                ended.unwrap().public_id
+            })
+            .collect();
+        let listed = store.jobs_keeping(10, "scan").unwrap();
+        let listed: Vec<Id> = listed.iter().map(|job| job.public_id).collect();
+        let newest = ended[50..].iter().rev();
+        let scans = ended[30..40].iter().rev();
+        assert_eq!(listed, newest.chain(scans).copied().collect::<Vec<_>>());
     }
 
     #[test]

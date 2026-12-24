@@ -89,9 +89,9 @@
 # one set of limits and no owned edition take away.
 # A section of their own for the switches, a job for new work alone, the last
 # scan of each folder in the list of jobs, and the order of the steps as a
-# setting add 178: 128 in the server, 31 in the domain, 16 in the store and 3
+# setting add 195: 145 in the server, 30 in the domain, 17 in the store and 3
 # in the engine.
-max_shipped_loc = 234339
+max_shipped_loc = 234356
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -254,8 +254,8 @@ shipped = true
 # identified by, add 15.
 # What a person tells pressings apart by, and an album without a release, add
 # 10 beyond what one set of limits takes away. The order of the steps, and the
-# fewest files that each needs, add 31.
-max_loc = 12618
+# fewest files that each needs, add 30.
+max_loc = 12617
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0

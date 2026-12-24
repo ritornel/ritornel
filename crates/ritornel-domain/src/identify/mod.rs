@@ -91,13 +91,13 @@ impl Candidate {
     /// Whether a service says the same in two answers, in all that it is
     /// identified by. What is only shown may differ.
     pub fn agrees(&self, other: &Self) -> bool {
-        let shown_apart = |of: &Self| Self {
-            country: None,
-            formats: Vec::new(),
-            link: None,
-            ..of.clone()
-        };
-        shown_apart(self) == shown_apart(other)
+        self.told() == other.told()
+    }
+
+    fn told(&self) -> impl PartialEq + '_ {
+        let ids = (&self.edition, &self.album);
+        let names = (&self.title, &self.artist, &self.artists, &self.album_title);
+        (ids, names, self.year, &self.version_notes, &self.tracks)
     }
 }
 

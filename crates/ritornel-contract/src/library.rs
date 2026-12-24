@@ -436,7 +436,7 @@ pub struct ScanSummary {
 #[serde(rename_all = "camelCase")]
 pub struct JobsList {
     /// The newest 100 jobs, and the last scan of each folder where that is
-    /// older, all newest first.
+    /// older, of the 100 folders scanned last. All newest first.
     pub jobs: Vec<Job>,
 }
 

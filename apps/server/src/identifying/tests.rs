@@ -482,6 +482,13 @@ async fn service_that_is_down_is_left_alone() {
 }
 
 impl Rig {
+    /// Waits until the task has done all there was to do, and has set when it
+    /// looks again.
+    async fn waiting(&self) {
+        let is_waiting = &self.core.identifying().is_waiting;
+        until("waiting", || is_waiting.load(Ordering::Acquire)).await;
+    }
+
     /// Lets `time` pass while the task waits and nothing is under way.
     async fn pass_time(&self, time: Duration) {
         let looked = self.core.in_flight_rx();
@@ -510,11 +517,13 @@ async fn releases_left_by_a_refusing_service_are_tried_each_hour() {
     rig.start();
     let hour = Duration::from_secs(3_601);
     rig.ended(1).await;
+    rig.waiting().await;
     let mut asked = rig.asked().len();
     for _ in 1..=3 {
         rig.pass_time(hour).await;
         until("asked again", || rig.asked().len() > asked).await;
-        rig.look_again().await;
+        // The hour is counted from the end of a retry, not from its requests.
+        rig.waiting().await;
         asked = rig.asked().len();
         assert!(rig.stored().is_empty());
     }
@@ -527,6 +536,7 @@ async fn releases_left_by_a_refusing_service_are_tried_each_hour() {
     }
     rig.pass_time(hour).await;
     until("decided", || rig.stored().len() == 7).await;
+    rig.waiting().await;
     // With nothing left there is nothing to wait for.
     let asked = rig.asked().len();
     rig.pass_time(hour).await;
@@ -584,6 +594,30 @@ async fn only_new_work_has_a_job() {
     rig.rescan().await;
     rig.ended(3).await;
     assert_eq!(rig.stored().len(), 2);
+    rig.stop().await;
+}
+
+/// The library is read again within a retry too, and what a scan added
+/// meanwhile is no part of what a job left.
+#[tokio::test]
+async fn what_a_scan_adds_during_a_retry_has_a_job() {
+    let mut rig = Rig::with("", |music| write_all_tagged(music, 2));
+    for number in 1..=3 {
+        rig.fake.reply(&release_id(number), 400, "bad");
+    }
+    rig.start();
+    rig.ended(1).await;
+    let first = rig.asked()[0].trim_start_matches("release/").to_owned();
+    let held = rig.fake.hold(&first);
+    rig.pass_time(Duration::from_secs(3_601)).await;
+    rig.asked_times(3).await;
+    write_tagged(&rig.scratch.path().join("music"), "Album 3", &release_id(3));
+    rig.rescan().await;
+    drop(held);
+    let jobs = rig.ended(2).await;
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 3));
+    // The retry had asked about one alone, and left the rest to the job.
+    assert_eq!(rig.asked().len(), 6);
     rig.stop().await;
 }
 
@@ -1319,7 +1353,7 @@ async fn releases_that_always_fail_starve_no_other() {
     rig.ended(1).await;
     rig.pass_time(Duration::from_secs(3_601)).await;
     rig.asked_times(9).await;
-    rig.look_again().await;
+    rig.waiting().await;
     // The last two are well again, and every other fails for good.
     for id in &order[5..] {
         rig.fake.reply(id, 404, r#"{"error":"Not Found"}"#);

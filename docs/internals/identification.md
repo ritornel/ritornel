@@ -137,7 +137,7 @@ The table is apart from the listener's own answers. Nothing here is written to `
 
 A withdrawn decision is deleted. The release is pending in every case, so the next job looks it up afresh and stores what it finds. A demoted match is pending until then, also when the change is undone. Another reader of a service's replies makes a release pending as well, and leaves its decision as it is.
 
-**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step is the first of the policy's and still attaches, and the release still fits by the limits in force. The ID is the one it was looked up by, or the decision would be withdrawn. Nothing is asked for this, and it holds with lookups off.
+**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step is the first of the policy's and still attaches, and the release still fits by the limits in force. The ID is the one it was looked up by, or the decision would be withdrawn. A file's release tag is read as its first ID. Nothing is asked for this, and it holds with lookups off.
 
 **Every other match has a cost.** With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, though most would be attached again. The check cannot spare them. A second album that did not fit the old name may fit the new one, and then the files are a tie. Only the release that was found is stored, and none that was rejected, so only a search can tell.
 
@@ -160,6 +160,7 @@ Only when lookups are on and there is new work does it start a job, of the kind 
 **The next hour.** While any release is pending, the task looks again an hour after a job was started or ended (`RETRY_AFTER`), however it ended, also when it was cancelled before it began or before it had read the library. An hour is long enough for most outages and lost connections, and nobody waits for the answer. When all that is pending is what a job left, the task tries it again itself, with no job (`retry`): an outage of a week leaves one job in the list, and not a hundred. It costs one read of the library, and four lookups when nothing has changed, as it counts the failure it comes after.
 
 - **Once a lookup is answered,** the releases that no lookup was ever begun for are new work, and have a job, with progress to follow and a way to stop it. Those that a lookup had failed for are tried on without one. When one of them succeeds, its decision is all there is to see of it, and the old job still names the release among what failed.
+- **New work ends a retry.** What a scan adds meanwhile is no part of what a job left, so it has a job at once, which takes the rest along.
 - **What was left is in memory.** The first look after a start takes every pending release for new work.
 
 Any other job that asks a service in the background follows the same rule: a row for new work, and none for trying again.

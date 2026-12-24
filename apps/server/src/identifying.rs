@@ -127,6 +127,9 @@ pub(crate) struct Identifying {
     /// The release that was looked up last. A job starts with the one after
     /// it, so that releases whose lookups always fail keep no other waiting.
     last_attempted: Mutex<Option<Id>>,
+    /// Whether the task has done all there was to do, and waits.
+    #[cfg(test)]
+    is_waiting: AtomicBool,
 }
 
 impl Identifying {
@@ -209,6 +212,8 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             continue;
         }
         let retry_at = state.retry_at;
+        #[cfg(test)]
+        core.identifying().is_waiting.store(true, Ordering::Release);
         tokio::select! {
             biased;
             () = stopped(&mut stop) => return,
@@ -216,6 +221,10 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
                 if retry_at.is_some() => state.look_now(),
         }
+        #[cfg(test)]
+        core.identifying()
+            .is_waiting
+            .store(false, Ordering::Release);
     }
 }
 
@@ -297,8 +306,11 @@ async fn retry(core: &Arc<Core>, state: &mut State) {
     let Some(online) = core.services.online.clone() else {
         return;
     };
-    let ended = carry(Pass::new(core, None, online), state).await;
+    let mut pass = Pass::new(core, None, online);
+    pass.left.clone_from(&state.left);
+    let ended = carry(pass, state).await;
     match ended {
+        Some((End::Overtaken, _)) => state.look_now(),
         Some((End::Answered, _)) => {
             state.left.retain(|_, left| left.tried);
             state.look_now();
@@ -375,6 +387,8 @@ enum End {
     Done,
     /// It is a retry, and something was decided by an answer.
     Answered,
+    /// It is a retry, and the library has new work, which is for a job.
+    Overtaken,
     /// It was asked to stop, or this run asks no service.
     Cancelled,
     /// The server is stopping. The next run takes the job up again.
@@ -409,8 +423,8 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
     };
     let (job_state, why) = match end {
         End::Stopping => return,
-        // Only a retry ends so, and it has no job.
-        End::Done | End::Answered => (JobState::Succeeded, None),
+        // Only a retry ends as the last two, and it has no job.
+        End::Done | End::Answered | End::Overtaken => (JobState::Succeeded, None),
         End::Cancelled => (JobState::Canceled, None),
         End::Failed(why) => {
             warn!(job_id = %job_id, error = %why, "albums could not all be identified");
@@ -508,6 +522,8 @@ struct Pass {
     mark: Option<Mark>,
     /// How often the task had been woken before that.
     wakes: u64,
+    /// What a retry is of. A job has every release there is.
+    left: BTreeMap<Id, Left>,
     /// What each release is identified by that is not decided yet.
     pending: BTreeMap<Id, EvidenceHashes>,
     /// The releases that a lookup failed for, and why. They are not tried
@@ -528,6 +544,7 @@ impl Pass {
             progress: Progress::default(),
             mark: None,
             wakes: 0,
+            left: BTreeMap::new(),
             pending: BTreeMap::new(),
             failed: BTreeMap::new(),
             batch: Arc::default(),
@@ -536,7 +553,7 @@ impl Pass {
     }
 
     async fn run(mut self) -> (End, Self) {
-        let Err(end) = self.identify_all().await else {
+        let Err(mut end) = self.identify_all().await else {
             return (End::Done, self);
         };
         // What was decided before the end is still good.
@@ -544,7 +561,9 @@ impl Pass {
         if matches!(stored, Ok(false))
             && let Ok(Some((mark, pending))) = self.check().await
         {
-            let _ = self.have_read(mark, &pending);
+            if let Err(End::Overtaken) = self.have_read(mark, &pending) {
+                end = End::Overtaken;
+            }
             let _ = self.store().await;
         }
         if !self.batch.is_empty() {
@@ -646,12 +665,19 @@ impl Pass {
     }
 
     /// Drops the decisions about releases whose evidence is another than they
-    /// were made by.
+    /// were made by. Errs, once that is done, for a retry that is overtaken by
+    /// new work, of which it remembers nothing.
     fn have_read(&mut self, mark: Mark, pending: &[(Id, Evidence)]) -> Result<(), End> {
         self.mark = Some(mark);
         let hashes = pending.iter().map(|(id, now)| Ok((*id, now.hashes()?)));
         let hashes: Result<BTreeMap<_, _>, Error> = hashes.collect();
         self.pending = ended_by(Some(hashes))?;
+        if self.job.is_none() {
+            let left = &self.left;
+            self.pending
+                .retain(|id, now| left.get(id).is_some_and(|of| of.evidence == *now));
+        }
+        let is_overtaken = self.pending.len() < pending.len();
         if !self.batch.is_empty() {
             Arc::make_mut(&mut self.batch).retain(|release, decision| {
                 let still = self.pending.get(release) == Some(&decision.evidence);
@@ -660,6 +686,9 @@ impl Pass {
                 }
                 still
             });
+        }
+        if is_overtaken {
+            return Err(End::Overtaken);
         }
         Ok(())
     }
