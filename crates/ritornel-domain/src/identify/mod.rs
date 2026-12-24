@@ -51,8 +51,8 @@ pub struct File {
 /// An album as a service describes it: one release of it, or the album alone
 /// where the service knows it by no release. It has what the fit test reads, so
 /// that it can be kept, and tested again without the service once the files'
-/// tags change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// tags change. What keeps it has a form of its own for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Candidate {
     /// What the release is called at the service. There is none when this is
     /// of the album alone.
@@ -102,7 +102,7 @@ impl Candidate {
 }
 
 /// One track of a [`Candidate`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CandidateTrack {
     /// Whether it is hidden before its disc's first track. Files may leave
     /// such tracks out.

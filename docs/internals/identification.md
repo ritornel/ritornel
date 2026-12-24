@@ -110,13 +110,13 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 | `step`, `reason` | The check, by whether that step is still on, and whoever asks why. Both are open words. |
 | `album_scheme`, `album_value` | Whoever asks which album it is. They are `NULL` when the step does not tell it, as `file_identifier` does not. |
 | `edition_scheme`, `edition_value` | The same, for the release that stands for the album. They are `NULL` when the service knows the album by no release. A match has an album, an edition, or both. |
-| `basis_json` | The check: the `Candidate`. Only Rust reads into it. |
+| `basis_json` | The check: the `Candidate`, without the identifiers that the columns have. Only Rust reads into it. |
 | `identifying_hash` | The check: a hash of what the release was looked up by, which is the identifiers its files carry and its discs with their tables of contents. |
 | `describing_hash` | The check: a hash of what was compared, which is the names, titles, artists and lengths. It is all zeros in a match that was demoted, so that nothing equals it. |
 | `policy_version`, `reader_version` | The check, to look the release up again under another policy or another reader of a service's replies. |
 | `decided_at_ms` | Whoever lists the decisions. |
 
-Schemes, steps and reasons are words, so another service or step needs no other column.
+Schemes, steps and reasons are words, so another service or step needs no other column. `basis_json` has a type of its own (`StoredMatch`) and tests that pin its words, so that what the rules compare can change without making the rows that are there unreadable. A field that is missing or not known does not keep a row from being read, but for a title or the artist.
 
 The table is apart from the listener's own answers. Nothing here is written to `curation_decision`: a proposal's evidence is known by the newest row there, so writing one in the background would make every answer under way stale. Nor is it in `lookup_response`, whose replies are kept for good to correct the library by. A write to it advances `library_meta.rev` and not `catalog_revision`, and tells neither clients nor a device's sync.
 

@@ -2050,8 +2050,8 @@ async fn decision_that_cannot_be_read_counts_as_none() {
     let found = *all.iter().find(|(_, of)| of.matched.is_some()).unwrap().0;
     let stored = rig.library.store_decisions(read.mark, all.into());
     assert!(stored.unwrap());
-    // Not what a candidate is, and no text at all.
-    for damaged in ["'{}'", "CAST(x'ff' AS TEXT)"] {
+    // Not what a match is, and JSON that is no text.
+    for damaged in ["'{}'", "CAST(x'22ff22' AS TEXT)"] {
         let damage = format!(
             "UPDATE release_identification SET basis_json = {damaged}
              WHERE basis_json IS NOT NULL"
@@ -2115,6 +2115,8 @@ fn row_that_contradicts_itself_is_refused() {
         "edition_scheme = ''".to_owned(),
         "edition_value = ''".to_owned(),
         "basis_json = NULL".to_owned(),
+        "basis_json = '{'".to_owned(),
+        "basis_json = ''".to_owned(),
         "album_scheme = NULL".to_owned(),
         "album_value = NULL".to_owned(),
         "album_scheme = ''".to_owned(),

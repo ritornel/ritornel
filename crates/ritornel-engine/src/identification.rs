@@ -622,46 +622,6 @@ mod tests {
         assert_eq!(candidate.version_notes, ["Live"]);
     }
 
-    /// Kept in the library for as long as the match is, and read back by later
-    /// versions.
-    #[test]
-    fn match_is_stored_as_this_json() {
-        let candidate = Candidate {
-            edition: Some(Identifier {
-                scheme: "tin:release".to_owned(),
-                value: "2".to_owned(),
-            }),
-            album: None,
-            title: "Tin Weather".to_owned(),
-            artist: "Moss Arcade".to_owned(),
-            year: Some(1987),
-            country: Some("JP".to_owned()),
-            formats: vec!["CD".to_owned()],
-            link: Some("https://tin.example/2".to_owned()),
-            album_title: Some("Tin Weather Nights".to_owned()),
-            version_notes: vec!["Live".to_owned()],
-            artists: vec!["Moss Arcade".to_owned()],
-            tracks: vec![CandidateTrack {
-                hidden: false,
-                title: "Rain Desk".to_owned(),
-                length_ms: Some(180_000),
-            }],
-        };
-        let stored = concat!(
-            r#"{"edition":{"scheme":"tin:release","value":"2"},"album":null,"#,
-            r#""title":"Tin Weather","artist":"Moss Arcade","year":1987,"country":"JP","#,
-            r#""formats":["CD"],"link":"https://tin.example/2","#,
-            r#""album_title":"Tin Weather Nights","version_notes":["Live"],"#,
-            r#""artists":["Moss Arcade"],"#,
-            r#""tracks":[{"hidden":false,"title":"Rain Desk","length_ms":180000}]}"#
-        );
-        assert_eq!(serde_json::to_string(&candidate).unwrap(), stored);
-        assert_eq!(
-            serde_json::from_str::<Candidate>(stored).unwrap(),
-            candidate
-        );
-    }
-
     /// What a person tells two pressings apart by.
     #[test]
     fn what_tells_pressings_apart_is_kept() {

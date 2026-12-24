@@ -12,6 +12,7 @@ use rusqlite::Connection;
 
 use crate::identification::{Evidence, EvidenceHashes, Releases};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
+use crate::stored_match::StoredMatch;
 use crate::{Catalog, Error, Id, WriteRequest};
 
 /// What the writes here are recorded as.
@@ -128,13 +129,9 @@ fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
         step: row.get("step")?,
         reason: row.get("reason")?,
         matched: basis
-            .map(|basis| serde_json::from_str(&basis))
+            .map(|basis| serde_json::from_str::<StoredMatch>(&basis))
             .transpose()?
-            .map(|basis| Candidate {
-                edition,
-                album,
-                ..basis
-            }),
+            .map(|basis| basis.candidate(edition, album)),
         evidence: EvidenceHashes {
             identifying: row.get("identifying_hash")?,
             describing: row.get("describing_hash")?,
@@ -275,6 +272,7 @@ impl Catalog {
                     matched.and_then(|of| of.edition.as_ref()),
                 ]
                 .map(|id| id.map(|id| (&id.scheme, &id.value)).unzip());
+                let basis = matched.map(|of| serde_json::to_string(&StoredMatch::from(of)));
                 insert.execute(rusqlite::params![
                     release.as_bytes(),
                     decision.outcome.as_str(),
@@ -284,7 +282,7 @@ impl Catalog {
                     album.1,
                     edition.0,
                     edition.1,
-                    matched.map(serde_json::to_string).transpose()?,
+                    basis.transpose()?,
                     decision.evidence.identifying,
                     decision.evidence.describing,
                     decision.versions.policy,

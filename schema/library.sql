@@ -6,7 +6,7 @@
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
 --   0002_delivery_pairing  b79ff8eb7e618160a5ff23c91977596d7c87279d0439dec4a3b93966a67e040d
---   0003_release_identification  d360c2fcf2423aa96748d552d631e2d93c5fd87036dcdbe1e6208cc39d831161
+--   0003_release_identification  69cec8aa28f884a0cd73c8ea2056935e2c9d8017218856d713b507b15f3bbf65
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1802,6 +1802,7 @@ CREATE TABLE release_identification (
   CHECK ((edition_scheme IS NOT NULL OR album_scheme IS NOT NULL) = (outcome IN ('attached', 'suggested'))),   -- a match is an album, a release of it, or both
   CHECK ((edition_value IS NULL) = (edition_scheme IS NULL)),
   CHECK ((basis_json IS NOT NULL) = (outcome IN ('attached', 'suggested'))),
+  CHECK (basis_json IS NULL OR json_valid(basis_json)),
   CHECK ((album_value IS NULL) = (album_scheme IS NULL)),
   CHECK (step IS NOT NULL OR outcome = 'nothing')
 ) STRICT;

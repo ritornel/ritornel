@@ -28,6 +28,7 @@ pub mod resolver_task;
 pub mod scan;
 pub mod scan_store;
 mod stats;
+mod stored_match;
 pub mod walk;
 
 use std::ops::Deref;

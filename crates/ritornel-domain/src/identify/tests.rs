@@ -98,13 +98,7 @@ fn file_identifier(policy: &Policy) -> FileIdentifier<'_> {
 /// The test with these settings changed.
 fn judged_by(settings: &str, album: &Album, candidate: &Candidate) -> Result<(), Misfit> {
     let policy = policy(settings);
-    let limits = policy.limits();
-    let found = fit(album, candidate, limits);
-    // A release that was kept gives the same answer again.
-    let kept = serde_json::to_string(candidate).unwrap();
-    let kept: Candidate = serde_json::from_str(&kept).unwrap();
-    assert_eq!(fit(album, &kept, limits), found);
-    found
+    fit(album, candidate, policy.limits())
 }
 
 fn judged(album: &Album, candidate: &Candidate) -> Result<(), Misfit> {

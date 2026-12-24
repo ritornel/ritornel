@@ -19,6 +19,7 @@ CREATE TABLE release_identification (
   CHECK ((edition_scheme IS NOT NULL OR album_scheme IS NOT NULL) = (outcome IN ('attached', 'suggested'))),   -- a match is an album, a release of it, or both
   CHECK ((edition_value IS NULL) = (edition_scheme IS NULL)),
   CHECK ((basis_json IS NOT NULL) = (outcome IN ('attached', 'suggested'))),
+  CHECK (basis_json IS NULL OR json_valid(basis_json)),
   CHECK ((album_value IS NULL) = (album_scheme IS NULL)),
   CHECK (step IS NOT NULL OR outcome = 'nothing')
 ) STRICT;
