@@ -19,7 +19,7 @@ use crate::{ARTIST, MASTER, RELEASE, roles};
 
 /// The version of both readers here. It goes up when either would read the
 /// same reply differently.
-pub(crate) const READER_VERSION: u32 = 6;
+pub(crate) const READER_VERSION: u32 = 7;
 
 /// The artists that stand for nobody in particular.
 const PLACEHOLDERS: [u64; 4] = [
@@ -29,16 +29,21 @@ const PLACEHOLDERS: [u64; 4] = [
     151_641, // Traditional
 ];
 
-/// The parts of a release that are read. What Discogs always gives is
-/// required, so that a reply without it is a failure and never a release
-/// without credits.
+/// The parts of a release that are read. Required is what the rest cannot be
+/// understood without, which Discogs always gives: which release it is, its
+/// title and its track list, and of a credit whose it is, for what and on which
+/// tracks. Discogs leaves out a list that would be empty, as it does with
+/// `extraartists`, so a reply without another part is a release that has none.
 #[derive(Deserialize)]
 struct Release {
     id: NonZeroU64,
     title: String,
+    #[serde(default)]
     artists: Vec<Artist>,
+    #[serde(default)]
     extraartists: Vec<ExtraArtist>,
     tracklist: Vec<Line>,
+    #[serde(default)]
     formats: Vec<Format>,
     country: Option<String>,
     /// 0 when it is not known.
@@ -120,6 +125,8 @@ enum LineKind {
 struct Line {
     #[serde(rename = "type_")]
     kind: LineKind,
+    /// Empty for a line that has none.
+    #[serde(default)]
     position: String,
     title: String,
     #[serde(default)]
@@ -132,7 +139,7 @@ struct Line {
 
 #[derive(Deserialize)]
 struct Format {
-    name: String,
+    name: Option<String>,
 }
 
 /// Reads the reply about one release.
@@ -162,12 +169,12 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         credits.extend(extras.flat_map(|extra| extra.credits(&scope)));
     }
 
-    let media = release.formats.iter().map(|of| Some(of.name.clone()));
+    let media = release.formats.iter().map(|of| of.name.clone());
     let media = media.collect();
     let pictures = release.images.into_iter().filter(|of| !of.uri.is_empty());
     let artists: Vec<_> = release.artists.iter().map(Artist::credited).collect();
     let year = release.year.and_then(|year| year.try_into().ok());
-    let formats = release.formats.into_iter().map(|format| format.name);
+    let formats = release.formats.into_iter().filter_map(|format| format.name);
     let master = release.master_id.filter(|id| *id != 0);
     Ok(ReleaseCredits {
         edition: ExternalId::new(RELEASE, release.id.to_string()),
@@ -321,6 +328,7 @@ struct Version {
     id: NonZeroU64,
     /// What it is on. The `format` beside it holds only what describes that,
     /// such as `LP, Album`.
+    #[serde(default)]
     major_formats: Vec<String>,
     country: Option<String>,
     /// A date, or a year, or 0 or empty when it is not known.
@@ -508,9 +516,13 @@ mod tests {
         assert_eq!(labels, [("Fern Depot", "FD 12"), ("Low Tide", "none")]);
         assert_eq!(details.genres, ["Rock", "Folk, World, & Country"]);
         assert_eq!(details.styles, ["Indie Rock"]);
-        // Each line of the formats, also one that is named before.
-        let media = ["Vinyl", "CD", "Vinyl"].map(|name| Some(name.to_owned()));
+        // Each line of the formats, also one that is named before or has no
+        // name.
+        let mut media = ["Vinyl", "CD", "Vinyl"].map(|name| Some(name.to_owned()));
         assert_eq!(details.media, media);
+        release["formats"][1]["name"].take();
+        media[1] = None;
+        assert_eq!(read(&release).details.media, media);
     }
 
     /// Without a token the addresses of the pictures are empty. A release that
@@ -532,6 +544,51 @@ mod tests {
         release["genres"] = Value::Null;
         release["styles"] = json!("Indie Rock");
         assert_eq!(read(&release), bare);
+    }
+
+    /// Discogs leaves `extraartists` out of a release that has credits on its
+    /// tracks alone.
+    #[test]
+    fn release_without_credits_of_its_own_has_those_of_its_tracks() {
+        let mut lines = two_sides();
+        lines[1]["extraartists"] = json!([extra(13, "Bram Ostler", "Vocals", "")]);
+        lines[3]["extraartists"] = json!([extra(12, "Odile Farrow", "Written-By", "")]);
+        let whole = reply(&[], &lines);
+        let mut bare = whole.clone();
+        bare.as_object_mut().unwrap().remove("extraartists");
+        let read = read(&bare);
+        assert_eq!(
+            listed(&read),
+            [
+                ("Bram Ostler", 13, "player", "Vocals", on(&[1])),
+                ("Odile Farrow", 12, "writer", "Written-By", on(&[3])),
+            ]
+        );
+        assert_eq!(read, super::read_release(&whole.to_string()).unwrap());
+    }
+
+    /// What says only how it was put out or by whom keeps no credit from being
+    /// read.
+    #[test]
+    fn part_that_is_not_needed_may_be_missing() {
+        let extras = [extra(10, "Wren Calloway", "Producer", "")];
+        let whole = reply(&extras, &two_sides());
+        for part in [
+            "/artists",
+            "/formats",
+            "/formats/0/name",
+            "/tracklist/0/position",
+        ] {
+            let mut cut = whole.clone();
+            let (parent, field) = part.rsplit_once('/').unwrap();
+            let parent = cut.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            parent.remove(field).unwrap();
+            let read = read(&cut);
+            assert_eq!((read.credits.len(), read.tracks.len()), (1, 4), "{part}");
+        }
+        let row = json!({"id": 70010001});
+        let (_, read) = read_editions(&versions(&[row]).to_string()).unwrap();
+        assert_eq!(read[0].pressing, Pressing::default());
     }
 
     #[test]
@@ -819,16 +876,15 @@ mod tests {
         for missing in [
             "/id",
             "/title",
-            "/artists",
             "/artists/0/id",
-            "/extraartists",
+            "/extraartists/0/id",
+            "/extraartists/0/name",
             "/extraartists/0/role",
             "/extraartists/0/tracks",
             "/tracklist",
             "/tracklist/0/type_",
-            "/tracklist/0/position",
+            "/tracklist/0/title",
             "/tracklist/0/extraartists/0/tracks",
-            "/formats",
         ] {
             let mut cut = whole.clone();
             let (parent, field) = missing.rsplit_once('/').unwrap();

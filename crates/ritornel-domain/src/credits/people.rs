@@ -81,7 +81,9 @@ impl<'a> Identities<'a> {
     }
 
     /// The keys to join: two that one name is printed for, when no third has
-    /// it, neither source names both, and nothing else tells them apart.
+    /// it, neither source names both, and nothing else tells them apart. Names
+    /// are compared in plain form, as services write the same one with another
+    /// accent, hyphen or space.
     fn pairs(
         &self,
         editions: &[&'a Release],
@@ -97,10 +99,10 @@ impl<'a> Identities<'a> {
             }
         }
         let mut sources: BTreeMap<&Key, BTreeSet<&str>> = BTreeMap::new();
-        let mut by_name: BTreeMap<&str, BTreeSet<&Key>> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, BTreeSet<&Key>> = BTreeMap::new();
         for ((key, source), names) in &printed {
             sources.entry(key).or_default().insert(source);
-            if let Some(name) = most_printed(names).filter(|name| name_form(name).is_some()) {
+            if let Some(name) = most_printed(names).and_then(name_form) {
                 by_name.entry(name).or_default().insert(key);
             }
         }
