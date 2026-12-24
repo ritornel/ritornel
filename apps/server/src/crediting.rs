@@ -112,8 +112,8 @@ fn is_current(source: &dyn CreditSource, id: &Identifier, there: &Stored) -> boo
     asked.is_some_and(|asked| asked.version == version_of(source.credit_description()))
 }
 
-/// The basis of what is left of a choice of which a part was another album. None
-/// is made by it, so another is still to be made.
+/// The basis of a choice that only stands until another is made: a part of it was
+/// another album, or is to be asked for again. None is made by it.
 const LEFT_OVER: &str = "left over";
 
 /// What a choice of editions is made by, as it is stored with it: the readers of
@@ -155,6 +155,16 @@ fn leads(source: &dyn CreditSource, release: &ReleaseCredits) -> String {
     let formats = pressing.formats.iter().cloned();
     let like = formats.chain(pressing.country.clone()).chain(year);
     links.chain(like).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether an album's choice of this source is usable, with each document as this
+/// reader has it.
+fn is_whole(source: &dyn CreditSource, album: &Matched, there: &Stored) -> bool {
+    let choice = there.usable(album, key_of(source));
+    choice.is_some_and(|choice| {
+        let mut documents = choice.documents.iter();
+        documents.all(|id| is_current(source, id, there))
+    })
 }
 
 impl CreditServices {
@@ -204,8 +214,8 @@ impl CreditServices {
         })
     }
 
-    /// Whether an album's choice of this source is usable, was made on this basis,
-    /// and each document is as this reader has it.
+    /// Whether an album's choice of this source was made on this basis, and is
+    /// whole.
     fn is_chosen(
         &self,
         source: &dyn CreditSource,
@@ -213,12 +223,9 @@ impl CreditServices {
         there: &Stored,
         basis: Option<&Basis>,
     ) -> bool {
-        let choice = there.usable(album, key_of(source));
-        choice.is_some_and(|choice| {
-            let mut documents = choice.documents.iter();
-            basis.is_some_and(|basis| basis.is_of(choice))
-                && documents.all(|id| is_current(source, id, there))
-        })
+        let choice = album.choices.get(key_of(source));
+        let is_of = |choice| basis.is_some_and(|basis| basis.is_of(choice));
+        choice.is_some_and(is_of) && is_whole(source, album, there)
     }
 
     /// Whether anything about this album is yet to be asked of a source, and can
@@ -645,6 +652,14 @@ impl Pass {
         };
         let leads = leads(source, &release);
         let mut before = album.choices.get(key_of(source)).cloned();
+        // What is asked for again may lead elsewhere. That is stored first, as
+        // nothing tells once the document is there and the rest has failed.
+        if let Some(before) = &mut before
+            && !is_whole(source, album, &self.there)
+        {
+            before.basis = LEFT_OVER.to_owned();
+            self.choose(source, album, before.clone()).await?;
+        }
         // Whatever a link leads to is not taken from a list again, by neither of
         // its IDs.
         let mut linked = Linked::default();
@@ -671,10 +686,7 @@ impl Pass {
         // What the release leads to may be what it was when these were chosen.
         let is_as_before = before.as_ref().is_some_and(|before| {
             let first = linked.same.as_ref().map(|(link, _)| link);
-            let mut documents = before.documents.iter();
-            basis.is_like(before, &leads)
-                && (first.is_none() || first == before.documents.first())
-                && documents.all(|id| is_current(source, id, &self.there))
+            basis.is_like(before, &leads) && (first.is_none() || first == before.documents.first())
         });
         let before = before.map(|of| of.documents).unwrap_or_default();
         let editions = if is_as_before {

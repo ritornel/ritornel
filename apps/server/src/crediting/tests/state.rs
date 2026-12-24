@@ -342,6 +342,36 @@ async fn damaged_document_is_asked_for_again() {
     rig.stop().await;
 }
 
+/// A linked edition that is asked for again may name another master. The editions
+/// are chosen by that one, also when its list fails at first.
+#[tokio::test]
+async fn repaired_link_has_its_editions_chosen_again() {
+    let mut rig = Rig::started(1, With::Token);
+    rig.settled(1).await;
+    let first = edition(1, 1);
+    let mut repaired: Value = serde_json::from_str(&printed(1, first, 3)).unwrap();
+    repaired["master_id"] = json!(master(2));
+    rig.discogs.release(first, &repaired.to_string());
+    rig.discogs
+        .versions(master(2), 1, &versions(&[(first, 1987)]));
+    rig.discogs.refuse_versions_once(master(2), 1, 400, &[]);
+    rig.crash(With::Token).await;
+    let of = subject_of("discogs:release", first);
+    replace(&rig, of.clone(), "{}");
+    lock(&rig.core.crediting().damaged).insert(of);
+    let asked = rig.asked_discogs().len();
+    rig.start();
+    rig.settled(1).await;
+    assert_eq!(rig.asked_discogs()[asked..], [release(first), list(2)]);
+    assert!(!is_complete(&rig));
+    rig.restart(With::Token).await;
+    rig.settled(1).await;
+    assert_eq!(rig.asked_discogs()[asked + 2..], [list(2)]);
+    assert_eq!(rig.editions(1), Some(vec![first]));
+    assert!(is_complete(&rig));
+    rig.stop().await;
+}
+
 /// Bytes that are no text at all are a damaged document too, and no failure of
 /// the database. Any answer takes their place.
 #[tokio::test]
