@@ -1035,6 +1035,33 @@ fn own_name_of_two_joins_nobody() {
     assert_eq!(numbers(&[two, tape]), set(&[&["1"], &["2"], &["7"]]));
 }
 
+/// Some characters count as letters, and nothing is left of them in plain form.
+/// That is no name that two could share.
+#[test]
+fn name_that_is_empty_in_plain_form_joins_nobody() {
+    let [mark, other] = ["\u{ff9e}", "\u{ff9f}"];
+    let print = |own: &str, names: [&str; 3]| {
+        let who = format!("{own}#1");
+        let credits = [0, 1, 2].map(|at| ("writer", &*who, on(&[at])));
+        printing(edition(&credits), &names)
+    };
+    let tape = |own: &str, names: [&str; 3]| {
+        let who = format!("{own}#7");
+        let credits = [0, 1, 2].map(|at| ("writer", &*who, on(&[at])));
+        printing(recorded(&credits), &names)
+    };
+    let (ada, ivo) = ("Ada Quill", "Ivo Vale");
+    for (print, tape) in [
+        // As their own names, as names that are seldom printed, and as those
+        // that are printed most.
+        (print(mark, [ada; 3]), tape(other, [ivo; 3])),
+        (print(ada, [ada, ada, mark]), tape(ivo, [ivo, ivo, other])),
+        (print(ada, [mark; 3]), tape(ivo, [other; 3])),
+    ] {
+        assert_eq!(numbers(&[print, tape]), set(&[&["1"], &["7"]]));
+    }
+}
+
 /// Their own name is compared, and is no name that anything prints.
 #[test]
 fn own_name_is_not_counted_as_printed() {

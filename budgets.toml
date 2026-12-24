@@ -122,8 +122,8 @@
 # (194), what a page's entries are from and a limit to the roles that are
 # compared in the domain (38), the names of the two services (4), and passing
 # over the event in the desktop (5).
-# Joining people of two sources by any name of theirs adds 22 in the domain.
-max_shipped_loc = 240345
+# Joining people of two sources by any name of theirs adds 23 in the domain.
+max_shipped_loc = 240346
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -305,8 +305,8 @@ shipped = true
 # What a tie names, and a release that was refused, add 53.
 # What a page's entries are from, and comparing two hundred roles of one person
 # at most, add 38.
-# Comparing every name of somebody that two sources name adds 22.
-max_loc = 13560
+# Comparing every name of somebody that two sources name adds 23.
+max_loc = 13561
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
