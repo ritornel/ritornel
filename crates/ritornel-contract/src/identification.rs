@@ -176,12 +176,13 @@ pub struct Identification {
     /// Choices for other files than the release has now, the oldest first. Each
     /// counts again once one release has just the files it was made for.
     pub dormant_choices: Vec<MatchDecision>,
-    /// How many older ones there are besides the ten listed.
+    /// How many older ones there are besides those listed: the last ten of each
+    /// row, and more of one that was asked for by its `releaseId`.
     pub more_dormant_choices: u32,
     /// What a listener said that its files are not, the oldest first. The hub
     /// finds neither the release nor its album for any of them again.
     pub refusals: Vec<MatchDecision>,
-    /// How many older ones there are besides the ten listed.
+    /// How many older ones there are, as for `moreDormantChoices`.
     pub more_refusals: u32,
 }
 
@@ -232,19 +233,19 @@ pub struct IdentificationList {
     pub next_release_id: Option<ReleaseId>,
 }
 
-/// An edition as a call names it. It is an [`ExternalId`] that is sent, so it
-/// takes no field that the server does not know.
+/// An album at a service as a call names it. It is an [`ExternalId`] that is
+/// sent, so it takes no field that the server does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NamedEdition {
+pub struct NamedId {
     /// The service and the kind of thing, such as `musicbrainz:release`.
     pub scheme: String,
     /// The ID there.
     pub value: String,
 }
 
-impl From<ExternalId> for NamedEdition {
+impl From<ExternalId> for NamedId {
     fn from(of: ExternalId) -> Self {
         Self {
             scheme: of.scheme,
@@ -253,7 +254,7 @@ impl From<ExternalId> for NamedEdition {
     }
 }
 
-/// How `identification.choose` takes the edition it names.
+/// How `identification.choose` takes the album it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -277,8 +278,9 @@ pub struct IdentificationChooseParams {
     /// The `seen` of its row, as the listener was shown it. When that is
     /// another by now, nothing is chosen, and the answer is `plan_stale`.
     pub seen: String,
-    /// The edition it is.
-    pub edition: NamedEdition,
+    /// What it is: for one that is listed, the `edition` there, or the `album`
+    /// of one that has no edition.
+    pub named: NamedId,
     /// Whether that is the one listed, or one to look up.
     pub mode: ChooseMode,
 }
@@ -295,8 +297,9 @@ pub struct IdentificationRefuseParams {
     /// The `seen` of its row, as the listener was shown it. When that is
     /// another by now, nothing is refused, and the answer is `plan_stale`.
     pub seen: String,
-    /// The edition that the row shows, as `matched` or among `tied`.
-    pub edition: NamedEdition,
+    /// What it is not, which the row shows as `matched` or among `tied`: its
+    /// `edition`, or the `album` of one that has none.
+    pub named: NamedId,
 }
 
 /// The params of `identification.undo`.

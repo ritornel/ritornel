@@ -19,8 +19,12 @@ use crate::match_decisions::{ByHand, Standing};
 use crate::resolver_task::unsigned;
 use crate::{Error, Id};
 
-/// How many dormant choices, and how many refusals, a row lists.
+/// How many dormant choices, and how many refusals, a row lists among others.
 const MOST_DECISIONS: usize = 10;
+
+/// How many bytes of either a row lists that was asked for by itself. That is
+/// hundreds, and a page stays well within what a message may hold.
+const MOST_BYTES: usize = 200 * 1024;
 
 /// One file of a release, in playing order.
 #[derive(Debug, Serialize)]
@@ -133,19 +137,23 @@ impl MatchRow {
     /// The album at the service that it shows under this ID.
     pub(crate) fn offered(&self, id: &Identifier) -> Option<Summary> {
         let shown = match (&self.on.chosen, &self.found) {
-            (Some(choice), _) => vec![choice.record.release.clone()],
+            (Some(choice), _) => vec![choice.record.summary()],
             (None, Some((found, _))) => found.named().collect(),
             (None, None) => return None,
         };
         shown.into_iter().find(|of| of.id() == Some(id))
     }
 
-    /// It, as a client is given it.
-    pub(crate) fn listed(&self, connection: &Connection) -> Result<Identification, Error> {
+    /// It, as a client is given it, `alone` or among others.
+    pub(crate) fn listed(
+        &self,
+        connection: &Connection,
+        alone: bool,
+    ) -> Result<Identification, Error> {
         let on = &self.on;
         let last = on.refusals.iter().chain(&on.dormant).map(|of| of.at_ms);
-        let (dormant_choices, more_dormant_choices) = decisions(&on.dormant);
-        let (refusals, more_refusals) = decisions(&on.refusals);
+        let (dormant_choices, more_dormant_choices) = decisions(&on.dormant, alone)?;
+        let (refusals, more_refusals) = decisions(&on.refusals, alone)?;
         let (tracks, missing) = self.tracks();
         let mut row = Identification {
             release_id: public_id(connection, self.release)?.into(),
@@ -170,7 +178,7 @@ impl MatchRow {
             more_refusals,
         };
         if let Some(choice) = &on.chosen {
-            row.matched = Some(matched(choice.record.release.clone()));
+            row.matched = Some(matched(choice.record.summary()));
             row.decided_at_ms = unsigned(choice.at_ms);
             row.choice_decision_id = Some(choice.id.into());
         } else if let Some((found, at_ms)) = &self.found {
@@ -185,13 +193,24 @@ impl MatchRow {
 }
 
 /// The last of these decisions, the oldest first, and how many more there are.
-fn decisions(all: &[Standing]) -> (Vec<MatchDecision>, u32) {
-    let more = all.len().saturating_sub(MOST_DECISIONS);
-    let last = all.iter().skip(more).map(|of| MatchDecision {
-        decision_id: of.id.into(),
-        release: matched(of.record.release.clone()),
-    });
-    (last.collect(), count(more))
+fn decisions(all: &[Standing], alone: bool) -> Result<(Vec<MatchDecision>, u32), Error> {
+    let mut last = Vec::new();
+    let mut bytes = 0;
+    for of in all.iter().rev() {
+        let decision = MatchDecision {
+            decision_id: of.id.into(),
+            release: matched(of.record.summary()),
+        };
+        bytes += serde_json::to_vec(&decision)?.len();
+        let is_full = bytes > MOST_BYTES || !alone && last.len() == MOST_DECISIONS;
+        if is_full {
+            break;
+        }
+        last.push(decision);
+    }
+    last.reverse();
+    let more = all.len() - last.len();
+    Ok((last, count(more)))
 }
 
 fn count(many: usize) -> u32 {

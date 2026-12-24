@@ -165,11 +165,11 @@ static HISTORY_SUBJECT: Shape = Tagged("type", &[
 ]);
 
 static IDENTIFICATION_CHOOSE_PARAMS: Shape = Object(&[
-    ("edition", &OBJECT),
+    ("named", &OBJECT),
 ]);
 
 static IDENTIFICATION_REFUSE_PARAMS: Shape = Object(&[
-    ("edition", &OBJECT),
+    ("named", &OBJECT),
 ]);
 
 static IMPORTS_STAGE_PARAMS: Shape = Object(&[

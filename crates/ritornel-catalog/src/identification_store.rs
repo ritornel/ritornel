@@ -317,7 +317,9 @@ impl Catalog {
                 if !is_wanted || (!is_decided && only.is_none()) {
                     continue;
                 }
-                let listed = reader.read(row, found, on)?.listed(connection)?;
+                let listed = reader
+                    .read(row, found, on)?
+                    .listed(connection, only.is_some())?;
                 bytes += serde_json::to_vec(&listed)?.len();
                 let is_full = identifications.len() == limit as usize || bytes > MOST_IN_A_PAGE;
                 if let Some(last) = identifications.last().filter(|_| is_full) {

@@ -10,7 +10,7 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     ChooseMode, CommandId, ErrorCode, ErrorReason, IdentificationChooseParams, IdentificationList,
     IdentificationListParams, IdentificationRefuseParams, IdentificationUndoParams, MatchChosen,
-    MatchRefused, MatchUndone, NamedEdition, Receipt, RpcError,
+    MatchRefused, MatchUndone, NamedId, Receipt, RpcError,
 };
 use ritornel_engine::identification::{Decided, Identifier, Undone, matched};
 use ritornel_engine::{LibraryStore, WriteRequest, Written};
@@ -35,9 +35,9 @@ fn match_refused(error: ritornel_engine::Error) -> RpcError {
     }
 }
 
-/// The edition that a call names. The services' IDs are compared as they write
+/// What a call names. The services' IDs are compared as they write
 /// them, which is without capitals.
-fn identifier(of: &NamedEdition) -> Identifier {
+fn identifier(of: &NamedId) -> Identifier {
     Identifier {
         scheme: of.scheme.clone(),
         value: of.value.to_ascii_lowercase(),
@@ -85,7 +85,7 @@ impl Core {
     ) -> Result<MatchChosen, RpcError> {
         let key = params.command_id;
         let request = command_write::<IdentificationChoose>(key, &params, session)?;
-        let edition = identifier(&params.edition);
+        let edition = identifier(&params.named);
         let shown = (params.release_id.into(), params.seen);
         if params.mode == ChooseMode::Accept {
             let accept = move |library: &LibraryStore| {
@@ -179,7 +179,7 @@ impl Core {
     ) -> Result<MatchRefused, RpcError> {
         let key = params.command_id;
         let request = command_write::<IdentificationRefuse>(key, params, session)?;
-        let edition = identifier(&params.edition);
+        let edition = identifier(&params.named);
         let shown = (params.release_id.into(), params.seen.clone());
         let finish = move |rev, refusal: Decided| {
             let done = MatchRefused {

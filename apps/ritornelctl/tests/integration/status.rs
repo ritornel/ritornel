@@ -473,9 +473,14 @@ fn identification_is_shown_in_a_terminal() {
     let release = ritornel_client::contract::ReleaseId::from(nobody).to_string();
     let decision = ritornel_client::contract::DecisionId::from(nobody).to_string();
     for (args, code, says) in [
-        (&["accept", &release][..], 2, "no such release"),
+        (&["accept", &release, "c1"][..], 2, "no such release"),
+        (&["accept", &release], 2, "the command line is wrong"),
         (&["refuse", &release, "c1"], 2, "no such release"),
-        (&["refuse", "Tin Weather"], 2, "name the release by its ID"),
+        (
+            &["refuse", "Tin Weather", "c1"],
+            2,
+            "name the release by its ID",
+        ),
         (&["replace", &release, "c1"], 2, "no such release"),
         (&["undo", &decision], 1, "no such choice or refusal"),
         (&["undo", &release], 2, "name the decision by its ID"),

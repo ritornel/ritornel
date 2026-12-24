@@ -126,7 +126,7 @@ pub use identification::{
     ChooseMode, DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationChooseParams,
     IdentificationList, IdentificationListParams, IdentificationOutcome,
     IdentificationRefuseParams, IdentificationUndoParams, LibraryRelease, MAX_IDENTIFICATIONS,
-    MatchChosen, MatchDecision, MatchRefused, MatchUndone, MatchedRelease, NamedEdition,
+    MatchChosen, MatchDecision, MatchRefused, MatchUndone, MatchedRelease, NamedId,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{

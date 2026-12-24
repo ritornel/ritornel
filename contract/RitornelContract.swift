@@ -1619,14 +1619,14 @@ public enum HistorySubject: Codable, Hashable, Sendable {
 
 public struct IdentificationChooseParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
-    public var edition: NamedEdition
     public var mode: ChooseMode
+    public var named: NamedId
     public var releaseId: RitornelID<IDKinds.release>
     public var seen: String
-    public init(commandId: RitornelID<IDKinds.command>, edition: NamedEdition, mode: ChooseMode, releaseId: RitornelID<IDKinds.release>, seen: String) {
+    public init(commandId: RitornelID<IDKinds.command>, mode: ChooseMode, named: NamedId, releaseId: RitornelID<IDKinds.release>, seen: String) {
         self.commandId = commandId
-        self.edition = edition
         self.mode = mode
+        self.named = named
         self.releaseId = releaseId
         self.seen = seen
     }
@@ -1679,12 +1679,12 @@ public enum IdentificationOutcome: RawRepresentable, Codable, Hashable, Sendable
 
 public struct IdentificationRefuseParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
-    public var edition: NamedEdition
+    public var named: NamedId
     public var releaseId: RitornelID<IDKinds.release>
     public var seen: String
-    public init(commandId: RitornelID<IDKinds.command>, edition: NamedEdition, releaseId: RitornelID<IDKinds.release>, seen: String) {
+    public init(commandId: RitornelID<IDKinds.command>, named: NamedId, releaseId: RitornelID<IDKinds.release>, seen: String) {
         self.commandId = commandId
-        self.edition = edition
+        self.named = named
         self.releaseId = releaseId
         self.seen = seen
     }
@@ -2308,7 +2308,7 @@ public enum Mp3: Codable, Hashable, Sendable {
     }
 }
 
-public struct NamedEdition: Codable, Hashable, Sendable {
+public struct NamedId: Codable, Hashable, Sendable {
     public var scheme: String
     public var value: String
     public init(scheme: String, value: String) {

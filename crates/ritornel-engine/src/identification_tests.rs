@@ -2144,7 +2144,9 @@ fn row_that_contradicts_itself_is_refused() {
     let no_album = "album_scheme = NULL, album_value = NULL";
     for taken in [
         "outcome = 'attached'".to_owned(),
-        format!("{no_album}"),
+        // A match is an album, a release of it, or both.
+        no_album.to_owned(),
+        no_edition.to_owned(),
         format!("outcome = 'tie', tied_json = '[]', {none}, {no_album}"),
         format!("outcome = 'nothing', {none}, {no_album}, step = NULL"),
     ] {

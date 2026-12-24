@@ -981,10 +981,10 @@ pub(crate) struct MatchArgs {
     /// The release, by its ID, as `identification list` shows it.
     #[arg(value_name = "release")]
     pub(crate) release: String,
-    /// The release ID that you saw listed for it, at the service. If it is not
-    /// listed by now, nothing is changed. Without it, the only one listed.
-    #[arg(value_name = "edition")]
-    pub(crate) edition: Option<String>,
+    /// The ID at the service that you saw listed for it. If that is not listed
+    /// by now, nothing is changed.
+    #[arg(value_name = "id")]
+    pub(crate) id: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }

@@ -161,12 +161,15 @@ A listener can accept a release's match, say that it is not this album, name ano
 | In the record | What it is for |
 |---|---|
 | `items` | The files it was said about: every file of the release that is not retired, by its `source_item` row, a missing one included. |
+| `releaseId` | The library's release that had them then, by its `entity` row. Nothing goes by it. It is there so that another rule could, as no row can be written again. |
 | `edition`, `album` | The release at the service and its album, as scheme and value. `album` is left out where the service does not tell it, and `edition` where it knows the album by no release. |
-| `title`, `artist`, `year`, `country`, `formats`, `trackCount`, `link` | To show, as they were. |
+| `title`, `artist`, `year`, `country`, `formats`, `trackCount`, `link` | To show, as they were. Each may be left out. |
+
+`Record` is a type of its own, and tests pin the JSON of both kinds: what a client is shown of a match can change, and rows that are in a listener's ledger cannot.
 
 **They go by files, as the ledger's other answers do.** A release can be joined to another or split when files are tagged again, and its ID then says little about which files were meant. `by_hand` finds the release that each file is on now:
 
-- **A choice is in force while one release has exactly its files.** Otherwise it is dormant: the release is looked up as any other, and `identification.list` gives the choice with each release that has some of its files. It is in force again once they are together. A new choice undoes every older one that shares a file with it, in the same write.
+- **A choice is in force while one release has exactly its files.** Otherwise it is dormant: the release is looked up as any other, and `identification.list` gives the choice with each release that has some of its files. It is in force again once they are together. A new choice undoes every older one that shares a file with it, in the same write. A release without files takes neither a choice nor a refusal (`invalid`).
 - **A refusal counts for every release that has any of its files.** It blocks the release and its album, by every step.
 
 **A choice ends the search.** `identifiable` leaves the release out, so no job looks it up. The choice deletes its row in `release_identification`, and one that was stored while the choice was dormant is withdrawn by the check. A job that had asked already stores nothing: its `Mark` holds the ledger's newest row, so it reads the library again and finds the release gone from it.
@@ -192,13 +195,13 @@ While the catalog has yet to show the last change to the library, no write takes
 - **A missing file stops the hub, and not the listener.** A row says how many of the release's tracks are missing, and `seen` covers which files those are. So a listener can choose, refuse and undo as ever, and a named release is compared with the files that are there. The hub makes no match from a part of a release, so there is none that would be accepted for the whole.
 - **What is chosen cannot be chosen again.** That is a `conflict` with the reason `already_chosen`. So each success has a receipt, and a command that wrote nothing is an error.
 
-- **Accepting asks nobody.** `identification.choose` with the mode `accept` takes the match that the row shows, or one release of a tie, with lookups off too. An edition that the row does not show is `invalid`, and never looked up.
+- **Accepting asks nobody.** `identification.choose` with the mode `accept` takes the match that the row shows, or one release of a tie, with lookups off too. It is named by its `edition`, or by its `album` where the service knows it by no release. One that the row does not show is `invalid`, and never looked up.
 - **A named release need not fit.** With the mode `look_up`, a `musicbrainz:release` is looked up once, over the shared client and before a waiting background lookup, and must exist. The answer says why it does not fit, by the limits that every step has.
 - **A command that was carried out is answered from its receipt** before anything else is looked at. So it writes nothing, not even what the catalog has yet to show.
 - **The catalog is not made again.** The writes have the scope `CurationOnly` and do not advance `catalog_revision`.
 - **Undoing one has its files looked up again.** The undo deletes what was found in the background about every release that they are on, since it may be from before the decision and of other files. So with lookups off there is no match until they are on.
 
-`ritornelctl identification accept`, `refuse`, `replace` and `undo` make the calls.
+`ritornelctl identification accept`, `refuse`, `replace` and `undo` make the calls. The first two take the ID that the listener saw at the service, and send the `seen` of the row as it is then. When that row no longer shows the ID, they change nothing and say so. The list has the last ten refusals of each release, and `list --release <release>` the others, with the ID to undo each by.
 
 ## The background job
 

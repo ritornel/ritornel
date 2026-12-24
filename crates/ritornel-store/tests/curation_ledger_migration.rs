@@ -172,7 +172,7 @@ fn empty_ledger_starts_counting_from_one() {
 }
 
 fn migrated(connection: &mut Connection) -> Migrated {
-    migrate::run(connection, LIBRARY, &SystemClock).unwrap()
+    migrate::run(connection, &LIBRARY[..3], &SystemClock).unwrap()
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn failure_leaves_the_old_table() {
     let dir = tempfile::tempdir().unwrap();
     let mut connection = before(&dir.path().join("library.db"));
     let had = (rows(&connection), guards(&connection), table(&connection));
-    let last = LIBRARY.last().unwrap();
+    let last = &LIBRARY[2];
     let broken: &'static str = format!("{}\nSELECT no_such_function();", last.sql).leak();
     let broken = Migration {
         sql: broken,

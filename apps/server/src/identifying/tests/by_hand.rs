@@ -78,7 +78,7 @@ impl Rig {
     fn about(&self, edition: &str) -> Value {
         let row = self.row();
         json!({"releaseId": row["releaseId"], "seen": row["seen"],
-            "edition": edition_of(edition)})
+            "named": edition_of(edition)})
     }
 
     /// The parameters to choose this edition by for the only release, as it is
@@ -259,7 +259,7 @@ async fn choice_keeps_a_running_job_from_asking() {
         .find(|row| row["matched"]["edition"]["value"] == *other.as_str());
     let row = row.unwrap();
     let params = json!({"releaseId": row["releaseId"], "seen": row["seen"], "mode": "accept",
-        "edition": row["matched"]["edition"]});
+        "named": row["matched"]["edition"]});
     rig.send(1, CHOOSE, params).await.unwrap();
     drop(held);
     rig.ended(2).await;
@@ -362,12 +362,12 @@ async fn what_cannot_be_decided_is_refused_and_writes_nothing() {
     }
     let mut discogs = rig.about("1");
     discogs["mode"] = json!("look_up");
-    discogs["edition"]["scheme"] = json!("discogs:release");
+    discogs["named"]["scheme"] = json!("discogs:release");
     let refused = rig.send(1, CHOOSE, discogs).await;
     assert_eq!(refused.unwrap_err().data.code, ErrorCode::Invalid);
     // The right ID in another service's scheme is another release.
     let mut discogs = rig.about(FOUND);
-    discogs["edition"]["scheme"] = json!("discogs:release");
+    discogs["named"]["scheme"] = json!("discogs:release");
     let absent = rig.send(1, REFUSE, discogs).await;
     assert_eq!(absent.unwrap_err().data.code, ErrorCode::Invalid);
     let absent = rig.refuse(1, OTHER).await.unwrap_err();

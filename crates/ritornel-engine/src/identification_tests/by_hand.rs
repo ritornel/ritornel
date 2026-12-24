@@ -1156,7 +1156,7 @@ async fn row_is_bounded_whatever_names_say() {
         store_for(&rig, release, heavy);
         refuse(&rig.library, 1 + number, release, &format!("{number:036}")).unwrap();
     }
-    let row = row(&rig, release);
+    let row = listed(&rig).remove(0);
     assert_eq!((row.refusals.len(), row.more_refusals), (10, 2));
     let last = &row.refusals[9].release;
     assert!(last.edition.as_ref().unwrap().value.ends_with("11"));
@@ -1362,8 +1362,168 @@ async fn release_without_files_cannot_be_decided_about() {
     let (mut rig, release) = attached_match().await;
     files(&mut rig, FOLDER, &FIRST, 10, &[]);
     rig.scan();
-    let done = accept(&rig.library, 1, release, "1");
-    assert!(matches!(done, Err(StoreError::Invalid(_))), "{done:?}");
+    assert_eq!(edition_in(&row(&rig, release)), "1");
+    for decide in [accept, refuse, choose] {
+        let done = decide(&rig.library, 1, release, "1");
+        assert!(matches!(done, Err(StoreError::Invalid(_))), "{done:?}");
+    }
+    assert_eq!(rig.one("SELECT count(*) FROM curation_decision"), "0");
+}
+
+/// The files of a release that was joined to another are the other's, and so is
+/// what is decided about them. The one that is no more is listed nowhere.
+#[tokio::test]
+async fn joined_release_is_neither_listed_nor_decided_about() {
+    let mut rig = ripped();
+    files(&mut rig, "b", &SECOND, 30, &[("TALB", "Copper Hours")]);
+    rig.scan();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let mut all = BTreeMap::new();
+    for (release, evidence) in &read.releases {
+        all.insert(*release, decided(evidence, &one()).await);
+    }
+    assert!(rig.library.store_decisions(read.mark, all.into()).unwrap());
+    let open = open(&rig);
+    let (joined, into) = (open["Tin Weather"], open["Copper Hours"]);
+    let shown = seen(&rig.library, joined);
+    let row = |release: Id| {
+        let bytes = release.as_bytes().iter();
+        let hex: String = bytes.map(|byte| format!("{byte:02x}")).collect();
+        format!("(SELECT id FROM entity WHERE public_uuid = x'{hex}')")
+    };
+    crate::invent::testing::tamper(
+        &rig.library,
+        &format!(
+            "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES ({}, 'release', {}, 1);",
+            row(joined),
+            row(into)
+        ),
+    );
+    let listed: Vec<_> = listed(&rig).iter().map(|of| of.release_id).collect();
+    assert_eq!(listed, [into.into()]);
+    assert_eq!(seen(&rig.library, joined), "");
+    assert!(is_stale(&accept_as(&rig.library, 1, (joined, shown), "1")));
+    // What is decided of the other is about the files of both.
+    choose(&rig.library, 1, into, "7").unwrap();
+    assert_eq!(
+        rig.one("SELECT json_array_length(record, '$.items') FROM curation_decision"),
+        "6"
+    );
+}
+
+/// An album that a service knows by no release is attached, listed, accepted
+/// and refused as any other, by its own ID.
+#[tokio::test]
+async fn album_without_a_release_is_the_listeners_to_decide() {
+    let rig = ripped();
+    let release = open(&rig)["Tin Weather"];
+    let found = album_alone(&decided(&only(&rig), &one()).await);
+    let master = Identifier {
+        scheme: "discogs:master".to_owned(),
+        value: "70020002".to_owned(),
+    };
+    let shown = || (release, seen(&rig.library, release));
+    store(&rig, found.clone());
+    assert_eq!(fate(&rig, ""), SETTLED);
+    let listed = row(&rig, release);
+    assert_eq!(listed.outcome, IdentificationOutcome::Attached);
+    let matched = listed.matched.unwrap();
+    assert_eq!(matched.edition, None);
+    assert_eq!(matched.id().unwrap().value, master.value);
+
+    let choice = rig
+        .library
+        .accept_match(request(1), shown(), master.clone(), kept);
+    let choice = id_in(choice).unwrap();
+    let chosen = row(&rig, release);
+    assert_eq!(chosen.outcome, IdentificationOutcome::Chosen);
+    assert_eq!(chosen.matched, Some(matched.clone()));
+    let again = rig
+        .library
+        .accept_match(request(2), shown(), master.clone(), kept);
+    assert!(matches!(again, Err(StoreError::AlreadyChosen)));
+    undo(&rig.library, 2, choice).unwrap();
+
+    store(&rig, found.clone());
+    let refusal = rig
+        .library
+        .refuse_match(request(3), shown(), master.clone(), kept);
+    let refusal = id_in(refusal).unwrap();
+    assert_eq!(only(&rig).refused, [master].into());
+    let refused = row(&rig, release);
+    assert_eq!(refused.outcome, IdentificationOutcome::Pending);
+    assert_eq!(refused.refusals[0].release, matched);
+    // It is not listed again from an answer that came before.
+    store(&rig, found);
+    assert_eq!(row(&rig, release).matched, None);
+    undo(&rig.library, 4, refusal).unwrap();
+    assert_eq!(only(&rig).refused, [].into());
+}
+
+/// The rows of either kind, and a tie, word for word. The ledger's are never
+/// written again.
+#[tokio::test]
+async fn what_is_stored_is_this_json() {
+    let rig = ripped();
+    let release = open(&rig)["Tin Weather"];
+    let two = [
+        pressing("1", "g", 1987, &[&FIRST]),
+        pressing("2", "h", 1991, &[&FIRST]),
+    ];
+    store(&rig, decided(&only(&rig), &known(&two)).await);
+    let told = |edition: &str, album: &str, year: u16| {
+        [
+            format!(r#""edition":{{"scheme":"musicbrainz:release","value":"{edition}"}}"#),
+            format!(r#""album":{{"scheme":"musicbrainz:release-group","value":"{album}"}}"#),
+            format!(r#""title":"Tin Weather","artist":"Moss Arcade","year":{year}"#),
+        ]
+        .join(",")
+    };
+    let shown = r#""trackCount":3"#;
+    let [first, second] = [told("1", "g", 1987), told("2", "h", 1991)];
+    assert_eq!(
+        rig.one("SELECT tied_json FROM release_identification"),
+        format!("[{{{first},{shown}}},{{{second},{shown}}}]")
+    );
+    refuse(&rig.library, 1, release, "2").unwrap();
+    store(&rig, decided(&only(&rig), &one()).await);
+    accept(&rig.library, 2, release, "1").unwrap();
+    let items = rig.one("SELECT json_group_array(id) FROM source_item");
+    let row = rig.one("SELECT id FROM release");
+    for (kind, told) in [("match_refusal", second), ("match_choice", first)] {
+        assert_eq!(
+            rig.one(&format!(
+                "SELECT record FROM curation_decision WHERE kind = '{kind}'"
+            )),
+            format!(r#"{{"items":{items},"releaseId":{row},{told},{shown}}}"#)
+        );
+    }
+}
+
+/// A page has the last ten, and the release's own row the rest, each with the
+/// ID to undo it by.
+#[tokio::test]
+async fn every_refusal_can_be_found_and_undone() {
+    let (rig, release) = attached_match().await;
+    let mut first = None;
+    for number in 0..14 {
+        let value = number.to_string();
+        let one = pressing(&value, &format!("album {number}"), 1987, &[&FIRST]);
+        store_for(&rig, release, decided(&only(&rig), &known(&[one])).await);
+        let refusal = refuse(&rig.library, 1 + number, release, &value).unwrap();
+        first.get_or_insert(refusal);
+    }
+    let paged = listed(&rig).remove(0);
+    assert_eq!((paged.refusals.len(), paged.more_refusals), (10, 4));
+    let alone = row(&rig, release);
+    assert_eq!((alone.refusals.len(), alone.more_refusals), (14, 0));
+    assert_eq!(alone.refusals[4..], paged.refusals);
+    // It is one row all the same, and either shows what a decision rests on.
+    assert_eq!(alone.seen, paged.seen);
+    assert_eq!(alone.refusals[0].decision_id, first.unwrap().into());
+    undo(&rig.library, 20, first.unwrap()).unwrap();
+    assert_eq!(row(&rig, release).refusals.len(), 13);
 }
 
 /// A page ends before it is too heavy to send, whatever its limit.

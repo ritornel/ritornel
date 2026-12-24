@@ -7323,13 +7323,13 @@
               "description": "The album that it is. An `attached`, `suggested` or `chosen` release has one, and no other does. Its `edition` stands for the album: which pressing the files are of is not known."
             },
             "moreDormantChoices": {
-              "description": "How many older ones there are besides the ten listed.",
+              "description": "How many older ones there are besides those listed: the last ten of each row, and more of one that was asked for by its `releaseId`.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
             "moreRefusals": {
-              "description": "How many older ones there are besides the ten listed.",
+              "description": "How many older ones there are, as for `moreDormantChoices`.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -18038,7 +18038,7 @@
           "type": "object"
         },
         "ChooseMode": {
-          "description": "How `identification.choose` takes the edition it names.",
+          "description": "How `identification.choose` takes the album it names.",
           "oneOf": [
             {
               "const": "accept",
@@ -19817,13 +19817,13 @@
               "type": "string",
               "x-ritornel-id-prefix": "command"
             },
-            "edition": {
-              "$ref": "#/$defs/toServer/$defs/NamedEdition",
-              "description": "The edition it is."
-            },
             "mode": {
               "$ref": "#/$defs/toServer/$defs/ChooseMode",
               "description": "Whether that is the one listed, or one to look up."
+            },
+            "named": {
+              "$ref": "#/$defs/toServer/$defs/NamedId",
+              "description": "What it is: for one that is listed, the `edition` there, or the `album` of one that has no edition."
             },
             "releaseId": {
               "description": "The release of the library.",
@@ -19840,7 +19840,7 @@
             "commandId",
             "releaseId",
             "seen",
-            "edition",
+            "named",
             "mode"
           ],
           "type": "object"
@@ -19935,9 +19935,9 @@
               "type": "string",
               "x-ritornel-id-prefix": "command"
             },
-            "edition": {
-              "$ref": "#/$defs/toServer/$defs/NamedEdition",
-              "description": "The edition that the row shows, as `matched` or among `tied`."
+            "named": {
+              "$ref": "#/$defs/toServer/$defs/NamedId",
+              "description": "What it is not, which the row shows as `matched` or among `tied`: its `edition`, or the `album` of one that has none."
             },
             "releaseId": {
               "description": "The release of the library.",
@@ -19954,7 +19954,7 @@
             "commandId",
             "releaseId",
             "seen",
-            "edition"
+            "named"
           ],
           "type": "object"
         },
@@ -21112,9 +21112,9 @@
             }
           ]
         },
-        "NamedEdition": {
+        "NamedId": {
           "additionalProperties": false,
-          "description": "An edition as a call names it. It is an [`ExternalId`] that is sent, so it takes no field that the server does not know.",
+          "description": "An album at a service as a call names it. It is an [`ExternalId`] that is sent, so it takes no field that the server does not know.",
           "properties": {
             "scheme": {
               "description": "The service and the kind of thing, such as `musicbrainz:release`.",

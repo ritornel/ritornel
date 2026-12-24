@@ -11,7 +11,7 @@ use ritornel_client::contract::{
     ChooseMode, DecisionId, ExternalId, Identification, IdentificationChooseParams,
     IdentificationList, IdentificationListParams, IdentificationOutcome,
     IdentificationRefuseParams, IdentificationUndoParams, MatchChosen, MatchRefused, MatchUndone,
-    MatchedRelease, NamedEdition, ReleaseId,
+    MatchedRelease, NamedId, ReleaseId,
 };
 use ritornel_client::{self as client, Client, local};
 use serde::Serialize;
@@ -88,13 +88,13 @@ async fn row(
 
 const NO_RELEASE: Error = Error::Usage("the library has no such release");
 
-/// Decides about an edition that is listed for the release: the one that the
-/// command names, or else the only one.
+/// Decides about the album that the command names, and about no other: the row
+/// is read again here, and may show another by now than the listener saw.
 fn decide<T: Serialize>(
     args: &MatchArgs,
     env: local::Env<'_>,
     out: &mut dyn Write,
-    decide: impl AsyncFnOnce(&mut Client, Identification, NamedEdition) -> Result<T, client::Error>,
+    decide: impl AsyncFnOnce(&mut Client, Identification, NamedId) -> Result<T, client::Error>,
     render: impl FnOnce(ReleaseId, &T) -> String,
 ) -> Result<(), Error> {
     let release_id = release_id(&args.release)?;
@@ -102,42 +102,30 @@ fn decide<T: Serialize>(
         let Some(row) = row(client, release_id).await? else {
             return Ok(Err(NO_RELEASE));
         };
-        match edition_in(&row, args.edition.as_deref()) {
-            Ok(edition) => decide(client, row, edition).await.map(Ok),
+        match listed(&row, &args.id) {
+            Ok(named) => decide(client, row, named).await.map(Ok),
             Err(why) => Ok(Err(why)),
         }
     })??;
     server::print(&args.server, out, &done, |done| render(release_id, done))
 }
 
-/// The edition of a row to decide about.
-fn edition_in(row: &Identification, named: Option<&str>) -> Result<NamedEdition, Error> {
-    let mut shown = row
-        .matched
-        .iter()
-        .chain(&row.tied)
-        .filter_map(MatchedRelease::id);
-    let edition = match named {
-        Some(named) => shown
-            .find(|of| of.value.eq_ignore_ascii_case(named))
-            .ok_or(Error::Usage("that edition is not listed for the release"))?,
-        None => {
-            let only = shown.next().filter(|_| shown.next().is_none());
-            only.ok_or(Error::Usage(
-                "no one album is listed for that release: name the edition to decide about",
-            ))?
-        }
-    };
-    Ok(edition.clone().into())
+/// What a row shows under this ID, as its match or in its tie.
+fn listed(row: &Identification, id: &str) -> Result<NamedId, Error> {
+    let mut shown = row.matched.iter().chain(&row.tied);
+    let named = shown.find_map(|of| of.id().filter(|of| of.value.eq_ignore_ascii_case(id)));
+    let not_listed = "that album is not listed for the release now, so nothing was changed: see \
+                      `ritornelctl identification list`";
+    Ok(named.ok_or(Error::Usage(not_listed))?.clone().into())
 }
 
 fn accept(args: &MatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
-    let accept = async |client: &mut Client, row: Identification, edition| {
+    let accept = async |client: &mut Client, row: Identification, named| {
         let params = IdentificationChooseParams {
             command_id: client::idempotency_key()?.into(),
             release_id: row.release_id,
             seen: row.seen,
-            edition,
+            named,
             mode: ChooseMode::Accept,
         };
         client.call::<IdentificationChoose>(&params).await
@@ -147,12 +135,12 @@ fn accept(args: &MatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<
 }
 
 fn refuse(args: &MatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
-    let refuse = async |client: &mut Client, row: Identification, edition| {
+    let refuse = async |client: &mut Client, row: Identification, named| {
         let params = IdentificationRefuseParams {
             command_id: client::idempotency_key()?.into(),
             release_id: row.release_id,
             seen: row.seen,
-            edition,
+            named,
         };
         client.call::<IdentificationRefuse>(&params).await
     };
@@ -170,7 +158,7 @@ fn replace(args: &ReplaceMatchArgs, env: local::Env<'_>, out: &mut dyn Write) ->
             command_id: client::idempotency_key()?.into(),
             release_id,
             seen: row.seen,
-            edition: NamedEdition {
+            named: NamedId {
                 scheme: "musicbrainz:release".to_owned(),
                 value: args.edition.clone(),
             },
@@ -345,7 +333,10 @@ fn line(of: &Identification) -> String {
         (of.more_refusals, "refusals"),
     ];
     for (more, what) in more.into_iter().filter(|(more, _)| *more > 0) {
-        text.push_str(&format!("    and {more} older {what}\n"));
+        text.push_str(&format!(
+            "    and {more} older {what}: see --release {}\n",
+            of.release_id
+        ));
     }
     text
 }
@@ -452,8 +443,8 @@ mod tests {
         };
         let shown = format!(
             "{}  chosen  Tin Weather by Moss Arcade, 1991, 3 tracks\n    match: \"Tin Weather\" by \
-             Moss \
-             Arcade (musicbrainz:release c1), 1987, JP, CD + DVD, 3 tracks, https://tin.example/c1\n    chosen by hand: {}\n",
+             Moss Arcade (musicbrainz:release c1), 1987, JP, CD + DVD, 3 tracks, \
+             https://tin.example/c1\n    chosen by hand: {}\n",
             release(1),
             decision(7)
         );
@@ -473,11 +464,12 @@ mod tests {
              dormant choice (files changed): Tin Weather, {}\n    \
              dormant choice (files changed): Tin Weather, {}\n    refused: Tin Weather, {}\n    \
              and 2 older \
-             refusals\n",
+             refusals: see --release {}\n",
             release(1),
             decision(7),
             decision(8),
-            decision(9)
+            decision(9),
+            release(1)
         );
         assert_eq!(line(&waiting), shown);
     }
@@ -536,25 +528,40 @@ mod tests {
         assert_eq!(why("moon_phase"), "moon_phase");
     }
 
-    /// Only what the row shows can be decided about, so that what is sent with
-    /// it is of the same row.
+    /// What the listener saw is what they decide about: a row that shows
+    /// another album by now has nothing of that ID.
     #[test]
-    fn edition_is_one_that_the_row_shows() {
-        let matched = Identification {
+    fn only_what_the_row_shows_can_be_named() {
+        let id = |row, named| listed(row, named).map(|of| of.value);
+        let row = Identification {
             matched: Some(there("c1")),
             ..decided(IdentificationOutcome::Attached)
         };
-        let edition = |row, named| edition_in(row, named).map(|of| of.value);
-        assert_eq!(edition(&matched, None).unwrap(), "c1");
-        assert_eq!(edition(&matched, Some("C1")).unwrap(), "c1");
-        edition(&matched, Some("c2")).unwrap_err();
+        assert_eq!(id(&row, "C1").unwrap(), "c1");
+        let refused = id(&row, "c2").unwrap_err().to_string();
+        assert!(
+            refused.contains("not listed for the release now"),
+            "{refused}"
+        );
         let tie = Identification {
             tied: vec![there("c1"), there("c2")],
             ..decided(IdentificationOutcome::Tie)
         };
-        edition(&tie, None).unwrap_err();
-        assert_eq!(edition(&tie, Some("c2")).unwrap(), "c2");
-        edition(&decided(IdentificationOutcome::Nothing), None).unwrap_err();
+        assert_eq!(id(&tie, "c2").unwrap(), "c2");
+        let none = decided(IdentificationOutcome::Nothing);
+        id(&none, "c1").unwrap_err();
+        // An album without a release goes by its own ID.
+        let mut album = there("c1");
+        album.edition = None;
+        album.album = Some(ExternalId {
+            scheme: "discogs:master".to_owned(),
+            value: "70020002".to_owned(),
+        });
+        let alone = Identification {
+            matched: Some(album),
+            ..decided(IdentificationOutcome::Attached)
+        };
+        assert_eq!(id(&alone, "70020002").unwrap(), "70020002");
     }
 
     #[test]
@@ -588,7 +595,8 @@ mod tests {
         let (one, two) = (release(1), release(2));
         let there = |id| {
             format!(
-                "\"Tin Weather\" by Moss Arcade (musicbrainz:release {id}), 1987, JP, CD + DVD, 3 tracks, https://tin.example/{id}"
+                "\"Tin Weather\" by Moss Arcade (musicbrainz:release {id}), 1987, JP, CD + \
+                 DVD, 3 tracks, https://tin.example/{id}"
             )
         };
         let expected = format!(

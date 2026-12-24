@@ -104,13 +104,13 @@
 # the engine that hand the roles over, and one each for the words of Discogs
 # and MusicBrainz.
 # Which Discogs roles are no music, and the editors of books, add 29.
-# Deciding a match by hand adds 1,504: the decisions, what they apply to and how
-# they are listed in the catalogue (735), the three calls in the server (219),
-# their commands (246) and types (146), what a release is told by and a tie's
-# releases in the domain (76), what a refusal keeps the steps from finding in
-# the engine (64), the album of a release from its services (6), the word and the
-# errors for it in the store (6), and passing over it in the desktop (6).
-max_shipped_loc = 237305
+# Deciding a match by hand adds 1,519: the decisions, what they apply to and how
+# they are listed in the catalogue (801), the three calls in the server (222),
+# their commands (231) and types (135), a tie and the refused in the domain (53),
+# what a refusal keeps the steps from finding in the engine (59), the album of a
+# release from its services (6), the word and the errors for it in the store (6),
+# and passing over it in the desktop (6).
+max_shipped_loc = 237375
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -221,8 +221,8 @@ shipped = true
 # Naming the releases that a job could not look up adds 3.
 # Showing the decisions about albums, and whether they are looked up, adds 151.
 # Saying what the switch for disc lookups is about adds 4.
-# Deciding which album a release is adds 246.
-max_loc = 9187
+# Deciding which album a release is adds 231.
+max_loc = 9178
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -284,15 +284,14 @@ shipped = true
 # What is shown of a match adds 36.
 # Arranging merged credits for a page adds 794: reading how each source words its
 # roles, the vote on them, and the headings, order and tracks.
-# Telling releases apart in a few words, a tie's among them, a refused release,
-# and the limits for one that a listener names, add 76.
+# What a tie names, and a release that was refused, add 53.
 max_loc = 13500
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
-# Deciding a match by hand brings it to 15,595.
-max_loc = 15698
+# Deciding a match by hand brings it to 15,676.
+max_loc = 15777
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

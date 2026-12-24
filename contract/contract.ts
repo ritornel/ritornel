@@ -1449,7 +1449,7 @@ export type Choice = {
 };
 
 /**
- * How `identification.choose` takes the edition it names.
+ * How `identification.choose` takes the album it names.
  */
 export type ChooseMode = "accept" | "look_up";
 
@@ -5891,7 +5891,8 @@ export type Identification = {
    */
   dormantChoices: Array<MatchDecision>,
   /**
-   * How many older ones there are besides the ten listed.
+   * How many older ones there are besides those listed: the last ten of each
+   * row, and more of one that was asked for by its `releaseId`.
    */
   moreDormantChoices: number,
   /**
@@ -5900,7 +5901,7 @@ export type Identification = {
    */
   refusals: Array<MatchDecision>,
   /**
-   * How many older ones there are besides the ten listed.
+   * How many older ones there are, as for `moreDormantChoices`.
    */
   moreRefusals: number,
 };
@@ -5923,9 +5924,10 @@ export type IdentificationChooseParams = {
    */
   seen: string,
   /**
-   * The edition it is.
+   * What it is: for one that is listed, the `edition` there, or the `album`
+   * of one that has no edition.
    */
-  edition: NamedEdition,
+  named: NamedId,
   /**
    * Whether that is the one listed, or one to look up.
    */
@@ -6008,9 +6010,10 @@ export type IdentificationRefuseParams = {
    */
   seen: string,
   /**
-   * The edition that the row shows, as `matched` or among `tied`.
+   * What it is not, which the row shows as `matched` or among `tied`: its
+   * `edition`, or the `album` of one that has none.
    */
-  edition: NamedEdition,
+  named: NamedId,
 };
 
 /**
@@ -8874,10 +8877,10 @@ export type Mp3 = { "type": "v0" } | { "type": "v2" } | { "type": "cbr",
 };
 
 /**
- * An edition as a call names it. It is an [`ExternalId`] that is sent, so it
- * takes no field that the server does not know.
+ * An album at a service as a call names it. It is an [`ExternalId`] that is
+ * sent, so it takes no field that the server does not know.
  */
-export type NamedEdition = {
+export type NamedId = {
   /**
    * The service and the kind of thing, such as `musicbrainz:release`.
    */
