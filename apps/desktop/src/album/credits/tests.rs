@@ -966,3 +966,38 @@ fn silent_hub_is_said_as_elsewhere(cx: &mut TestAppContext) {
     assert_eq!(open.trouble().as_deref(), Some("The hub doesn’t answer."));
     assert!(open.drawn("credits-trouble") && open.drawn("not-this-album"));
 }
+
+/// A track is gone from the album, and what the credits are of has not been
+/// read again.
+#[gpui::test]
+fn credits_of_other_tracks_are_held_back(cx: &mut TestAppContext) {
+    let mut first = section("performers", false, 1);
+    first["entries"][0]["tracks"] = json!([{"first": 2, "last": 3}]);
+    first["entries"][0]["roles"][0]["tracks"] = json!([{"first": 2, "last": 3}]);
+    let mut answer = credited(vec![first], vec![provider("Discogs", "fetched")]);
+    answer["moreEntries"] = json!(3);
+    let mut open = Open::new(answer.clone(), cx);
+    assert!(open.drawn("credit-performers 1") && !open.drawn("credits-state"));
+
+    let mut fewer = page_of(release(), 6);
+    let rows = fewer["tracks"].as_array().map(|rows| rows[..3].to_vec());
+    fewer["tracks"] = json!(rows);
+    open.plan("albums.get", Ok(fewer));
+    open.plan("history.album", Ok(history_json(6, 1)));
+    open.plan("albums.credits", refused(ErrorCode::Unavailable, "busy"));
+    open.event(6, vec![LibraryChange::Membership]);
+    open.finished();
+    assert!(!open.drawn("credits-Performers") && !open.drawn("credits-left-out"));
+    assert!(open.drawn("not-this-album") && open.drawn("from-discogs"));
+    let state = |page: &Album| page.credits.shown.as_ref().and_then(|of| of.state.clone());
+    let state = open.page.read_with(open.cx, |page, _| state(page));
+    assert_eq!(state.as_deref(), Some("Looking up credits…"));
+
+    answer["trackIds"] = json!((0..3).map(track_id).collect::<Vec<_>>());
+    answer["sections"][0]["entries"][0]["tracks"] = json!([{"first": 2, "last": 2}]);
+    answer["sections"][0]["entries"][0]["roles"][0]["tracks"] = json!([{"first": 2, "last": 2}]);
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.finished();
+    assert!(open.drawn("credit-performers 1") && !open.drawn("credits-state"));
+}

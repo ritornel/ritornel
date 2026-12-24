@@ -155,22 +155,34 @@ impl Entry {
 
 impl Shown {
     fn of(answer: &AlbumCredits, tracks: &[ritornel_contract::TrackRow]) -> Self {
-        let printed = Printed::of(&answer.track_ids, tracks);
-        let section = |of: &ritornel_contract::CreditSection| {
+        let section = |of: &ritornel_contract::CreditSection, printed: &Printed| {
             Some(Section {
                 heading: words::heading(&of.heading)?,
                 later: of.secondary,
-                entries: of.entries.iter().map(|e| Entry::of(e, &printed)).collect(),
+                entries: of.entries.iter().map(|e| Entry::of(e, printed)).collect(),
             })
         };
+        // Who is on which tracks is no use for other tracks than the page has.
+        // An answer without sections names none.
+        let printed = Printed::of(&answer.track_ids, tracks);
+        let is_stale = printed.is_none() && !answer.sections.is_empty();
+        let sections = answer
+            .sections
+            .iter()
+            .zip(std::iter::repeat(printed.as_ref()));
+        let looking = is_stale.then(|| words::LOOKING.to_owned());
         let fetched = || {
             let all = answer.providers.iter();
             all.filter(|of| of.state == CreditState::Fetched)
         };
         Self {
-            sections: answer.sections.iter().filter_map(section).collect(),
-            left_out: words::left_out(answer.more_entries).map(Into::into),
-            state: words::states(&answer.providers).map(Into::into),
+            sections: sections
+                .filter_map(|(of, printed)| section(of, printed?))
+                .collect(),
+            left_out: words::left_out(answer.more_entries)
+                .filter(|_| !is_stale)
+                .map(Into::into),
+            state: words::states(&answer.providers).or(looking).map(Into::into),
             sources: fetched()
                 .map(|of| Source {
                     name: of.name.clone().into(),
