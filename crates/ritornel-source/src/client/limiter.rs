@@ -747,6 +747,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn redirect_gives_a_listener_no_more_time() {
+        let service = Service::start();
+        let there = path(FERN, 1);
+        let moved = [("Location", there.as_str())];
+        service.fake.reply(path(MOSS, 1), 301, &moved, "");
+        service.refuse(MOSS, 503, &[("Retry-After", "15")]);
+        service.refuse(FERN, 503, &[("Retry-After", "10")]);
+        let asking = service.ask(MOSS, Interactive);
+        service.sees(1, MOSS, 1).await;
+        service.starts(2, MOSS, 1, secs(15)).await;
+        service.starts(3, FERN, 1, secs(16)).await;
+        // It could start again after 26, within 20 of the redirect only.
+        ended(asking).await.unwrap_err();
+        assert_eq!(service.began.elapsed(), secs(16));
+        assert_eq!(service.fake.seen().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn refused_later_page_keeps_the_ones_before_it() {
         let service = Service::start();
         service.reply(FERN, 1, 200, MORE);

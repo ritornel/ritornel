@@ -1213,35 +1213,33 @@ async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
     }
 }
 
+/// The release that the files of `write_tagged` are, by this ID.
+fn fitting_release(id: &str) -> Value {
+    let artist = json!([{"name": "Fern Depot",
+        "artist": {"id": release_id(9), "name": "Fern Depot"}}]);
+    let track = |number: u32| {
+        json!({"title": "A Song", "length": (70 + 5 * number) * 1_000 / 75,
+            "recording": {"id": release_id(10 + number), "relations": []}})
+    };
+    json!({
+        "id": id, "title": "Album 1", "disambiguation": "", "artist-credit": artist,
+        "relations": [],
+        "release-group": {"title": "Album 1", "secondary-types": [], "artist-credit": artist,
+            "relations": []},
+        "media": [{"track-count": 3, "tracks": [track(1), track(2), track(3)]}],
+    })
+}
+
 /// MusicBrainz has merged the release that the files name into another, and
-/// sends whoever asks for it there.
+/// sends whoever asks for it there, with the query they came with.
 #[tokio::test]
 async fn album_tagged_with_a_merged_release_is_the_one_it_became() {
     let mut rig = Rig::with(ATTACH, |music| {
         write_tagged(music, "Album 1", &release_id(1))
     });
-    let there = format!("/ws/2/release/{}?fmt=json", release_id(2));
-    let moved = [("Location", there.as_str())];
-    rig.fake.reply_page_with(&release_id(1), 0, 301, &moved, "");
-    let named = |id: u32, name: &str| json!({"id": release_id(id), "name": name});
-    let artist = json!([{"name": "Fern Depot", "artist": named(9, "Fern Depot")}]);
-    // As long as the files that `write_tagged` writes.
-    let tracks: Vec<Value> = (1..=3)
-        .map(|number| {
-            let recording = json!({"id": release_id(10 + number), "title": "A Song",
-                "relations": []});
-            json!({"title": "A Song", "length": (70 + 5 * number) * 1_000 / 75,
-                "recording": recording})
-        })
-        .collect();
-    let release = json!({
-        "id": release_id(2), "title": "Album 1", "disambiguation": "",
-        "artist-credit": artist, "relations": [],
-        "release-group": {"id": release_id(3), "title": "Album 1", "secondary-types": [],
-            "artist-credit": artist, "relations": []},
-        "media": [{"track-count": 3, "tracks": tracks}],
-    });
-    rig.fake.reply(&release_id(2), 200, &release.to_string());
+    rig.fake.merge(&release_id(1), &release_id(2));
+    let became = release_id(2);
+    rig.fake.release(&became, &fitting_release(&became));
     rig.start();
     rig.ended(1).await;
     let decided = rig.only();
@@ -1252,6 +1250,27 @@ async fn album_tagged_with_a_merged_release_is_the_one_it_became() {
     rig.restart(false).await;
     rig.rescan().await;
     assert_eq!(edition(&rig.only()), release_id(2));
+    rig.stop().await;
+}
+
+/// The redirect is followed as it is given, so what comes back is not all
+/// that was asked for, and cannot be read.
+#[tokio::test]
+async fn merged_release_is_a_failure_when_its_redirect_drops_the_query() {
+    let mut rig = Rig::with(ATTACH, |music| {
+        write_tagged(music, "Album 1", &release_id(1))
+    });
+    let there = format!("/ws/2/release/{}", release_id(2));
+    let moved = [("Location", there.as_str())];
+    rig.fake.reply_page_with(&release_id(1), 0, 301, &moved, "");
+    let became = release_id(2);
+    rig.fake.release(&became, &fitting_release(&became));
+    rig.start();
+    let jobs = rig.ended(1).await;
+    assert_eq!((jobs[0].done, jobs[0].failed), (1, 1));
+    assert!(rig.stored().is_empty());
+    let last = rig.fake.seen().pop().unwrap();
+    assert_eq!(last.path, there);
     rig.stop().await;
 }
 

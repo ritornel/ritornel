@@ -98,8 +98,8 @@
 # (36).
 # Asking a MusicBrainz server that the settings name, at a pace of its own, adds
 # 144: 98 in MusicBrainz's crate, which holds the rules for its address and pace,
-# and 46 in the server. Following a redirect within a service adds 19.
-max_shipped_loc = 235015
+# and 46 in the server. Following a redirect within a service adds 20.
+max_shipped_loc = 235016
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -345,8 +345,8 @@ shipped = true
 # Resting after a refusal and sending the request again add 175 (648 -> 823).
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
 # The question by a table of contents adds 15. Following a redirect within a
-# service adds 19.
-max_loc = 910
+# service adds 20.
+max_loc = 912
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

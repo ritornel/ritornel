@@ -363,9 +363,10 @@ impl Lookup<'_> {
     /// for more than five minutes. The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
     /// reply in time) is sent twice, after a rest of the same kind. A redirect
-    /// within the service is followed, twice at most, by a request like any
-    /// other. Anything else is a failure at once. A listener's request never starts later
-    /// than 20 seconds after it was asked for, whatever it waited for.
+    /// within the service is followed, twice at most, by a request with as many
+    /// attempts of its own, so up to 15 are sent for one lookup. Anything else
+    /// is a failure at once. A listener's last request never starts later than
+    /// 20 seconds after the first was asked for, whatever it waited for.
     pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
         let Self { client, place } = self;
         let mut stopped = client.stopped.subscribe();
@@ -397,7 +398,9 @@ fn on_loopback(url: &Url) -> bool {
 fn moved(from: &Url, headers: &HeaderMap) -> Option<Url> {
     let to = from.join(headers.get(LOCATION)?.to_str().ok()?).ok()?;
     let plain = to.username().is_empty() && to.password().is_none();
-    (plain && to.origin() == from.origin()).then_some(to)
+    // An origin alone would not do: a `blob:` address has that of the one in it.
+    let same = to.scheme() == from.scheme() && to.origin() == from.origin();
+    (plain && same).then_some(to)
 }
 
 /// How long a reply asks for the service to be left alone, if it says: in
@@ -627,6 +630,7 @@ mod tests {
             "https://mirror.example.other.example/",
             "https://name@mirror.example/ws/2/release/2",
             "data:application/json,1",
+            "blob:https://mirror.example/key",
             "https://",
         ] {
             assert_eq!(leads(from, to), None, "{to}");
@@ -700,6 +704,14 @@ mod tests {
         }
     }
 
+    /// `scripts/check-shipped-server.py` finds a server that has the guard by
+    /// this marker alone. Whatever else the message says, it has to stay, or a
+    /// server that asks nobody could ship.
+    #[test]
+    fn refusal_by_a_test_build_has_the_marker_that_no_shipped_server_may() {
+        assert!(REFUSED_BY_TESTS.contains("RITORNEL_TEST_"));
+    }
+
     #[tokio::test]
     async fn test_build_sends_nothing_beyond_loopback() {
         for (base, path) in [
@@ -709,6 +721,12 @@ mod tests {
             ("http://localhost", "discid/x"),
             ("http://localhost.", "discid/x"),
             ("http://127.0.0.1.example/", "discid/x"),
+            // Names that are kept for tests and for home networks.
+            ("http://test.invalid/", "discid/x"),
+            ("http://loopback.test/", "discid/x"),
+            ("http://mirror.local/", "discid/x"),
+            ("http://mirror.internal/", "discid/x"),
+            ("http://mirror.home.arpa/", "discid/x"),
             ("https://127.0.0.1:9/", "discid/x"),
         ] {
             let client = Client::new(&TIN_WEATHER, base, None).unwrap();
