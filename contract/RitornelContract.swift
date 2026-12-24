@@ -317,7 +317,10 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historySpan = "history.span"
     case historyStream = "history.stream"
     case historyTimeZones = "history.timeZones"
+    case identificationChoose = "identification.choose"
     case identificationList = "identification.list"
+    case identificationRefuse = "identification.refuse"
+    case identificationUndo = "identification.undo"
     case imagesFolders = "images.folders"
     case imagesImport = "images.import"
     case importsGet = "imports.get"
@@ -492,7 +495,10 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historySpan: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .identificationChoose: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .identificationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
+    .identificationRefuse: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
+    .identificationUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -854,6 +860,11 @@ public struct Choice: Codable, Hashable, Sendable {
         self.mbReleaseId = mbReleaseId
         self.proposalId = proposalId
     }
+}
+
+public enum ChooseMode: String, Codable, Hashable, Sendable {
+    case accept = "accept"
+    case lookUp = "look_up"
 }
 
 public enum ClientKind: RawRepresentable, Codable, Hashable, Sendable {
@@ -1606,6 +1617,21 @@ public enum HistorySubject: Codable, Hashable, Sendable {
     }
 }
 
+public struct IdentificationChooseParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var edition: NamedEdition
+    public var mode: ChooseMode
+    public var releaseId: RitornelID<IDKinds.release>
+    public var seen: String
+    public init(commandId: RitornelID<IDKinds.command>, edition: NamedEdition, mode: ChooseMode, releaseId: RitornelID<IDKinds.release>, seen: String) {
+        self.commandId = commandId
+        self.edition = edition
+        self.mode = mode
+        self.releaseId = releaseId
+        self.seen = seen
+    }
+}
+
 public struct IdentificationListParams: Codable, Hashable, Sendable {
     public var beforeReleaseId: RitornelID<IDKinds.release>?
     public var limit: Int64?
@@ -1624,6 +1650,8 @@ public enum IdentificationOutcome: RawRepresentable, Codable, Hashable, Sendable
     case suggested
     case tie
     case nothing
+    case chosen
+    case pending
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -1631,6 +1659,8 @@ public enum IdentificationOutcome: RawRepresentable, Codable, Hashable, Sendable
         case "suggested": self = .suggested
         case "tie": self = .tie
         case "nothing": self = .nothing
+        case "chosen": self = .chosen
+        case "pending": self = .pending
         default: self = .unrecognized(rawValue)
         }
     }
@@ -1640,8 +1670,32 @@ public enum IdentificationOutcome: RawRepresentable, Codable, Hashable, Sendable
         case .suggested: return "suggested"
         case .tie: return "tie"
         case .nothing: return "nothing"
+        case .chosen: return "chosen"
+        case .pending: return "pending"
         case let .unrecognized(s): return s
         }
+    }
+}
+
+public struct IdentificationRefuseParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var edition: NamedEdition
+    public var releaseId: RitornelID<IDKinds.release>
+    public var seen: String
+    public init(commandId: RitornelID<IDKinds.command>, edition: NamedEdition, releaseId: RitornelID<IDKinds.release>, seen: String) {
+        self.commandId = commandId
+        self.edition = edition
+        self.releaseId = releaseId
+        self.seen = seen
+    }
+}
+
+public struct IdentificationUndoParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var decisionId: RitornelID<IDKinds.decision>
+    public init(commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>) {
+        self.commandId = commandId
+        self.decisionId = decisionId
     }
 }
 
@@ -2251,6 +2305,15 @@ public enum Mp3: Codable, Hashable, Sendable {
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("cbr", forKey: .tag)
         }
+    }
+}
+
+public struct NamedEdition: Codable, Hashable, Sendable {
+    public var scheme: String
+    public var value: String
+    public init(scheme: String, value: String) {
+        self.scheme = scheme
+        self.value = value
     }
 }
 
@@ -5764,6 +5827,7 @@ public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
     case noTimeZones
     case scanRunning
     case lookupsOff
+    case alreadyChosen
     case noDiscs
     case noDevices
     case busy
@@ -5832,6 +5896,7 @@ public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
         case "no_time_zones": self = .noTimeZones
         case "scan_running": self = .scanRunning
         case "lookups_off": self = .lookupsOff
+        case "already_chosen": self = .alreadyChosen
         case "no_discs": self = .noDiscs
         case "no_devices": self = .noDevices
         case "busy": self = .busy
@@ -5902,6 +5967,7 @@ public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
         case .noTimeZones: return "no_time_zones"
         case .scanRunning: return "scan_running"
         case .lookupsOff: return "lookups_off"
+        case .alreadyChosen: return "already_chosen"
         case .noDiscs: return "no_discs"
         case .noDevices: return "no_devices"
         case .busy: return "busy"
@@ -6793,19 +6859,35 @@ public struct HubStatus: Codable, Hashable, Sendable {
 }
 
 public struct Identification: Codable, Hashable, Sendable {
+    public var choiceDecisionId: RitornelID<IDKinds.decision>?
     public var decidedAtMs: Int64
+    public var dormantChoices: [MatchDecision]
     public var matched: MatchedRelease?
+    public var moreDormantChoices: Int64
+    public var moreRefusals: Int64
     public var outcome: IdentificationOutcome
     public var reason: String?
+    public var refusals: [MatchDecision]
+    public var release: LibraryRelease?
     public var releaseId: RitornelID<IDKinds.release>
+    public var seen: String
     public var step: String?
-    public init(decidedAtMs: Int64, matched: MatchedRelease? = nil, outcome: IdentificationOutcome, reason: String? = nil, releaseId: RitornelID<IDKinds.release>, step: String? = nil) {
+    public var tied: [MatchedRelease]
+    public init(choiceDecisionId: RitornelID<IDKinds.decision>? = nil, decidedAtMs: Int64, dormantChoices: [MatchDecision], matched: MatchedRelease? = nil, moreDormantChoices: Int64, moreRefusals: Int64, outcome: IdentificationOutcome, reason: String? = nil, refusals: [MatchDecision], release: LibraryRelease? = nil, releaseId: RitornelID<IDKinds.release>, seen: String, step: String? = nil, tied: [MatchedRelease]) {
+        self.choiceDecisionId = choiceDecisionId
         self.decidedAtMs = decidedAtMs
+        self.dormantChoices = dormantChoices
         self.matched = matched
+        self.moreDormantChoices = moreDormantChoices
+        self.moreRefusals = moreRefusals
         self.outcome = outcome
         self.reason = reason
+        self.refusals = refusals
+        self.release = release
         self.releaseId = releaseId
+        self.seen = seen
         self.step = step
+        self.tied = tied
     }
 }
 
@@ -7366,6 +7448,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
     case metadata
     case stats
     case ratings
+    case identification
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -7373,6 +7456,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case "metadata": self = .metadata
         case "stats": self = .stats
         case "ratings": self = .ratings
+        case "identification": self = .identification
         default: self = .unrecognized(rawValue)
         }
     }
@@ -7382,6 +7466,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case .metadata: return "metadata"
         case .stats: return "stats"
         case .ratings: return "ratings"
+        case .identification: return "identification"
         case let .unrecognized(s): return s
         }
     }
@@ -7412,6 +7497,23 @@ public struct LibraryEvent: Codable, Hashable, Sendable {
         self.catalogRevision = catalogRevision
         self.changed = changed
         self.libraryRevision = libraryRevision
+    }
+}
+
+public struct LibraryRelease: Codable, Hashable, Sendable {
+    public var artist: String?
+    public var imageId: RitornelID<IDKinds.image>?
+    public var missingTrackCount: Int64
+    public var title: String?
+    public var trackCount: Int64
+    public var year: Int64?
+    public init(artist: String? = nil, imageId: RitornelID<IDKinds.image>? = nil, missingTrackCount: Int64, title: String? = nil, trackCount: Int64, year: Int64? = nil) {
+        self.artist = artist
+        self.imageId = imageId
+        self.missingTrackCount = missingTrackCount
+        self.title = title
+        self.trackCount = trackCount
+        self.year = year
     }
 }
 
@@ -7694,6 +7796,76 @@ public enum LookupOutcome: String, Codable, Hashable, Sendable {
     case notFound = "not_found"
     case kept = "kept"
     case failed = "failed"
+}
+
+public struct MatchChosen: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var decisionId: RitornelID<IDKinds.decision>
+    public var libraryRevision: Int64?
+    public var misfit: String?
+    public var projected: Bool?
+    public var release: MatchedRelease
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>, libraryRevision: Int64? = nil, misfit: String? = nil, projected: Bool? = nil, release: MatchedRelease, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.decisionId = decisionId
+        self.libraryRevision = libraryRevision
+        self.misfit = misfit
+        self.projected = projected
+        self.release = release
+        self.status = status
+    }
+}
+
+public struct MatchDecision: Codable, Hashable, Sendable {
+    public var decisionId: RitornelID<IDKinds.decision>
+    public var release: MatchedRelease
+    public init(decisionId: RitornelID<IDKinds.decision>, release: MatchedRelease) {
+        self.decisionId = decisionId
+        self.release = release
+    }
+}
+
+public struct MatchRefused: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var decisionId: RitornelID<IDKinds.decision>
+    public var libraryRevision: Int64?
+    public var projected: Bool?
+    public var release: MatchedRelease
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>, libraryRevision: Int64? = nil, projected: Bool? = nil, release: MatchedRelease, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.decisionId = decisionId
+        self.libraryRevision = libraryRevision
+        self.projected = projected
+        self.release = release
+        self.status = status
+    }
+}
+
+public struct MatchUndone: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var decisionId: RitornelID<IDKinds.decision>
+    public var libraryRevision: Int64?
+    public var projected: Bool?
+    public var status: ReceiptStatus
+    public var title: String
+    public var undoesDecisionId: RitornelID<IDKinds.decision>
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>, libraryRevision: Int64? = nil, projected: Bool? = nil, status: ReceiptStatus, title: String, undoesDecisionId: RitornelID<IDKinds.decision>) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.decisionId = decisionId
+        self.libraryRevision = libraryRevision
+        self.projected = projected
+        self.status = status
+        self.title = title
+        self.undoesDecisionId = undoesDecisionId
+    }
 }
 
 public struct MatchedRelease: Codable, Hashable, Sendable {

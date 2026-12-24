@@ -19,7 +19,7 @@ use crate::{ARTIST, MASTER, RELEASE, roles};
 
 /// The version of both readers here. It goes up when either would read the
 /// same reply differently.
-pub(crate) const READER_VERSION: u32 = 5;
+pub(crate) const READER_VERSION: u32 = 6;
 
 /// The artists that stand for nobody in particular.
 const PLACEHOLDERS: [u64; 4] = [
@@ -171,6 +171,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     let master = release.master_id.filter(|id| *id != 0);
     Ok(ReleaseCredits {
         edition: ExternalId::new(RELEASE, release.id.to_string()),
+        album: master.map(|id| ExternalId::new(MASTER, id.to_string())),
         title: release.title,
         // The reply has neither: the album's title is its master's, and what
         // Discogs says of a version is in the title.
@@ -464,7 +465,9 @@ mod tests {
             year: Some(1987),
         };
         assert_eq!(read.pressing, pressing);
-        assert_eq!(read.links, [ExternalId::new("discogs:master", "70020002")]);
+        let master = ExternalId::new("discogs:master", "70020002");
+        assert_eq!(read.album.as_ref(), Some(&master));
+        assert_eq!(read.links, [master]);
     }
 
     /// As the service sends it to a request with a token.
@@ -541,7 +544,7 @@ mod tests {
         }
         for no_master in [json!(0), Value::Null] {
             bare["master_id"] = no_master;
-            assert_eq!(read(&bare).links, []);
+            assert_eq!((read(&bare).links, read(&bare).album), (vec![], None));
         }
         for field in ["year", "country", "master_id"] {
             bare.as_object_mut().unwrap().remove(field);

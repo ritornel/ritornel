@@ -506,9 +506,9 @@ mod tests {
     }
 
     #[test]
-    fn shipped_policy_suggests_what_the_files_name() {
+    fn shipped_policy_attaches_what_the_files_name() {
         let step = step("");
-        assert_eq!(step.outcome, Outcome::Ask);
+        assert_eq!(step.outcome, Outcome::Attach);
         assert_eq!(step.schemes, ["musicbrainz:release"]);
         assert_eq!(step.max_identifiers, 4);
         let Thresholds {
@@ -527,7 +527,7 @@ mod tests {
         assert_eq!(names(""), ["file_identifier", "disc_id", "toc"]);
         let shipped = shipped();
         let outcomes: Vec<_> = shipped.steps().map(Step::outcome).collect();
-        assert_eq!(outcomes, [Outcome::Ask; 3]);
+        assert_eq!(outcomes, [Outcome::Attach, Outcome::Attach, Outcome::Ask]);
         let least: Vec<_> = shipped.steps().map(Step::min_files).collect();
         assert_eq!(least, [1, 3, 3]);
         let last = shipped.steps().last();
@@ -569,10 +569,11 @@ mod tests {
         let turned = r#"
             order = ["toc", "disc_id", "file_identifier"]
             toc.outcome = "attach"
+            disc_id.outcome = "ask"
             "#;
         let turned = effective(turned).unwrap();
         let outcomes: Vec<_> = turned.steps().map(Step::outcome).collect();
-        assert_eq!(outcomes, [Outcome::Attach, Outcome::Ask, Outcome::Ask]);
+        assert_eq!(outcomes, [Outcome::Attach, Outcome::Ask, Outcome::Attach]);
         for wrong in [
             "\"toc\"",
             "[]",
@@ -594,7 +595,7 @@ mod tests {
             fit.titles = 1
 
             [file_identifier]
-            outcome = "attach"
+            outcome = "ask"
             schemes = ["discogs:release"]
             "#,
         );
@@ -603,7 +604,7 @@ mod tests {
         let StepSettings::FileIdentifier(step) = &mut expected.0.steps[0] else {
             panic!("the first step is another");
         };
-        step.outcome = Outcome::Attach;
+        step.outcome = Outcome::Ask;
         step.schemes = vec!["discogs:release".to_owned()];
         assert_eq!(changed, Ok(expected));
     }
@@ -703,11 +704,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 5", "version = 0", "counts from 1"),
-            ("version = 5", "", "missing field `version`"),
+            ("version = 6", "version = 0", "counts from 1"),
+            ("version = 6", "", "missing field `version`"),
             (
-                "version = 5",
-                "version = 5\nname = \"x\"",
+                "version = 6",
+                "version = 6\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -752,7 +753,7 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("5", 40));
+        assert_eq!((version, digest.len()), ("6", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
@@ -765,7 +766,7 @@ mod tests {
         let mut seen = HashSet::from([shipped.clone()]);
         for (setting, value) in [
             ("on", "false"),
-            ("outcome", "\"attach\""),
+            ("outcome", "\"ask\""),
             ("schemes", "[\"discogs:release\", \"musicbrainz:release\"]"),
             ("schemes", "[\"discogs:release\"]"),
             ("max_identifiers", "5"),
@@ -788,8 +789,9 @@ mod tests {
             let changed = recorded(&format!("{of}{setting} = {value}"));
             assert!(seen.insert(changed), "{setting} = {value}");
         }
-        for change in ["on = false", "outcome = \"attach\"", "min_files = 4"] {
-            for step in ["disc_id", "toc"] {
+        for (step, outcome) in [("disc_id", "ask"), ("toc", "attach")] {
+            let outcome = format!("outcome = \"{outcome}\"");
+            for change in ["on = false", &outcome, "min_files = 4"] {
                 let changed = recorded(&format!("[{step}]\n{change}"));
                 assert!(seen.insert(changed), "{step}: {change}");
             }
@@ -797,9 +799,9 @@ mod tests {
         let turned = recorded("order = [\"disc_id\", \"file_identifier\", \"toc\"]");
         assert!(seen.insert(turned));
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 5", "version = 6", 1);
+        let next = SHIPPED.replacen("version = 6", "version = 7", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("6-"));
+        assert!(next.recorded_version().starts_with("7-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
@@ -809,7 +811,7 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "5-dcfc2ecab23cf75d1d52e27ef803013dcf07c89d"
+            "6-539dd2bb2d3c9af63699866a28a262b1c55825e6"
         );
     }
 }

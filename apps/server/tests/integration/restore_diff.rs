@@ -62,7 +62,7 @@ fn decide(data_dir: &Path) {
     let (release, evidence) = &read.releases[0];
     let tie = Identified {
         step: Some("disc_id"),
-        decision: Decision::Tie,
+        decision: Decision::Tie(Vec::new()),
     };
     let versions = Versions {
         policy: "invented".to_owned(),

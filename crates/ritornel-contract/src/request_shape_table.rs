@@ -23,6 +23,8 @@ fn method_shape(method: &str) -> &'static Shape {
         "history.setTimeZones" => &SET_TIME_ZONES_PARAMS,
         "history.songs" => &HEARD_LIST_PARAMS,
         "history.span" => &HISTORY_SPAN_PARAMS,
+        "identification.choose" => &IDENTIFICATION_CHOOSE_PARAMS,
+        "identification.refuse" => &IDENTIFICATION_REFUSE_PARAMS,
         "imports.stage" => &IMPORTS_STAGE_PARAMS,
         "library.editMetadata" => &EDIT_METADATA_PARAMS,
         "link.event" => &LINK_PLAYER_EVENT,
@@ -160,6 +162,14 @@ static HISTORY_SUBJECT: Shape = Tagged("type", &[
     ("album", &Object(&[
         ("ref", &Nullable(&ALBUM_REF)),
     ])),
+]);
+
+static IDENTIFICATION_CHOOSE_PARAMS: Shape = Object(&[
+    ("edition", &OBJECT),
+]);
+
+static IDENTIFICATION_REFUSE_PARAMS: Shape = Object(&[
+    ("edition", &OBJECT),
 ]);
 
 static IMPORTS_STAGE_PARAMS: Shape = Object(&[

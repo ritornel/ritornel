@@ -22,7 +22,9 @@ use crate::session::{Session, SessionGrant};
 use crate::testing::Scratch;
 
 const ALBUM: &str = "Tin Weather";
-const ATTACH: &str = "file_identifier.outcome = \"attach\"\ndisc_id.outcome = \"attach\"";
+const ASK: &str = "file_identifier.outcome = \"ask\"\ndisc_id.outcome = \"ask\"";
+
+mod by_hand;
 
 /// How long a test waits for what it checks.
 const WAIT: Duration = Duration::from_secs(60);
@@ -343,13 +345,13 @@ fn write_all_tagged(music: &Path, count: u32) {
 }
 
 #[tokio::test]
-async fn match_is_stored_as_a_suggestion() {
+async fn match_is_attached_as_shipped() {
     let rig = Rig::started("");
     let jobs = rig.ended(1).await;
     assert_eq!(jobs[0].state, JobState::Succeeded);
     assert_eq!((jobs[0].done, jobs[0].total), (1, Some(1)));
     let decision = rig.only();
-    assert_eq!(decision.outcome, DecisionOutcome::Suggested);
+    assert_eq!(decision.outcome, DecisionOutcome::Attached);
     assert_eq!(
         (decision.step.as_deref(), &decision.reason),
         (Some("disc_id"), &None)
@@ -361,10 +363,10 @@ async fn match_is_stored_as_a_suggestion() {
 }
 
 #[tokio::test]
-async fn policy_that_attaches_does() {
-    let rig = Rig::started(ATTACH);
+async fn policy_that_only_asks_suggests() {
+    let rig = Rig::started(ASK);
     rig.ended(1).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
+    assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
     rig.stop().await;
 }
 
@@ -440,7 +442,7 @@ async fn failed_lookup_keeps_nothing_and_is_tried_again() {
     rig.crash().await;
     rig.start();
     rig.ended(2).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
+    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
     rig.stop().await;
 }
 
@@ -457,7 +459,7 @@ async fn timer_tries_again_what_failed_after_an_hour() {
     assert_eq!(rig.asked().len(), 1);
     rig.pass_time(Duration::from_secs(20)).await;
     until("decided", || rig.stored().len() == 1).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
+    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
     // It was no new work, and what failed is still to be seen.
     assert_eq!(rig.ended(1).await[0].failed, 1);
     rig.stop().await;
@@ -701,7 +703,7 @@ async fn most_played_goes_first_and_then_the_newest() {
 /// The match is a suggestion for as long as nothing can be looked up.
 #[tokio::test]
 async fn retag_that_still_fits_demotes_the_match_until_it_is_looked_up() {
-    let mut rig = Rig::started(ATTACH);
+    let mut rig = Rig::started("");
     rig.ended(1).await;
     let before = rig.only();
     assert_eq!(before.outcome, DecisionOutcome::Attached);
@@ -794,7 +796,7 @@ async fn album_that_gains_a_log_is_identified_by_it() {
     std::fs::rename(log, rig.folder().join("Tin Weather.log")).unwrap();
     rig.rescan().await;
     rig.ended(2).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
+    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
     rig.stop().await;
 }
 
@@ -810,18 +812,6 @@ async fn job_and_listener_ask_through_one_client() {
     let ended = online.identify(&evidence, &mut 0).await.unwrap();
     ended.unwrap_err();
     assert_eq!(rig.asked().len(), 1);
-}
-
-#[tokio::test]
-async fn album_that_loses_a_file_loses_its_match() {
-    let rig = Rig::started("");
-    rig.ended(1).await;
-    std::fs::remove_file(rig.folder().join("03 Track.aiff")).unwrap();
-    rig.rescan().await;
-    rig.ended(2).await;
-    let decided = rig.only();
-    assert_eq!(decided.reason.as_deref(), Some("no_evidence"));
-    rig.stop().await;
 }
 
 #[tokio::test]
@@ -981,7 +971,7 @@ async fn stop_leaves_the_job_for_the_next_run() {
 /// is what it showed.
 #[tokio::test]
 async fn only_the_decisions_are_written() {
-    let mut rig = Rig::new(ATTACH);
+    let mut rig = Rig::new("");
     let dump = |rig: &Rig| -> Vec<(String, i64, i64)> {
         let db = rusqlite::Connection::open(rig.scratch.path().join("data/library.db")).unwrap();
         let mut names = db
@@ -1224,8 +1214,8 @@ fn fitting_release(id: &str) -> Value {
     json!({
         "id": id, "title": "Album 1", "disambiguation": "", "artist-credit": artist,
         "relations": [],
-        "release-group": {"title": "Album 1", "secondary-types": [], "artist-credit": artist,
-            "relations": []},
+        "release-group": {"id": release_id(3), "title": "Album 1", "secondary-types": [],
+            "artist-credit": artist, "relations": []},
         "media": [{"track-count": 3, "tracks": [track(1), track(2), track(3)]}],
     })
 }
@@ -1234,9 +1224,7 @@ fn fitting_release(id: &str) -> Value {
 /// sends whoever asks for it there, with the query they came with.
 #[tokio::test]
 async fn album_tagged_with_a_merged_release_is_the_one_it_became() {
-    let mut rig = Rig::with(ATTACH, |music| {
-        write_tagged(music, "Album 1", &release_id(1))
-    });
+    let mut rig = Rig::with("", |music| write_tagged(music, "Album 1", &release_id(1)));
     rig.fake.merge(&release_id(1), &release_id(2));
     let became = release_id(2);
     rig.fake.release(&became, &fitting_release(&became));
@@ -1257,9 +1245,7 @@ async fn album_tagged_with_a_merged_release_is_the_one_it_became() {
 /// that was asked for, and cannot be read.
 #[tokio::test]
 async fn merged_release_is_a_failure_when_its_redirect_drops_the_query() {
-    let mut rig = Rig::with(ATTACH, |music| {
-        write_tagged(music, "Album 1", &release_id(1))
-    });
+    let mut rig = Rig::with("", |music| write_tagged(music, "Album 1", &release_id(1)));
     let there = format!("/ws/2/release/{}", release_id(2));
     let moved = [("Location", there.as_str())];
     rig.fake.reply_page_with(&release_id(1), 0, 301, &moved, "");
@@ -1356,7 +1342,7 @@ const OTHER_LOG: &str = "Exact Audio Copy\n 1 | 0:00.00 | 0:01.00 | 30 | 104\n \
 
 #[tokio::test]
 async fn attached_album_goes_with_its_only_log() {
-    let mut rig = Rig::started(ATTACH);
+    let mut rig = Rig::started("");
     rig.ended(1).await;
     assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
     std::fs::remove_file(rig.folder().join("Tin Weather.log")).unwrap();
@@ -1368,7 +1354,7 @@ async fn attached_album_goes_with_its_only_log() {
 
 #[tokio::test]
 async fn attached_album_goes_when_a_second_log_contradicts_the_first() {
-    let mut rig = Rig::started(ATTACH);
+    let mut rig = Rig::started("");
     rig.ended(1).await;
     // The same files in another order cannot be the same disc.
     let log = std::fs::read_to_string(rig.folder().join("Tin Weather.log")).unwrap();
@@ -1597,7 +1583,7 @@ async fn decisions_are_due_after_thirty_seconds_or_two_hundred() {
     let read = rig.read();
     let tie = ritornel_engine::identification::Identified {
         step: Some("disc_id"),
-        decision: ritornel_engine::identification::Decision::Tie,
+        decision: ritornel_engine::identification::Decision::Tie(Vec::new()),
     };
     let versions = rig.core.services.online.clone().unwrap().versions;
     let tie = tie.into_stored(&read.releases[0].1, versions).unwrap();
@@ -1719,7 +1705,7 @@ async fn stop_stores_what_was_decided() {
 
 #[tokio::test]
 async fn attached_album_goes_with_a_log_of_another() {
-    let mut rig = Rig::started(ATTACH);
+    let mut rig = Rig::started("");
     rig.ended(1).await;
     assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
     std::fs::write(rig.folder().join("Tin Weather.log"), OTHER_LOG).unwrap();
@@ -1733,7 +1719,7 @@ async fn attached_album_goes_with_a_log_of_another() {
 /// once it ends.
 #[tokio::test]
 async fn library_that_changes_is_checked_before_the_next_lookup() {
-    let rig = Rig::started(ATTACH);
+    let rig = Rig::started("");
     rig.ended(1).await;
     let mut held = [1, 2].map(|number| (release_id(number), rig.fake.hold(&release_id(number))));
     write_all_tagged(&rig.scratch.path().join("music"), 2);
@@ -1783,7 +1769,7 @@ async fn end_of_a_job_is_written_until_it_is_saved() {
     let jobs = rig.ended(1).await;
     assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 1));
     until("decided", || rig.stored().len() == 1).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
+    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
     rig.stop().await;
 }
 
@@ -1829,7 +1815,7 @@ async fn library_is_not_read_for_no_decision_with_lookups_off() {
     let read = rig.read();
     let tie = ritornel_engine::identification::Identified {
         step: Some("disc_id"),
-        decision: ritornel_engine::identification::Decision::Tie,
+        decision: ritornel_engine::identification::Decision::Tie(Vec::new()),
     };
     let tie = tie.into_stored(&read.releases[0].1, versions).unwrap();
     let all = BTreeMap::from([(read.releases[0].0, tie)]);
@@ -1855,7 +1841,7 @@ impl Rig {
     }
 }
 
-/// Four albums, of which the second is suggested, and what is decided of all.
+/// Four albums, of which the second is attached, and what is decided of all.
 async fn decided_four() -> Rig {
     let mut rig = Rig::with("", |music| {
         write_disc_as(&music.join(ALBUM), ALBUM);
@@ -1877,20 +1863,27 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
     assert_eq!(rows.len(), 4);
     assert!(all.get("nextReleaseId").is_none());
     assert!(all["libraryRevision"].as_u64().unwrap() > 0);
-    let suggested: Vec<&Value> = rows
+    let attached: Vec<&Value> = rows
         .iter()
-        .filter(|row| row["outcome"] == "suggested")
+        .filter(|row| row["outcome"] == "attached")
         .collect();
-    let [suggested] = suggested[..] else {
+    let [attached] = attached[..] else {
         panic!("{rows:?}");
     };
-    assert!(suggested["decidedAtMs"].as_u64().unwrap() > 0);
-    let mut row = suggested.clone();
-    row.as_object_mut().unwrap().remove("decidedAtMs");
+    assert!(attached["decidedAtMs"].as_u64().unwrap() > 0);
+    let mut row = attached.clone();
+    let row = row.as_object_mut().unwrap();
+    row.remove("decidedAtMs");
+    let here = row.remove("release").unwrap();
+    assert_eq!(here["title"], "Tin Weather");
+    assert_eq!(here["trackCount"], 3);
+    assert_eq!(here["missingTrackCount"], 0);
+    assert_eq!(row.remove("seen").unwrap().as_str().unwrap().len(), 64);
+    assert!(here["artist"].is_string());
     assert_eq!(
-        row,
+        json!(row),
         json!({
-            "releaseId": suggested["releaseId"], "outcome": "suggested", "step": "disc_id",
+            "releaseId": attached["releaseId"], "outcome": "attached", "step": "disc_id",
             "matched": {
                 "album": {"scheme": "musicbrainz:release-group",
                           "value": "00000000-0000-4000-8000-0000000000b1"},
@@ -1900,6 +1893,8 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
                 "country": "XW", "formats": ["CD"], "trackCount": 3,
                 "link": "https://musicbrainz.org/release/00000000-0000-4000-8000-0000000000c1",
             },
+            "tied": [], "dormantChoices": [], "moreDormantChoices": 0,
+            "refusals": [], "moreRefusals": 0,
         })
     );
 
@@ -1936,9 +1931,9 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
                            "beforeReleaseId": nothing["nextReleaseId"]}));
     assert_eq!(rest["identifications"].as_array().unwrap().len(), 1);
     assert!(rest.get("nextReleaseId").is_none());
-    let one = list(json!({"releaseId": suggested["releaseId"]}));
-    assert_eq!(one["identifications"], json!([suggested]));
-    let other = json!({"releaseId": suggested["releaseId"], "outcome": "tie"});
+    let one = list(json!({"releaseId": attached["releaseId"]}));
+    assert_eq!(one["identifications"], json!([attached]));
+    let other = json!({"releaseId": attached["releaseId"], "outcome": "tie"});
     assert_eq!(list(other)["identifications"], json!([]));
     rig.stop().await;
 }
@@ -1975,24 +1970,26 @@ async fn list_refuses_what_it_cannot_read() {
 #[tokio::test]
 async fn list_has_an_album_without_a_release() {
     let rig = decided_four().await;
-    let suggested = json!({"outcome": "suggested"});
-    let listed = || rig.call("identification.list", suggested.clone())["identifications"].clone();
+    let attached = json!({"outcome": "attached"});
+    let listed = || rig.call("identification.list", attached.clone())["identifications"].clone();
     let mut expected = listed();
     rig.tamper(
         "UPDATE release_identification SET edition_scheme = NULL, edition_value = NULL,
            album_scheme = 'discogs:master', album_value = '70020002'
-         WHERE outcome = 'suggested'",
+         WHERE outcome = 'attached'",
     );
     let matched = expected[0]["matched"].as_object_mut().unwrap();
     matched.remove("edition").unwrap();
     matched["album"] = json!({"scheme": "discogs:master", "value": "70020002"});
-    assert_eq!(listed(), expected);
+    let now = listed();
+    expected[0]["seen"] = now[0]["seen"].clone();
+    assert_eq!(now, expected);
     // A release that was joined to another is no album of its own.
     rig.tamper(
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
          SELECT i.release_id, 'release', o.release_id, 1
          FROM release_identification i JOIN release_identification o ON o.outcome = 'nothing'
-         WHERE i.outcome = 'suggested' LIMIT 1",
+         WHERE i.outcome = 'attached' LIMIT 1",
     );
     assert_eq!(listed(), json!([]));
     rig.stop().await;

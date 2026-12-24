@@ -4,17 +4,19 @@
 //! also checks the stored decisions, and says which releases are to be
 //! identified. See docs/internals/identification.md.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
 pub use ritornel_catalog::identification_store::{
-    DecisionOutcome, Identifiable, Mark, StoredDecision, Versions,
+    DecisionOutcome, Identifiable, Mark, StoredDecision, Versions, matched,
 };
+pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{
-    self, Candidate, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Misfit,
-    Outcome, Step,
+    self, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Outcome, Step,
+    Unmatched,
 };
-pub use ritornel_domain::identify::{Identifier, Policy, PolicyError};
+pub use ritornel_domain::identify::{Candidate, Identifier, Misfit, Policy, PolicyError, Summary};
 use ritornel_domain::layout;
 use ritornel_source::{
     Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Priority,
@@ -81,9 +83,9 @@ pub enum Decision {
     /// It seems to be this album, which is left to the listener: by the
     /// policy, or because the match is not [complete](Match::complete).
     Ask(Match),
-    /// Releases that cannot be told apart fit it, so nothing is attached and
-    /// no later step was tried.
-    Tie,
+    /// These releases fit it and cannot be told apart, so nothing is attached
+    /// and no later step was tried.
+    Tie(Vec<Summary>),
     /// No release fits, and why the nearest did not.
     Nothing(Misfit),
 }
@@ -106,13 +108,17 @@ impl Identified {
         evidence: &Evidence,
         versions: Versions,
     ) -> Result<StoredDecision, crate::Error> {
+        let mut tied = Vec::new();
         let (outcome, found, reason) = match self.decision {
             Decision::Attach(found) => (DecisionOutcome::Attached, Some(found), None),
             Decision::Ask(found) => {
                 let reason = (!found.complete).then_some("incomplete_answer");
                 (DecisionOutcome::Suggested, Some(found), reason)
             }
-            Decision::Tie => (DecisionOutcome::Tie, None, None),
+            Decision::Tie(releases) => {
+                tied = releases;
+                (DecisionOutcome::Tie, None, None)
+            }
             Decision::Nothing(misfit) => (DecisionOutcome::Nothing, None, Some(misfit.name())),
         };
         Ok(StoredDecision {
@@ -120,6 +126,7 @@ impl Identified {
             step: self.step.map(str::to_owned),
             reason: reason.map(str::to_owned),
             matched: found.map(|of| of.found),
+            tied,
             evidence: evidence.hashes()?,
             versions,
         })
@@ -147,7 +154,8 @@ pub struct Checked {
 /// attached for no longer than the evidence and the policy are those of its
 /// search, unless another search could find no other: that is one of files that
 /// [name](is_named) it. After that it is a suggestion, if the policy might
-/// still find it.
+/// still find it. A tie is withdrawn then: nothing is kept that it could be
+/// compared by.
 pub fn check(
     mut read: Identifiable,
     policy: &Policy,
@@ -169,7 +177,8 @@ pub fn check(
                 if is_read {
                     continue;
                 }
-            } else if decision.evidence.identifying != now.identifying
+            } else if decision.outcome == DecisionOutcome::Tie
+                || decision.evidence.identifying != now.identifying
                 || decision.matched.is_none() && decision.evidence.describing != now.describing
                 || !might_find(policy, &decision, Some(&evidence))
             {
@@ -184,11 +193,13 @@ pub fn check(
         }
         checked.pending.push((release, evidence));
     }
-    // Those of releases without files, which there is nothing to look up by.
+    // Those of releases that miss a file, which there is nothing to look up by.
     for (release, decision) in read.decisions {
-        if !might_find(policy, &decision, None) {
+        let is_changed = decision.versions.policy != in_force;
+        let is_tie = decision.outcome == DecisionOutcome::Tie;
+        if is_changed && is_tie || !might_find(policy, &decision, None) {
             checked.withdrawn.push(release);
-        } else if decision.versions.policy != in_force && is_attached(&decision) {
+        } else if is_changed && is_attached(&decision) {
             checked.demoted.push(release);
         }
     }
@@ -271,11 +282,11 @@ pub async fn identify(
                 Decision::Attach(found)
             }
             Some(Ok(found)) => Decision::Ask(found),
-            Some(Err(Misfit::SeveralFit)) => Decision::Tie,
-            Some(Err(misfit)) => Decision::Nothing(misfit),
+            Some(Err(Unmatched::Tie(tied))) => Decision::Tie(tied),
+            Some(Err(Unmatched::Misfit(misfit))) => Decision::Nothing(misfit),
         };
         let (ends, nearer) = match (&nearest.decision, &decision) {
-            (_, Decision::Attach(_) | Decision::Tie) => (true, true),
+            (_, Decision::Attach(_) | Decision::Tie(_)) => (true, true),
             (_, Decision::Ask(found)) if found.complete => (true, true),
             (Decision::Nothing(had), Decision::Nothing(misfit)) => (false, misfit >= had),
             (Decision::Nothing(_), Decision::Ask(_)) => (false, true),
@@ -295,7 +306,45 @@ pub async fn identify(
 }
 
 /// What a step found, or `None` when it had nothing to go by.
-type Tried = Option<Result<Match, Misfit>>;
+type Tried = Option<Result<Match, Unmatched>>;
+
+/// The releases that a step goes by, without those that the listener refused.
+struct Refusals<'a> {
+    refused: &'a BTreeSet<Identifier>,
+    /// Whether any was left out.
+    met: Cell<bool>,
+}
+
+impl<'a> Refusals<'a> {
+    fn of(evidence: &'a Evidence) -> Self {
+        Self {
+            refused: &evidence.refused,
+            met: Cell::new(false),
+        }
+    }
+
+    /// Whether this ID, of a release or of an album, was not refused.
+    fn allow(&self, id: &Identifier) -> bool {
+        let refused = self.refused.contains(id);
+        self.met.set(self.met.get() || refused);
+        !refused
+    }
+
+    /// Whether a release may be the album, by its ID and that of its album.
+    fn allow_release(&self, release: &Candidate) -> bool {
+        let mut ids = release.edition.iter().chain(&release.album);
+        ids.all(|id| self.allow(id))
+    }
+
+    /// What the step found, given what it made of the others. That one was
+    /// refused says more than why none of those fits, but not than a tie.
+    fn answer(&self, found: Result<Match, Unmatched>) -> Tried {
+        Some(found.map_err(|why| match why {
+            Unmatched::Misfit(_) if self.met.get() => Misfit::Refused.into(),
+            why => why,
+        }))
+    }
+}
 
 async fn by_file_identifier(
     evidence: &Evidence,
@@ -306,21 +355,26 @@ async fn by_file_identifier(
 ) -> Result<Tried, Error> {
     let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
     let taker = |id: &ExternalId| services.releases.iter().find(|of| of.takes(id));
+    let refusals = Refusals::of(evidence);
+    // One that was refused is not asked about: its service may have joined it
+    // to another release since, which is none that the files name.
     let (to_try, all) = identify::identifiers_to_try(&evidence.identifiers, step, |of| {
-        taker(&id_of(of)).is_some()
+        taker(&id_of(of)).is_some() && refusals.allow(of)
     });
     if to_try.is_empty() {
-        return Ok(None);
+        let refused = refusals.met.get().then_some(Err(Misfit::Refused.into()));
+        return Ok(refused);
     }
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
-        return Ok(Some(Err(misfit)));
+        return Ok(Some(Err(misfit.into())));
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for id in to_try.iter().map(id_of) {
         let Some(service) = taker(&id) else { continue };
         let release = service.release_credits(&id, Priority::Background).await?;
         let told = release.iter();
-        for told in told.map(|of| candidate(of, service.page(&of.edition))) {
+        let told = told.map(|of| candidate(of, service.page(&of.edition)));
+        for told in told.filter(|told| refusals.allow_release(told)) {
             // A service may have made one release of two.
             if candidates
                 .iter()
@@ -334,7 +388,7 @@ async fn by_file_identifier(
     }
     *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
-    Ok(Some(found.map(|found| Match {
+    Ok(refusals.answer(found.map(|found| Match {
         found: found.clone(),
         complete: all,
     })))
@@ -366,17 +420,19 @@ async fn by_disc_id(
         return Ok(None);
     }
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
-        return Ok(Some(Err(misfit)));
+        return Ok(Some(Err(misfit.into())));
     }
     let contradicts = |_| unusable(services.discs.description());
+    let refusals = Refusals::of(evidence);
     let mut search = DiscSearch::new(&evidence.album, step);
-    let mut found = Err(Misfit::NoCandidate);
+    let mut found = Err(Misfit::NoCandidate.into());
     for disc in &evidence.discs {
         let mut releases = Vec::new();
         for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
             let known = services.discs.disc_releases(&id, Priority::Background);
             let known = known.await?;
-            let known: Vec<_> = known.iter().map(|of| on_disc(of, services.discs)).collect();
+            let mut known: Vec<_> = known.iter().map(|of| on_disc(of, services.discs)).collect();
+            known.retain(|(of, _)| refusals.allow_release(&of.release));
             // It is of use when it does not contradict itself.
             let mut alone = DiscSearch::new(&evidence.album, step);
             alone
@@ -389,12 +445,13 @@ async fn by_disc_id(
         search.add(&disc.files, releases).map_err(contradicts)?;
         found = search.found();
         // Another disc may yet be known, and may yet settle a tie.
-        let open = [Misfit::NoCandidate, Misfit::SeveralFit];
-        if found.as_ref().is_err_and(|misfit| !open.contains(misfit)) {
+        if let Err(Unmatched::Misfit(misfit)) = found
+            && misfit != Misfit::NoCandidate
+        {
             break;
         }
     }
-    Ok(Some(found.map(|found| Match {
+    Ok(refusals.answer(found.map(|found| Match {
         found,
         complete: true,
     })))
@@ -414,10 +471,11 @@ async fn by_toc(
         return Ok(None);
     }
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
-        return Ok(Some(Err(misfit)));
+        return Ok(Some(Err(misfit.into())));
     }
+    let refusals = Refusals::of(evidence);
     let mut releases: Vec<DiscCandidate> = Vec::new();
-    let mut found = Err(Misfit::NoCandidate);
+    let mut found = Err(Misfit::NoCandidate.into());
     let mut complete = true;
     for disc in &evidence.discs {
         // Those of one disc have the same lengths, which are what is compared.
@@ -433,7 +491,8 @@ async fn by_toc(
         let close = close.await?;
         complete = close.complete;
         let close = close.releases.iter();
-        releases.extend(close.map(|of| disc_candidate(of, services.discs)));
+        let close = close.map(|of| disc_candidate(of, services.discs));
+        releases.extend(close.filter(|of| refusals.allow_release(&of.release)));
         let mut search = DiscSearch::new(&evidence.album, step);
         for disc in &evidence.discs {
             let named = releases.iter().map(|of| (of.clone(), None));
@@ -442,11 +501,31 @@ async fn by_toc(
         }
         *unanswered = 0;
         found = search.found();
-        if matches!(found, Ok(_) | Err(Misfit::SeveralFit)) {
+        if matches!(found, Ok(_) | Err(Unmatched::Tie(_))) {
             break;
         }
     }
-    Ok(Some(found.map(|found| Match { found, complete })))
+    Ok(refusals.answer(found.map(|found| Match { found, complete })))
+}
+
+/// Looks up a release that the listener named. It comes with why it does not
+/// fit the files as `policy` compares them, if it does not, which is for the
+/// listener to know: they have decided already. `None` is that the service has
+/// no such release. The service may have joined the one that was named to
+/// another, which the answer is then.
+pub async fn named(
+    id: &Identifier,
+    evidence: &Evidence,
+    policy: &Policy,
+    service: &dyn CreditSource,
+) -> Result<Option<(Candidate, Option<Misfit>)>, Error> {
+    let id = ExternalId::new(&id.scheme, &id.value);
+    let release = service.release_credits(&id, Priority::Interactive).await?;
+    Ok(release.map(|release| {
+        let named = candidate(&release, service.page(&release.edition));
+        let misfit = identify::fit(&evidence.album, &named, policy.limits()).err();
+        (named, misfit)
+    }))
 }
 
 /// The release that a provider returned. The service may have merged the one
@@ -455,7 +534,7 @@ async fn by_toc(
 pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
     Candidate {
         edition: Some(identifier(&release.edition)),
-        album: None,
+        album: release.album.as_ref().map(identifier),
         title: release.title.clone(),
         artist: together(&release.artists),
         year: release.pressing.year,
@@ -577,6 +656,7 @@ mod tests {
         let length = Some(Duration::from_millis(181_250));
         ReleaseCredits {
             edition: ExternalId::new("tin:release", "2"),
+            album: None,
             title: "Tin Weather".to_owned(),
             album_title: Some("Tin Weather Nights".to_owned()),
             version_notes: vec!["Live".to_owned()],

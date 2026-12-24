@@ -194,6 +194,9 @@ pub struct ReleaseCredits {
     /// The edition all of this is from. It may not be the one asked about,
     /// which the service may have merged into another.
     pub edition: ExternalId,
+    /// The album it is an edition of, by the same service. A release that
+    /// its service knows no album of has none.
+    pub album: Option<ExternalId>,
     /// The release's title.
     pub title: String,
     /// The album's own title, where the source has another than the

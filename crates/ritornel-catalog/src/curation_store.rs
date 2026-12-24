@@ -130,10 +130,42 @@ struct GroupChoiceRecord {
     presentation: Option<String>,
 }
 
+/// What a row of `curation_decision` that is written here can be. The table
+/// takes any word, so this is what keeps another out. Rows of other kinds,
+/// such as `exclude`, are read and not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionKind {
+    Confirm,
+    Decline,
+    StopAsking,
+    KeepApart,
+    MetadataEdit,
+    /// This release is that album. See `match_decisions.rs`.
+    MatchChoice,
+    /// This release is not that album.
+    MatchRefusal,
+    Withdraw,
+}
+
+impl DecisionKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Decline => "decline",
+            Self::StopAsking => "stop_asking",
+            Self::KeepApart => "keep_apart",
+            Self::MetadataEdit => "metadata_edit",
+            Self::MatchChoice => "match_choice",
+            Self::MatchRefusal => "match_refusal",
+            Self::Withdraw => "withdraw",
+        }
+    }
+}
+
 /// Appends one immutable actor row to `curation_decision` and returns `(id, public_id)`.
-fn insert_decision<T: Serialize>(
+pub(crate) fn insert_decision<T: Serialize>(
     write: &Write<'_>,
-    kind: &str,
+    kind: DecisionKind,
     request: &WriteRequest,
     record: &T,
     withdraws_id: Option<i64>,
@@ -144,7 +176,7 @@ fn insert_decision<T: Serialize>(
 fn insert_decision_with_id<T: Serialize>(
     write: &Write<'_>,
     explicit_id: Option<i64>,
-    kind: &str,
+    kind: DecisionKind,
     request: &WriteRequest,
     record: &T,
     withdraws_id: Option<i64>,
@@ -162,7 +194,7 @@ fn insert_decision_with_id<T: Serialize>(
         .execute(rusqlite::params![
             explicit_id,
             id.as_bytes(),
-            kind,
+            kind.as_str(),
             actor_kind,
             actor_session,
             serde_json::to_string(record)?,
@@ -353,6 +385,52 @@ pub(crate) fn apply_active_decision_rows(
     Ok(())
 }
 
+/// The row of a release, or of the one it was joined to.
+pub(crate) fn release_row(connection: &Connection, release: Id) -> Result<i64, Error> {
+    connection
+        .query_row(
+            "SELECT coalesce(s.successor_id, r.id)
+             FROM release r LEFT JOIN entity_successor s ON s.entity_id = r.id
+             WHERE r.public_uuid = ?1",
+            [release.as_bytes()],
+            |found| found.get(0),
+        )
+        .optional()?
+        .ok_or(Error::NotFound("no such release"))
+}
+
+/// The files on the release of this row, in the order of their own rows. One
+/// that is missing now, as when its drive is away, is on it still.
+pub(crate) fn files_of(connection: &Connection, release: i64) -> Result<Vec<i64>, Error> {
+    let files = connection
+        .prepare_cached(
+            "SELECT a.source_item_id FROM track ta
+             JOIN placement a ON a.track_id = ta.id
+             JOIN source_item si ON si.id = a.source_item_id
+             WHERE (ta.release_id = ?1 OR ta.release_id IN (
+                      SELECT entity_id FROM entity_successor
+                      WHERE successor_id = ?1 AND kind = 'release'))
+               AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
+             ORDER BY a.source_item_id",
+        )?
+        .query_map([release], |found| found.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(files)
+}
+
+/// The active answers that put a value on each file, the oldest first.
+pub(crate) fn corrected_files(connection: &Connection) -> Result<HashMap<i64, Vec<i64>>, Error> {
+    let mut files: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (answer, record) in active_curation_rows(connection, DecisionKind::Confirm.as_str())? {
+        let record: AnswerRecord = serde_json::from_str(&record)?;
+        let on: BTreeSet<i64> = record.values.iter().map(|value| value.item).collect();
+        for file in on {
+            files.entry(file).or_default().push(answer);
+        }
+    }
+    Ok(files)
+}
+
 /// Active `release_id -> release_group_id` owner choices.
 fn release_group_choices(connection: &Connection) -> Result<HashMap<i64, i64>, Error> {
     let mut choices = HashMap::new();
@@ -393,15 +471,15 @@ fn shared_releases<K: Ord>(
         .collect()
 }
 
-fn withdraw_edit(write: &Write<'_>, request: &WriteRequest, id: i64) -> Result<(), Error> {
-    insert_decision(
+pub(crate) fn withdraw(write: &Write<'_>, request: &WriteRequest, id: i64) -> Result<Id, Error> {
+    let (_, undo) = insert_decision(
         write,
-        "withdraw",
+        DecisionKind::Withdraw,
         request,
         &AnswerRecord::default(),
         Some(id),
     )?;
-    Ok(())
+    Ok(undo)
 }
 
 /// The answers that undoing `answers` undoes: those, and every standing
@@ -1061,7 +1139,7 @@ impl Catalog {
                 let (_, id) = insert_decision_with_id(
                     write,
                     Some(row_id),
-                    "confirm",
+                    DecisionKind::Confirm,
                     &request,
                     &record,
                     None,
@@ -1195,7 +1273,8 @@ impl Catalog {
                     evidence: Some(serde_json::Value::Object(evidence)),
                     ..Default::default()
                 };
-                let (_, id) = insert_decision(write, "withdraw", &request, &withdraw, Some(row))?;
+                let kind = DecisionKind::Withdraw;
+                let (_, id) = insert_decision(write, kind, &request, &withdraw, Some(row))?;
                 written.push((id, *answer));
             }
             write.advance_catalog_revision();
@@ -1281,9 +1360,9 @@ impl Catalog {
             "files": items.len(),
         });
         let (decision_kind, about) = if params.stop_asking {
-            ("stop_asking", Some(kind.clone()))
+            (DecisionKind::StopAsking, Some(kind.clone()))
         } else {
-            ("decline", None)
+            (DecisionKind::Decline, None)
         };
         let record = AnswerRecord {
             proposal_kind: Some(kind),
@@ -1335,28 +1414,8 @@ impl Catalog {
             let wm = Self::caught_up_watermarks(connection)?;
             let chosen_groups = release_group_choices(connection)?;
             let files_of = |release: &Id| -> Result<(Vec<i64>, Option<i64>), Error> {
-                let row: Option<i64> = connection
-                    .query_row(
-                        "SELECT coalesce(s.successor_id, r.id)
-                         FROM release r LEFT JOIN entity_successor s ON s.entity_id = r.id
-                         WHERE r.public_uuid = ?1",
-                        [release.as_bytes()],
-                        |found| found.get(0),
-                    )
-                    .optional()?;
-                let row = row.ok_or(Error::NotFound("no such release"))?;
-                let files = connection
-                    .prepare_cached(
-                        "SELECT a.source_item_id FROM placement a
-                         JOIN source_item si ON si.id = a.source_item_id
-                         JOIN track ta ON ta.id = a.track_id
-                         LEFT JOIN entity_successor s ON s.entity_id = ta.release_id
-                         WHERE coalesce(s.successor_id, ta.release_id) = ?1
-                           AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
-                         ORDER BY a.source_item_id",
-                    )?
-                    .query_map([row], |found| found.get(0))?
-                    .collect::<Result<_, _>>()?;
+                let row = release_row(connection, *release)?;
+                let files = files_of(connection, row)?;
                 Ok((files, chosen_groups.get(&row).copied()))
             };
             let ((left, left_chosen), (right, right_chosen)) = (files_of(&one)?, files_of(&other)?);
@@ -1409,7 +1468,7 @@ impl Catalog {
         let written = self.write(scoped, move |write| {
             let cur = watermarks(write.connection())?;
             Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
-            let (_, id) = insert_decision(write, "keep_apart", &request, &record, None)?;
+            let (_, id) = insert_decision(write, DecisionKind::KeepApart, &request, &record, None)?;
             write.advance_catalog_revision();
             Ok(finish(write.rev(), id, shown))
         })?;
@@ -1582,7 +1641,7 @@ impl Catalog {
             let entity_id = entity_id_by_public(connection, kind, entity)?;
             if let Some(prior_id) = find_active_metadata_edit(connection, kind, entity_id, &field)?
             {
-                withdraw_edit(write, &request, prior_id)?;
+                withdraw(write, &request, prior_id)?;
             }
             let record = MetadataEditRecord {
                 entity_kind: kind.entity_kind().to_owned(),
@@ -1590,7 +1649,7 @@ impl Catalog {
                 field,
                 value,
             };
-            insert_decision(write, "metadata_edit", &request, &record, None)?;
+            insert_decision(write, DecisionKind::MetadataEdit, &request, &record, None)?;
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         })?;
@@ -1622,7 +1681,7 @@ impl Catalog {
             else {
                 return Err(Error::Invalid(NO_ACTIVE_EDIT));
             };
-            withdraw_edit(write, &request, active_id)?;
+            withdraw(write, &request, active_id)?;
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         }) {

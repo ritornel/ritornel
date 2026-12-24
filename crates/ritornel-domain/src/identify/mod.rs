@@ -88,17 +88,18 @@ impl Candidate {
         self.edition.as_ref().or(self.album.as_ref())
     }
 
-    /// It, to show.
+    /// It, to keep and to show.
     pub fn summary(&self) -> Summary {
         let formats = self.formats.iter().take(MOST_FORMATS).cloned();
+        let short = |word| cut(word, MOST_OF_A_WORD);
         Summary {
             edition: self.edition.clone(),
             album: self.album.clone(),
             title: shortened(self.title.clone()),
             artist: shortened(self.artist.clone()),
             year: self.year,
-            country: self.country.clone().map(shortened),
-            formats: formats.map(shortened).collect(),
+            country: self.country.clone().map(short),
+            formats: formats.map(short).collect(),
             link: self.link.clone(),
             track_count: self.tracks.iter().filter(|track| !track.hidden).count(),
         }
@@ -121,42 +122,62 @@ impl Candidate {
 /// that a service sends may make a list too heavy to give.
 pub const MOST_SHOWN: usize = 200;
 
-/// How many formats are shown.
+/// How many formats are shown, and how many characters of each, and of a
+/// country: they are words from a short list.
 const MOST_FORMATS: usize = 10;
+const MOST_OF_A_WORD: usize = 40;
 
 /// A name to show, cut after [`MOST_SHOWN`] characters, of which the last is
 /// then an ellipsis.
 pub fn shortened(name: String) -> String {
-    if name.chars().nth(MOST_SHOWN).is_none() {
+    cut(name, MOST_SHOWN)
+}
+
+fn cut(name: String, most: usize) -> String {
+    if name.chars().nth(most).is_none() {
         return name;
     }
-    let mut start: String = name.chars().take(MOST_SHOWN - 1).collect();
+    let mut start: String = name.chars().take(most - 1).collect();
     start.push('…');
     start
 }
 
 /// A [`Candidate`] in the few words that a person tells it by, each cut to be
 /// [`shortened`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Summary {
     /// What the release is called at the service, if it is of one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edition: Option<Identifier>,
     /// What the album is called there, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<Identifier>,
     /// Its title.
     pub title: String,
     /// Its artists as they are credited together.
     pub artist: String,
     /// The year it came out, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<u16>,
     /// The country it came out in, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
     /// What it is on, such as `CD`: ten at most.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<String>,
     /// The page about it at the service, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
     /// How many tracks it has, without the hidden ones.
     pub track_count: usize,
+}
+
+impl Summary {
+    /// What it goes by, as [`Candidate::id`] says.
+    pub fn id(&self) -> Option<&Identifier> {
+        self.edition.as_ref().or(self.album.as_ref())
+    }
 }
 
 /// One track of a [`Candidate`].
@@ -207,9 +228,35 @@ pub enum Misfit {
     Version,
     /// A disc is not known to be the medium that its files' tracks are on.
     Discs,
-    /// More than one release of a scheme fits, or releases of more than one
-    /// album that have the discs.
-    SeveralFit,
+    /// The listener said that the files are not of the release or its album.
+    Refused,
+}
+
+/// Why no one release is the album.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unmatched {
+    /// Releases that cannot be told apart fit: several of one scheme, or
+    /// those of several albums that have the discs, one for each album. They
+    /// are [`MOST_TIED`] at most.
+    Tie(Vec<Summary>),
+    /// None fits, and why the nearest did not.
+    Misfit(Misfit),
+}
+
+/// How many releases of a tie are told.
+pub const MOST_TIED: usize = 10;
+
+impl From<Misfit> for Unmatched {
+    fn from(misfit: Misfit) -> Self {
+        Self::Misfit(misfit)
+    }
+}
+
+impl Unmatched {
+    fn tie<'a>(all: impl IntoIterator<Item = &'a Candidate>) -> Self {
+        let tied = all.into_iter().take(MOST_TIED);
+        Self::Tie(tied.map(Candidate::summary).collect())
+    }
 }
 
 impl Misfit {
@@ -227,7 +274,7 @@ impl Misfit {
             Self::Album => "album",
             Self::Version => "version",
             Self::Discs => "discs",
-            Self::SeveralFit => "several_fit",
+            Self::Refused => "refused",
         }
     }
 }
@@ -276,26 +323,31 @@ pub fn identify<'a>(
     album: &Album,
     candidates: &'a [Candidate],
     step: FileIdentifier<'_>,
-) -> Result<&'a Candidate, Misfit> {
+) -> Result<&'a Candidate, Unmatched> {
     let mut nearest = Misfit::NoCandidate;
     for scheme in &step.settings().schemes {
-        let mut found: Option<&Candidate> = None;
-        let of_scheme = |of: &&Candidate| of.id().is_some_and(|id| id.scheme == *scheme);
-        for candidate in candidates.iter().filter(of_scheme) {
-            match (fit(album, candidate, step.limits()), found) {
-                (Ok(()), None) => found = Some(candidate),
-                (Ok(()), Some(found)) if candidate.id() != found.id() => {
-                    return Err(Misfit::SeveralFit);
+        let mut fitting: BTreeMap<&Identifier, &Candidate> = BTreeMap::new();
+        for candidate in candidates {
+            let Some(id) = candidate.id().filter(|id| id.scheme == *scheme) else {
+                continue;
+            };
+            match fit(album, candidate, step.limits()) {
+                Ok(()) => {
+                    fitting.insert(id, candidate);
                 }
-                (Ok(()), Some(_)) => {}
-                (Err(misfit), _) => nearest = nearest.max(misfit),
+                Err(misfit) => nearest = nearest.max(misfit),
             }
         }
-        if let Some(candidate) = found {
-            return Ok(candidate);
+        let mut found = fitting.into_values();
+        match (found.next(), found.next()) {
+            (None, _) => {}
+            (Some(only), None) => return Ok(only),
+            (Some(one), Some(other)) => {
+                return Err(Unmatched::tie([one, other].into_iter().chain(found)));
+            }
         }
     }
-    Err(nearest)
+    Err(nearest.into())
 }
 
 /// The search for the album that a set of discs is, one disc at a time.
@@ -318,7 +370,7 @@ struct Edition {
 }
 
 /// What a service said of an edition cannot be gone by: it said another thing
-/// of it elsewhere, or not of which album it is, by which the pressings of one
+/// of it elsewhere, or not which album it is of, by which the pressings of one
 /// album are told from two albums.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unusable;
@@ -376,28 +428,44 @@ impl<'a> DiscSearch<'a> {
     /// pressings, and those of more are a tie. More discs only leave fewer
     /// editions, so without one now there is none in the end, and only a tie
     /// may yet be settled.
-    pub fn found(&self) -> Result<Candidate, Misfit> {
+    pub fn found(&self) -> Result<Candidate, Unmatched> {
         let mut nearest = Misfit::NoCandidate;
-        let mut fitting: Vec<&Candidate> = Vec::new();
+        let mut fitting: BTreeMap<Option<&Identifier>, Vec<&Candidate>> = BTreeMap::new();
         for edition in self.editions.values() {
             match edition.fit {
                 Err(misfit) => nearest = nearest.max(misfit),
                 Ok(()) if edition.discs.len() < self.discs => nearest = Misfit::Discs,
-                Ok(()) => fitting.push(&edition.told.release),
+                Ok(()) => {
+                    let release = &edition.told.release;
+                    let pressings = fitting.entry(release.album.as_ref()).or_default();
+                    pressings.push(release);
+                }
             }
         }
-        let stands = match self.step.representative {
-            Representative::Earliest => fitting
-                .iter()
-                .min_by_key(|of| (of.year.is_none(), of.year, &of.edition)),
-        };
-        let Some(&stands) = stands else {
-            return Err(nearest);
-        };
-        if fitting.iter().any(|of| of.album != stands.album) {
-            return Err(Misfit::SeveralFit);
+        let stands = self.step.representative;
+        let mut albums = fitting.values();
+        match (albums.next(), albums.next()) {
+            (None, _) => Err(nearest.into()),
+            (Some(pressings), None) => {
+                let stands = stands.of(pressings).ok_or(nearest)?;
+                Ok(stands.clone())
+            }
+            (Some(_), Some(_)) => Err(Unmatched::tie(
+                fitting
+                    .values()
+                    .filter_map(|pressings| stands.of(pressings)),
+            )),
         }
-        Ok(stands.clone())
+    }
+}
+
+impl Representative {
+    /// The one of these pressings that stands for their album.
+    fn of<'a>(self, pressings: &[&'a Candidate]) -> Option<&'a Candidate> {
+        let pressings = pressings.iter().copied();
+        match self {
+            Self::Earliest => pressings.min_by_key(|of| (of.year.is_none(), of.year, &of.edition)),
+        }
     }
 }
 

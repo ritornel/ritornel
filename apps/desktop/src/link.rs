@@ -31,7 +31,7 @@ use ritornel_client::local::LocalServer;
 use ritornel_client::{Error, EventError, EventReceiver, NotRunning, local};
 use ritornel_contract::local::PreparingStatus;
 use ritornel_contract::methods::ServerStatus;
-use ritornel_contract::{Event, NoParams};
+use ritornel_contract::{Event, LibraryChange, NoParams};
 
 use crate::logs;
 use crate::net::{Net, rt};
@@ -555,6 +555,9 @@ impl Link {
                         continue;
                     }
                 };
+                if is_identification_alone(&event) {
+                    continue;
+                }
                 if link
                     .update(cx, |link, cx| {
                         let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
@@ -587,6 +590,13 @@ impl Link {
     pub(crate) fn connect(&mut self, net: Arc<Net>, events: EventReceiver, cx: &mut Context<Self>) {
         self.connected(net, events, false, cx);
     }
+}
+
+/// Whether an event says only that an album was matched, or a match decided
+/// about, which nothing in this app shows. A library that is being identified
+/// sends one every half a minute.
+fn is_identification_alone(event: &Event) -> bool {
+    matches!(event, Event::Library(event) if event.changed == [LibraryChange::Identification])
 }
 
 pub(crate) type ServerStop = Shared<BoxFuture<'static, ()>>;
@@ -1112,6 +1122,49 @@ mod tests {
             wait_for(cx, |_| received.get() == 1);
             assert!(!away_seen.get());
             assert!(link.read_with(cx, |link, _| link.net().is_some()));
+        }
+
+        /// It would have the open page read again for nothing.
+        #[gpui::test]
+        fn identification_alone_is_passed_over(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let (net, events, to_client) = rt().block_on(async {
+                let (to_server, _from_client) = mpsc::channel::<String>(16);
+                let (to_client, from_server) = mpsc::channel::<String>(16);
+                let mut client = Client::over_memory(to_server, from_server);
+                let events = client.take_events();
+                let net = Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub));
+                (net, events, to_client)
+            });
+            let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let hears = Rc::clone(&heard);
+            let link = cx.update(unlinked);
+            let _sub = cx.update(|cx| {
+                cx.subscribe(&link, move |_, event, _| {
+                    if let LinkEvent::Server(Event::Library(event)) = event {
+                        hears.borrow_mut().push(event.library_revision);
+                    }
+                })
+            });
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let changes = [
+                json!(["identification"]),
+                json!(["metadata", "identification"]),
+                json!(["identification"]),
+                json!(["stats"]),
+            ];
+            rt().block_on(async {
+                for (revision, changed) in (1..).zip(changes) {
+                    let frame = Frame::Notification(Notification {
+                        method: EVENT_METHOD.to_owned(),
+                        params: Some(json!({ "topic": "library", "libraryRevision": revision,
+                            "catalogRevision": 1, "changed": changed })),
+                    });
+                    assert!(to_client.send(frame.encode()).await.is_ok());
+                }
+            });
+            wait_for(cx, |_| heard.borrow().last() == Some(&4));
+            assert_eq!(*heard.borrow(), [2, 4]);
         }
     }
 }

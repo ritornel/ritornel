@@ -21,6 +21,8 @@ pub mod identification;
 pub mod identification_store;
 pub mod list;
 pub mod lookup_store;
+pub mod match_decisions;
+pub mod match_row;
 pub mod media;
 pub mod platform;
 pub mod replay_gain;

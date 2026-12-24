@@ -468,6 +468,22 @@ fn identification_is_shown_in_a_terminal() {
         ctl(&["identification", "list", "--outcome", "maybe"]).code,
         Some(2)
     );
+    // There is no album to decide about, and each command says so.
+    let nobody = ritornel_client::contract::Id::from_bytes([9; 16]);
+    let release = ritornel_client::contract::ReleaseId::from(nobody).to_string();
+    let decision = ritornel_client::contract::DecisionId::from(nobody).to_string();
+    for (args, code, says) in [
+        (&["accept", &release][..], 2, "no such release"),
+        (&["refuse", &release, "c1"], 2, "no such release"),
+        (&["refuse", "Tin Weather"], 2, "name the release by its ID"),
+        (&["replace", &release, "c1"], 2, "no such release"),
+        (&["undo", &decision], 1, "no such choice or refusal"),
+        (&["undo", &release], 2, "name the decision by its ID"),
+    ] {
+        let ended = ctl(&[&["identification"], args].concat());
+        assert_eq!(ended.code, Some(code), "{ended:?}");
+        assert!(ended.stderr.contains(says), "{ended:?}");
+    }
     let stopped = server.end("TERM");
     assert_eq!(stopped.code, Some(0), "{stopped:?}");
 

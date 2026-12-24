@@ -123,6 +123,8 @@ pub enum Error {
     /// The library changed between a resolution's plan and its write, so
     /// the plan was not written. It is made again.
     PlanStale,
+    /// The listener chose just that album for the release before.
+    AlreadyChosen,
     /// A write scoped as [`crate::WriteScope::NonCatalog`] changed the
     /// catalog, which is a bug in that write: it was rolled back.
     CatalogInNonCatalogWrite {
@@ -272,6 +274,7 @@ impl fmt::Display for Error {
             }
             Self::FailPoint => f.write_str("stopped at a fail point"),
             Self::PlanStale => f.write_str("the library changed while a resolution was planned"),
+            Self::AlreadyChosen => f.write_str("that album is chosen for the release already"),
             Self::CatalogInNonCatalogWrite { method } => write!(
                 f,
                 "{method}, a write scoped to leave the catalog alone, changed it: rolled back"

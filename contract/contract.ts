@@ -201,6 +201,9 @@ export const METHODS = {
   "curation.answers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "curation.answer": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "identification.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
+  "identification.choose": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
+  "identification.refuse": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
+  "identification.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "ops.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -332,6 +335,9 @@ export type MethodMap = {
   "curation.answers": { params: AnswersParams; result: AnswerList };
   "curation.answer": { params: AnswerParams; result: AnswerGot };
   "identification.list": { params: IdentificationListParams; result: IdentificationList };
+  "identification.choose": { params: IdentificationChooseParams; result: MatchChosen };
+  "identification.refuse": { params: IdentificationRefuseParams; result: MatchRefused };
+  "identification.undo": { params: IdentificationUndoParams; result: MatchUndone };
   "ops.db": { params: NoParams; result: DbInspection };
   "ops.table": { params: OpsTableParams; result: TablePage };
   "ops.entity": { params: OpsEntityParams; result: EntityProvenance };
@@ -1441,6 +1447,11 @@ export type Choice = {
    */
   mbReleaseId?: string,
 };
+
+/**
+ * How `identification.choose` takes the edition it names.
+ */
+export type ChooseMode = "accept" | "look_up";
 
 /**
  * What sort of program a client is. It is for logs and for display, and
@@ -3816,7 +3827,7 @@ export type ErrorData = {
  * is read as one this side does not know, which a client treats as
  * an error with no reason it can act on.
  */
-export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "hub_only" | "no_library" | "no_player" | "player_busy" | "player_unreachable" | "server_unreachable" | "unknown_server" | "hub_unreachable" | "query_session_closed" | "fixed_volume" | "not_a_hub" | "not_linked" | "loopback_only" | "another_key" | "another_hub" | "another_library" | "refused" | "link_changed" | "rotation_unconfirmed" | "attempt_used" | "bad_send_stamps" | "malformed_record" | "export_folder_inside" | "export_folder_missing" | "export_failed" | "applied" | "dry_run" | "no_credentials" | "not_signed_in" | "no_machine_id" | "no_time_zones" | "scan_running" | "lookups_off" | "no_discs" | "no_devices" | "busy" | "not_attached" | "rules_stale" | "actions_expired" | "folder_taken" | "signature" | "ignored" | "not_read" | "never_read" | "forgotten" | "unknown_family" | "syncing" | "replay_gain_unread" | "log_too_long" | "not_removable" | "not_ejectable" | "disk_unknown" | "attached_again" | "eject_failed" | "no_backup_place" | "backup_place_missing" | "backup_place_inside" | "backup_place_foreign" | "backup_place_unclear" | "backup_running" | "library_settling" | "backup_failed" | (string & {});
+export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "hub_only" | "no_library" | "no_player" | "player_busy" | "player_unreachable" | "server_unreachable" | "unknown_server" | "hub_unreachable" | "query_session_closed" | "fixed_volume" | "not_a_hub" | "not_linked" | "loopback_only" | "another_key" | "another_hub" | "another_library" | "refused" | "link_changed" | "rotation_unconfirmed" | "attempt_used" | "bad_send_stamps" | "malformed_record" | "export_folder_inside" | "export_folder_missing" | "export_failed" | "applied" | "dry_run" | "no_credentials" | "not_signed_in" | "no_machine_id" | "no_time_zones" | "scan_running" | "lookups_off" | "already_chosen" | "no_discs" | "no_devices" | "busy" | "not_attached" | "rules_stale" | "actions_expired" | "folder_taken" | "signature" | "ignored" | "not_read" | "never_read" | "forgotten" | "unknown_family" | "syncing" | "replay_gain_unread" | "log_too_long" | "not_removable" | "not_ejectable" | "disk_unknown" | "attached_again" | "eject_failed" | "no_backup_place" | "backup_place_missing" | "backup_place_inside" | "backup_place_foreign" | "backup_place_unclear" | "backup_running" | "library_settling" | "backup_failed" | (string & {});
 
 /**
  * The params of an event notification: the topic, and what it carries.
@@ -5829,6 +5840,16 @@ export type Identification = {
    */
   releaseId: `release_${string}`,
   /**
+   * Stands for all that this row shows and that a decision about the release
+   * would rest on. `identification.choose` and `identification.refuse` take
+   * it, and refuse one that is of the past. A client reads nothing into it.
+   */
+  seen: string,
+  /**
+   * What the library shows it as. Left out once the library has it no more.
+   */
+  release?: LibraryRelease,
+  /**
    * What came of it.
    */
   outcome: Open<IdentificationOutcome>,
@@ -5840,24 +5861,80 @@ export type Identification = {
   step?: string,
   /**
    * Why no album was found, or why this one is only suggested, where there
-   * is more to say: a word, such as `no_candidate` or `incomplete_answer`.
+   * is more to say: a word, such as `no_candidate`, `incomplete_answer`, or
+   * `refused` when a listener refused the album that was found.
    */
   reason?: string,
   /**
-   * The album that it is. An `attached` or `suggested` release has one, and
-   * no other does. Its `edition` stands for the album: which pressing the
-   * files are of is not known.
+   * The album that it is. An `attached`, `suggested` or `chosen` release
+   * has one, and no other does. Its `edition` stands for the album: which
+   * pressing the files are of is not known.
    */
   matched?: MatchedRelease,
+  /**
+   * For a `tie`: what fits, one of each album when a disc named them, and
+   * ten at most.
+   */
+  tied: Array<MatchedRelease>,
   /**
    * When it was decided, as Unix milliseconds.
    */
   decidedAtMs: number,
+  /**
+   * For a `chosen` release: the listener's choice, which
+   * `identification.undo` takes.
+   */
+  choiceDecisionId?: `decision_${string}`,
+  /**
+   * Choices for other files than the release has now, the oldest first. Each
+   * counts again once one release has just the files it was made for.
+   */
+  dormantChoices: Array<MatchDecision>,
+  /**
+   * How many older ones there are besides the ten listed.
+   */
+  moreDormantChoices: number,
+  /**
+   * What a listener said that its files are not, the oldest first. The hub
+   * finds neither the release nor its album for any of them again.
+   */
+  refusals: Array<MatchDecision>,
+  /**
+   * How many older ones there are besides the ten listed.
+   */
+  moreRefusals: number,
 };
 
 /**
- * The result of `identification.list`: one page of what was decided. A
- * release that is not in it, asked for alone, has yet to be identified.
+ * The params of `identification.choose`: the release is this album.
+ */
+export type IdentificationChooseParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The release of the library.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * The `seen` of its row, as the listener was shown it. When that is
+   * another by now, nothing is chosen, and the answer is `plan_stale`.
+   */
+  seen: string,
+  /**
+   * The edition it is.
+   */
+  edition: NamedEdition,
+  /**
+   * Whether that is the one listed, or one to look up.
+   */
+  mode: ChooseMode,
+};
+
+/**
+ * The result of `identification.list`: one page of what was found and
+ * decided.
  */
 export type IdentificationList = {
   /**
@@ -5885,7 +5962,8 @@ export type IdentificationList = {
  */
 export type IdentificationListParams = {
   /**
-   * Only what was decided about this release.
+   * Only this release. It is given also when nothing was found or decided
+   * about it, as `pending`.
    */
   releaseId?: `release_${string}`,
   /**
@@ -5898,7 +5976,8 @@ export type IdentificationListParams = {
    */
   beforeReleaseId?: `release_${string}`,
   /**
-   * How many at most, from 1 to 500: 50 when left out.
+   * How many at most, from 1 to 500: 50 when left out. A page with much to
+   * say has fewer.
    */
   limit?: number,
 };
@@ -5909,7 +5988,44 @@ export type IdentificationListParams = {
  * The set is open where a server writes it: a client shows a word a newer
  * server adds as it came. A server refuses one it does not know in params.
  */
-export type IdentificationOutcome = "attached" | "suggested" | "tie" | "nothing";
+export type IdentificationOutcome = "attached" | "suggested" | "tie" | "nothing" | "chosen" | "pending";
+
+/**
+ * The params of `identification.refuse`: the release is not this album.
+ */
+export type IdentificationRefuseParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The release of the library.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * The `seen` of its row, as the listener was shown it. When that is
+   * another by now, nothing is refused, and the answer is `plan_stale`.
+   */
+  seen: string,
+  /**
+   * The edition that the row shows, as `matched` or among `tied`.
+   */
+  edition: NamedEdition,
+};
+
+/**
+ * The params of `identification.undo`.
+ */
+export type IdentificationUndoParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The choice or refusal to undo.
+   */
+  decisionId: `decision_${string}`,
+};
 
 /**
  * One picture folder the library takes artists' portraits from.
@@ -7474,7 +7590,7 @@ export type LayoutMethod = "log" | "cue" | "renamed_cue" | "accuraterip" | "cddb
  * What kind of change a library write made, for a client deciding what to
  * read again.
  */
-export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | (string & {});
+export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | (string & {});
 
 /**
  * The params of `library.create`.
@@ -7542,6 +7658,39 @@ export type LibraryEvent = {
    * What kind of change it was, in order and each once.
    */
   changed: Array<LibraryChange>,
+};
+
+/**
+ * A release of the library, as it is shown. A name of more than 200
+ * characters is cut, and ends in an ellipsis.
+ */
+export type LibraryRelease = {
+  /**
+   * Its title. Omitted while the library has none.
+   */
+  title?: string,
+  /**
+   * Who it is by.
+   */
+  artist?: string,
+  /**
+   * The year it came out.
+   */
+  year?: number,
+  /**
+   * Its cover, for `GET /v1/images/{imageId}/{size}`.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * How many tracks its files are of, those that are missing included. A
+   * decision about the release is about all of these files.
+   */
+  trackCount: number,
+  /**
+   * How many of those tracks have no file that is there. While there is one,
+   * the hub does not look the album up by itself.
+   */
+  missingTrackCount: number,
 };
 
 /**
@@ -8451,6 +8600,145 @@ export type MasterPullSample = {
 };
 
 /**
+ * The result of `identification.choose`.
+ */
+export type MatchChosen = {
+  /**
+   * The choice.
+   */
+  decisionId: `decision_${string}`,
+  /**
+   * The release that was chosen. The service may have joined the one that
+   * was asked for to another, which this is then.
+   */
+  release: MatchedRelease,
+  /**
+   * Why one that was looked up does not fit the files, if it does not: a
+   * word, as `reason` of `identification.list` has. It is chosen all the
+   * same.
+   */
+  misfit?: string,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * A decision of the listener's about an album at an online service.
+ */
+export type MatchDecision = {
+  /**
+   * The decision, which `identification.undo` takes.
+   */
+  decisionId: `decision_${string}`,
+  /**
+   * The album that it is about.
+   */
+  release: MatchedRelease,
+};
+
+/**
+ * The result of `identification.refuse`.
+ */
+export type MatchRefused = {
+  /**
+   * The refusal.
+   */
+  decisionId: `decision_${string}`,
+  /**
+   * The release that was refused.
+   */
+  release: MatchedRelease,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The result of `identification.undo`.
+ */
+export type MatchUndone = {
+  /**
+   * The undo.
+   */
+  decisionId: `decision_${string}`,
+  /**
+   * The choice or refusal that it undid.
+   */
+  undoesDecisionId: `decision_${string}`,
+  /**
+   * The title of the release that was about.
+   */
+  title: string,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
  * An album at an online service, as the service told of it: one release of it,
  * or the album alone. A name of more than 200 characters is cut, and ends in
  * an ellipsis.
@@ -8583,6 +8871,21 @@ export type Mp3 = { "type": "v0" } | { "type": "v2" } | { "type": "cbr",
    * The bitrate in kbps.
    */
   bitrateKbps: number,
+};
+
+/**
+ * An edition as a call names it. It is an [`ExternalId`] that is sent, so it
+ * takes no field that the server does not know.
+ */
+export type NamedEdition = {
+  /**
+   * The service and the kind of thing, such as `musicbrainz:release`.
+   */
+  scheme: string,
+  /**
+   * The ID there.
+   */
+  value: string,
 };
 
 /**

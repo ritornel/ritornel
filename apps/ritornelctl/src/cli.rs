@@ -954,8 +954,20 @@ enum CurationCommand {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum IdentificationCommand {
-    /// List what was decided, newest releases first.
+    /// List what was found and decided, newest releases first.
     List(IdentificationListArgs),
+    /// Accept the album that is listed for a release.
+    Accept(MatchArgs),
+    /// Refuse the album that is listed for a release.
+    ///
+    /// The hub does not find that album for its files again.
+    Refuse(MatchArgs),
+    /// Assign a MusicBrainz release to a library release.
+    ///
+    /// The hub looks it up, and says if it does not fit the files.
+    Replace(ReplaceMatchArgs),
+    /// Undo an accept, a refuse or a replace.
+    Undo(UndoMatchArgs),
     /// Show whether the hub looks albums up online by itself.
     ///
     /// Lookups send release IDs from your files' tags, disc IDs and the track
@@ -965,8 +977,43 @@ pub(crate) enum IdentificationCommand {
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct MatchArgs {
+    /// The release, by its ID, as `identification list` shows it.
+    #[arg(value_name = "release")]
+    pub(crate) release: String,
+    /// The release ID that you saw listed for it, at the service. If it is not
+    /// listed by now, nothing is changed. Without it, the only one listed.
+    #[arg(value_name = "edition")]
+    pub(crate) edition: Option<String>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct ReplaceMatchArgs {
+    /// The release, by its ID, as `identification list` shows it.
+    #[arg(value_name = "release")]
+    pub(crate) release: String,
+    /// MusicBrainz release ID.
+    #[arg(value_name = "musicbrainz-release-id")]
+    pub(crate) edition: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct UndoMatchArgs {
+    /// The decision, by its ID, as `identification list` shows it.
+    #[arg(value_name = "decision")]
+    pub(crate) decision: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct IdentificationListArgs {
-    /// Only this outcome: `attached`, `suggested`, `tie` or `nothing`.
+    /// Only this outcome: `attached`, `suggested`, `tie`, `nothing`, `chosen`
+    /// or `pending`.
     #[arg(long, value_name = "outcome")]
     pub(crate) outcome: Option<String>,
     /// Only this release, by its ID.

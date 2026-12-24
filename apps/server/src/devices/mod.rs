@@ -554,6 +554,12 @@ impl Lines {
         self.woken.notify_all();
     }
 
+    /// Whether the library has changed since it was last acted on.
+    #[cfg(test)]
+    pub(crate) fn heard_library(&self) -> bool {
+        lock(&self.heard).library.is_some()
+    }
+
     fn stop(&self) {
         lock(&self.heard).stop = true;
         self.woken.notify_all();
