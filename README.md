@@ -70,11 +70,11 @@ From its first start, a hub looks its albums up at [MusicBrainz](https://musicbr
 To stop it, put this in `config.toml` in the data directory and start the server again:
 
 ```toml
-[identification]
-lookups = false
+[lookups]
+enabled = false
 ```
 
-`ritornel-server serve --no-lookups` leaves it off for one run, such as one on a copy of a library. Looking up a folder yourself to correct its album is another setting (`ritornelctl curation musicbrainz on`), and is off until you turn it on.
+`ritornel-server serve --no-lookups` leaves it off for one run, such as one on a copy of a library. Looking up a folder yourself to correct its album is another setting (`ritornelctl curation musicbrainz on`), and is off until you turn it on. To have MusicBrainz asked nothing at all, whoever asks, put `musicbrainz = false` in the same section.
 
 ## Last.fm
 

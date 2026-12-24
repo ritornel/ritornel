@@ -158,8 +158,8 @@ each is. It sends the release IDs in your files' tags, disc IDs, and the track
 lengths of discs, and no file name or path. To stop it, put this in
 config.toml and start the server again:
 
-  [identification]
-  lookups = false
+  [lookups]
+  enabled = false
 
 Exit codes:
   0    Stopped cleanly

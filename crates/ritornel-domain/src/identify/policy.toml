@@ -4,14 +4,13 @@
 #
 # Every step only suggests what it finds, as a listener has no way yet to
 # refuse a match. `[identification.policy]` in the server's config.toml can
-# change any setting: those of `fit`, and a step's by its kind.
+# change any setting: those of `fit`, a step's by its kind, and with `order`,
+# which names every step, the order.
 version = 5
 
 # When a release fits the files, whichever step found it. Shares and
 # likenesses are from 0 to 1, and the least that passes.
 [fit]
-# An album of fewer files is not compared.
-min_files = 3
 # How far a file's length may be from its track's.
 length_tolerance_ms = 3000
 # The share of titles that match, in order.
@@ -33,7 +32,8 @@ names = 3
 various_over = 2
 various_files = 3
 
-# A release that the album's files name by its ID at a service.
+# A release that the album's files name by its ID at a service, however few
+# they are.
 [[step]]
 kind = "file_identifier"
 on = true
@@ -50,6 +50,8 @@ max_identifiers = 4
 [[step]]
 kind = "disc_id"
 on = true
+# An album of fewer files is not looked up: one or two lengths tell little.
+min_files = 3
 outcome = "ask"
 # Which release stands for the album when several of its pressings fit:
 # `earliest`, the one of the earliest year where that is known, and of those
@@ -63,6 +65,8 @@ representative = "earliest"
 [[step]]
 kind = "toc"
 on = true
+# As for `disc_id`.
+min_files = 3
 outcome = "ask"
 # Whether to try it only when no step before it found a release to test. A tie
 # or an attached release ends the search in any case.

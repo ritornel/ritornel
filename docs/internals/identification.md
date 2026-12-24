@@ -57,14 +57,15 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 
 ## The policy
 
-`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version, the limits of the fit test (`[fit]`), and a list of steps. There are three kinds of step: `file_identifier` tries the identifiers in the files, `disc_id` the IDs of the album's discs, and `toc` their tables of contents. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only suggested (`ask`, as a match that may not be the only one always is). Every step is shipped as `ask`. `file_identifier` also says which identifier schemes to try and in what order, `disc_id` and `toc` which of several pressings stands for the album, and `toc` whether it waits for the others to find nothing. The file has a comment for each setting.
+`policy.toml`, beside the rules, holds every number and choice they use, and is built into the program. It is a version, the limits of the fit test (`[fit]`), and a list of steps. There are three kinds of step, tried in the order of the list: `file_identifier` tries the identifiers in the files, `disc_id` the IDs of the album's discs, and `toc` their tables of contents. A step says whether it is `on`, whether a release that fits may be attached (`attach`) or only suggested (`ask`, as a match that may not be the only one always is). Every step is shipped as `ask`. `file_identifier` also says which identifier schemes to try and in what order, `disc_id` and `toc` how many files an album needs (3) and which of several pressings stands for it, and `toc` whether it waits for the others to find nothing. The file has a comment for each setting.
 
 **Every step tests by the same limits.** What fits the files does not depend on how it was found, so a release that one step refuses for its fit is refused by every other.
 
-`Policy::effective` lays overrides over the shipped policy. They are a table `fit` for the limits and one for each step, by its kind, with only the settings that change. A hub takes them from `[identification.policy]` in its `config.toml`:
+`Policy::effective` lays overrides over the shipped policy. They are a table `fit` for the limits and one for each step, by its kind, with only the settings that change, and `order`, which names every step once and says in which order to try them. A hub takes them from `[identification.policy]` in its `config.toml`:
 
 ```toml
 [identification.policy]
+order = ["disc_id", "file_identifier", "toc"]
 fit.titles = 0.95
 file_identifier.outcome = "attach"
 ```
@@ -79,7 +80,6 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 
 | Rule | Reason when it fails (`Misfit`) |
 |---|---|
-| There are at least 3 files. | `TooFewFiles` |
 | Every file and every track of the release has a known length, hidden tracks too. | `UnknownLength` |
 | There are as many tracks as files. | `TrackCount` |
 | Each file is within 3 seconds of its track. | `Lengths` |
@@ -88,7 +88,7 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 | The album's name is at least 0.8 alike to the release's title or its album's. | `Album` |
 | The files' names for the album say the same kinds of version (live, acoustic, demo, remix or karaoke) as the release does in its titles and notes, or neither says any. | `Version` |
 
-The steps add `NoEvidence`, when there is nothing to look a release up by, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `SeveralFit`, when releases that cannot be told apart fit. When nothing fits, the reason is that of what came nearest.
+The steps add `NoEvidence`, when there is nothing to look a release up by, `TooFewFiles`, when an album has fewer than 3 files and only its discs could tell which it is, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `SeveralFit`, when releases that cannot be told apart fit. When nothing fits, the reason is that of what came nearest.
 
 - **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s".
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side.
@@ -137,7 +137,7 @@ The table is apart from the listener's own answers. Nothing here is written to `
 
 A withdrawn decision is deleted. The release is pending in every case, so the next job looks it up afresh and stores what it finds. A demoted match is pending until then, also when the change is undone. Another reader of a service's replies makes a release pending as well, and leaves its decision as it is.
 
-**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step still attaches, and the release still fits by the limits in force. The ID is the one it was looked up by, or the decision would be withdrawn. Nothing is asked for this, and it holds with lookups off.
+**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step is the first of the policy's and still attaches, and the release still fits by the limits in force. The ID is the one it was looked up by, or the decision would be withdrawn. Nothing is asked for this, and it holds with lookups off.
 
 **Every other match has a cost.** With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, though most would be attached again. The check cannot spare them. A second album that did not fit the old name may fit the new one, and then the files are a tie. Only the release that was found is stored, and none that was rejected, so only a search can tell.
 
@@ -147,7 +147,7 @@ A release of which every file is away, as on a drive that is not there, cannot b
 
 One task in the server (`identifying::run`) looks at the library as the server starts, after a scan, and after any other change to the catalog, such as a correction that the listener confirms. It reads the library in one snapshot (`Catalog::identifiable`), with a `Mark` that says how far the library had come, and checks the decisions. It does not look while a scan runs or the catalog is behind the files. While a job runs, the job does it, between two lookups. So a change counts once the lookup under way has ended, which takes a few seconds and up to some minutes when the service does not answer.
 
-Only when lookups are on and a release is pending does it start a job, of the kind `identify`. So a server with nothing to look up writes no job. The worker that claims jobs hands it back to the task, and a scan never waits for a service.
+Only when lookups are on and there is new work does it start a job, of the kind `identify`. New work is a pending release that no job has had with the files it has now. So a server with nothing new to look up writes no job. The worker that claims jobs hands it back to the task, and a scan never waits for a service.
 
 1. **Order.** The job takes the pending releases by plays, the most played first, and of those played alike the one added last. It begins after the release that the job before it tried last, and goes round to the start. Releases whose lookups always fail so keep no other waiting. The place is in memory, and a restart begins at the top.
 2. **Look up.** Requests have `Priority::Background`, over the client that a listener's lookups use, so they go behind those and keep to one limit with them. A lookup that fails is no decision: the release has what it had, and is pending still.
@@ -155,9 +155,14 @@ Only when lookups are on and a release is pending does it start a job, of the ki
 
 **The end of a job.** It ends once every pending release was tried. It ends as failed after five lookups in a row without a usable answer (`UNANSWERED_IN_A_ROW`), as a service that is down gives none to any. There is no usable answer when the client has tried as often as it does (up to five times for a refusal) and the service cannot be reached, refuses or does not reply in time, or when its reply cannot be read or contradicts itself. That the service has no such disc or release is an answer. Every usable answer starts the count again, also one of several about a release. A release that is decided without a lookup does not, and a table of contents that no disc can have is not looked up.
 
-**What a job leaves.** `jobs.get` names each release that a lookup failed for in `failedItems`, with its album and the reason, to a client that may see folders (`folders:manage`), as for any job.
+**What a job leaves.** The job's row stays, and `jobs.get` names each release that a lookup failed for in `failedItems`, with its album and the reason, to a client that may see folders (`folders:manage`), as for any job.
 
-**The next job.** While any release is pending, the task looks again an hour after a job was started or ended (`RETRY_AFTER`), however it ended, also when it was cancelled before it began or before it had read the library. An hour is long enough for most outages and lost connections, and nobody waits for the answer. It costs one read of the library, and five lookups when nothing has changed.
+**The next hour.** While any release is pending, the task looks again an hour after a job was started or ended (`RETRY_AFTER`), however it ended, also when it was cancelled before it began or before it had read the library. An hour is long enough for most outages and lost connections, and nobody waits for the answer. When all that is pending is what a job left, the task tries it again itself, with no job (`retry`): an outage of a week leaves one job in the list, and not a hundred. It costs one read of the library, and four lookups when nothing has changed, as it counts the failure it comes after.
+
+- **Once a lookup is answered,** the releases that no lookup was ever begun for are new work, and have a job, with progress to follow and a way to stop it. Those that a lookup had failed for are tried on without one. When one of them succeeds, its decision is all there is to see of it, and the old job still names the release among what failed.
+- **What was left is in memory.** The first look after a start takes every pending release for new work.
+
+Any other job that asks a service in the background follows the same rule: a row for new work, and none for trying again.
 
 **What an interrupted job loses.** A job that is cancelled (`jobs.cancel`), and one that the server stops, store what was decided before that. A crash loses the decisions since the last store, which are made again. Nothing is stored about the job's progress but its counters, and the next run of the server takes the job up again. When the end of a job cannot be written, the task tries again each minute (`WRITE_AGAIN_AFTER`) until it is, or the server stops: a job that is still running would keep every other from starting.
 
@@ -166,11 +171,12 @@ Only when lookups are on and a release is pending does it start a job, of the ki
 **A hub looks its albums up unless its configuration says not to.** From its first start with this, a new hub, an upgraded one and one put back from a backup alike, it sends MusicBrainz what the steps look a release up by: the release IDs in the files' tags, disc IDs, and the tables of contents of discs. No name, title or path is sent. To stop it:
 
 ```toml
-[identification]
-lookups = false
+[lookups]
+enabled = false
 ```
 
-- **The file decides.** `lookups` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says.
+- **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says.
+- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. `enabled` is about what the hub looks up by itself alone.
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
 - **With lookups off** no request is sent and no job is started, and decisions are still checked. A job that an earlier run left ends as cancelled.
 - **It is not `curation.lookups`,** which allows the disc lookups that a listener asks for, and is off until a call turns it on ([`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
@@ -192,6 +198,7 @@ lookups = false
 - **The rules know no provider.** Schemes are words in the policy, and the domain takes a `Candidate` of its own, so `ritornel-domain` does not depend on `ritornel-source`.
 - **One set of limits.** Limits for each step would let a release attach by its disc that its tag was refused by, and nobody could say what fits an album.
 - **An album may be known by no release.** Some catalogues know an album only as such, and what is kept of it is enough to compare it by.
+- **A single is looked up by its ID alone.** Its files name the release, and the fit test only confirms it: one title, length, artist and name are enough for that. One or two lengths are too little to find a release by.
 - **Lengths are required.** Names and titles are shared by other editions, live records and covers. Lengths tell them apart.
 - **Two releases of one scheme that fit are none.** The files name both, and nothing in the test says which they are. A release of a later scheme cannot say either, so it is not asked.
 - **Pressings of one album are not a tie.** The same disc is often sold as several releases. Which of them the listener has does not change which album it is.

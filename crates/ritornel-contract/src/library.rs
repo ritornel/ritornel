@@ -435,7 +435,8 @@ pub struct ScanSummary {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobsList {
-    /// The newest jobs, newest first.
+    /// The newest 100 jobs, and the last scan of each folder where that is
+    /// older, all newest first.
     pub jobs: Vec<Job>,
 }
 

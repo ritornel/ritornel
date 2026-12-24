@@ -117,9 +117,17 @@ fn same_album_fits() {
 }
 
 #[test]
-fn two_files_are_too_few_and_three_enough() {
-    assert_eq!(judged(&files(2), &release(2)), Err(Misfit::TooFewFiles));
-    assert_eq!(judged(&files(3), &release(3)), Ok(()));
+fn single_fits_as_an_album_does() {
+    for tracks in 1..=3 {
+        assert_eq!(judged(&files(tracks), &release(tracks)), Ok(()));
+    }
+    // The one track it has must be the very one.
+    let mut other = release(1);
+    other.tracks[0].title = "Copper Hours".to_owned();
+    assert_eq!(judged(&files(1), &other), Err(Misfit::Titles));
+    let mut other = release(1);
+    other.tracks[0].length_ms = length(9);
+    assert_eq!(judged(&files(1), &other), Err(Misfit::Lengths));
 }
 
 #[test]
@@ -857,15 +865,18 @@ fn hidden_track_is_not_one_of_the_discs() {
 fn files_tell_enough_or_none_is_asked_for() {
     let policy = policy("");
     for step in policy.steps() {
-        let limits = match step {
-            Step::FileIdentifier(step) => step.limits(),
-            Step::DiscId(step) | Step::Toc { discs: step, .. } => step.limits(),
+        let tells = |album: &Album| tells_enough(album, step.min_files());
+        assert_eq!(tells(&files(3)), Ok(()));
+        // The files need name a release by its ID only once.
+        let short = match step {
+            Step::FileIdentifier(_) => Ok(()),
+            Step::DiscId(_) | Step::Toc { .. } => Err(Misfit::TooFewFiles),
         };
-        assert_eq!(tells_enough(&files(3), limits), Ok(()));
-        assert_eq!(tells_enough(&files(2), limits), Err(Misfit::TooFewFiles));
+        assert_eq!(tells(&files(2)), short);
+        assert_eq!(tells(&files(1)), short);
         let mut album = files(3);
         album.files[1].length_ms = None;
-        assert_eq!(tells_enough(&album, limits), Err(Misfit::UnknownLength));
+        assert_eq!(tells(&album), Err(Misfit::UnknownLength));
     }
 }
 

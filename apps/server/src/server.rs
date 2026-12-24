@@ -375,12 +375,15 @@ impl Server {
         // A build with the test hooks identifies albums against a loopback
         // fake alone, so that no test reaches the service by default.
         #[cfg(any(test, feature = "test-hooks"))]
-        let lookups = run.identification.lookups && musicbrainz_url.is_some();
+        let enabled = run.lookups.enabled && musicbrainz_url.is_some();
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let lookups = run.identification.lookups;
+        let enabled = run.lookups.enabled;
         let policy = Arc::new(run.identification.policy()?);
-        let (catalogue, online) =
-            crate::dispatch::catalogue(musicbrainz_url, Arc::clone(&policy)).unzip();
+        let services = run
+            .lookups
+            .musicbrainz
+            .then(|| crate::dispatch::catalogue(musicbrainz_url, Arc::clone(&policy)));
+        let (catalogue, online) = services.flatten().unzip();
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -399,8 +402,9 @@ impl Server {
                 #[cfg(any(test, feature = "test-hooks"))]
                 audio_pace: run.audio_pace,
                 lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
+                musicbrainz_off: !run.lookups.musicbrainz,
                 catalogue,
-                online: online.filter(|_| lookups),
+                online: online.filter(|_| enabled),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
                 #[cfg(feature = "transcode")]

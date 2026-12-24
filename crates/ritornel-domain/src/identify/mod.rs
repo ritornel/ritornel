@@ -370,34 +370,27 @@ fn compared<'a>(album: &Album, candidate: &'a Candidate) -> Vec<(usize, &'a Cand
     tracks.filter(|(_, of)| with_hidden || !of.hidden).collect()
 }
 
-/// Whether the files alone say enough to tell a release by. When they do not,
-/// none fits, and none need be asked for.
-pub fn tells_enough(album: &Album, limits: Limits<'_>) -> Result<(), Misfit> {
-    if album.files.len() < limits.0.min_files {
+/// Whether the files alone say enough for a step that needs `min_files` of them
+/// to look a release up.
+pub fn tells_enough(album: &Album, min_files: usize) -> Result<(), Misfit> {
+    if album.files.len() < min_files {
         return Err(Misfit::TooFewFiles);
     }
-    if !album.files.iter().all(|file| is_known(file.length_ms)) {
-        return Err(Misfit::UnknownLength);
-    }
-    Ok(())
+    all_known(album.files.iter().map(|file| file.length_ms))
 }
 
-fn is_known(length_ms: Option<u64>) -> bool {
-    length_ms.is_some_and(|length| length > 0)
+/// Without each length, no release fits.
+fn all_known(mut lengths: impl Iterator<Item = Option<u64>>) -> Result<(), Misfit> {
+    let known = lengths.all(|length| length.is_some_and(|length| length > 0));
+    known.then_some(()).ok_or(Misfit::UnknownLength)
 }
 
 /// Whether a release, all of it, is the album.
 pub fn fit(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<(), Misfit> {
-    tells_enough(album, limits)?;
     let Limits(limits) = limits;
+    all_known(album.files.iter().map(|file| file.length_ms))?;
     // Known for every track, also a hidden one that is not compared.
-    if !candidate
-        .tracks
-        .iter()
-        .all(|track| is_known(track.length_ms))
-    {
-        return Err(Misfit::UnknownLength);
-    }
+    all_known(candidate.tracks.iter().map(|track| track.length_ms))?;
     let tracks: Vec<_> = compared(album, candidate)
         .into_iter()
         .map(|(_, track)| track)

@@ -712,11 +712,45 @@ async fn nothing_is_asked_without_enough_to_go_by() {
         ..only(&ripped())
     };
     assert_eq!(found(&none, &fake).await, nothing(None, Misfit::NoEvidence));
-    let (mut few, _) = tagged(&FIRST);
+    let mut few = only(&ripped());
     few.album.files.pop();
     let short = nothing(Some("toc"), Misfit::TooFewFiles);
     assert_eq!(found(&few, &fake).await, short);
     assert!(fake.asked.lock().unwrap().is_empty());
+}
+
+/// A single is told by the release ID in its tags, and by nothing else.
+#[tokio::test]
+async fn single_is_looked_up_by_its_identifier_alone() {
+    for songs in [&FIRST[..1], &FIRST[..2]] {
+        let (mut single, fake) = tagged(songs);
+        single.album.files.truncate(songs.len());
+        single.identifiers.truncate(songs.len());
+        let (step, _, edition) = attached(found(&single, &fake).await);
+        assert_eq!((step, &*edition), ("file_identifier", TAG));
+        assert_eq!(fake.asked.lock().unwrap().len(), 1);
+        // The fit test still decides.
+        let (_, other) = tagged(&SECOND[..songs.len()]);
+        let refused = found(&single, &other).await;
+        assert_eq!(refused.step, Some("file_identifier"));
+        let Decision::Nothing(misfit) = refused.decision else {
+            panic!("{refused:?}");
+        };
+        assert!(misfit > Misfit::TooFewFiles, "{misfit:?}");
+    }
+}
+
+/// The order in which the policy names the steps is the one they are tried in.
+#[tokio::test]
+async fn steps_are_tried_in_the_order_of_the_policy() {
+    let (evidence, fake) = tagged(&FIRST);
+    let order = "order = [\"disc_id\", \"file_identifier\", \"toc\"]";
+    let by = async |policy: &str| {
+        let found = found_by(policy, &evidence, &fake).await.unwrap();
+        attached(found).0
+    };
+    assert_eq!(by("").await, "file_identifier");
+    assert_eq!(by(order).await, "disc_id");
 }
 
 #[test]
@@ -733,34 +767,39 @@ fn library_that_has_yet_to_be_migrated_is_refused() {
     assert!(refused.contains("needs migration"), "{refused}");
 }
 
-/// The library as the version before this table left it.
+/// The library as the version before this table left it: what later versions
+/// have otherwise is dropped, and made as it was then, with nothing in it.
 fn library_of_version_2(dir: &std::path::Path) -> std::path::PathBuf {
     let path = crate::testing::scanned_library(dir);
     let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "DROP TABLE release_identification;
-             DROP TRIGGER schema_migration_no_delete;
-             DELETE FROM schema_migration WHERE version = 3;",
-        )
-        .unwrap();
-    let schema = |of: &rusqlite::Connection| -> Vec<String> {
+    let clock = crate::testing::FixedClock::at(0);
+    let mut before = rusqlite::Connection::open_in_memory().unwrap();
+    crate::migrate::run(&mut before, &crate::migrate::LIBRARY[..2], &clock).unwrap();
+    // The tables come first, before what is on them.
+    let schema = |of: &rusqlite::Connection| -> Vec<(String, String)> {
         let mut all = of
             .prepare(
-                "SELECT sql FROM sqlite_schema
-                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                "SELECT format('%s %s', type, name), sql FROM sqlite_schema
+                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                 ORDER BY type <> 'table', name",
             )
             .unwrap();
-        let all = all.query_map([], |row| row.get(0)).unwrap();
-        all.collect::<Result<_, _>>().unwrap()
+        let all = all.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+        all.unwrap().collect::<Result<_, _>>().unwrap()
     };
-    let mut before = rusqlite::Connection::open_in_memory().unwrap();
-    let clock = crate::testing::FixedClock::at(0);
-    crate::migrate::run(&mut before, &crate::migrate::LIBRARY[..2], &clock).unwrap();
-    let trigger = "SELECT sql FROM sqlite_schema WHERE name = 'schema_migration_no_delete'";
-    let trigger: String = before.query_row(trigger, [], |row| row.get(0)).unwrap();
-    connection.execute_batch(&trigger).unwrap();
-    assert_eq!(schema(&connection), schema(&before));
+    let then = schema(&before);
+    let ledger = "DROP TRIGGER schema_migration_no_delete;
+                  DELETE FROM schema_migration WHERE version > 2;";
+    connection.execute_batch(ledger).unwrap();
+    for (name, _) in schema(&connection).iter().filter(|of| !then.contains(of)) {
+        let drop = name.replacen(' ', " IF EXISTS ", 1);
+        connection.execute_batch(&format!("DROP {drop}")).unwrap();
+    }
+    let left = schema(&connection);
+    for (_, sql) in then.iter().filter(|of| !left.contains(of)) {
+        connection.execute_batch(sql).unwrap();
+    }
+    assert_eq!(schema(&connection), then);
     path
 }
 
@@ -803,12 +842,13 @@ fn library_gains_an_empty_table_and_nothing_else() {
     );
     let mut connection = rusqlite::Connection::open(&path).unwrap();
     let clock = crate::testing::FixedClock::at(0);
-    let done = crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &clock).unwrap();
+    let this = &crate::migrate::LIBRARY[..3];
+    let done = crate::migrate::run(&mut connection, this, &clock).unwrap();
     assert_eq!((done.applied, done.version), (1, 3));
-    drop(connection);
     let mut after = rows(&path);
     assert_eq!(after.remove("release_identification"), Some(Vec::new()));
     assert_eq!(after, before);
+    crate::migrate::run(&mut connection, crate::migrate::LIBRARY, &clock).unwrap();
     assert!(Releases::open(&path).unwrap().ids().next().is_some());
 }
 
@@ -821,8 +861,9 @@ fn library_before_this_table_is_read_and_not_changed() {
     let path = library_of_version_2(scratch.path());
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(backup::recorded_schema(&path).unwrap(), Some(2));
+    let to = crate::LIBRARY_SCHEMA_VERSION;
     let pending = backup::pending_migrations(&path, Database::Library).unwrap();
-    assert_eq!(pending, Some(backup::Pending { from: 2, to: 3 }));
+    assert_eq!(pending, Some(backup::Pending { from: 2, to }));
     let copy = scratch.path().join("copy.db");
     backup::copy_database(&path, &copy).unwrap();
     assert_eq!(backup::recorded_schema(&copy).unwrap(), Some(2));
@@ -1692,6 +1733,9 @@ async fn retag_leaves_a_match_that_the_files_name() {
     assert_eq!(fate(&rig, ask), DEMOTED);
     assert_eq!(fate(&rig, "file_identifier.on = false"), WITHDRAWN);
     assert_eq!(fate(&rig, "fit.album = 1.0"), WITHDRAWN);
+    // Nor where a step before it may find another album by the new names.
+    let order = "order = [\"disc_id\", \"file_identifier\", \"toc\"]";
+    assert_eq!(fate(&rig, order), DEMOTED);
     named_by(&mut rig, &[TAG; 3], "Copper Hours");
     assert_eq!(fate(&rig, ""), WITHDRAWN);
 }

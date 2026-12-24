@@ -206,17 +206,21 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
         return false;
     };
     decision.matched.as_ref().is_none_or(|matched| {
-        let fits = |of: &Evidence| identify::fit(&of.album, matched, policy.limits()).is_ok();
+        let fits = |of: &Evidence| {
+            of.album.files.len() >= step.min_files()
+                && identify::fit(&of.album, matched, policy.limits()).is_ok()
+        };
         matched.id().is_some_and(|id| step.may_find(&id.scheme)) && files.is_none_or(fits)
     })
 }
 
 /// Whether a match that still fits is what the files name, so that a search
 /// would look up that release again and no other: their one release ID is what
-/// it was found by, and the step still attaches what that names. The files are
-/// known to have the identifiers that they had then.
+/// it was found by, and the step still attaches what that names. It has to be
+/// the first step, as one before it may find another album by the new names.
+/// The files are known to have the identifiers that they had then.
 fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> bool {
-    let found_by = policy.steps().find(|step| {
+    let found_by = policy.steps().next().filter(|step| {
         matches!(step, Step::FileIdentifier(_)) && decision.step.as_deref() == Some(step.name())
     });
     let named: BTreeSet<&Identifier> = files.identifiers.iter().flatten().collect();
@@ -308,7 +312,7 @@ async fn by_file_identifier(
     if to_try.is_empty() {
         return Ok(None);
     }
-    if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
+    if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
         return Ok(Some(Err(misfit)));
     }
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -361,7 +365,7 @@ async fn by_disc_id(
     if !any_disc(evidence) {
         return Ok(None);
     }
-    if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
+    if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
         return Ok(Some(Err(misfit)));
     }
     let contradicts = |_| unusable(services.discs.description());
@@ -409,7 +413,7 @@ async fn by_toc(
     if !any_disc(evidence) {
         return Ok(None);
     }
-    if let Err(misfit) = identify::tells_enough(&evidence.album, step.limits()) {
+    if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
         return Ok(Some(Err(misfit)));
     }
     let mut releases: Vec<DiscCandidate> = Vec::new();
@@ -616,6 +620,46 @@ mod tests {
         assert_eq!(candidate.title, "Tin Weather");
         assert_eq!(candidate.album_title.as_deref(), Some("Tin Weather Nights"));
         assert_eq!(candidate.version_notes, ["Live"]);
+    }
+
+    /// Kept in the library for as long as the match is, and read back by later
+    /// versions.
+    #[test]
+    fn match_is_stored_as_this_json() {
+        let candidate = Candidate {
+            edition: Some(Identifier {
+                scheme: "tin:release".to_owned(),
+                value: "2".to_owned(),
+            }),
+            album: None,
+            title: "Tin Weather".to_owned(),
+            artist: "Moss Arcade".to_owned(),
+            year: Some(1987),
+            country: Some("JP".to_owned()),
+            formats: vec!["CD".to_owned()],
+            link: Some("https://tin.example/2".to_owned()),
+            album_title: Some("Tin Weather Nights".to_owned()),
+            version_notes: vec!["Live".to_owned()],
+            artists: vec!["Moss Arcade".to_owned()],
+            tracks: vec![CandidateTrack {
+                hidden: false,
+                title: "Rain Desk".to_owned(),
+                length_ms: Some(180_000),
+            }],
+        };
+        let stored = concat!(
+            r#"{"edition":{"scheme":"tin:release","value":"2"},"album":null,"#,
+            r#""title":"Tin Weather","artist":"Moss Arcade","year":1987,"country":"JP","#,
+            r#""formats":["CD"],"link":"https://tin.example/2","#,
+            r#""album_title":"Tin Weather Nights","version_notes":["Live"],"#,
+            r#""artists":["Moss Arcade"],"#,
+            r#""tracks":[{"hidden":false,"title":"Rain Desk","length_ms":180000}]}"#
+        );
+        assert_eq!(serde_json::to_string(&candidate).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_str::<Candidate>(stored).unwrap(),
+            candidate
+        );
     }
 
     /// What a person tells two pressings apart by.

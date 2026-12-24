@@ -7,16 +7,18 @@
 //! lookups are on, it starts a job, and the worker of `jobs.rs`
 //! hands that job back to it, so that a scan never waits for a service. What
 //! is left to do is worked out from the library each time: a job that is cut
-//! off leaves nothing behind but its decisions.
+//! off leaves nothing behind but its decisions. What failed is tried again
+//! each hour with no job, so that an outage leaves one job and not hundreds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ritornel_contract::ReleaseId;
 use ritornel_engine::identification::{
-    Evidence, Failed, Mark, Policy, Services, StoredDecision, Versions, check, identify,
+    Evidence, EvidenceHashes, Failed, Mark, Policy, Services, StoredDecision, Versions, check,
+    identify,
 };
 use ritornel_engine::{
     Command, Error, Fingerprint, Id, Job, JobCancel, JobState, JobStop, LibraryStore, NewJob,
@@ -151,6 +153,15 @@ impl Identifying {
 /// The releases to identify, in the order to do it.
 type Pending = Vec<(Id, Evidence)>;
 
+/// What was left of a release to identify, when a job or a retry ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Left {
+    /// What it was to be identified by. With other files it is new work.
+    evidence: EvidenceHashes,
+    /// Whether a lookup of it has failed, and not only never begun.
+    tried: bool,
+}
+
 /// What the task remembers from one look to the next.
 #[derive(Debug, Default)]
 struct State {
@@ -161,6 +172,25 @@ struct State {
     /// has yet to look, a job was cancelled or the look failed, and no job is
     /// started before then.
     retry_at: Option<Instant>,
+    /// The releases that are no new work, and so have no job started for them.
+    left: BTreeMap<Id, Left>,
+}
+
+/// What a look found to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    None,
+    /// Releases that no job has had. A job was started, unless on hold.
+    New,
+    /// Only what a job or a retry left.
+    Left,
+}
+
+impl State {
+    /// Has the task look at once, as when an hour has passed.
+    fn look_now(&mut self) {
+        (self.seen, self.retry_at) = (None, None);
+    }
 }
 
 /// Runs until the server stops. `policy` says which decisions stand, also
@@ -174,29 +204,39 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             run_job(&core, job, shutdown, &mut state).await;
             continue;
         }
-        look_again(&core, &policy, &mut state).await;
+        if look_again(&core, &policy, &mut state).await {
+            retry(&core, &mut state).await;
+            continue;
+        }
         let retry_at = state.retry_at;
         tokio::select! {
             biased;
             () = stopped(&mut stop) => return,
             () = core.identifying().wake.notified() => {}
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
-                if retry_at.is_some() => state = State::default(),
+                if retry_at.is_some() => state.look_now(),
         }
     }
 }
 
-async fn look_again(core: &Arc<Core>, policy: &Arc<Policy>, state: &mut State) {
+/// Looks, and says whether it is time to try again what was left.
+async fn look_again(core: &Arc<Core>, policy: &Arc<Policy>, state: &mut State) -> bool {
     let seen = state.seen;
     let hold = seen.is_none().then_some(state.retry_at).flatten();
-    let policy = Arc::clone(policy);
-    let looked = core.run_in_flight(move |core| look(core, &policy, seen, hold.is_some()));
+    let is_due = seen.is_none() && hold.is_none();
+    let (policy, left) = (Arc::clone(policy), state.left.clone());
+    let looked = core.run_in_flight(move |core| look(core, &policy, seen, &left, hold.is_some()));
     let in_an_hour = Instant::now() + RETRY_AFTER;
     match looked.await {
         Some(Ok(None)) => {}
-        Some(Ok(Some((mark, left)))) => {
+        Some(Ok(Some((_, Work::Left)))) if is_due => return true,
+        Some(Ok(Some((mark, work)))) => {
             state.seen = Some(mark);
-            state.retry_at = left.then_some(hold.unwrap_or(in_an_hour));
+            state.retry_at = match work {
+                Work::None => None,
+                Work::New => Some(hold.unwrap_or(in_an_hour)),
+                Work::Left => Some(state.retry_at.unwrap_or(in_an_hour)),
+            };
         }
         Some(Err(failed)) => {
             warn!(error = %failed, "albums cannot be identified now");
@@ -207,18 +247,20 @@ async fn look_again(core: &Arc<Core>, policy: &Arc<Policy>, state: &mut State) {
             state.retry_at.get_or_insert(in_an_hour);
         }
     }
+    false
 }
 
-/// Checks the stored decisions if the library has changed, and
-/// starts a job if lookups are on and releases are left to identify, unless
-/// that is on `hold`. Returns how far the library had come and whether there
-/// is work for a job, or nothing when there was nothing to look at.
+/// Checks the stored decisions if the library has changed, and starts a job if
+/// lookups are on and there is new work, unless that is on `hold`. Returns how
+/// far the library had come and what there is to do, or nothing when there was
+/// nothing to look at.
 fn look(
     core: &Core,
     policy: &Policy,
     seen: Option<Mark>,
+    left: &BTreeMap<Id, Left>,
     hold: bool,
-) -> Result<Option<(Mark, bool)>, Error> {
+) -> Result<Option<(Mark, Work)>, Error> {
     let lookups = core.services.online.is_some();
     let checked = core.with_library(|_, library| {
         if !lookups && !library.any_decision()? {
@@ -233,11 +275,37 @@ fn look(
     let Some(Some((mark, pending))) = checked.transpose()? else {
         return Ok(None);
     };
-    let wanted = lookups && !pending.is_empty();
-    if wanted && !hold {
-        start_job(core)?;
+    if !lookups || pending.is_empty() {
+        return Ok(Some((mark, Work::None)));
     }
-    Ok(Some((mark, wanted)))
+    for (release, evidence) in &pending {
+        let had = left.get(release).map(|of| of.evidence);
+        if had != Some(evidence.hashes()?) {
+            if !hold {
+                start_job(core)?;
+            }
+            return Ok(Some((mark, Work::New)));
+        }
+    }
+    Ok(Some((mark, Work::Left)))
+}
+
+/// Tries what was left again, with no job to show for it, until a lookup is
+/// answered and something decided. What was never tried is new work from then
+/// on, and has a job as any other.
+async fn retry(core: &Arc<Core>, state: &mut State) {
+    let Some(online) = core.services.online.clone() else {
+        return;
+    };
+    let ended = carry(Pass::new(core, None, online), state).await;
+    match ended {
+        Some((End::Answered, _)) => {
+            state.left.retain(|_, left| left.tried);
+            state.look_now();
+        }
+        Some((End::Failed(why), _)) => debug!(error = %why, "albums can still not be identified"),
+        _ => {}
+    }
 }
 
 /// Checks the stored decisions against the library and the policy in force,
@@ -305,6 +373,8 @@ fn start_job(core: &Core) -> Result<(), Error> {
 enum End {
     /// Every release was tried.
     Done,
+    /// It is a retry, and something was decided by an answer.
+    Answered,
     /// It was asked to stop, or this run asks no service.
     Cancelled,
     /// The server is stopping. The next run takes the job up again.
@@ -328,43 +398,19 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
         // A run that had lookups on left it.
         (_, None) => End::Cancelled,
         (Ok(cancel), Some(online)) => {
-            let pass = Pass {
-                core: Arc::clone(core),
-                job: row,
-                cancel,
-                online,
-                progress: Progress::default(),
-                mark: None,
-                wakes: 0,
-                failed: BTreeMap::new(),
-                batch: Arc::default(),
-                stored_at: Instant::now(),
+            let pass = Pass::new(core, Some((row, cancel)), online);
+            let Some((end, failed)) = carry(pass, state).await else {
+                return;
             };
-            // In a task of its own, so that one that panics ends as failed
-            // and the next one runs.
-            let mut running = JoinSet::new();
-            running.spawn(pass.run());
-            let mut left = true;
-            let end = match running.join_next().await {
-                Some(Ok((end, pass))) => {
-                    if let Some(mark) = pass.mark {
-                        state.seen = Some(mark);
-                    }
-                    left = !matches!(end, End::Done) || !pass.failed.is_empty();
-                    let named = |(id, why)| (ReleaseId::from(id).to_string(), "failed", why);
-                    unanswered = pass.failed.into_iter().map(named).collect();
-                    end
-                }
-                Some(Err(failed)) => End::Failed(failed.to_string()),
-                None => return,
-            };
-            state.retry_at = left.then(|| Instant::now() + RETRY_AFTER);
+            let named = |(id, why)| (ReleaseId::from(id).to_string(), "failed", why);
+            unanswered = failed.into_iter().map(named).collect();
             end
         }
     };
     let (job_state, why) = match end {
         End::Stopping => return,
-        End::Done => (JobState::Succeeded, None),
+        // Only a retry ends so, and it has no job.
+        End::Done | End::Answered => (JobState::Succeeded, None),
         End::Cancelled => (JobState::Canceled, None),
         End::Failed(why) => {
             warn!(job_id = %job_id, error = %why, "albums could not all be identified");
@@ -380,6 +426,35 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
         server.finish_job(row, job_state, why.clone()).map(Some)
     })
     .await;
+}
+
+/// Carries out a pass, and remembers what it left. Returns how it ended, and
+/// the releases that a lookup failed for, or nothing as the server stops.
+async fn carry(pass: Pass, state: &mut State) -> Option<(End, BTreeMap<Id, String>)> {
+    // In a task of its own, so that one that panics ends as failed and the
+    // next one runs.
+    let mut running = JoinSet::new();
+    running.spawn(pass.run());
+    let (end, failed) = match running.join_next().await? {
+        Ok((end, pass)) => {
+            if let Some(mark) = pass.mark {
+                state.seen = Some(mark);
+                let had = std::mem::take(&mut state.left);
+                let left = pass.pending.into_iter().map(|(release, evidence)| {
+                    let before = had.get(&release).filter(|of| of.evidence == evidence);
+                    let tried =
+                        pass.failed.contains_key(&release) || before.is_some_and(|of| of.tried);
+                    (release, Left { evidence, tried })
+                });
+                state.left = left.collect();
+            }
+            (end, pass.failed)
+        }
+        Err(failed) => (End::Failed(failed.to_string()), BTreeMap::new()),
+    };
+    let is_done = matches!(end, End::Done) && failed.is_empty();
+    state.retry_at = (!is_done).then(|| Instant::now() + RETRY_AFTER);
+    Some((end, failed))
 }
 
 /// Writes part of a job's end, again and again until it is written or the
@@ -422,19 +497,21 @@ async fn write_end(
     }
 }
 
-/// One job.
+/// One go through the releases to identify: a job, or a retry of what one left.
 struct Pass {
     core: Arc<Core>,
-    job: i64,
-    cancel: JobCancel,
+    /// The job's row, and what stops it. A retry has none.
+    job: Option<(i64, JobCancel)>,
     online: Online,
     progress: Progress,
     /// How far the library had come when it was last read.
     mark: Option<Mark>,
     /// How often the task had been woken before that.
     wakes: u64,
+    /// What each release is identified by that is not decided yet.
+    pending: BTreeMap<Id, EvidenceHashes>,
     /// The releases that a lookup failed for, and why. They are not tried
-    /// again by this job.
+    /// again by this pass.
     failed: BTreeMap<Id, String>,
     /// The decisions that are yet to be stored.
     batch: Arc<BTreeMap<Id, StoredDecision>>,
@@ -443,6 +520,21 @@ struct Pass {
 }
 
 impl Pass {
+    fn new(core: &Arc<Core>, job: Option<(i64, JobCancel)>, online: Online) -> Self {
+        Self {
+            core: Arc::clone(core),
+            job,
+            online,
+            progress: Progress::default(),
+            mark: None,
+            wakes: 0,
+            pending: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            batch: Arc::default(),
+            stored_at: Instant::now(),
+        }
+    }
+
     async fn run(mut self) -> (End, Self) {
         let Err(end) = self.identify_all().await else {
             return (End::Done, self);
@@ -452,7 +544,7 @@ impl Pass {
         if matches!(stored, Ok(false))
             && let Ok(Some((mark, pending))) = self.check().await
         {
-            self.have_read(mark, &pending);
+            let _ = self.have_read(mark, &pending);
             let _ = self.store().await;
         }
         if !self.batch.is_empty() {
@@ -465,10 +557,11 @@ impl Pass {
     /// Tries every release that is to be identified, and errs with what ended
     /// it before that.
     async fn identify_all(&mut self) -> Result<(), End> {
-        let mut unanswered = 0;
+        // A retry comes after a lookup that got no answer.
+        let mut unanswered = u32::from(self.job.is_none());
         loop {
             let (mark, mut pending) = self.read().await?;
-            self.have_read(mark, &pending);
+            self.have_read(mark, &pending)?;
             pending.retain(|(id, _)| !self.failed.contains_key(id) && !self.batch.contains_key(id));
             self.progress.total = Some(self.progress.done + pending.len() as i64);
             self.save_progress().await?;
@@ -503,14 +596,18 @@ impl Pass {
             end = self.stopped() => return Err(end),
             found = self.online.identify(evidence, unanswered) => found,
         };
-        if let Some(stop) = self.cancel.stopped() {
-            return Err(stop.into());
+        if let Some(stop) = self.is_stopped() {
+            return Err(stop);
         }
         self.progress.done += 1;
         let mut end = Ok(());
         match found.map_err(|failed| End::Failed(failed.to_string()))? {
             Ok(decision) => {
                 Arc::make_mut(&mut self.batch).insert(release, decision);
+                self.pending.remove(&release);
+                if self.job.is_none() && *unanswered == 0 {
+                    end = Err(End::Answered);
+                }
             }
             Err(Failed { step, error }) => {
                 debug!(release = %release, step, %error, "a release was not identified");
@@ -550,16 +647,21 @@ impl Pass {
 
     /// Drops the decisions about releases whose evidence is another than they
     /// were made by.
-    fn have_read(&mut self, mark: Mark, pending: &[(Id, Evidence)]) {
+    fn have_read(&mut self, mark: Mark, pending: &[(Id, Evidence)]) -> Result<(), End> {
         self.mark = Some(mark);
-        if self.batch.is_empty() {
-            return;
+        let hashes = pending.iter().map(|(id, now)| Ok((*id, now.hashes()?)));
+        let hashes: Result<BTreeMap<_, _>, Error> = hashes.collect();
+        self.pending = ended_by(Some(hashes))?;
+        if !self.batch.is_empty() {
+            Arc::make_mut(&mut self.batch).retain(|release, decision| {
+                let still = self.pending.get(release) == Some(&decision.evidence);
+                if still {
+                    self.pending.remove(release);
+                }
+                still
+            });
         }
-        let pending: HashMap<_, _> = pending.iter().map(|(id, now)| (id, now)).collect();
-        Arc::make_mut(&mut self.batch).retain(|release, decision| {
-            let now = pending.get(release).and_then(|now| now.hashes().ok());
-            now == Some(decision.evidence)
-        });
+        Ok(())
     }
 
     fn store_is_due(&self) -> bool {
@@ -586,7 +688,10 @@ impl Pass {
     }
 
     async fn save_progress(&self) -> Result<(), End> {
-        let (job, progress) = (self.job, self.progress.clone());
+        let Some((job, _)) = self.job else {
+            return Ok(());
+        };
+        let progress = self.progress.clone();
         let saved = self
             .core
             .run_in_flight(move |core| {
@@ -611,14 +716,20 @@ impl Pass {
         ended_by(done.await.flatten())
     }
 
-    /// Resolves once the job is asked to stop, or the server is.
+    /// How this ends if the job is asked to stop, or the server is.
+    fn is_stopped(&self) -> Option<End> {
+        let job = self.job.as_ref().and_then(|(_, cancel)| cancel.stopped());
+        let is_stopping = *self.core.shutdown_signal().borrow();
+        job.map(End::from)
+            .or_else(|| is_stopping.then_some(End::Stopping))
+    }
+
+    /// Resolves once it is to stop.
     async fn stopped(&self) -> End {
         let mut stop = self.core.shutdown_signal();
         loop {
-            match self.cancel.stopped() {
-                Some(stop) => return stop.into(),
-                None if *stop.borrow() => return End::Stopping,
-                None => {}
+            if let Some(end) = self.is_stopped() {
+                return end;
             }
             tokio::select! {
                 biased;

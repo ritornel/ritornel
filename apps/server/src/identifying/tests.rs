@@ -265,18 +265,8 @@ impl Rig {
         let cancel = self
             .core
             .with_stores(|stores| stores.server().job_cancel(1, stop).unwrap());
-        Pass {
-            core: Arc::clone(&self.core),
-            job: 1,
-            cancel: cancel.unwrap(),
-            online: self.core.services.online.clone().unwrap(),
-            progress: Progress::default(),
-            mark: None,
-            wakes: 0,
-            failed: BTreeMap::new(),
-            batch: Arc::default(),
-            stored_at: Instant::now(),
-        }
+        let online = self.core.services.online.clone().unwrap();
+        Pass::new(&self.core, Some((1, cancel.unwrap())), online)
     }
 
     /// Has the running worker scan the folder again, to its end.
@@ -452,10 +442,12 @@ async fn timer_tries_again_what_failed_after_an_hour() {
     rig.ended(1).await;
     rig.fake.reply(DISC, 200, &fitting_reply().to_string());
     rig.pass_time(Duration::from_secs(3_590)).await;
-    assert_eq!(rig.jobs().len(), 1);
+    assert_eq!(rig.asked().len(), 1);
     rig.pass_time(Duration::from_secs(20)).await;
-    rig.ended(2).await;
+    until("decided", || rig.stored().len() == 1).await;
     assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
+    // It was no new work, and what failed is still to be seen.
+    assert_eq!(rig.ended(1).await[0].failed, 1);
     rig.stop().await;
 }
 
@@ -474,11 +466,14 @@ async fn service_that_is_down_is_left_alone() {
     );
     let first = rig.asked();
     assert_eq!(first.len(), 5);
-    // The next job goes on with those that were not tried.
+    // An hour later it goes on with those that were not tried, and gives up
+    // after one fewer, as the last before them got no answer either.
     rig.pass_time(Duration::from_secs(3_601)).await;
-    rig.ended(2).await;
+    rig.asked_times(9).await;
+    rig.look_again().await;
     let all = rig.asked();
-    assert_eq!(all.len(), 10);
+    assert_eq!(all.len(), 9);
+    assert_eq!(rig.jobs().len(), 1);
     assert!(
         all[5..7].iter().all(|path| !first.contains(path)),
         "{all:?}"
@@ -503,9 +498,9 @@ impl Rig {
     }
 }
 
-/// A service that refuses for hours: each hour a fresh job tries, with a count
-/// of its own, and once it answers every release is decided about. Nothing but
-/// the clock starts them.
+/// A service that refuses for hours: each hour the task tries, and once it
+/// answers every release is decided about. Nothing but the clock starts it,
+/// and one job is all that there is to see of it.
 #[tokio::test]
 async fn releases_left_by_a_refusing_service_are_tried_each_hour() {
     let mut rig = Rig::with("", |music| write_all_tagged(music, 7));
@@ -514,32 +509,81 @@ async fn releases_left_by_a_refusing_service_are_tried_each_hour() {
     }
     rig.start();
     let hour = Duration::from_secs(3_601);
-    let mut asked = HashSet::new();
-    for job in 1..=3 {
-        let jobs = rig.ended(job).await;
-        assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 5));
-        assert!(rig.stored().is_empty());
-        asked.extend(rig.asked());
-        if job == 2 {
-            // The two that the first job left were the first of the second's.
-            assert_eq!(asked.len(), 7);
-        }
-        if job == 3 {
-            for number in 1..=7 {
-                let none = r#"{"error":"Not Found"}"#;
-                rig.fake.reply(&release_id(number), 404, none);
-            }
-        }
+    rig.ended(1).await;
+    let mut asked = rig.asked().len();
+    for _ in 1..=3 {
         rig.pass_time(hour).await;
+        until("asked again", || rig.asked().len() > asked).await;
+        rig.look_again().await;
+        asked = rig.asked().len();
+        assert!(rig.stored().is_empty());
     }
-    let jobs = rig.ended(4).await;
-    assert_eq!((jobs[0].state, jobs[0].done), (JobState::Succeeded, 7));
-    assert_eq!(rig.stored().len(), 7);
-    // With nothing left there is nothing to wait for.
+    // The two that the job left were the first of the first hour's.
+    let tried: HashSet<String> = rig.asked().into_iter().collect();
+    assert_eq!(tried.len(), 7);
+    for number in 1..=7 {
+        let none = r#"{"error":"Not Found"}"#;
+        rig.fake.reply(&release_id(number), 404, none);
+    }
     rig.pass_time(hour).await;
-    rig.core.identifying().wake();
-    rig.pass_time(Duration::from_secs(1)).await;
-    assert_eq!(rig.jobs().len(), 4);
+    until("decided", || rig.stored().len() == 7).await;
+    // With nothing left there is nothing to wait for.
+    let asked = rig.asked().len();
+    rig.pass_time(hour).await;
+    rig.look_again().await;
+    assert_eq!(rig.asked().len(), asked);
+    let jobs = rig.ended(1).await;
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 5));
+    rig.stop().await;
+}
+
+/// Once a service answers again, what no job had come to is new work, which
+/// has a job to be followed and stopped by.
+#[tokio::test]
+async fn releases_never_tried_have_a_job_once_the_service_answers() {
+    let mut rig = Rig::with("", |music| write_all_tagged(music, 7));
+    for number in 1..=7 {
+        rig.fake.reply(&release_id(number), 400, "bad");
+    }
+    rig.start();
+    assert_eq!(rig.ended(1).await[0].state, JobState::Failed);
+    for number in 1..=7 {
+        let none = r#"{"error":"Not Found"}"#;
+        rig.fake.reply(&release_id(number), 404, none);
+    }
+    rig.pass_time(Duration::from_secs(3_601)).await;
+    let jobs = rig.ended(2).await;
+    // One was decided to find out that the service answers.
+    assert_eq!((jobs[0].state, jobs[0].done), (JobState::Succeeded, 6));
+    assert_eq!((rig.stored().len(), rig.asked().len()), (7, 12));
+    rig.stop().await;
+}
+
+/// What a scan adds has a job at once, and what failed before has none for
+/// it, whatever else changes in the library.
+#[tokio::test]
+async fn only_new_work_has_a_job() {
+    let mut rig = Rig::new("");
+    rig.fake.reply(DISC, 400, "bad");
+    rig.start();
+    rig.ended(1).await;
+    rig.rescan().await;
+    rig.look_again().await;
+    assert_eq!((rig.jobs().len(), rig.asked().len()), (1, 1));
+    // An album that has nothing to be looked up by, and yet is new.
+    let music = rig.scratch.path().join("music");
+    write_disc_as(&music.join("Bare"), "Bare");
+    std::fs::remove_file(music.join("Bare/Tin Weather.log")).unwrap();
+    rig.rescan().await;
+    let jobs = rig.ended(2).await;
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 1));
+    assert_eq!(rig.stored().len(), 1);
+    // As are other files of what failed.
+    let log = rig.folder().join("Tin Weather.log");
+    std::fs::remove_file(log).unwrap();
+    rig.rescan().await;
+    rig.ended(3).await;
+    assert_eq!(rig.stored().len(), 2);
     rig.stop().await;
 }
 
@@ -571,7 +615,7 @@ async fn library_that_cannot_be_looked_at_is_looked_at_again() {
     let db = rusqlite::Connection::open(library).unwrap();
     db.execute_batch("ALTER TABLE lookup_response RENAME TO put_away")
         .unwrap();
-    look(&rig.core, &policy(""), None, false).unwrap_err();
+    look(&rig.core, &policy(""), None, &BTreeMap::new(), false).unwrap_err();
     rig.start();
     rig.pass_time(Duration::from_secs(1)).await;
     db.execute_batch("ALTER TABLE put_away RENAME TO lookup_response")
@@ -815,8 +859,8 @@ async fn job_that_is_cancelled_asks_nothing_more() {
     rig.look_again().await;
     assert_eq!(rig.jobs().len(), 1);
     rig.pass_time(Duration::from_secs(3_601)).await;
-    rig.ended(2).await;
-    assert_eq!((rig.stored().len(), rig.asked().len()), (1, 2));
+    until("decided", || rig.stored().len() == 1).await;
+    assert_eq!((rig.jobs().len(), rig.asked().len()), (1, 2));
     rig.stop().await;
 }
 
@@ -841,15 +885,16 @@ async fn job_waits_for_a_scan_to_end() {
 async fn no_job_starts_during_a_scan() {
     let rig = Rig::new("");
     let scanning = rig.core.enter_scan();
-    let look = |seen, hold| look(&rig.core, &policy(""), seen, hold).unwrap();
+    let none = BTreeMap::new();
+    let look = |seen, hold| look(&rig.core, &policy(""), seen, &none, hold).unwrap();
     assert_eq!(look(None, false), None);
     assert!(rig.jobs().is_empty());
     drop(scanning);
     // Nor while it is held off, though there is work for one.
-    assert!(look(None, true).unwrap().1);
+    assert_eq!(look(None, true).unwrap().1, Work::New);
     assert!(rig.jobs().is_empty());
-    let (mark, left) = look(None, false).unwrap();
-    assert!(left);
+    let (mark, work) = look(None, false).unwrap();
+    assert_eq!(work, Work::New);
     assert_eq!(rig.jobs().len(), 1);
     // Nothing has changed since.
     assert_eq!(look(Some(mark), false), None);
@@ -954,6 +999,7 @@ async fn served(data: &Path, fake: Option<&FakeMusicBrainz>, no_lookups: bool) -
         Arc::new(OsEntropy),
         crate::Bounds::default(),
         crate::Run {
+            lookups: settings.lookups,
             identification: settings.identification,
             musicbrainz_url: fake.map(FakeMusicBrainz::base_url),
             backup_dir: settings.backup_dir,
@@ -1005,9 +1051,14 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     }
     let config = |more: &str| format!("backup_dir = {:?}\n{more}", backups.to_str().unwrap());
     // The first says nothing of lookups.
-    let policy = "policy.disc_id.outcome = \"attach\"\n";
-    let [silent, on, off] = ["", "lookups = true\n", "lookups = false\n"]
-        .map(|lookups| config(&format!("[identification]\n{lookups}{policy}")));
+    let policy = "[identification]\npolicy.disc_id.outcome = \"attach\"\n";
+    let [silent, on, off, without] = [
+        "",
+        "[lookups]\nenabled = true\n",
+        "[lookups]\nenabled = false\n",
+        "[lookups]\nmusicbrainz = false\n",
+    ]
+    .map(|lookups| config(&format!("{lookups}{policy}")));
     std::fs::write(data.join("config.toml"), &off).unwrap();
     let fake = FakeMusicBrainz::start();
     fake.reply(DISC, 200, &fitting_reply().to_string());
@@ -1046,10 +1097,18 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     assert_eq!((outcomes(&data).len(), jobs_on(&data)), (0, (0, 0)));
 
     // Nor does it ask with the flag, whatever the file says.
-    for (file, no_lookups) in [(&silent, true), (&on, true), (&off, false)] {
+    for (file, no_lookups) in [
+        (&silent, true),
+        (&on, true),
+        (&off, false),
+        (&without, false),
+    ] {
         std::fs::write(data.join("config.toml"), file).unwrap();
         let server = served(&data, Some(&fake), no_lookups).await;
-        assert!(server.core().services.online.is_none(), "{file}");
+        let services = &server.core().services;
+        assert!(services.online.is_none(), "{file}");
+        // Only without MusicBrainz does a listener's lookup ask nobody either.
+        assert_eq!(services.catalogue.is_none(), *file == without, "{file}");
         server.stop().await.unwrap();
     }
     assert_eq!((outcomes(&data).len(), jobs_on(&data)), (0, (0, 0)));
@@ -1088,7 +1147,7 @@ async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
     let scratch = Scratch::new();
     std::fs::write(
         scratch.path().join("config.toml"),
-        "[identification]\nlookups = true\n",
+        "[lookups]\nenabled = true\n",
     )
     .unwrap();
     let server = served(scratch.path(), None, false).await;
@@ -1259,14 +1318,15 @@ async fn releases_that_always_fail_starve_no_other() {
     rig.start();
     rig.ended(1).await;
     rig.pass_time(Duration::from_secs(3_601)).await;
-    rig.ended(2).await;
+    rig.asked_times(9).await;
+    rig.look_again().await;
     // The last two are well again, and every other fails for good.
     for id in &order[5..] {
         rig.fake.reply(id, 404, r#"{"error":"Not Found"}"#);
     }
     rig.pass_time(Duration::from_secs(3_601)).await;
-    rig.ended(3).await;
-    assert_eq!(rig.stored().len(), 2, "{:?}", rig.asked());
+    until("decided", || rig.stored().len() == 2).await;
+    assert_eq!(rig.jobs().len(), 1);
     rig.stop().await;
 }
 
@@ -1581,8 +1641,9 @@ async fn end_of_a_job_is_written_until_it_is_saved() {
     rig.fake.reply(DISC, 200, &fitting_reply().to_string());
     // Within a minute it is ended, and the hour is long over by then.
     rig.pass_time(Duration::from_secs(61)).await;
-    let jobs = rig.ended(2).await;
-    assert_eq!((jobs[1].state, jobs[1].failed), (JobState::Succeeded, 1));
+    let jobs = rig.ended(1).await;
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 1));
+    until("decided", || rig.stored().len() == 1).await;
     assert_eq!(rig.only().outcome, DecisionOutcome::Suggested);
     rig.stop().await;
 }
@@ -1623,7 +1684,7 @@ async fn library_is_not_read_for_no_decision_with_lookups_off() {
     let mut rig = Rig::new("");
     let versions = rig.core.services.online.clone().unwrap().versions;
     rig.crash_to("", false).await;
-    let look = || look(&rig.core, &policy(""), None, false).unwrap();
+    let look = || look(&rig.core, &policy(""), None, &BTreeMap::new(), false).unwrap();
     assert_eq!(look(), None);
     // With one it is read, and there is work for no job.
     let read = rig.read();
@@ -1637,5 +1698,5 @@ async fn library_is_not_read_for_no_decision_with_lookups_off() {
         .core
         .with_library(|_, library| library.store_decisions(read.mark, all.into()));
     assert!(stored.unwrap().unwrap());
-    assert_eq!(look(), Some((read.mark, false)));
+    assert_eq!(look(), Some((read.mark, Work::None)));
 }

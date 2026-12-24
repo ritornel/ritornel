@@ -179,10 +179,11 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Named encoder profiles | `--transcode-profiles` | `RITORNEL_TRANSCODE_PROFILES` | Built-in profiles |
 | Satellite master cache budget | `--cache-budget` | `RITORNEL_CACHE_BUDGET` | `2 GiB` |
 | Player volume curve | `--volume-curve` | `RITORNEL_VOLUME_CURVE` | `cubic` (`cubic` or `log`) |
-| Online lookups | `--no-lookups` for one run (`identification.lookups` in the file) | `RITORNEL_NO_LOOKUPS` | On (`true`) |
+| Online lookups | `--no-lookups` for one run (`lookups.enabled` in the file) | `RITORNEL_NO_LOOKUPS` | On (`true`) |
+| MusicBrainz | None (`lookups.musicbrainz` in the file) | None | On (`true`) |
 | Identification policy | None (`[identification.policy]`) | None | The shipped policy |
 
-Only a hub uses the last two. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. What each does is in ["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups).
+Only a hub uses the last three. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. What each does is in ["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups).
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 
@@ -191,7 +192,7 @@ Four switches isolate one run, so that a second server can run beside another on
 | Switch | Flag | Env var | Effect |
 |---|---|---|---|
 | No watch | `--no-watch` | `RITORNEL_NO_WATCH` | Skips automatic folder watching and rescans for this run. The stored watching preference is preserved. |
-| No lookups | `--no-lookups` | `RITORNEL_NO_LOOKUPS` | No album is looked up online by the server itself, whatever `identification.lookups` in `config.toml` says. What was decided before is checked all the same. |
+| No lookups | `--no-lookups` | `RITORNEL_NO_LOOKUPS` | No album is looked up online by the server itself, whatever `lookups.enabled` in `config.toml` says. What was decided before is checked all the same. |
 | No volumes | `--no-volumes` | `RITORNEL_NO_VOLUMES` | No `SystemVolumes` or `SystemMtp` host: the machine's mounted players, cards and USB players are not watched, listed or synced to |
 | No media session | `--no-media-session` | `RITORNEL_NO_MEDIA_SESSION` | The player is not shown in Now Playing, MPRIS or the media transport controls, and takes no media keys |
 

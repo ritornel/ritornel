@@ -74,6 +74,9 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
     let releases = Releases::open(&held.dir().library_db()).map_err(Error::Library)?;
     let settings = config::load(held.dir().root(), &Flags::default(), env)?;
     let policy = Arc::new(settings.identification.policy()?);
+    if !settings.lookups.musicbrainz {
+        return Err(other(&"MusicBrainz is off in config.toml"));
+    }
     let musicbrainz = MusicBrainz::new(test_url(env).as_deref()).map_err(|error| other(&error))?;
     let musicbrainz = Arc::new(musicbrainz);
     let online = Online::new(musicbrainz.clone(), musicbrainz, policy);

@@ -62,6 +62,8 @@ pub struct Run {
     /// The most a satellite's cache of masters pulled from its hub holds,
     /// in bytes, by the `cache_budget` setting. With none it is 2 GiB.
     pub cache_bytes: Option<u64>,
+    /// What this run may ask online services, by its settings.
+    pub lookups: crate::Lookups,
     /// How this run identifies its library's albums, by its settings.
     pub identification: crate::Identification,
     /// For the tests alone: how long the audio route waits before each

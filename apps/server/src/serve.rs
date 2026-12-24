@@ -89,6 +89,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         name: settings.name.clone(),
         transcode: settings.transcode.clone(),
         cache_bytes: settings.cache_bytes,
+        lookups: settings.lookups,
         identification: settings.identification.clone(),
         log_level: Some(settings.log_level),
         origins: settings.origins,

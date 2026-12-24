@@ -264,6 +264,9 @@ pub(crate) struct CoreServices {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fail_after_ingest: bool,
     pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
+    /// Whether the settings turn MusicBrainz off, so that there is no
+    /// catalogue in a build that has one.
+    pub(crate) musicbrainz_off: bool,
     pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
     /// What the library's albums are identified by, over the catalogue's own
     /// client where that is the same service. None when online lookups are off

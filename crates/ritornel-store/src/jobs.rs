@@ -976,6 +976,25 @@ impl ServerStore {
         self.read(|connection| job_by_id(connection, id))
     }
 
+    /// The newest jobs, at most `limit` of them, and the newest one of the kind
+    /// `kept` for each target, however many came after it. Newest first.
+    pub fn jobs_keeping(&self, limit: u32, kept: &str) -> Result<Vec<Job>, Error> {
+        self.read(|connection| {
+            let rows = JobRow::query_all(
+                connection,
+                "FROM job
+                 WHERE id IN (SELECT id FROM job ORDER BY id DESC LIMIT ?1)
+                    OR id IN (SELECT max(id) FROM job WHERE kind = ?2 GROUP BY target_uuid)
+                 ORDER BY id DESC",
+                (limit, kept),
+            )?;
+            rows.into_iter()
+                .map(Job::try_from)
+                .collect::<rusqlite::Result<_>>()
+                .map_err(Error::from)
+        })
+    }
+
     /// The newest jobs, newest first, at most `limit` of them.
     pub fn jobs(&self, limit: u32) -> Result<Vec<Job>, Error> {
         self.read(|connection| {
@@ -1223,6 +1242,40 @@ mod tests {
             .start_job(command(4, "a"), "scan.start", scan("main"))
             .unwrap();
         assert!(created && again.public_id != first.public_id);
+    }
+
+    #[test]
+    fn last_scan_of_each_root_is_listed_after_any_number_of_other_jobs() {
+        let store = store(&Arc::new(FixedClock::at(T0)));
+        let mut key = 0;
+        let mut ended = |of: NewJob| {
+            key += 1;
+            let started = store.start_job(command(key, "a"), "test", of);
+            let job = started.unwrap().0;
+            let ended = store.finish_job(job.id, JobState::Succeeded, None);
+            ended.unwrap().public_id
+        };
+        let of = |target, kind| NewJob {
+            target: id(target),
+            kind,
+            ..scan("main")
+        };
+        let _older = ended(of(0x50, "scan"));
+        let last = ended(of(0x50, "scan"));
+        let other = ended(of(0x51, "scan"));
+        let newest: Vec<Id> = (0..9).map(|_| ended(of(0x52, "identify"))).collect();
+        let listed = |limit| -> Vec<Id> {
+            let jobs = store.jobs_keeping(limit, "scan").unwrap();
+            jobs.iter().map(|job| job.public_id).collect()
+        };
+        assert_eq!(
+            listed(2),
+            [newest[8], newest[7], other, last],
+            "newest first"
+        );
+        // One among the newest is listed once.
+        assert_eq!(listed(11).len(), 11);
+        assert_eq!(listed(20).len(), 12);
     }
 
     #[test]

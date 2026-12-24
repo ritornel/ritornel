@@ -67,6 +67,16 @@ pub(crate) fn catalogue(_: Option<&str>, _: Arc<Policy>) -> Option<(Arc<dyn Cata
     None
 }
 
+/// What needs MusicBrainz is refused so while the settings turn it off.
+fn musicbrainz_off() -> RpcError {
+    RpcError::new(
+        ErrorCode::Unavailable,
+        "MusicBrainz is off for this server: `musicbrainz` under `[lookups]` in its config.toml \
+         turns it on again",
+    )
+    .with_reason(ErrorReason::LookupsOff)
+}
+
 /// An answer's result, as it is stored and answered with.
 fn answered(
     key: Id,
@@ -552,6 +562,9 @@ impl Core {
                 ErrorCode::Invalid,
                 "name one album: a release or a folder",
             ));
+        }
+        if self.services.musicbrainz_off {
+            return Err(musicbrainz_off());
         }
         let Some(catalogue) = self.services.catalogue.clone() else {
             return Err(RpcError::not_built("MusicBrainz"));
@@ -1133,6 +1146,24 @@ pub(crate) mod tests {
         assert_eq!(
             (refused.0, refused.1["reason"].clone()),
             (ErrorCode::Unsupported, json!("not_built"))
+        );
+    }
+
+    /// Whatever the library's own switch says: the settings go before it.
+    #[tokio::test]
+    async fn a_server_whose_settings_turn_musicbrainz_off_says_so() {
+        let scratch = Scratch::new();
+        write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
+        let services = CoreServices {
+            musicbrainz_off: true,
+            ..Default::default()
+        };
+        let (core, _scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
+        switch(&core, &session, 2, true);
+        let refused = lookup(&core, &session, 1, false).await.unwrap_err();
+        assert_eq!(
+            (refused.0, refused.1["reason"].clone()),
+            (ErrorCode::Unavailable, json!("lookups_off"))
         );
     }
 
