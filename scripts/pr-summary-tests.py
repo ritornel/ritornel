@@ -4,6 +4,8 @@
 # irreversible/outward-send files in this repository.
 
 import importlib.util
+import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -36,10 +38,18 @@ def write(path: pathlib.Path, content: str) -> None:
     path.write_text(content, encoding="utf-8", newline="\n")
 
 
-def run_summary(repo: pathlib.Path, base: str, is_fork: bool = False) -> tuple[str, dict[str, str]]:
+def run_summary(
+    repo: pathlib.Path,
+    base: str,
+    is_fork: bool = False,
+    *,
+    pr_event: dict | None = None,
+    github_actions: bool = False,
+) -> tuple[str, dict[str, str], str]:
     out_file = repo / ".gh_out"
     sum_file = repo / ".gh_sum"
-    for f in (out_file, sum_file):
+    event_file = repo / ".gh_event.json"
+    for f in (out_file, sum_file, event_file):
         if f.exists():
             f.unlink()
     cmd = [
@@ -51,13 +61,22 @@ def run_summary(repo: pathlib.Path, base: str, is_fork: bool = False) -> tuple[s
     ]
     if is_fork:
         cmd.append("--is-fork")
-    subprocess.run(cmd, check=True)
+    if pr_event is not None:
+        event_file.write_text(json.dumps(pr_event), encoding="utf-8")
+        cmd.extend(["--event-path", str(event_file)])
+    env = dict(os.environ)
+    env.pop("GITHUB_EVENT_PATH", None)
+    if github_actions:
+        env["GITHUB_ACTIONS"] = "true"
+    else:
+        env.pop("GITHUB_ACTIONS", None)
+    proc = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, env=env)
     kv = {}
     for line in out_file.read_text(encoding="utf-8").splitlines():
         k, v = line.split("=", 1)
         kv[k] = v
     summary = sum_file.read_text(encoding="utf-8") if sum_file.exists() else ""
-    return summary, kv
+    return summary, kv, proc.stdout
 
 
 with tempfile.TemporaryDirectory(prefix="ritornel-pr-summary-") as tmp:
@@ -86,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix="ritornel-pr-summary-") as tmp:
     write(repo / "docs/backups.md", "doc updated\n")
     git(repo, "add", "docs/backups.md")
     git(repo, "commit", "--quiet", "-m", "docs")
-    summary, kv = run_summary(repo, base)
+    summary, kv, _ = run_summary(repo, base)
     if kv.get("two_vendor") != "false" or summary != "":
         print(f"error: docs/backups.md should not trigger two_vendor, got {kv} / {summary!r}", file=sys.stderr)
         failed = True
@@ -95,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="ritornel-pr-summary-") as tmp:
     (repo / "crates/ritornel-history/src/gone_tests.rs").unlink()
     git(repo, "add", "-A")
     git(repo, "commit", "--quiet", "-m", "delete test file")
-    summary, kv = run_summary(repo, base, is_fork=True)
+    summary, kv, _ = run_summary(repo, base, is_fork=True)
     if kv.get("two_vendor") != "true":
         print(f"error: expected two_vendor=true on deleted history test file, got {kv}", file=sys.stderr)
         failed = True
@@ -118,9 +137,76 @@ with tempfile.TemporaryDirectory(prefix="ritornel-pr-summary-") as tmp:
     )
     git(repo, "add", "crates/ritornel-history/src/lib.rs")
     git(repo, "commit", "--quiet", "-m", "cfg_attr ignore")
-    summary, _ = run_summary(repo, base)
+    summary, _, _ = run_summary(repo, base)
     if "Newly added ignore attributes" not in summary or "not(windows)" not in summary:
         print(f"error: expected nested cfg_attr ignore in summary:\n{summary}", file=sys.stderr)
+        failed = True
+
+    # Non-blocking issue linkage notice on feat/fix PRs targeting main via GITHUB_EVENT_PATH.
+    summary, _, stdout = run_summary(
+        repo,
+        base,
+        pr_event={
+            "pull_request": {
+                "title": "feat(server): add album credits",
+                "body": "Adds album credits without linking an issue.",
+                "base": {"ref": "main"},
+                "user": {"login": "contributor"},
+            }
+        },
+        github_actions=True,
+    )
+    if "### Issue linkage" not in summary or "::notice title=Issue linkage::" not in stdout:
+        print(
+            f"error: expected Issue linkage summary and Actions notice, got summary={summary!r}, stdout={stdout!r}",
+            file=sys.stderr,
+        )
+        failed = True
+
+    summary, _, stdout = run_summary(
+        repo,
+        base,
+        pr_event={
+            "pull_request": {
+                "title": "fix(desktop): prevent crash on resize",
+                "body": "Closes #42.",
+                "base": {"ref": "main"},
+                "user": {"login": "contributor"},
+            }
+        },
+        github_actions=True,
+    )
+    if "### Issue linkage" in summary or "::notice" in stdout:
+        print(
+            f"error: unexpected Issue linkage notice when Closes #42 is present: {summary!r} / {stdout!r}",
+            file=sys.stderr,
+        )
+        failed = True
+
+linkage_cases = [
+    ("feat(ui): new view", "Part of #1004.", "main", "alice", False),
+    ("fix: cross-repo fix", "Closes ritornel/ios#10", "main", "alice", False),
+    ("fix!: breaking fix", "Fixes https://github.com/ritornel/ritornel/issues/55", "main", "alice", False),
+    ("fix(ci): small tweak", "Small cleanup; no tracked issue.", "main", "alice", False),
+    ("fix(ui): prose false opt-out", "I had no issue reproducing the crash.", "main", "alice", True),
+    ("fix(ui): malformed ref", "Closes #12abc", "main", "alice", True),
+    ("feat(ui): missing link", "```\nCloses #99\n```\nInline `Part of #100`.", "main", "alice", True),
+    ("feat(ui): crlf tilde fence", "~~~\r\nCloses #12\r\n~~~~\r\n\r\nTested.", "main", "alice", True),
+    ("feat(ui): null body", None, "main", "alice", True),
+    ("chore(deps): bump crate", "No link needed.", "main", "alice", False),
+    ("docs(server): clarify lock order", "No link needed.", "main", "alice", False),
+    ("feat(deps): renovate PR", "Automated update.", "main", "renovate[bot]", False),
+    ("fix(deps): dependabot PR", "Automated update.", "main", "dependabot[bot]", False),
+    ("feat(stack): upper layer", "Targets stack base.", "feat/stack-base", "alice", False),
+]
+for title, body, base_ref, author, expect_notice in linkage_cases:
+    got = pr_summary.check_issue_linkage(title, body, base_ref, author) is not None
+    if got != expect_notice:
+        print(
+            f"error: check_issue_linkage({title!r}, base={base_ref!r}, author={author!r}) "
+            f"returned notice={got}, expected {expect_notice}",
+            file=sys.stderr,
+        )
         failed = True
 
 # Verify the real repository's .github/review-tiers.toml covers critical

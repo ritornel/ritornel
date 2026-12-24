@@ -4,8 +4,11 @@
 #   2. Test-hygiene delta: reports files with net-removed tests/assertions
 #      (including deleted test files) and newly added #[ignore] / cfg_attr ignore.
 #   3. Surface diff note: reports changed contract/, schema/, or budgets.toml files.
+#   4. Issue linkage notice: non-blocking reminder when a feat/fix PR targeting
+#      main omits `Closes #N`, `Part of #N`, or an explicit no-tracked-issue note.
 
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -22,6 +25,106 @@ TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[A-Za-z0-9_]+::)*test\b")
 ASSERT_RE = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?!\s*\(")
 SURFACE_PREFIXES = ("contract/", "schema/")
 SURFACE_FILES = {"budgets.toml", "clippy.template.toml"}
+LINKAGE_TITLE_RE = re.compile(r"^(?:feat|fix)(?:\([^)]+\))?!?\s*:", re.IGNORECASE)
+LINKAGE_BOT_AUTHORS = frozenset(
+    {
+        "dependabot",
+        "dependabot[bot]",
+        "app/dependabot",
+        "renovate",
+        "renovate[bot]",
+        "app/renovate",
+    }
+)
+FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+ISSUE_LINK_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of)\b(?:\s*:)?\s+"
+    r"(?:https?://github\.com/ritornel/[A-Za-z0-9_.-]+/issues/[1-9]\d*(?=[/?#\s.,;)\]]|$)"
+    r"|(?<![A-Za-z0-9_.-])ritornel/[A-Za-z0-9_.-]+#[1-9]\d*(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_./-])#[1-9]\d*(?![A-Za-z0-9_]))",
+    re.IGNORECASE,
+)
+NO_TRACKED_ISSUE_RE = re.compile(
+    r"\b(?:no\s+(?:tracked|linked)\s+issue|no\s+issue\s+tracked|untracked\s+(?:fix|change))\b",
+    re.IGNORECASE,
+)
+
+
+def strip_markdown_code(text: str) -> str:
+    """Remove CommonMark fenced code blocks (LF/CRLF) and inline code spans."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in lines:
+        if not fence_char:
+            match = FENCE_OPEN_RE.match(line)
+            if match:
+                marker = match.group(1)
+                info = match.group(2)
+                # Backtick fence info strings cannot contain backticks (CommonMark).
+                if marker[0] == "`" and "`" in info:
+                    kept.append(line)
+                else:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+            else:
+                kept.append(line)
+        else:
+            stripped = line.lstrip(" \t")
+            indent = len(line) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and stripped.rstrip(" \t").strip(fence_char) == ""
+            ):
+                fence_char = ""
+                fence_len = 0
+    return INLINE_CODE_RE.sub("", "\n".join(kept))
+
+
+def load_pr_metadata(event_path: pathlib.Path | None) -> tuple[str, str, str, str] | None:
+    """Read (title, body, base_ref, author) from a GitHub Actions pull_request event payload."""
+    if event_path is None or not event_path.is_file():
+        return None
+    try:
+        payload = json.loads(event_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    pr = payload.get("pull_request")
+    if not isinstance(pr, dict):
+        return None
+    title = str(pr.get("title") or "")
+    body = str(pr.get("body") or "")
+    base = pr.get("base")
+    base_ref = str(base.get("ref") or "") if isinstance(base, dict) else ""
+    user = pr.get("user")
+    author = str(user.get("login") or "") if isinstance(user, dict) else ""
+    return title, body, base_ref, author
+
+
+def check_issue_linkage(
+    title: str | None,
+    body: str | None,
+    base_ref: str | None,
+    author: str | None,
+) -> str | None:
+    """Return a non-blocking notice when a feat/fix PR to main lacks issue linkage."""
+    if (base_ref or "").strip() != "main":
+        return None
+    if (author or "").strip().lower() in LINKAGE_BOT_AUTHORS:
+        return None
+    if not LINKAGE_TITLE_RE.match((title or "").strip()):
+        return None
+    cleaned_body = strip_markdown_code(body or "")
+    if ISSUE_LINK_RE.search(cleaned_body) or NO_TRACKED_ISSUE_RE.search(cleaned_body):
+        return None
+    return (
+        "This `feat`/`fix` pull request targets `main` without an issue reference. "
+        "Add `Closes #N` (or `Part of #N` for a stack layer or partial landing), "
+        "or note explicitly that there is no tracked issue."
+    )
 
 
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -139,6 +242,7 @@ def main() -> None:
     parser.add_argument("--is-fork", action="store_true", help="Note that auto-labeling is skipped on fork PRs")
     parser.add_argument("--github-output", type=pathlib.Path, default=None)
     parser.add_argument("--summary-out", type=pathlib.Path, default=None)
+    parser.add_argument("--event-path", type=pathlib.Path, default=None)
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -148,6 +252,11 @@ def main() -> None:
     surface_paths = sorted(
         p for p in paths if p in SURFACE_FILES or p.startswith(SURFACE_PREFIXES)
     )
+    event_path = args.event_path or (
+        pathlib.Path(os.environ["GITHUB_EVENT_PATH"]) if os.environ.get("GITHUB_EVENT_PATH") else None
+    )
+    pr_meta = load_pr_metadata(event_path)
+    linkage_notice = check_issue_linkage(*pr_meta) if pr_meta is not None else None
 
     sections: list[str] = []
 
@@ -185,6 +294,11 @@ def main() -> None:
         for p in surface_paths:
             lines.append(f"- `{p}`")
         sections.append("\n".join(lines))
+
+    if linkage_notice:
+        sections.append(f"### Issue linkage\n\n> [!NOTE]\n> {linkage_notice}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::notice title=Issue linkage::{linkage_notice}")
 
     summary_text = ("\n\n".join(sections) + "\n") if sections else ""
 
