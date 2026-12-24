@@ -290,7 +290,7 @@ max_loc = 13500
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
-# Deciding a match by hand brings it to 15,675.
+# Deciding a match by hand brings it to 15,776.
 max_loc = 15776
 
 [crates."crates/ritornel-engine"]

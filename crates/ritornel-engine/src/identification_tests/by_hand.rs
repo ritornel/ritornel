@@ -1471,7 +1471,12 @@ async fn what_is_stored_is_this_json() {
         pressing("1", "g", 1987, &[&FIRST]),
         pressing("2", "h", 1991, &[&FIRST]),
     ];
-    store(&rig, decided(&only(&rig), &known(&two)).await);
+    // The first has all that there is to tell of one.
+    let mut tie = decided(&only(&rig), &known(&two)).await;
+    tie.tied[0].country = Some("JP".to_owned());
+    tie.tied[0].formats = vec!["CD".to_owned(), "DVD".to_owned()];
+    tie.tied[0].link = Some("https://tin.example/1".to_owned());
+    store(&rig, tie);
     let told = |edition: &str, album: &str, year: u16| {
         [
             format!(r#""edition":{{"scheme":"musicbrainz:release","value":"{edition}"}}"#),
@@ -1481,10 +1486,11 @@ async fn what_is_stored_is_this_json() {
         .join(",")
     };
     let shown = r#""trackCount":3"#;
+    let pressed = r#""country":"JP","formats":["CD","DVD"],"link":"https://tin.example/1""#;
     let [first, second] = [told("1", "g", 1987), told("2", "h", 1991)];
     assert_eq!(
         rig.one("SELECT tied_json FROM release_identification"),
-        format!("[{{{first},{shown}}},{{{second},{shown}}}]")
+        format!("[{{{first},{pressed},{shown}}},{{{second},{shown}}}]")
     );
     refuse(&rig.library, 1, release, "2").unwrap();
     store(&rig, decided(&only(&rig), &one()).await);
