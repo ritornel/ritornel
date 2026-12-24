@@ -1551,7 +1551,7 @@ impl Render for Artist {
                 .filter(|_| !self.portrait_away)
                 .map(|(_, image, since)| (Arc::clone(image), *since)),
             picture: (self.look.picture, self.look.scale),
-            line: 0.,
+            line: None,
         };
         let actions = Actions {
             up: Rc::new(|page: &mut Self, cx: &mut Context<Self>| page.up(cx)),

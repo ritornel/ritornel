@@ -132,9 +132,9 @@
 # 107: taking the copies of a track as one in the catalogue (42), telling copies
 # and the numbers of each file, names of symbols alone and a renamed sheet of an
 # enhanced CD in the domain (47), and the own names of artists in the engine (18).
-# Showing who made an album on its page adds 866, all in the desktop: 860 in the
+# Showing who made an album on its page adds 896, all in the desktop: 890 in the
 # app and 6 for the accessible name of a shared button.
-max_shipped_loc = 242250
+max_shipped_loc = 242280
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -232,12 +232,12 @@ shipped = true
 # Passing over what only identification changed adds 6.
 # Passing over changed credits adds 5.
 # Marking the app when it runs on a development sandbox adds 63.
-# An album's credits add 787: the section with its folding, its match and its
-# reads (573), its words (177), and telling its events apart, its place on the
+# An album's credits add 798: the section with its folding, its match and its
+# reads (583), its words (178), and telling its events apart, its place on the
 # page and the notice about Discogs (37).
 # Having the cover go up with the tracks, for what follows them to take the whole
-# width of the page, adds 53, and having the line under the header follow it 20.
-max_loc = 61282
+# width of the page, and the line under the header follow it adds 92.
+max_loc = 61312
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

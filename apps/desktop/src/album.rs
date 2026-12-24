@@ -768,23 +768,6 @@ impl Album {
         layout.bounds(self.scroll.read(cx).shown(), self.leaves.get())
     }
 
-    /// Notes when the cover leaves by how tall its parent, the part beside the
-    /// cover, is laid out. The page is drawn again when that has changed.
-    fn measured(&self, layout: Layout, years: bool, cx: &Context<Self>) -> gpui::Canvas<()> {
-        let (cell, page) = (Rc::clone(&self.leaves), cx.entity_id());
-        canvas(
-            move |bounds, _, cx| {
-                let leaves = Some(layout.leaves(f32::from(bounds.size.height), years));
-                if cell.replace(leaves) != leaves {
-                    cx.defer(move |cx| cx.notify(page));
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_full()
-    }
-
     /// The best cover there is now, for the journey back.
     pub(crate) fn best_cover(&self) -> Option<Arc<RenderImage>> {
         self.large
@@ -980,6 +963,26 @@ impl Album {
                 .child(row),
         )
     }
+}
+
+/// Draws `child`, `width` across, where `at` says from the corner of what this
+/// covers. It is asked once the page under it is laid out, in the same frame.
+fn placed(
+    child: impl IntoElement,
+    width: f32,
+    at: impl FnOnce() -> gpui::Point<Pixels> + 'static,
+) -> gpui::Canvas<gpui::AnyElement> {
+    let mut child = child.into_any_element();
+    canvas(
+        move |area, window, cx| {
+            let room = size(px(width).into(), gpui::AvailableSpace::MinContent);
+            child.prepaint_as_root(area.origin + at(), room, window, cx);
+            child
+        },
+        |_, mut child, window, cx| child.paint(window, cx),
+    )
+    .absolute()
+    .size_full()
 }
 
 /// One layout for the page and the shared picture transition.
@@ -1184,6 +1187,7 @@ impl Render for Album {
         let (images, coming) = self.cover_images();
         animating |= coming;
         let mut cover_box = div()
+            .debug_selector(|| "album-cover".into())
             .relative()
             .size(px(side))
             .flex_none()
@@ -1263,27 +1267,35 @@ impl Render for Album {
         // Only the part of the page below the header can paint or answer input.
         // The cover alone lies over it.
         let mask = (banner::HEIGHT - top).max(banner::STRIP);
+        // Where the cover is with this frame's own layout: `leaves` is set as the
+        // tracks are laid out, which is before anything over the page is placed.
+        let cover_at = {
+            let leaves = Rc::clone(&self.leaves);
+            move || layout.bounds(top, leaves.get())
+        };
         let has_years = years.is_some();
         let mut fixed = None;
         if beside {
-            let at = layout.bounds(top, self.leaves.get()).origin;
-            let y = f32::from(at.y) - TITLE_BAR;
-            let place = |y: f32| div().absolute().top(px(y)).left(at.x).w(px(side));
+            let cover = cover_at.clone();
+            let cover = placed(cover_box, side, move || {
+                let at = cover().origin;
+                point(at.x, at.y - px(TITLE_BAR))
+            });
             let years = years.map(|years| {
+                let years = div().debug_selector(|| "album-years".into()).child(years);
+                let cover = cover_at.clone();
                 div()
                     .debug_selector(|| "album-years-area".into())
                     .absolute()
                     .inset_0()
                     .top(px(mask))
                     .overflow_hidden()
-                    .child(
-                        place(y + side + YEARS_GAP - mask)
-                            .debug_selector(|| "album-years".into())
-                            .child(years),
-                    )
+                    .child(placed(years, side, move || {
+                        let at = cover().bottom_left();
+                        point(at.x, at.y + px(YEARS_GAP - TITLE_BAR - mask))
+                    }))
             });
-            let cover = place(y).debug_selector(|| "album-cover".into());
-            fixed = Some((years, cover.child(cover_box)));
+            fixed = Some((years, cover));
         } else {
             body = body.child(
                 div()
@@ -1319,9 +1331,18 @@ impl Render for Album {
                 .child(tracks)
                 .children(versions);
             if beside && follows {
-                part = part
-                    .min_h(px(layout.least(has_years)))
-                    .child(self.measured(layout, has_years, cx));
+                part = part.min_h(px(layout.least(has_years))).child({
+                    let leaves = Rc::clone(&self.leaves);
+                    canvas(
+                        move |part, _, _| {
+                            let part = f32::from(part.size.height);
+                            leaves.set(Some(layout.leaves(part, has_years)));
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .size_full()
+                });
             } else {
                 self.leaves.set(None);
             }
@@ -1393,12 +1414,24 @@ impl Render for Album {
             expects_portrait: false,
             portrait: None,
             picture: (1., 1.),
-            // In the light the header is a band of its own, to both edges.
-            line: if theme::dark() {
-                layout.line(layout.bounds(top, self.leaves.get()))
-            } else {
-                tracks_width
-            },
+            line: Some(
+                canvas(
+                    |_, _, _| (),
+                    move |at, (), window, _| {
+                        // In the light the header is a band of its own, to both
+                        // edges.
+                        let long = if theme::dark() {
+                            layout.line(cover_at())
+                        } else {
+                            tracks_width
+                        };
+                        let line = Bounds::new(at.origin, size(px(long), px(1.)));
+                        window.paint_quad(gpui::fill(line, theme::on_media::line()));
+                    },
+                )
+                .h(px(1.))
+                .into_any_element(),
+            ),
         };
         let actions = Actions {
             up: Rc::new(|page: &mut Self, cx: &mut Context<Self>| page.up_to_artist(cx)),
@@ -2075,6 +2108,12 @@ mod tests {
 
     /// The next read of the album has this many tracks, and years of plays.
     fn plan_album(answers: &Answers, revision: u64, tracks: u8) {
+        let (album, history) = album_of(revision, tracks);
+        plan(answers, "albums.get", album);
+        plan(answers, "history.album", history);
+    }
+
+    fn album_of(revision: u64, tracks: u8) -> (serde_json::Value, serde_json::Value) {
         let mut album = album_json(revision, "Invented Album");
         let row = |n: u8| {
             serde_json::json!({
@@ -2092,8 +2131,7 @@ mod tests {
         let mut history = history_json(revision, 5);
         history["years"] = serde_json::json!([{"year": 2020, "plays": 5}]);
         history["span"] = serde_json::json!({"fromYear": 2018, "toYear": 2022});
-        plan(answers, "albums.get", album);
-        plan(answers, "history.album", history);
+        (album, history)
     }
 
     /// Where a part of the page is drawn. The page has the window to itself in
@@ -2132,6 +2170,94 @@ mod tests {
                 top = next;
             }
         }
+    }
+
+    /// The line at the foot of the header, as it was painted.
+    fn painted_line(cx: &mut gpui::VisualTestContext) -> Bounds<Pixels> {
+        let foot = at(cx, "banner").bottom();
+        let lines = cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.rendered_scene().quads.iter();
+            let quads = quads.map(|quad| quad.bounds.map(|at| px(at.0 / scale)));
+            let is_line = |at: &Bounds<Pixels>| at.size.height <= px(1.) && near(at.bottom(), foot);
+            quads.filter(is_line).collect::<Vec<_>>()
+        });
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines[0]
+    }
+
+    /// The cover and the record cards that a window has painted, as much of each
+    /// as is seen.
+    fn painted(window: &Window) -> (Vec<Bounds<Pixels>>, Vec<Bounds<Pixels>>) {
+        let (scale, width) = (
+            window.scale_factor(),
+            f32::from(window.viewport_size().width),
+        );
+        let side = Layout::new(width, viewport_of(window).1).side;
+        let of_side = |side: f32| {
+            let quads = window.rendered_scene().quads.iter();
+            let quads = quads.filter(|quad| {
+                let size = quad.bounds.size;
+                (size.width.0 - side * scale).abs() < 1. && size.height == size.width
+            });
+            let seen = quads.map(|quad| quad.bounds.intersect(&quad.content_mask.bounds));
+            seen.map(|at| at.map(|at| px(at.0 / scale))).collect()
+        };
+        (of_side(side), of_side(MORE_CARD))
+    }
+
+    /// Looks at the first frame after `change`, before anything that the change
+    /// or the frame itself put off is done.
+    fn first_frame_is_clear(
+        cx: &mut gpui::VisualTestContext,
+        change: impl FnOnce(&mut Window, &mut gpui::App),
+    ) {
+        cx.update(|window, cx| {
+            change(window, cx);
+            window.draw(cx).clear(cx);
+            let (cover, cards) = painted(window);
+            assert!(!cards.is_empty());
+            let over = |at: &Bounds<Pixels>| cards.iter().any(|card| card.intersects(at));
+            assert!(!cover.iter().any(over), "{cover:?} over {cards:?}");
+        });
+    }
+
+    #[gpui::test]
+    fn first_frame_of_a_wider_window_has_the_cover_in_its_place(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 12, true, (899., 760.), cx);
+        scroll(&page, 1369., cx);
+        first_frame_is_clear(cx, |window, cx| {
+            window.resize(size(px(900.), px(760.)));
+            window.bounds_changed(cx);
+        });
+        // It is there to be seen at the top.
+        scroll(&page, -2000., cx);
+        assert!(!cx.update(|window, _| painted(window).0).is_empty());
+    }
+
+    #[gpui::test]
+    fn first_frame_of_a_shorter_list_has_the_cover_in_its_place(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 12, true, (1400., 760.), cx);
+        scroll(&page, 900., cx);
+        let (album, history) = album_of(6, 16);
+        let (album, history) = (
+            serde_json::from_value(album),
+            serde_json::from_value(history),
+        );
+        let (Ok(album), Ok(history)) = (album, history) else {
+            unreachable!("an invented album")
+        };
+        first_frame_is_clear(cx, |_, cx| {
+            page.update(cx, |page, cx| {
+                let read = Read {
+                    page: album,
+                    history: Some(history),
+                    more: None,
+                };
+                page.took(read, cx);
+                cx.notify();
+            });
+        });
     }
 
     fn near(a: Pixels, b: Pixels) -> bool {
@@ -2202,7 +2328,7 @@ mod tests {
             let (mut before, mut during, mut after) = (0, 0, 0);
             let mut across = px(0.);
             go_through(&page, cx, |top, cx| {
-                let (line, cover) = (at(cx, "banner-line"), at(cx, "album-cover"));
+                let (line, cover) = (painted_line(cx), at(cx, "album-cover"));
                 assert_eq!(line.left(), px(40.));
                 if cover.bottom() <= line.bottom() - px(1.) {
                     after += 1;
@@ -2294,19 +2420,17 @@ mod tests {
     #[gpui::test]
     fn narrow_page_has_the_cover_above_the_tracks(cx: &mut gpui::TestAppContext) {
         let (page, _, _, cx) = laid_out(12, 3, true, (860., 760.), cx);
-        assert!(cx.debug_bounds("album-cover").is_none());
+        let cover = at(cx, "album-cover");
+        assert_eq!(cover.bottom() + px(30.), at(cx, "album-tracks").top());
         assert_eq!(page.read_with(cx, |page, _| page.leaves.get()), None);
         for part in ["album-tracks", "album-more", "credits"] {
             assert_eq!(at(cx, part).size.width, px(780.), "{part}");
         }
-        let cover = |page: &Album, cx: &gpui::App| page.cover_bounds(860., 760., cx);
-        let before = page.read_with(cx, cover);
-        assert_eq!(
-            before.bottom() + px(30.) - px(TITLE_BAR),
-            at(cx, "album-tracks").top()
-        );
+        let journey = |page: &Album, cx: &gpui::App| page.cover_bounds(860., 760., cx);
+        let before = page.read_with(cx, journey);
+        assert_eq!(before.top() - px(TITLE_BAR), cover.top());
         let top = scroll(&page, 100., cx);
-        assert_eq!(page.read_with(cx, cover).top(), before.top() - px(top));
+        assert_eq!(page.read_with(cx, journey).top(), before.top() - px(top));
     }
 
     /// The cover's journey to a wall or a record starts where it is drawn.

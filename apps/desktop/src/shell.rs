@@ -2887,8 +2887,7 @@ impl Render for Shell {
                     _ => carry.from.size.width,
                 };
                 let scale = side / f32::from(album_side).max(1.);
-                // Clipped to the page, between the title bar and the player
-                // bar, as the album's cover and its shadow are.
+                let (left, top) = (bounds.origin.x, bounds.origin.y - px(TITLE_BAR));
                 let shade = (cast > 0.).then(|| {
                     let shadows = theme::elevation::cover()
                         .into_iter()
@@ -2903,25 +2902,18 @@ impl Render for Shell {
                         .collect();
                     div()
                         .absolute()
-                        .top(px(TITLE_BAR))
-                        .w(px(width))
-                        .h(px((height - TITLE_BAR - PLAYER_BAR).max(0.)))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .absolute()
-                                .left(bounds.origin.x)
-                                .top(bounds.origin.y - px(TITLE_BAR))
-                                .size(px(side))
-                                .rounded(px(radius))
-                                .opacity(opacity)
-                                .shadow(shadows),
-                        )
+                        .left(left)
+                        .top(top)
+                        .size(px(side))
+                        .rounded(px(radius))
+                        .opacity(opacity)
+                        .shadow(shadows)
                 });
                 let mut cover = div()
+                    .debug_selector(|| "flying-cover".into())
                     .absolute()
-                    .left(bounds.origin.x)
-                    .top(bounds.origin.y)
+                    .left(left)
+                    .top(top)
                     .size(px(side))
                     .rounded(px(radius))
                     .opacity(opacity)
@@ -2933,10 +2925,16 @@ impl Render for Shell {
                 if let Some(image) = &carry.image {
                     cover = cover.child(theme::art_image(Arc::clone(image), side, radius, 1.));
                 }
+                // Clipped to the page, between the title bar and the player
+                // bar, as the covers at both ends and their shadows are: an
+                // album's may be partly gone up under the title bar.
                 flying = Some(
                     div()
                         .absolute()
-                        .size_full()
+                        .top(px(TITLE_BAR))
+                        .w(px(width))
+                        .h(px((height - TITLE_BAR - PLAYER_BAR).max(0.)))
+                        .overflow_hidden()
                         .children(shade)
                         .child(cover)
                         .into_any_element(),
@@ -6390,6 +6388,80 @@ pub(crate) mod reopen_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
         (shell, cx)
+    }
+
+    /// Partly gone up under the title bar, it stays under it on its way out.
+    #[gpui::test]
+    fn cover_that_leaves_with_its_page_stays_off_the_title_bar(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+
+        let (state, fake) = setup_hub(LibraryId::from(Id::from_bytes([62; 16])), cx);
+        let (artist, album) = (Id::from_bytes([63; 16]), Id::from_bytes([64; 16]));
+        fake.edit(|s| {
+            s.artists.insert(artist, "Invented Artist".into());
+            s.albums.insert(album, (artist, "Invented Album".into()));
+            s.wall_albums = Some((artist, 40));
+        });
+        let (shell, cx) = mount_hub_window(&state, cx);
+        cx.simulate_resize(size(px(1200.), px(560.)));
+        let row = album_row(album, artist, "Invented Album");
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| s.open_album(row, None, None, window, cx));
+        });
+        let page = shell.read_with(cx, |s, _| s.album_page());
+        let page = page.unwrap_or_else(|| unreachable!("opened the album"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while cx.debug_bounds("album-more").is_none() {
+            assert!(Instant::now() < deadline, "it never read the album");
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        shell.update(cx, |s, _| {
+            s.arrival = crate::moves::Arrival::settled();
+            s.leaving = None;
+        });
+        draw(cx);
+        let scroll = page.read_with(cx, |page, _| page.scroll.clone());
+        scroll.update(cx, |scroll, cx| scroll.jump(1180., 432., cx));
+        draw(cx);
+        let cover = |cx: &mut gpui::VisualTestContext, name| {
+            let at = cx.debug_bounds(name);
+            let at = at.unwrap_or_else(|| unreachable!("{name} is not drawn"));
+            cx.update(|window, _| {
+                let at = at.scale(window.scale_factor());
+                let quads = window.rendered_scene().quads.iter();
+                let masks = quads
+                    .filter(|quad| quad.bounds == at)
+                    .map(|quad| quad.content_mask.bounds.top().0 / window.scale_factor());
+                (at.top().0 / window.scale_factor(), masks.reduce(f32::min))
+            })
+        };
+        let (top, clip) = cover(cx, "album-cover");
+        assert!(top < TITLE_BAR && clip == Some(TITLE_BAR), "{top} {clip:?}");
+
+        // From here the clock goes on only as it is told to.
+        let start = Instant::now();
+        let clock = crate::moves::PinGuard::at(start);
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.back(window, cx)));
+        let mut seen = 0;
+        for ms in [0, 16, 48, 80] {
+            clock.set(start + Duration::from_millis(ms));
+            draw(cx);
+            if shell.read_with(cx, |s, _| s.carry.is_none()) {
+                break;
+            }
+            let (left, clip) = cover(cx, "flying-cover");
+            assert!((left - top).abs() < 1., "{left} from {top} at {ms}");
+            assert_eq!(clip, Some(TITLE_BAR), "at {ms}");
+            seen += 1;
+        }
+        assert!(seen > 1, "the cover was not seen to leave");
     }
 
     fn header_quad(
