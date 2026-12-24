@@ -287,7 +287,7 @@ impl Rig {
     /// read, and the editions chosen.
     fn old_reader(&self, service: &str) {
         self.tamper(&format!(
-            "UPDATE credit_document SET reader_version = 0, asked_version = 0
+            "UPDATE credit_document SET reader_version = 1, asked_version = 1
              WHERE scheme LIKE '{service}:%';
              UPDATE credit_album SET basis = 'an older reader'"
         ));
@@ -441,20 +441,13 @@ async fn every_release_is_asked_for_before_any_edition() {
     rig.stop().await;
 }
 
-/// What a listener named was looked up, and is not asked for again.
-#[tokio::test]
-async fn release_that_was_chosen_by_hand_is_asked_for_once() {
-    let mut rig = Rig::started(1, With::NoToken);
-    rig.settled(1).await;
-    let other = release_id(60);
-    let mut named = described(1, &[]);
-    named["id"] = json!(other);
-    rig.musicbrainz.release(&other, &named);
+/// Has the only album matched to this release of MusicBrainz, as a listener does.
+async fn look_up(rig: &Rig, command: u8, to: &str) {
     let row = rig.call("identification.list", json!({}))["identifications"][0].clone();
     let params = json!({
-        "commandId": CommandId::from(Id::from_bytes([0x91; 16])), "releaseId": row["releaseId"],
-        "seen": row["seen"], "mode": "look_up",
-        "named": {"scheme": "musicbrainz:release", "value": other},
+        "commandId": CommandId::from(Id::from_bytes([command; 16])),
+        "releaseId": row["releaseId"], "seen": row["seen"], "mode": "look_up",
+        "named": {"scheme": "musicbrainz:release", "value": to},
     });
     let request = Request {
         id: RequestId::Number(1),
@@ -467,6 +460,18 @@ async fn release_that_was_chosen_by_hand_is_asked_for_once() {
         panic!("a request gets a response");
     };
     response.outcome.unwrap();
+}
+
+/// What a listener named was looked up, and is not asked for again.
+#[tokio::test]
+async fn release_that_was_chosen_by_hand_is_asked_for_once() {
+    let mut rig = Rig::started(1, With::NoToken);
+    rig.settled(1).await;
+    let other = release_id(60);
+    let mut named = described(1, &[]);
+    named["id"] = json!(other);
+    rig.musicbrainz.release(&other, &named);
+    look_up(&rig, 0x91, &other).await;
     until("has the other", || {
         let album = rig.read().albums.pop().unwrap();
         album.to.value == other && rig.stored("musicbrainz:release", &album.to.value).is_some()

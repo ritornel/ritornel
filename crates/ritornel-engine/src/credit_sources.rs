@@ -4,6 +4,7 @@
 //! docs/internals/album-credits.md.
 
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use ritornel_catalog::credit_store::{
     Asked, Choice, Credited, Document, Matched, Said, Subject,
@@ -74,6 +75,68 @@ pub fn credits_in(document: &Document) -> Option<ReleaseCredits> {
     match &document.said {
         Said::Found(body) => read(body),
         Said::Absent | Said::Unreadable => None,
+    }
+}
+
+/// What is known of what is stored, for as many albums as are looked at.
+#[derive(Debug, Default)]
+pub struct Stored {
+    /// What was asked about, each with a document. One that turned out to be
+    /// damaged is not here, as if it had never been asked for.
+    pub asked: BTreeMap<Subject, Asked>,
+}
+
+impl Stored {
+    /// An album's choice of this source, if it is usable: if every document that
+    /// it names is stored and can be read. Whatever goes by a choice asks here,
+    /// so one that is not usable is the same to all of them: it is not there.
+    pub fn usable<'a>(&self, album: &'a Matched, source: &str) -> Option<&'a Choice> {
+        let choice = album.choices.get(source)?;
+        let is_good = |id: &Identifier| {
+            let of = Subject {
+                source: source.to_owned(),
+                id: id.clone(),
+            };
+            self.asked.contains_key(&of)
+        };
+        choice.documents.iter().all(is_good).then_some(choice)
+    }
+}
+
+/// The releases of one source that a release links to, tested in that order up to
+/// the first that is the same album.
+#[derive(Debug, Clone, Default)]
+pub struct Linked {
+    /// That one, by the ID of its link.
+    pub same: Option<(Identifier, ReleaseCredits)>,
+    /// Those before it are other albums. Each is here by the ID of its link and
+    /// by the one that its document carries.
+    pub others: BTreeSet<Identifier>,
+}
+
+impl Linked {
+    /// Tests the next one by its document.
+    pub fn test(
+        &mut self,
+        release: &ReleaseCredits,
+        link: Identifier,
+        there: ReleaseCredits,
+        policy: &Policy,
+    ) -> Result<(), Misfit> {
+        let fit = is_same_album(release, &there, policy);
+        if fit.is_ok() {
+            self.same = Some((link, there));
+        } else {
+            self.others.extend([link, identifier(&there.edition)]);
+        }
+        fit
+    }
+
+    /// Whether an edition is one of the other albums, by whatever ID it was asked
+    /// for. `there` is what its document holds.
+    pub fn rejects(&self, id: &Identifier, there: Option<&ReleaseCredits>) -> bool {
+        let carried = there.map(|there| identifier(&there.edition));
+        self.others.contains(id) || carried.is_some_and(|id| self.others.contains(&id))
     }
 }
 

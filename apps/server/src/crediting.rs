@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use ritornel_contract::ReleaseId;
 use ritornel_engine::album_credits::identifier;
 use ritornel_engine::credit_sources::{
-    Asked, Choice, Credited, Document, MOST_EDITIONS, Matched, Said, Subject, credits_in,
-    documents, external, is_same_album, most_alike, store, version_of,
+    Asked, Choice, Credited, Document, Linked, MOST_EDITIONS, Matched, Said, Stored, Subject,
+    credits_in, documents, external, most_alike, store, version_of,
 };
 use ritornel_engine::identification::{Identifier, Policy};
 use ritornel_engine::{Error, Job, JobCancel, LibraryStore, Progress};
@@ -107,9 +107,54 @@ fn subject(source: &dyn CreditSource, id: &Identifier) -> Subject {
 
 /// Whether a source was asked about this by the reader there is now, and gave an
 /// answer that lasts.
-fn is_current(source: &dyn CreditSource, id: &Identifier, there: &Documents) -> bool {
-    let asked = there.get(&subject(source, id));
+fn is_current(source: &dyn CreditSource, id: &Identifier, there: &Stored) -> bool {
+    let asked = there.asked.get(&subject(source, id));
     asked.is_some_and(|asked| asked.version == version_of(source.credit_description()))
+}
+
+/// The basis of what is left of a choice of which a part was another album. None
+/// is made by it, so another is still to be made.
+const LEFT_OVER: &str = "left over";
+
+/// What a choice of editions is made by, as it is stored with it: the readers of
+/// the release that names them and of the editions, that release as it was stored
+/// at this revision, and what it leads to.
+struct Basis {
+    readers: String,
+    rev: i64,
+}
+
+impl Basis {
+    fn with(&self, leads: &str) -> String {
+        format!("{}, revision {}: {leads}", self.readers, self.rev)
+    }
+
+    /// Whether a choice was made by the very document that there is.
+    fn is_of(&self, choice: &Choice) -> bool {
+        choice.basis.starts_with(&self.with(""))
+    }
+
+    /// Whether it was made by one that leads to the same.
+    fn is_like(&self, choice: &Choice, leads: &str) -> bool {
+        let rest = choice.basis.strip_prefix(&self.readers);
+        let rest = rest.and_then(|rest| rest.strip_prefix(", revision "));
+        let before = rest.and_then(|rest| rest.split_once(": "));
+        before.is_some_and(|(_, before)| before == leads)
+    }
+}
+
+/// All of a release that decides which editions a source is asked about: what it
+/// links to there, and the pressing that they are to be like.
+fn leads(source: &dyn CreditSource, release: &ReleaseCredits) -> String {
+    let of_album = source.editions().map(|of| of.album_scheme());
+    let links = release.links.iter();
+    let links = links.filter(|link| source.takes(link) || Some(&*link.scheme) == of_album);
+    let links = links.map(|link| format!("{} {}", link.scheme, link.value));
+    let pressing = &release.pressing;
+    let year = pressing.year.map(|year| year.to_string());
+    let formats = pressing.formats.iter().cloned();
+    let like = formats.chain(pressing.country.clone()).chain(year);
+    links.chain(like).collect::<Vec<_>>().join(", ")
 }
 
 impl CreditServices {
@@ -140,46 +185,46 @@ impl CreditServices {
         sources.find(|source| !gives_editions(*source) && source.takes(&to))
     }
 
-    /// What a choice of editions of this source depends on: how the release that
-    /// links to them was read, and how they are. There is none before the release
-    /// is there as it is going to be, which is as it is for a source that is off.
-    fn basis(
-        &self,
-        source: &dyn CreditSource,
-        album: &Matched,
-        there: &Documents,
-    ) -> Option<String> {
+    /// What a choice of editions of this source is to be made by. There is nothing
+    /// before the release is there as it is going to be, which is as it is for a
+    /// source that is off.
+    fn basis(&self, source: &dyn CreditSource, album: &Matched, there: &Stored) -> Option<Basis> {
         let of_release = self.of_release(&album.to)?;
-        let release = there.get(&subject(of_release, &album.to));
+        let release = there.asked.get(&subject(of_release, &album.to));
         let release = release.filter(|release| release.is_found)?;
         let is_settled =
             self.off.contains(key_of(of_release)) || is_current(of_release, &album.to, there);
         let editions = version_of(source.credit_description());
         is_settled.then(|| {
             let (first, second) = (key_of(of_release), key_of(source));
-            format!("{first} {}, {second} {editions}", release.version)
+            Basis {
+                readers: format!("{first} {}, {second} {editions}", release.version),
+                rev: release.rev,
+            }
         })
     }
 
-    /// Whether an album's editions at this source were chosen on this basis, and
-    /// each asked about.
+    /// Whether an album's choice of this source is usable, was made on this basis,
+    /// and each document is as this reader has it.
     fn is_chosen(
         &self,
         source: &dyn CreditSource,
         album: &Matched,
-        there: &Documents,
-        basis: Option<&String>,
+        there: &Stored,
+        basis: Option<&Basis>,
     ) -> bool {
-        album.choices.get(key_of(source)).is_some_and(|choice| {
+        let choice = there.usable(album, key_of(source));
+        choice.is_some_and(|choice| {
             let mut documents = choice.documents.iter();
-            Some(&choice.basis) == basis && documents.all(|id| is_current(source, id, there))
+            basis.is_some_and(|basis| basis.is_of(choice))
+                && documents.all(|id| is_current(source, id, there))
         })
     }
 
     /// Whether anything about this album is yet to be asked of a source, and can
     /// be. Which editions there are is told by the release, so there are none to
     /// choose from while nothing of it could be read.
-    fn is_left(&self, source: &dyn CreditSource, album: &Matched, there: &Documents) -> bool {
+    fn is_left(&self, source: &dyn CreditSource, album: &Matched, there: &Stored) -> bool {
         if self.off.contains(key_of(source)) {
             return false;
         }
@@ -191,8 +236,6 @@ impl CreditServices {
         of_release == Some(key_of(source)) && !is_current(source, &album.to, there)
     }
 }
-
-type Documents = BTreeMap<Subject, Asked>;
 
 /// What the task shares with the rest of the server.
 #[derive(Debug, Default)]
@@ -303,7 +346,7 @@ struct Left {
 }
 
 /// Works out what is left to fetch.
-fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Documents), Error> {
+fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
     let Some(services) = &core.services.credits else {
         return Ok(Default::default());
     };
@@ -313,13 +356,14 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Documents), Error>
     } = library.credited()?;
     let damaged = lock(&core.crediting().damaged);
     documents.retain(|of, _| !damaged.contains(of));
+    let stored = Stored { asked: documents };
     let trouble = lock(&core.crediting().trouble);
     let mut left = Left::default();
     let now = Instant::now();
     for source in &services.sources {
         let first = left.now.len();
         for album in &albums {
-            if !services.is_left(&**source, album, &documents) {
+            if !services.is_left(&**source, album, &stored) {
                 continue;
             }
             match trouble.opens_for(now, key_of(&**source), &album.to) {
@@ -341,7 +385,7 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Documents), Error>
             });
         }
     }
-    Ok((left, documents))
+    Ok((left, stored))
 }
 
 /// Runs until the server stops.
@@ -472,7 +516,7 @@ impl From<End> for Cut {
 struct Pass {
     running: Running,
     services: CreditServices,
-    documents: Documents,
+    there: Stored,
     /// Tells when the task was woken since the matches were last looked at.
     wakes: watch::Receiver<u64>,
     /// What to list of what failed or could not be read.
@@ -490,7 +534,7 @@ impl Pass {
                 progress: Progress::default(),
             },
             services,
-            documents: BTreeMap::new(),
+            there: Stored::default(),
             wakes: core.crediting().wakes.subscribe(),
             failed: Vec::new(),
             outage: None,
@@ -518,8 +562,8 @@ impl Pass {
     async fn fetch_all(&mut self) -> Result<(), End> {
         loop {
             let woken = *self.wakes.borrow_and_update();
-            let (left, documents) = self.running.library(left).await?;
-            self.documents = documents;
+            let (left, there) = self.running.library(left).await?;
+            self.there = there;
             let progress = &mut self.running.progress;
             progress.total = Some(progress.done + left.now.len() as i64);
             self.running.save_progress().await?;
@@ -580,8 +624,8 @@ impl Pass {
 
     /// Chooses the editions of a source to take an album's credits from, and asks
     /// about each. The choice is stored only then, and the one before stands
-    /// until it is. So the page never loses what it has to one that is not all
-    /// in.
+    /// until it is, but for what turns out to be another album. So the page never
+    /// loses what it has to one that is not all in.
     async fn fetch_editions(
         &mut self,
         source: &dyn CreditSource,
@@ -596,82 +640,153 @@ impl Pass {
         let Some(release) = self.stored(of_release, &album.to).await? else {
             return Ok(());
         };
-        let Some(basis) = services.basis(source, album, &self.documents) else {
+        let Some(basis) = services.basis(source, album, &self.there) else {
             return Ok(());
         };
-        let editions = self.editions_of(source, album, &release, unread).await?;
-        for id in &editions {
-            self.ask_about(source, album, id, unread).await?;
-        }
-        let (to, key) = (album.to.clone(), key_of(source).to_owned());
-        let choice = Choice {
-            documents: editions,
-            basis,
-        };
-        let store =
-            move |_: &Core, library: &LibraryStore| library.store_credit_choice(to, key, choice);
-        Ok(self.running.library(store).await?)
-    }
-
-    /// The editions to take an album's credits from: the one that its release is
-    /// linked to, if that is the same album, and others of its album there. Only
-    /// the list is not stored, so to work this out again takes that and nothing
-    /// else that was asked before.
-    async fn editions_of(
-        &mut self,
-        source: &dyn CreditSource,
-        album: &Matched,
-        release: &ReleaseCredits,
-        unread: &mut Vec<String>,
-    ) -> Result<Vec<Identifier>, Cut> {
-        // The link that is an edition goes by the ID that it was looked up and
-        // tested by. Whatever a link leads to is not taken from the list again,
-        // by neither of its IDs.
-        let mut linked: Option<(Identifier, ReleaseCredits)> = None;
+        let leads = leads(source, &release);
+        let mut before = album.choices.get(key_of(source)).cloned();
+        // Whatever a link leads to is not taken from a list again, by neither of
+        // its IDs.
+        let mut linked = Linked::default();
         let mut examined: BTreeSet<Identifier> = BTreeSet::new();
-        let mut rejected = 0;
+        let mut of_no_use = 0;
         let links = release.links.iter().filter(|link| source.takes(link));
         for link in links.map(identifier).take(MOST_EDITIONS) {
             self.ask_about(source, album, &link, unread).await?;
             examined.insert(link.clone());
             if let Some(there) = self.stored(source, &link).await? {
                 examined.insert(identifier(&there.edition));
-                match is_same_album(release, &there, &self.services.policy) {
-                    Ok(()) => {
-                        linked = Some((link, there));
-                        break;
-                    }
+                match linked.test(&release, link.clone(), there, &services.policy) {
+                    Ok(()) => break,
                     Err(misfit) => {
                         debug!(edition = link.value, why = misfit.name(), "a link misleads");
+                        if let Some(before) = &mut before {
+                            self.give_up(source, album, before, &linked).await?;
+                        }
                     }
                 }
             }
-            rejected += 1;
+            of_no_use += 1;
         }
-        let linked_to = linked.as_ref().map(|(_, there)| there);
-        let like = linked_to.map_or(&release.pressing, |of| &of.pressing);
+        // What the release leads to may be what it was when these were chosen.
+        let is_as_before = before.as_ref().is_some_and(|before| {
+            let first = linked.same.as_ref().map(|(link, _)| link);
+            let mut documents = before.documents.iter();
+            basis.is_like(before, &leads)
+                && (first.is_none() || first == before.documents.first())
+                && documents.all(|id| is_current(source, id, &self.there))
+        });
+        let before = before.map(|of| of.documents).unwrap_or_default();
+        let editions = if is_as_before {
+            before
+        } else {
+            // Every release that is asked about counts for the eight.
+            let most = MOST_EDITIONS - of_no_use;
+            let first = linked.same.as_ref().map(|(link, _)| link.clone());
+            let others = if most > usize::from(first.is_some()) {
+                self.others_of(source, album, &release, &linked, before, unread)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            let others = others.into_iter().filter(|id| !examined.contains(id));
+            first.into_iter().chain(others).take(most).collect()
+        };
+        for id in &editions {
+            self.ask_about(source, album, id, unread).await?;
+        }
+        let choice = Choice {
+            documents: self.without_others(source, editions, &linked).await?,
+            basis: basis.with(&leads),
+        };
+        Ok(self.choose(source, album, choice).await?)
+    }
+
+    /// Takes what turned out to be another album out of the choice that stands.
+    /// What is left of it is the last good page until another choice is made,
+    /// which is still to be done.
+    async fn give_up(
+        &self,
+        source: &dyn CreditSource,
+        album: &Matched,
+        before: &mut Choice,
+        linked: &Linked,
+    ) -> Result<(), End> {
+        let documents = before.documents.clone();
+        let documents = self.without_others(source, documents, linked).await?;
+        if documents.len() == before.documents.len() {
+            return Ok(());
+        }
+        *before = Choice {
+            documents,
+            basis: LEFT_OVER.to_owned(),
+        };
+        self.choose(source, album, before.clone()).await
+    }
+
+    /// These editions without those that are another album, also where it goes by
+    /// another ID in what is stored.
+    async fn without_others(
+        &self,
+        source: &dyn CreditSource,
+        mut editions: Vec<Identifier>,
+        linked: &Linked,
+    ) -> Result<Vec<Identifier>, End> {
+        if linked.others.is_empty() {
+            return Ok(editions);
+        }
+        let (key, linked) = (key_of(source), linked.clone());
+        let without = move |_: &Core, library: &LibraryStore| {
+            let mut others = BTreeSet::new();
+            for id in &editions {
+                let (source, id) = (key.to_owned(), id.clone());
+                let document = library.credit_document(&Subject { source, id })?;
+                if let Some(document) = document
+                    && linked.rejects(&document.of.id, credits_in(&document).as_ref())
+                {
+                    others.insert(document.of.id);
+                }
+            }
+            editions.retain(|id| !others.contains(id));
+            Ok(editions)
+        };
+        self.running.library(without).await
+    }
+
+    async fn choose(
+        &self,
+        source: &dyn CreditSource,
+        album: &Matched,
+        choice: Choice,
+    ) -> Result<(), End> {
+        let (to, key) = (album.to.clone(), key_of(source).to_owned());
+        let store =
+            move |_: &Core, library: &LibraryStore| library.store_credit_choice(to, key, choice);
+        self.running.library(store).await
+    }
+
+    /// The editions of a release's album at a source that are not linked
+    /// themselves, those most like it first.
+    async fn others_of(
+        &mut self,
+        source: &dyn CreditSource,
+        album: &Matched,
+        release: &ReleaseCredits,
+        linked: &Linked,
+        before: Vec<Identifier>,
+        unread: &mut Vec<String>,
+    ) -> Result<Vec<Identifier>, Cut> {
+        let linked = linked.same.as_ref().map(|(_, there)| there);
+        let like = linked.map_or(&release.pressing, |of| &of.pressing);
         let of_album = source.editions();
         let is_album = |id: &&ExternalId| of_album.is_some_and(|of| id.scheme == of.album_scheme());
-        let master = linked_to.and_then(|of| of.album.as_ref());
-        let master = master.or_else(|| release.links.iter().find(is_album));
-        // Every release that is asked about counts for the eight.
-        let most = MOST_EDITIONS - rejected;
-        let others = match master {
-            Some(master) if most > usize::from(linked.is_some()) => {
-                match self.list(source, album, master, unread).await? {
-                    Some(listed) => most_alike(listed, like),
-                    // Without a list, those that an earlier one gave stay.
-                    None => {
-                        let before = album.choices.get(key_of(source)).into_iter();
-                        before.flat_map(|of| of.documents.clone()).collect()
-                    }
-                }
-            }
-            _ => Vec::new(),
+        let master = linked.and_then(|of| of.album.as_ref());
+        let Some(master) = master.or_else(|| release.links.iter().find(is_album)) else {
+            return Ok(Vec::new());
         };
-        let others = others.into_iter().filter(|id| !examined.contains(id));
-        let linked = linked.map(|(link, _)| link);
-        Ok(linked.into_iter().chain(others).take(most).collect())
+        let listed = self.list(source, album, master, unread).await?;
+        // Without a list, those that an earlier one gave stay.
+        Ok(listed.map_or(before, |listed| most_alike(listed, like)))
     }
 
     /// The editions that a source lists for an album of its own, or `None` when
@@ -685,7 +800,7 @@ impl Pass {
         unread: &mut Vec<String>,
     ) -> Result<Option<Vec<Edition>>, Cut> {
         let id = identifier(master);
-        let (Some(lister), false) = (source.editions(), is_current(source, &id, &self.documents))
+        let (Some(lister), false) = (source.editions(), is_current(source, &id, &self.there))
         else {
             return Ok(None);
         };
@@ -712,7 +827,7 @@ impl Pass {
         id: &Identifier,
         unread: &mut Vec<String>,
     ) -> Result<(), Cut> {
-        if is_current(source, id, &self.documents) {
+        if is_current(source, id, &self.there) {
             return Ok(());
         }
         let asked = external(id);
@@ -731,8 +846,7 @@ impl Pass {
         // It may come under another ID too. What this reader was told by that
         // one stays, as a link may have been tested by it.
         let said = said.into_iter();
-        let said =
-            said.filter(|of| of.of.id == *id || !is_current(source, &of.of.id, &self.documents));
+        let said = said.filter(|of| of.of.id == *id || !is_current(source, &of.of.id, &self.there));
         self.store(said.collect()).await?;
         Ok(())
     }
@@ -805,13 +919,15 @@ impl Pass {
 
     async fn store(&mut self, documents: Vec<Document>) -> Result<(), End> {
         for document in &documents {
-            let was_found = self.documents.get(&document.of);
+            let was_found = self.there.asked.get(&document.of);
             let was_found = was_found.is_some_and(|of| of.is_found);
             let asked = Asked {
                 version: document.version,
                 is_found: was_found || matches!(document.said, Said::Found(_)),
+                // The next look at the library tells.
+                rev: 0,
             };
-            self.documents.insert(document.of.clone(), asked);
+            self.there.asked.insert(document.of.clone(), asked);
         }
         let keep = |core: &Core, library: &LibraryStore| {
             let stored: Vec<Subject> = documents.iter().map(|of| of.of.clone()).collect();

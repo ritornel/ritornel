@@ -378,10 +378,10 @@ impl Server {
         let (catalogue, online) =
             crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)).unzip();
         #[cfg(feature = "musicbrainz")]
-        let credits = online
-            .as_ref()
-            .filter(|_| enabled)
-            .map(|online| online.credits(run.discogs.service(), run.lookups));
+        let credits = online.as_ref().filter(|_| enabled).map(|online| {
+            let discogs = run.lookups.discogs.then(|| run.discogs.service());
+            online.credits(discogs.flatten(), run.lookups)
+        });
         #[cfg(not(feature = "musicbrainz"))]
         let credits = None;
         let stores = OpenedStores::new(store, library);

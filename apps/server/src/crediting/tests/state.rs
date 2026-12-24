@@ -114,6 +114,93 @@ async fn choice_stands_until_the_next_one() {
     rig.stop().await;
 }
 
+/// Another album with the same track list, as Discogs describes it.
+fn misprinted(id: u64) -> String {
+    let mut printed: Value = serde_json::from_str(&printed(1, id, 3)).unwrap();
+    printed["title"] = json!("Distant Shore");
+    printed.to_string()
+}
+
+/// The list of the album may give another edition that was merged into the one
+/// that misleads. Its reply says so, and nothing is asked for in its place.
+#[tokio::test]
+async fn rejected_link_does_not_return_under_a_listed_id() {
+    let mut rig = Rig::new(1, With::Token);
+    let [first, second, third] = [1, 2, 3].map(|nth| edition(1, nth));
+    rig.musicbrainz
+        .release(&release_id(1), &described(1, &linked_with_master(1)));
+    let other = misprinted(first);
+    rig.discogs.release(first, &other);
+    rig.discogs.release(second, &other);
+    rig.start();
+    rig.settled(1).await;
+    assert_eq!(rig.editions(1), Some(vec![third]));
+    let asked = [release(first), list(1), release(second), release(third)];
+    assert_eq!(rig.asked_discogs(), asked);
+    assert!(is_complete(&rig));
+    rig.stop().await;
+}
+
+/// What a link turns out to be is known before the list is there. The others
+/// stay when that fails.
+#[tokio::test]
+async fn misleading_link_leaves_the_choice_that_stands() {
+    let mut rig = Rig::new(1, With::Token);
+    let [first, second, third] = [1, 2, 3].map(|nth| edition(1, nth));
+    rig.musicbrainz
+        .release(&release_id(1), &described(1, &linked_with_master(1)));
+    rig.start();
+    rig.settled(1).await;
+    assert_eq!(rig.editions(1), Some(vec![first, second, third]));
+    rig.discogs.release(first, &misprinted(first));
+    rig.discogs.refuse_versions_once(master(1), 1, 400, &[]);
+    rig.old_reader("discogs");
+    rig.restart(With::Token).await;
+    rig.settled(1).await;
+    assert_eq!(rig.editions(1), Some(vec![second, third]));
+    assert!(!is_complete(&rig));
+    rig.restart(With::Token).await;
+    rig.settled(1).await;
+    assert_eq!(rig.editions(1), Some(vec![second, third]));
+    assert!(is_complete(&rig));
+    rig.stop().await;
+}
+
+/// Editions are chosen by what the release links to and by its pressing. When a
+/// listener has it looked up again and either has changed there, so may they.
+#[tokio::test]
+async fn release_that_leads_elsewhere_has_its_editions_chosen_again() {
+    let linked = |to: u64| described(1, &[format!("release/{to}")]);
+    let mut elsewhere = linked(edition(1, 1));
+    elsewhere["country"] = json!("JP");
+    let other = edition(2, 4);
+    let mut printed: Value = serde_json::from_str(&printed(1, other, 3)).unwrap();
+    printed["master_id"] = json!(master(2));
+    let all = [1, 2, 3].map(|nth| edition(1, nth)).to_vec();
+    let changes = [
+        (linked(edition(1, 1)), vec![], all.clone()),
+        (elsewhere, vec![list(1)], all),
+        (linked(other), vec![release(other), list(2)], vec![other]),
+    ];
+    for (release, expected, editions) in changes {
+        let mut rig = Rig::started(1, With::Token);
+        rig.settled(1).await;
+        rig.discogs.release(other, &printed.to_string());
+        rig.discogs
+            .versions(master(2), 1, &versions(&[(other, 1987)]));
+        rig.musicbrainz.release(&release_id(1), &release);
+        let asked = (rig.asked().len(), rig.asked_discogs().len());
+        look_up(&rig, 0x91, &release_id(1)).await;
+        rig.restart(With::Token).await;
+        rig.settled(1).await;
+        assert_eq!(rig.asked().len(), asked.0 + 1);
+        assert_eq!(rig.asked_discogs()[asked.1..], expected);
+        assert_eq!(rig.editions(1), Some(editions));
+        assert!(is_complete(&rig));
+        rig.stop().await;
+    }
+}
+
 /// An album whose three editions are in, and of which the next reader is listed
 /// the first and a fourth that Discogs does not give.
 async fn with_a_fourth_that_fails() -> Rig {
@@ -175,7 +262,7 @@ async fn edition_that_another_reader_asked_about_is_asked_for_again() {
     rig.settled(1).await;
     let second = edition(1, 2);
     rig.tamper(&format!(
-        "UPDATE credit_document SET asked_version = 0 WHERE value = '{second}'"
+        "UPDATE credit_document SET asked_version = 1 WHERE value = '{second}'"
     ));
     let asked = rig.asked_discogs().len();
     rig.restart(With::Token).await;
@@ -253,6 +340,40 @@ async fn damaged_document_is_asked_for_again() {
     assert!(is_complete(&rig));
     assert_eq!(rig.asked_discogs()[4..], [release(first), list(1)]);
     rig.stop().await;
+}
+
+/// Bytes that are no text at all are a damaged document too, and no failure of
+/// the database. Any answer takes their place.
+#[tokio::test]
+async fn damaged_bytes_are_asked_for_again() {
+    // The start of a frame, a frame of what is no text, and no frame.
+    for bytes in ["X'28B52FFD'", "zstd_compress(X'FF')", "X'00'"] {
+        let mut rig = Rig::started(1, With::Token);
+        rig.settled(1).await;
+        rig.crash(With::Token).await;
+        let second = edition(1, 2);
+        let damage = format!(
+            "UPDATE credit_document SET document_zstd = {bytes}
+             WHERE source = 'musicbrainz' OR value = '{second}'"
+        );
+        rig.core
+            .with_library(|_, library| {
+                library
+                    .run_on_writer_for_test(move |connection| Ok(connection.execute(&damage, [])?))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(rig.stored("discogs:release", second), Some(None));
+        rig.tamper("UPDATE credit_album SET basis = 'none'");
+        rig.discogs.release(second, UNREADABLE);
+        rig.old_reader("discogs");
+        rig.start();
+        rig.settled(1).await;
+        assert!(is_complete(&rig));
+        assert_eq!(rig.asked().len(), 2);
+        assert!(is_unread(&rig, "discogs:release", second));
+        rig.stop().await;
+    }
 }
 
 /// A document in another format is asked for again, and one that says less does
@@ -389,7 +510,7 @@ async fn each_source_of_editions_keeps_its_own_choice() {
     assert_eq!(first["discogs"].documents.len(), 3);
     let id = identifier(&ExternalId::new("press:release", "7"));
     assert_eq!(first["press"].documents, [id]);
-    assert!(first["press"].basis.ends_with("press 4001"));
+    assert!(first["press"].basis.contains("press 4001, revision "));
     assert_eq!(*lock(&press.asked), ["7"]);
 
     rig.old_reader("discogs");
@@ -976,7 +1097,7 @@ async fn next_run_finishes_the_job_of_the_one_before() {
 fn are_one(musicbrainz: &Value, discogs: &str) -> bool {
     let ours = ritornel_musicbrainz::read_release(&musicbrainz.to_string()).unwrap();
     let theirs = ritornel_discogs::read_release(discogs).unwrap();
-    is_same_album(&ours, &theirs, &policy("")).is_ok()
+    ritornel_engine::credit_sources::is_same_album(&ours, &theirs, &policy("")).is_ok()
 }
 
 /// MusicBrainz says beside the title that a record is live, and Discogs in it.

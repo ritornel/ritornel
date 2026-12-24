@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ritornel_domain::identify::Identifier;
-use ritornel_store::{InvalidationSet, WriteScope};
+use ritornel_store::{InvalidationSet, WriteScope, cold};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::library_store::Write;
@@ -99,6 +99,8 @@ pub struct Asked {
     pub version: u32,
     /// Whether anything was read of it, then or before.
     pub is_found: bool,
+    /// The library revision that this was stored at.
+    pub rev: i64,
 }
 
 /// The albums that credits are wanted of, and the documents that there are.
@@ -219,7 +221,7 @@ impl Catalog {
             }
             let documents = rows(
                 connection,
-                "SELECT source, scheme, value, asked_version, outcome = 'found'
+                "SELECT source, scheme, value, asked_version, outcome = 'found', rev
                  FROM credit_document",
                 |row| {
                     let (scheme, value) = (row.get(1)?, row.get(2)?);
@@ -227,8 +229,12 @@ impl Catalog {
                         source: row.get(0)?,
                         id: Identifier { scheme, value },
                     };
-                    let (version, is_found) = (row.get(3)?, row.get(4)?);
-                    Ok((of, Asked { version, is_found }))
+                    let asked = Asked {
+                        version: row.get(3)?,
+                        is_found: row.get(4)?,
+                        rev: row.get(5)?,
+                    };
+                    Ok((of, asked))
                 },
             )?;
             Ok(Credited {
@@ -308,7 +314,8 @@ impl Catalog {
     }
 
     /// Stores which documents of a source were chosen for the albums with this
-    /// match, in place of the choice before.
+    /// match, in place of the choice before. Its revision stays when they are the
+    /// same, as nothing that is made from them changes.
     pub fn store_credit_choice(
         &self,
         to: Identifier,
@@ -319,9 +326,12 @@ impl Catalog {
             write
                 .connection()
                 .prepare_cached(
-                    "INSERT OR REPLACE INTO credit_album
+                    "INSERT INTO credit_album
                        (match_scheme, match_value, source, documents_json, basis, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT DO UPDATE SET
+                       rev = iif(documents_json = excluded.documents_json, rev, excluded.rev),
+                       documents_json = excluded.documents_json, basis = excluded.basis",
                 )?
                 .execute((
                     &to.scheme,
@@ -365,11 +375,18 @@ fn is_found(
     Ok(matches!(stored, Some(Said::Found(body)) if is_readable(&body)))
 }
 
+/// The text of a document. One that is damaged has none, which no reader takes
+/// for a document: that is no failure of the database.
+fn unpacked(packed: Vec<u8>) -> String {
+    let text = cold::decode(&packed).ok();
+    let text = text.and_then(|text| String::from_utf8(text).ok());
+    text.unwrap_or_default()
+}
+
 fn document(connection: &Connection, of: &Subject) -> Result<Option<Document>, Error> {
     let found = connection
         .prepare_cached(
-            "SELECT snapshot, reader_version, outcome,
-                    CAST(zstd_decompress(document_zstd) AS TEXT) AS body
+            "SELECT snapshot, reader_version, outcome, document_zstd
              FROM credit_document WHERE source = ?1 AND scheme = ?2 AND value = ?3",
         )?
         .query_row((&of.source, &of.id.scheme, &of.id.value), |row| {
@@ -378,8 +395,8 @@ fn document(connection: &Connection, of: &Subject) -> Result<Option<Document>, E
                 of: of.clone(),
                 snapshot: row.get("snapshot")?,
                 version: row.get("reader_version")?,
-                said: match row.get("body")? {
-                    Some(body) => Said::Found(body),
+                said: match row.get("document_zstd")? {
+                    Some(packed) => Said::Found(unpacked(packed)),
                     None if is_unreadable => Said::Unreadable,
                     None => Said::Absent,
                 },

@@ -6,7 +6,7 @@
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
 --   0002_delivery_pairing  b79ff8eb7e618160a5ff23c91977596d7c87279d0439dec4a3b93966a67e040d
---   0003_release_identification  22c0386128bbd4ef0d67c9463d772e647adc2c06156f00b96b8786596c898b7d
+--   0003_release_identification  fbbde915301f461d7676f0ca7e772b3df47c2c6de20ed44dffd054e59dbca811
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1745,12 +1745,12 @@ CREATE TABLE credit_document (
   scheme          TEXT NOT NULL CHECK (length(scheme) > 0),   -- what it was asked about: a release, or an album whose editions could not be listed
   value           TEXT NOT NULL CHECK (length(value) > 0),
   outcome         TEXT NOT NULL CHECK (outcome IN ('found', 'absent', 'unreadable')),   -- absent: the source has no such thing. unreadable: the reader could not read its reply
-  reader_version  INTEGER NOT NULL,   -- of the reader that the outcome is of, and of the stored format, in one number
-  asked_version   INTEGER NOT NULL,   -- the same of the reader that asked last; only a reply that can be read takes the place of one that still can be
+  reader_version  INTEGER NOT NULL CHECK (reader_version > 0),   -- of the reader that the outcome is of, and of the stored format, in one number
+  asked_version   INTEGER NOT NULL CHECK (asked_version > 0),   -- the same of the reader that asked last; only a reply that can be read takes the place of one that still can be
   snapshot        TEXT CHECK (length(snapshot) > 0),   -- the state of the source that was asked last, and not the one that the document is of; null for a live service
   fetched_at_ms   INTEGER NOT NULL,
   rev             INTEGER NOT NULL,
-  document_zstd   BLOB,   -- what was read, as JSON that says its own format
+  document_zstd   BLOB CHECK (length(document_zstd) > 0),   -- what was read, as JSON that says its own format
   PRIMARY KEY (source, scheme, value),
   CHECK ((document_zstd IS NOT NULL) = (outcome = 'found'))
 ) STRICT;
@@ -1759,9 +1759,9 @@ CREATE TABLE credit_album (
   match_scheme    TEXT NOT NULL CHECK (length(match_scheme) > 0),   -- what an album is matched to
   match_value     TEXT NOT NULL CHECK (length(match_value) > 0),
   source          TEXT NOT NULL CHECK (length(source) > 0),   -- the key of the source of the documents
-  documents_json  TEXT NOT NULL,   -- those of its documents that were chosen for the match, by scheme and value
-  basis           TEXT NOT NULL,   -- what the choice was made under, in the source's own form; it is made again under any other
-  rev             INTEGER NOT NULL,
+  documents_json  TEXT NOT NULL CHECK (json_valid(documents_json)),   -- those of its documents that were chosen for the match, by scheme and value
+  basis           TEXT NOT NULL CHECK (length(basis) > 0),   -- what the choice was made under, in the source's own form; it is made again under any other
+  rev             INTEGER NOT NULL,   -- the library revision that last changed the documents
   PRIMARY KEY (match_scheme, match_value, source)
 ) STRICT;
 

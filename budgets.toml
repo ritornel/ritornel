@@ -110,13 +110,13 @@
 # what a refusal keeps the steps from finding in the engine (59), the album of a
 # release from its services (6), the word and the errors for it in the store (6),
 # and passing over it in the desktop (6).
-# Fetching and storing who made each album adds 1,554: the job in the server and
-# a switch for Discogs (805), its two tables in the catalogue (312), choosing an
+# Fetching and storing who made each album adds 1,710: the job in the server and
+# a switch for Discogs (905), its two tables in the catalogue (324), choosing an
 # album's editions and the format that a document is stored in, in the engine
-# (389), what is stored of a reply and which failures last in the plugin boundary
+# (433), what is stored of a reply and which failures last in the plugin boundary
 # (32), and which those are at Discogs, reading a release there that leaves out
 # what it has none of, and the address of its pages (16).
-max_shipped_loc = 238935
+max_shipped_loc = 239091
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -298,8 +298,8 @@ max_loc = 13500
 baseline_loc = 0
 shipped = true
 # Deciding a match by hand brings it to 15,783.
-# What is stored of who made an album adds 312.
-max_loc = 16088
+# What is stored of who made an album adds 324.
+max_loc = 16100
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

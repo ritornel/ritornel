@@ -5,6 +5,7 @@ use ritornel_catalog::credit_store::{Choice, Credited, Document, Said, Subject};
 use super::by_hand::{attached_match, choose, matched, open, refuse, undo};
 use super::*;
 use crate::LibraryStore;
+use crate::invent::testing::tamper;
 
 fn release_of(value: &str) -> Identifier {
     Identifier {
@@ -115,8 +116,20 @@ async fn choice_takes_the_place_of_the_one_before() {
     };
     let first = store("discogs", &["5", "4"], "6");
     assert_eq!(read(), [first].into());
+    // The revision tells whether it holds other documents, and not on what basis.
+    let rev = || {
+        let rev = library.read(|connection| {
+            let rev = "SELECT rev FROM credit_album WHERE source = 'discogs'";
+            Ok(connection.query_row(rev, [], |row| row.get::<_, i64>(0))?)
+        });
+        rev.unwrap()
+    };
+    let before = rev();
+    let again = store("discogs", &["5", "4"], "7");
+    assert_eq!((read(), rev()), ([again].into(), before));
     let second = store("discogs", &[], "7");
     assert_eq!(read(), [second.clone()].into());
+    assert!(rev() > before);
     // Another source has its own, which need not be of editions.
     let choice = Choice {
         documents: vec![Identifier {
@@ -128,6 +141,81 @@ async fn choice_takes_the_place_of_the_one_before() {
     let stored = library.store_credit_choice(release_of("1"), "press".to_owned(), choice.clone());
     stored.unwrap();
     assert_eq!(read(), [second, ("press".to_owned(), choice)].into());
+}
+
+/// Other versions of the server read what this one wrote, so the text stays as
+/// it is, and may say more one day.
+#[tokio::test]
+async fn documents_of_a_choice_keep_their_stored_form() {
+    let (rig, _) = attached_match().await;
+    let library = &rig.library;
+    let choice = Choice {
+        documents: vec![release_of("5"), release_of("4")],
+        basis: "6".to_owned(),
+    };
+    let to = release_of("1");
+    library
+        .store_credit_choice(to, "discogs".to_owned(), choice.clone())
+        .unwrap();
+    let text = library.read(|connection| {
+        let text = "SELECT documents_json FROM credit_album";
+        Ok(connection.query_row(text, [], |row| row.get::<_, String>(0))?)
+    });
+    let stored = concat!(
+        r#"[{"scheme":"musicbrainz:release","value":"5"},"#,
+        r#"{"scheme":"musicbrainz:release","value":"4"}]"#
+    );
+    assert_eq!(text.unwrap(), stored);
+    let with_more = stored.replace(r#""5"}"#, r#""5","since":2}"#);
+    tamper(
+        library,
+        &format!("UPDATE credit_album SET documents_json = '{with_more}'"),
+    );
+    let album = library.credited().unwrap().albums.pop().unwrap();
+    assert_eq!(album.choices["discogs"], choice);
+}
+
+/// The database takes no row that this server does not write.
+#[tokio::test]
+async fn credits_that_contradict_themselves_are_refused() {
+    let (rig, _) = attached_match().await;
+    let library = &rig.library;
+    let documents = vec![
+        document("2", 1, found("Tin")),
+        document("3", 1, Said::Absent),
+    ];
+    library.store_credit_documents(documents, |_| true).unwrap();
+    let choice = Choice {
+        documents: vec![release_of("2")],
+        basis: "6".to_owned(),
+    };
+    library
+        .store_credit_choice(release_of("1"), "discogs".to_owned(), choice)
+        .unwrap();
+    let change = |table: &str, change: &str, row: &str| {
+        let change = format!("UPDATE {table} SET {change} WHERE {row}");
+        library.run_on_writer_for_test(move |connection| Ok(connection.execute(&change, [])?))
+    };
+    let (found, absent) = ("value = '2'", "value = '3'");
+    let credit_document = |set, row| change("credit_document", set, row);
+    assert_eq!(credit_document("reader_version = 2", found).unwrap(), 1);
+    for (set, row) in [
+        ("reader_version = 0", found),
+        ("asked_version = 0", found),
+        ("document_zstd = NULL", found),
+        ("document_zstd = X''", found),
+        ("outcome = 'absent'", found),
+        ("document_zstd = X''", absent),
+        ("outcome = 'found'", absent),
+        ("outcome = 'other'", absent),
+    ] {
+        assert!(credit_document(set, row).is_err(), "{set}");
+    }
+    let credit_album = |set| change("credit_album", set, "source = 'discogs'");
+    assert_eq!(credit_album("documents_json = '[]'").unwrap(), 1);
+    for set in ["documents_json = '['", "documents_json = ''", "basis = ''"] {
+        assert!(credit_album(set).is_err(), "{set}");
+    }
 }
 
 /// Only what can be read takes the place of what could be. That it was asked
