@@ -1,19 +1,26 @@
-//! `ritornelctl identification`: which album at an online service the hub
-//! decided each release is, and whether it looks albums up by itself. See
-//! docs/internals/identification.md.
+//! `ritornelctl identification`: which album at an online service each release
+//! was found or decided to be, and whether the hub looks albums up by itself.
+//! See docs/internals/identification.md.
 
 use std::io::Write;
 
-use ritornel_client::contract::methods::IdentificationListCall;
-use ritornel_client::contract::{
-    ExternalId, Identification, IdentificationList, IdentificationListParams,
-    IdentificationOutcome, MatchedRelease, ReleaseId,
+use ritornel_client::contract::methods::{
+    IdentificationChoose, IdentificationListCall, IdentificationRefuse, IdentificationUndo,
 };
-use ritornel_client::local;
+use ritornel_client::contract::{
+    ChooseMode, DecisionId, ExternalId, Identification, IdentificationChooseParams,
+    IdentificationList, IdentificationListParams, IdentificationOutcome,
+    IdentificationRefuseParams, IdentificationUndoParams, MatchChosen, MatchRefused, MatchUndone,
+    MatchedRelease, NamedId, ReleaseId,
+};
+use ritornel_client::{self as client, Client, local};
 use serde::Serialize;
 
-use crate::cli::{Error, IdentificationCommand, IdentificationListArgs, ServerArgs};
-use crate::server::{self, safe_text};
+use crate::cli::{
+    Error, IdentificationCommand, IdentificationListArgs, MatchArgs, ReplaceMatchArgs, ServerArgs,
+    UndoMatchArgs,
+};
+use crate::server::{self, safe_or, safe_text};
 
 pub(crate) fn identification(
     command: &IdentificationCommand,
@@ -22,6 +29,10 @@ pub(crate) fn identification(
 ) -> Result<(), Error> {
     match command {
         IdentificationCommand::List(args) => list(args, env, out),
+        IdentificationCommand::Accept(args) => accept(args, env, out),
+        IdentificationCommand::Refuse(args) => refuse(args, env, out),
+        IdentificationCommand::Replace(args) => replace(args, env, out),
+        IdentificationCommand::Undo(args) => undo(args, env, out),
         IdentificationCommand::Lookups(args) => lookups(args, env, out),
     }
 }
@@ -46,7 +57,7 @@ fn params(args: &IdentificationListArgs) -> Result<IdentificationListParams, Err
     let outcome = args.outcome.as_deref().map(IdentificationOutcome::parse);
     if outcome.as_ref().is_some_and(|outcome| !outcome.is_known()) {
         return Err(Error::Usage(
-            "--outcome is `attached`, `suggested`, `tie` or `nothing`",
+            "--outcome is `attached`, `suggested`, `tie`, `nothing`, `chosen` or `pending`",
         ));
     }
     Ok(IdentificationListParams {
@@ -55,6 +66,175 @@ fn params(args: &IdentificationListArgs) -> Result<IdentificationListParams, Err
         before_release_id: release(&args.before, "--before needs a release ID")?,
         limit: args.limit,
     })
+}
+
+fn release_id(text: &str) -> Result<ReleaseId, Error> {
+    text.parse()
+        .map_err(|_| Error::Usage("name the release by its ID, as `identification list` shows it"))
+}
+
+/// The row that is listed for a release.
+async fn row(
+    client: &mut Client,
+    release_id: ReleaseId,
+) -> Result<Option<Identification>, client::Error> {
+    let params = IdentificationListParams {
+        release_id: Some(release_id),
+        ..Default::default()
+    };
+    let list = client.call::<IdentificationListCall>(&params).await?;
+    Ok(list.identifications.into_iter().next())
+}
+
+const NO_RELEASE: Error = Error::Usage("the library has no such release");
+
+/// Decides about the album that the command names, and about no other: the row
+/// is read again here, and may show another by now than the listener saw.
+fn decide<T: Serialize>(
+    args: &MatchArgs,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+    decide: impl AsyncFnOnce(&mut Client, Identification, NamedId) -> Result<T, client::Error>,
+    render: impl FnOnce(ReleaseId, &T) -> String,
+) -> Result<(), Error> {
+    let release_id = release_id(&args.release)?;
+    let done = server::ask(&args.server, env, async |client| {
+        let Some(row) = row(client, release_id).await? else {
+            return Ok(Err(NO_RELEASE));
+        };
+        match listed(&row, &args.id) {
+            Ok(named) => decide(client, row, named).await.map(Ok),
+            Err(why) => Ok(Err(why)),
+        }
+    })??;
+    server::print(&args.server, out, &done, |done| render(release_id, done))
+}
+
+/// What a row shows under this ID, as its match or in its tie.
+fn listed(row: &Identification, id: &str) -> Result<NamedId, Error> {
+    let mut shown = row.matched.iter().chain(&row.tied);
+    let named = shown.find_map(|of| of.id().filter(|of| of.value.eq_ignore_ascii_case(id)));
+    let not_listed = "that album is not listed for the release now, so nothing was changed: see \
+                      `ritornelctl identification list`";
+    Ok(named.ok_or(Error::Usage(not_listed))?.clone().into())
+}
+
+fn accept(args: &MatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    let accept = async |client: &mut Client, row: Identification, named| {
+        let params = IdentificationChooseParams {
+            command_id: client::idempotency_key()?.into(),
+            release_id: row.release_id,
+            seen: row.seen,
+            named,
+            mode: ChooseMode::Accept,
+        };
+        client.call::<IdentificationChoose>(&params).await
+    };
+    let render = |release, done: &MatchChosen| chosen(release, done, &args.server);
+    decide(args, env, out, accept, render)
+}
+
+fn refuse(args: &MatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    let refuse = async |client: &mut Client, row: Identification, named| {
+        let params = IdentificationRefuseParams {
+            command_id: client::idempotency_key()?.into(),
+            release_id: row.release_id,
+            seen: row.seen,
+            named,
+        };
+        client.call::<IdentificationRefuse>(&params).await
+    };
+    let render = |release, done: &MatchRefused| refused(release, done, &args.server);
+    decide(args, env, out, refuse, render)
+}
+
+fn replace(args: &ReplaceMatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    let release_id = release_id(&args.release)?;
+    let done = server::ask(&args.server, env, async |client| {
+        let Some(row) = row(client, release_id).await? else {
+            return Ok(None);
+        };
+        let params = IdentificationChooseParams {
+            command_id: client::idempotency_key()?.into(),
+            release_id,
+            seen: row.seen,
+            named: NamedId {
+                scheme: "musicbrainz:release".to_owned(),
+                value: args.edition.clone(),
+            },
+            mode: ChooseMode::LookUp,
+        };
+        client.call::<IdentificationChoose>(&params).await.map(Some)
+    })?;
+    let done = done.ok_or(NO_RELEASE)?;
+    let render = |done: &MatchChosen| chosen(release_id, done, &args.server);
+    server::print(&args.server, out, &done, render)
+}
+
+fn undo(args: &UndoMatchArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    let decision_id: DecisionId = args.decision.parse().map_err(|_| {
+        Error::Usage("name the decision by its ID, as `identification list` shows it")
+    })?;
+    let done = server::ask(&args.server, env, async |client| {
+        let params = IdentificationUndoParams {
+            command_id: client::idempotency_key()?.into(),
+            decision_id,
+        };
+        client.call::<IdentificationUndo>(&params).await
+    })?;
+    server::print(&args.server, out, &done, undone)
+}
+
+fn undone(done: &MatchUndone) -> String {
+    let title = safe_text(&done.title);
+    format!(
+        "Undid decision {} (\"{title}\").\n",
+        done.undoes_decision_id
+    )
+}
+
+fn chosen(release: ReleaseId, done: &MatchChosen, server: &ServerArgs) -> String {
+    let mut text = format!("{release} is {} from now on.\n", named(&done.release));
+    if let Some(misfit) = &done.misfit {
+        text.push_str(&format!("It does not fit your files: {}.\n", why(misfit)));
+    }
+    text + &undo_with(done.decision_id, server)
+}
+
+fn refused(release: ReleaseId, done: &MatchRefused, server: &ServerArgs) -> String {
+    let refused = named(&done.release);
+    format!("{release} is not {refused}. It will not be found for these files again.\n")
+        + &undo_with(done.decision_id, server)
+}
+
+/// The command that undoes a decision, on the server that made it.
+fn undo_with(decision: DecisionId, server: &ServerArgs) -> String {
+    let on = server.data_dir.as_ref().map_or_else(String::new, |dir| {
+        let dir = safe_text(&dir.display().to_string());
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-:\\".contains(c);
+        if dir.chars().all(is_plain) {
+            format!(" --data-dir {dir}")
+        } else {
+            format!(" --data-dir '{}'", dir.replace('\'', r"'\''"))
+        }
+    });
+    format!("Undo: ritornelctl identification undo {decision}{on}\n")
+}
+
+/// Why a release does not fit, in words for the reasons that are known here.
+fn why(misfit: &str) -> String {
+    let known = match misfit {
+        "too_few_files" => "there are too few files to compare",
+        "unknown_length" => "the length of a track is not known",
+        "track_count" => "it has more or fewer tracks",
+        "lengths" => "its tracks are longer or shorter",
+        "titles" => "its tracks have other titles",
+        "artist" => "it is by another artist",
+        "album" => "it has another title",
+        "version" => "one of them is a live album, a remix or the like",
+        other => return safe_text(other),
+    };
+    known.to_owned()
 }
 
 /// Whether the hub looks albums up by itself.
@@ -86,7 +266,10 @@ fn render_lookups(of: &Lookups) -> String {
             "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs.",
         )
     } else {
-        ("off", "No album is looked up unless you ask for it.")
+        (
+            "off",
+            "No album is identified online, by itself or with `identification replace`.",
+        )
     };
     format!("Online lookups: {state}\n{what}\n")
 }
@@ -104,10 +287,26 @@ fn render(list: &IdentificationList) -> String {
 
 fn line(of: &Identification) -> String {
     let mut text = format!("{}  {}", of.release_id, safe_text(of.outcome.as_str()));
+    if let Some(shown) = &of.release {
+        text.push_str(&format!(
+            "  {}",
+            safe_or(shown.title.as_deref(), "Untitled")
+        ));
+        if let Some(artist) = &shown.artist {
+            text.push_str(&format!(" by {}", safe_text(artist)));
+        }
+        if let Some(year) = shown.year {
+            text.push_str(&format!(", {year}"));
+        }
+        text.push_str(&format!(", {}", tracks(shown.track_count)));
+        if shown.missing_track_count > 0 {
+            text.push_str(&format!(", {} of them missing", shown.missing_track_count));
+        }
+    }
     let why: Vec<String> = [&of.step, &of.reason]
         .into_iter()
         .flatten()
-        .map(|word| safe_text(word).to_string())
+        .map(|word| safe_text(word))
         .collect();
     if !why.is_empty() {
         text.push_str(&format!("  ({})", why.join(", ")));
@@ -115,6 +314,29 @@ fn line(of: &Identification) -> String {
     text.push('\n');
     if let Some(matched) = &of.matched {
         text.push_str(&format!("    match: {}\n", in_full(matched)));
+    }
+    for tied in &of.tied {
+        text.push_str(&format!("    tied: {}\n", in_full(tied)));
+    }
+    if let Some(choice) = &of.choice_decision_id {
+        text.push_str(&format!("    chosen by hand: {choice}\n"));
+    }
+    let decisions = of.dormant_choices.iter();
+    let decisions = decisions.map(|choice| ("dormant choice", choice));
+    let refusals = of.refusals.iter().map(|refusal| ("refused", refusal));
+    for (what, decision) in decisions.chain(refusals) {
+        let title = safe_text(&decision.release.title);
+        text.push_str(&format!("    {what}: {title}, {}\n", decision.decision_id));
+    }
+    let more = [
+        (of.more_dormant_choices, "dormant choices"),
+        (of.more_refusals, "refusals"),
+    ];
+    for (more, what) in more.into_iter().filter(|(more, _)| *more > 0) {
+        text.push_str(&format!(
+            "    and {more} older {what}: see --release {}\n",
+            of.release_id
+        ));
     }
     text
 }
@@ -150,7 +372,9 @@ fn tracks(count: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_client::contract::Id;
+    use std::path::PathBuf;
+
+    use ritornel_client::contract::{Id, LibraryRelease, MatchDecision, Receipt};
 
     use super::*;
 
@@ -158,8 +382,16 @@ mod tests {
         Id::from_bytes([byte; 16]).into()
     }
 
-    /// "Tin Weather" on this disc at a service, as one country had it.
-    fn there(edition: &str, country: &str) -> MatchedRelease {
+    fn decision(byte: u8) -> DecisionId {
+        Id::from_bytes([byte; 16]).into()
+    }
+
+    fn receipt() -> Receipt {
+        Receipt::done(Id::from_bytes([1; 16]).into(), Some(4))
+    }
+
+    /// "Tin Weather" on this disc at a service.
+    fn there(edition: &str) -> MatchedRelease {
         MatchedRelease {
             edition: Some(ExternalId {
                 scheme: "musicbrainz:release".to_owned(),
@@ -169,7 +401,7 @@ mod tests {
             title: "Tin Weather".to_owned(),
             artist: "Moss Arcade".to_owned(),
             year: Some(1987),
-            country: Some(country.to_owned()),
+            country: Some("JP".to_owned()),
             formats: vec!["CD".to_owned(), "DVD".to_owned()],
             track_count: 3,
             link: Some(format!("https://tin.example/{edition}")),
@@ -179,53 +411,212 @@ mod tests {
     fn decided(outcome: IdentificationOutcome) -> Identification {
         Identification {
             release_id: release(1),
+            seen: "5ee".to_owned(),
+            release: Some(LibraryRelease {
+                title: Some("Tin Weather".to_owned()),
+                artist: Some("Moss Arcade".to_owned()),
+                year: Some(1991),
+                image_id: None,
+                track_count: 3,
+                missing_track_count: 0,
+            }),
             outcome,
-            step: Some("disc_id".to_owned()),
+            step: None,
             reason: None,
             matched: None,
+            tied: Vec::new(),
             decided_at_ms: 0,
+            choice_decision_id: None,
+            dormant_choices: Vec::new(),
+            more_dormant_choices: 0,
+            refusals: Vec::new(),
+            more_refusals: 0,
         }
     }
 
     #[test]
-    fn suggestion_says_what_and_from_where() {
+    fn decisions_by_hand_are_shown_with_their_ids() {
+        let chosen = Identification {
+            matched: Some(there("c1")),
+            choice_decision_id: Some(decision(7)),
+            ..decided(IdentificationOutcome::Chosen)
+        };
+        let shown = format!(
+            "{}  chosen  Tin Weather by Moss Arcade, 1991, 3 tracks\n    match: \"Tin Weather\" by \
+             Moss Arcade (musicbrainz:release c1), 1987, JP, CD + DVD, 3 tracks, \
+             https://tin.example/c1\n    chosen by hand: {}\n",
+            release(1),
+            decision(7)
+        );
+        assert_eq!(line(&chosen), shown);
+        let about = |byte| MatchDecision {
+            decision_id: decision(byte),
+            release: there("d1"),
+        };
+        let waiting = Identification {
+            dormant_choices: vec![about(7), about(8)],
+            refusals: vec![about(9)],
+            more_refusals: 2,
+            ..decided(IdentificationOutcome::Pending)
+        };
+        let shown = format!(
+            "{}  pending  Tin Weather by Moss Arcade, 1991, 3 tracks\n    \
+             dormant choice: Tin Weather, {}\n    \
+             dormant choice: Tin Weather, {}\n    refused: Tin Weather, {}\n    \
+             and 2 older \
+             refusals: see --release {}\n",
+            release(1),
+            decision(7),
+            decision(8),
+            decision(9),
+            release(1)
+        );
+        assert_eq!(line(&waiting), shown);
+    }
+
+    #[test]
+    fn each_command_says_what_it_did() {
+        let here = ServerArgs::default();
+        let done = MatchChosen {
+            receipt: receipt(),
+            decision_id: decision(7),
+            release: there("c1"),
+            misfit: Some("track_count".to_owned()),
+        };
+        let undo = format!("Undo: ritornelctl identification undo {}", decision(7));
+        assert_eq!(
+            chosen(release(1), &done, &here),
+            format!(
+                "{} is \"Tin Weather\" by Moss Arcade (musicbrainz:release c1) from now on.\nIt \
+                 does not fit your files: it has more or fewer tracks.\n{undo}\n",
+                release(1)
+            )
+        );
+        let done = MatchRefused {
+            receipt: receipt(),
+            decision_id: decision(7),
+            release: there("c1"),
+        };
+        let refused = |dir: &str| {
+            let there = ServerArgs {
+                data_dir: Some(PathBuf::from(dir)),
+                ..ServerArgs::default()
+            };
+            refused(release(1), &done, &there)
+        };
+        assert_eq!(
+            refused("/srv/music"),
+            format!(
+                "{} is not \"Tin Weather\" by Moss Arcade (musicbrainz:release c1). It will not \
+                 be found for these files again.\n{undo} --data-dir /srv/music\n",
+                release(1)
+            )
+        );
+        let quoted = refused("/srv/Ada's music");
+        assert!(quoted.ends_with(
+            r"--data-dir '/srv/Ada'\''s music'
+"
+        ));
+        let done = MatchUndone {
+            receipt: receipt(),
+            decision_id: decision(8),
+            undoes_decision_id: decision(7),
+            title: "Tin Weather".to_owned(),
+        };
+        let expected = format!("Undid decision {} (\"Tin Weather\").\n", decision(7));
+        assert_eq!(undone(&done), expected);
+        assert_eq!(why("moon_phase"), "moon_phase");
+    }
+
+    /// What the listener saw is what they decide about: a row that shows
+    /// another album by now has nothing of that ID.
+    #[test]
+    fn only_what_the_row_shows_can_be_named() {
+        let id = |row, named| listed(row, named).map(|of| of.value);
+        let row = Identification {
+            matched: Some(there("c1")),
+            ..decided(IdentificationOutcome::Attached)
+        };
+        assert_eq!(id(&row, "C1").unwrap(), "c1");
+        let refused = id(&row, "c2").unwrap_err().to_string();
+        assert!(
+            refused.contains("not listed for the release now"),
+            "{refused}"
+        );
+        let tie = Identification {
+            tied: vec![there("c1"), there("c2")],
+            ..decided(IdentificationOutcome::Tie)
+        };
+        assert_eq!(id(&tie, "c2").unwrap(), "c2");
+        let none = decided(IdentificationOutcome::Nothing);
+        id(&none, "c1").unwrap_err();
+        // An album without a release goes by its own ID.
+        let mut album = there("c1");
+        album.edition = None;
+        album.album = Some(ExternalId {
+            scheme: "discogs:master".to_owned(),
+            value: "70020002".to_owned(),
+        });
+        let alone = Identification {
+            matched: Some(album),
+            ..decided(IdentificationOutcome::Attached)
+        };
+        assert_eq!(id(&alone, "70020002").unwrap(), "70020002");
+    }
+
+    #[test]
+    fn list_says_what_and_from_where() {
         let found = Identification {
-            matched: Some(there("c1", "JP")),
+            step: Some("disc_id".to_owned()),
+            matched: Some(there("c1")),
             ..decided(IdentificationOutcome::Suggested)
+        };
+        let mut part = decided(IdentificationOutcome::Pending);
+        part.release.as_mut().unwrap().missing_track_count = 1;
+        let part = line(&part);
+        assert!(part.contains(", 3 tracks, 1 of them missing\n"), "{part}");
+        let gone = Identification {
+            release: None,
+            step: Some("toc".to_owned()),
+            reason: Some("no_candidate".to_owned()),
+            ..decided(IdentificationOutcome::Nothing)
+        };
+        let tie = Identification {
+            step: Some("toc".to_owned()),
+            tied: vec![there("c1"), there("c2")],
+            ..decided(IdentificationOutcome::Tie)
         };
         let list = IdentificationList {
             library_revision: 1,
             automatic_lookups: true,
-            identifications: vec![
-                found,
-                Identification {
-                    release_id: release(2),
-                    step: Some("toc".to_owned()),
-                    reason: Some("no_candidate".to_owned()),
-                    ..decided(IdentificationOutcome::Nothing)
-                },
-            ],
+            identifications: vec![found, gone, tie],
             next_release_id: Some(release(2)),
         };
-        assert_eq!(
-            render(&list),
+        let (one, two) = (release(1), release(2));
+        let there = |id| {
             format!(
-                "{}  suggested  (disc_id)\n    match: \"Tin Weather\" by Moss Arcade \
-                 (musicbrainz:release c1), 1987, JP, CD + DVD, 3 tracks, \
-                 https://tin.example/c1\n{}  nothing  (toc, no_candidate)\n\nMore with --before \
-                 {}\n",
-                release(1),
-                release(2),
-                release(2)
+                "\"Tin Weather\" by Moss Arcade (musicbrainz:release {id}), 1987, JP, CD + \
+                 DVD, 3 tracks, https://tin.example/{id}"
             )
+        };
+        let expected = format!(
+            "{one}  suggested  Tin Weather by Moss Arcade, 1991, 3 tracks  (disc_id)\n    \
+             match: {}\n\
+             {one}  nothing  (toc, no_candidate)\n\
+             {one}  tie  Tin Weather by Moss Arcade, 1991, 3 tracks  (toc)\n    \
+             tied: {}\n    tied: {}\n\nMore with --before {two}\n",
+            there("c1"),
+            there("c1"),
+            there("c2")
         );
+        assert_eq!(render(&list), expected);
     }
 
     /// An album that the service knows by no release goes by its own ID, and
     /// what is not known is left out.
     #[test]
     fn album_alone_is_shown_by_its_id() {
-        let mut album = there("c1", "JP");
+        let mut album = there("c1");
         album.edition = None;
         album.album = Some(ExternalId {
             scheme: "discogs:master".to_owned(),
@@ -283,6 +674,6 @@ mod tests {
     fn lookups_say_what_is_sent() {
         let shown = |automatic_lookups| render_lookups(&Lookups { automatic_lookups });
         assert!(shown(true).starts_with("Online lookups: on\nMusicBrainz is sent"));
-        assert!(shown(false).starts_with("Online lookups: off\nNo album is looked up"));
+        assert!(shown(false).starts_with("Online lookups: off\nNo album is identified online"));
     }
 }

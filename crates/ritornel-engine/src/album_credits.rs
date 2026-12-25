@@ -111,6 +111,7 @@ mod tests {
         };
         let release = ReleaseCredits {
             edition: ExternalId::new("tin:release", "1"),
+            album: None,
             title: "Tin Weather".to_owned(),
             album_title: None,
             version_notes: Vec::new(),

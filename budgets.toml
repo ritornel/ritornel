@@ -104,7 +104,13 @@
 # the engine that hand the roles over, and one each for the words of Discogs
 # and MusicBrainz.
 # Which Discogs roles are no music, and the editors of books, add 29.
-max_shipped_loc = 235856
+# Deciding a match by hand adds 1,525: the decisions, what they apply to and how
+# they are listed in the catalogue (807), the three calls in the server (222),
+# their commands (231) and types (135), a tie and the refused in the domain (53),
+# what a refusal keeps the steps from finding in the engine (59), the album of a
+# release from its services (6), the word and the errors for it in the store (6),
+# and passing over it in the desktop (6).
+max_shipped_loc = 237381
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -157,16 +163,16 @@ max_replica_virtual_tables = 1
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
 # Contract 20 adds seven History reads.
-# Contract 21 adds an identification call.
-max_rpcs = 124
+# Contract 21 adds four identification calls.
+max_rpcs = 127
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
 # Contract 20 adds the types of its History reads.
-# Contract 21 adds the six types of its identification call.
-max_wire_types = 545
+# Contract 21 adds the sixteen types of its identification calls.
+max_wire_types = 555
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -195,7 +201,8 @@ shipped = true
 # Sharing collection queries, rules and release links saves 75 desktop lines.
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
 # The History tab on contract 20 (every level from All time to the Day scroll, chosen music, lists and lenses, finder, neighbours, and Latest plays) raises it to 60,348 lines.
-max_loc = 60348
+# Passing over what only identification changed adds 6.
+max_loc = 60354
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -214,7 +221,8 @@ shipped = true
 # Naming the releases that a job could not look up adds 3.
 # Showing the decisions about albums, and whether they are looked up, adds 151.
 # Saying what the switch for disc lookups is about adds 4.
-max_loc = 8947
+# Deciding which album a release is adds 231.
+max_loc = 9178
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -244,8 +252,8 @@ shipped = false
 baseline_loc = 7641
 shipped = true
 # The types of the contract-20 History reads.
-# The types of the contract-21 identification calls bring it to 10,306.
-max_loc = 10306
+# The types of the contract-21 identification calls bring it to 10,441.
+max_loc = 10441
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -276,12 +284,14 @@ shipped = true
 # What is shown of a match adds 36.
 # Arranging merged credits for a page adds 794: reading how each source words its
 # roles, the vote on them, and the headings, order and tracks.
-max_loc = 13447
+# What a tie names, and a release that was refused, add 53.
+max_loc = 13500
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
-max_loc = 15250
+# Deciding a match by hand brings it to 15,783.
+max_loc = 15783
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -320,7 +330,8 @@ shipped = true
 # The lookup by a table of contents, with its pages, adds 84. Another server's
 # address and pace, with what each may be, add 98 (883 -> 981).
 # How it words its roles is a file, and adds 1.
-max_loc = 995
+# The album that a release is of adds 4.
+max_loc = 999
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -333,7 +344,8 @@ shipped = true
 # add 10. How long Discogs is left alone adds 6. Which identifiers it takes adds 3.
 # How it words its roles is a file, and adds 1. Which roles are no music, and
 # the editors of books, add 29.
-max_loc = 893
+# The album that a release is of adds 1.
+max_loc = 894
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -357,7 +369,8 @@ shipped = true
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
 # The question by a table of contents adds 15. Following a redirect within a
 # service adds 20.
-max_loc = 911
+# The album that a release is of adds 1.
+max_loc = 912
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

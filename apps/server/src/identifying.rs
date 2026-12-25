@@ -17,14 +17,14 @@ use std::time::Duration;
 
 use ritornel_contract::ReleaseId;
 use ritornel_engine::identification::{
-    Evidence, EvidenceHashes, Failed, Mark, Policy, Services, StoredDecision, Versions, check,
-    identify,
+    Candidate, Evidence, EvidenceHashes, Failed, Identifier, Mark, Misfit, Policy, Services,
+    StoredDecision, Versions, check, identify, named,
 };
 use ritornel_engine::{
     Command, Error, Fingerprint, Id, Job, JobCancel, JobState, JobStop, LibraryStore, NewJob,
     Progress, ServerStore,
 };
-use ritornel_source::{CreditSource, DiscSource};
+use ritornel_source::{CreditSource, DiscSource, ExternalId};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -110,6 +110,21 @@ impl Online {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
             Err(failed) => Ok(Err(failed)),
         }
+    }
+
+    /// Whether a listener can choose the release that this names.
+    pub(crate) fn takes(&self, release: &ExternalId) -> bool {
+        self.releases.takes(release)
+    }
+
+    /// Looks up the release that a listener names for files with this
+    /// evidence, or finds that there is none.
+    pub(crate) async fn named(
+        &self,
+        release: &Identifier,
+        evidence: &Evidence,
+    ) -> Result<Option<(Candidate, Option<Misfit>)>, ritornel_source::Error> {
+        named(release, evidence, &self.policy, &*self.releases).await
     }
 }
 

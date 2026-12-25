@@ -13,10 +13,8 @@ use ritornel_source::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity, page};
+use crate::release::{ArtistCredit, Medium, RELEASE, RELEASE_GROUP, contributors, identity, page};
 use crate::{DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found};
-
-const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
 /// The sectors before a disc's audio, which a table of contents counts.
 const LEAD_IN: u64 = 150;

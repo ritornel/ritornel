@@ -24,10 +24,10 @@ use crate::{
     Answered, AnsweredCandidate, AutoTrigger, Awake, BackupReason, CommandId, DeviceChoice,
     DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format,
     HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
-    LibrarySettingsSet, ListKind, LookupDone, Permission, PlaybackChanged, PlaybackMoveParams,
-    Predicate, Query, RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream,
-    SyncActionErrorCode, SyncActionReason, SyncRunErrorCode, SyncStepName, SyncSummary, TokenRole,
-    TranscodeOutcome,
+    LibrarySettingsSet, ListKind, LookupDone, MatchChosen, MatchRefused, MatchUndone, Permission,
+    PlaybackChanged, PlaybackMoveParams, Predicate, Query, RatingSet, Receipt, ScanSummary,
+    SourceAdded, SpotifyStream, SyncActionErrorCode, SyncActionReason, SyncRunErrorCode,
+    SyncStepName, SyncSummary, TokenRole, TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`]. Opening the word
@@ -48,7 +48,9 @@ use crate::{
 /// `preparing.json` (`PreparingJson`) keeps `pid` and `step` unchanged so
 /// older local readers and writers stay compatible; unknown `phase` words
 /// deserialize as `PreparingPhase::Unrecognized`.
-const EXPECTED_DIGEST: &str = "aaa706b30e015f40d029b9eaa1bfd20753f3f430f96a01dc0c494437bc0b9793";
+/// The answers of the contract-21 decisions about a match are new, so none was
+/// kept before in another shape.
+const EXPECTED_DIGEST: &str = "6364c3fc8e0cd62f1e071d0e617165af01d471a2a14c7b1128bf93743015afb3";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -86,6 +88,9 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     LibrarySettingsSet => "a stored command result",
     ListKind => "`sync_rule.query_json` in library.db, as a saved query's list",
     LookupDone => "a stored command result",
+    MatchChosen => "a stored command result",
+    MatchRefused => "a stored command result",
+    MatchUndone => "a stored command result",
     Mp3 => "`device.format_json` in library.db",
     Permission => "`session.permissions_json` in server.db",
     PlaybackChanged => "`command_receipt.result_json` in server.db",

@@ -924,6 +924,22 @@ methods! {
     IdentificationListCall: "identification.list", Query, needs: [LibraryRead],
     IdentificationListParams => IdentificationList, on_satellite: Forward, since: 21;
 
+    /// `identification.choose`: a release is this album, as it is listed or as
+    /// the listener names it, which the hub looks up. It looks for no other
+    /// from then on.
+    IdentificationChoose: "identification.choose", Command, needs: [LibraryWrite],
+    IdentificationChooseParams => MatchChosen, on_satellite: Forward, since: 21;
+
+    /// `identification.refuse`: a release is not the album that is listed for
+    /// it, which the hub never finds for its files again.
+    IdentificationRefuse: "identification.refuse", Command, needs: [LibraryWrite],
+    IdentificationRefuseParams => MatchRefused, on_satellite: Forward, since: 21;
+
+    /// `identification.undo`: takes a choice or a refusal back, and has the hub
+    /// look for the album again.
+    IdentificationUndo: "identification.undo", Command, needs: [LibraryWrite],
+    IdentificationUndoParams => MatchUndone, on_satellite: Forward, since: 21;
+
     /// `ops.db`: read-only summary of `server.db` and (on a hub)
     /// `library.db`—file/WAL sizes, migration checksums, tables grouped by
     /// durability layer with columns, indexes, triggers, row counts, and
@@ -1170,6 +1186,9 @@ mod tests {
                 "curation.answers",
                 "curation.answer",
                 "identification.list",
+                "identification.choose",
+                "identification.refuse",
+                "identification.undo",
                 "ops.db",
                 "ops.table",
                 "ops.entity",

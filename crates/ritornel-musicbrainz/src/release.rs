@@ -24,6 +24,7 @@ pub const RELEASE_INCLUDES: &str = "artist-credits+recordings+release-groups\
     +recording-level-rels+work-level-rels+release-group-level-rels";
 
 pub(crate) const RELEASE: &str = "musicbrainz:release";
+pub(crate) const RELEASE_GROUP: &str = "musicbrainz:release-group";
 const RECORDING: &str = "musicbrainz:recording";
 const ARTIST: &str = "musicbrainz:artist";
 const DISCOGS_RELEASE: &str = "discogs:release";
@@ -33,7 +34,7 @@ const CREDITS: CreditDescription = CreditDescription {
     evidence: Evidence::Recordings,
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 6,
+    reader_version: 7,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -116,6 +117,7 @@ fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct ReleaseGroup {
+    id: String,
     title: String,
     /// Such as `Live` or `Remix`, beside `Album` or `Single`.
     secondary_types: Vec<String>,
@@ -280,9 +282,12 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         }
     }
 
+    let known = |scheme, id: &str| {
+        identity(scheme, id).ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))
+    };
     Ok(ReleaseCredits {
-        edition: identity(RELEASE, &release.id)
-            .ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))?,
+        edition: known(RELEASE, &release.id)?,
+        album: Some(known(RELEASE_GROUP, &group.id)?),
         album_title: Some(&group.title)
             .filter(|title| **title != release.title)
             .cloned(),
@@ -792,6 +797,8 @@ mod tests {
         let mut noted = reply(&[], &[], &[]);
         let plain = read(&noted);
         assert_eq!(plain.album_title.as_deref(), Some("Tin Weather"));
+        let album = ExternalId::new("musicbrainz:release-group", mbid(2));
+        assert_eq!(plain.album, Some(album));
         assert_eq!(plain.version_notes, [""; 0]);
         noted["disambiguation"] = json!("rough mixes");
         noted["release-group"]["secondary-types"] = json!(["Live", "Remix"]);
@@ -1102,6 +1109,7 @@ mod tests {
             "/relations/0/artist",
             "/relations/1/url",
             "/release-group",
+            "/release-group/id",
             "/release-group/title",
             "/release-group/secondary-types",
             "/release-group/artist-credit",

@@ -3,7 +3,7 @@
 //! reads. `identification_store.rs` stores what was decided by it. See
 //! docs/internals/identification.md.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use ritornel_domain::Facts;
@@ -13,6 +13,7 @@ use ritornel_store::{cold, migrate, sqlite};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::match_decisions::{ByHand, by_hand};
 use crate::resolver_task::{InRamDisc, load_in, read_discs, rows};
 use crate::{Error, Id};
 
@@ -28,13 +29,17 @@ pub struct Evidence {
     pub identifiers: Vec<Vec<Identifier>>,
     /// The discs that are known, in the order their files are played in.
     pub discs: Vec<Disc>,
+    /// The releases and albums that a listener said some of the files are not
+    /// of.
+    pub refused: BTreeSet<Identifier>,
 }
 
 /// A hash of each of the two parts of the evidence. Evidence written in another
 /// form counts as other evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EvidenceHashes {
-    /// Of the identifiers and the discs, which are looked up.
+    /// Of the identifiers and the discs, which are looked up, and of what was
+    /// refused, which is passed over.
     pub identifying: [u8; 32],
     /// Of the names, titles, artists and lengths, which are compared.
     pub describing: [u8; 32],
@@ -45,8 +50,9 @@ impl Evidence {
     /// since.
     pub fn hashes(&self) -> Result<EvidenceHashes, Error> {
         let hash = |json: Vec<u8>| *blake3::hash(&json).as_bytes();
+        let identifying = (&self.identifiers, &self.discs, &self.refused);
         Ok(EvidenceHashes {
-            identifying: hash(serde_json::to_vec(&(&self.identifiers, &self.discs))?),
+            identifying: hash(serde_json::to_vec(&identifying)?),
             describing: hash(serde_json::to_vec(&self.album)?),
         })
     }
@@ -68,8 +74,13 @@ pub struct Disc {
 pub struct Releases {
     /// The files of each release that are there, in playing order.
     files: BTreeMap<Id, Vec<i64>>,
+    /// The releases that have a track without a file that is there. What the
+    /// others say is not what the album is, so nothing is looked up by it.
+    incomplete: BTreeSet<Id>,
     facts: HashMap<i64, Facts>,
     discs: HashMap<Id, Vec<Disc>>,
+    /// What a listener decided about each.
+    by_hand: BTreeMap<Id, ByHand>,
 }
 
 impl Releases {
@@ -86,11 +97,15 @@ impl Releases {
     /// Reads them on `connection`, which writes nothing.
     pub fn read(connection: &Connection) -> Result<Self, Error> {
         let mut files: BTreeMap<Id, Vec<i64>> = BTreeMap::new();
+        // Another file of a track may be there when one is missing, as after
+        // an album was ripped again.
+        let mut tracks: BTreeMap<(Id, i64), bool> = BTreeMap::new();
         // Tracks without a number come last, in the order they were found:
         // scan by scan, and in one scan by the names of their files.
-        for (release, file) in rows(
+        for (release, track, file, is_there) in rows(
             connection,
-            "SELECT r.public_uuid, si.id
+            "SELECT r.public_uuid, ta.id AS track_id, si.id,
+                    si.missing_since_ms IS NULL AS is_there
              FROM placement a
              JOIN source_item si ON si.id = a.source_item_id
              JOIN track ta ON ta.id = a.track_id
@@ -98,15 +113,25 @@ impl Releases {
              JOIN release r ON r.id = coalesce(srel.successor_id, ta.release_id)
              WHERE si.item_kind = 'file'
                AND si.retired_at_ms IS NULL
-               AND si.missing_since_ms IS NULL
              ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
                       ta.display_track_number IS NULL, ta.display_track_number, ta.id, si.id",
             |row| {
                 let release: [u8; 16] = row.get("public_uuid")?;
-                Ok((Id::from_bytes(release), row.get("id")?))
+                let (track, file): (i64, i64) = (row.get("track_id")?, row.get("id")?);
+                let is_there: bool = row.get("is_there")?;
+                Ok((Id::from_bytes(release), track, file, is_there))
             },
         )? {
-            files.entry(release).or_default().push(file);
+            *tracks.entry((release, track)).or_default() |= is_there;
+            if is_there {
+                files.entry(release).or_default().push(file);
+            }
+        }
+        let incomplete = tracks.into_iter().filter(|(_, is_there)| !is_there);
+        let incomplete = incomplete.map(|((release, _), _)| release).collect();
+        let mut decided = BTreeMap::new();
+        for (row, on) in by_hand(connection)? {
+            decided.insert(public_id(connection, row)?, on);
         }
         // With the corrections made to the files' tags.
         let (library, _) = load_in(connection)?;
@@ -115,16 +140,33 @@ impl Releases {
             facts: items.map(|item| (item.id.raw(), item.facts)).collect(),
             discs: discs(&files, &read_discs(connection)?),
             files,
+            incomplete,
+            by_hand: decided,
         })
     }
 
-    /// Every release that has files.
+    /// Every release that has a file for each of its tracks.
     pub fn ids(&self) -> impl Iterator<Item = Id> {
-        self.files.keys().copied()
+        let releases = self.files.keys().copied();
+        releases.filter(|id| !self.incomplete.contains(id))
     }
 
-    /// What a release is identified by, if it has files.
+    /// Whether a listener chose the album of this release.
+    pub(crate) fn is_chosen(&self, release: Id) -> bool {
+        let on = self.by_hand.get(&release);
+        on.is_some_and(|on| on.chosen.is_some())
+    }
+
+    /// What a release is identified by, if it has a file for each of its
+    /// tracks.
     pub fn evidence(&self, release: Id) -> Option<Evidence> {
+        let is_whole = !self.incomplete.contains(&release);
+        is_whole.then(|| self.evidence_there(release)).flatten()
+    }
+
+    /// What the files of a release say that are there, also when it misses
+    /// others.
+    pub(crate) fn evidence_there(&self, release: Id) -> Option<Evidence> {
         let items = self.files.get(&release)?;
         let nothing = Facts::default();
         let facts: Vec<&Facts> = items
@@ -147,8 +189,21 @@ impl Releases {
             identifiers: identifiers.collect(),
             album,
             discs: self.discs.get(&release).cloned().unwrap_or_default(),
+            refused: self
+                .by_hand
+                .get(&release)
+                .map(ByHand::refused)
+                .unwrap_or_default(),
         })
     }
+}
+
+/// The public ID of the entity of this row.
+pub(crate) fn public_id(connection: &Connection, entity: i64) -> Result<Id, Error> {
+    let id = connection
+        .prepare_cached("SELECT public_uuid FROM entity WHERE id = ?1")?
+        .query_row([entity], |row| row.get(0))?;
+    Ok(Id::from_bytes(id))
 }
 
 fn file(facts: &Facts) -> File {

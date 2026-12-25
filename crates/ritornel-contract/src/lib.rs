@@ -123,8 +123,10 @@ pub use id::{
     SyncActionId, SyncPlanId, SyncRuleId, SyncRunId, TrackId, kind,
 };
 pub use identification::{
-    DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
-    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS, MatchedRelease,
+    ChooseMode, DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationChooseParams,
+    IdentificationList, IdentificationListParams, IdentificationOutcome,
+    IdentificationRefuseParams, IdentificationUndoParams, LibraryRelease, MAX_IDENTIFICATIONS,
+    MatchChosen, MatchDecision, MatchRefused, MatchUndone, MatchedRelease, NamedId,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{

@@ -2,11 +2,14 @@
 # tried in order. Raise `version` with any change: what is decided about an
 # album records it.
 #
-# Every step only suggests what it finds, as a listener has no way yet to
-# refuse a match. `[identification.policy]` in the server's config.toml can
-# change any setting: those of `fit`, a step's by its kind, and with `order`,
-# which names every step, the order.
-version = 5
+# A release that the files name, or that a disc of theirs is known to be on, is
+# attached once it fits. One found by the lengths of the tracks alone is only
+# suggested. A listener can refuse either, or choose another release.
+#
+# `[identification.policy]` in the server's config.toml can change any setting:
+# those of `fit`, a step's by its kind, and with `order`, which names every
+# step, the order.
+version = 6
 
 # When a release fits the files, whichever step found it. Shares and
 # likenesses are from 0 to 1, and the least that passes.
@@ -38,7 +41,7 @@ various_files = 3
 kind = "file_identifier"
 on = true
 # The most it may do with a release that fits: `attach` it, or `ask` first.
-outcome = "ask"
+outcome = "attach"
 # The kinds of ID to try, in this order.
 schemes = ["musicbrainz:release"]
 # The most IDs of one album to look up. When the files have more, a release
@@ -52,7 +55,7 @@ kind = "disc_id"
 on = true
 # An album of fewer files is not looked up: one or two lengths tell little.
 min_files = 3
-outcome = "ask"
+outcome = "attach"
 # Which release stands for the album when several of its pressings fit:
 # `earliest`, the one of the earliest year where that is known, and of those
 # the one with the lowest ID.

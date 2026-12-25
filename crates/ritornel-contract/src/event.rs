@@ -150,6 +150,9 @@ open_enum! {
         Stats = "stats",
         /// What the listener says of a song changed: its stars.
         Ratings = "ratings",
+        /// What `identification.list` gives changed, and nothing that any other
+        /// call does. Since contract 21.
+        Identification = "identification",
     }
 }
 

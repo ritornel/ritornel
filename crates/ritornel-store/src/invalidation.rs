@@ -25,6 +25,9 @@ impl InvalidationSet {
     pub const STATS: Self = Self(1 << 3);
     /// Listener ratings or loves changed.
     pub const RATINGS: Self = Self(1 << 4);
+    /// What is found or decided about which album a release is changed. Nothing
+    /// else shows it, so [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out.
+    pub const IDENTIFICATION: Self = Self(1 << 5);
 
     /// Every user-visible library change (`MEMBERSHIP | METADATA | STATS | RATINGS`).
     pub const ALL_VISIBLE: Self =
@@ -55,6 +58,9 @@ impl InvalidationSet {
         }
         if self.contains(Self::RATINGS) {
             out.push(LibraryChange::Ratings);
+        }
+        if self.contains(Self::IDENTIFICATION) {
+            out.push(LibraryChange::Identification);
         }
         out
     }
@@ -88,6 +94,7 @@ mod tests {
     fn union_preserves_canonical_library_change_order() {
         let mut set = InvalidationSet::RATINGS | InvalidationSet::MEMBERSHIP;
         set |= InvalidationSet::STATS | InvalidationSet::PORTRAITS;
+        set |= InvalidationSet::IDENTIFICATION;
         assert_eq!(set.library_changes(), LibraryChange::ALL);
         assert!(set.contains(InvalidationSet::MEMBERSHIP | InvalidationSet::RATINGS));
     }

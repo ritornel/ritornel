@@ -5057,6 +5057,11 @@
                   "type": "string"
                 },
                 {
+                  "const": "already_chosen",
+                  "description": "That album is chosen for the release already. Since contract 21.",
+                  "type": "string"
+                },
+                {
                   "const": "no_discs",
                   "description": "No disc is there to look up.",
                   "type": "string"
@@ -7294,23 +7299,59 @@
         "Identification": {
           "description": "What was decided about one release.",
           "properties": {
+            "choiceDecisionId": {
+              "description": "For a `chosen` release: the listener's choice, which `identification.undo` takes.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
             "decidedAtMs": {
               "description": "When it was decided, as Unix milliseconds.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
+            "dormantChoices": {
+              "description": "Choices for other files than the release has now, or that were refused since, the oldest first. Each counts again once one release has just the files it was made for and no such refusal stands.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/MatchDecision"
+              },
+              "type": "array"
+            },
             "matched": {
               "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
-              "description": "The album that it is. An `attached` or `suggested` release has one, and no other does. Its `edition` stands for the album: which pressing the files are of is not known."
+              "description": "The album that it is. An `attached`, `suggested` or `chosen` release has one, and no other does. Its `edition` stands for the album: which pressing the files are of is not known."
+            },
+            "moreDormantChoices": {
+              "description": "How many older ones there are besides those listed: the last ten of each row, and more of one that was asked for by its `releaseId`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "moreRefusals": {
+              "description": "How many older ones there are, as for `moreDormantChoices`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "outcome": {
               "$ref": "#/$defs/fromServer/$defs/IdentificationOutcome",
               "description": "What came of it."
             },
             "reason": {
-              "description": "Why no album was found, or why this one is only suggested, where there is more to say: a word, such as `no_candidate` or `incomplete_answer`.",
+              "description": "Why no album was found, or why this one is only suggested, where there is more to say: a word, such as `no_candidate`, `incomplete_answer`, or `refused` when a listener refused the album that was found.",
               "type": "string"
+            },
+            "refusals": {
+              "description": "What a listener said that its files are not, the oldest first. The hub finds neither the release nor its album for any of them again.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/MatchDecision"
+              },
+              "type": "array"
+            },
+            "release": {
+              "$ref": "#/$defs/fromServer/$defs/LibraryRelease",
+              "description": "What the library shows it as. Left out once the library has it no more."
             },
             "releaseId": {
               "description": "The release of the library.",
@@ -7318,20 +7359,37 @@
               "type": "string",
               "x-ritornel-id-prefix": "release"
             },
+            "seen": {
+              "description": "Stands for all that this row shows and that a decision about the release would rest on. `identification.choose` and `identification.refuse` take it, and refuse one that is of the past. A client reads nothing into it.",
+              "type": "string"
+            },
             "step": {
               "description": "How the album was looked up, or what was tried last: a word, such as `file_identifier`, `disc_id` or `toc`. Left out when there was nothing to look it up by.",
               "type": "string"
+            },
+            "tied": {
+              "description": "For a `tie`: what fits, one of each album when a disc named them, and ten at most.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/MatchedRelease"
+              },
+              "type": "array"
             }
           },
           "required": [
             "releaseId",
+            "seen",
             "outcome",
-            "decidedAtMs"
+            "tied",
+            "decidedAtMs",
+            "dormantChoices",
+            "moreDormantChoices",
+            "refusals",
+            "moreRefusals"
           ],
           "type": "object"
         },
         "IdentificationList": {
-          "description": "The result of `identification.list`: one page of what was decided. A release that is not in it, asked for alone, has yet to be identified.",
+          "description": "The result of `identification.list`: one page of what was found and decided.",
           "properties": {
             "automaticLookups": {
               "description": "Whether the hub looks its albums up at online services by itself in this run, as its configuration says. What a listener asks to have looked up is allowed by `lookups` of `library.settings`.",
@@ -7380,12 +7438,22 @@
                 },
                 {
                   "const": "tie",
-                  "description": "Albums that cannot be told apart fit it, so none is named.",
+                  "description": "Albums that cannot be told apart fit it, which is for the listener to settle.",
                   "type": "string"
                 },
                 {
                   "const": "nothing",
                   "description": "No album was found.",
+                  "type": "string"
+                },
+                {
+                  "const": "chosen",
+                  "description": "A listener said that it is this album. The hub looks for no other.",
+                  "type": "string"
+                },
+                {
+                  "const": "pending",
+                  "description": "The hub has yet to look, or to look again. Such a release is listed for what a listener decided about its files, or by its ID.",
                   "type": "string"
                 }
               ]
@@ -9505,6 +9573,11 @@
                   "const": "ratings",
                   "description": "What the listener says of a song changed: its stars.",
                   "type": "string"
+                },
+                {
+                  "const": "identification",
+                  "description": "What `identification.list` gives changed, and nothing that any other call does. Since contract 21.",
+                  "type": "string"
                 }
               ]
             },
@@ -9585,6 +9658,47 @@
             "libraryRevision",
             "catalogRevision",
             "changed"
+          ],
+          "type": "object"
+        },
+        "LibraryRelease": {
+          "description": "A release of the library, as it is shown. A name of more than 200 characters is cut, and ends in an ellipsis.",
+          "properties": {
+            "artist": {
+              "description": "Who it is by.",
+              "type": "string"
+            },
+            "imageId": {
+              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "missingTrackCount": {
+              "description": "How many of those tracks have no file that is there. While there is one, the hub does not look the album up by itself.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "title": {
+              "description": "Its title. Omitted while the library has none.",
+              "type": "string"
+            },
+            "trackCount": {
+              "description": "How many tracks its files are of, those that are missing included. A decision about the release is about all of these files.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "year": {
+              "description": "The year it came out.",
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "trackCount",
+            "missingTrackCount"
           ],
           "type": "object"
         },
@@ -10535,6 +10649,181 @@
           "required": [
             "bytes",
             "durationMs"
+          ],
+          "type": "object"
+        },
+        "MatchChosen": {
+          "description": "The result of `identification.choose`.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "decisionId": {
+              "description": "The choice.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "misfit": {
+              "description": "Why one that was looked up does not fit the files, if it does not: a word, as `reason` of `identification.list` has. It is chosen all the same.",
+              "type": "string"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "release": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The release that was chosen. The service may have joined the one that was asked for to another, which this is then."
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "decisionId",
+            "release"
+          ],
+          "type": "object"
+        },
+        "MatchDecision": {
+          "description": "A decision of the listener's about an album at an online service.",
+          "properties": {
+            "decisionId": {
+              "description": "The decision, which `identification.undo` takes.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
+            "release": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The album that it is about."
+            }
+          },
+          "required": [
+            "decisionId",
+            "release"
+          ],
+          "type": "object"
+        },
+        "MatchRefused": {
+          "description": "The result of `identification.refuse`.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "decisionId": {
+              "description": "The refusal.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "release": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The release that was refused."
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "decisionId",
+            "release"
+          ],
+          "type": "object"
+        },
+        "MatchUndone": {
+          "description": "The result of `identification.undo`.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "decisionId": {
+              "description": "The undo.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            },
+            "title": {
+              "description": "The title of the release that was about.",
+              "type": "string"
+            },
+            "undoesDecisionId": {
+              "description": "The choice or refusal that it undid.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "decisionId",
+            "undoesDecisionId",
+            "title"
           ],
           "type": "object"
         },
@@ -17748,6 +18037,21 @@
           ],
           "type": "object"
         },
+        "ChooseMode": {
+          "description": "How `identification.choose` takes the album it names.",
+          "oneOf": [
+            {
+              "const": "accept",
+              "description": "As the row shows it, as `matched` or among `tied`. It is never looked up.",
+              "type": "string"
+            },
+            {
+              "const": "look_up",
+              "description": "By its ID at MusicBrainz, where it is looked up.",
+              "type": "string"
+            }
+          ]
+        },
         "ClientKind": {
           "anyOf": [
             {
@@ -19503,6 +19807,44 @@
             }
           ]
         },
+        "IdentificationChooseParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.choose`: the release is this album.",
+          "properties": {
+            "commandId": {
+              "description": "The command's ID, made by the client.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "mode": {
+              "$ref": "#/$defs/toServer/$defs/ChooseMode",
+              "description": "Whether that is the one listed, or one to look up."
+            },
+            "named": {
+              "$ref": "#/$defs/toServer/$defs/NamedId",
+              "description": "What it is: for one that is listed, the `edition` there, or the `album` of one that has no edition."
+            },
+            "releaseId": {
+              "description": "The release of the library.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "seen": {
+              "description": "The `seen` of its row, as the listener was shown it. When that is another by now, nothing is chosen, and the answer is `plan_stale`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commandId",
+            "releaseId",
+            "seen",
+            "named",
+            "mode"
+          ],
+          "type": "object"
+        },
         "IdentificationListParams": {
           "additionalProperties": false,
           "description": "The params of `identification.list`.",
@@ -19517,7 +19859,7 @@
               "x-ritornel-id-prefix": "release"
             },
             "limit": {
-              "description": "How many at most, from 1 to 500: 50 when left out.",
+              "description": "How many at most, from 1 to 500: 50 when left out. A page with much to say has fewer.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -19537,7 +19879,7 @@
               "description": "Only decisions of this outcome."
             },
             "releaseId": {
-              "description": "Only what was decided about this release.",
+              "description": "Only this release. It is given also when nothing was found or decided about it, as `pending`.",
               "pattern": "^release_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -19563,15 +19905,81 @@
             },
             {
               "const": "tie",
-              "description": "Albums that cannot be told apart fit it, so none is named.",
+              "description": "Albums that cannot be told apart fit it, which is for the listener to settle.",
               "type": "string"
             },
             {
               "const": "nothing",
               "description": "No album was found.",
               "type": "string"
+            },
+            {
+              "const": "chosen",
+              "description": "A listener said that it is this album. The hub looks for no other.",
+              "type": "string"
+            },
+            {
+              "const": "pending",
+              "description": "The hub has yet to look, or to look again. Such a release is listed for what a listener decided about its files, or by its ID.",
+              "type": "string"
             }
           ]
+        },
+        "IdentificationRefuseParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.refuse`: the release is not this album.",
+          "properties": {
+            "commandId": {
+              "description": "The command's ID, made by the client.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "named": {
+              "$ref": "#/$defs/toServer/$defs/NamedId",
+              "description": "What it is not, which the row shows as `matched` or among `tied`: its `edition`, or the `album` of one that has none."
+            },
+            "releaseId": {
+              "description": "The release of the library.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "seen": {
+              "description": "The `seen` of its row, as the listener was shown it. When that is another by now, nothing is refused, and the answer is `plan_stale`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commandId",
+            "releaseId",
+            "seen",
+            "named"
+          ],
+          "type": "object"
+        },
+        "IdentificationUndoParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.undo`.",
+          "properties": {
+            "commandId": {
+              "description": "The command's ID, made by the client.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "decisionId": {
+              "description": "The choice or refusal to undo.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            }
+          },
+          "required": [
+            "commandId",
+            "decisionId"
+          ],
+          "type": "object"
         },
         "ImportAction": {
           "description": "What `imports.run` does to a staged run.",
@@ -20703,6 +21111,25 @@
               "type": "object"
             }
           ]
+        },
+        "NamedId": {
+          "additionalProperties": false,
+          "description": "An album at a service as a call names it. It is an [`ExternalId`] that is sent, so it takes no field that the server does not know.",
+          "properties": {
+            "scheme": {
+              "description": "The service and the kind of thing, such as `musicbrainz:release`.",
+              "type": "string"
+            },
+            "value": {
+              "description": "The ID there.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scheme",
+            "value"
+          ],
+          "type": "object"
         },
         "NeighborDirection": {
           "description": "Which side of the scope's song `history.neighbors` looks on.",
@@ -25537,6 +25964,25 @@
       },
       "since": 18
     },
+    "identification.choose": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationChooseParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/MatchChosen"
+      },
+      "since": 21
+    },
     "identification.list": {
       "kind": "query",
       "linkAccess": "satellite_to_hub",
@@ -25553,6 +25999,44 @@
       "requiresHub": false,
       "result": {
         "$ref": "#/$defs/fromServer/$defs/IdentificationList"
+      },
+      "since": 21
+    },
+    "identification.refuse": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationRefuseParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/MatchRefused"
+      },
+      "since": 21
+    },
+    "identification.undo": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationUndoParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/MatchUndone"
       },
       "since": 21
     },

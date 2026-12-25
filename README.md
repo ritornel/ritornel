@@ -65,7 +65,9 @@ To add music, open **Settings › Library** in the desktop app and add a music f
 
 ## MusicBrainz
 
-From its first start, a hub looks its albums up at [MusicBrainz](https://musicbrainz.org) in the background to find out which release each is. Upgrading an existing hub starts it too. It sends the MusicBrainz release IDs in your files' tags, and the disc IDs and track lengths (tables of contents) of discs that a rip log or CUE sheet describes, and no file name or path. What it finds is a suggestion (`ritornelctl identification list`), and changes neither your files nor what is shown.
+From its first start, a hub looks its albums up at [MusicBrainz](https://musicbrainz.org) in the background to find out which release each is. Upgrading an existing hub starts it too. It sends the MusicBrainz release IDs in your files' tags, and the disc IDs and track lengths (tables of contents) of discs that a rip log or CUE sheet describes, and no file name or path. An album that an ID names and that fits your files is attached, and one found by track lengths alone is only suggested. Neither changes your files or what is shown.
+
+`ritornelctl identification list` shows what was found. If a match is wrong, `ritornelctl identification refuse <release> <id>`, with the two IDs that the list shows, removes it, and its album is not found for those files again. `replace <release> <musicbrainz-release-id>` names the right release, `accept <release> <id>` keeps a match, and `undo <decision>` takes back any of these.
 
 To stop it, put this in `config.toml` in the data directory and start the server again:
 

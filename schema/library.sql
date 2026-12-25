@@ -6,7 +6,7 @@
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
 --   0002_delivery_pairing  b79ff8eb7e618160a5ff23c91977596d7c87279d0439dec4a3b93966a67e040d
---   0003_release_identification  69cec8aa28f884a0cd73c8ea2056935e2c9d8017218856d713b507b15f3bbf65
+--   0003_release_identification  1fce772cb73c8fad10680f5e8da3266aafb422606dedcd7ccdd73078f2724c3c
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1422,76 +1422,6 @@ CREATE TABLE entity_successor (
 
 CREATE INDEX entity_successor_successor ON entity_successor (successor_id, kind, entity_id);
 
-CREATE TABLE curation_decision (
-  id                  INTEGER PRIMARY KEY,
-  public_uuid         BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
-  kind                TEXT NOT NULL CHECK (kind IN (
-                        'confirm',
-                        'decline',
-                        'stop_asking',
-                        'keep_apart',
-                        'metadata_edit',
-                        'exclude',
-                        'alias',
-                        'entity_merge',
-                        'release_group_choice',
-                        'group_presentation',
-                        'group_preferred_release',
-                        'withdraw'
-                      )),
-  decision_origin     TEXT NOT NULL CHECK (decision_origin IN ('actor', 'resolver', 'rule')),
-  actor_kind          TEXT CHECK (actor_kind IN ('person', 'agent', 'server')),
-  actor_session_uuid  BLOB CHECK (actor_session_uuid IS NULL OR length(actor_session_uuid) = 16),
-  record              TEXT NOT NULL CHECK (json_valid(record)),
-  withdraws_id        INTEGER REFERENCES curation_decision(id),
-  decided_at_ms       INTEGER NOT NULL,
-  rev                 INTEGER NOT NULL,
-  CHECK ((decision_origin = 'actor') = (actor_kind IS NOT NULL)),
-  CHECK (actor_session_uuid IS NULL OR decision_origin = 'actor'),
-  CHECK ((kind = 'withdraw') = (withdraws_id IS NOT NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX curation_decision_withdrawn
-  ON curation_decision (withdraws_id)
-  WHERE withdraws_id IS NOT NULL;
-
-CREATE INDEX curation_decision_kind ON curation_decision (kind, id);
-
-CREATE TRIGGER curation_decision_withdraws_decision
-BEFORE INSERT ON curation_decision
-WHEN NEW.withdraws_id IS NOT NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM curation_decision
-    WHERE id = NEW.withdraws_id AND kind <> 'withdraw'
-  )
-BEGIN
-  SELECT RAISE(ABORT, 'a withdrawal must target a non-withdraw curation_decision');
-END;
-
-CREATE TRIGGER curation_decision_no_update
-BEFORE UPDATE ON curation_decision
-BEGIN
-  SELECT RAISE(ABORT, 'curation_decision is immutable');
-END;
-
-CREATE TRIGGER curation_decision_no_delete
-BEFORE DELETE ON curation_decision
-BEGIN
-  SELECT RAISE(ABORT, 'curation_decision is immutable');
-END;
-
-CREATE TRIGGER curation_decision_no_replace
-BEFORE INSERT ON curation_decision
-WHEN EXISTS (
-  SELECT 1 FROM curation_decision
-  WHERE id = NEW.id
-     OR public_uuid = NEW.public_uuid
-     OR (NEW.withdraws_id IS NOT NULL AND withdraws_id = NEW.withdraws_id)
-)
-BEGIN
-  SELECT RAISE(ABORT, 'curation_decision is immutable');
-END;
-
 CREATE TABLE "artist" (
   id                 INTEGER PRIMARY KEY REFERENCES entity(id),
   public_uuid        BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
@@ -1793,6 +1723,7 @@ CREATE TABLE release_identification (
   edition_scheme   TEXT CHECK (edition_scheme IS NULL OR length(edition_scheme) > 0),   -- the release of it that stands for the album; NULL when the service knows the album by no release
   edition_value    TEXT CHECK (edition_value IS NULL OR length(edition_value) > 0),
   basis_json       TEXT,   -- the match as it was compared, to be compared again without the service
+  tied_json        TEXT,   -- for a tie, what fits, in the few words to tell them apart by
   identifying_hash BLOB NOT NULL CHECK (length(identifying_hash) = 32),   -- of the identifiers and discs that were looked up
   describing_hash  BLOB NOT NULL CHECK (length(describing_hash) = 32),   -- of the names and lengths that were compared
   policy_version   TEXT NOT NULL CHECK (length(policy_version) > 0),
@@ -1803,6 +1734,65 @@ CREATE TABLE release_identification (
   CHECK ((edition_value IS NULL) = (edition_scheme IS NULL)),
   CHECK ((basis_json IS NOT NULL) = (outcome IN ('attached', 'suggested'))),
   CHECK (basis_json IS NULL OR json_valid(basis_json)),
+  CHECK ((tied_json IS NOT NULL) = (outcome = 'tie')),
+  CHECK (tied_json IS NULL OR json_valid(tied_json)),
   CHECK ((album_value IS NULL) = (album_scheme IS NULL)),
   CHECK (step IS NOT NULL OR outcome = 'nothing')
 ) STRICT;
+
+CREATE TABLE "curation_decision" (
+  id                  INTEGER PRIMARY KEY,
+  public_uuid         BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
+  kind                TEXT NOT NULL CHECK (length(kind) > 0),
+  decision_origin     TEXT NOT NULL CHECK (decision_origin IN ('actor', 'resolver', 'rule')),
+  actor_kind          TEXT CHECK (actor_kind IN ('person', 'agent', 'server')),
+  actor_session_uuid  BLOB CHECK (actor_session_uuid IS NULL OR length(actor_session_uuid) = 16),
+  record              TEXT NOT NULL CHECK (json_valid(record)),
+  withdraws_id        INTEGER REFERENCES curation_decision(id),
+  decided_at_ms       INTEGER NOT NULL,
+  rev                 INTEGER NOT NULL,
+  CHECK ((decision_origin = 'actor') = (actor_kind IS NOT NULL)),
+  CHECK (actor_session_uuid IS NULL OR decision_origin = 'actor'),
+  CHECK ((kind = 'withdraw') = (withdraws_id IS NOT NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX curation_decision_withdrawn
+  ON curation_decision (withdraws_id)
+  WHERE withdraws_id IS NOT NULL;
+
+CREATE INDEX curation_decision_kind ON curation_decision (kind, id);
+
+CREATE TRIGGER curation_decision_withdraws_decision
+BEFORE INSERT ON curation_decision
+WHEN NEW.withdraws_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM curation_decision
+    WHERE id = NEW.withdraws_id AND kind <> 'withdraw'
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'a withdrawal must target a non-withdraw curation_decision');
+END;
+
+CREATE TRIGGER curation_decision_no_update
+BEFORE UPDATE ON curation_decision
+BEGIN
+  SELECT RAISE(ABORT, 'curation_decision is immutable');
+END;
+
+CREATE TRIGGER curation_decision_no_delete
+BEFORE DELETE ON curation_decision
+BEGIN
+  SELECT RAISE(ABORT, 'curation_decision is immutable');
+END;
+
+CREATE TRIGGER curation_decision_no_replace
+BEFORE INSERT ON curation_decision
+WHEN EXISTS (
+  SELECT 1 FROM curation_decision
+  WHERE id = NEW.id
+     OR public_uuid = NEW.public_uuid
+     OR (NEW.withdraws_id IS NOT NULL AND withdraws_id = NEW.withdraws_id)
+)
+BEGIN
+  SELECT RAISE(ABORT, 'curation_decision is immutable');
+END;

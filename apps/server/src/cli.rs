@@ -153,7 +153,7 @@ config.toml in the data directory, then its default. The isolation switches
 --no-volumes, --no-media-session, --no-watch and --no-lookups apply only to
 this run.
 
-A hub looks its albums up at MusicBrainz in the background, and suggests which
+A hub looks its albums up at MusicBrainz in the background to find out which
 each is. It sends the release IDs in your files' tags, disc IDs, and the track
 lengths of discs, and no file name or path. To stop it, put this in
 config.toml and start the server again:

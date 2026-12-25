@@ -3,7 +3,7 @@
 //! docs/internals/identification.md.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ritornel_catalog::identification::{Disc, Evidence};
@@ -22,6 +22,9 @@ use crate::identification::{
 };
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
+
+mod by_hand;
+mod list_size;
 
 const FOLDER: &str = "Moss Arcade/Tin Weather";
 
@@ -253,13 +256,11 @@ fn layouts_that_overlap_give_no_disc() {
 }
 
 #[test]
-fn files_that_are_gone_are_not_the_albums() {
+fn release_that_misses_a_file_has_no_evidence() {
     let mut rig = ripped();
     std::fs::remove_file(rig.root().join(FOLDER).join("03 Relay.aiff")).unwrap();
     rig.scan();
-    let found = only(&rig);
-    assert_eq!(found.album.files.len(), 2);
-    assert_eq!(found.discs, []);
+    assert_eq!(evidence(&rig), BTreeMap::new());
 }
 
 /// A source with the answers a test gives it. It fails about the disc
@@ -477,6 +478,15 @@ fn attached(found: Identified) -> (&'static str, Option<String>, String) {
     (found.step.unwrap(), album, edition)
 }
 
+/// The step that ended in a tie, and the releases of it.
+fn tied(found: Identified) -> (&'static str, Vec<String>) {
+    let Decision::Tie(of) = found.decision else {
+        panic!("{found:?}");
+    };
+    let releases = of.into_iter().map(|of| of.edition.unwrap().value);
+    (found.step.unwrap(), releases.collect())
+}
+
 fn nothing(step: Option<&'static str>, misfit: Misfit) -> Identified {
     Identified {
         step,
@@ -502,8 +512,8 @@ async fn two_albums_on_a_disc_attach_neither() {
     let two = ["g", "h"].map(|album| pressing(album, album, 1987, &[&FIRST]));
     let found = found(&only(&ripped()), &known(&two)).await;
     assert_eq!(
-        (found.step, found.decision),
-        (Some("disc_id"), Decision::Tie)
+        tied(found),
+        ("disc_id", vec!["g".to_owned(), "h".to_owned()])
     );
 }
 
@@ -659,6 +669,7 @@ fn tagged(songs: &[Song]) -> (Evidence, Fake) {
     let mut fake = known(std::slice::from_ref(&on_disc));
     fake.releases.push(ReleaseCredits {
         edition: ExternalId::new("musicbrainz:release", TAGGED),
+        album: Some(ExternalId::new("musicbrainz:release-group", "g")),
         title: on_disc.title,
         album_title: None,
         version_notes: Vec::new(),
@@ -677,7 +688,7 @@ fn tagged(songs: &[Song]) -> (Evidence, Fake) {
 async fn identifier_in_the_files_comes_first() {
     let (evidence, fake) = tagged(&FIRST);
     let (step, album, edition) = attached(found(&evidence, &fake).await);
-    assert_eq!((step, album), ("file_identifier", None));
+    assert_eq!((step, album), ("file_identifier", Some("g".to_owned())));
     assert!(edition.ends_with("c9"));
     assert_eq!(fake.asked.lock().unwrap().len(), 1);
     // One that does not fit leaves it to the disc.
@@ -695,10 +706,8 @@ async fn tie_or_failure_ends_the_search() {
     evidence.identifiers[0].push(identifier);
     fake.releases.push(other);
     let tie = found(&evidence, &fake).await;
-    assert_eq!(
-        (tie.step, tie.decision),
-        (Some("file_identifier"), Decision::Tie)
-    );
+    let (step, releases) = tied(tie);
+    assert_eq!((step, releases.len()), ("file_identifier", 2));
     fake.broken = Some("other".to_owned());
     found_by("", &evidence, &fake).await.unwrap_err();
     assert!(!fake.asked.lock().unwrap().contains(&disc_id(&FIRST)));
@@ -1109,7 +1118,7 @@ async fn release_close_to_an_unknown_disc_attaches() {
 async fn two_albums_close_to_a_disc_are_a_tie() {
     let two = ["g", "h"].map(|album| pressing(album, album, 1987, &[&FIRST]));
     let found = found(&only(&ripped()), &close(&two)).await;
-    assert_eq!((found.step, found.decision), (Some("toc"), Decision::Tie));
+    assert_eq!(tied(found).0, "toc");
 }
 
 #[tokio::test]
@@ -1215,10 +1224,51 @@ async fn incomplete_answer_suggests_and_never_attaches() {
     // Two albums are a tie, and one that does not fit is nothing.
     let mut other = pressing("2", "h", 1987, &[&FIRST]);
     let tie = found(&evidence, &cut_off(&[one, other.clone()])).await;
-    assert_eq!((tie.step, tie.decision), (Some("toc"), Decision::Tie));
+    assert_eq!(tied(tie).0, "toc");
     other.title = "Copper Hours".to_owned();
     let none = found(&evidence, &cut_off(&[other])).await;
     assert_eq!(none, nothing(Some("toc"), Misfit::Album));
+}
+
+/// By the policy file itself, with nothing laid over it.
+#[tokio::test]
+async fn shipped_policy_attaches_what_an_id_names_and_suggests_the_rest() {
+    let shipped = Policy::shipped().unwrap();
+    let ripped = only(&ripped());
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let one = std::slice::from_ref(&one);
+    let cut_off = Fake {
+        cut_off: vec![disc_id(&FIRST)],
+        ..close(one)
+    };
+    let (named, tagged) = tagged(&FIRST);
+    // More IDs than are looked up, so another may fit as well.
+    let many = carrying(&["a", "b", "c", "d", "e"].map(|id| (MUSICBRAINZ, id)));
+    for (evidence, fake, step, attaches, reason) in [
+        (&named, &tagged, "file_identifier", true, None),
+        (&ripped, &known(one), "disc_id", true, None),
+        (&ripped, &close(one), "toc", false, None),
+        (&ripped, &cut_off, "toc", false, Some("incomplete_answer")),
+        (
+            &many,
+            &releases(&["a"]),
+            "file_identifier",
+            false,
+            Some("incomplete_answer"),
+        ),
+    ] {
+        let decision = decided_by(&shipped, evidence, fake).await;
+        let outcome = if attaches {
+            DecisionOutcome::Attached
+        } else {
+            DecisionOutcome::Suggested
+        };
+        assert_eq!(
+            (decision.step.as_deref(), decision.outcome),
+            (Some(step), outcome)
+        );
+        assert_eq!(decision.reason.as_deref(), reason, "{step}");
+    }
 }
 
 #[tokio::test]
@@ -1677,7 +1727,7 @@ async fn retag_leaves_a_match_by_disc_as_a_suggestion() {
     let (rig, _) = retagged_between("g").await;
     assert_eq!(fate(&rig, ""), DEMOTED);
     // One that was a suggestion is just looked up again.
-    let asks = Policy::shipped().unwrap();
+    let asks = Policy::effective(&"disc_id.outcome = \"ask\"".parse().unwrap()).unwrap();
     let mut rig = ripped();
     store(&rig, decided_by(&asks, &only(&rig), &one()).await);
     retag(&mut rig, "Tin Weather!");
@@ -1900,7 +1950,7 @@ async fn another_policy_demotes_a_match_or_withdraws_it() {
         assert_eq!(fate(&rig, other), DEMOTED, "{other}");
     }
     store(&rig, decided(&only(&rig), &known(&two)).await);
-    assert_eq!(fate(&rig, "fit.album = 0.7"), DUE);
+    assert_eq!(fate(&rig, "fit.album = 0.7"), WITHDRAWN);
     assert_eq!(fate(&rig, off), WITHDRAWN);
     // No step decided that there is nothing to look up.
     std::fs::remove_file(rig.root().join(FOLDER).join("rip.log")).unwrap();
@@ -2097,17 +2147,20 @@ fn row_that_contradicts_itself_is_refused() {
         // A match is an album, a release of it, or both.
         no_album.to_owned(),
         no_edition.to_owned(),
-        format!("outcome = 'tie', {none}, {no_album}"),
+        format!("outcome = 'tie', tied_json = '[]', {none}, {no_album}"),
         format!("outcome = 'nothing', {none}, {no_album}, step = NULL"),
     ] {
         tamper(&taken).unwrap();
     }
     for refused in [
         format!("outcome = 'other', {none}, {no_album}"),
-        "outcome = 'tie'".to_owned(),
+        "outcome = 'tie', tied_json = '[]'".to_owned(),
+        format!("outcome = 'tie', {none}, {no_album}"),
+        "tied_json = '[]'".to_owned(),
+        format!("outcome = 'tie', tied_json = '[', {none}, {no_album}"),
         "outcome = 'attached', step = NULL".to_owned(),
         "step = NULL".to_owned(),
-        format!("outcome = 'tie', {none}, {no_album}, step = NULL"),
+        format!("outcome = 'tie', tied_json = '[]', {none}, {no_album}, step = NULL"),
         "step = ''".to_owned(),
         "reason = ''".to_owned(),
         "edition_scheme = NULL".to_owned(),
@@ -2164,7 +2217,7 @@ fn rebuilt_catalog_keeps_every_decision() {
     let (release, evidence) = &read.releases[0];
     let tie = Identified {
         step: Some("disc_id"),
-        decision: Decision::Tie,
+        decision: Decision::Tie(Vec::new()),
     };
     let policy = attaching("");
     let versions = Versions {

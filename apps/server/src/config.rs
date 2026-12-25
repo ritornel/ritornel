@@ -1571,9 +1571,9 @@ mod tests {
         for file in ["", "[identification]"] {
             assert_eq!(read(file).unwrap().policy().unwrap(), shipped);
         }
-        let changed = "[identification.policy]\ndisc_id.outcome = \"attach\"";
+        let changed = "[identification.policy]\ndisc_id.outcome = \"ask\"";
         let changed = read(changed).unwrap().policy().unwrap();
-        let expected = "disc_id.outcome = \"attach\"".parse().unwrap();
+        let expected = "disc_id.outcome = \"ask\"".parse().unwrap();
         assert_eq!(changed, Policy::effective(&expected).unwrap());
         assert_ne!(changed, shipped);
 

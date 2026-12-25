@@ -19,12 +19,14 @@ use ritornel_client::contract::methods::{
     LibraryCreate, LibraryScan, PlaybackPlay, ServerBackup, ServerStatus, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
-    BackupParams, CONTRACT_VERSION, ClientKind, CommandId, Event, HelloParams, LibraryCreateParams,
-    ListParams, NoParams, PlaySource, PlaybackPlayParams, ScanStartParams, SourcesAddParams,
-    TokenRole, Topic,
+    BackupParams, CONTRACT_VERSION, ClientKind, CommandId, Event, HelloParams,
+    IdentificationListParams, LibraryCreateParams, ListParams, NoParams, PlaySource,
+    PlaybackPlayParams, ScanStartParams, SourcesAddParams, TokenRole, Topic,
 };
-use ritornel_engine::identification::{Decision, Identified, Versions};
-use ritornel_engine::{Clock, LibraryStore, OsEntropy, ServerStore, SystemClock};
+use ritornel_engine::identification::{
+    Decision, Identified, Identifier, Policy, Summary, Versions,
+};
+use ritornel_engine::{Clock, LibraryStore, OsEntropy, ServerStore, SystemClock, WriteRequest};
 use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
 use ritornel_server::{
     Bounds, HeldDir, LastfmRun, Listen, Output, PlaybackRun, Run, Server, WatchRun,
@@ -48,8 +50,9 @@ impl Clock for SourceClock {
     }
 }
 
-/// Stores a decision about the only release of the stopped server on
-/// `data_dir`, as a background lookup would have.
+/// Stores what a listener chose and refused for the only release of the stopped
+/// server on `data_dir`, and a decision about it as a background lookup would
+/// have.
 fn decide(data_dir: &Path) {
     let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
     let server = data_dir.join("server.db");
@@ -57,19 +60,61 @@ fn decide(data_dir: &Path) {
     let hub = server.identity().unwrap().unwrap().server_id;
     let library = data_dir.join("library.db");
     let library = LibraryStore::open(&library, hub, clock, entropy).unwrap();
-    let read = library.identifiable().unwrap().unwrap();
-    assert_eq!(read.releases.len(), 1);
-    let (release, evidence) = &read.releases[0];
-    let tie = Identified {
-        step: Some("disc_id"),
-        decision: Decision::Tie,
+    let id = |value: &str| Identifier {
+        scheme: "discogs:master".to_owned(),
+        value: value.to_owned(),
     };
-    let versions = Versions {
-        policy: "invented".to_owned(),
-        reader: "invented".to_owned(),
+    let album = |value: &str| Summary {
+        edition: None,
+        album: Some(id(value)),
+        title: "Invented Album".to_owned(),
+        artist: "Invented Artist".to_owned(),
+        year: Some(1987),
+        country: Some("JP".to_owned()),
+        formats: vec!["CD".to_owned()],
+        link: None,
+        track_count: 2,
     };
-    let all = BTreeMap::from([(*release, tie.into_stored(evidence, versions).unwrap())]).into();
-    assert!(library.store_decisions(read.mark, all).unwrap());
+    let store = || {
+        let read = library.identifiable().unwrap().unwrap();
+        assert_eq!(read.releases.len(), 1);
+        let (release, evidence) = &read.releases[0];
+        let tie = Identified {
+            step: Some("disc_id"),
+            decision: Decision::Tie(vec![album("1"), album("2")]),
+        };
+        // By the policy in force, or the next start withdraws it.
+        let versions = Versions {
+            policy: Policy::shipped().unwrap().recorded_version(),
+            reader: "invented".to_owned(),
+        };
+        let all = BTreeMap::from([(*release, tie.into_stored(evidence, versions).unwrap())]);
+        assert!(library.store_decisions(read.mark, all.into()).unwrap());
+        *release
+    };
+    let release = store();
+    let request = || WriteRequest {
+        method: "test.decide",
+        command: None,
+        client: None,
+    };
+    let seen = || {
+        let params = IdentificationListParams {
+            release_id: Some(release.into()),
+            ..Default::default()
+        };
+        let mut list = library.identifications(&params, false).unwrap();
+        (release, list.identifications.remove(0).seen)
+    };
+    let done = |_, _| String::new();
+    library
+        .accept_match(request(), seen(), id("1"), done)
+        .unwrap();
+    // It takes the choice back, so that the release is looked up again.
+    library
+        .refuse_match(request(), seen(), id("1"), done)
+        .unwrap();
+    store();
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
@@ -432,6 +477,9 @@ async fn on_demand_restore_matches_documented_allowances() {
 
         // Both history and catalog projections have rows to compare.
         let source = read_only(&library_db);
+        let decided = "SELECT count(DISTINCT kind) FROM curation_decision
+                       WHERE kind IN ('match_choice', 'match_refusal')";
+        assert_eq!(count(&source, decided), 2);
         for table in [
             "play_event",
             "heard_artist",
@@ -439,6 +487,7 @@ async fn on_demand_restore_matches_documented_allowances() {
             "album_play_totals",
             "listener_recording_state",
             "search_text",
+            "release_identification",
         ] {
             assert!(
                 count(&source, &format!("SELECT count(*) FROM {table}")) > 0,

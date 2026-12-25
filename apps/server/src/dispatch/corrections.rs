@@ -82,7 +82,7 @@ pub(crate) fn catalogue(
 }
 
 /// What needs MusicBrainz is refused so while the settings turn it off.
-fn musicbrainz_off() -> RpcError {
+pub(super) fn musicbrainz_off() -> RpcError {
     RpcError::new(
         ErrorCode::Unavailable,
         "MusicBrainz is off for this server: `musicbrainz` under `[lookups]` in its config.toml \
@@ -151,7 +151,10 @@ fn answer_refused(error: ritornel_engine::Error) -> RpcError {
     }
 }
 
-fn stored<T: serde::de::DeserializeOwned>(method: &str, json: &str) -> Result<T, RpcError> {
+pub(super) fn stored<T: serde::de::DeserializeOwned>(
+    method: &str,
+    json: &str,
+) -> Result<T, RpcError> {
     serde_json::from_str(json).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
@@ -523,7 +526,7 @@ impl Core {
         Ok(edit_receipt(params.command_id, &projected))
     }
 
-    async fn lookup_library_async<T: Send + 'static>(
+    pub(super) async fn lookup_library_async<T: Send + 'static>(
         self: &Arc<Self>,
         work: impl FnOnce(&ritornel_engine::LibraryStore) -> Result<T, RpcError> + Send + 'static,
     ) -> Result<T, RpcError> {

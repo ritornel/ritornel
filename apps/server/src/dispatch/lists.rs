@@ -96,8 +96,11 @@ impl Fanout {
         let library_revision = revision(committed.revision);
         let catalog_revision = revision(committed.projected_catalog_revision);
         let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
+        // No file or list that a device is synced by changes with a match.
         #[cfg(feature = "portable-sync")]
-        self.devices.library_changed();
+        if changed != [ritornel_contract::LibraryChange::Identification] {
+            self.devices.library_changed();
+        }
         for session in sessions {
             session.publish(Event::Library(LibraryEvent {
                 library_revision,
@@ -343,9 +346,21 @@ mod tests {
         assert!(told(&session).is_empty());
     }
 
+    /// What a device is synced by is in no match.
+    #[cfg(feature = "portable-sync")]
+    #[test]
+    fn devices_do_not_hear_of_identification_alone() {
+        let (_session, fanout) = watching();
+        fanout.changed(commit("library.identify", InvalidationSet::IDENTIFICATION));
+        assert!(!fanout.devices.heard_library());
+        let both = InvalidationSet::IDENTIFICATION | InvalidationSet::METADATA;
+        fanout.changed(commit("library.identify", both));
+        assert!(fanout.devices.heard_library());
+    }
+
     #[test]
     fn what_is_touched_is_told_whatever_the_writer() {
-        use LibraryChange::{Membership, Metadata, Ratings, Stats};
+        use LibraryChange::{Identification, Membership, Metadata, Ratings, Stats};
 
         let (session, fanout) = watching();
         for (touched, changed) in [
@@ -358,7 +373,11 @@ mod tests {
                 InvalidationSet::STATS | InvalidationSet::RATINGS,
                 vec![Stats, Ratings],
             ),
-            (InvalidationSet::ALL_VISIBLE, LibraryChange::ALL.to_vec()),
+            (InvalidationSet::IDENTIFICATION, vec![Identification]),
+            (
+                InvalidationSet::ALL_VISIBLE | InvalidationSet::IDENTIFICATION,
+                LibraryChange::ALL.to_vec(),
+            ),
         ] {
             // A writer whose name once meant nothing shown.
             fanout.changed(commit("scan.sidecars", touched));

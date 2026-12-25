@@ -82,7 +82,7 @@ struct Reach {
 const RETRY_AFTER_MS: i64 = 2_000;
 
 /// How long a call waits for the hub's answer: a lookup of an album's
-/// discs as long as it can take
+/// discs, or of a release to choose, as long as it can take
 /// ([`HUB_LOOKUP_WAIT`](crate::bounds::HUB_LOOKUP_WAIT)), device I/O calls as
 /// long as the system can ([`HUB_DEVICE_WAIT`](crate::bounds::HUB_DEVICE_WAIT)),
 /// listening-history zone rebuilds
@@ -91,7 +91,9 @@ const RETRY_AFTER_MS: i64 = 2_000;
 /// heartbeat and shutdown), and any other `call_wait`.
 fn wait_for(method: &str, call_wait: std::time::Duration) -> Option<std::time::Duration> {
     match method {
-        "curation.lookup" => Some(call_wait.max(crate::bounds::HUB_LOOKUP_WAIT)),
+        "curation.lookup" | "identification.choose" => {
+            Some(call_wait.max(crate::bounds::HUB_LOOKUP_WAIT))
+        }
         "devices.eject" | "devices.forget" | "devices.formats" => {
             Some(call_wait.max(crate::bounds::HUB_DEVICE_WAIT))
         }
@@ -1669,10 +1671,10 @@ pub(crate) mod wait_tests {
     fn a_lookup_waits_as_long_as_it_can_take_and_any_other_call_the_usual_wait() {
         let usual = Duration::from_secs(8);
         assert_eq!(super::wait_for("library.status", usual), Some(usual));
-        assert_eq!(
-            super::wait_for("curation.lookup", usual),
-            Some(crate::bounds::HUB_LOOKUP_WAIT)
-        );
+        for lookup in ["curation.lookup", "identification.choose"] {
+            let wait = super::wait_for(lookup, usual);
+            assert_eq!(wait, Some(crate::bounds::HUB_LOOKUP_WAIT), "{lookup}");
+        }
         assert_eq!(
             super::wait_for("devices.formats", usual),
             Some(crate::bounds::HUB_DEVICE_WAIT)

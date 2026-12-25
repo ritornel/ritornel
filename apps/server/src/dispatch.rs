@@ -192,6 +192,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
+            | methods::IdentificationChoose::NAME
             | methods::LastfmSignInFinish::NAME
             | methods::LinkManage::NAME
             | PlaybackMove::NAME
@@ -1731,6 +1732,7 @@ impl Core {
         matches!(
             method,
             MethodId::CurationLookup
+                | MethodId::IdentificationChoose
                 | MethodId::LastfmSignInStart
                 | MethodId::LastfmSignInFinish
                 | MethodId::LastfmSignOut
@@ -1744,10 +1746,11 @@ impl Core {
     /// Answers one decoded request asynchronously.
     ///
     /// Satellite uplink forwarding, hub-to-satellite player and diagnostic
-    /// calls, and local async methods (`curation.lookup`, session-mutating
-    /// Last.fm calls, `events.subscribe`/`unsubscribe`, and `players.list`)
-    /// run natively async on the Tokio runtime; SQLite, disk, device, and
-    /// local player handlers run on Tokio's blocking pool.
+    /// calls, and local async methods (`curation.lookup`,
+    /// `identification.choose`, session-mutating Last.fm calls,
+    /// `events.subscribe`/`unsubscribe`, and `players.list`) run natively
+    /// async on the Tokio runtime; SQLite, disk, device, and local player
+    /// handlers run on Tokio's blocking pool.
     pub(crate) async fn dispatch_request_async(
         core: Arc<Core>,
         session: Arc<Session>,
@@ -1865,6 +1868,12 @@ impl Core {
             Routed::Local(MethodId::CurationLookup, _, params) => {
                 run_async::<methods::CurationLookup, _>(params, |p| {
                     self.corrections_lookup_async(session, p)
+                })
+                .await
+            }
+            Routed::Local(MethodId::IdentificationChoose, _, params) => {
+                run_async::<methods::IdentificationChoose, _>(params, |p| {
+                    self.identification_choose_async(session, p)
                 })
                 .await
             }
@@ -2140,6 +2149,7 @@ impl Core {
         match method_id {
             // Calls handled natively async in `dispatch_request_async`.
             MethodId::CurationLookup
+            | MethodId::IdentificationChoose
             | MethodId::LastfmSignInStart
             | MethodId::LastfmSignInFinish
             | MethodId::LastfmSignOut
@@ -2343,6 +2353,16 @@ impl Core {
             MethodId::IdentificationListCall => {
                 self.run_stored::<methods::IdentificationListCall>(external, params, |stores, p| {
                     self.identification_list(stores, &p)
+                })
+            }
+            MethodId::IdentificationRefuse => {
+                self.run_stored::<methods::IdentificationRefuse>(external, params, |stores, p| {
+                    self.identification_refuse(stores, session, &p)
+                })
+            }
+            MethodId::IdentificationUndo => {
+                self.run_stored::<methods::IdentificationUndo>(external, params, |stores, p| {
+                    self.identification_undo(stores, session, &p)
                 })
             }
             MethodId::ArtistsList => {

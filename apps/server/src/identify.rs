@@ -19,7 +19,7 @@
 //! Each release with files gives one line of JSON:
 //!
 //! ```json
-//! {"release":"…","step":"disc_id","outcome":"suggested","reason":null,
+//! {"release":"…","step":"disc_id","outcome":"attached","reason":null,
 //!  "album":{"scheme":"musicbrainz:release-group","value":"…"},
 //!  "edition":{"scheme":"musicbrainz:release","value":"…"}}
 //! ```
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(
             only(identified(&data, &fake)),
             json!({
-                "step": "disc_id", "outcome": "suggested", "reason": null,
+                "step": "disc_id", "outcome": "attached", "reason": null,
                 "album": {"scheme": "musicbrainz:release-group",
                           "value": "00000000-0000-4000-8000-0000000000b1"},
                 "edition": {"scheme": "musicbrainz:release",
@@ -219,9 +219,9 @@ mod tests {
             .collect();
         said.sort_by(|a, b| a.0.cmp(&b.0));
         let album = json!("album");
-        let suggested = ("\"suggested\"".to_owned(), &Value::Null);
+        let attached = ("\"attached\"".to_owned(), &Value::Null);
         let nothing = ("\"nothing\"".to_owned(), &album);
-        assert_eq!(said, [nothing.clone(), nothing, suggested]);
+        assert_eq!(said, [attached, nothing.clone(), nothing]);
         let releases: std::collections::HashSet<_> = lines
             .iter()
             .map(|line| line["release"].to_string())
