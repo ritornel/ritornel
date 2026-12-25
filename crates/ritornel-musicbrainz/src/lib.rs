@@ -11,6 +11,9 @@
 //! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
 //! same disc lookup here ([`read_disc`]), for what tells an album by it.
 //!
+//! [`CoverArtArchive`] is another service, asked by MusicBrainz's IDs through a
+//! client of its own.
+//!
 //! What leaves the machine is the disc ID or release ID and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
 //! nothing about who runs it.
