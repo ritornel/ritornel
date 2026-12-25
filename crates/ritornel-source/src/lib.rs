@@ -221,6 +221,10 @@ pub struct Description {
     pub pace: Duration,
     /// The most requests under way at once.
     pub concurrency: usize,
+    /// How long the service is left alone when it refuses a request and does
+    /// not say how long: after its first refusal in a row, its second, and so
+    /// on. The last is for every one after it.
+    pub backoff: &'static [Duration],
 }
 
 /// Who waits for an answer. A service's client gives its next request to the
@@ -267,7 +271,8 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
     /// Asks a question and returns the reply, once the catalogue's limits
     /// and the requests ahead of it allow. A failure is an error of the
     /// source: the catalogue could not be reached, was busy, or refused.
-    /// Nothing is sent again after one: that is the caller's to decide, by
+    /// The client may have asked a few times by then. Nothing is sent again
+    /// after the error: that is the caller's to decide, by
     /// [`Error::retry_after`].
     fn ask<'a>(
         &'a self,
@@ -307,8 +312,8 @@ impl Error {
         }
     }
 
-    /// An error of a source that is busy, with how long it asked to be left
-    /// alone, if it said.
+    /// An error of a source that is busy, with how long it is until it can
+    /// be asked again, if that is known.
     pub fn busy(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
         Self {
             retry_after,
@@ -330,8 +335,8 @@ impl Error {
         self.kind
     }
 
-    /// How long a busy source asked to be left alone, counted from this
-    /// failure. `None` when it did not say.
+    /// How long it is until a busy source can be asked again, counted from
+    /// this failure. `None` when that is not known.
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }

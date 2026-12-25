@@ -69,7 +69,9 @@
 # The merge of album credits adds 801: 723 in the domain, 50 to read a
 # provider's release for it in the engine, and from the providers an artist's
 # own name and whether it stands for nobody in particular (28).
-max_shipped_loc = 231890
+# Leaving a service alone that refuses a request, and sending it again, adds
+# 189: 175 in the shared client and 14 in the providers' own numbers.
+max_shipped_loc = 232079
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -261,8 +263,8 @@ shipped = true
 # formats, country and year are read: 255 lines fewer (864 -> 609).
 # The album's title and version notes add 9.
 # An artist's own name and the artists that stand for nobody in particular
-# add 16.
-max_loc = 647
+# add 16. How long MusicBrainz is left alone adds 8.
+max_loc = 655
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -272,8 +274,8 @@ shipped = true
 # does not have add 2.
 # Keeping a release's pictures, labels, genres and styles adds 60.
 # An artist's own name and the artists that stand for nobody in particular
-# add 10.
-max_loc = 862
+# add 10. How long Discogs is left alone adds 6.
+max_loc = 868
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -293,7 +295,8 @@ shipped = true
 # `ritornel-musicbrainz`, and editions and pressings add 371 (273 -> 644).
 # The album's title and version notes add 2.
 # An artist's own name, and whether it stands for nobody in particular, add 2.
-max_loc = 670
+# Resting after a refusal and sending the request again add 175 (648 -> 823).
+max_loc = 845
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

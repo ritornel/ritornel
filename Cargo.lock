@@ -2679,6 +2679,7 @@ dependencies = [
 name = "ritornel-source"
 version = "0.3.0"
 dependencies = [
+ "flate2",
  "httpdate",
  "reqwest",
  "tokio",

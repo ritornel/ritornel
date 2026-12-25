@@ -704,6 +704,7 @@ mod tests {
         name: "MusicBrainz",
         pace: std::time::Duration::ZERO,
         concurrency: 1,
+        backoff: &[],
     };
 
     /// A catalogue of recorded replies: what it was asked, and whether it
@@ -1336,7 +1337,7 @@ mod tests {
         let kept = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "replied");
 
-        fake.reply_page_with(DISC, 0, 503, &[("Retry-After", "7")], "slow down");
+        fake.reply_page_with(DISC, 0, 503, &[("Retry-After", "30")], "slow down");
         let busy = lookup(&core, &session, 4, true).await.unwrap();
         assert_eq!(busy["discs"][0]["outcome"], "failed");
         assert_eq!(
@@ -1426,18 +1427,36 @@ mod tests {
             tokio::spawn(async move { lookup(&core, &session, byte, again).await })
         }
 
+        /// Asks about another disc, for a listener, and has the reply hold
+        /// every request back for 18 seconds. Released after 5, that is too
+        /// long for this one, which gives up at once, and not for one that is
+        /// asked by then.
+        fn ask_and_be_refused(&self) -> tokio::task::JoinHandle<Result<Reply, Error>> {
+            self.fake
+                .refuse_once(OTHER, 0, 503, &[("Retry-After", "18")]);
+            let catalogue = Arc::clone(&self.catalogue);
+            tokio::spawn(async move {
+                let question = catalogue.disc(OTHER);
+                catalogue.ask(&question, Priority::Interactive).await
+            })
+        }
+
         /// Turns lookups off while `looking` waits for its turn, and checks
-        /// that it ends as refused once the turn would have come.
+        /// that it ends as refused, with the clock standing still.
         async fn turn_off(&self, looking: Looking) {
-            pass(601).await;
+            // Nothing is under way: the service is left alone.
+            pass(5).await;
             assert!(!looking.is_finished());
             switch(&self.core, &self.session, 0x0f, false);
-            pass(3600).await;
             let (code, details) = ended(looking).await.unwrap_err();
             assert_eq!(code, ErrorCode::Unavailable);
             assert_eq!(details["reason"], "lookups_off");
         }
     }
+
+    /// A disc that nothing in the library has.
+    #[cfg(feature = "musicbrainz")]
+    const OTHER: &str = "FernDepot.PaperTides.Disc01-";
 
     #[cfg(feature = "musicbrainz")]
     type Looking = tokio::task::JoinHandle<Result<Value, (ErrorCode, Value)>>;
@@ -1475,13 +1494,14 @@ mod tests {
         hub.fake.reply_page(DISC, 0, 200, REPLY);
         let kept = ended(hub.lookup(3, false)).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "replied");
-        let busy = [("Retry-After", "3600")];
-        hub.fake.reply_page_with(DISC, 0, 503, &busy, "slow down");
-        let failed = ended(hub.lookup(4, true)).await.unwrap();
-        assert_eq!(failed["discs"][0]["outcome"], "failed");
         hub.fake
             .reply_page(DISC, 0, 404, r#"{"error":"Not Found"}"#);
 
+        let held = hub.fake.hold(OTHER);
+        let other = hub.ask_and_be_refused();
+        pass(5).await;
+        drop(held);
+        ended(other).await.unwrap_err();
         hub.turn_off(hub.lookup(5, true)).await;
         assert_eq!(hub.fake.seen().len(), 2);
         // The first reply is still the current one.
@@ -1494,31 +1514,27 @@ mod tests {
     #[cfg(feature = "musicbrainz")]
     #[tokio::test(start_paused = true)]
     async fn turning_lookups_off_ends_one_that_waits_for_a_later_page() {
-        const OTHER: &str = "FernDepot.PaperTides.Disc01-";
         let hub = PausedHub::start();
         let releases: Vec<Value> = (0..25).map(|n| json!({ "id": n.to_string() })).collect();
         let page = json!({ "id": DISC, "releases": releases }).to_string();
         hub.fake.reply_page(DISC, 0, 200, &page);
-        let busy = [("Retry-After", "3600")];
-        hub.fake.reply_page_with(OTHER, 0, 503, &busy, "slow down");
 
-        // Another lookup, queued during the first page, is told to wait
-        // before the second page has its turn.
+        // Another lookup, queued during the first page, is refused before the
+        // second page has its turn.
         let held = hub.fake.hold(DISC);
         let looking = hub.lookup(3, false);
         until("asked for the first page", || hub.fake.seen().len() == 1).await;
-        let catalogue = Arc::clone(&hub.catalogue);
-        let other = tokio::spawn(async move {
-            let question = catalogue.disc(OTHER);
-            catalogue.ask(&question, Priority::Interactive).await
-        });
-        pass(1).await;
+        let other = hub.ask_and_be_refused();
+        pass(5).await;
         drop(held);
-        assert!(ended(other).await.unwrap_err().retry_after().is_some());
+        ended(other).await.unwrap_err();
 
         hub.turn_off(looking).await;
+        // The first page and the other, and no second page.
         assert_eq!(hub.fake.seen().len(), 2);
-        // Nothing was kept of the first page, so the disc is asked again.
+        // Nothing was kept of the first page, so the disc is asked again, once
+        // the service was left alone for as long as it said.
+        pass(18).await;
         switch(&hub.core, &hub.session, 6, true);
         hub.fake
             .reply_page(DISC, 0, 404, r#"{"error":"Not Found"}"#);

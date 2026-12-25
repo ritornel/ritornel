@@ -46,12 +46,23 @@ const BASE_URL: &str = "https://musicbrainz.org/ws/2/";
 /// album, and its tracks' recordings.
 pub const DISC_INCLUDES: &str = "artist-credits+release-groups+recordings";
 
-/// MusicBrainz, and a request a second, as it asks of a client.
+/// MusicBrainz, and a little under the request a second that it takes from
+/// one address on average. At one a second exactly, a request that arrives a
+/// little sooner after the last than it was sent is one too many, and over
+/// the limit it refuses every request
+/// (<https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting>).
 const DESCRIPTION: Description = Description {
     key: "musicbrainz",
     name: "MusicBrainz",
-    pace: Duration::from_secs(1),
+    pace: Duration::from_millis(1_100),
     concurrency: 1,
+    backoff: &[
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+        Duration::from_secs(16),
+        Duration::from_secs(30),
+    ],
 };
 
 /// The most a reply may hold. One about a disc, with every release that
@@ -74,11 +85,12 @@ pub struct MusicBrainz {
 
 impl MusicBrainz {
     /// Builds the client. Nothing is sent. `test_url` sends every request
-    /// to a loopback address instead, with no pause between them; any
+    /// to a loopback address instead, with no pause but one it asks for; any
     /// other address is refused.
     pub fn new(test_url: Option<&str>) -> Result<Self, Error> {
         let unpaced = Description {
             pace: Duration::ZERO,
+            backoff: &[],
             ..DESCRIPTION
         };
         let client = match test_url {
@@ -486,6 +498,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disc_lookup_goes_on_when_a_follow_up_page_is_refused_at_first() {
+        let fake = FakeMusicBrainz::start();
+        fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
+        fake.reply_page(DISC, 25, 200, &disc_page(DISC, 25..30));
+        fake.refuse_once(DISC, 25, 503, &[]);
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let reply = lookup(&musicbrainz).await.unwrap();
+        let parsed: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(parsed["releases"].as_array().unwrap().len(), 30);
+        let paths = fake.seen().into_iter().map(|seen| seen.path);
+        let later: Vec<bool> = paths.map(|path| path.ends_with("offset=25")).collect();
+        assert_eq!(later, [false, true, true]);
+    }
+
+    #[tokio::test]
     async fn disc_lookup_fails_whole_request_when_follow_up_page_fails() {
         let fake = FakeMusicBrainz::start();
         fake.reply_page(DISC, 0, 200, &disc_page(DISC, 0..25));
@@ -496,6 +523,8 @@ mod tests {
             err.to_string(),
             "MusicBrainz is busy (503): ask again later"
         );
+        // The first page once, and the second five times.
+        assert_eq!(fake.seen().len(), 6);
 
         // A 404 on a follow-up page after 200 on page 0 is also a failure.
         fake.reply_page(DISC, 25, 404, r#"{"error":"Not Found"}"#);

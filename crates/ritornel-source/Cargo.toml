@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 # The client that a plugin asks a web service through: one limiter, and one
 # way to send a request and take its reply. Only such a plugin turns it on.
-client = ["dep:httpdate", "dep:reqwest", "dep:tokio", "dep:url"]
+client = ["dep:flate2", "dep:httpdate", "dep:reqwest", "dep:tokio", "dep:url"]
 # A fake web service on a loopback socket, for the tests of the plugins.
 fake = ["client"]
 
@@ -19,6 +19,8 @@ fake = ["client"]
 # The HTTP client, with rustls, so the hub that carries a plugin still links
 # no system library. scrobl already builds this version.
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"], optional = true }
+# A reply may come compressed. lofty builds this version.
+flate2 = { version = "1.1.11", optional = true }
 # A busy reply may give its `Retry-After` as a date. hyper builds this version.
 httpdate = { version = "1.0.4", optional = true }
 # reqwest's client is async; callers drive it on their own Tokio runtime.
