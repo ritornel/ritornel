@@ -222,6 +222,78 @@ fn placeholder_titles_match_nothing_on_either_side() {
 }
 
 #[test]
+fn title_of_symbols_matches_only_itself() {
+    let policy = policy("");
+    let step = file_identifier(&policy);
+    for (ours, theirs, same) in [
+        ("!", "!", true),
+        (" ... ", "…", true),
+        ("!", "?", false),
+        // Nearly alike, or a part of the other, is not enough.
+        ("!!!!!", "!!!!!!", false),
+        ("!", "Relay", false),
+        ("", "", false),
+        (" ", " ", false),
+        ("", "!", false),
+    ] {
+        let found = same_title(&title_key(ours), &title_key(theirs), step.limits().0);
+        assert_eq!(found, same, "{ours} / {theirs}");
+    }
+}
+
+#[test]
+fn album_named_by_symbols_fits_only_itself() {
+    for (ours, theirs, expected) in [
+        ("!", "!", Ok(())),
+        ("... [FLAC]", "...", Ok(())),
+        ("? (Deluxe)", "?", Ok(())),
+        ("!", "?", Err(Misfit::Album)),
+        ("!", WEATHER, Err(Misfit::Album)),
+        ("", "", Err(Misfit::Album)),
+        (" ", " ", Err(Misfit::Album)),
+    ] {
+        let mut album = files(4);
+        album.names = texts(&[ours]);
+        let mut candidate = release(4);
+        candidate.title = theirs.to_owned();
+        assert_eq!(judged(&album, &candidate), expected, "{ours} / {theirs}");
+    }
+}
+
+#[test]
+fn copies_say_the_same_of_a_track() {
+    let of = |title: &str, artist: &str, length_ms| File {
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        length_ms,
+    };
+    let one = of("Low Sun", MOSS, Some(181_000));
+    for (other, agree) in [
+        (one.clone(), true),
+        (of("low sun", "The Moss Arcade", Some(181_100)), true),
+        (of("Low Sun", MOSS, Some(181_101)), false),
+        (of("Low Sun", MOSS, None), false),
+        (of("Low Sun (Live)", MOSS, Some(181_000)), false),
+        (of("Low Sun", "Fern Depot", Some(181_000)), false),
+        (of("", MOSS, Some(181_000)), false),
+    ] {
+        assert_eq!(
+            are_copies(&[one.clone(), other.clone()]),
+            agree,
+            "{other:?}"
+        );
+        assert_eq!(are_copies(&[other, one.clone()]), agree);
+    }
+    // Each is near the next, and the ends are not.
+    let lengths = [181_000, 181_080, 181_160];
+    assert!(!are_copies(&lengths.map(|at| of(
+        "Low Sun",
+        MOSS,
+        Some(at)
+    ))));
+}
+
+#[test]
 fn title_left_out_moves_the_rest_along() {
     // Every length is the same, so only the titles tell the tracks apart.
     let (mut album, mut candidate) = (files(10), release(10));

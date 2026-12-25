@@ -21,13 +21,13 @@ Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UT
 
 ### Reading a layout
 
-`layout::layouts` (`LAYOUT_VERSION = 2`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
+`layout::layouts` (`LAYOUT_VERSION = 3`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
 
 | Method | From | Checked by |
 |---|---|---|
 | `log` | A drive's table of sectors in a rip log, as EAC and XLD print it, or the start sectors cdda2wav prints | Nothing more: the drive read the disc. An end sector is the track's last, and on an enhanced CD the audio ends where the 11,400-sector gap before the data session begins |
 | `cue` | A CUE sheet, with each `INDEX 01` taken from its `FILE` and the exact length of each file it names. A declared `PREGAP` or `POSTGAP` is added. A data track after the audio ends the audio where its `INDEX 00` says | The CDDB ID the sheet itself prints in `REM DISCID`, if any, counting a data track. A sheet that disagrees gives a **provisional** layout |
-| `renamed_cue` | A CUE sheet whose files were renamed since: its `FILE` names matched to the folder's files by track number | The CDDB ID the sheet prints, or with none printed, every file's title ending the name the sheet gave it |
+| `renamed_cue` | A CUE sheet whose files were renamed since: its `FILE` names matched to the folder's files by track number | The CDDB ID the sheet prints. With none printed, or on an enhanced CD with one that counts the data track and so cannot be checked, every file's title ending the name the sheet gave it |
 | `accuraterip` | The files' lengths in order | An AccurateRip disc ID printed in an `.accurip` report, with its pregap |
 | `cddb` | The files' lengths in order | A CDDB ID any CUE sheet of the folder prints, when a renamed sheet was the only other way found |
 

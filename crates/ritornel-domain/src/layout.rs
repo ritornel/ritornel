@@ -18,7 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::key::{SidecarRevisionKey, SourceItemKey};
 
 /// The version of how sidecars are read into layouts.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// The largest sidecar a scan keeps, in bytes.
 pub const SIDECAR_MAX_BYTES: u64 = 1 << 20;
@@ -479,23 +479,17 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
     // Each CUE sheet is checked against the CDDB ID it prints itself.
     for (revision, text) in &cues {
         let own = printed_cddb(text);
+        let extra = extra_session || has_data_track(text);
         if let Some(toc) = cue_toc(text, &lengths) {
-            let audio = toc.starts.len() as u64;
-            let extra = extra_session || has_data_track(text);
             let agrees = own.is_empty()
                 || own.contains(&toc.cddb())
-                || (extra
-                    && own.iter().any(|id| {
-                        id.get(6..)
-                            .and_then(|count| u64::from_str_radix(count, 16).ok())
-                            == Some(audio + 1)
-                    }));
+                || (extra && counts_data_track(&own, &toc));
             if agrees {
                 found.record(toc, Method::Cue, *revision);
             } else {
                 found.provisional(toc, *revision);
             }
-        } else if let Some(toc) = renamed_cue(text, files, &own) {
+        } else if let Some(toc) = renamed_cue(text, files, &own, extra) {
             found.record(toc, Method::RenamedCue, *revision);
         }
     }
@@ -806,6 +800,15 @@ fn printed_cddb(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether one of these CDDB IDs is of a disc with a track more than this
+/// audio, as that of an enhanced CD is. It covers the data track, so nothing
+/// else in it can be checked against the audio.
+fn counts_data_track(cddb: &[String], audio: &Toc) -> bool {
+    let count = |id: &String| u64::from_str_radix(id.get(6..)?, 16).ok();
+    let with_data = audio.starts.len() as u64 + 1;
+    cddb.iter().any(|id| count(id) == Some(with_data))
+}
+
 fn has_data_track(text: &str) -> bool {
     lines(text).any(|line| {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -966,9 +969,11 @@ fn number_in_name(name: &str) -> Option<u64> {
 
 /// A CUE sheet whose files were renamed since it was written: its files
 /// taken in the order of the folder's track numbers. It counts only if a
-/// CDDB ID it prints agrees, or, with none printed, if every file's title
-/// ends the name the sheet gave it.
-fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String]) -> Option<Toc> {
+/// CDDB ID it prints agrees, or if every file's title ends the name the sheet
+/// gave it where no ID can be checked: with none printed, or on an enhanced CD
+/// (`extra`) with one that counts the data track. The names are not the
+/// files' here, so that count alone would not say whose sheet it is.
+fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String], extra: bool) -> Option<Toc> {
     let refs: Vec<String> = lines(text)
         .filter_map(|line| {
             let name = cue_file(line.trim())?.replace('\\', "/");
@@ -998,7 +1003,8 @@ fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String]) -> Option<Toc> 
         !title.is_empty() && fold(stem(name)).ends_with(&title)
     });
     let printed = cddb.contains(&toc.cddb());
-    (printed || (cddb.is_empty() && titles_agree)).then_some(toc)
+    let unchecked = cddb.is_empty() || (extra && counts_data_track(cddb, &toc));
+    (printed || (unchecked && titles_agree)).then_some(toc)
 }
 
 #[cfg(test)]

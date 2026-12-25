@@ -24,6 +24,7 @@ use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
 
 mod by_hand;
+mod copies;
 mod credits;
 mod list_size;
 
@@ -506,6 +507,21 @@ async fn pressings_on_a_disc_attach_their_album() {
     assert_eq!(one, ("disc_id", Some("g".to_owned()), "1".to_owned()));
     let two = attached(found(&evidence, &known(&[later, first])).await);
     assert_eq!(two, ("disc_id", Some("g".to_owned()), "2".to_owned()));
+}
+
+/// The files have the name the artist goes by, and the disc an older one.
+#[tokio::test]
+async fn artist_credited_by_another_name_fits() {
+    let mut release = pressing("1", "g", 1987, &[&FIRST]);
+    for of in [&mut release.artists, &mut release.album_artists] {
+        of[0].name = "The Quill Brothers".to_owned();
+    }
+    let evidence = only(&ripped());
+    let stranger = found(&evidence, &known(std::slice::from_ref(&release))).await;
+    assert_eq!(stranger, nothing(Some("disc_id"), Misfit::Artist));
+    release.artists[0].own_name = Some("Moss Arcade".to_owned());
+    let found = found(&evidence, &known(&[release])).await;
+    assert_eq!(attached(found).0, "disc_id");
 }
 
 #[tokio::test]
