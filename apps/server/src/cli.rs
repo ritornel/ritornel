@@ -6,6 +6,7 @@
 //!                       [--backup-dir <dir>] [--name <name>]
 //!                       [--cache-budget <size>] [--volume-curve <curve>]
 //!                       [--no-volumes] [--no-media-session] [--no-watch]
+//!                       [--no-lookups]
 //! ritornel-server credential rotate [--data-dir <dir>]
 //! ritornel-server service install [--data-dir <dir>]
 //! ritornel-server service uninstall | status
@@ -36,6 +37,7 @@ Usage:
                         [--backup-dir <dir>] [--name <name>]
                         [--cache-budget <size>] [--volume-curve <curve>]
                         [--no-volumes] [--no-media-session] [--no-watch]
+                        [--no-lookups]
   ritornel-server credential rotate [--data-dir <dir>]
   ritornel-server service install [--data-dir <dir>]
   ritornel-server service uninstall | status
@@ -110,6 +112,9 @@ Options:
                         How player volume maps to output gain: cubic or
                         log. The default is cubic
   --no-watch            Skip automatic folder watching and rescans for this run
+  --no-lookups          Look no album up at MusicBrainz by itself in this run,
+                        whatever config.toml says. For a server run on a copy
+                        of a library, such as one from a backup
   --no-volumes          Leave this machine's mounted players, cards and
                         USB players alone: none is watched, listed or
                         synced to. For a server run beside another on the
@@ -137,6 +142,7 @@ Environment:
   RITORNEL_CACHE_BUDGET The cache budget, when --cache-budget is not given
   RITORNEL_VOLUME_CURVE The volume curve, when --volume-curve is not given
   RITORNEL_NO_WATCH     1 or true for --no-watch, when it is not given
+  RITORNEL_NO_LOOKUPS   1 or true for --no-lookups, when it is not given
   RITORNEL_NO_VOLUMES   1 or true for --no-volumes, when it is not given
   RITORNEL_NO_MEDIA_SESSION
                         1 or true for --no-media-session, when it is not
@@ -144,7 +150,16 @@ Environment:
 
 A setting is read from its flag, then its environment variable, then
 config.toml in the data directory, then its default. The isolation switches
---no-volumes, --no-media-session and --no-watch apply only to this run.
+--no-volumes, --no-media-session, --no-watch and --no-lookups apply only to
+this run.
+
+A hub looks its albums up at MusicBrainz in the background, and suggests which
+each is. It sends the release IDs in your files' tags, disc IDs, and the track
+lengths of discs, and no file name or path. To stop it, put this in
+config.toml and start the server again:
+
+  [lookups]
+  enabled = false
 
 Exit codes:
   0    Stopped cleanly
@@ -161,12 +176,13 @@ For developers, and in no shipped build:
   ritornel-server identify --data-dir <dir>
                      Try to identify every release of the library there at
                      MusicBrainz, and print what came of each as a line of
-                     JSON. It exists so that a test run can score
-                     identification before a server stores what it finds or
-                     does it in the background. It runs while no server
-                     does, and changes nothing in the library. In the data
-                     directory it writes the lock file, and SQLite may make
-                     an index (-shm) beside a database with a pending log
+                     JSON, decided as the server's background job does by the
+                     policy in config.toml there, whether or not online
+                     lookups are on. It keeps nothing, so that a test run can
+                     score identification. It runs while no server does, and
+                     changes nothing in the library. In the data directory it
+                     writes the lock file, and SQLite may make an index (-shm)
+                     beside a database with a pending log
 ";
 
 /// The command line, as clap reads it.
@@ -252,6 +268,8 @@ pub(crate) struct ServeArgs {
     pub(crate) no_media_session: bool,
     #[arg(long)]
     pub(crate) no_watch: bool,
+    #[arg(long)]
+    pub(crate) no_lookups: bool,
 }
 
 /// What a wrong command line is answered with. The messages are fixed and
@@ -425,6 +443,7 @@ mod tests {
             no_volumes: true,
             no_media_session: true,
             no_watch: true,
+            no_lookups: true,
         }));
         for line in [
             &[
@@ -445,6 +464,7 @@ mod tests {
                 "--no-volumes",
                 "--no-media-session",
                 "--no-watch",
+                "--no-lookups",
             ][..],
             &[
                 "serve",
@@ -458,6 +478,7 @@ mod tests {
                 "--cache-budget",
                 "8 GiB",
                 "--no-media-session",
+                "--no-lookups",
                 "--no-watch",
                 "--volume-curve",
                 "log",
@@ -477,6 +498,7 @@ mod tests {
                 "--no-volumes",
                 "--no-media-session",
                 "--no-watch",
+                "--no-lookups",
             ],
         ] {
             assert_eq!(parse(args(line)).unwrap().command, expected, "{line:?}");

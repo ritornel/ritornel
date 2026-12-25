@@ -7077,7 +7077,8 @@ export type JobsEvent = {
  */
 export type JobsList = {
   /**
-   * The newest jobs, newest first.
+   * The newest 100 jobs, and the last scan of each folder where that is
+   * older, of the 100 folders scanned last. All newest first.
    */
   jobs: Array<Job>,
 };

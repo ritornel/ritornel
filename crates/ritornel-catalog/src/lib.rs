@@ -18,6 +18,7 @@ pub mod artist_pictures;
 pub mod covers;
 pub mod curation_store;
 pub mod identification;
+pub mod identification_store;
 pub mod list;
 pub mod lookup_store;
 pub mod media;
@@ -27,6 +28,7 @@ pub mod resolver_task;
 pub mod scan;
 pub mod scan_store;
 mod stats;
+mod stored_match;
 pub mod walk;
 
 use std::ops::Deref;

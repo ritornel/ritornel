@@ -6,7 +6,8 @@
 //! against the fake service, scrobbling on, and plays sent and accepted.
 //! What only an import or an earlier restore leaves behind (a dormant hold,
 //! a post-restore window, a delivery an import marked to be sent again) is
-//! written into the stopped hub's library before the backup is taken.
+//! written into the stopped hub's library before the backup is taken. So is a
+//! decision about which album its release is.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,8 @@ use ritornel_client::contract::{
     ListParams, NoParams, PlaySource, PlaybackPlayParams, ScanStartParams, SourcesAddParams,
     TokenRole, Topic,
 };
-use ritornel_engine::{Clock, OsEntropy, SystemClock};
+use ritornel_engine::identification::{Decision, Identified, Versions};
+use ritornel_engine::{Clock, LibraryStore, OsEntropy, ServerStore, SystemClock};
 use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
 use ritornel_server::{
     Bounds, HeldDir, LastfmRun, Listen, Output, PlaybackRun, Run, Server, WatchRun,
@@ -44,6 +46,30 @@ impl Clock for SourceClock {
     fn now_ms(&self) -> i64 {
         SystemClock.now_ms() - 2 * 60 * 60 * 1000
     }
+}
+
+/// Stores a decision about the only release of the stopped server on
+/// `data_dir`, as a background lookup would have.
+fn decide(data_dir: &Path) {
+    let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
+    let server = data_dir.join("server.db");
+    let server = ServerStore::open(&server, clock.clone(), entropy.clone()).unwrap();
+    let hub = server.identity().unwrap().unwrap().server_id;
+    let library = data_dir.join("library.db");
+    let library = LibraryStore::open(&library, hub, clock, entropy).unwrap();
+    let read = library.identifiable().unwrap().unwrap();
+    assert_eq!(read.releases.len(), 1);
+    let (release, evidence) = &read.releases[0];
+    let tie = Identified {
+        step: Some("disc_id"),
+        decision: Decision::Tie,
+    };
+    let versions = Versions {
+        policy: "invented".to_owned(),
+        reader: "invented".to_owned(),
+    };
+    let all = BTreeMap::from([(*release, tie.into_stored(evidence, versions).unwrap())]).into();
+    assert!(library.store_decisions(read.mark, all).unwrap());
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
@@ -315,6 +341,7 @@ async fn on_demand_restore_matches_documented_allowances() {
             )
             .unwrap();
         drop(library);
+        decide(&source_dir);
 
         // The idle hub, with no Last.fm credentials, backed up and stopped.
         let idle = Run {
@@ -342,6 +369,7 @@ async fn on_demand_restore_matches_documented_allowances() {
                 scratch_backups.to_str().unwrap(),
                 "--no-volumes",
                 "--no-media-session",
+                "--no-lookups",
                 "--output",
                 "none",
             ];

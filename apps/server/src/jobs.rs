@@ -62,6 +62,10 @@ pub struct Run {
     /// The most a satellite's cache of masters pulled from its hub holds,
     /// in bytes, by the `cache_budget` setting. With none it is 2 GiB.
     pub cache_bytes: Option<u64>,
+    /// What this run may ask online services, by its settings.
+    pub lookups: crate::Lookups,
+    /// How this run identifies its library's albums, by its settings.
+    pub identification: crate::Identification,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held
     /// open.
@@ -223,6 +227,10 @@ fn run(
     if job.kind == crate::devices::JOB {
         // It goes on on a thread of its own, and this one takes the next.
         return crate::devices::start_run(core, job, shutdown);
+    }
+    if job.kind == crate::identifying::JOB {
+        // It waits on services, and this one takes the next.
+        return core.identifying().claim(job, shutdown);
     }
     if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);

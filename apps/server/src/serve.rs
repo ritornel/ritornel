@@ -55,6 +55,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         transcode_cache_budget: args.transcode_cache_budget.clone(),
         transcode_profiles: args.transcode_profiles.clone(),
         no_watch: args.no_watch,
+        no_lookups: args.no_lookups,
         no_volumes: args.no_volumes,
         no_media_session: args.no_media_session,
     };
@@ -88,6 +89,8 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         name: settings.name.clone(),
         transcode: settings.transcode.clone(),
         cache_bytes: settings.cache_bytes,
+        lookups: settings.lookups,
+        identification: settings.identification.clone(),
         log_level: Some(settings.log_level),
         origins: settings.origins,
         #[cfg(feature = "portable-sync")]

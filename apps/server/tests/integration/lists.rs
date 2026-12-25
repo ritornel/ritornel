@@ -931,6 +931,7 @@ async fn neither_the_media_token_nor_a_cover_url_is_in_the_log_at_its_most_verbo
         invent(&scratch.data_dir(), &scratch.root(), 8);
         let mut child = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
             .env("RITORNEL_NO_VOLUMES", "1")
+            .env("RITORNEL_NO_LOOKUPS", "1")
             .arg("serve")
             .arg("--data-dir")
             .arg(scratch.data_dir())

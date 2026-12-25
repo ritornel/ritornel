@@ -48,27 +48,22 @@ pub(crate) struct Fanout {
     devices: Arc<crate::devices::Lines>,
     /// Background History search index keep-warm trigger.
     search_warm: Arc<crate::search_warm::SearchWarmer>,
+    /// What looks at whether an album is to be identified.
+    identifying: Arc<crate::identifying::Identifying>,
 }
 
 impl Fanout {
-    /// One that tells `devices` and `search_warm` as well.
-    #[cfg(feature = "portable-sync")]
+    /// One that tells these as well.
     pub(super) fn telling(
-        devices: Arc<crate::devices::Lines>,
+        #[cfg(feature = "portable-sync")] devices: Arc<crate::devices::Lines>,
         search_warm: Arc<crate::search_warm::SearchWarmer>,
+        identifying: Arc<crate::identifying::Identifying>,
     ) -> Self {
         Self {
+            #[cfg(feature = "portable-sync")]
             devices,
             search_warm,
-            ..Self::default()
-        }
-    }
-
-    /// One that tells `search_warm` as well.
-    #[cfg(not(feature = "portable-sync"))]
-    pub(super) fn with_search_warm(search_warm: Arc<crate::search_warm::SearchWarmer>) -> Self {
-        Self {
-            search_warm,
+            identifying,
             ..Self::default()
         }
     }
@@ -92,6 +87,8 @@ impl Fanout {
         if committed.search_invalidated {
             self.search_warm.invalidated();
         }
+        self.identifying
+            .committed(committed.projected_catalog_revision);
         let changed = committed.touched.library_changes();
         if changed.is_empty() {
             return;

@@ -1,25 +1,16 @@
 # How an album's release is identified at an online service. The steps are
-# tried in order. Raise `version` with any change: what is attached to an album
-# records it.
-version = 4
+# tried in order. Raise `version` with any change: what is decided about an
+# album records it.
+#
+# Every step only suggests what it finds, as a listener has no way yet to
+# refuse a match. `[identification.policy]` in the server's config.toml can
+# change any setting: those of `fit`, a step's by its kind, and with `order`,
+# which names every step, the order.
+version = 5
 
-# A release that the album's files name by its ID at a service.
-[[step]]
-kind = "file_identifier"
-on = true
-# The most it may do with a release that fits: `attach` it, or `ask` first.
-outcome = "attach"
-# The kinds of ID to try, in this order.
-schemes = ["musicbrainz:release", "discogs:release"]
-# The most IDs of one album to look up. When the files have more, a release
-# that fits is only asked about, whatever `outcome` says.
-max_identifiers = 4
-
-# When a release fits the files. Shares and likenesses are from 0 to 1, and
-# the least that passes.
-[step.fit]
-# An album of fewer files is not compared.
-min_files = 3
+# When a release fits the files, whichever step found it. Shares and
+# likenesses are from 0 to 1, and the least that passes.
+[fit]
 # How far a file's length may be from its track's.
 length_tolerance_ms = 3000
 # The share of titles that match, in order.
@@ -41,56 +32,44 @@ names = 3
 various_over = 2
 various_files = 3
 
+# A release that the album's files name by its ID at a service, however few
+# they are.
+[[step]]
+kind = "file_identifier"
+on = true
+# The most it may do with a release that fits: `attach` it, or `ask` first.
+outcome = "ask"
+# The kinds of ID to try, in this order.
+schemes = ["musicbrainz:release"]
+# The most IDs of one album to look up. When the files have more, a release
+# that fits is only asked about, whatever `outcome` says.
+max_identifiers = 4
+
 # A release that has the album's discs, by the disc IDs that rip logs and CUE
 # sheets beside the files give.
 [[step]]
 kind = "disc_id"
 on = true
-outcome = "attach"
+# An album of fewer files is not looked up: one or two lengths tell little.
+min_files = 3
+outcome = "ask"
 # Which release stands for the album when several of its pressings fit:
 # `earliest`, the one of the earliest year where that is known, and of those
 # the one with the lowest ID.
 representative = "earliest"
 
-# As for `file_identifier`.
-[step.fit]
-min_files = 3
-length_tolerance_ms = 3000
-titles = 0.9
-artist = 0.8
-album = 0.8
-title = 0.8
-contained_title_over = 4
-without_note = 0.97
-names = 3
-various_over = 2
-various_files = 3
-
 # A release that has discs of about the lengths of the album's, by the same
 # rip logs and CUE sheets, for discs whose IDs are not known. Many albums have
-# discs of about one length, so the fit alone tells which it is, and the
-# edition never counts as owned. A match in an answer that may be incomplete
-# is only asked about, whatever `outcome` says.
+# discs of about one length, so the fit alone tells which it is. A match in an
+# answer that may be incomplete is only asked about, whatever `outcome` says.
 [[step]]
 kind = "toc"
 on = true
-outcome = "attach"
+# As for `disc_id`.
+min_files = 3
+outcome = "ask"
 # Whether to try it only when no step before it found a release to test. A tie
 # or an attached release ends the search in any case.
 only_without_candidate = true
 # As for `disc_id`.
 representative = "earliest"
-
-# As for `file_identifier`.
-[step.fit]
-min_files = 3
-length_tolerance_ms = 3000
-titles = 0.9
-artist = 0.8
-album = 0.8
-title = 0.8
-contained_title_over = 4
-without_note = 0.97
-names = 3
-various_over = 2
-various_files = 3

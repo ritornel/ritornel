@@ -19,7 +19,8 @@ use super::{Core, Stores, failed, fingerprint, lock, revision};
 use crate::Error;
 use crate::session::Session;
 
-/// How many jobs `jobs.list` returns, and how many failed items `jobs.get`.
+/// How many jobs `jobs.list` returns besides the last scan of each folder, and
+/// how many failed items `jobs.get`.
 const LISTED: u32 = 100;
 
 /// The longest a root's name may be, in characters.
@@ -221,6 +222,12 @@ impl Stores {
     /// `server.db`.
     pub(crate) fn server(&self) -> &ServerStore {
         &self.server
+    }
+
+    /// The same, to open another core on.
+    #[cfg(all(test, feature = "musicbrainz"))]
+    pub(crate) fn server_handle(&self) -> Arc<ServerStore> {
+        Arc::clone(&self.server)
     }
 }
 
@@ -624,7 +631,8 @@ impl Core {
         stores: &Stores,
         show_paths: bool,
     ) -> Result<JobsList, RpcError> {
-        let jobs = stores.server.jobs(LISTED).map_err(stored)?;
+        // A folder shows how its last scan went, whatever has run since.
+        let jobs = stores.server.jobs_keeping(LISTED, "scan").map_err(stored)?;
         Ok(JobsList {
             jobs: jobs.iter().map(|j| job_for(j, show_paths)).collect(),
         })

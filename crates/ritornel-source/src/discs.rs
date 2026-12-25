@@ -72,6 +72,12 @@ pub trait DiscSource: fmt::Debug + Send + Sync {
     /// whenever the same reply would read differently.
     fn reader_version(&self) -> u32;
 
+    /// The address of the service's page about a release, for a person to
+    /// open, if it has one.
+    fn page(&self, _release: &ExternalId) -> Option<String> {
+        None
+    }
+
     /// Asks which releases have the disc with this MusicBrainz disc ID, once
     /// the source's limits and the requests ahead of it allow. The answer is
     /// all of them or a failure, and never a part. There are none when the

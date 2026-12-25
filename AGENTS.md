@@ -38,7 +38,7 @@ Read the matching skill under `.agents/skills/` before starting work in its area
 
 ## Rules
 
-- **Leave real libraries alone.** Tests and experiments pass `--data-dir` with a temporary directory. The default data directory holds a person's library and listening history.
+- **Leave real libraries alone.** Tests and experiments pass `--data-dir` with a temporary directory. They pass `--no-lookups` too, or point the server at a loopback fake: a hub looks its albums up at MusicBrainz by default. The default data directory holds a person's library and listening history.
 - **Test data is invented.** Nothing from a real library or listening history is committed.
 - **Licences and advisories.** A dependency carries a licence that `deny.toml` lists and passes the RustSec advisory policies in `deny.advisories.toml` and `apps/desktop/deny.advisories.toml`; `mise run licenses` checks both. Only ignore an advisory when there is no safe upgrade and record the concrete reason beside it.
 

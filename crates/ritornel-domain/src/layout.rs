@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use unicode_normalization::UnicodeNormalization;
 
@@ -133,7 +134,7 @@ fn windows_1252(byte: u8) -> char {
 
 /// Where each track of a disc starts and where its audio ends, in sectors
 /// from the start of the first track's audio, without the lead-in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Toc {
     /// The sector each track starts at, in order.
     pub starts: Vec<u64>,

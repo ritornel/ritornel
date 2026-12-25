@@ -1,30 +1,32 @@
 //! `ritornel-server identify`: developer-only, and in no shipped build. Tries
 //! to identify every release of a library at MusicBrainz, and says what came
-//! of each, so that a test run can score identification before the server
-//! keeps what it finds or does it by itself.
+//! of each, so that a test run can score identification without a server that
+//! keeps what it finds.
 //!
 //! ```text
 //! ritornel-server identify --data-dir <dir>
 //! ```
 //!
-//! It takes the data directory's lock, as `serve` does, so it runs while no
-//! server does. It changes nothing in the library. What it writes beside it is
-//! the lock file, and the `-shm` index that SQLite needs to read a database
-//! left with a pending log. Each run asks MusicBrainz again, at the pace of
-//! work nobody waits for. What it sends is disc IDs, tables of contents and
-//! the release IDs that files are tagged with.
+//! It decides as the server's background job does (`identifying.rs`), by the
+//! policy in the directory's `config.toml`, whether or not online lookups are
+//! on there. It takes the data directory's lock, as `serve` does, so it runs
+//! while no server does. It changes nothing in the library. What it writes
+//! beside it is the lock file, and the `-shm` index that SQLite needs to read
+//! a database left with a pending log. Each run asks MusicBrainz again, at the
+//! pace of work nobody waits for. What it sends is disc IDs, tables of
+//! contents and the release IDs that files are tagged with.
 //!
 //! Each release with files gives one line of JSON:
 //!
 //! ```json
-//! {"release":"…","step":"disc_id","outcome":"attached","reason":null,
+//! {"release":"…","step":"disc_id","outcome":"suggested","reason":null,
 //!  "album":{"scheme":"musicbrainz:release-group","value":"…"},
-//!  "edition":{"scheme":"musicbrainz:release","value":"…"},"owned":false}
+//!  "edition":{"scheme":"musicbrainz:release","value":"…"}}
 //! ```
 //!
-//! `outcome` is `attached`, `asked` (a match that is left to the listener),
-//! `tie`, `nothing`, or `failed` when MusicBrainz gave no answer, and `reason`
-//! is why for the last two. A match is `asked` for the reason
+//! `outcome` is `attached`, `suggested` (a match that is left to the
+//! listener), `tie`, `nothing`, or `failed` when MusicBrainz gave no answer,
+//! and `reason` is why for the last two. A match is `suggested` for the reason
 //! `incomplete_answer` when another that may be as good was not looked at, and
 //! without a reason when the policy says to. Of `nothing`, `no_candidate` means
 //! that MusicBrainz was asked and named no release, and `no_evidence` that
@@ -33,16 +35,17 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Args;
 use ritornel_contract::ReleaseId;
-use ritornel_engine::identification::{
-    Decision, Failed, Identified, Identifier, Match, Policy, Releases, Services, identify,
-};
+use ritornel_engine::identification::{Failed, Identifier, Releases, StoredDecision};
 use ritornel_musicbrainz::MusicBrainz;
 use serde::Serialize;
 
+use crate::config::{self, Flags};
 use crate::data_dir::{self, HeldDir};
+use crate::identifying::Online;
 use crate::{Env, Error};
 
 /// The arguments of `ritornel-server identify`. The data directory has no
@@ -57,12 +60,11 @@ pub(crate) struct IdentifyArgs {
 #[derive(Debug, Serialize)]
 struct Line {
     release: ReleaseId,
-    step: Option<&'static str>,
+    step: Option<String>,
     outcome: &'static str,
     reason: Option<String>,
     album: Option<Identifier>,
     edition: Option<Identifier>,
-    owned: bool,
 }
 
 /// Identifies every release in the library on the data directory, and says
@@ -70,8 +72,14 @@ struct Line {
 pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     let held = HeldDir::take_existing(data_dir::resolve(Some(&args.data_dir), env)?)?;
     let releases = Releases::open(&held.dir().library_db()).map_err(Error::Library)?;
-    let policy = Policy::shipped().map_err(|error| other(&error))?;
+    let settings = config::load(held.dir().root(), &Flags::default(), env)?;
+    let policy = Arc::new(settings.identification.policy()?);
+    if !settings.lookups.musicbrainz {
+        return Err(other(&"MusicBrainz is off in config.toml"));
+    }
     let musicbrainz = MusicBrainz::new(test_url(env).as_deref()).map_err(|error| other(&error))?;
+    let musicbrainz = Arc::new(musicbrainz);
+    let online = Online::new(musicbrainz.clone(), musicbrainz, policy);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -80,30 +88,18 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
         let Some(evidence) = releases.evidence(release) else {
             continue;
         };
-        let services = Services {
-            releases: &[&musicbrainz],
-            discs: &musicbrainz,
+        let line = match runtime.block_on(online.identify(&evidence, &mut 0)) {
+            Ok(Ok(decision)) => Line::of(release.into(), decision),
+            Err(error) => return Err(Error::Library(error)),
+            Ok(Err(Failed { step, error })) => Line {
+                release: release.into(),
+                step: Some(step.to_owned()),
+                outcome: "failed",
+                reason: Some(error.to_string()),
+                album: None,
+                edition: None,
+            },
         };
-        let found = runtime.block_on(identify(&evidence, &policy, services));
-        let mut line = Line {
-            release: release.into(),
-            step: None,
-            outcome: "failed",
-            reason: None,
-            album: None,
-            edition: None,
-            owned: false,
-        };
-        match found {
-            Ok(Identified { step, decision }) => {
-                line.step = step;
-                line.say(decision);
-            }
-            Err(Failed { step, error }) => {
-                line.step = Some(step);
-                line.reason = Some(error.to_string());
-            }
-        }
         let text = serde_json::to_string(&line).map_err(|error| other(&error))?;
         writeln!(out, "{text}").map_err(Error::Output)?;
     }
@@ -111,34 +107,17 @@ pub(crate) fn run(args: &IdentifyArgs, env: Env<'_>, out: &mut dyn Write) -> Res
 }
 
 impl Line {
-    fn say(&mut self, decision: Decision) {
-        let found = match decision {
-            Decision::Attach(found) => {
-                self.outcome = "attached";
-                found
-            }
-            Decision::Ask(found) => {
-                self.outcome = "asked";
-                self.reason = (!found.complete).then(|| "incomplete_answer".to_owned());
-                found
-            }
-            Decision::Tie => {
-                self.outcome = "tie";
-                return;
-            }
-            Decision::Nothing(misfit) => {
-                self.outcome = "nothing";
-                self.reason = Some(misfit.name().to_owned());
-                return;
-            }
-        };
-        let Match {
+    fn of(release: ReleaseId, decision: StoredDecision) -> Self {
+        let ids = decision.matched.map(|of| (of.album, of.edition));
+        let (album, edition) = ids.unwrap_or_default();
+        Self {
+            release,
+            step: decision.step,
+            outcome: decision.outcome.as_str(),
+            reason: decision.reason,
             album,
             edition,
-            owned,
-            ..
-        } = found;
-        (self.album, self.edition, self.owned) = (album, Some(edition.id), owned);
+        }
     }
 }
 
@@ -168,7 +147,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::dispatch::corrections::tests::{DISC, REPLY, aiff, scanned, write_disc_as};
+    use crate::dispatch::corrections::tests::{
+        DISC, aiff, fitting_reply as reply, scanned, write_disc_as,
+    };
     use crate::testing::{Scratch, env};
 
     /// A data directory whose library is the invented disc and its log, as
@@ -182,19 +163,6 @@ mod tests {
         drop((core, session));
         let data = scratch.path().join("data");
         (scratch, data)
-    }
-
-    /// The recorded reply, its tracks titled as the files are.
-    fn reply() -> Value {
-        let mut reply: Value = serde_json::from_str(REPLY).unwrap();
-        for release in reply["releases"].as_array_mut().unwrap() {
-            for medium in release["media"].as_array_mut().unwrap() {
-                for track in medium["tracks"].as_array_mut().unwrap() {
-                    track["title"] = json!("A Song");
-                }
-            }
-        }
-        reply
     }
 
     /// Runs the command as the program does, against `fake`.
@@ -236,12 +204,11 @@ mod tests {
         assert_eq!(
             only(identified(&data, &fake)),
             json!({
-                "step": "disc_id", "outcome": "attached", "reason": null,
+                "step": "disc_id", "outcome": "suggested", "reason": null,
                 "album": {"scheme": "musicbrainz:release-group",
                           "value": "00000000-0000-4000-8000-0000000000b1"},
                 "edition": {"scheme": "musicbrainz:release",
                             "value": "00000000-0000-4000-8000-0000000000c1"},
-                "owned": true,
             })
         );
         assert_eq!(std::fs::read(data.join("library.db")).unwrap(), before);
@@ -262,13 +229,13 @@ mod tests {
         let lines = identified(&data, &fake);
         let mut said: Vec<_> = lines
             .iter()
-            .map(|line| (line["outcome"].to_string(), &line["reason"], &line["owned"]))
+            .map(|line| (line["outcome"].to_string(), &line["reason"]))
             .collect();
         said.sort_by(|a, b| a.0.cmp(&b.0));
-        let (album, no) = (json!("album"), json!(false));
-        let attached = ("\"attached\"".to_owned(), &Value::Null, &no);
-        let nothing = ("\"nothing\"".to_owned(), &album, &no);
-        assert_eq!(said, [attached, nothing.clone(), nothing]);
+        let album = json!("album");
+        let suggested = ("\"suggested\"".to_owned(), &Value::Null);
+        let nothing = ("\"nothing\"".to_owned(), &album);
+        assert_eq!(said, [nothing.clone(), nothing, suggested]);
         let releases: std::collections::HashSet<_> = lines
             .iter()
             .map(|line| line["release"].to_string())
@@ -282,7 +249,7 @@ mod tests {
         let fake = FakeMusicBrainz::start();
         let said = |step: &str, outcome: &str, reason: Value| {
             json!({"step": step, "outcome": outcome, "reason": reason, "album": null,
-                   "edition": null, "owned": false})
+                   "edition": null})
         };
         let none = json!({"release-count": 0, "release-offset": 0, "releases": []});
         fake.reply("-", 200, &none.to_string());
@@ -349,17 +316,16 @@ mod tests {
         let line = only(identified(&data, &fake));
         assert_eq!(
             (&line["step"], &line["outcome"]),
-            (&json!("toc"), &json!("attached"))
+            (&json!("toc"), &json!("suggested"))
         );
         assert_eq!(
             line["edition"]["value"],
             "00000000-0000-4000-8000-0000000000c1"
         );
-        assert_eq!(line["owned"], false);
     }
 
     #[test]
-    fn match_in_an_answer_that_was_cut_off_is_asked_about() {
+    fn match_in_an_answer_that_was_cut_off_says_so() {
         let (_scratch, data) = library(&["Tin Weather"]);
         let fake = FakeMusicBrainz::start();
         let one = &reply()["releases"][0];
@@ -374,7 +340,7 @@ mod tests {
         let line = only(identified(&data, &fake));
         assert_eq!(
             (&line["step"], &line["outcome"]),
-            (&json!("toc"), &json!("asked"))
+            (&json!("toc"), &json!("suggested"))
         );
         assert_eq!(line["reason"], "incomplete_answer");
         assert_eq!(
@@ -430,10 +396,7 @@ mod tests {
             help.contains("ritornel-server identify --data-dir <dir>"),
             "{help}"
         );
-        assert!(
-            help.contains("before a server stores what it finds"),
-            "{help}"
-        );
+        assert!(help.contains("It keeps nothing"), "{help}");
         // And what it writes.
         for written in ["lock file", "-shm"] {
             assert!(help.contains(written), "{written}: {help}");

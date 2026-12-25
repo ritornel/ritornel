@@ -202,7 +202,7 @@ fn delivery_pairing_migration_backfills_conservatively_and_enforces_constraints(
 
     // Run v1 -> v2 migration.
     assert_eq!(
-        migrate::run(&mut conn, LIBRARY, &SystemClock)?,
+        migrate::run(&mut conn, &LIBRARY[..2], &SystemClock)?,
         Migrated {
             applied: 1,
             version: 2,
@@ -210,7 +210,7 @@ fn delivery_pairing_migration_backfills_conservatively_and_enforces_constraints(
     );
     // Re-running is a no-op.
     assert_eq!(
-        migrate::run(&mut conn, LIBRARY, &SystemClock)?,
+        migrate::run(&mut conn, &LIBRARY[..2], &SystemClock)?,
         Migrated {
             applied: 0,
             version: 2,

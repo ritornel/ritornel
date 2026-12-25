@@ -223,7 +223,10 @@ pub(crate) fn render(detail: &JobDetail) -> String {
         text.push_str(&crate::lastfm::render_summary(summary));
     }
     if !detail.failed_items.is_empty() {
-        text.push_str("\nCould not be read:\n");
+        text.push_str(match job.kind.as_str() {
+            "identify" => "\nCould not be looked up:\n",
+            _ => "\nCould not be read:\n",
+        });
         for item in &detail.failed_items {
             text.push_str(&format!(
                 "  {}  {}\n",
@@ -581,6 +584,24 @@ pub(crate) mod tests {
             }),
             sync: None,
         }
+    }
+
+    #[test]
+    fn releases_that_were_not_looked_up_are_not_called_unreadable() {
+        let detail = JobDetail {
+            transcodes: Vec::new(),
+            job: Job {
+                kind: "identify".to_owned(),
+                scan: None,
+                ..job()
+            },
+            failed_items: vec![JobItem {
+                item: "release_1".to_owned(),
+                detail: "Tin Weather: no reply (disc_id)".to_owned(),
+            }],
+        };
+        let end = "\nCould not be looked up:\n  release_1  Tin Weather: no reply (disc_id)\n";
+        assert!(render(&detail).ends_with(end), "{}", render(&detail));
     }
 
     #[test]

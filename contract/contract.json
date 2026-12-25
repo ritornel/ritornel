@@ -9003,7 +9003,7 @@
           "description": "The result of `jobs.list`.",
           "properties": {
             "jobs": {
-              "description": "The newest jobs, newest first.",
+              "description": "The newest 100 jobs, and the last scan of each folder where that is older, of the 100 folders scanned last. All newest first.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/Job"
               },

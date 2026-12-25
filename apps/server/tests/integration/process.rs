@@ -28,6 +28,7 @@ fn scratch() -> Scratch {
 fn serve(data_dir: &Path, extra: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
     command.env("RITORNEL_NO_VOLUMES", "1");
+    command.env("RITORNEL_NO_LOOKUPS", "1");
     command
         .arg("serve")
         .arg("--data-dir")
@@ -187,6 +188,7 @@ impl Drop for Server {
 fn without_listen_flag(data_dir: &Path, variables: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
     command.env("RITORNEL_NO_VOLUMES", "1");
+    command.env("RITORNEL_NO_LOOKUPS", "1");
     command
         .arg("serve")
         .arg("--data-dir")
@@ -620,6 +622,7 @@ fn the_data_directory_can_come_from_the_environment() {
     let data_dir = scratch.data_dir();
     let mut command = Command::new(env!("CARGO_BIN_EXE_ritornel-server"));
     command.env("RITORNEL_NO_VOLUMES", "1");
+    command.env("RITORNEL_NO_LOOKUPS", "1");
     command
         .arg("serve")
         .env("RITORNEL_DATA_DIR", &data_dir)
@@ -653,6 +656,18 @@ fn a_start_that_fails_exits_with_1_and_leaves_the_directory_free() {
             .stderr
             .starts_with("ritornel-server: config.toml: unknown field `cache_dir`"),
         "{refused:?}"
+    );
+    assert!(!data_dir.join("server.json").exists());
+
+    // A policy that cannot be used.
+    let policy = "[identification.policy.disc_id]\noutcome = \"take\"\n";
+    std::fs::write(data_dir.join("config.toml"), policy).unwrap();
+    let refused = run(serve(&data_dir, &[]));
+    assert_eq!(refused.code, Some(1), "{refused:?}");
+    assert_eq!(
+        refused.stderr,
+        "ritornel-server: identification.policy in config.toml: unknown variant `take`, expected \
+         `attach` or `ask`\n"
     );
     assert!(!data_dir.join("server.json").exists());
 

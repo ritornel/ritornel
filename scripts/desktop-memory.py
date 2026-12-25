@@ -548,6 +548,7 @@ def main() -> int:
                 "--log-level",
                 "warn",
                 "--no-media-session",
+                "--no-lookups",
             ],
             stdin=subprocess.PIPE,
             stdout=server_log,

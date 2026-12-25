@@ -17,11 +17,13 @@ use ritornel_contract::{
     PreviewShown, ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
     SetLibrarySettingsParams, Setting, UndoParams,
 };
+use ritornel_engine::identification::Policy;
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
 use ritornel_source::{Catalogue, Priority};
 
 use super::playback::refused;
 use super::{Core, Stores, command_write, fingerprint, lock, revision};
+use crate::identifying::Online;
 use crate::session::Session;
 
 /// The library's settings, from whether a call let it be asked about.
@@ -38,12 +40,20 @@ fn settings(lookups: Option<bool>) -> LibrarySettings {
     }
 }
 
-/// The catalogue this build asks: MusicBrainz, when it is built in.
-/// `test_url` sends every request to a loopback address, for the tests.
+/// The catalogue this build asks, and what it identifies albums by:
+/// MusicBrainz, when it is built in, for both. They are one, so that its
+/// limits hold for all that is asked of it. `test_url` sends every request to
+/// a loopback address, for the tests.
 #[cfg(feature = "musicbrainz")]
-pub(crate) fn catalogue(test_url: Option<&str>) -> Option<Arc<dyn Catalogue>> {
-    match ritornel_musicbrainz::MusicBrainz::new(test_url) {
-        Ok(musicbrainz) => Some(Arc::new(musicbrainz)),
+pub(crate) fn catalogue(
+    test_url: Option<&str>,
+    policy: Arc<Policy>,
+) -> Option<(Arc<dyn Catalogue>, Online)> {
+    match ritornel_musicbrainz::MusicBrainz::new(test_url).map(Arc::new) {
+        Ok(musicbrainz) => {
+            let online = Online::new(musicbrainz.clone(), musicbrainz.clone(), policy);
+            Some((musicbrainz, online))
+        }
         Err(error) => {
             tracing::warn!(%error, "MusicBrainz cannot be asked");
             None
@@ -53,8 +63,18 @@ pub(crate) fn catalogue(test_url: Option<&str>) -> Option<Arc<dyn Catalogue>> {
 
 /// The catalogue this build asks: none, in a build without MusicBrainz.
 #[cfg(not(feature = "musicbrainz"))]
-pub(crate) fn catalogue(_: Option<&str>) -> Option<Arc<dyn Catalogue>> {
+pub(crate) fn catalogue(_: Option<&str>, _: Arc<Policy>) -> Option<(Arc<dyn Catalogue>, Online)> {
     None
+}
+
+/// What needs MusicBrainz is refused so while the settings turn it off.
+fn musicbrainz_off() -> RpcError {
+    RpcError::new(
+        ErrorCode::Unavailable,
+        "MusicBrainz is off for this server: `musicbrainz` under `[lookups]` in its config.toml \
+         turns it on again",
+    )
+    .with_reason(ErrorReason::LookupsOff)
 }
 
 /// An answer's result, as it is stored and answered with.
@@ -543,6 +563,9 @@ impl Core {
                 "name one album: a release or a folder",
             ));
         }
+        if self.services.musicbrainz_off {
+            return Err(musicbrainz_off());
+        }
         let Some(catalogue) = self.services.catalogue.clone() else {
             return Err(RpcError::not_built("MusicBrainz"));
         };
@@ -684,6 +707,8 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
+    #[cfg(feature = "musicbrainz")]
+    use ritornel_engine::identification::Policy;
     use ritornel_engine::{OsEntropy, ScanSettings, ServerStore, SystemClock, run_scan};
     use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
     use serde_json::{Value, json};
@@ -698,6 +723,20 @@ pub(crate) mod tests {
     pub(crate) const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
     pub(crate) const REPLY: &str =
         include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
+
+    /// That reply, its tracks titled as [`write_disc_as`] titles the files.
+    #[cfg(feature = "musicbrainz")]
+    pub(crate) fn fitting_reply() -> Value {
+        let mut reply: Value = serde_json::from_str(REPLY).unwrap();
+        for release in reply["releases"].as_array_mut().unwrap() {
+            for medium in release["media"].as_array_mut().unwrap() {
+                for track in medium["tracks"].as_array_mut().unwrap() {
+                    track["title"] = json!("A Song");
+                }
+            }
+        }
+        reply
+    }
 
     /// What the catalogues of these tests say they are.
     const RECORDED: Description = Description {
@@ -913,10 +952,30 @@ pub(crate) mod tests {
         scanned(scratch, catalogue, clock)
     }
 
+    /// What the server asks at MusicBrainz, sent to `url` instead.
+    #[cfg(feature = "musicbrainz")]
+    fn musicbrainz(url: &str) -> Option<Arc<dyn Catalogue>> {
+        super::catalogue(Some(url), Arc::new(Policy::shipped().unwrap()))
+            .map(|(catalogue, _)| catalogue)
+    }
+
     /// A hub whose library is the folder `music` in `scratch`, scanned.
     pub(crate) fn scanned(
         scratch: Scratch,
         catalogue: Option<Arc<dyn Catalogue>>,
+        clock: Arc<dyn ritornel_engine::Clock>,
+    ) -> (Arc<Core>, Scratch, Arc<Session>) {
+        let services = CoreServices {
+            catalogue,
+            ..Default::default()
+        };
+        scanned_with(scratch, services, clock)
+    }
+
+    /// The same, with these services.
+    pub(crate) fn scanned_with(
+        scratch: Scratch,
+        services: CoreServices,
         clock: Arc<dyn ritornel_engine::Clock>,
     ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
@@ -930,10 +989,7 @@ pub(crate) mod tests {
             verifier,
             clock,
             Arc::new(OsEntropy),
-            CoreServices {
-                catalogue,
-                ..Default::default()
-            },
+            services,
         )
         .unwrap();
         let session = core.open_session(SessionGrant::OWNER).unwrap();
@@ -1090,6 +1146,24 @@ pub(crate) mod tests {
         assert_eq!(
             (refused.0, refused.1["reason"].clone()),
             (ErrorCode::Unsupported, json!("not_built"))
+        );
+    }
+
+    /// Whatever the library's own switch says: the settings go before it.
+    #[tokio::test]
+    async fn a_server_whose_settings_turn_musicbrainz_off_says_so() {
+        let scratch = Scratch::new();
+        write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
+        let services = CoreServices {
+            musicbrainz_off: true,
+            ..Default::default()
+        };
+        let (core, _scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
+        switch(&core, &session, 2, true);
+        let refused = lookup(&core, &session, 1, false).await.unwrap_err();
+        assert_eq!(
+            (refused.0, refused.1["reason"].clone()),
+            (ErrorCode::Unavailable, json!("lookups_off"))
         );
     }
 
@@ -1323,10 +1397,8 @@ pub(crate) mod tests {
 
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 200, REPLY);
-        let (core, _scratch, session) = hub_with_clock(
-            super::catalogue(Some(&fake.base_url())),
-            Arc::new(SystemClock),
-        );
+        let (core, _scratch, session) =
+            hub_with_clock(musicbrainz(&fake.base_url()), Arc::new(SystemClock));
         switch(&core, &session, 2, true);
         let done = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(done["discs"][0]["albums"][0]["title"], "Tin Weather");
@@ -1343,10 +1415,8 @@ pub(crate) mod tests {
 
         let fake = FakeMusicBrainz::start();
         fake.reply(DISC, 200, REPLY);
-        let (core, _scratch, session) = hub_with_clock(
-            super::catalogue(Some(&fake.base_url())),
-            Arc::new(SystemClock),
-        );
+        let (core, _scratch, session) =
+            hub_with_clock(musicbrainz(&fake.base_url()), Arc::new(SystemClock));
         switch(&core, &session, 2, true);
         let kept = lookup(&core, &session, 3, false).await.unwrap();
         assert_eq!(kept["discs"][0]["outcome"], "replied");
@@ -1423,7 +1493,7 @@ pub(crate) mod tests {
     impl PausedHub {
         fn start() -> Self {
             let fake = ritornel_musicbrainz::fake::FakeMusicBrainz::start();
-            let catalogue = super::catalogue(Some(&fake.base_url())).unwrap();
+            let catalogue = musicbrainz(&fake.base_url()).unwrap();
             let (core, scratch, session) =
                 hub_with_clock(Some(Arc::clone(&catalogue)), Arc::new(SystemClock));
             switch(&core, &session, 2, true);

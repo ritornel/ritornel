@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use ritornel_source::{
     BoxFuture, Contributor, Credit, CreditDescription, CreditSource, Description, Details, Error,
-    Evidence, ExternalId, Pressing, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope,
-    Track, TrackKind, class,
+    Evidence, ExternalId, Pressing, Priority, Qualifier, ReleaseCredits, Role, Scope, Track,
+    TrackKind, class,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -31,14 +31,6 @@ const DISCOGS_MASTER: &str = "discogs:master";
 
 const CREDITS: CreditDescription = CreditDescription {
     evidence: Evidence::Recordings,
-    resolves: &[Resolves {
-        scheme: RELEASE,
-        tag_keys: &[
-            "MUSICBRAINZ_ALBUMID",
-            "TXXX:MusicBrainz Album Id",
-            "com.apple.iTunes:MusicBrainz Album Id",
-        ],
-    }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
     reader_version: 6,
@@ -519,6 +511,10 @@ impl CreditSource for MusicBrainz {
         release.scheme == RELEASE && is_mbid(&release.value)
     }
 
+    fn page(&self, release: &ExternalId) -> Option<String> {
+        page(release)
+    }
+
     fn release_credits<'a>(
         &'a self,
         release: &'a ExternalId,
@@ -530,6 +526,12 @@ impl CreditSource for MusicBrainz {
     fn stop(&self) {
         self.client.stop();
     }
+}
+
+/// The page about a release at MusicBrainz itself, whichever server is asked.
+pub(crate) fn page(release: &ExternalId) -> Option<String> {
+    let is_release = release.scheme == RELEASE;
+    is_release.then(|| format!("https://musicbrainz.org/release/{}", release.value))
 }
 
 impl MusicBrainz {
@@ -1238,21 +1240,16 @@ mod tests {
             (key, pace, concurrency),
             ("musicbrainz", Duration::from_millis(1_100), 1)
         );
-        let CreditDescription {
-            evidence, resolves, ..
-        } = *source.credit_description();
+        let CreditDescription { evidence, .. } = *source.credit_description();
         assert_eq!(evidence, Evidence::Recordings);
-        let [release] = resolves else {
-            panic!("not one scheme: {resolves:?}");
-        };
-        assert_eq!(release.scheme, "musicbrainz:release");
-        // As taggers write it in Vorbis comments, ID3v2 and MP4.
-        let keys = [
-            "MUSICBRAINZ_ALBUMID",
-            "TXXX:MusicBrainz Album Id",
-            "com.apple.iTunes:MusicBrainz Album Id",
-        ];
-        assert_eq!(release.tag_keys, keys);
+        let release = ExternalId::new(RELEASE, mbid(1));
+        assert!(source.takes(&release));
+        assert_eq!(
+            source.page(&release),
+            Some(format!("https://musicbrainz.org/release/{}", mbid(1)))
+        );
+        let album = ExternalId::new("musicbrainz:release-group", mbid(1));
+        assert!(!source.takes(&album) && source.page(&album).is_none());
     }
 
     async fn ask(

@@ -41,6 +41,7 @@ pub(crate) mod external;
 mod hub_catalog;
 #[cfg(all(feature = "invent", feature = "musicbrainz"))]
 mod identify;
+mod identifying;
 mod imports;
 #[cfg(feature = "invent")]
 mod invent;
@@ -79,7 +80,7 @@ pub use bounds::{
     TICKET_LIFE,
 };
 pub use cli::run;
-pub use config::{ConfigError, Listen, Origin, Origins, TranscodeConfig};
+pub use config::{ConfigError, Identification, Listen, Lookups, Origin, Origins, TranscodeConfig};
 pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]
 pub use devices::SystemMtp;

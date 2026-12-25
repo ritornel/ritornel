@@ -6,8 +6,8 @@
 //! container needs no file at all. The settings so far are the log level,
 //! the listen address, where backups go, which a migration needs before it
 //! opens a database, the server's name, which a machine nobody sits at can
-//! be given no other way, the size of a satellite's cache of masters, and
-//! the player's volume curve.
+//! be given no other way, the size of a satellite's cache of masters, the
+//! player's volume curve, and how a hub identifies its albums online.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use ritornel_contract::MAX_CLIENT_TEXT;
+use ritornel_engine::identification::{Policy, PolicyError};
 use ritornel_playback::VolumeCurve;
 use serde::Deserialize;
 use tracing::Level;
@@ -50,6 +51,7 @@ pub(crate) const NO_MEDIA_SESSION_VAR: &str = "RITORNEL_NO_MEDIA_SESSION";
 
 /// The environment variable that disables automatic folder scans for a run.
 const NO_WATCH_VAR: &str = "RITORNEL_NO_WATCH";
+const NO_LOOKUPS_VAR: &str = "RITORNEL_NO_LOOKUPS";
 
 /// The port a server listens on when nobody has said and it is free.
 pub(crate) const DEFAULT_PORT: u16 = 4747;
@@ -234,8 +236,43 @@ impl Default for TranscodeConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranscodeConfig;
 
+/// What a hub may ask online services: `[lookups]` in `config.toml`, and
+/// nowhere else but for `--no-lookups`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lookups {
+    /// Whether it looks anything up by itself.
+    pub enabled: bool,
+    /// Whether MusicBrainz is asked at all, also for a listener.
+    pub musicbrainz: bool,
+}
+
+/// A run that read no settings looks nothing up by itself.
+impl Default for Lookups {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            musicbrainz: true,
+        }
+    }
+}
+
+/// How a hub finds out which albums its releases are: `[identification]` in
+/// `config.toml`, and nowhere else.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Identification {
+    /// What the file changes of the shipped policy.
+    pub policy: toml::Table,
+}
+
+impl Identification {
+    /// The policy in force.
+    pub(crate) fn policy(&self) -> Result<Policy, ConfigError> {
+        Policy::effective(&self.policy).map_err(ConfigError::Policy)
+    }
+}
+
 /// The settings a run uses, each already resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
     pub(crate) external_players: Vec<url::Url>,
     pub(crate) transcode: TranscodeConfig,
@@ -262,6 +299,8 @@ pub(crate) struct Settings {
     /// media transport controls on Windows.
     pub(crate) no_media_session: bool,
     pub(crate) no_watch: bool,
+    pub(crate) lookups: Lookups,
+    pub(crate) identification: Identification,
     /// Where each was given.
     pub(crate) origins: Origins,
 }
@@ -300,6 +339,7 @@ pub(crate) struct Flags {
     pub(crate) no_volumes: bool,
     pub(crate) no_media_session: bool,
     pub(crate) no_watch: bool,
+    pub(crate) no_lookups: bool,
 }
 
 /// `config.toml`. A key it does not know is refused, so a misspelt setting
@@ -321,6 +361,27 @@ struct File {
     name: Option<String>,
     cache_budget: Option<String>,
     volume_curve: Option<String>,
+    #[serde(default)]
+    lookups: LookupsFile,
+    #[serde(default)]
+    identification: IdentificationFile,
+}
+
+/// Each is on unless it says otherwise.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LookupsFile {
+    enabled: Option<bool>,
+    musicbrainz: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentificationFile {
+    /// What differs from the shipped policy: a table for the limits of the fit
+    /// test, and one for each step by its kind.
+    #[serde(default)]
+    policy: toml::Table,
 }
 
 #[derive(Debug, Deserialize)]
@@ -420,6 +481,8 @@ pub enum ConfigError {
     CacheBudget(Origin),
     /// The volume curve is not `cubic` or `log`.
     VolumeCurve(Origin),
+    /// The identification policy cannot be used.
+    Policy(PolicyError),
     /// A switch's environment variable, named here, is not `1`, `true`,
     /// `0` or `false`.
     Switch(&'static str),
@@ -472,6 +535,9 @@ impl fmt::Display for ConfigError {
                 "{} must be cubic or log",
                 origin.place("--volume-curve", VOLUME_CURVE_VAR, "volume_curve")
             ),
+            Self::Policy(error) => {
+                write!(f, "identification.policy in config.toml: {error}")
+            }
             Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
             Self::Renamed(old, new) => write!(f, "{old} is no longer read: set {new} instead"),
         }
@@ -482,6 +548,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::File(error) => Some(error),
+            Self::Policy(error) => Some(error),
             Self::ExternalPlayer
             | Self::Transcode(_)
             | Self::LogLevel(_)
@@ -637,6 +704,16 @@ fn resolve(
         env(NO_MEDIA_SESSION_VAR),
         NO_MEDIA_SESSION_VAR,
     )?;
+    let no_lookups = switch(flags.no_lookups, env(NO_LOOKUPS_VAR), NO_LOOKUPS_VAR)?;
+    let lookups = Lookups {
+        enabled: file.lookups.enabled.unwrap_or(true) && !no_lookups,
+        musicbrainz: file.lookups.musicbrainz.unwrap_or(true),
+    };
+    let identification = Identification {
+        policy: file.identification.policy,
+    };
+    // One that cannot be used is refused before anything is opened.
+    identification.policy()?;
     Ok(Settings {
         external_players: file
             .external_players
@@ -653,6 +730,8 @@ fn resolve(
         no_volumes,
         no_media_session,
         no_watch: switch(flags.no_watch, env(NO_WATCH_VAR), NO_WATCH_VAR)?,
+        lookups,
+        identification,
         origins,
     })
 }
@@ -1384,6 +1463,11 @@ mod tests {
                 no_volumes: false,
                 no_media_session: false,
                 no_watch: false,
+                lookups: Lookups {
+                    enabled: true,
+                    musicbrainz: true,
+                },
+                identification: Identification::default(),
                 origins: Origins::default(),
             }
         );
@@ -1396,6 +1480,92 @@ mod tests {
                 .log_level,
             Level::DEBUG
         );
+    }
+
+    /// The file decides where neither the flag nor its variable says so.
+    #[test]
+    fn run_without_lookups_wins_over_the_file() {
+        let on = |flag: bool, variables: &[(&str, &str)], file: &str| {
+            let flags = Flags {
+                no_lookups: flag,
+                ..Flags::default()
+            };
+            let resolved = resolve(Path::new(ROOT), &flags, &env(variables), Some(file));
+            resolved.unwrap().lookups.enabled
+        };
+        for (file, by_file) in [
+            ("", true),
+            ("[lookups]\nenabled = true", true),
+            ("[lookups]\nenabled = false", false),
+        ] {
+            assert!(!on(true, &[], file), "{file}");
+            assert!(!on(false, &[(NO_LOOKUPS_VAR, "1")], file), "{file}");
+            assert_eq!(on(false, &[(NO_LOOKUPS_VAR, "0")], file), by_file);
+            assert_eq!(on(false, &[], file), by_file, "{file}");
+        }
+    }
+
+    #[test]
+    fn identification_is_read_from_the_file() {
+        let read = |file: &str| {
+            let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
+            resolved.map(|settings| settings.identification)
+        };
+        let shipped = Policy::shipped().unwrap();
+        for file in ["", "[identification]"] {
+            assert_eq!(read(file).unwrap().policy().unwrap(), shipped);
+        }
+        let changed = "[identification.policy]\ndisc_id.outcome = \"attach\"";
+        let changed = read(changed).unwrap().policy().unwrap();
+        let expected = "disc_id.outcome = \"attach\"".parse().unwrap();
+        assert_eq!(changed, Policy::effective(&expected).unwrap());
+        assert_ne!(changed, shipped);
+
+        let refused = |file: &str| read(file).unwrap_err().to_string();
+        assert_eq!(
+            refused("[identification.policy.disc_id]\noutcome = \"take\""),
+            "identification.policy in config.toml: unknown variant `take`, expected `attach` or \
+             `ask`"
+        );
+        assert_eq!(
+            refused("[identification.policy.name_search]"),
+            "identification.policy in config.toml: there is no step `name_search` to change"
+        );
+        assert!(refused("[identification]\nlookups = true").contains("unknown field `lookups`"));
+    }
+
+    /// The order the steps are tried in is a setting as any other.
+    #[test]
+    fn steps_are_tried_in_the_order_that_the_file_gives() {
+        let file = "[identification.policy]\norder = [\"toc\", \"disc_id\", \"file_identifier\"]";
+        let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
+        let policy = resolved.unwrap().identification.policy().unwrap();
+        let names: Vec<_> = policy.steps().map(|step| step.name()).collect();
+        assert_eq!(names, ["toc", "disc_id", "file_identifier"]);
+    }
+
+    #[test]
+    fn each_lookup_is_on_unless_the_file_says_otherwise() {
+        let read = |file: &str| {
+            let file = format!("[lookups]\n{file}");
+            let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(&file));
+            resolved.map(|settings| settings.lookups)
+        };
+        for (file, enabled, musicbrainz) in [
+            ("", true, true),
+            ("enabled = true\nmusicbrainz = true", true, true),
+            ("enabled = false", false, true),
+            ("musicbrainz = false", true, false),
+        ] {
+            let expected = Lookups {
+                enabled,
+                musicbrainz,
+            };
+            assert_eq!(read(file).unwrap(), expected, "{file}");
+        }
+        let refused = |file: &str| read(file).unwrap_err().to_string();
+        assert!(refused("enable = false").contains("unknown field `enable`"));
+        assert!(refused("musicbrainz = \"no\"").contains("expected a boolean"));
     }
 
     #[test]
@@ -1628,12 +1798,13 @@ mod tests {
                         settings.no_volumes,
                         settings.no_media_session,
                         settings.no_watch,
+                        !settings.lookups.enabled,
                     )
                 })
                 .map_err(|error| error.to_string())
         };
         let none = Flags::default();
-        assert_eq!(resolved(&none, &[]), Ok((false, false, false)));
+        assert_eq!(resolved(&none, &[]), Ok((false, false, false, false)));
         for (value, on) in [
             ("1", true),
             ("TRUE", true),
@@ -1647,10 +1818,11 @@ mod tests {
                     &[
                         (NO_VOLUMES_VAR, value),
                         (NO_MEDIA_SESSION_VAR, value),
-                        (NO_WATCH_VAR, value)
+                        (NO_WATCH_VAR, value),
+                        (NO_LOOKUPS_VAR, value)
                     ]
                 ),
-                Ok((on, on, on)),
+                Ok((on, on, on, on)),
                 "{value:?}"
             );
         }
@@ -1658,13 +1830,14 @@ mod tests {
             no_volumes: true,
             no_media_session: true,
             no_watch: true,
+            no_lookups: true,
             ..Flags::default()
         };
-        assert_eq!(resolved(&flags, &[]), Ok((true, true, true)));
+        assert_eq!(resolved(&flags, &[]), Ok((true, true, true, true)));
         // A flag wins, so a variable it overrides is not read.
         assert_eq!(
             resolved(&flags, &[(NO_VOLUMES_VAR, "yes")]),
-            Ok((true, true, true))
+            Ok((true, true, true, true))
         );
         assert_eq!(
             resolved(&none, &[(NO_VOLUMES_VAR, "yes")]),

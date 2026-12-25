@@ -59,6 +59,11 @@ pub const LIBRARY: &[Migration] = &[
         name: "0002_delivery_pairing",
         sql: include_str!("../migrations/library/0002_delivery_pairing.sql"),
     },
+    Migration {
+        version: 3,
+        name: "0003_release_identification",
+        sql: include_str!("../migrations/library/0003_release_identification.sql"),
+    },
 ];
 
 /// What a run did.

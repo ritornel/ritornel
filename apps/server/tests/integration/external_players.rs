@@ -812,6 +812,7 @@ impl Process {
     fn start(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
             .env("RITORNEL_NO_VOLUMES", "1")
+            .env("RITORNEL_NO_LOOKUPS", "1")
             .arg("serve")
             .arg("--data-dir")
             .arg(data_dir)

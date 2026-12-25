@@ -258,6 +258,12 @@ layer = "decision"
 backup = true
 replica = false
 
+[library.release_identification]
+role = "durable_mutable"
+layer = "decision"
+backup = true
+replica = false
+
 [library.source_item_facts]
 role = "derived_catalog"
 layer = "rebuildable"

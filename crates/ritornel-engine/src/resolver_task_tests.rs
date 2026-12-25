@@ -1915,7 +1915,7 @@ fn stale_derived_schema_catches_up_rating_without_files() {
     store.close().unwrap();
 }
 
-fn wipe_all_derived_tables(db_path: &std::path::Path) {
+pub(crate) fn wipe_all_derived_tables(db_path: &std::path::Path) {
     let conn = rusqlite::Connection::open(db_path).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF;

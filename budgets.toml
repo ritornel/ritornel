@@ -79,7 +79,20 @@
 # Looking an album up by its discs' tables of contents adds 209: 32 in the
 # domain, 71 in the engine, 4 in the catalogue, 15 in the plugin boundary, 84
 # for MusicBrainz and 3 in the server.
-max_shipped_loc = 233168
+# Identifying albums in the background and storing what is decided adds 975:
+# the job, the settings and one place to decide in the server (565), the
+# decisions and the read of the library in the catalogue (261), the check of the
+# decisions in the engine (126), 15 in the domain, 5 in the store and 3 in
+# ritornelctl.
+# A match that may be an album without a release, with what a person tells
+# pressings apart by, and that stands through a new tag, adds 18 beyond what
+# one set of limits and no owned edition take away.
+# A section of their own for the switches, a job for new work alone, the last
+# scan of each folder in the list of jobs, and the order of the steps as a
+# setting add 195: 145 in the server, 30 in the domain, 17 in the store and 3
+# in the engine.
+# A stored form of its own for a match adds 101 in the catalogue.
+max_shipped_loc = 234458
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -119,7 +132,9 @@ max_desktop_deps = 558
 [schema]
 # Exact v0.2 counts: 60 library base tables (+ 1 FTS5), 0 views, 14 server
 # tables, and 16 replica tables (+ 1 FTS5).
-max_library_tables = 60
+# `release_identification`, the decisions about which album each release is,
+# adds one library table.
+max_library_tables = 61
 max_library_virtual_tables = 1
 max_library_views = 0
 max_server_tables = 14
@@ -182,7 +197,8 @@ shipped = false
 baseline_loc = 8152
 shipped = true
 # Commands for the contract-20 History reads.
-max_loc = 8789
+# Naming the releases that a job could not look up adds 3.
+max_loc = 8792
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -235,7 +251,12 @@ shipped = true
 # The merge of album credits adds 723 lines (11584 -> 12307).
 # Identifying an album by its discs adds 223 (12307 -> 12530).
 # The step for tables of contents adds 32.
-max_loc = 12562
+# The limits and the schemes of any step, and hashing what an album is
+# identified by, add 15.
+# What a person tells pressings apart by, and an album without a release, add
+# 10 beyond what one set of limits takes away. The order of the steps, and the
+# fewest files that each needs, add 30.
+max_loc = 12617
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -277,7 +298,7 @@ shipped = true
 # Which releases have a disc, read from the disc lookup's reply, and
 # which identifiers it takes add 155 (642 -> 797).
 # The lookup by a table of contents, with its pages, adds 84.
-max_loc = 894
+max_loc = 896
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -288,7 +309,7 @@ shipped = true
 # Keeping a release's pictures, labels, genres and styles adds 60.
 # An artist's own name and the artists that stand for nobody in particular
 # add 10. How long Discogs is left alone adds 6. Which identifiers it takes adds 3.
-max_loc = 871
+max_loc = 863
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0

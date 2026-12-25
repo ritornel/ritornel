@@ -32,8 +32,8 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 
 - **`HistorySource`** (`sync<'a>(&'a self, sink: &'a mut dyn Sink, full: bool) -> BoxFuture<'a, Result<Synced, Error>>`) — Reads plays and loved tracks from an external source and delivers them in batches to the core.
 - **`Catalogue`** (`description() -> &'static Description`, `disc(disc_id) -> Question`, `ask<'a>(&'a self, question: &'a Question, priority: Priority) -> BoxFuture<'a, Result<Reply, Error>>`) — Its `Description` gives the stable key its replies are stored under, its display name, and the pace and concurrency it keeps to. `ask` asks a catalogue one question and returns its `Reply`: the HTTP status (200, or 404 for a thing it does not know) and the JSON body (verbatim for a single-page reply, or with paged `releases` merged). `Priority` says whether a listener waits for the answer (`Interactive`) or nobody does (`Background`), and the catalogue sends the first kind first. It only fetches: the core keeps the reply and reads it itself (see [`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
-- **`CreditSource`** (`description() -> &'static Description`, `credit_description() -> &'static CreditDescription`, `takes(&self, release: &ExternalId) -> bool`, `release_credits<'a>(&'a self, release: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>`) — Says who made one release. It stands apart from `Catalogue`, and a plugin implements either or both. See "Credits" below.
-- **`DiscSource`** (`description() -> &'static Description`, `reader_version() -> u32`, `disc_releases<'a>(&'a self, disc_id: &'a str, priority: Priority) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>`, `close_releases<'a>(&'a self, toc: &'a Toc, priority: Priority) -> BoxFuture<'a, Result<CloseReleases, Error>>`) — Says which releases have a CD, to identify an album by. See "Discs" below.
+- **`CreditSource`** (`description() -> &'static Description`, `credit_description() -> &'static CreditDescription`, `takes(&self, release: &ExternalId) -> bool`, `page(&self, release: &ExternalId) -> Option<String>`, `release_credits<'a>(&'a self, release: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>`) — Says who made one release. It stands apart from `Catalogue`, and a plugin implements either or both. See "Credits" below.
+- **`DiscSource`** (`description() -> &'static Description`, `reader_version() -> u32`, `page(&self, release: &ExternalId) -> Option<String>`, `disc_releases<'a>(&'a self, disc_id: &'a str, priority: Priority) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>`, `close_releases<'a>(&'a self, toc: &'a Toc, priority: Priority) -> BoxFuture<'a, Result<CloseReleases, Error>>`) — Says which releases have a CD, to identify an album by. See "Discs" below.
 - **`Sink`** — The handle the core passes into `HistorySource::sync`. It reads the source's last stored cursor (`cursor`), commits a `Batch` of `ImportRecord` values together with a `Span` and new opaque `cursor` in a single transaction (`commit`), reconciles the current `Love` list (`loves`), reports `Progress`, and exposes cancellation (`stopping`).
 
 Plugins do no database storage of their own. A history source parses its external format and passes both the verbatim raw payload (`ImportRecord::payload_json`) and the parsed facts (`external_key`, `played_at_ms`, `TrackText`, `Identifiers`) into `Sink`. The core stores the facts as the observation's record and the raw payload beside it, compressed, in `library.db` under the plugin's `history_endpoint` and `source`. Because both live in `library.db`, history derivation and identity rebuilds never require the plugin to be present or reachable. A catalogue hands each complete JSON reply over without interpreting its fields, and the core keeps and reads it. A credit source and a disc source read their service's replies themselves, because the format is the service's own.
@@ -53,18 +53,17 @@ The `client` feature of `ritornel-source` holds what the clients of web services
 
 Its `fake` feature adds the loopback service that the plugins' tests ask.
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource`, and only the developer's `identify` command calls it yet. `ritornel-device` now serves both mounted-volume families and USB MTP families.
+Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource`, and the server asks one of them, MusicBrainz, to identify albums (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job)). `ritornel-device` now serves both mounted-volume families and USB MTP families.
 
 ### Credits
 
 A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescription`:
 
 - **`evidence`:** what its credits are evidence of. `Evidence::Editions` is what editions print, and `Evidence::Recordings` is who made the recordings.
-- **`resolves`:** the identifier schemes it can be asked by, with the file tags that carry them.
 - **`supplies`:** the schemes of the links it returns.
 - **`reader_version`:** the version of how it reads its service's replies. It goes up when the same reply would read differently.
 
-`takes` says whether it can be asked by an identifier: in a scheme that it resolves, and in that scheme's form. `release_credits` has three outcomes:
+`takes` says whether it can be asked by an identifier: in a scheme that it knows, and in that scheme's form. `page` gives the address of the service's page about a release, for a person to open, and is `None` by default. `release_credits` has three outcomes:
 
 | Outcome | Value |
 |---|---|
@@ -81,7 +80,7 @@ A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescri
 
 A source that can list an album's editions gives an `EditionSource` from `editions`, which is `None` by default. `editions_of` takes an album's ID in its `album_scheme` and returns each `Edition`, with its ID and `Pressing`.
 
-Only the developer's `identify` command calls a credit source yet.
+The server reads only what tells an album from a release: nothing keeps or shows its credits yet.
 
 #### MusicBrainz
 
@@ -162,7 +161,7 @@ A `DiscSource` answers which releases have a disc, by its MusicBrainz disc ID. T
 
 Each `DiscRelease` has the release's ID and its album's, by which its other pressings are told from other albums, and the titles, version notes, artists and `Pressing` that `ReleaseCredits` has. Its `Medium`s are all its discs in order, each with its tracks and whether it is the disc asked about. See [`docs/internals/identification.md`](identification.md) for what is made of them.
 
-`ritornel-musicbrainz` sends the disc lookup that its `Catalogue` sends, with every page of a long answer, and nothing for each release. `read_disc` reads the reply with no network and no clock, and `reader_version` goes up when it would read the same reply differently. A reply without a field that it reads is a failure, and never a release that says less, and so is one with a release or an album whose ID is no MusicBrainz ID. IDs are read in lower case. For a disc, as for a release, only MusicBrainz's own `Not Found` means that it has none: any other 404 is a failure. For a table of contents it sends the same lookup with `toc` in place of the ID, over media of every format and without CD stubs. MusicBrainz then compares track lengths and gives the 25 closest releases at most, none as an empty list. With a count of 25 or more some may have been left out, so that answer is not `complete`. A page may hold fewer than asked for when its releases have many tracks, so the next is fetched until the reply's `release-count` is reached, and pages that disagree about the count, leave a gap, repeat a release or do not add up are a failure (`read_close`). A table of contents that no CD can have is refused before anything is sent. What `ritornel-domain` reads from the same reply for corrections (`read_disc_reply`) is apart from it. Only the developer's `identify` command asks a disc source yet.
+`ritornel-musicbrainz` sends the disc lookup that its `Catalogue` sends, with every page of a long answer, and nothing for each release. `read_disc` reads the reply with no network and no clock, and `reader_version` goes up when it would read the same reply differently. A reply without a field that it reads is a failure, and never a release that says less, and so is one with a release or an album whose ID is no MusicBrainz ID. IDs are read in lower case. For a disc, as for a release, only MusicBrainz's own `Not Found` means that it has none: any other 404 is a failure. For a table of contents it sends the same lookup with `toc` in place of the ID, over media of every format and without CD stubs. MusicBrainz then compares track lengths and gives the 25 closest releases at most, none as an empty list. With a count of 25 or more some may have been left out, so that answer is not `complete`. A page may hold fewer than asked for when its releases have many tracks, so the next is fetched until the reply's `release-count` is reached, and pages that disagree about the count, leave a gap, repeat a release or do not add up are a failure (`read_close`). A table of contents that no CD can have is refused before anything is sent. What `ritornel-domain` reads from the same reply for corrections (`read_disc_reply`) is apart from it.
 
 ## Shipped crates and Cargo features
 

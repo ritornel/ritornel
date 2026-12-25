@@ -1392,6 +1392,7 @@ async fn a_link_token_seen_in_plain_http_is_in_no_log() {
         let _program = Program(
             std::process::Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
                 .env("RITORNEL_NO_VOLUMES", "1")
+                .env("RITORNEL_NO_LOOKUPS", "1")
                 .args(["serve", "--listen", "127.0.0.1:0", "--data-dir"])
                 .arg(&data_dir)
                 .env("RITORNEL_LOG_LEVEL", "debug")
