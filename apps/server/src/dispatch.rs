@@ -178,6 +178,7 @@ impl Drop for ScanGuard<'_> {
         {
             self.0.wake_color_fill();
             self.0.identifying.wake();
+            self.0.crediting.wake();
         }
     }
 }
@@ -274,6 +275,8 @@ pub(crate) struct CoreServices {
     /// client where that is the same service. None when online lookups are off
     /// for this run, or it has no service to ask.
     pub(crate) online: Option<crate::identifying::Online>,
+    /// Who is asked who made the library's albums. None when `online` is.
+    pub(crate) credits: Option<crate::crediting::CreditServices>,
     pub(crate) watch: Option<crate::watch::Watching>,
     pub(crate) backups: Option<crate::backup::Backups>,
     #[cfg(feature = "transcode")]
@@ -472,6 +475,8 @@ pub(crate) struct Core {
     search_warm: Arc<crate::search_warm::SearchWarmer>,
     /// What tells the identification of albums that something may be due.
     identifying: Arc<crate::identifying::Identifying>,
+    /// What fetches the credits of albums.
+    crediting: Arc<crate::crediting::Crediting>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
     /// The cover cache.
@@ -594,11 +599,13 @@ impl Core {
         );
         let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
         let identifying = Arc::new(crate::identifying::Identifying::default());
+        let crediting = Arc::new(crate::crediting::Crediting::default());
         let fanout = Arc::new(Fanout::telling(
             #[cfg(feature = "portable-sync")]
             synced.lines(),
             Arc::clone(&search_warm),
             Arc::clone(&identifying),
+            Arc::clone(&crediting),
         ));
         let signer = stores
             .server
@@ -660,6 +667,7 @@ impl Core {
             fanout,
             search_warm,
             identifying,
+            crediting,
             #[cfg(feature = "portable-sync")]
             synced,
             #[cfg(feature = "upnp")]
@@ -746,6 +754,11 @@ impl Core {
     /// What tells the identification of albums that something may be due.
     pub(crate) fn identifying(&self) -> &crate::identifying::Identifying {
         &self.identifying
+    }
+
+    /// What tells the fetching of credits that something may be due.
+    pub(crate) fn crediting(&self) -> &crate::crediting::Crediting {
+        &self.crediting
     }
 
     /// A new ID.
@@ -1532,6 +1545,9 @@ impl Core {
         sessions.closed = true;
         if let Some(catalogue) = &self.services.catalogue {
             catalogue.stop();
+        }
+        if let Some(credits) = &self.services.credits {
+            credits.stop();
         }
         for session in sessions.open.values() {
             session.close();

@@ -44,6 +44,8 @@ pub struct Run {
     pub lastfm: crate::lastfm::LastfmRun,
     /// The MusicBrainz server this run asks, by its settings.
     pub musicbrainz: crate::MusicBrainzServer,
+    /// How this run reaches Discogs.
+    pub discogs: crate::DiscogsRun,
     /// Whether and how this run watches the hub's folders.
     pub watch: crate::watch::WatchRun,
     /// The folder backups are written to, outside the data directory.
@@ -228,7 +230,10 @@ fn run(
     }
     if job.kind == crate::identifying::JOB {
         // It waits on services, and this one takes the next.
-        return core.identifying().claim(job, shutdown);
+        return core.identifying().handover.claim(job, shutdown);
+    }
+    if job.kind == crate::crediting::JOB {
+        return core.crediting().handover.claim(job, shutdown);
     }
     if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);

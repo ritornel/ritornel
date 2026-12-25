@@ -24,7 +24,7 @@
 //!
 //! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
-//! Two implement [`CreditSource`], and the server asks one of them.
+//! Two implement [`CreditSource`], and the server asks both.
 
 #[cfg(feature = "client")]
 pub mod client;
@@ -296,6 +296,14 @@ pub struct Error {
     kind: ErrorKind,
     message: String,
     retry_after: Option<Duration>,
+    lasting: Option<Lasting>,
+}
+
+/// What asking the same again later would not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lasting {
+    Denied,
+    Unreadable,
 }
 
 /// What failed.
@@ -314,6 +322,7 @@ impl Error {
             kind: ErrorKind::Source,
             message: message.into(),
             retry_after: None,
+            lasting: None,
         }
     }
 
@@ -326,12 +335,31 @@ impl Error {
         }
     }
 
+    /// An error of a source that refuses whoever asks, whatever they ask for:
+    /// their credential is wrong or missing.
+    pub fn denied(message: impl Into<String>) -> Self {
+        Self {
+            lasting: Some(Lasting::Denied),
+            ..Self::source(message)
+        }
+    }
+
+    /// An error of a source that replied in full, with what its reader cannot
+    /// read. The same reader will not read it another time either.
+    pub fn unreadable(message: impl Into<String>) -> Self {
+        Self {
+            lasting: Some(Lasting::Unreadable),
+            ..Self::source(message)
+        }
+    }
+
     /// An error of the sink.
     pub fn sink(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Sink,
             message: message.into(),
             retry_after: None,
+            lasting: None,
         }
     }
 
@@ -344,6 +372,17 @@ impl Error {
     /// this failure. `None` when that is not known.
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
+    }
+
+    /// Whether the source refuses whoever asks, so that nothing else is worth
+    /// asking for either.
+    pub fn is_denied(&self) -> bool {
+        self.lasting == Some(Lasting::Denied)
+    }
+
+    /// Whether the reply came and cannot be read by this version of its reader.
+    pub fn is_unreadable(&self) -> bool {
+        self.lasting == Some(Lasting::Unreadable)
     }
 }
 

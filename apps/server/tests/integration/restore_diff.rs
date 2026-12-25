@@ -6,8 +6,9 @@
 //! against the fake service, scrobbling on, and plays sent and accepted.
 //! What only an import or an earlier restore leaves behind (a dormant hold,
 //! a post-restore window, a delivery an import marked to be sent again) is
-//! written into the stopped hub's library before the backup is taken. So is a
-//! decision about which album its release is.
+//! written into the stopped hub's library before the backup is taken. So are a
+//! decision about which album its release is, and what a service said about who
+//! made one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use ritornel_client::contract::{
     IdentificationListParams, LibraryCreateParams, ListParams, NoParams, PlaySource,
     PlaybackPlayParams, ScanStartParams, SourcesAddParams, TokenRole, Topic,
 };
+use ritornel_engine::credit_sources::{Choice, Document, Said, Subject, store as keep};
 use ritornel_engine::identification::{
     Decision, Identified, Identifier, Policy, Summary, Versions,
 };
@@ -115,6 +117,29 @@ fn decide(data_dir: &Path) {
         .refuse_match(request(), seen(), id("1"), done)
         .unwrap();
     store();
+
+    let of = Subject {
+        source: "invented".to_owned(),
+        id: Identifier {
+            scheme: "invented:release".to_owned(),
+            value: "1".to_owned(),
+        },
+    };
+    let to = of.id.clone();
+    let document = Document {
+        of,
+        snapshot: Some("invented".to_owned()),
+        version: 1_001,
+        said: Said::Found(r#"{"format":1,"kind":"release","body":{}}"#.to_owned()),
+    };
+    keep(&library, vec![document]).unwrap();
+    let choice = Choice {
+        documents: vec![to.clone()],
+        linked: None,
+        basis: "invented".to_owned(),
+    };
+    let source = "invented".to_owned();
+    library.store_credit_choice(to, source, choice).unwrap();
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {

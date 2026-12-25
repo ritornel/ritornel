@@ -25,7 +25,9 @@ pub(crate) fn encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     zstd::bulk::compress(bytes, 3)
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
+/// What was in a frame. It errs when that is not one whole frame, or holds more
+/// than is kept in any.
+pub fn decode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size};
 
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);

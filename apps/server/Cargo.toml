@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
+default = ["audio-output", "discogs", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
@@ -37,6 +37,10 @@ mtp = ["portable-sync", "ritornel-sync/mtp"]
 # built with it, portable sync and all cover formats, and still links no
 # system library. See "MusicBrainz lookups" in docs/internals/corrections.md.
 musicbrainz = ["dep:ritornel-musicbrainz"]
+# Discogs: asking it who made an album with the listener's own token, through
+# `ritornel-discogs`. Its releases are found by MusicBrainz's links, so without
+# `musicbrainz` it is not asked. See docs/internals/album-credits.md.
+discogs = ["dep:ritornel-discogs"]
 # The system's media session: Now Playing and the media keys on macOS,
 # with `main` blocking in the platform run loop, MPRIS on the session bus
 # on Linux, and the system's media transport controls on Windows. The hub is built without it. See "OS integration" in
@@ -54,7 +58,7 @@ invent = ["ritornel-engine/invent"]
 # the fail points that abort the server as a crash would. Off in every
 # shipped build, whose binary holds neither. The tests turn it on through
 # the dev-dependency on this package below.
-test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake"]
+test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake"]
 
 [build-dependencies]
 ritornel-build.workspace = true
@@ -67,6 +71,7 @@ ritornel-contract.workspace = true
 ritornel-engine = { workspace = true, default-features = false }
 ritornel-playback = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
+ritornel-discogs = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
 ritornel-transcode = { workspace = true, optional = true }
@@ -170,6 +175,7 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 # The fake Last.fm the Last.fm tests run against.
 ritornel-lastfm = { workspace = true, features = ["fake"] }
 # The fake MusicBrainz the lookup tests run against.
+ritornel-discogs = { workspace = true, features = ["fake"] }
 ritornel-musicbrainz = { workspace = true, features = ["fake"] }
 # Deterministic stepped null audio output for playback tests.
 ritornel-playback = { workspace = true, default-features = false, features = ["test-support"] }

@@ -807,6 +807,25 @@ fn person_that_two_sources_name_appears_once() {
     assert_eq!(only(&merged, "writer").keys, keys);
 }
 
+/// Services write one name with another accent, hyphen or space.
+#[test]
+fn person_is_the_same_in_another_spelling() {
+    for (print, tape) in [
+        ("Ada Quill", "Áda Quíll"),
+        ("Ada Quill-Farrow", "Ada Quill\u{2010}Farrow"),
+        ("Ada Quill Farrow", "Ada Quill-Farrow"),
+        ("Ada Quill Farrow", "Áda Quíll\u{2010}Farrow"),
+    ] {
+        let merged = merge_all(&[
+            edition(&[("player", &format!("{print}#1"), WHOLE)]),
+            recorded(&[("player", &format!("{tape}#7"), WHOLE)]),
+        ]);
+        let player = only(&merged, "player");
+        assert_eq!((player.keys.len(), player.same_name), (2, false), "{tape}");
+        assert_eq!(player.name, tape);
+    }
+}
+
 #[test]
 fn person_joined_by_name_is_as_one_with_a_shared_identifier() {
     let quill = |class, scope| (class, "Ada Quill#1", scope);
@@ -908,9 +927,17 @@ fn doubtful_twins_stay_apart() {
         ("player", "Ada Quill#2", WHOLE),
     ]);
     assert_eq!(apart(two, &tape), 3);
-    // Another spelling.
-    let near = edition(&[("player", "Ada  Quill#1", WHOLE)]);
-    assert_eq!(apart(near, &tape), 0);
+    // Another name in plain form, be it by one letter.
+    for near in ["Adah Quill#1", "A. Quill#1", "A.Quill#1"] {
+        let near = edition(&[("player", near, WHOLE)]);
+        assert_eq!(apart(near, &tape), 0);
+    }
+    // A third of the name, however each is written.
+    let two = edition(&[
+        ("player", "Ada-Quill#1", WHOLE),
+        ("player", "Ada Quíll#2", WHOLE),
+    ]);
+    assert_eq!(apart(two, &tape), 0);
     // Two of the name in one source, though the album credits only one.
     let mut two = edition(&[("player", "Ada Quill#1", WHOLE)]);
     two.acts.push(person("print", "Ada Quill#2"));

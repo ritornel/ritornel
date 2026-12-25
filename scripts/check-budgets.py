@@ -534,7 +534,7 @@ def main() -> None:
             root,
             [
                 "--locked", "--package", "ritornel-server", "--no-default-features",
-                "--features", "musicbrainz,portable-sync,extra-image-formats",
+                "--features", "musicbrainz,discogs,portable-sync,extra-image-formats",
                 "--edges", "normal", "--target", "all",
             ],
             first_party,

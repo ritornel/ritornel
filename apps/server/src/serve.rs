@@ -89,6 +89,10 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
     {
         jobs.lastfm.credentials = lastfm_credentials(env);
     }
+    #[cfg(feature = "discogs")]
+    {
+        jobs.discogs = discogs(env, held.dir().root());
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     apply_test_hooks(&mut jobs, env);
     jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
@@ -133,6 +137,7 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         scan: Default::default(),
         playback: Default::default(),
         lastfm: Default::default(),
+        discogs: Default::default(),
         computer_name: None,
         #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
@@ -296,6 +301,28 @@ fn lastfm_credentials(env: Env<'_>) -> Option<ritornel_lastfm::ApiCredentials> {
     ritornel_lastfm::ApiCredentials::from_env(|name| {
         env(name).and_then(|value| value.into_string().ok())
     })
+}
+
+/// How Discogs is reached: with the listener's token, from the environment or
+/// from a file in the data directory. One that cannot be used is said so in the
+/// log.
+#[cfg(feature = "discogs")]
+pub(crate) fn discogs(env: Env<'_>, data_dir: &std::path::Path) -> crate::DiscogsRun {
+    use ritornel_discogs::{NoToken, Token};
+    let env = |name: &str| env(name).and_then(|value| value.into_string().ok());
+    let token = match Token::find(env, data_dir) {
+        Ok(token) => Some(token),
+        Err(NoToken::Missing) => None,
+        Err(why @ NoToken::Unusable(_)) => {
+            tracing::warn!(%why, "credits are fetched without Discogs");
+            None
+        }
+    };
+    crate::DiscogsRun {
+        token,
+        #[cfg(any(test, feature = "test-hooks"))]
+        base_url: env("RITORNEL_TEST_DISCOGS_URL"),
+    }
 }
 
 /// Sends a stop when standard input reaches its end: the program that

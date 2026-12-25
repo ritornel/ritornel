@@ -67,6 +67,8 @@ To add music, open **Settings › Library** in the desktop app and add a music f
 
 From its first start, a hub looks its albums up at [MusicBrainz](https://musicbrainz.org) in the background to find out which release each is. Upgrading an existing hub starts it too. It sends the MusicBrainz release IDs in your files' tags, and the disc IDs and track lengths (tables of contents) of discs that a rip log or CUE sheet describes, and no file name or path. An album that an ID names and that fits your files is attached, and one found by track lengths alone is only suggested. Neither changes your files or what is shown.
 
+For each album that is matched to a release, the hub also asks MusicBrainz who made it, by that release's ID. With a Discogs token of your own it asks [Discogs](https://www.discogs.com) too, by the IDs of the Discogs pages that MusicBrainz links to and of up to eight editions of the album. Discogs is sent those IDs and your token, and nothing about your files. Without a token nothing is sent to it. What was fetched stays in the library, and counts for an album for as long as its match stands, with lookups on or off.
+
 `ritornelctl identification list` shows what was found. If a match is wrong, `ritornelctl identification refuse <release> <id>`, with the two IDs that the list shows, removes it, and its album is not found for those files again. `replace <release> <musicbrainz-release-id>` names the right release, `accept <release> <id>` keeps a match, and `undo <decision>` takes back any of these.
 
 To stop it, put this in `config.toml` in the data directory and start the server again:
@@ -87,6 +89,10 @@ pace_ms = 0
 ```
 
 `pace_ms` is the least time between two requests, in milliseconds. It is 1100 unless you set it, and less than 1000 is refused for musicbrainz.org. That service is recognised by its name, so if you reach it by another name or a bare IP address, keeping to its limit is up to you. A mirror may use plain `http`, but anyone on the network between it and the hub can then read and change what is sent, so keep it to a network you trust.
+
+### Discogs
+
+Make a personal access token in [your Discogs settings](https://www.discogs.com/settings/developers). Put it, and nothing else, in `discogs.token` in the data directory, readable only by you (`chmod 600` on Unix), or in the variable `RITORNEL_DISCOGS_TOKEN` in the server's environment. Then restart the server. `enabled = false` under `[lookups]` and `--no-lookups` stop what is sent to Discogs too, and `discogs = false` there stops that alone.
 
 ## Last.fm
 

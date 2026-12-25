@@ -112,8 +112,8 @@ Options:
                         How player volume maps to output gain: cubic or
                         log. The default is cubic
   --no-watch            Skip automatic folder watching and rescans for this run
-  --no-lookups          Look no album up at MusicBrainz by itself in this run,
-                        whatever config.toml says. For a server run on a copy
+  --no-lookups          Look no album up at MusicBrainz or Discogs by itself in
+                        this run, whatever config.toml says. For a server run on a copy
                         of a library, such as one from a backup
   --no-volumes          Leave this machine's mounted players, cards and
                         USB players alone: none is watched, listed or
@@ -147,6 +147,9 @@ Environment:
   RITORNEL_NO_MEDIA_SESSION
                         1 or true for --no-media-session, when it is not
                         given
+  RITORNEL_DISCOGS_TOKEN
+                        Your personal access token for Discogs. It can be in
+                        the file discogs.token in the data directory instead
 
 A setting is read from its flag, then its environment variable, then
 config.toml in the data directory, then its default. The isolation switches
@@ -155,7 +158,8 @@ this run.
 
 A hub looks its albums up at MusicBrainz in the background to find out which
 each is. It sends the release IDs in your files' tags, disc IDs, and the track
-lengths of discs, and no file name or path. To stop it, put this in
+lengths of discs, and no file name or path. It then asks who made each album,
+there and, with a token of yours, at Discogs. To stop all of it, put this in
 config.toml and start the server again:
 
   [lookups]

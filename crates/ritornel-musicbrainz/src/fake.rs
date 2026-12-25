@@ -73,6 +73,16 @@ impl FakeMusicBrainz {
         self.reply(id, 200, &bare.to_string());
     }
 
+    /// Refuses every lookup of a release with this status from now on. With 404
+    /// it is not there.
+    pub fn refuse(&self, id: &str, status: u16) {
+        let error = match status {
+            404 => r#"{"error":"Not Found"}"#,
+            _ => r#"{"error":"No."}"#,
+        };
+        self.0.reply(whole_key(id), status, &JSON, error);
+    }
+
     /// Sends a lookup of the release `from` on to the one it was merged into
     /// from now on. The query goes with it, as at MusicBrainz.
     pub fn merge(&self, from: &str, into: &str) {

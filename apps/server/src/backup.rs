@@ -152,13 +152,14 @@ to Last.fm until that account has imported from there, which it does by
 itself: Last.fm may already have taken plays after the backup was taken.
 ";
 
-/// What the README always explains about Last.fm API credentials.
+/// What the README always explains about credentials.
 const OMIT_CREDENTIALS: &str = "
 Last.fm API credentials (RITORNEL_LASTFM_API_KEY, RITORNEL_LASTFM_API_SECRET,
-and lastfm.env) are never written into backups. If you used Last.fm
+and lastfm.env) and the Discogs token (RITORNEL_DISCOGS_TOKEN, or
+discogs.token) are never written into backups. If you used Last.fm
 scrobbling or history import, set RITORNEL_LASTFM_API_KEY and
 RITORNEL_LASTFM_API_SECRET or place lastfm.env in the restored data
-directory before starting the server.
+directory before starting the server. Do the same for the Discogs token.
 ";
 
 /// A backup that could not be taken.
@@ -3652,6 +3653,7 @@ mod tests {
         assert!(readme.contains("RITORNEL_LASTFM_API_KEY"));
         assert!(readme.contains("RITORNEL_LASTFM_API_SECRET"));
         assert!(readme.contains("lastfm.env"));
+        assert!(readme.contains("discogs.token"));
 
         let b_server = rusqlite::Connection::open(taken.path.join("server.db")).unwrap();
         let tx_count: i64 = b_server

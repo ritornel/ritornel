@@ -110,7 +110,13 @@
 # what a refusal keeps the steps from finding in the engine (59), the album of a
 # release from its services (6), the word and the errors for it in the store (6),
 # and passing over it in the desktop (6).
-max_shipped_loc = 237381
+# Fetching and storing who made each album adds 1,827: the job in the server and
+# a switch for Discogs (915), its two tables in the catalogue (350), choosing an
+# album's editions and the format that a document is stored in, in the engine
+# (514), what is stored of a reply and which failures last in the plugin boundary
+# (32), and which those are at Discogs, reading a release there that leaves out
+# what it has none of, and the address of its pages (16).
+max_shipped_loc = 239208
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -151,8 +157,9 @@ max_desktop_deps = 558
 # Exact v0.2 counts: 60 library base tables (+ 1 FTS5), 0 views, 14 server
 # tables, and 16 replica tables (+ 1 FTS5).
 # `release_identification`, the decisions about which album each release is,
-# adds one library table.
-max_library_tables = 61
+# adds one library table. What services say about who made albums adds two:
+# `credit_document` and `credit_album`.
+max_library_tables = 63
 max_library_virtual_tables = 1
 max_library_views = 0
 max_server_tables = 14
@@ -291,7 +298,8 @@ max_loc = 13500
 baseline_loc = 0
 shipped = true
 # Deciding a match by hand brings it to 15,783.
-max_loc = 15783
+# What is stored of who made an album adds 350.
+max_loc = 16133
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -345,7 +353,10 @@ shipped = true
 # How it words its roles is a file, and adds 1. Which roles are no music, and
 # the editors of books, add 29.
 # The album that a release is of adds 1.
-max_loc = 894
+# Telling pages that do not fit together from a reply that cannot be read adds 3.
+# Reading a release that leaves out what it has none of adds 5.
+# The address of its pages adds 8.
+max_loc = 910
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -370,7 +381,8 @@ shipped = true
 # The question by a table of contents adds 15. Following a redirect within a
 # service adds 20.
 # The album that a release is of adds 1.
-max_loc = 912
+# Telling the failures that last adds 32.
+max_loc = 944
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

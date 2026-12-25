@@ -39,6 +39,18 @@ impl FakeDiscogs {
         self.0.reply(versions(master, page), 200, &JSON, body);
     }
 
+    /// Has no such master from now on.
+    pub fn no_versions(&self, master: u64) {
+        self.0
+            .reply(versions(master, 1), 404, &JSON, r#"{"message":"No."}"#);
+    }
+
+    /// Holds the next reply with a page of a master's editions back until what
+    /// this returns is dropped. The request is seen all the same.
+    pub fn hold_versions(&self, master: u64, page: usize) -> SyncSender<()> {
+        self.0.hold(&versions(master, page))
+    }
+
     /// Answers a request for a release with this status and these headers
     /// from now on.
     pub fn refuse(&self, id: u64, status: u16, headers: &[(&str, &str)]) {

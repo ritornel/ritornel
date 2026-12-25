@@ -245,6 +245,8 @@ pub struct Lookups {
     pub enabled: bool,
     /// Whether MusicBrainz is asked at all, also for a listener.
     pub musicbrainz: bool,
+    /// Whether Discogs is asked, which takes a token too.
+    pub discogs: bool,
 }
 
 /// A run that read no settings looks nothing up by itself.
@@ -253,6 +255,7 @@ impl Default for Lookups {
         Self {
             enabled: false,
             musicbrainz: true,
+            discogs: true,
         }
     }
 }
@@ -394,6 +397,7 @@ struct File {
 struct LookupsFile {
     enabled: Option<bool>,
     musicbrainz: Option<bool>,
+    discogs: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -762,6 +766,7 @@ fn resolve(
     let lookups = Lookups {
         enabled: file.lookups.enabled.unwrap_or(true) && !no_lookups,
         musicbrainz: file.lookups.musicbrainz.unwrap_or(true),
+        discogs: file.lookups.discogs.unwrap_or(true),
     };
     let identification = Identification {
         policy: file.identification.policy,
@@ -1521,6 +1526,7 @@ mod tests {
                 lookups: Lookups {
                     enabled: true,
                     musicbrainz: true,
+                    discogs: true,
                 },
                 identification: Identification::default(),
                 musicbrainz: MusicBrainzServer::default(),
@@ -1607,15 +1613,22 @@ mod tests {
             let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(&file));
             resolved.map(|settings| settings.lookups)
         };
-        for (file, enabled, musicbrainz) in [
-            ("", true, true),
-            ("enabled = true\nmusicbrainz = true", true, true),
-            ("enabled = false", false, true),
-            ("musicbrainz = false", true, false),
+        for (file, enabled, musicbrainz, discogs) in [
+            ("", true, true, true),
+            (
+                "enabled = true\nmusicbrainz = true\ndiscogs = true",
+                true,
+                true,
+                true,
+            ),
+            ("enabled = false", false, true, true),
+            ("musicbrainz = false", true, false, true),
+            ("discogs = false", true, true, false),
         ] {
             let expected = Lookups {
                 enabled,
                 musicbrainz,
+                discogs,
             };
             assert_eq!(read(file).unwrap(), expected, "{file}");
         }

@@ -141,6 +141,8 @@ async fn list_that_is_not_whole_or_changes_is_a_failure() {
             failed.to_string(),
             format!("Discogs's versions reply is not as expected: {why}")
         );
+        // Each page can be read, but for the last one here.
+        assert_eq!(failed.is_unreadable(), why.starts_with("another page"));
     }
 }
 
@@ -222,7 +224,7 @@ async fn busy_and_refused_requests_are_failures_without_the_token() {
     ];
     assert_eq!(
         failures[1].to_string(),
-        "Discogs will not take this request (401)"
+        "Discogs refuses who is asking (401)"
     );
     let fakes = [format!("{fake:?}"), format!("{:?}", fake.seen())];
     let clients = [format!("{failures:?}"), format!("{discogs:?}")];
@@ -401,4 +403,14 @@ fn only_a_release_number_is_taken() {
     ] {
         assert!(!takes(RELEASE, unusable), "{unusable}");
     }
+}
+
+#[test]
+fn release_and_master_have_a_page() {
+    let fake = FakeDiscogs::start();
+    let page = |scheme, value| discogs(&fake).page(&ExternalId::new(scheme, value));
+    let expected = |path| Some(format!("https://www.discogs.com/{path}"));
+    assert_eq!(page(RELEASE, "70010001"), expected("release/70010001"));
+    assert_eq!(page(MASTER, "70020001"), expected("master/70020001"));
+    assert_eq!(page("musicbrainz:release", "1"), None);
 }

@@ -154,7 +154,7 @@ impl Discogs {
             for edition in found {
                 if !listed.insert(edition.id.value.clone()) {
                     // The list changed between two pages, and may lack one.
-                    return Err(unexpected("versions", "an edition listed twice"));
+                    return Err(changed("an edition listed twice"));
                 }
                 editions.push(edition);
             }
@@ -165,15 +165,21 @@ impl Discogs {
             let next = ask_page(&mut lookup, id, page).await?;
             let same = |next: &Pagination| (next.pages, next.items) == (all.pages, all.items);
             let Some((_, found)) = next.filter(|(next, _)| same(next)) else {
-                return Err(unexpected("versions", "a list that changed between pages"));
+                return Err(changed("a list that changed between pages"));
             };
             add(found)?;
         }
         if editions.len() != all.items {
-            return Err(unexpected("versions", "a list without all its editions"));
+            return Err(changed("a list without all its editions"));
         }
         Ok(Some(editions))
     }
+}
+
+/// The failure of pages that each can be read and do not make one list. It
+/// may have changed between two of them, so it is worth asking for again.
+fn changed(what: &str) -> Error {
+    Error::source(unexpected("versions", what).to_string())
 }
 
 /// One page of a master's editions and where it is in their list, or `None`
@@ -216,6 +222,13 @@ fn id_in<'a>(scheme: &str, id: &'a ExternalId) -> Result<&'a str, Error> {
     Ok(number)
 }
 
+/// The page about a release or a master at Discogs, for a person to open.
+pub fn page(id: &ExternalId) -> Option<String> {
+    let kind = [(RELEASE, "release"), (MASTER, "master")];
+    let (_, kind) = kind.into_iter().find(|(scheme, _)| *scheme == id.scheme)?;
+    Some(format!("https://www.discogs.com/{kind}/{}", id.value))
+}
+
 impl CreditSource for Discogs {
     fn description(&self) -> &'static Description {
         &DESCRIPTION
@@ -227,6 +240,10 @@ impl CreditSource for Discogs {
 
     fn takes(&self, release: &ExternalId) -> bool {
         id_in(RELEASE, release).is_ok()
+    }
+
+    fn page(&self, release: &ExternalId) -> Option<String> {
+        page(release)
     }
 
     fn release_credits<'a>(

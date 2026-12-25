@@ -2645,6 +2645,7 @@ dependencies = [
  "ritornel-client",
  "ritornel-contract",
  "ritornel-diff",
+ "ritornel-discogs",
  "ritornel-engine",
  "ritornel-lastfm",
  "ritornel-musicbrainz",

@@ -298,6 +298,10 @@ impl Client {
                     advice,
                 });
             }
+            401 | 403 => {
+                let why = format!("{} refuses who is asking ({status})", self.name);
+                return Err(Failure::Final(Error::denied(why)));
+            }
             400..=499 => {
                 let what = format!("will not take this request ({status})");
                 return Err(Failure::Final(self.failed(&what)));
@@ -312,6 +316,8 @@ impl Client {
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json"));
         let name = self.name;
         let unusable = |what: &str| Failure::Final(Error::source(format!("{name}'s reply {what}")));
+        let unreadable =
+            |what: &str| Failure::Final(Error::unreadable(format!("{name}'s reply {what}")));
         if !json {
             return Err(unusable(&format!("({status}) was not JSON")));
         }
@@ -324,7 +330,7 @@ impl Client {
             .map_err(|error| no_reply(&error, "cut its reply off"))?
         {
             if bytes.len() + chunk.len() > max_bytes {
-                return Err(unusable("was too large"));
+                return Err(unreadable("was too large"));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -337,11 +343,11 @@ impl Client {
                 .read_to_end(&mut plain)
                 .map_err(|_| unusable("could not be decompressed"))?;
             if plain.len() > max_bytes {
-                return Err(unusable("was too large"));
+                return Err(unreadable("was too large"));
             }
             bytes = plain;
         }
-        let body = String::from_utf8(bytes).map_err(|_| unusable("was not UTF-8"))?;
+        let body = String::from_utf8(bytes).map_err(|_| unreadable("was not UTF-8"))?;
         Ok(Reply { status, body })
     }
 }
