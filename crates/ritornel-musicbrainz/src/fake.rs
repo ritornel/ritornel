@@ -6,6 +6,9 @@ use std::sync::mpsc::SyncSender;
 
 use ritornel_source::fake::Fake;
 pub use ritornel_source::fake::Seen;
+use serde_json::{Value, json};
+
+use crate::RELEASE_INCLUDES;
 
 /// A fake MusicBrainz. Its thread serves until the test process ends.
 #[derive(Debug)]
@@ -17,17 +20,32 @@ fn page_key(id: &str, offset: usize) -> String {
     format!("{id} at {offset}")
 }
 
-/// The keys of a lookup's path: its ID and offset, then its ID alone.
+/// The key of a release lookup that asks for all that the reader needs.
+fn whole_key(id: &str) -> String {
+    format!("{id} whole")
+}
+
+/// The keys of a lookup's path: that of a release asked for whole, its ID and
+/// offset, then its ID alone.
 fn keys(path: &str) -> Vec<String> {
     let id = path
         .strip_prefix("discid/")
         .or_else(|| path.strip_prefix("release/"));
     let Some(id) = id else { return Vec::new() };
     let (id, query) = id.split_once('?').unwrap_or((id, ""));
-    let offset = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("offset=")?.parse().ok());
-    vec![page_key(id, offset.unwrap_or(0)), id.to_owned()]
+    let value = |name: &str| {
+        let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        pairs.find_map(|(key, value)| (key == name).then_some(value))
+    };
+    let offset = value("offset").and_then(|offset| offset.parse().ok());
+    let included: Vec<_> = value("inc").unwrap_or_default().split('+').collect();
+    let mut needed = RELEASE_INCLUDES.split('+');
+    let whole = needed.all(|inclusion| included.contains(&inclusion));
+    let mut keys = vec![page_key(id, offset.unwrap_or(0)), id.to_owned()];
+    if whole {
+        keys.insert(0, whole_key(id));
+    }
+    keys
 }
 
 impl FakeMusicBrainz {
@@ -44,6 +62,25 @@ impl FakeMusicBrainz {
     /// Answers a lookup of `id` with this status and JSON body from now on.
     pub fn reply(&self, id: &str, status: u16, body: &str) {
         self.0.reply(id.to_owned(), status, &JSON, body);
+    }
+
+    /// Answers a lookup of `id` with this release from now on, if all that the
+    /// reader needs is asked for, and otherwise with little more than its
+    /// title, as MusicBrainz does.
+    pub fn release(&self, id: &str, release: &Value) {
+        let bare = json!({"id": id, "title": release["title"], "disambiguation": ""});
+        self.0.reply(whole_key(id), 200, &JSON, release.to_string());
+        self.reply(id, 200, &bare.to_string());
+    }
+
+    /// Sends a lookup of the release `from` on to the one it was merged into
+    /// from now on. The query goes with it, as at MusicBrainz.
+    pub fn merge(&self, from: &str, into: &str) {
+        let to = format!("/ws/2/release/{into}?fmt=json");
+        let whole = format!("{to}&inc={RELEASE_INCLUDES}");
+        for (key, to) in [(whole_key(from), whole), (from.to_owned(), to)] {
+            self.0.reply(key, 301, &[("Location", to.as_str())], "");
+        }
     }
 
     /// Answers a lookup of `id` with this status, content type and body from

@@ -926,7 +926,7 @@ enum CurationCommand {
     Discs(DiscsArgs),
     /// Allow or disable disc lookups on MusicBrainz.
     ///
-    /// Lookups send only disc IDs. File paths stay on the server, and a lookup runs only when you request one.
+    /// These lookups send only disc IDs, and run only when you request one. File paths stay on the server. What the hub looks up by itself is apart: see `identification lookups`.
     Musicbrainz(SwitchArgs),
     /// Look up the discs of a folder or release.
     Lookup(LookupArgs),

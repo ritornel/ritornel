@@ -76,6 +76,16 @@ enabled = false
 
 `ritornel-server serve --no-lookups` leaves it off for one run, such as one on a copy of a library. Looking up a folder yourself to correct its album is another setting (`ritornelctl curation musicbrainz on`), and is off until you turn it on. To have MusicBrainz asked nothing at all, whoever asks, put `musicbrainz = false` in the same section.
 
+A hub can ask your own MusicBrainz mirror instead, for every lookup:
+
+```toml
+[musicbrainz]
+url = "http://mirror.example/ws/2"
+pace_ms = 0
+```
+
+`pace_ms` is the least time between two requests, in milliseconds. It is 1100 unless you set it, and less than 1000 is refused for musicbrainz.org. That service is recognised by its name, so if you reach it by another name or a bare IP address, keeping to its limit is up to you. A mirror may use plain `http`, but anyone on the network between it and the hub can then read and change what is sent, so keep it to a network you trust.
+
 ## Last.fm
 
 Importing a history and scrobbling require a Last.fm API key of your own from [last.fm/api](https://www.last.fm/api/account/create). Put the key and secret in `lastfm.env` in the data directory, readable only by you (`chmod 600` on Unix):

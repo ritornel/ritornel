@@ -197,6 +197,17 @@ for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritorne
         print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True
 
+# A server with the test hooks sends no plugin's request beyond this machine:
+# the hooks turn on the `fake` feature that holds it back. A test build has it
+# from its dev-dependencies as well, which this does not count.
+hooked = cargo(
+    "tree", "--manifest-path", "Cargo.toml", "--package", "ritornel-server",
+    "--features", "test-hooks", "--edges", "normal", "--prefix", "none", "--format", "{p} {f}",
+)
+if not any(line.startswith("ritornel-source ") and "fake" in line.split()[-1].split(",") for line in hooked.splitlines()):
+    print("error: ritornel-server with test-hooks is built without ritornel-source/fake", file=sys.stderr)
+    failed = True
+
 if failed:
     sys.exit(1)
 print("Dependency direction: ok.")

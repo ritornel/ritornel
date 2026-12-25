@@ -77,9 +77,35 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         "starting"
     );
 
-    let mut jobs = Run {
+    let mut jobs = configured(&settings);
+    jobs.boot_id = Some(boot_id);
+    jobs.playback.output = match args.output.as_deref() {
+        Some("default") => Some(Output::Default),
+        Some("null") => Some(Output::Null { speed: 1 }),
+        Some(_) => None,
+        None => Output::has_device().then_some(Output::Default),
+    };
+    #[cfg(feature = "lastfm")]
+    {
+        jobs.lastfm.credentials = lastfm_credentials(env);
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    apply_test_hooks(&mut jobs, env);
+    jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
+    let run = run(held, args, settings, clock, entropy, jobs, out);
+    match &run {
+        Ok(()) => info!("stopped"),
+        Err(error) => error!(%error, "stopped on an error"),
+    }
+    run
+}
+
+/// A run as the settings have it. What only this process knows, such as where
+/// it plays, is still to be filled in.
+pub(crate) fn configured(settings: &Settings) -> Run {
+    let mut run = Run {
         external_players: Some(settings.external_players.clone()),
-        boot_id: Some(boot_id),
+        boot_id: None,
         watch: crate::WatchRun {
             on: !settings.no_watch,
             ..Default::default()
@@ -91,6 +117,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         cache_bytes: settings.cache_bytes,
         lookups: settings.lookups,
         identification: settings.identification.clone(),
+        musicbrainz: settings.musicbrainz.clone(),
         log_level: Some(settings.log_level),
         origins: settings.origins,
         #[cfg(feature = "portable-sync")]
@@ -108,30 +135,10 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         lastfm: Default::default(),
         computer_name: None,
         #[cfg(any(test, feature = "test-hooks"))]
-        musicbrainz_url: None,
-        #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
     };
-    jobs.playback.output = match args.output.as_deref() {
-        Some("default") => Some(Output::Default),
-        Some("null") => Some(Output::Null { speed: 1 }),
-        Some(_) => None,
-        None => Output::has_device().then_some(Output::Default),
-    };
-    jobs.playback.volume_curve = settings.volume_curve;
-    jobs.playback.media_session = !settings.no_media_session;
-    #[cfg(feature = "lastfm")]
-    {
-        jobs.lastfm.credentials = lastfm_credentials(env);
-    }
-    #[cfg(any(test, feature = "test-hooks"))]
-    apply_test_hooks(&mut jobs, env);
-    jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
-    let run = run(held, args, settings, clock, entropy, jobs, out);
-    match &run {
-        Ok(()) => info!("stopped"),
-        Err(error) => error!(%error, "stopped on an error"),
-    }
+    run.playback.volume_curve = settings.volume_curve;
+    run.playback.media_session = !settings.no_media_session;
     run
 }
 
@@ -251,8 +258,6 @@ fn run(
 /// - `RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH`: the server aborts straight
 ///   after the library commits that many batches of a Last.fm sync, as a
 ///   crash there would.
-/// - `RITORNEL_TEST_MUSICBRAINZ_URL`: a loopback address to send every
-///   MusicBrainz request to, with no pause between them.
 /// - `RITORNEL_TEST_COMPUTER_NAME`: stands in for the machine's name, so
 ///   that a test need not know it.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -279,7 +284,6 @@ fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
     run.lastfm.page_size = number("RITORNEL_TEST_LASTFM_PAGE").and_then(|n| u32::try_from(n).ok());
     run.lastfm.fail_after_batch =
         number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH").and_then(|n| u64::try_from(n).ok());
-    run.musicbrainz_url = text("RITORNEL_TEST_MUSICBRAINZ_URL");
     run.computer_name = text("RITORNEL_TEST_COMPUTER_NAME");
 }
 

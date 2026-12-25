@@ -7,7 +7,8 @@
 //! the listen address, where backups go, which a migration needs before it
 //! opens a database, the server's name, which a machine nobody sits at can
 //! be given no other way, the size of a satellite's cache of masters, the
-//! player's volume curve, and how a hub identifies its albums online.
+//! player's volume curve, how a hub identifies its albums online, and the
+//! MusicBrainz server it asks.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -271,6 +272,23 @@ impl Identification {
     }
 }
 
+/// The MusicBrainz server that a hub asks, and how fast: `[musicbrainz]` in
+/// `config.toml`, and nowhere else.
+#[cfg(feature = "musicbrainz")]
+pub use ritornel_musicbrainz::Server as MusicBrainzServer;
+
+/// Placeholder in a build without MusicBrainz, which asks no server.
+#[cfg(not(feature = "musicbrainz"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MusicBrainzServer {}
+
+#[cfg(not(feature = "musicbrainz"))]
+impl MusicBrainzServer {
+    fn new(_: Option<&str>, _: Option<u32>) -> Result<Self, &'static str> {
+        Ok(Self {})
+    }
+}
+
 /// The settings a run uses, each already resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
@@ -301,6 +319,7 @@ pub(crate) struct Settings {
     pub(crate) no_watch: bool,
     pub(crate) lookups: Lookups,
     pub(crate) identification: Identification,
+    pub(crate) musicbrainz: MusicBrainzServer,
     /// Where each was given.
     pub(crate) origins: Origins,
 }
@@ -365,6 +384,8 @@ struct File {
     lookups: LookupsFile,
     #[serde(default)]
     identification: IdentificationFile,
+    #[serde(default)]
+    musicbrainz: MusicBrainzFile,
 }
 
 /// Each is on unless it says otherwise.
@@ -382,6 +403,34 @@ struct IdentificationFile {
     /// test, and one for each step by its kind.
     #[serde(default)]
     policy: toml::Table,
+}
+
+/// Each value is of any type here, so that one of a wrong type is refused by
+/// its name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MusicBrainzFile {
+    url: Option<toml::Value>,
+    pace_ms: Option<toml::Value>,
+}
+
+impl MusicBrainzFile {
+    fn server(&self) -> Result<MusicBrainzServer, ConfigError> {
+        let refused = |why: String| ConfigError::MusicBrainz(why);
+        let url = self.url.as_ref().map(|url| {
+            let text = url.as_str();
+            text.ok_or_else(|| refused("url must be text".to_owned()))
+        });
+        let pace_ms = self.pace_ms.as_ref().map(|pace_ms| {
+            let whole = pace_ms.as_integer().and_then(|n| u32::try_from(n).ok());
+            whole.ok_or_else(|| {
+                let most = u32::MAX;
+                refused(format!("pace_ms must be a whole number from 0 to {most}"))
+            })
+        });
+        MusicBrainzServer::new(url.transpose()?, pace_ms.transpose()?)
+            .map_err(|error| refused(error.to_string()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -483,6 +532,9 @@ pub enum ConfigError {
     VolumeCurve(Origin),
     /// The identification policy cannot be used.
     Policy(PolicyError),
+    /// The MusicBrainz server cannot be asked, or not as fast. This says why,
+    /// from the name of the setting at fault.
+    MusicBrainz(String),
     /// A switch's environment variable, named here, is not `1`, `true`,
     /// `0` or `false`.
     Switch(&'static str),
@@ -538,6 +590,7 @@ impl fmt::Display for ConfigError {
             Self::Policy(error) => {
                 write!(f, "identification.policy in config.toml: {error}")
             }
+            Self::MusicBrainz(why) => write!(f, "config.toml: musicbrainz.{why}"),
             Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
             Self::Renamed(old, new) => write!(f, "{old} is no longer read: set {new} instead"),
         }
@@ -558,6 +611,7 @@ impl std::error::Error for ConfigError {
             | Self::Name(_)
             | Self::CacheBudget(_)
             | Self::VolumeCurve(_)
+            | Self::MusicBrainz(_)
             | Self::Switch(_)
             | Self::Renamed(..) => None,
         }
@@ -732,6 +786,7 @@ fn resolve(
         no_watch: switch(flags.no_watch, env(NO_WATCH_VAR), NO_WATCH_VAR)?,
         lookups,
         identification,
+        musicbrainz: file.musicbrainz.server()?,
         origins,
     })
 }
@@ -1468,6 +1523,7 @@ mod tests {
                     musicbrainz: true,
                 },
                 identification: Identification::default(),
+                musicbrainz: MusicBrainzServer::default(),
                 origins: Origins::default(),
             }
         );
@@ -1566,6 +1622,61 @@ mod tests {
         let refused = |file: &str| read(file).unwrap_err().to_string();
         assert!(refused("enable = false").contains("unknown field `enable`"));
         assert!(refused("musicbrainz = \"no\"").contains("expected a boolean"));
+    }
+
+    fn musicbrainz(file: &str) -> Result<MusicBrainzServer, ConfigError> {
+        let file = format!("[musicbrainz]\n{file}");
+        let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(&file));
+        resolved.map(|settings| settings.musicbrainz)
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    #[test]
+    fn musicbrainz_server_is_read_from_the_file() {
+        assert_eq!(musicbrainz("").unwrap(), MusicBrainzServer::default());
+        assert_eq!(
+            musicbrainz("url = \"http://mirror.example/ws/2\"\npace_ms = 0").unwrap(),
+            MusicBrainzServer::new(Some("http://mirror.example/ws/2"), Some(0)).unwrap()
+        );
+        for (file, why) in [
+            (
+                "url = \"http:/ws/2/http://test\"",
+                "url must be an http or https address, such as http://mirror.example/ws/2, with \
+                 no space, user name, password, query or fragment",
+            ),
+            (
+                "url = \"http://musicbrainz.org/ws/2\"",
+                "url must be https for musicbrainz.org",
+            ),
+            (
+                "pace_ms = 999",
+                "pace_ms must be 1000 or more for musicbrainz.org",
+            ),
+        ] {
+            assert_eq!(
+                musicbrainz(file).unwrap_err().to_string(),
+                format!("config.toml: musicbrainz.{why}")
+            );
+        }
+    }
+
+    #[test]
+    fn musicbrainz_value_of_a_wrong_type_is_refused_by_name() {
+        assert_eq!(
+            musicbrainz("url = 5").unwrap_err().to_string(),
+            "config.toml: musicbrainz.url must be text"
+        );
+        for pace in ["-1", "1.5", "\"0\"", "4294967296"] {
+            assert_eq!(
+                musicbrainz(&format!("pace_ms = {pace}"))
+                    .unwrap_err()
+                    .to_string(),
+                "config.toml: musicbrainz.pace_ms must be a whole number from 0 to 4294967295",
+                "{pace}"
+            );
+        }
+        let unknown = musicbrainz("pace = 0").unwrap_err().to_string();
+        assert!(unknown.contains("unknown field `pace`"), "{unknown}");
     }
 
     #[test]

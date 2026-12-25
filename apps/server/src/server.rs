@@ -368,21 +368,17 @@ impl Server {
                 origins: run.origins,
             })
         };
+        // A build with the test hooks identifies albums only where a test
+        // names a server. Its client sends nothing beyond loopback.
         #[cfg(any(test, feature = "test-hooks"))]
-        let musicbrainz_url = run.musicbrainz_url.as_deref();
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let musicbrainz_url = None;
-        // A build with the test hooks identifies albums against a loopback
-        // fake alone, so that no test reaches the service by default.
-        #[cfg(any(test, feature = "test-hooks"))]
-        let enabled = run.lookups.enabled && musicbrainz_url.is_some();
+        let enabled = run.lookups.enabled && run.musicbrainz != crate::MusicBrainzServer::default();
         #[cfg(not(any(test, feature = "test-hooks")))]
         let enabled = run.lookups.enabled;
         let policy = Arc::new(run.identification.policy()?);
         let services = run
             .lookups
             .musicbrainz
-            .then(|| crate::dispatch::catalogue(musicbrainz_url, Arc::clone(&policy)));
+            .then(|| crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)));
         let (catalogue, online) = services.flatten().unzip();
         let stores = OpenedStores::new(store, library);
         let core = Core::new(

@@ -6,12 +6,15 @@ use std::path::Path;
 use ritornel_contract::{CommandId, Frame, Request, RequestId};
 use ritornel_engine::identification::{DecisionOutcome, Identifiable};
 use ritornel_engine::{OsEntropy, ScanSettings, SystemClock};
+use ritornel_musicbrainz::MusicBrainz;
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
+use ritornel_source::Priority;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
 use crate::data_dir::DataDir;
+use crate::dispatch::corrections::services_over;
 use crate::dispatch::corrections::tests::{DISC, aiff, fitting_reply, scanned_with, write_disc_as};
 use crate::dispatch::{CoreServices, OpenedStores, catalogue};
 use crate::jobs::Worker;
@@ -41,12 +44,21 @@ fn policy(overrides: &str) -> Arc<Policy> {
 }
 
 fn services(fake: &FakeMusicBrainz, overrides: &str) -> CoreServices {
-    let (catalogue, online) = catalogue(Some(&fake.base_url()), policy(overrides)).unzip();
+    let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+    let (catalogue, online) = services_over(musicbrainz, policy(overrides));
     CoreServices {
-        catalogue,
-        online,
+        catalogue: Some(catalogue),
+        online: Some(online),
         ..CoreServices::default()
     }
+}
+
+/// What sends every request to `fake`, in `config.toml`.
+fn at(fake: &FakeMusicBrainz) -> String {
+    format!(
+        "[musicbrainz]\nurl = \"{}\"\npace_ms = 0\n",
+        fake.base_url()
+    )
 }
 
 /// Writes an album of three files that names this release at MusicBrainz.
@@ -1016,13 +1028,17 @@ async fn only_the_decisions_are_written() {
     rig.stop().await;
 }
 
-/// A server on `data`, with its settings and its requests sent to `fake`, and
-/// started with `--no-lookups` or without.
-async fn served(data: &Path, fake: Option<&FakeMusicBrainz>, no_lookups: bool) -> crate::Server {
+/// A server on `data`, with the settings there, and started with
+/// `--no-lookups` or without.
+async fn served(data: &Path, no_lookups: bool) -> crate::Server {
     let held = crate::HeldDir::take(data.to_owned()).unwrap();
     let env = crate::testing::env(&[]);
+    // As `serve` would, but for what this machine has.
     let flags = crate::config::Flags {
         no_lookups,
+        no_volumes: true,
+        no_media_session: true,
+        no_watch: true,
         ..Default::default()
     };
     let settings = crate::config::load(data, &flags, &env).unwrap();
@@ -1033,11 +1049,8 @@ async fn served(data: &Path, fake: Option<&FakeMusicBrainz>, no_lookups: bool) -
         Arc::new(OsEntropy),
         crate::Bounds::default(),
         crate::Run {
-            lookups: settings.lookups,
-            identification: settings.identification,
-            musicbrainz_url: fake.map(FakeMusicBrainz::base_url),
-            backup_dir: settings.backup_dir,
-            ..crate::Run::default()
+            keep_awake: false,
+            ..crate::serve::configured(&settings)
         },
     )
     .await
@@ -1083,7 +1096,12 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     for dir in [&data, &backups, &restored] {
         std::fs::create_dir(dir).unwrap();
     }
-    let config = |more: &str| format!("backup_dir = {:?}\n{more}", backups.to_str().unwrap());
+    let fake = FakeMusicBrainz::start();
+    fake.reply(DISC, 200, &fitting_reply().to_string());
+    let config = |more: &str| {
+        let (backups, fake) = (backups.to_str().unwrap(), at(&fake));
+        format!("backup_dir = {backups:?}\n{more}{fake}")
+    };
     // The first says nothing of lookups.
     let policy = "[identification]\npolicy.disc_id.outcome = \"attach\"\n";
     let [silent, on, off, without] = [
@@ -1094,8 +1112,6 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     ]
     .map(|lookups| config(&format!("{lookups}{policy}")));
     std::fs::write(data.join("config.toml"), &off).unwrap();
-    let fake = FakeMusicBrainz::start();
-    fake.reply(DISC, 200, &fitting_reply().to_string());
 
     let connect = async |server: &crate::Server| {
         let (outgoing, incoming) = server.connect_in_memory(ritornel_contract::TokenRole::Owner);
@@ -1113,7 +1129,7 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
         params.as_object_mut().unwrap().extend(more);
         serde_json::from_value(params).unwrap()
     }
-    let server = served(&data, Some(&fake), false).await;
+    let server = served(&data, false).await;
     let client = connect(&server).await;
     let created = client.call::<LibraryCreate>(&params(1, json!({}))).await;
     created.unwrap();
@@ -1138,7 +1154,7 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
         (&without, false),
     ] {
         std::fs::write(data.join("config.toml"), file).unwrap();
-        let server = served(&data, Some(&fake), no_lookups).await;
+        let server = served(&data, no_lookups).await;
         let services = &server.core().services;
         assert!(services.online.is_none(), "{file}");
         // Only without MusicBrainz does a listener's lookup ask nobody either.
@@ -1149,7 +1165,7 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     assert!(fake.seen().is_empty());
 
     std::fs::write(data.join("config.toml"), &silent).unwrap();
-    let server = served(&data, Some(&fake), false).await;
+    let server = served(&data, false).await;
     until("identified", || jobs_on(&data) == (1, 0)).await;
     let client = connect(&server).await;
     let taken = client.call::<ServerBackup>(&params(4, json!({}))).await;
@@ -1167,26 +1183,117 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     let dropped = library.execute("DELETE FROM release_identification", []);
     assert_eq!(dropped.unwrap(), 1);
     drop(library);
-    let server = served(&restored, Some(&fake), false).await;
+    let server = served(&restored, false).await;
     until("identified", || outcomes(&restored).len() == 1).await;
     server.stop().await.unwrap();
     assert_eq!(outcomes(&restored), ["attached"]);
     assert_eq!(fake.seen().len(), 2);
 }
 
-/// Whatever it is told, such a build has nobody to ask. There is no library
-/// here, so that this asks nobody either should that ever change.
+/// Whatever it is told, such a build asks nobody beyond this machine. There is
+/// no library here, so that nothing is asked by itself.
 #[tokio::test]
 async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
-    let scratch = Scratch::new();
-    std::fs::write(
-        scratch.path().join("config.toml"),
-        "[lookups]\nenabled = true\n",
-    )
-    .unwrap();
-    let server = served(scratch.path(), None, false).await;
-    assert!(server.core().services.online.is_none());
-    server.stop().await.unwrap();
+    let mirror = "[musicbrainz]\nurl = \"http://mirror.example/ws/2\"\n";
+    for (file, identifies) in [("[lookups]\nenabled = true\n", false), (mirror, true)] {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path().join("config.toml"), file).unwrap();
+        let server = served(scratch.path(), false).await;
+        let services = &server.core().services;
+        assert_eq!(services.online.is_some(), identifies, "{file}");
+        let catalogue = services.catalogue.as_ref().unwrap();
+        let question = catalogue.disc(DISC);
+        let asked = catalogue.ask(&question, Priority::Interactive);
+        assert_eq!(
+            asked.await.unwrap_err().to_string(),
+            "MusicBrainz is not asked by a test build (RITORNEL_TEST_LOOPBACK_ONLY)",
+            "{file}"
+        );
+        server.stop().await.unwrap();
+    }
+}
+
+/// The release that the files of `write_tagged` are, by this ID.
+fn fitting_release(id: &str) -> Value {
+    let artist = json!([{"name": "Fern Depot",
+        "artist": {"id": release_id(9), "name": "Fern Depot"}}]);
+    let track = |number: u32| {
+        json!({"title": "A Song", "length": (70 + 5 * number) * 1_000 / 75,
+            "recording": {"id": release_id(10 + number), "relations": []}})
+    };
+    json!({
+        "id": id, "title": "Album 1", "disambiguation": "", "artist-credit": artist,
+        "relations": [],
+        "release-group": {"title": "Album 1", "secondary-types": [], "artist-credit": artist,
+            "relations": []},
+        "media": [{"track-count": 3, "tracks": [track(1), track(2), track(3)]}],
+    })
+}
+
+/// MusicBrainz has merged the release that the files name into another, and
+/// sends whoever asks for it there, with the query they came with.
+#[tokio::test]
+async fn album_tagged_with_a_merged_release_is_the_one_it_became() {
+    let mut rig = Rig::with(ATTACH, |music| {
+        write_tagged(music, "Album 1", &release_id(1))
+    });
+    rig.fake.merge(&release_id(1), &release_id(2));
+    let became = release_id(2);
+    rig.fake.release(&became, &fitting_release(&became));
+    rig.start();
+    rig.ended(1).await;
+    let decided = rig.only();
+    assert_eq!(decided.outcome, DecisionOutcome::Attached, "{decided:?}");
+    assert_eq!(edition(&decided), release_id(2));
+    assert_eq!(rig.asked().len(), 2);
+    // It stands when the library is read again.
+    rig.restart(false).await;
+    rig.rescan().await;
+    assert_eq!(edition(&rig.only()), release_id(2));
+    rig.stop().await;
+}
+
+/// The redirect is followed as it is given, so what comes back is not all
+/// that was asked for, and cannot be read.
+#[tokio::test]
+async fn merged_release_is_a_failure_when_its_redirect_drops_the_query() {
+    let mut rig = Rig::with(ATTACH, |music| {
+        write_tagged(music, "Album 1", &release_id(1))
+    });
+    let there = format!("/ws/2/release/{}", release_id(2));
+    let moved = [("Location", there.as_str())];
+    rig.fake.reply_page_with(&release_id(1), 0, 301, &moved, "");
+    let became = release_id(2);
+    rig.fake.release(&became, &fitting_release(&became));
+    rig.start();
+    let jobs = rig.ended(1).await;
+    assert_eq!((jobs[0].done, jobs[0].failed), (1, 1));
+    assert!(rig.stored().is_empty());
+    let last = rig.fake.seen().pop().unwrap();
+    assert_eq!(last.path, there);
+    rig.stop().await;
+}
+
+/// On the real clock, since the requests are on the network. Two clients would
+/// send both at once.
+#[tokio::test]
+async fn listener_and_background_keep_one_pace() {
+    let rig = Rig::new("");
+    let evidence = rig.read().releases.remove(0).1;
+    let url = rig.fake.base_url();
+    let server = crate::MusicBrainzServer::new(Some(&url), Some(1_000)).unwrap();
+    let (catalogue, online) = catalogue(&server, policy("")).unwrap();
+    let question = catalogue.disc(DISC);
+    let mut unanswered = 0;
+    let began = Instant::now();
+    let (listener, background) = tokio::join!(
+        catalogue.ask(&question, Priority::Interactive),
+        online.identify(&evidence, &mut unanswered),
+    );
+    listener.unwrap();
+    background.unwrap().unwrap();
+    assert_eq!(rig.asked().len(), 2);
+    assert!(began.elapsed() >= Duration::from_secs(1));
 }
 
 /// Each release's album, edition, step and outcome are the same by the
@@ -1216,9 +1323,8 @@ async fn command_and_job_agree() {
         });
         stored.insert(line["release"].to_string(), line);
     }
-    let url = rig.fake.base_url();
     let data = rig.scratch.path().join("data");
-    let config = format!("[identification.policy]\n{policy}\n");
+    let config = format!("[identification.policy]\n{policy}\n{}", at(&rig.fake));
     std::fs::write(data.join("config.toml"), config).unwrap();
     rig.core.begin_shutdown();
     let (worker, task) = rig.running.take().unwrap();
@@ -1227,8 +1333,7 @@ async fn command_and_job_agree() {
     let said = tokio::task::spawn_blocking(move || {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let args = ["identify", "--data-dir", data.to_str().unwrap()];
-        let to_fake = [("RITORNEL_TEST_MUSICBRAINZ_URL", url.as_str())];
-        let env = crate::testing::env(&to_fake);
+        let env = crate::testing::env(&[]);
         let code = crate::run(args.map(Into::into), &env, &mut out, &mut err);
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
         String::from_utf8(out).unwrap()

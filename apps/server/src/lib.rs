@@ -80,7 +80,10 @@ pub use bounds::{
     TICKET_LIFE,
 };
 pub use cli::run;
-pub use config::{ConfigError, Identification, Listen, Lookups, Origin, Origins, TranscodeConfig};
+pub use config::{
+    ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
+    TranscodeConfig,
+};
 pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]
 pub use devices::SystemMtp;

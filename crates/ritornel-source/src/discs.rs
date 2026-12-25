@@ -66,7 +66,7 @@ pub struct CloseReleases {
 /// catalogue on this machine.
 pub trait DiscSource: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to.
-    fn description(&self) -> &'static Description;
+    fn description(&self) -> &Description;
 
     /// The version of how it reads its service's replies. It goes up
     /// whenever the same reply would read differently.

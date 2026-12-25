@@ -14,9 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::release::{ArtistCredit, Medium, RELEASE, contributors, identity, page};
-use crate::{
-    DESCRIPTION, DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found,
-};
+use crate::{DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found};
 
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
@@ -176,8 +174,8 @@ impl DiscMedium {
 }
 
 impl DiscSource for MusicBrainz {
-    fn description(&self) -> &'static Description {
-        &DESCRIPTION
+    fn description(&self) -> &Description {
+        &self.description
     }
 
     fn reader_version(&self) -> u32 {
@@ -487,7 +485,7 @@ mod tests {
     }
 
     async fn asked(fake: &FakeMusicBrainz) -> Result<Vec<DiscRelease>, Error> {
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         musicbrainz.disc_releases(DISC, Priority::Background).await
     }
 
@@ -539,7 +537,7 @@ mod tests {
     };
 
     async fn close_to(fake: &FakeMusicBrainz) -> Result<CloseReleases, Error> {
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let layout = LAYOUT();
         let close = musicbrainz.close_releases(&layout, Priority::Background);
         close.await
@@ -677,7 +675,7 @@ mod tests {
     async fn table_of_contents_that_no_disc_has_is_not_asked_about() {
         let fake = FakeMusicBrainz::start();
         fake.reply("-", 200, &page(0, 0, 0..0));
-        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         for (starts, lead_out) in [
             (vec![], 9),
             (vec![4, 4], 9),
