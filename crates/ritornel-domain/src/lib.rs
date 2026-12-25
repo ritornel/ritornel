@@ -11,6 +11,8 @@
 //!   the policy's two release rules imply are in `discs`.
 //! - [`identify`] tells whether a release that an online service describes is
 //!   the album some files hold (docs/internals/identification.md).
+//! - [`credits`] merges what online sources say about who made an album
+//!   (docs/internals/album-credits.md).
 //! - [`library`] is what those are given and what they return.
 //! - [`history`] derives plays from listens and judges them by the play
 //!   rule (docs/internals/history.md).
@@ -24,6 +26,7 @@
 //! See docs/internals/identity.md.
 
 pub mod catalog;
+pub mod credits;
 mod discs;
 pub mod extract;
 pub mod history;

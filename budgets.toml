@@ -66,7 +66,10 @@
 # Whether an online release is an album's adds 596: the policy and the fit test
 # in the domain (542), what a provider returns read for them in the engine
 # (41), and album titles and version notes from the providers (13).
-max_shipped_loc = 231089
+# The merge of album credits adds 801: 723 in the domain, 50 to read a
+# provider's release for it in the engine, and from the providers an artist's
+# own name and whether it stands for nobody in particular (28).
+max_shipped_loc = 231890
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -219,7 +222,8 @@ max_loc = 4200
 [crates."crates/ritornel-domain"]
 baseline_loc = 9709
 shipped = true
-max_loc = 12200
+# The merge of album credits adds 723 lines (11584 -> 12307).
+max_loc = 12307
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -256,7 +260,9 @@ shipped = true
 # The HTTP client and the limiter move to `ritornel-source`, and a release's
 # formats, country and year are read: 255 lines fewer (864 -> 609).
 # The album's title and version notes add 9.
-max_loc = 631
+# An artist's own name and the artists that stand for nobody in particular
+# add 16.
+max_loc = 647
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -265,7 +271,9 @@ shipped = true
 # and track positions, 790 lines. The album title and version notes that it
 # does not have add 2.
 # Keeping a release's pictures, labels, genres and styles adds 60.
-max_loc = 852
+# An artist's own name and the artists that stand for nobody in particular
+# add 10.
+max_loc = 862
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -284,7 +292,8 @@ shipped = true
 # The HTTP client and limiter that providers share, moved from
 # `ritornel-musicbrainz`, and editions and pressings add 371 (273 -> 644).
 # The album's title and version notes add 2.
-max_loc = 668
+# An artist's own name, and whether it stands for nobody in particular, add 2.
+max_loc = 670
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

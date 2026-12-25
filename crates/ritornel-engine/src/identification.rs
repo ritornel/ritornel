@@ -60,7 +60,9 @@ mod tests {
     fn artist(name: &str) -> Contributor {
         Contributor {
             name: name.to_owned(),
+            own_name: None,
             ids: Vec::new(),
+            placeholder: false,
         }
     }
 
