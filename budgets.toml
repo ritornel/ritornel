@@ -110,13 +110,13 @@
 # what a refusal keeps the steps from finding in the engine (59), the album of a
 # release from its services (6), the word and the errors for it in the store (6),
 # and passing over it in the desktop (6).
-# Fetching and storing who made each album adds 1,823: the job in the server and
+# Fetching and storing who made each album adds 1,827: the job in the server and
 # a switch for Discogs (915), its two tables in the catalogue (350), choosing an
 # album's editions and the format that a document is stored in, in the engine
-# (510), what is stored of a reply and which failures last in the plugin boundary
+# (514), what is stored of a reply and which failures last in the plugin boundary
 # (32), and which those are at Discogs, reading a release there that leaves out
 # what it has none of, and the address of its pages (16).
-max_shipped_loc = 239204
+max_shipped_loc = 239208
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

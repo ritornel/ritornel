@@ -10,7 +10,7 @@ pub use ritornel_catalog::credit_store::{
     Asked, Choice, Credited, Document, Matched, Said, Subject,
 };
 use ritornel_domain::identify::{Album, File, Identifier, Misfit, Policy, fit};
-use ritornel_source::{CreditDescription, Edition, ExternalId, Pressing, ReleaseCredits};
+use ritornel_source::{CreditDescription, Details, Edition, ExternalId, Pressing, ReleaseCredits};
 
 use crate::album_credits::identifier;
 use crate::credit_format::{FORMAT, is_readable, read, write};
@@ -53,8 +53,13 @@ pub fn documents(
     let Some(release) = said else {
         return vec![document(asked.clone(), Said::Absent)];
     };
-    let body = write(release);
-    let Some(body) = body.filter(|body| body.len() <= MOST_BYTES) else {
+    let fits = |of: &ReleaseCredits| write(of).filter(|body| body.len() <= MOST_BYTES);
+    // The details give way to the credits.
+    let without = || ReleaseCredits {
+        details: Details::default(),
+        ..release.clone()
+    };
+    let Some(body) = fits(release).or_else(|| fits(&without())) else {
         return vec![document(asked.clone(), Said::Unreadable)];
     };
     let carried = Some(identifier(&release.edition)).filter(|id| id != asked);
@@ -303,6 +308,26 @@ mod tests {
 
     fn id(value: &str) -> Identifier {
         identifier(&ExternalId::new("tin:release", value))
+    }
+
+    /// A release is stored without its details when they are too much for it, and
+    /// is not when it is too large itself.
+    #[test]
+    fn details_give_way_to_the_credits() {
+        let plain = release("1", "Tin Weather", &LENGTHS);
+        let kept = |said: &ReleaseCredits| {
+            let [document] = &documents("tin", &EDITIONS, &id("1"), Some(said))[..] else {
+                panic!("not one document");
+            };
+            credits_in(document)
+        };
+        let mut said = plain.clone();
+        said.details.genres = vec!["Rock".to_owned()];
+        assert_eq!(kept(&said), Some(said.clone()));
+        said.details.styles = vec!["S".repeat(MOST_BYTES)];
+        assert_eq!(kept(&said), Some(plain));
+        said.title = "T".repeat(MOST_BYTES);
+        assert_eq!(kept(&said), None);
     }
 
     /// Neither the one that was asked about nor the one it became is asked about
