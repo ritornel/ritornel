@@ -1,13 +1,17 @@
 //! MusicBrainz as a [`Catalogue`]: asks its web service about a CD by its
 //! disc ID and hands the reply over (merging pages into one reply when a disc
 //! has more than 25 releases). See "MusicBrainz lookups" in
-//! docs/internals/corrections.md.
+//! docs/internals/corrections.md. The core keeps each of those replies whole
+//! and reads it itself, so that a reply kept once can be read again without
+//! this crate or the network.
 //!
-//! It only fetches. The core keeps each reply whole and reads it itself, so
-//! that a reply kept once can be read again without this crate or the
-//! network. What leaves the machine is the disc ID and the fixed inclusions,
-//! under a User-Agent that names Ritornel and its version and nothing about
-//! who runs it.
+//! It is a [`CreditSource`](ritornel_source::CreditSource) too, over the same
+//! client and limits: it asks about a release by its MusicBrainz ID, reads
+//! the reply here ([`read_release`]), and hands over its credits.
+//!
+//! What leaves the machine is the disc ID or release ID and the fixed
+//! inclusions, under a User-Agent that names Ritornel and its version and
+//! nothing about who runs it.
 
 // Tests may unwrap and index. Everything else is held to the workspace's
 // lints, which CI denies.
@@ -24,6 +28,7 @@
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod limiter;
+mod release;
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
@@ -33,6 +38,7 @@ use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Questi
 use serde_json::Value;
 
 use crate::limiter::{Limiter, Place};
+pub use crate::release::{RELEASE_INCLUDES, read_release};
 
 /// The User-Agent every request carries, as MusicBrainz asks: the program,
 /// its version and where to learn about it.

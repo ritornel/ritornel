@@ -1,8 +1,8 @@
 //! A fake MusicBrainz on a loopback socket, for tests: recorded replies to
-//! disc lookups, by disc ID, and what it was asked.
+//! disc and release lookups, by ID, and what it was asked.
 //!
-//! It is small on purpose: one request a connection, and only disc
-//! lookups. A disc it has no reply for is not found.
+//! It is small on purpose: one request a connection, and only those
+//! lookups. A disc or release it has no reply for is not found.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -44,11 +44,11 @@ impl Recorded {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Each disc's default reply.
+    /// The default reply about each ID.
     replies: HashMap<String, Recorded>,
     /// Offset-specific replies, consulted before `replies`.
     pages: HashMap<(String, usize), Recorded>,
-    /// Discs whose next reply waits for the other end to be dropped.
+    /// IDs whose next reply waits for the other end to be dropped.
     held: HashMap<String, Receiver<()>>,
     seen: Vec<Seen>,
 }
@@ -89,17 +89,16 @@ impl FakeMusicBrainz {
         format!("http://{}/ws/2/", self.addr)
     }
 
-    /// Answers a lookup of `disc_id` with this status and JSON body from
-    /// now on.
-    pub fn reply(&self, disc_id: &str, status: u16, body: &str) {
-        self.reply_as(disc_id, status, "application/json", body);
+    /// Answers a lookup of `id` with this status and JSON body from now on.
+    pub fn reply(&self, id: &str, status: u16, body: &str) {
+        self.reply_as(id, status, "application/json", body);
     }
 
-    /// Answers a lookup of `disc_id` with this status, content type and
-    /// body from now on.
-    pub fn reply_as(&self, disc_id: &str, status: u16, content_type: &str, body: &str) {
+    /// Answers a lookup of `id` with this status, content type and body from
+    /// now on.
+    pub fn reply_as(&self, id: &str, status: u16, content_type: &str, body: &str) {
         lock(&self.state).replies.insert(
-            disc_id.to_owned(),
+            id.to_owned(),
             Recorded::new(status, &[("Content-Type", content_type)], body),
         );
     }
@@ -111,27 +110,27 @@ impl FakeMusicBrainz {
         self.reply_page_with(disc_id, offset, status, &json, body);
     }
 
-    /// Answers a lookup of `disc_id` at `offset` with this status, these
-    /// headers and this body from now on.
+    /// Answers a lookup of `id` at `offset` with this status, these headers
+    /// and this body from now on. A release has only an offset of 0.
     pub fn reply_page_with(
         &self,
-        disc_id: &str,
+        id: &str,
         offset: usize,
         status: u16,
         headers: &[(&str, &str)],
         body: &str,
     ) {
         lock(&self.state).pages.insert(
-            (disc_id.to_owned(), offset),
+            (id.to_owned(), offset),
             Recorded::new(status, headers, body),
         );
     }
 
-    /// Holds the next reply about `disc_id` back until what this returns
-    /// is dropped. The request is seen all the same.
-    pub fn hold(&self, disc_id: &str) -> SyncSender<()> {
+    /// Holds the next reply about `id` back until what this returns is
+    /// dropped. The request is seen all the same.
+    pub fn hold(&self, id: &str) -> SyncSender<()> {
         let (release, held) = sync_channel(0);
-        lock(&self.state).held.insert(disc_id.to_owned(), held);
+        lock(&self.state).held.insert(id.to_owned(), held);
         release
     }
 
@@ -164,15 +163,18 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
             user_agent = value.trim().to_owned();
         }
     }
-    let (disc, offset) = match path.strip_prefix("/ws/2/discid/") {
+    let asked = path
+        .strip_prefix("/ws/2/discid/")
+        .or_else(|| path.strip_prefix("/ws/2/release/"));
+    let (id, offset) = match asked {
         Some(rest) => match rest.split_once('?') {
-            Some((disc, query)) => {
+            Some((id, query)) => {
                 let offset = query
                     .split('&')
                     .find_map(|pair| pair.strip_prefix("offset="))
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or(0);
-                (disc, offset)
+                (id, offset)
             }
             None => (rest, 0),
         },
@@ -186,14 +188,14 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
         });
         let reply = state
             .pages
-            .get(&(disc.to_owned(), offset))
-            .or_else(|| state.replies.get(disc))
+            .get(&(id.to_owned(), offset))
+            .or_else(|| state.replies.get(id))
             .cloned()
             .unwrap_or_else(|| {
                 let json = [("Content-Type", "application/json")];
                 Recorded::new(404, &json, r#"{"error":"Not Found"}"#)
             });
-        (reply, state.held.remove(disc))
+        (reply, state.held.remove(id))
     };
     if let Some(held) = held {
         let _ = held.recv();
