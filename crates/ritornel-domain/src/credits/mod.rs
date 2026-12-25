@@ -3,14 +3,16 @@
 //! by name, and names, titles and identifiers are all it goes by. See
 //! docs/internals/album-credits.md.
 
+mod page;
 mod people;
 mod rule;
 mod titles;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use self::page::{Entry, EntryRole, Heading, Page, Section, Words, arrange};
 use self::people::{Identities, Mentions};
-use self::rule::{Album, Edition, People, STUDIO, Sheet, Titles, add, class_credits};
+use self::rule::{Album, Decided, Edition, STUDIO, Sheet, Titles, add, class_credits};
 use self::titles::{distinct, match_titles, name_form, normalise};
 use crate::identify::Identifier;
 
@@ -58,8 +60,28 @@ pub struct Credit {
     pub person: Person,
     /// The class of work, as an open word.
     pub class: String,
+    /// What they did. The merge goes by the class alone.
+    pub role: Role,
     /// On what: places in the release's own track list.
     pub scope: Scope,
+}
+
+/// What somebody did, in the source's own words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Role {
+    /// The role, such as `Guitar`, or a type of role, such as `instrument`.
+    pub name: String,
+    /// What the source adds to it.
+    pub qualifiers: Vec<Qualifier>,
+}
+
+/// One thing a source adds to a role.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Qualifier {
+    /// The qualifier, such as `Lead` or `violin`.
+    pub name: String,
+    /// The text given with it, if any.
+    pub value: Option<String>,
 }
 
 /// What a credit is for.
@@ -96,10 +118,23 @@ pub struct Credited {
     pub placeholder: bool,
     /// On which of the listener's tracks.
     pub scope: Scope,
+    /// What credited them in this class.
+    pub basis: Basis,
     /// Every credit that was taken to be of them: those of editions, by the
     /// identifier, and then those of recordings. They are of any class, and
     /// of any edition given, also one that had no say in this.
     pub credits: Vec<SourceCredit>,
+}
+
+/// What credited somebody in a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Basis {
+    /// The editions with the album's track list.
+    Compatible,
+    /// All of the editions, as those had nobody.
+    Editions,
+    /// The evidence of recordings.
+    Recordings,
 }
 
 /// What a release is evidence of.
@@ -144,25 +179,20 @@ impl Person {
 /// The order of the editions, and of credits and artists in any release,
 /// changes nothing but the places in [`Credited::credits`].
 pub fn merge(titles: &[&str], editions: &[Release], recordings: Option<&Release>) -> Credits {
-    let listed: Vec<String> = titles.iter().map(|title| normalise(title)).collect();
-    let ours = distinct(&listed);
-    let editions = each_once(editions);
-    let recorded = recordings.map(|release| (Lines::new(release, &ours), release));
-    // One with none of the titles is of other recordings, and says nothing.
-    let recorded = recorded.filter(|(lines, _)| lines.titles.iter().any(Option::is_some));
-    let recordings = recorded.as_ref().map(|(_, release)| *release);
+    let sources = Sources::new(titles, editions, recordings);
+    let Sources { listed, ours, .. } = &sources;
+    let editions: Vec<&Release> = sources.editions.iter().map(|(of, _)| *of).collect();
+    let recordings = sources.recordings.as_ref().map(|(of, _)| *of);
     let identities = Identities::new(&editions, recordings);
 
-    let sheets = editions.iter().map(|release| {
-        let lines = Lines::new(release, &ours);
-        Edition {
-            sheet: lines.sheet(release, &identities),
-            compatible: lines.all,
-        }
+    let sheets = sources.editions.iter().map(|(release, lines)| Edition {
+        sheet: lines.sheet(release, &identities),
+        compatible: lines.all,
     });
     let sheets: Vec<Edition> = sheets.collect();
+    let recorded = sources.recordings.as_ref();
     let mut recorded = recorded
-        .map(|(lines, release)| lines.sheet(release, &identities))
+        .map(|(release, lines)| lines.sheet(release, &identities))
         .unwrap_or_default();
 
     let classes: BTreeSet<&str> = sheets
@@ -176,7 +206,7 @@ pub fn merge(titles: &[&str], editions: &[Release], recordings: Option<&Release>
         placeholders: identities.placeholders(&editions, recordings),
         titles: ours.len(),
     };
-    let mut merged: BTreeMap<String, People> = BTreeMap::new();
+    let mut merged: BTreeMap<String, Decided> = BTreeMap::new();
     for class in classes {
         let recorded = recorded.remove(class).unwrap_or_default();
         let people = class_credits(class, &sheets, recorded, &album);
@@ -188,17 +218,47 @@ pub fn merge(titles: &[&str], editions: &[Release], recordings: Option<&Release>
     let credited: BTreeSet<Key> = merged.values().flat_map(|of| of.keys().cloned()).collect();
     let mentions = Mentions::new(&credited, &identities, &editions, recordings);
     let classes = merged.into_iter().map(|(class, people)| {
-        let people = people.iter().map(|(key, titles)| Credited {
+        let people = people.iter().map(|(key, (titles, basis))| Credited {
             keys: identities.keys(key),
             name: mentions.name(key).to_owned(),
             same_name: mentions.is_shared(key),
             placeholder: album.placeholders.contains(key),
-            scope: scope(titles, &ours, &listed),
+            scope: scope(titles, ours, listed),
+            basis: *basis,
             credits: mentions.credits(key),
         });
         (class, people.collect())
     });
     classes.collect()
+}
+
+/// What sources say about an album, on its own titles.
+struct Sources<'a> {
+    /// The plain form of each track's title.
+    listed: Vec<String>,
+    /// Those titles, once each.
+    ours: Vec<String>,
+    /// Each edition once.
+    editions: Vec<(&'a Release, Lines)>,
+    recordings: Option<(&'a Release, Lines)>,
+}
+
+impl<'a> Sources<'a> {
+    fn new(titles: &[&str], editions: &'a [Release], recordings: Option<&'a Release>) -> Self {
+        let listed: Vec<String> = titles.iter().map(|title| normalise(title)).collect();
+        let ours = distinct(&listed);
+        let on_ours = |release: &'a Release| (release, Lines::new(release, &ours));
+        let editions = each_once(editions).into_iter().map(on_ours).collect();
+        // One with none of the titles is of other recordings, and says nothing.
+        let recordings = recordings.map(on_ours);
+        let recordings = recordings.filter(|(_, lines)| lines.titles.iter().any(Option::is_some));
+        Self {
+            listed,
+            ours,
+            editions,
+            recordings,
+        }
+    }
 }
 
 /// The listener's tracks that have these of `ours`, the album's titles, where
@@ -214,11 +274,19 @@ fn scope(titles: &Titles, ours: &[String], listed: &[String]) -> Scope {
 }
 
 /// Each edition once, by its identifier. A source may have changed one in
-/// between, and of two that differ the same one is kept in any order.
+/// between, and of two that differ the same one is kept in any order. What
+/// somebody did decides only between two that are the same but for that.
 fn each_once(editions: &[Release]) -> Vec<&Release> {
+    let without_roles = |release: &Release| {
+        let mut release = release.clone();
+        for credit in &mut release.credits {
+            credit.role = Role::default();
+        }
+        release
+    };
     // By what it says first, and then by the order that it says it in.
     let said = |release: &Release| {
-        let mut said = release.clone();
+        let mut said = without_roles(release);
         said.acts.sort();
         for credit in &mut said.credits {
             if let Scope::Tracks(places) = &mut credit.scope {
@@ -227,7 +295,7 @@ fn each_once(editions: &[Release]) -> Vec<&Release> {
             }
         }
         said.credits.sort();
-        said
+        (said, without_roles(release))
     };
     let mut kept: BTreeMap<&Identifier, &Release> = BTreeMap::new();
     for release in editions {
@@ -267,6 +335,18 @@ impl Lines {
         }
     }
 
+    /// The listener's titles that a credit is on, or `None` if it is for
+    /// other tracks than theirs. When the source could not say which tracks,
+    /// it is on no titles.
+    fn place(&self, scope: &Scope) -> Option<Titles> {
+        let Scope::Tracks(places) = scope else {
+            return Some(None);
+        };
+        let titles = places.iter().filter_map(|place| *self.titles.get(*place)?);
+        let titles: BTreeSet<usize> = titles.collect();
+        (!titles.is_empty() || places.is_empty()).then_some(Some(titles))
+    }
+
     /// The release's credits, on the listener's titles.
     fn sheet<'a>(&self, release: &'a Release, identities: &Identities<'a>) -> Sheet {
         let mut sheet = Sheet::new();
@@ -274,18 +354,8 @@ impl Lines {
             let Some(key) = identities.key(release, &credit.person) else {
                 continue;
             };
-            let titles: Titles = match &credit.scope {
-                Scope::Album => None,
-                Scope::Tracks(places) => {
-                    let titles = places.iter().filter_map(|place| *self.titles.get(*place)?);
-                    let titles: BTreeSet<usize> = titles.collect();
-                    // It is for other tracks than the listener's. When the
-                    // source could not say which, its person still counts.
-                    if titles.is_empty() && !places.is_empty() {
-                        continue;
-                    }
-                    Some(titles)
-                }
+            let Some(titles) = self.place(&credit.scope) else {
+                continue;
             };
             add(sheet.entry(credit.class.clone()).or_default(), key, titles);
         }

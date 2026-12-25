@@ -1,0 +1,60 @@
+# How the credits of MusicBrainz, whose roles are types of relationship with
+# attributes, are worded on an album's page. `Vocabulary` in
+# crates/ritornel-domain says what each setting does. A type or attribute that
+# is not listed is printed by its name.
+schemes = ["musicbrainz:release"]
+typed = true
+# Attributes that stand for the text given with them.
+valued = ["task"]
+
+# Attributes that say something of somebody's rank.
+[flags]
+additional = "additional"
+assistant = "assistant"
+associate = "associate"
+co = "co"
+guest = "guest"
+solo = "solo"
+minor = "minor"
+executive = "executive"
+
+# Other words for some attributes.
+[attributes]
+vocal = "vocals"
+"12 string guitar" = "12-string guitar"
+"background vocals" = "backing vocals"
+"drums (drum set)" = "drums"
+keyboard = "keyboards"
+membranophone = "drums"
+"other vocals" = "vocals"
+
+# By type.
+[roles]
+producer = { person = true, rank = "producer" }
+writer = { person = true }
+composer = { person = true }
+lyricist = { person = true }
+librettist = { person = true }
+translator = { person = true }
+performer = { kind = "presence", person = true }
+instrument = { label = "instruments", kind = "presence", each = true }
+vocal = { label = "vocals", each = true }
+"performing orchestra" = { label = "orchestra" }
+conductor = { person = true }
+"chorus master" = { person = true }
+concertmaster = { person = true }
+arranger = { person = true }
+"instrument arranger" = { label = "arranger", person = true }
+"vocal arranger" = { person = true }
+orchestrator = { person = true }
+engineer = { person = true, rank = "engineer" }
+recording = { label = "engineer", person = true, rank = "engineer" }
+editor = { person = true }
+audio = { label = "audio engineer", person = true }
+sound = { label = "sound engineer", person = true }
+balance = { label = "balance engineer", person = true }
+"field recordist" = { person = true }
+mix = { label = "mixing engineer", person = true, rank = "mixing" }
+remixer = { person = true }
+"mix-DJ" = { label = "DJ mixer", person = true }
+mastering = { rank = "mastering" }

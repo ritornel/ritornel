@@ -45,6 +45,9 @@ pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, read_release};
 pub use crate::server::{Server, ServerError};
 
+/// How its roles are worded on an album's page, for the domain's `Words`.
+pub const ROLE_WORDS: &str = include_str!("words.toml");
+
 /// What a disc lookup asks to be included: each release's credits, its
 /// album, and its tracks' recordings.
 pub const DISC_INCLUDES: &str = "artist-credits+release-groups+recordings";

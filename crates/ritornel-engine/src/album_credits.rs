@@ -1,7 +1,7 @@
 //! What a provider says about who made a release, as the domain's merge reads
 //! it. The provider's types end here. See docs/internals/album-credits.md.
 
-use ritornel_domain::credits::{Credit, Person, Release, Scope, Track};
+use ritornel_domain::credits::{Credit, Person, Qualifier, Release, Role, Scope, Track};
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{self as source, Contributor, ExternalId, ReleaseCredits, TrackKind};
 
@@ -24,12 +24,24 @@ pub fn release(release: &ReleaseCredits) -> Release {
             .map(|credit| Credit {
                 person: person(&credit.contributor),
                 class: credit.class.clone(),
+                role: role(&credit.role),
                 scope: match &credit.scope {
                     source::Scope::Album => Scope::Album,
                     source::Scope::Tracks(places) => Scope::Tracks(places.clone()),
                 },
             })
             .collect(),
+    }
+}
+
+fn role(role: &source::Role) -> Role {
+    let qualifiers = role.qualifiers.iter().map(|of| Qualifier {
+        name: of.name.clone(),
+        value: of.value.clone(),
+    });
+    Role {
+        name: role.name.clone(),
+        qualifiers: qualifiers.collect(),
     }
 }
 
@@ -57,7 +69,7 @@ fn identifier(id: &ExternalId) -> Identifier {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_source::{Pressing, Role};
+    use ritornel_source::Pressing;
 
     use super::*;
 
@@ -77,9 +89,13 @@ mod tests {
         source::Credit {
             contributor,
             class: "player".to_owned(),
-            role: Role {
+            role: source::Role {
                 name: "Cello".to_owned(),
-                qualifiers: Vec::new(),
+                qualifiers: vec![source::Qualifier {
+                    name: "task".to_owned(),
+                    credited_as: Some("part".to_owned()),
+                    value: Some("solo".to_owned()),
+                }],
             },
             scope,
         }
@@ -130,6 +146,13 @@ mod tests {
             title: title.to_owned(),
             heading,
         };
+        let role = Role {
+            name: "Cello".to_owned(),
+            qualifiers: vec![Qualifier {
+                name: "task".to_owned(),
+                value: Some("solo".to_owned()),
+            }],
+        };
         let expected = Release {
             id: id("tin:release", "1"),
             acts: vec![person(
@@ -146,11 +169,13 @@ mod tests {
                 Credit {
                     person: person(None, "Ada Quill", "A. Quill"),
                     class: "player".to_owned(),
+                    role: role.clone(),
                     scope: Scope::Tracks(vec![1]),
                 },
                 Credit {
                     person: person(Some(id("tin:artist", "4")), "Trad.", "Trad."),
                     class: "player".to_owned(),
+                    role,
                     scope: Scope::Album,
                 },
             ],

@@ -100,7 +100,10 @@
 # 144: 98 in MusicBrainz's crate, which holds the rules for its address and pace,
 # and 46 in the server. Following a redirect within a service adds 20.
 # Saying what the switch for disc lookups is about adds 4.
-max_shipped_loc = 235020
+# Arranging an album's credits for its page adds 807: 794 in the domain, 11 in
+# the engine that hand the roles over, and one each for the words of Discogs
+# and MusicBrainz.
+max_shipped_loc = 235827
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -270,7 +273,9 @@ shipped = true
 # 10 beyond what one set of limits takes away. The order of the steps, and the
 # fewest files that each needs, add 30.
 # What is shown of a match adds 36.
-max_loc = 12653
+# Arranging merged credits for a page adds 794: reading how each source words its
+# roles, the vote on them, and the headings, order and tracks.
+max_loc = 13447
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -313,7 +318,8 @@ shipped = true
 # which identifiers it takes add 155 (642 -> 797).
 # The lookup by a table of contents, with its pages, adds 84. Another server's
 # address and pace, with what each may be, add 98 (883 -> 981).
-max_loc = 994
+# How it words its roles is a file, and adds 1.
+max_loc = 995
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -324,7 +330,8 @@ shipped = true
 # Keeping a release's pictures, labels, genres and styles adds 60.
 # An artist's own name and the artists that stand for nobody in particular
 # add 10. How long Discogs is left alone adds 6. Which identifiers it takes adds 3.
-max_loc = 863
+# How it words its roles is a file, and adds 1.
+max_loc = 864
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
