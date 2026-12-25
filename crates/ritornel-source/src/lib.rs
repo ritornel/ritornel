@@ -36,8 +36,8 @@ use std::time::Duration;
 
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
-    Evidence, ExternalId, Pressing, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track,
-    TrackKind, class,
+    Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Resolves, Role,
+    Scope, Track, TrackKind, class,
 };
 
 /// A boxed `Send` future returned by async plugin trait methods.

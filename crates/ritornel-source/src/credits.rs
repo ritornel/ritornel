@@ -216,8 +216,40 @@ pub struct Details {
     pub barcode: Option<String>,
     /// What each thing in the package is, such as `CD` or `Cassette`, in order.
     /// One is `None` where the source does not say, so that a release is only
-    /// told to be all of one kind when each of them is stated to be.
+    /// told to be all of one kind when each of them is stated to be. A source
+    /// may name several of a kind once.
     pub media: Vec<Option<String>>,
+    /// Its pictures, in the source's order.
+    pub pictures: Vec<Picture>,
+    /// The labels it is on.
+    pub labels: Vec<Label>,
+    /// Its genres, in the source's words.
+    pub genres: Vec<String>,
+    /// Its styles, which say more than a genre, in the source's words.
+    pub styles: Vec<String>,
+}
+
+/// A picture of a release that its source has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    /// Where the source has it, in its full size.
+    pub address: String,
+    /// How many pixels wide it is.
+    pub width: u32,
+    /// How many pixels high it is.
+    pub height: u32,
+    /// Whether the source has it as the main one.
+    pub is_primary: bool,
+}
+
+/// A label that a release is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    /// Its name.
+    pub name: String,
+    /// The release's number there, as the source writes it. It may be a word
+    /// that says there is none.
+    pub catalogue_number: String,
 }
 
 /// What a source's credits are evidence of. How they are weighed follows

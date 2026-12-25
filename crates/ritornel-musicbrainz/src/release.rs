@@ -280,6 +280,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         details: Details {
             barcode: release.barcode.filter(|barcode| !barcode.is_empty()),
             media: release.media.iter().map(|of| of.format.clone()).collect(),
+            // The reply has no pictures, and labels and genres are not asked for.
+            ..Details::default()
         },
     })
 }

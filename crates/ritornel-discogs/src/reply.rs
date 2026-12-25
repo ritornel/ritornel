@@ -7,11 +7,12 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ritornel_source::{
-    Contributor, Credit, Edition, Error, ExternalId, Pressing, ReleaseCredits, Scope, Track,
-    TrackKind,
+    Contributor, Credit, Details, Edition, Error, ExternalId, Label, Picture, Pressing,
+    ReleaseCredits, Scope, Track, TrackKind,
 };
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::positions::Positions;
 use crate::{ARTIST, MASTER, RELEASE, roles};
@@ -36,6 +37,45 @@ struct Release {
     year: Option<u64>,
     /// 0 or none for a release with no other edition.
     master_id: Option<u64>,
+    /// Left out for a release without pictures.
+    #[serde(default, deserialize_with = "usable")]
+    images: Vec<Image>,
+    #[serde(default, deserialize_with = "usable")]
+    labels: Vec<OnLabel>,
+    #[serde(default, deserialize_with = "usable")]
+    genres: Vec<String>,
+    #[serde(default, deserialize_with = "usable")]
+    styles: Vec<String>,
+}
+
+/// What of a list can be read. The credits do not need any of it, so a reply is
+/// not refused for it.
+fn usable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+    let list = match Value::deserialize(from)? {
+        Value::Array(list) => list,
+        _ => Vec::new(),
+    };
+    let read = list.into_iter().map(serde_json::from_value);
+    Ok(read.filter_map(Result::ok).collect())
+}
+
+#[derive(Deserialize)]
+struct Image {
+    /// `primary` or `secondary`.
+    #[serde(rename = "type")]
+    kind: String,
+    /// The full size. Empty in a reply to a request without a token.
+    uri: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize)]
+struct OnLabel {
+    name: String,
+    /// `none` for a release without one.
+    #[serde(default)]
+    catno: String,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +154,9 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         credits.extend(extras.flat_map(|extra| extra.credits(&scope)));
     }
 
+    let media = release.formats.iter().map(|of| Some(of.name.clone()));
+    let media = media.collect();
+    let pictures = release.images.into_iter().filter(|of| !of.uri.is_empty());
     let artists: Vec<_> = release.artists.iter().map(Artist::credited).collect();
     let year = release.year.and_then(|year| year.try_into().ok());
     let formats = release.formats.into_iter().map(|format| format.name);
@@ -141,8 +184,35 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
             .map(|id| ExternalId::new(MASTER, id.to_string()))
             .into_iter()
             .collect(),
-        details: ritornel_source::Details::default(),
+        details: Details {
+            media,
+            pictures: pictures.map(Image::read).collect(),
+            labels: release.labels.into_iter().map(OnLabel::read).collect(),
+            genres: release.genres,
+            styles: release.styles,
+            ..Details::default()
+        },
     })
+}
+
+impl Image {
+    fn read(self) -> Picture {
+        Picture {
+            address: self.uri,
+            width: self.width,
+            height: self.height,
+            is_primary: self.kind == "primary",
+        }
+    }
+}
+
+impl OnLabel {
+    fn read(self) -> Label {
+        Label {
+            name: self.name,
+            catalogue_number: self.catno,
+        }
+    }
 }
 
 impl Line {
@@ -273,7 +343,7 @@ pub(crate) fn unexpected(what: &str, problem: impl fmt::Display) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -377,6 +447,70 @@ mod tests {
         };
         assert_eq!(read.pressing, pressing);
         assert_eq!(read.links, [ExternalId::new("discogs:master", "70020002")]);
+    }
+
+    /// As the service sends it to a request with a token.
+    #[test]
+    fn details_are_kept_as_the_service_words_them() {
+        let image = |kind: &str, at: &str, width: u32| {
+            json!({"type": kind, "uri": at, "resource_url": at, "uri150": "https://img.example/s",
+                "width": width, "height": 600})
+        };
+        let label = |name: &str, catno: &str| {
+            json!({"id": 801, "name": name, "catno": catno, "entity_type": "1",
+                "entity_type_name": "Label", "resource_url": ""})
+        };
+        let mut release = reply(&[], &two_sides());
+        release["images"] = json!([
+            image("secondary", "https://img.example/back", 590),
+            image("primary", "https://img.example/front", 600),
+        ]);
+        release["labels"] = json!([label("Fern Depot", "FD 12"), label("Low Tide", "none")]);
+        release["genres"] = json!(["Rock", "Folk, World, & Country"]);
+        release["styles"] = json!(["Indie Rock"]);
+        let details = read(&release).details;
+        let picture = |address: &str, width, is_primary| Picture {
+            address: address.to_owned(),
+            width,
+            height: 600,
+            is_primary,
+        };
+        let pictures = [
+            picture("https://img.example/back", 590, false),
+            picture("https://img.example/front", 600, true),
+        ];
+        assert_eq!(details.pictures, pictures);
+        let labels = details.labels.iter();
+        let labels: Vec<_> = labels
+            .map(|of| (&*of.name, &*of.catalogue_number))
+            .collect();
+        assert_eq!(labels, [("Fern Depot", "FD 12"), ("Low Tide", "none")]);
+        assert_eq!(details.genres, ["Rock", "Folk, World, & Country"]);
+        assert_eq!(details.styles, ["Indie Rock"]);
+        // Each line of the formats, also one that is named before.
+        let media = ["Vinyl", "CD", "Vinyl"].map(|name| Some(name.to_owned()));
+        assert_eq!(details.media, media);
+    }
+
+    /// Without a token the addresses of the pictures are empty. A release that
+    /// has none of these leaves them out.
+    #[test]
+    fn details_that_are_missing_or_odd_cost_no_credits() {
+        let mut release = reply(&[extra(12, "Odile Farrow", "Written-By", "")], &two_sides());
+        let bare = read(&release);
+        let details = Details {
+            media: bare.details.media.clone(),
+            ..Details::default()
+        };
+        assert_eq!(bare.details, details);
+        release["images"] = json!([
+            {"type": "primary", "uri": "", "width": 600, "height": 600},
+            {"type": "secondary", "uri": "https://img.example/back", "width": null, "height": 1},
+        ]);
+        release["labels"] = json!([{"catno": "FD 12"}]);
+        release["genres"] = Value::Null;
+        release["styles"] = json!("Indie Rock");
+        assert_eq!(read(&release), bare);
     }
 
     #[test]
