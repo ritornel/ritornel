@@ -1,7 +1,7 @@
 # How an album's release is identified at an online service. The steps are
 # tried in order. Raise `version` with any change: what is attached to an album
 # records it.
-version = 3
+version = 4
 
 # A release that the album's files name by its ID at a service.
 [[step]]
@@ -50,6 +50,35 @@ outcome = "attach"
 # Which release stands for the album when several of its pressings fit:
 # `earliest`, the one of the earliest year where that is known, and of those
 # the one with the lowest ID.
+representative = "earliest"
+
+# As for `file_identifier`.
+[step.fit]
+min_files = 3
+length_tolerance_ms = 3000
+titles = 0.9
+artist = 0.8
+album = 0.8
+title = 0.8
+contained_title_over = 4
+without_note = 0.97
+names = 3
+various_over = 2
+various_files = 3
+
+# A release that has discs of about the lengths of the album's, by the same
+# rip logs and CUE sheets, for discs whose IDs are not known. Many albums have
+# discs of about one length, so the fit alone tells which it is, and the
+# edition never counts as owned. A match in an answer that may be incomplete
+# is only asked about, whatever `outcome` says.
+[[step]]
+kind = "toc"
+on = true
+outcome = "attach"
+# Whether to try it only when no step before it found a release to test. A tie
+# or an attached release ends the search in any case.
+only_without_candidate = true
+# As for `disc_id`.
 representative = "earliest"
 
 # As for `file_identifier`.

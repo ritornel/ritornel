@@ -7,6 +7,7 @@ use std::path::Path;
 
 use ritornel_domain::Facts;
 use ritornel_domain::identify::{Album, File, Identifier};
+use ritornel_domain::layout::Toc;
 use ritornel_store::{cold, migrate, sqlite};
 use rusqlite::Connection;
 
@@ -32,9 +33,9 @@ pub struct Evidence {
 pub struct Disc {
     /// Which of the album's files are its tracks, by their places from 0.
     pub files: Vec<usize>,
-    /// Its disc IDs. There is more than one when the logs and sheets beside
-    /// those files differ about where its first track starts.
-    pub ids: Vec<String>,
+    /// Its table of contents. There is more than one when the logs and sheets
+    /// beside those files differ about where its first track starts.
+    pub tocs: Vec<Toc>,
 }
 
 /// The library's releases with what each is identified by, as one read of
@@ -171,7 +172,7 @@ fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, V
         );
     }
     // By their files, in the order of the disc.
-    let mut found: HashMap<Id, BTreeMap<Vec<usize>, Vec<String>>> = HashMap::new();
+    let mut found: HashMap<Id, BTreeMap<Vec<usize>, Vec<Toc>>> = HashMap::new();
     for layout in layouts
         .iter()
         .filter(|of| !of.provisional && !of.whole_file)
@@ -188,7 +189,10 @@ fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, V
         };
         let files: Vec<usize> = on.iter().map(|(_, place)| *place).collect();
         let discs = found.entry(*release).or_default();
-        discs.entry(files).or_default().push(layout.disc_id.clone());
+        discs.entry(files).or_default().push(Toc {
+            starts: layout.offsets.clone(),
+            lead_out: layout.lead_out,
+        });
     }
     found.retain(|_, discs| {
         let mut taken = HashSet::new();
@@ -196,7 +200,7 @@ fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, V
     });
     let discs = found.into_iter().map(|(release, discs)| {
         let discs = discs.into_iter().filter(|(files, _)| files.is_sorted());
-        let discs = discs.map(|(files, ids)| Disc { files, ids });
+        let discs = discs.map(|(files, tocs)| Disc { files, tocs });
         (release, discs.collect())
     });
     discs.collect()

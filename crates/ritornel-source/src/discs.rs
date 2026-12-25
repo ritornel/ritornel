@@ -1,11 +1,22 @@
-//! Which releases have a CD, by its disc ID: what an online service says of
-//! each, as plain observations. Nothing here says which of them an album is.
+//! Which releases have a CD, by its disc ID or its table of contents: what an
+//! online service says of each, as plain observations. Nothing here says which
+//! of them an album is.
 
 use std::fmt;
 
 use crate::{BoxFuture, Contributor, Description, Error, ExternalId, Pressing, Priority, Track};
 
-/// One release that has a disc.
+/// A disc's table of contents: where each track starts and where the last
+/// one ends, in sectors, from where the disc's audio starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toc {
+    /// The start of each track, in order.
+    pub starts: Vec<u64>,
+    /// The end of the last.
+    pub lead_out: u64,
+}
+
+/// One release that a source names for a disc.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscRelease {
     /// The release.
@@ -34,10 +45,21 @@ pub struct DiscRelease {
 /// One disc of a [`DiscRelease`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Medium {
-    /// Whether it is the disc that was asked about.
+    /// Whether it is the disc that was asked about, in the answer about a disc
+    /// ID. Which medium is close to a table of contents is not said.
     pub is_disc: bool,
     /// Its tracks, in order.
     pub tracks: Vec<Track>,
+}
+
+/// The releases that have a disc of about some table of contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseReleases {
+    /// Those that the source gave.
+    pub releases: Vec<DiscRelease>,
+    /// Whether they are all it has. When they may not be, one that was left
+    /// out may be as good as any of them.
+    pub complete: bool,
 }
 
 /// Something that knows which releases have a disc: a service, or a
@@ -61,4 +83,12 @@ pub trait DiscSource: fmt::Debug + Send + Sync {
         disc_id: &'a str,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>;
+
+    /// Asks which releases have a disc with about this table of contents, in
+    /// the same way. A source may stop at the closest, and then says so.
+    fn close_releases<'a>(
+        &'a self,
+        toc: &'a Toc,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<CloseReleases, Error>>;
 }

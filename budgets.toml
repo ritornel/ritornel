@@ -76,7 +76,10 @@
 # identified by in the catalogue (160), which releases have a disc in the
 # plugin boundary (31) and in MusicBrainz's reader (155), which identifiers
 # Discogs takes (3), and the developer's `identify` command (133).
-max_shipped_loc = 232959
+# Looking an album up by its discs' tables of contents adds 209: 32 in the
+# domain, 71 in the engine, 4 in the catalogue, 15 in the plugin boundary, 84
+# for MusicBrainz and 3 in the server.
+max_shipped_loc = 233168
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -231,7 +234,8 @@ baseline_loc = 9709
 shipped = true
 # The merge of album credits adds 723 lines (11584 -> 12307).
 # Identifying an album by its discs adds 223 (12307 -> 12530).
-max_loc = 12530
+# The step for tables of contents adds 32.
+max_loc = 12562
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -272,7 +276,8 @@ shipped = true
 # add 16. How long MusicBrainz is left alone adds 8.
 # Which releases have a disc, read from the disc lookup's reply, and
 # which identifiers it takes add 155 (642 -> 797).
-max_loc = 810
+# The lookup by a table of contents, with its pages, adds 84.
+max_loc = 894
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -305,7 +310,8 @@ shipped = true
 # An artist's own name, and whether it stands for nobody in particular, add 2.
 # Resting after a refusal and sending the request again add 175 (648 -> 823).
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
-max_loc = 876
+# The question by a table of contents adds 15.
+max_loc = 891
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

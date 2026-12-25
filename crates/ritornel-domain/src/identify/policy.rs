@@ -22,16 +22,28 @@ pub enum Step<'a> {
     /// Tries the identifiers in an album's files.
     FileIdentifier(FileIdentifier<'a>),
     /// Tries the IDs of an album's discs.
-    DiscId(DiscId<'a>),
+    DiscId(Discs<'a>),
+    /// Tries the tables of contents of an album's discs.
+    Toc {
+        /// How.
+        discs: Discs<'a>,
+        /// Whether to try it only when no step before it found a release to
+        /// test.
+        only_without_candidate: bool,
+    },
 }
 
 /// The step that tries the identifiers in an album's files.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FileIdentifier<'a>(&'a FileIdentifierSettings);
 
-/// The step that tries the IDs of an album's discs.
+/// A step that tries an album's discs.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DiscId<'a>(&'a DiscIdSettings);
+pub struct Discs<'a> {
+    outcome: Outcome,
+    pub(super) representative: Representative,
+    fit: &'a Thresholds,
+}
 
 /// When a release fits, by one step of a [`Policy`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,6 +55,7 @@ impl Step<'_> {
         match self {
             Self::FileIdentifier(_) => "file_identifier",
             Self::DiscId(_) => "disc_id",
+            Self::Toc { .. } => "toc",
         }
     }
 
@@ -50,7 +63,7 @@ impl Step<'_> {
     pub fn outcome(self) -> Outcome {
         match self {
             Self::FileIdentifier(step) => step.0.outcome,
-            Self::DiscId(step) => step.0.outcome,
+            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.outcome,
         }
     }
 }
@@ -66,14 +79,10 @@ impl<'a> FileIdentifier<'a> {
     }
 }
 
-impl<'a> DiscId<'a> {
+impl<'a> Discs<'a> {
     /// When a release fits.
     pub fn limits(self) -> Limits<'a> {
-        Limits(&self.0.fit)
-    }
-
-    pub(super) fn representative(self) -> Representative {
-        self.0.representative
+        Limits(self.fit)
     }
 }
 
@@ -92,6 +101,7 @@ struct Settings {
 enum StepSettings {
     FileIdentifier(FileIdentifierSettings),
     DiscId(DiscIdSettings),
+    Toc(TocSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,9 +119,19 @@ pub(super) struct FileIdentifierSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct DiscIdSettings {
+struct DiscIdSettings {
     on: bool,
     outcome: Outcome,
+    representative: Representative,
+    fit: Thresholds,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TocSettings {
+    on: bool,
+    outcome: Outcome,
+    only_without_candidate: bool,
     representative: Representative,
     fit: Thresholds,
 }
@@ -227,7 +247,19 @@ impl Policy {
             StepSettings::FileIdentifier(step) => step
                 .on
                 .then_some(Step::FileIdentifier(FileIdentifier(step))),
-            StepSettings::DiscId(step) => step.on.then_some(Step::DiscId(DiscId(step))),
+            StepSettings::DiscId(step) => step.on.then_some(Step::DiscId(Discs {
+                outcome: step.outcome,
+                representative: step.representative,
+                fit: &step.fit,
+            })),
+            StepSettings::Toc(step) => step.on.then_some(Step::Toc {
+                discs: Discs {
+                    outcome: step.outcome,
+                    representative: step.representative,
+                    fit: &step.fit,
+                },
+                only_without_candidate: step.only_without_candidate,
+            }),
         })
     }
 
@@ -272,6 +304,7 @@ impl Settings {
                     step.fit.check()?;
                 }
                 StepSettings::DiscId(step) => step.fit.check()?,
+                StepSettings::Toc(step) => step.fit.check()?,
             }
         }
         Ok(())
@@ -374,7 +407,7 @@ mod tests {
         let policy = effective(overrides).unwrap();
         let found = policy.steps().find_map(|step| match step {
             Step::FileIdentifier(step) => Some(step.settings().clone()),
-            Step::DiscId(_) => None,
+            Step::DiscId(_) | Step::Toc { .. } => None,
         });
         found.unwrap()
     }
@@ -416,25 +449,37 @@ mod tests {
 
     #[test]
     fn discs_come_after_identifiers_in_the_files() {
-        assert_eq!(names(""), ["file_identifier", "disc_id"]);
+        assert_eq!(names(""), ["file_identifier", "disc_id", "toc"]);
         let shipped = shipped();
         let outcomes: Vec<_> = shipped.steps().map(Step::outcome).collect();
-        assert_eq!(outcomes, [Outcome::Attach; 2]);
+        assert_eq!(outcomes, [Outcome::Attach; 3]);
+        let last = shipped.steps().last();
+        let waits = |step| {
+            matches!(
+                step,
+                Step::Toc {
+                    only_without_candidate: true,
+                    ..
+                }
+            )
+        };
+        assert!(last.is_some_and(waits));
         // A release fits by the same limits, however it was found.
         let limits: Vec<_> = shipped
             .steps()
             .map(|step| match step {
                 Step::FileIdentifier(step) => step.limits(),
-                Step::DiscId(step) => step.limits(),
+                Step::DiscId(step) | Step::Toc { discs: step, .. } => step.limits(),
             })
             .collect();
-        assert_eq!(limits[0], limits[1]);
+        assert!(limits.iter().all(|of| *of == limits[0]));
     }
 
     #[test]
     fn step_that_is_off_is_not_given() {
-        assert_eq!(names("[file_identifier]\non = false"), ["disc_id"]);
-        assert_eq!(names("[disc_id]\non = false"), ["file_identifier"]);
+        assert_eq!(names("[file_identifier]\non = false"), ["disc_id", "toc"]);
+        assert_eq!(names("[disc_id]\non = false"), ["file_identifier", "toc"]);
+        assert_eq!(names("[toc]\non = false"), ["file_identifier", "disc_id"]);
     }
 
     #[test]
@@ -509,6 +554,13 @@ mod tests {
                 "unknown variant `latest`",
             ),
             ("[disc_id]\nfit.titles = 0", "over 0"),
+            ("[toc]\nfit.names = 0", "`names` is from 1"),
+            ("[toc]\nowned = true", "unknown field `owned`"),
+            ("[toc]\nonly_without_candidate = 1", "invalid type"),
+            (
+                "[disc_id]\nonly_without_candidate = true",
+                "unknown field `only_without_candidate`",
+            ),
             ("[disc_id]\nfit.names = 0", "`names` is from 1"),
             ("[file_identifier]\nschemes = []", "one word"),
             ("[file_identifier]\nschemes = [\"\"]", "one word"),
@@ -543,11 +595,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 3", "version = 0", "counts from 1"),
-            ("version = 3", "", "missing field `version`"),
+            ("version = 4", "version = 0", "counts from 1"),
+            ("version = 4", "", "missing field `version`"),
             (
-                "version = 3",
-                "version = 3\nname = \"x\"",
+                "version = 4",
+                "version = 4\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -562,6 +614,11 @@ mod tests {
                 "unknown field `weight`",
             ),
             ("titles = 0.9", "", "missing field `titles`"),
+            (
+                "only_without_candidate = true",
+                "",
+                "missing field `only_without_candidate`",
+            ),
             (
                 "representative = \"earliest\"",
                 "",
@@ -587,7 +644,7 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("3", 40));
+        assert_eq!((version, digest.len()), ("4", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
@@ -619,15 +676,15 @@ mod tests {
             assert!(seen.insert(changed), "{setting} = {value}");
         }
         for change in ["on = false", "outcome = \"ask\"", "fit.titles = 0.91"] {
-            assert!(
-                seen.insert(recorded(&format!("[disc_id]\n{change}"))),
-                "{change}"
-            );
+            for step in ["disc_id", "toc"] {
+                let changed = recorded(&format!("[{step}]\n{change}"));
+                assert!(seen.insert(changed), "{step}: {change}");
+            }
         }
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 3", "version = 4", 1);
+        let next = SHIPPED.replacen("version = 4", "version = 5", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("4-"));
+        assert!(next.recorded_version().starts_with("5-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
@@ -637,7 +694,7 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "3-ffd5d4446594c2fc6785c84c706180022b9d3d30"
+            "4-a94dc74a8682fd36538b0299617a0dd15488f092"
         );
     }
 }

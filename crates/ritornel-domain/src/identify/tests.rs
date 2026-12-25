@@ -84,7 +84,7 @@ fn identifier(scheme: &str, value: &str) -> Identifier {
 fn file_identifier(policy: &Policy) -> FileIdentifier<'_> {
     let found = policy.steps().find_map(|step| match step {
         Step::FileIdentifier(step) => Some(step),
-        Step::DiscId(_) => None,
+        Step::DiscId(_) | Step::Toc { .. } => None,
     });
     found.unwrap()
 }
@@ -622,7 +622,7 @@ fn identifiers_are_tried_by_scheme_and_then_by_files() {
 }
 
 /// A release named for a disc, with the media that are the disc.
-type Named = (DiscCandidate, Vec<usize>);
+type Named = (DiscCandidate, Option<Vec<usize>>);
 
 /// "Tin Weather" of four tracks, by its identifier, album and year, on one
 /// medium that is the disc.
@@ -633,7 +633,7 @@ fn on_disc((value, album, year): (&str, &str, Option<u16>)) -> Named {
         year,
         media: vec![4],
     };
-    (candidate, vec![0])
+    (candidate, Some(vec![0]))
 }
 
 /// The album, the release and whether it is owned, of an album of four files
@@ -642,7 +642,7 @@ fn by_discs(discs: &[(&[usize], &[Named])]) -> Result<(String, String, bool), Mi
     let policy = policy("");
     let step = policy.steps().find_map(|step| match step {
         Step::DiscId(step) => Some(step),
-        Step::FileIdentifier(_) => None,
+        Step::FileIdentifier(_) | Step::Toc { .. } => None,
     });
     let album = files(4);
     let mut search = DiscSearch::new(&album, step.unwrap());
@@ -731,7 +731,7 @@ fn edition_is_told_of_in_one_way() {
         for both in [[&one, &other], [&other, &one]] {
             let step = policy.steps().find_map(|step| match step {
                 Step::DiscId(step) => Some(step),
-                Step::FileIdentifier(_) => None,
+                Step::FileIdentifier(_) | Step::Toc { .. } => None,
             });
             let mut search = DiscSearch::new(&album, step.unwrap());
             let [first, second] = both.map(|of| [of.clone()]);
@@ -758,7 +758,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
     let on = |media: &[usize], is_disc: &[usize]| {
         let mut named = on_disc(("1", "a", None));
         named.0.media = media.to_vec();
-        [(named.0, is_disc.to_vec())]
+        [(named.0, Some(is_disc.to_vec()))]
     };
     let (first, second): (&[usize], &[usize]) = (&[0, 1], &[2, 3]);
     for (discs, expected) in [
@@ -837,7 +837,7 @@ fn files_tell_enough_or_none_is_asked_for() {
     for step in policy.steps() {
         let limits = match step {
             Step::FileIdentifier(step) => step.limits(),
-            Step::DiscId(step) => step.limits(),
+            Step::DiscId(step) | Step::Toc { discs: step, .. } => step.limits(),
         };
         assert_eq!(tells_enough(&files(3), limits), Ok(()));
         assert_eq!(tells_enough(&files(2), limits), Err(Misfit::TooFewFiles));
@@ -853,7 +853,7 @@ fn album_without_an_identifier_is_no_album() {
     let album = files(4);
     let step = policy.steps().find_map(|step| match step {
         Step::DiscId(step) => Some(step),
-        Step::FileIdentifier(_) => None,
+        Step::FileIdentifier(_) | Step::Toc { .. } => None,
     });
     for (scheme, value) in [("tin-album", ""), ("tin-album", " "), ("", "a"), (" ", "a")] {
         let both = ["1", "2"].map(|id| {
@@ -869,6 +869,7 @@ fn album_without_an_identifier_is_no_album() {
 #[test]
 fn misfits_have_names_of_their_own() {
     let names = [
+        Misfit::NoEvidence,
         Misfit::NoCandidate,
         Misfit::TooFewFiles,
         Misfit::UnknownLength,
@@ -884,4 +885,17 @@ fn misfits_have_names_of_their_own() {
     .map(Misfit::name);
     let distinct: BTreeSet<_> = names.iter().collect();
     assert_eq!(distinct.len(), names.len());
+}
+
+#[test]
+fn only_the_disc_id_makes_an_edition_owned() {
+    let (told, _) = on_disc(("1", "a", None));
+    let close = [(told, None)];
+    assert_eq!(by_disc(&close), says("a", "1", false));
+    // Nor when only one of two discs is known by it.
+    let mut two = on_disc(("1", "a", None));
+    two.0.media = vec![2, 2];
+    let close = [(two.0.clone(), None)];
+    let discs: [(&[usize], &[Named]); 2] = [(&[0, 1], &[two]), (&[2, 3], &close)];
+    assert_eq!(by_discs(&discs), says("a", "1", false));
 }

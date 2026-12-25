@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use self::names::{
     in_order, is_placeholder, is_various, likeness, plain, tidy, versions, without_note,
 };
-pub use self::policy::{DiscId, FileIdentifier, Limits, Outcome, Policy, PolicyError, Step};
+pub use self::policy::{Discs, FileIdentifier, Limits, Outcome, Policy, PolicyError, Step};
 use self::policy::{Representative, Thresholds};
 
 /// What a thing is called at a service: a scheme, such as
@@ -99,7 +99,7 @@ pub struct DiscMatch {
     /// The release that stands for it: one that fits.
     pub edition: Candidate,
     /// Whether the files are of that very release, as no other fits and each
-    /// of its media is a disc that is known.
+    /// of its media is a disc that is known by its ID.
     pub owned: bool,
 }
 
@@ -107,6 +107,8 @@ pub struct DiscMatch {
 /// several the last came nearest to fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Misfit {
+    /// There is nothing to look a release up by, so none was asked for.
+    NoEvidence,
     /// There is no release to test.
     NoCandidate,
     /// The album has too few files to tell by.
@@ -137,6 +139,7 @@ impl Misfit {
     /// A plain name for it.
     pub fn name(self) -> &'static str {
         match self {
+            Self::NoEvidence => "no_evidence",
             Self::NoCandidate => "no_candidate",
             Self::TooFewFiles => "too_few_files",
             Self::UnknownLength => "unknown_length",
@@ -221,10 +224,12 @@ pub fn identify<'a>(
 #[derive(Debug)]
 pub struct DiscSearch<'a> {
     album: &'a Album,
-    step: DiscId<'a>,
+    step: Discs<'a>,
     editions: BTreeMap<Identifier, Edition>,
     /// The files of the discs so far.
     files: BTreeSet<usize>,
+    /// Whether every release was named by a disc's ID.
+    exact: bool,
     discs: usize,
 }
 
@@ -246,23 +251,25 @@ pub struct Unusable;
 
 impl<'a> DiscSearch<'a> {
     /// The search for the album of these files, with no disc known.
-    pub fn new(album: &'a Album, step: DiscId<'a>) -> Self {
+    pub fn new(album: &'a Album, step: Discs<'a>) -> Self {
         Self {
             album,
             step,
             editions: BTreeMap::new(),
             files: BTreeSet::new(),
+            exact: true,
             discs: 0,
         }
     }
 
     /// Adds a disc: the places of its files in the album, from 0, and the
-    /// releases named for it, each with the places among its media of those
-    /// that are the disc.
+    /// releases named for it. One named by the disc's ID comes with the places
+    /// among its media of those that are the disc. One named for being close
+    /// comes without: any may be it, and none makes the edition owned.
     pub fn add(
         &mut self,
         files: &[usize],
-        releases: impl IntoIterator<Item = (DiscCandidate, Vec<usize>)>,
+        releases: impl IntoIterator<Item = (DiscCandidate, Option<Vec<usize>>)>,
     ) -> Result<(), Unusable> {
         for (told, is_disc) in releases {
             let (album, limits) = (self.album, self.step.limits());
@@ -279,10 +286,9 @@ impl<'a> DiscSearch<'a> {
             if edition.told != told || nameless {
                 return Err(Unusable);
             }
-            if is_disc
-                .iter()
-                .any(|medium| told.on(*medium, album) == files)
-            {
+            self.exact &= is_disc.is_some();
+            let may_be = is_disc.unwrap_or_else(|| (0..told.media.len()).collect());
+            if may_be.iter().any(|medium| told.on(*medium, album) == files) {
                 edition.discs.insert(self.discs);
             }
         }
@@ -305,7 +311,7 @@ impl<'a> DiscSearch<'a> {
                 Ok(()) => fitting.push(&edition.told),
             }
         }
-        let stands = match self.step.representative() {
+        let stands = match self.step.representative {
             Representative::Earliest => fitting
                 .iter()
                 .min_by_key(|of| (of.year.is_none(), of.year, &of.release.id)),
@@ -320,7 +326,7 @@ impl<'a> DiscSearch<'a> {
         Ok(DiscMatch {
             album: stands.album.clone(),
             edition: stands.release.clone(),
-            owned: fitting.len() == 1 && self.files.len() == numbered.count(),
+            owned: self.exact && fitting.len() == 1 && self.files.len() == numbered.count(),
         })
     }
 }
