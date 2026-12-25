@@ -492,6 +492,7 @@ async fn service_that_is_down_is_left_alone() {
     // after one fewer, as the last before them got no answer either.
     rig.pass_time(Duration::from_secs(3_601)).await;
     rig.asked_times(9).await;
+    rig.waiting().await;
     rig.look_again().await;
     let all = rig.asked();
     assert_eq!(all.len(), 9);
@@ -1777,6 +1778,12 @@ async fn end_of_a_job_is_written_until_it_is_saved() {
     );
     rig.start();
     rig.asked_times(1).await;
+    // The hour until it is tried again starts before what failed is listed.
+    let job = ritornel_contract::JobId::from(rig.jobs()[0].public_id);
+    until("listed the failure", || {
+        rig.call("jobs.get", json!({"jobId": job}))["failedItems"][0].is_object()
+    })
+    .await;
     // Not even in two hours.
     for _ in 0..2 {
         rig.pass_time(Duration::from_secs(3_601)).await;
