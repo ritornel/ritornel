@@ -134,6 +134,11 @@ fn every_file_needs_its_track_and_every_track_a_file() {
 }
 
 #[test]
+fn nothing_fits_a_release_without_tracks() {
+    assert_eq!(judged(&files(0), &release(0)), Err(Misfit::TrackCount));
+}
+
+#[test]
 fn each_length_is_within_the_tolerance() {
     for (off, expected) in [
         (3_000, Ok(())),

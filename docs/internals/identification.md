@@ -81,7 +81,7 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 | Rule | Reason when it fails (`Misfit`) |
 |---|---|
 | Every file and every track of the release has a known length, hidden tracks too. | `UnknownLength` |
-| There are as many tracks as files. | `TrackCount` |
+| There are as many tracks as files, and at least one. | `TrackCount` |
 | Each file is within 3 seconds of its track. | `Lengths` |
 | At least 9 in 10 titles match, in order. | `Titles` |
 | An artist's name is at least 0.8 alike. | `Artist` |

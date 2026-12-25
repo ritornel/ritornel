@@ -92,7 +92,7 @@
 # setting add 195: 145 in the server, 30 in the domain, 17 in the store and 3
 # in the engine.
 # A stored form of its own for a match adds 101 in the catalogue.
-max_shipped_loc = 234457
+max_shipped_loc = 234458
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -332,7 +332,7 @@ shipped = true
 # Resting after a refusal and sending the request again add 175 (648 -> 823).
 # Which releases have a disc and which identifiers a source takes add 31 (823 -> 854).
 # The question by a table of contents adds 15.
-max_loc = 890
+max_loc = 891
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

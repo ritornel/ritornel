@@ -460,7 +460,8 @@ impl Said {
         tracks: &[&CandidateTrack],
         limits: &Thresholds,
     ) -> Result<(), Misfit> {
-        if tracks.len() != self.titles.len() {
+        // Without a track there is nothing to compare, and nothing fits.
+        if tracks.is_empty() || tracks.len() != self.titles.len() {
             return Err(Misfit::TrackCount);
         }
         let near = self.lengths.iter().zip(tracks).all(|(ours, track)| {
