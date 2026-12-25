@@ -204,13 +204,6 @@ impl CreditServices {
         sources.find(|source| key_of(*source) == key)
     }
 
-    /// Whether a source is asked about this link as a release of its own. One
-    /// that is not here is taken to be.
-    pub(crate) fn takes(&self, source: &str, link: &Identifier) -> bool {
-        let source = self.by_key(source);
-        source.is_none_or(|source| source.takes(&external(link)))
-    }
-
     /// The keys of the sources of editions.
     fn of_editions(&self) -> impl Iterator<Item = Key> {
         let sources = self.sources.iter().map(|source| &**source);

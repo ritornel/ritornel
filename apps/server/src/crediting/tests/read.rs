@@ -612,15 +612,68 @@ async fn damaged_link_that_was_rejected_is_waited_for() {
     rig.stop().await;
 }
 
+/// Has the list of the album's master asked for in vain, as for another album,
+/// by the reader that this document is of.
+fn without_a_list(rig: &Rig, like: &Subject) {
+    let no_list = Document {
+        of: subject_of("discogs:master", master(1)),
+        snapshot: None,
+        version: rig.read().documents[like].version,
+        said: Said::Absent,
+    };
+    let keep = |library: &LibraryStore| store(library, vec![no_list]);
+    let kept = rig.core.with_library(|_, library| keep(library));
+    kept.unwrap().unwrap();
+}
+
+/// The links to the album number 1: to its master, and then to eight releases.
+fn master_and_eight() -> Vec<String> {
+    let releases = (1..=8).map(|nth| format!("release/{}", edition(1, nth)));
+    [format!("master/{}", master(1))]
+        .into_iter()
+        .chain(releases)
+        .collect()
+}
+
+/// Which links are to editions is the same without a token. The last of eight
+/// is the only one of the album, until MusicBrainz has another title for it.
+#[tokio::test]
+async fn edition_of_another_album_leaves_the_page_without_a_token_too() {
+    let mut rig = Rig::new(1, With::Token);
+    credited_with(&rig, 1, &master_and_eight());
+    (1..=7).for_each(|nth| {
+        let id = edition(1, nth);
+        rig.discogs.release(id, &misprinted(id));
+    });
+    let eighth = edition(1, 8);
+    let printed = drummed(&printed(1, eighth, 3), "Tom Reed");
+    rig.discogs.release(eighth, &printed);
+    rig.start();
+    rig.settled(1).await;
+    without_a_list(&rig, &subject_of("discogs:release", eighth));
+    let id = only_release(&rig);
+    assert_eq!(rig.editions(1), Some(vec![eighth]));
+    assert_eq!(names(&credits(&rig, &id)), ["Tom Reed"]);
+
+    rig.restart(With::NoToken).await;
+    let mut renamed = described(1, &master_and_eight());
+    renamed["title"] = json!("Low Tide");
+    renamed["release-group"]["title"] = json!("Low Tide");
+    rig.musicbrainz.release(&release_id(1), &renamed);
+    look_up(&rig, 0x9c, &release_id(1)).await;
+    rig.settled(1).await;
+    for with in [With::NoToken, With::Token] {
+        rig.crash(with).await;
+        assert_eq!(names(&credits(&rig, &id)), [""; 0]);
+    }
+}
+
 /// Eight links are asked about, and the link to their album is none of them. It
 /// has a document when another album had its list asked for in vain.
 #[tokio::test]
 async fn link_to_the_editions_is_not_counted_among_those_asked_about() {
     let mut rig = Rig::new(1, With::Token);
-    let of_album = [format!("master/{}", master(1))].into_iter();
-    let of_others = (1..=8).map(|nth| format!("release/{}", edition(1, nth)));
-    let links: Vec<String> = of_album.chain(of_others).collect();
-    credited_with(&rig, 1, &links);
+    credited_with(&rig, 1, &master_and_eight());
     (1..=8).for_each(|nth| {
         let id = edition(1, nth);
         rig.discogs.release(id, &misprinted(id));
@@ -630,15 +683,7 @@ async fn link_to_the_editions_is_not_counted_among_those_asked_about() {
     assert_eq!(rig.asked_discogs().len(), 8);
     rig.crash(With::Token).await;
     let eighth = subject_of("discogs:release", edition(1, 8));
-    let no_list = Document {
-        of: subject_of("discogs:master", master(1)),
-        snapshot: None,
-        version: rig.read().documents[&eighth].version,
-        said: Said::Absent,
-    };
-    let keep = |library: &LibraryStore| store(library, vec![no_list]);
-    let kept = rig.core.with_library(|_, library| keep(library));
-    kept.unwrap().unwrap();
+    without_a_list(&rig, &eighth);
     let id = only_release(&rig);
     assert_eq!(states(&credits(&rig, &id)), ["fetched", "absent"]);
     replace(&rig, eighth, "{}");

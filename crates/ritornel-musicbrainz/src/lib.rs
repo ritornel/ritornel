@@ -42,7 +42,7 @@ use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Questi
 use serde_json::Value;
 
 pub use crate::disc::{read_close, read_disc};
-pub use crate::release::{RELEASE_INCLUDES, page, read_release};
+pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};
 pub use crate::server::{Server, ServerError};
 
 /// How its roles are worded on an album's page, for the domain's `Words`.

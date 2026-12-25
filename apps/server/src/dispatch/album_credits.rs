@@ -25,6 +25,8 @@ struct Known {
     name: &'static str,
     /// The address of its page about a release of its own.
     page: fn(&ExternalId) -> Option<String>,
+    /// Whether an ID is of a release of its own.
+    takes: fn(&ExternalId) -> bool,
 }
 
 /// The services, in the order they are asked: the one of recordings, and then
@@ -35,12 +37,14 @@ const SERVICES: &[Known] = &[
         key: ritornel_musicbrainz::KEY,
         name: ritornel_musicbrainz::NAME,
         page: ritornel_musicbrainz::page,
+        takes: ritornel_musicbrainz::takes,
     },
     #[cfg(feature = "discogs")]
     Known {
         key: ritornel_discogs::KEY,
         name: ritornel_discogs::NAME,
         page: ritornel_discogs::page,
+        takes: ritornel_discogs::takes,
     },
 ];
 #[cfg(not(feature = "musicbrainz"))]
@@ -98,9 +102,10 @@ impl Core {
         let Some(matched) = evidence.matched else {
             return Ok(answer);
         };
-        let services = self.services.credits.as_ref();
+        // By the service, and not by whether this run may ask it.
         let takes = |source: &str, link: &Identifier| {
-            services.is_none_or(|services| services.takes(source, link))
+            let mut known = SERVICES.iter().filter(|known| known.key == source);
+            known.any(|known| (known.takes)(&external(link)))
         };
         let counted = Counted::of(&matched, self.services.policy.as_deref(), takes);
         answer.providers = self.providers(&matched.album, &counted);

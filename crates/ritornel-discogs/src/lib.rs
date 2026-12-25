@@ -229,6 +229,11 @@ fn id_in<'a>(scheme: &str, id: &'a ExternalId) -> Result<&'a str, Error> {
     Ok(number)
 }
 
+/// Whether this is the ID of a release at Discogs, and none of a master.
+pub fn takes(release: &ExternalId) -> bool {
+    id_in(RELEASE, release).is_ok()
+}
+
 /// The page about a release or a master at Discogs, for a person to open.
 pub fn page(id: &ExternalId) -> Option<String> {
     let kind = [(RELEASE, "release"), (MASTER, "master")];
@@ -246,7 +251,7 @@ impl CreditSource for Discogs {
     }
 
     fn takes(&self, release: &ExternalId) -> bool {
-        id_in(RELEASE, release).is_ok()
+        takes(release)
     }
 
     fn page(&self, release: &ExternalId) -> Option<String> {
