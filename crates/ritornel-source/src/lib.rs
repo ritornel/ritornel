@@ -28,7 +28,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub use credits::{
-    Contributor, Credit, CreditDescription, CreditSource, Evidence, ExternalId, Qualifier,
+    Contributor, Credit, CreditDescription, CreditSource, Details, Evidence, ExternalId, Qualifier,
     ReleaseCredits, Resolves, Role, Scope, Track, TrackKind, class,
 };
 

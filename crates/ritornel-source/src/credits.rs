@@ -147,6 +147,20 @@ pub struct ReleaseCredits {
     pub credits: Vec<Credit>,
     /// The same album at other services.
     pub links: Vec<ExternalId>,
+    /// What else it says.
+    pub details: Details,
+}
+
+/// What a source says about a release that its credits do not need. It is kept,
+/// and nothing reads it yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Details {
+    /// The barcode, as the source writes it.
+    pub barcode: Option<String>,
+    /// What each thing in the package is, such as `CD` or `Cassette`, in order.
+    /// One is `None` where the source does not say, so that a release is only
+    /// told to be all of one kind when each of them is stated to be.
+    pub media: Vec<Option<String>>,
 }
 
 /// What a source's credits are evidence of. How they are weighed follows

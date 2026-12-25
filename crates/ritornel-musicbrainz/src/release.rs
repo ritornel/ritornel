@@ -7,9 +7,9 @@ use std::fmt;
 use std::time::Duration;
 
 use ritornel_source::{
-    BoxFuture, Contributor, Credit, CreditDescription, CreditSource, Description, Error, Evidence,
-    ExternalId, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track, TrackKind,
-    class,
+    BoxFuture, Contributor, Credit, CreditDescription, CreditSource, Description, Details, Error,
+    Evidence, ExternalId, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track,
+    TrackKind, class,
 };
 use serde::Deserialize;
 
@@ -81,6 +81,8 @@ const MOST_RECORDINGS: usize = 500;
 struct Release {
     id: String,
     title: String,
+    /// Empty for a release that is known to have none.
+    barcode: Option<String>,
     artist_credit: Vec<ArtistCredit>,
     release_group: ReleaseGroup,
     media: Vec<Medium>,
@@ -112,6 +114,7 @@ struct Artist {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Medium {
+    format: Option<String>,
     /// How many `tracks` there are, without the hidden and data ones.
     track_count: usize,
     pregap: Option<ReleaseTrack>,
@@ -256,6 +259,10 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         tracks: tracks.iter().map(|(kind, of)| of.read(*kind)).collect(),
         credits,
         links,
+        details: Details {
+            barcode: release.barcode.filter(|barcode| !barcode.is_empty()),
+            media: release.media.iter().map(|of| of.format.clone()).collect(),
+        },
     })
 }
 
@@ -635,6 +642,36 @@ mod tests {
         let read_other = read(&other);
         assert_eq!(read_other.artists[0].ids[0].value, mbid(4));
         assert_eq!(read_other.album_artists, read_here.album_artists);
+    }
+
+    /// One whose format is not stated is there too, so the release is not taken
+    /// for one of cassettes alone.
+    #[test]
+    fn each_medium_is_kept_with_its_format() {
+        let mut two = reply(&[], &[], &[]);
+        two["media"] = json!([
+            {"position": 1, "track-count": 0, "format": "Cassette"},
+            {"position": 2, "track-count": 0, "format": null},
+            {"position": 3, "track-count": 0, "format": "Cassette"},
+        ]);
+        let cassette = || Some("Cassette".to_owned());
+        assert_eq!(read(&two).details.media, [cassette(), None, cassette()]);
+        // As the replies of other tests have it.
+        assert_eq!(read(&reply(&[], &[], &[])).details.media, [None]);
+    }
+
+    #[test]
+    fn barcode_is_kept_when_there_is_one() {
+        let mut release = reply(&[], &[], &[]);
+        assert_eq!(read(&release).details.barcode, None);
+        for (barcode, kept) in [
+            (json!("0600000000017"), Some("0600000000017")),
+            (json!(""), None),
+            (Value::Null, None),
+        ] {
+            release["barcode"] = barcode;
+            assert_eq!(read(&release).details.barcode.as_deref(), kept);
+        }
     }
 
     #[test]
