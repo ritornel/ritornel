@@ -259,20 +259,21 @@ fn reply_matches(planned: &str, method: &str, params: &Value) -> bool {
             .get("scope")
             .and_then(|s| s.get("subject"))
             .is_some_and(|s| !s.is_null());
-        let span_shape = match (
-            params
-                .get("scope")
-                .and_then(|s| s.get("fromDate"))
-                .and_then(Value::as_str),
-            params
-                .get("scope")
-                .and_then(|s| s.get("toDate"))
-                .and_then(Value::as_str),
-        ) {
-            (Some(from), Some(to)) if from.ends_with("-01-01") && to.ends_with("-12-31") => {
-                Some("year")
-            }
-            (Some(_), Some(_)) => Some("month"),
+        let from = params
+            .get("scope")
+            .and_then(|s| s.get("fromDate"))
+            .and_then(Value::as_str);
+        let to = params
+            .get("scope")
+            .and_then(|s| s.get("toDate"))
+            .and_then(Value::as_str);
+        let span_year = from.zip(to).and_then(|(f, t)| {
+            f.strip_suffix("-01-01")
+                .filter(|y| t.strip_suffix("-12-31") == Some(*y))
+        });
+        let span_shape = match (span_year, from, to) {
+            (Some(_), _, _) => Some("year"),
+            (None, Some(_), Some(_)) => Some("month"),
             _ => None,
         };
         return match tag {
@@ -280,9 +281,13 @@ fn reply_matches(planned: &str, method: &str, params: &Value) -> bool {
             "sub-month" => by == Some("month") && has_subject,
             other => by.is_some_and(|b| {
                 other == b
-                    || span_shape.is_some_and(|shape| {
-                        other.strip_prefix(b).and_then(|s| s.strip_prefix(':')) == Some(shape)
-                    })
+                    || other
+                        .strip_prefix(b)
+                        .and_then(|s| s.strip_prefix(':'))
+                        .is_some_and(|rest| {
+                            span_shape == Some(rest)
+                                || span_year.is_some_and(|y| rest.strip_prefix("year:") == Some(y))
+                        })
             }),
         };
     }
@@ -7924,7 +7929,7 @@ fn stepping_to_another_years_month_mid_load_replaces_in_flight_year_span(
         // Open 2016-03 with 2016 year span held open:
         reply("history.span:day_hour:month", span_2016_mar),
         GatedReply {
-            method: "history.span:day:year",
+            method: "history.span:day:year:2016",
             outcome: Ok(span_2016_year),
             gate: Some(gate_2016),
         },
@@ -7933,7 +7938,7 @@ fn stepping_to_another_years_month_mid_load_replaces_in_flight_year_span(
         reply("history.songs", empty("songs")),
         // Step to 2018-03 while 2016 year span is still in flight -> must load 2018!
         reply("history.span:day_hour:month", span_2018_mar),
-        reply("history.span:day:year", span_2018_year),
+        reply("history.span:day:year:2018", span_2018_year),
         reply("history.artists", empty("artists")),
         reply("history.albums", empty("albums")),
         reply("history.songs", empty("songs")),
@@ -12776,7 +12781,7 @@ fn around_play_landing_in_different_year_syncs_new_year_span(cx: &mut gpui::Test
         reply("history.songs", empty("songs")),
         // Initial restore asks for fallback year 2016, but aroundPlayId resolves in 2018:
         reply(
-            "history.span:day:year",
+            "history.span:day:year:2016",
             span_json(1, 1, 1, serde_json::json!([])),
         ),
         reply(
@@ -12785,7 +12790,7 @@ fn around_play_landing_in_different_year_syncs_new_year_span(cx: &mut gpui::Test
         ),
         // Landing in 2018 MUST sync 2018's year span!
         reply(
-            "history.span:day:year",
+            "history.span:day:year:2018",
             span_json(
                 4,
                 1,
