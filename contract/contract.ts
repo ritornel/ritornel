@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 20;
+export const CONTRACT_VERSION = 21;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -200,6 +200,7 @@ export const METHODS = {
   "curation.apply": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "curation.answers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
   "curation.answer": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
+  "identification.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "ops.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -330,6 +331,7 @@ export type MethodMap = {
   "curation.apply": { params: CurationApplyParams; result: Answered };
   "curation.answers": { params: AnswersParams; result: AnswerList };
   "curation.answer": { params: AnswerParams; result: AnswerGot };
+  "identification.list": { params: IdentificationListParams; result: IdentificationList };
   "ops.db": { params: NoParams; result: DbInspection };
   "ops.table": { params: OpsTableParams; result: TablePage };
   "ops.entity": { params: OpsEntityParams; result: EntityProvenance };
@@ -3824,6 +3826,21 @@ export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "h
 export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent;
 
 /**
+ * What a thing is called at an online service.
+ */
+export type ExternalId = {
+  /**
+   * The service and the kind of thing, such as `musicbrainz:release`. A
+   * client shows one it does not know as it came.
+   */
+  scheme: string,
+  /**
+   * The ID there.
+   */
+  value: string,
+};
+
+/**
  * One thing worth saying about what is playing, as Lean back sets it: a
  * line in large type and a smaller one under it.
  */
@@ -5804,6 +5821,97 @@ export type HubStatus = {
 };
 
 /**
+ * What was decided about one release.
+ */
+export type Identification = {
+  /**
+   * The release of the library.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * What came of it.
+   */
+  outcome: Open<IdentificationOutcome>,
+  /**
+   * How the album was looked up, or what was tried last: a word, such as
+   * `file_identifier`, `disc_id` or `toc`. Left out when there was nothing
+   * to look it up by.
+   */
+  step?: string,
+  /**
+   * Why no album was found, or why this one is only suggested, where there
+   * is more to say: a word, such as `no_candidate` or `incomplete_answer`.
+   */
+  reason?: string,
+  /**
+   * The album that it is. An `attached` or `suggested` release has one, and
+   * no other does. Its `edition` stands for the album: which pressing the
+   * files are of is not known.
+   */
+  matched?: MatchedRelease,
+  /**
+   * When it was decided, as Unix milliseconds.
+   */
+  decidedAtMs: number,
+};
+
+/**
+ * The result of `identification.list`: one page of what was decided. A
+ * release that is not in it, asked for alone, has yet to be identified.
+ */
+export type IdentificationList = {
+  /**
+   * The library revision it read.
+   */
+  libraryRevision: number,
+  /**
+   * Whether the hub looks its albums up at online services by itself in
+   * this run, as its configuration says. What a listener asks to have
+   * looked up is allowed by `lookups` of `library.settings`.
+   */
+  automaticLookups: boolean,
+  /**
+   * Each decision, that of the release that came last first.
+   */
+  identifications: Array<Identification>,
+  /**
+   * The `beforeReleaseId` that reads the next page, while there is one.
+   */
+  nextReleaseId?: `release_${string}`,
+};
+
+/**
+ * The params of `identification.list`.
+ */
+export type IdentificationListParams = {
+  /**
+   * Only what was decided about this release.
+   */
+  releaseId?: `release_${string}`,
+  /**
+   * Only decisions of this outcome.
+   */
+  outcome?: IdentificationOutcome,
+  /**
+   * The releases that came into the library before this one; from the
+   * newest when left out.
+   */
+  beforeReleaseId?: `release_${string}`,
+  /**
+   * How many at most, from 1 to 500: 50 when left out.
+   */
+  limit?: number,
+};
+
+/**
+ * What came of identifying a release.
+ *
+ * The set is open where a server writes it: a client shows a word a newer
+ * server adds as it came. A server refuses one it does not know in params.
+ */
+export type IdentificationOutcome = "attached" | "suggested" | "tie" | "nothing";
+
+/**
  * One picture folder the library takes artists' portraits from.
  */
 export type ImageFolder = {
@@ -6992,7 +7100,8 @@ export type JobGetParams = {
  */
 export type JobItem = {
   /**
-   * What the item was. For a scan, a path relative to the root.
+   * What the item was. For a scan, a path relative to the root, and for
+   * an identification of albums, the ID of a release.
    */
   item: string,
   /**
@@ -8338,6 +8447,54 @@ export type MasterPullSample = {
    * Transfer duration in milliseconds.
    */
   durationMs: number,
+};
+
+/**
+ * An album at an online service, as the service told of it: one release of it,
+ * or the album alone. A name of more than 200 characters is cut, and ends in
+ * an ellipsis.
+ */
+export type MatchedRelease = {
+  /**
+   * The release's ID there. Left out when the service knows the album by no
+   * release, and then it has an `album`.
+   */
+  edition?: ExternalId,
+  /**
+   * The album's ID there. Left out when the service did not tell it, as for
+   * a release ID in the files' tags, and then it has an `edition`.
+   */
+  album?: ExternalId,
+  /**
+   * Its title.
+   */
+  title: string,
+  /**
+   * Who it is by.
+   */
+  artist: string,
+  /**
+   * The year it came out, where the service knows.
+   */
+  year?: number,
+  /**
+   * The country or region it came out in, as the service has it, such as
+   * `JP`, where it knows.
+   */
+  country?: string,
+  /**
+   * What it is on, in the service's words, such as `CD`, each named once
+   * and ten at most. Empty when the service does not say.
+   */
+  formats: Array<string>,
+  /**
+   * How many tracks it has.
+   */
+  trackCount: number,
+  /**
+   * The address of the service's page about it, if it has one.
+   */
+  link?: string,
 };
 
 /**
@@ -13584,7 +13741,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

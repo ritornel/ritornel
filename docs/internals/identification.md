@@ -106,19 +106,21 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 
 | Column | What reads it |
 |---|---|
-| `outcome` | Everything: `attached`, `suggested`, `tie` or `nothing`. The last two are stored so that the release is not looked up again. |
-| `step`, `reason` | The check, by whether that step is still on, and whoever asks why. Both are open words. |
-| `album_scheme`, `album_value` | Whoever asks which album it is. They are `NULL` when the step does not tell it, as `file_identifier` does not. |
+| `outcome` | The check and `identification.list`: `attached`, `suggested`, `tie` or `nothing`. The last two are stored so that the release is not looked up again. |
+| `step`, `reason` | The check, by whether that step is still on, and `identification.list`. Both are open words. |
+| `album_scheme`, `album_value` | The check and `identification.list`: the album. They are `NULL` when the step does not tell it, as `file_identifier` does not. |
 | `edition_scheme`, `edition_value` | The same, for the release that stands for the album. They are `NULL` when the service knows the album by no release. A match has an album, an edition, or both. |
-| `basis_json` | The check: the `Candidate`, without the identifiers that the columns have. Only Rust reads into it. |
+| `basis_json` | The check: the `Candidate`, without the identifiers that the columns have. `identification.list` shows a match by it (`Candidate::summary`). Only Rust reads into it. |
 | `identifying_hash` | The check: a hash of what the release was looked up by, which is the identifiers its files carry and its discs with their tables of contents. |
 | `describing_hash` | The check: a hash of what was compared, which is the names, titles, artists and lengths. It is all zeros in a match that was demoted, so that nothing equals it. |
 | `policy_version`, `reader_version` | The check, to look the release up again under another policy or another reader of a service's replies. |
-| `decided_at_ms` | Whoever lists the decisions. |
+| `decided_at_ms` | `identification.list`. |
 
 Schemes, steps and reasons are words, so another service or step needs no other column. `basis_json` has a type of its own (`StoredMatch`) and tests that pin its words, so that what the rules compare can change without making the rows that are there unreadable. A field that is missing or not known does not keep a row from being read, but for a title or the artist.
 
 The table is apart from the listener's own answers. Nothing here is written to `curation_decision`: a proposal's evidence is known by the newest row there, so writing one in the background would make every answer under way stale. Nor is it in `lookup_response`, whose replies are kept for good to correct the library by. A write to it advances `library_meta.rev` and not `catalog_revision`, and tells neither clients nor a device's sync.
+
+`identification.list` gives the decisions to clients, and `ritornelctl identification list` prints them ([`docs/internals/contract.md`](contract.md), "Identification calls"). No event says that one has changed.
 
 ### When a decision stands
 
@@ -176,7 +178,7 @@ Any other job that asks a service in the background follows the same rule: a row
 enabled = false
 ```
 
-- **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says.
+- **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says. `identification.list` and `ritornelctl identification lookups` say which it is.
 - **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. `enabled` is about what the hub looks up by itself alone.
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
 - **With lookups off** no request is sent and no job is started, and decisions are still checked. A job that an earlier run left ends as cancelled.
@@ -214,7 +216,8 @@ enabled = false
 
 ## Known limits
 
-- A match can be neither accepted nor refused, and no other release chosen for an album. Nothing shows what is stored, and nothing uses it.
+- A match can be neither accepted nor refused, and no other release chosen for an album. No page of a client shows what is stored, and nothing uses it.
+- A client is not told when a decision changes.
 - Each look reads every file's tags, also when one album has changed, and so does each start of the server once there is a decision or lookups are on.
 - A decision is withdrawn whenever a rip log or CUE sheet gives the files another table of contents, also when both are of the same album. With lookups off it does not come back.
 - With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, unless the files name the release by their one ID.

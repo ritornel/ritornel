@@ -454,7 +454,8 @@ pub struct JobGetParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct JobItem {
-    /// What the item was. For a scan, a path relative to the root.
+    /// What the item was. For a scan, a path relative to the root, and for
+    /// an identification of albums, the ID of a release.
     pub item: String,
     /// Why it failed.
     pub detail: String,

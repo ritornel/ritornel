@@ -76,6 +76,7 @@ mod export;
 mod external;
 mod handoff;
 mod history;
+mod identification;
 mod imports;
 mod inspect;
 mod lastfm;
@@ -2337,6 +2338,11 @@ impl Core {
             MethodId::CurationAnswer => {
                 self.run_stored::<methods::CurationAnswer>(external, params, |stores, params| {
                     self.corrections_answer(stores, &params)
+                })
+            }
+            MethodId::IdentificationListCall => {
+                self.run_stored::<methods::IdentificationListCall>(external, params, |stores, p| {
+                    self.identification_list(stores, &p)
                 })
             }
             MethodId::ArtistsList => {

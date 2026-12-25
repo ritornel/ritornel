@@ -1734,3 +1734,183 @@ async fn library_is_not_read_for_no_decision_with_lookups_off() {
     assert!(stored.unwrap().unwrap());
     assert_eq!(look(), Some((read.mark, Work::None)));
 }
+
+impl Rig {
+    /// A call that is refused: its code.
+    fn refused(&self, method: &str, params: Value) -> ritornel_contract::ErrorCode {
+        let request = Frame::Request(Request {
+            id: RequestId::Number(1),
+            method: method.to_owned(),
+            params: Some(params),
+        });
+        let Some(Frame::Response(response)) = self.core.dispatch(&self.session, request) else {
+            panic!("a request gets a response");
+        };
+        response.outcome.unwrap_err().data.code
+    }
+}
+
+/// Four albums, of which the second is suggested, and what is decided of all.
+async fn decided_four() -> Rig {
+    let mut rig = Rig::with("", |music| {
+        write_disc_as(&music.join(ALBUM), ALBUM);
+        for number in 1..=3 {
+            write_tagged(music, &format!("Album {number}"), &release_id(number));
+        }
+    });
+    rig.start();
+    rig.ended(1).await;
+    rig
+}
+
+#[tokio::test]
+async fn list_says_what_was_decided_a_page_at_a_time() {
+    let rig = decided_four().await;
+    let list = |params: Value| rig.call("identification.list", params);
+    let all = list(json!({}));
+    let rows = all["identifications"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 4);
+    assert!(all.get("nextReleaseId").is_none());
+    assert!(all["libraryRevision"].as_u64().unwrap() > 0);
+    let suggested: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["outcome"] == "suggested")
+        .collect();
+    let [suggested] = suggested[..] else {
+        panic!("{rows:?}");
+    };
+    assert!(suggested["decidedAtMs"].as_u64().unwrap() > 0);
+    let mut row = suggested.clone();
+    row.as_object_mut().unwrap().remove("decidedAtMs");
+    assert_eq!(
+        row,
+        json!({
+            "releaseId": suggested["releaseId"], "outcome": "suggested", "step": "disc_id",
+            "matched": {
+                "album": {"scheme": "musicbrainz:release-group",
+                          "value": "00000000-0000-4000-8000-0000000000b1"},
+                "edition": {"scheme": "musicbrainz:release",
+                            "value": "00000000-0000-4000-8000-0000000000c1"},
+                "title": "Tin Weather", "artist": "Moss Arcade", "year": 2004,
+                "country": "XW", "formats": ["CD"], "trackCount": 3,
+                "link": "https://musicbrainz.org/release/00000000-0000-4000-8000-0000000000c1",
+            },
+        })
+    );
+
+    // A page at a time, it is the same list.
+    let mut paged = Vec::new();
+    let mut params = json!({"limit": 1});
+    loop {
+        let page = list(params.clone());
+        let rows = page["identifications"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        paged.extend(rows.iter().cloned());
+        assert!(paged.len() <= 4, "the pages never end");
+        let Some(next) = page.get("nextReleaseId") else {
+            break;
+        };
+        assert_eq!(*next, rows[0]["releaseId"]);
+        params["beforeReleaseId"] = next.clone();
+    }
+    assert_eq!(paged, rows);
+    // The release that came last is first.
+    let db = rusqlite::Connection::open(rig.scratch.path().join("data/library.db")).unwrap();
+    let mut newest = db
+        .prepare("SELECT public_uuid FROM entity WHERE kind = 'release' ORDER BY id DESC")
+        .unwrap();
+    let newest = newest.query_map([], |row| row.get(0)).unwrap();
+    let newest = newest.map(|id| ritornel_contract::ReleaseId::from(Id::from_bytes(id.unwrap())));
+    let listed: Vec<&Value> = rows.iter().map(|row| &row["releaseId"]).collect();
+    assert_eq!(json!(listed), json!(newest.collect::<Vec<_>>()));
+
+    // By outcome, with pages of their own, and by release.
+    let nothing = list(json!({"outcome": "nothing", "limit": 2}));
+    assert_eq!(nothing["identifications"].as_array().unwrap().len(), 2);
+    let rest = list(json!({"outcome": "nothing", "limit": 2,
+                           "beforeReleaseId": nothing["nextReleaseId"]}));
+    assert_eq!(rest["identifications"].as_array().unwrap().len(), 1);
+    assert!(rest.get("nextReleaseId").is_none());
+    let one = list(json!({"releaseId": suggested["releaseId"]}));
+    assert_eq!(one["identifications"], json!([suggested]));
+    let other = json!({"releaseId": suggested["releaseId"], "outcome": "tie"});
+    assert_eq!(list(other)["identifications"], json!([]));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn list_refuses_what_it_cannot_read() {
+    use ritornel_contract::ErrorCode;
+    let rig = Rig::new("");
+    let nobody = ritornel_contract::ReleaseId::from(Id::from_bytes([9; 16]));
+    // An entity that is no release says nothing of when one came.
+    let library = rig.scratch.path().join("data/library.db");
+    let db = rusqlite::Connection::open(library).unwrap();
+    let other = "SELECT public_uuid FROM entity WHERE kind = 'recording' LIMIT 1";
+    let other: [u8; 16] = db.query_row(other, [], |row| row.get(0)).unwrap();
+    let other = ritornel_contract::ReleaseId::from(Id::from_bytes(other));
+    for (params, code) in [
+        (json!({"limit": 0}), ErrorCode::Invalid),
+        (json!({"limit": 501}), ErrorCode::Invalid),
+        (json!({"outcome": "maybe"}), ErrorCode::Invalid),
+        (json!({"beforeReleaseId": nobody}), ErrorCode::NotFound),
+        (json!({"beforeReleaseId": other}), ErrorCode::NotFound),
+    ] {
+        let refused = rig.refused("identification.list", params.clone());
+        assert_eq!(refused, code, "{params}");
+    }
+    // One that is not known, or not yet decided about, is in no list.
+    for params in [json!({"releaseId": nobody}), json!({"limit": 500})] {
+        let list = rig.call("identification.list", params);
+        assert_eq!(list["identifications"], json!([]));
+    }
+}
+
+/// An album that a service knows by no release is listed by its own ID.
+#[tokio::test]
+async fn list_has_an_album_without_a_release() {
+    let rig = decided_four().await;
+    let suggested = json!({"outcome": "suggested"});
+    let listed = || rig.call("identification.list", suggested.clone())["identifications"].clone();
+    let mut expected = listed();
+    rig.tamper(
+        "UPDATE release_identification SET edition_scheme = NULL, edition_value = NULL,
+           album_scheme = 'discogs:master', album_value = '70020002'
+         WHERE outcome = 'suggested'",
+    );
+    let matched = expected[0]["matched"].as_object_mut().unwrap();
+    matched.remove("edition").unwrap();
+    matched["album"] = json!({"scheme": "discogs:master", "value": "70020002"});
+    assert_eq!(listed(), expected);
+    // A release that was joined to another is no album of its own.
+    rig.tamper(
+        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT i.release_id, 'release', o.release_id, 1
+         FROM release_identification i JOIN release_identification o ON o.outcome = 'nothing'
+         WHERE i.outcome = 'suggested' LIMIT 1",
+    );
+    assert_eq!(listed(), json!([]));
+    rig.stop().await;
+}
+
+/// A row that cannot be read is in no page, and ends none.
+#[tokio::test]
+async fn list_passes_over_what_cannot_be_read() {
+    let rig = decided_four().await;
+    rig.tamper("UPDATE release_identification SET basis_json = '{}' WHERE basis_json IS NOT NULL");
+    let page = rig.call("identification.list", json!({"limit": 3}));
+    assert_eq!(page["identifications"].as_array().unwrap().len(), 3);
+    assert!(page.get("nextReleaseId").is_none());
+    rig.stop().await;
+}
+
+/// As its configuration says, and off where it has nobody to ask.
+#[tokio::test]
+async fn list_says_whether_lookups_are_on() {
+    let mut rig = Rig::new("");
+    for lookups in [true, false] {
+        rig.crash_to("", lookups).await;
+        let list = rig.call("identification.list", json!({}));
+        assert_eq!(list["automaticLookups"], lookups);
+    }
+}

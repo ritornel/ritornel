@@ -717,6 +717,107 @@ fn sync_rule_reads_open_the_words_its_spec_takes_closed() {
     assert_eq!(rules, "Array<SyncRuleSpec<ListKind, SortKey>>");
 }
 
+/// Where the names of `text` that are `name` end, each with what is before it.
+fn uses<'a>(text: &'a str, name: &str) -> Vec<(&'a str, &'a str)> {
+    let part = |of: char| of.is_ascii_alphanumeric() || of == '_';
+    let found = text.match_indices(name).map(|(at, _)| {
+        let (before, rest) = text.split_at(at);
+        (before, &rest[name.len()..])
+    });
+    found
+        .filter(|(before, after)| !before.ends_with(part) && !after.starts_with(part))
+        .collect()
+}
+
+/// Each type a server writes that TypeScript gives a closed word list where
+/// the schema has it open. Such a list is one that params take too, and an
+/// answer has it as `Open<Word>`. A generic type takes the closed list unless
+/// it is told otherwise, so an answer has to tell it.
+fn closed_word_errors(document: &Value, typescript: &str) -> Vec<String> {
+    let typescript = format!("{}\n", uncommented(&format!("\n{typescript}")));
+    let written = document["$defs"]["fromServer"]["$defs"]
+        .as_object()
+        .unwrap();
+    let open = |schema: &Value| schema["x-ritornel-enum-class"] == "open";
+    let closed_here = written.iter().filter(|(name, schema)| {
+        let ts = declared(&typescript, name).unwrap_or_default();
+        open(schema) && !ts.contains("(string & {})")
+    });
+    let words: Vec<&str> = closed_here.map(|(name, _)| name.as_str()).collect();
+    assert!(!words.is_empty(), "no word list is open in answers alone");
+    let generics = typescript.lines().filter_map(|line| {
+        let head = line.strip_prefix("export type ")?.split(" = {").next()?;
+        let (name, given) = head.split_once('<')?;
+        let takes = words.iter().any(|word| !uses(given, word).is_empty());
+        takes.then_some(name)
+    });
+    let generics: Vec<&str> = generics.collect();
+    let mut errors = Vec::new();
+    for name in written
+        .keys()
+        .filter(|name| !words.contains(&name.as_str()))
+    {
+        let generic = name.split("_of_").next().unwrap();
+        let Some(ts) = declared(&typescript, generic) else {
+            continue;
+        };
+        for word in &words {
+            if uses(ts, word)
+                .iter()
+                .any(|(before, _)| !before.ends_with("Open<"))
+            {
+                errors.push(format!("{name} has {word} closed"));
+            }
+        }
+        for generic in &generics {
+            if uses(ts, generic)
+                .iter()
+                .any(|(_, after)| !after.starts_with('<'))
+            {
+                errors.push(format!("{name} has {generic} with its words closed"));
+            }
+        }
+    }
+    errors
+}
+
+#[test]
+fn typescript_leaves_every_open_word_in_an_answer_open() {
+    let errors = closed_word_errors(&super::document(false), &crate::typescript::generate());
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn open_word_audit_catches_a_closed_word_and_a_generic_left_to_its_default() {
+    use serde_json::json;
+    let word = json!({ "enum": ["a"], "x-ritornel-enum-class": "open" });
+    let any = json!({});
+    let document = json!({ "$defs": { "fromServer": { "$defs": {
+        "Mode": word, "Kind": word, "Good": any, "Bad": any, "Lists": any, "Told": any,
+        "Left": any, "Given": any, "Sort": any,
+    } } } });
+    let typescript = r#"export type Mode = "a" | (string & {});
+export type Kind = "a";
+export type Open<T> = T | (string & {});
+export type Sort<K = Kind> = { by: K, };
+export type Good = { mode: Mode, kind?: Open<Kind>, kinds: Array<Open<Kind>>, KindOf: string, };
+export type Bad = { open: Open<Kind>, kind: Kind, };
+export type Lists = { kinds: Array<Kind>, };
+export type Told = { sort: Sort<Open<Kind>>, };
+export type Left = { sort: Sort, };
+export type Given = { sort: Sort<Kind>, };
+"#;
+    assert_eq!(
+        closed_word_errors(&document, typescript),
+        [
+            "Bad has Kind closed",
+            "Given has Kind closed",
+            "Left has Sort with its words closed",
+            "Lists has Kind closed",
+        ]
+    );
+}
+
 #[test]
 fn presence_audit_reads_each_alternative_and_intersection() {
     use serde_json::json;

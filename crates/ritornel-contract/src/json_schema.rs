@@ -68,7 +68,14 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
 
 /// Open enums declared `in_params`: open where a server writes them, and
 /// closed in `toServer`, where a server refuses a word it does not know.
-const OPEN_IN_ANSWERS: &[&str] = &["ListKind", "Permission", "SortKey", "TokenRole", "Topic"];
+const OPEN_IN_ANSWERS: &[&str] = &[
+    "IdentificationOutcome",
+    "ListKind",
+    "Permission",
+    "SortKey",
+    "TokenRole",
+    "Topic",
+];
 
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";

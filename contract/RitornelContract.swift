@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 20
+public let CONTRACT_VERSION = 21
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -317,6 +317,7 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historySpan = "history.span"
     case historyStream = "history.stream"
     case historyTimeZones = "history.timeZones"
+    case identificationList = "identification.list"
     case imagesFolders = "images.folders"
     case imagesImport = "images.import"
     case importsGet = "imports.get"
@@ -491,6 +492,7 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historySpan: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .identificationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -1600,6 +1602,45 @@ public enum HistorySubject: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("song", forKey: .tag)
+        }
+    }
+}
+
+public struct IdentificationListParams: Codable, Hashable, Sendable {
+    public var beforeReleaseId: RitornelID<IDKinds.release>?
+    public var limit: Int64?
+    public var outcome: IdentificationOutcome?
+    public var releaseId: RitornelID<IDKinds.release>?
+    public init(beforeReleaseId: RitornelID<IDKinds.release>? = nil, limit: Int64? = nil, outcome: IdentificationOutcome? = nil, releaseId: RitornelID<IDKinds.release>? = nil) {
+        self.beforeReleaseId = beforeReleaseId
+        self.limit = limit
+        self.outcome = outcome
+        self.releaseId = releaseId
+    }
+}
+
+public enum IdentificationOutcome: RawRepresentable, Codable, Hashable, Sendable {
+    case attached
+    case suggested
+    case tie
+    case nothing
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "attached": self = .attached
+        case "suggested": self = .suggested
+        case "tie": self = .tie
+        case "nothing": self = .nothing
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .attached: return "attached"
+        case .suggested: return "suggested"
+        case .tie: return "tie"
+        case .nothing: return "nothing"
+        case let .unrecognized(s): return s
         }
     }
 }
@@ -6030,6 +6071,15 @@ public enum Event: Codable, Hashable, Sendable {
     }
 }
 
+public struct ExternalId: Codable, Hashable, Sendable {
+    public var scheme: String
+    public var value: String
+    public init(scheme: String, value: String) {
+        self.scheme = scheme
+        self.value = value
+    }
+}
+
 public struct Fact: Codable, Hashable, Sendable {
     public var head: [Phrase]
     public var kind: FactKind
@@ -6739,6 +6789,36 @@ public struct HubStatus: Codable, Hashable, Sendable {
         self.routes = routes
         self.serverId = serverId
         self.sinceAtMs = sinceAtMs
+    }
+}
+
+public struct Identification: Codable, Hashable, Sendable {
+    public var decidedAtMs: Int64
+    public var matched: MatchedRelease?
+    public var outcome: IdentificationOutcome
+    public var reason: String?
+    public var releaseId: RitornelID<IDKinds.release>
+    public var step: String?
+    public init(decidedAtMs: Int64, matched: MatchedRelease? = nil, outcome: IdentificationOutcome, reason: String? = nil, releaseId: RitornelID<IDKinds.release>, step: String? = nil) {
+        self.decidedAtMs = decidedAtMs
+        self.matched = matched
+        self.outcome = outcome
+        self.reason = reason
+        self.releaseId = releaseId
+        self.step = step
+    }
+}
+
+public struct IdentificationList: Codable, Hashable, Sendable {
+    public var automaticLookups: Bool
+    public var identifications: [Identification]
+    public var libraryRevision: Int64
+    public var nextReleaseId: RitornelID<IDKinds.release>?
+    public init(automaticLookups: Bool, identifications: [Identification], libraryRevision: Int64, nextReleaseId: RitornelID<IDKinds.release>? = nil) {
+        self.automaticLookups = automaticLookups
+        self.identifications = identifications
+        self.libraryRevision = libraryRevision
+        self.nextReleaseId = nextReleaseId
     }
 }
 
@@ -7614,6 +7694,29 @@ public enum LookupOutcome: String, Codable, Hashable, Sendable {
     case notFound = "not_found"
     case kept = "kept"
     case failed = "failed"
+}
+
+public struct MatchedRelease: Codable, Hashable, Sendable {
+    public var album: ExternalId?
+    public var artist: String
+    public var country: String?
+    public var edition: ExternalId?
+    public var formats: [String]
+    public var link: String?
+    public var title: String
+    public var trackCount: Int64
+    public var year: Int64?
+    public init(album: ExternalId? = nil, artist: String, country: String? = nil, edition: ExternalId? = nil, formats: [String], link: String? = nil, title: String, trackCount: Int64, year: Int64? = nil) {
+        self.album = album
+        self.artist = artist
+        self.country = country
+        self.edition = edition
+        self.formats = formats
+        self.link = link
+        self.title = title
+        self.trackCount = trackCount
+        self.year = year
+    }
 }
 
 public struct MediaTarget: Codable, Hashable, Sendable {

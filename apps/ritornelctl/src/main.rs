@@ -21,6 +21,7 @@ mod corrections;
 mod devices;
 mod export;
 mod history;
+mod identification;
 mod identity;
 mod inspect;
 mod jobs;

@@ -39,6 +39,7 @@ mod handoff;
 pub mod hex;
 mod history;
 mod id;
+mod identification;
 mod identity;
 mod imports;
 mod inspect;
@@ -120,6 +121,10 @@ pub use id::{
     ObservationId, PlayId, PlayerId, ProposalId, QueueEntryId, RecordingId, ReleaseGroupId,
     ReleaseId, ServerId, ServiceAccountId, ServiceAuthId, SessionId, SourceId, SourceItemId,
     SyncActionId, SyncPlanId, SyncRuleId, SyncRunId, TrackId, kind,
+};
+pub use identification::{
+    DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
+    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS, MatchedRelease,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{
@@ -213,7 +218,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 20;
+pub const CONTRACT_VERSION: u32 = 21;
 
 /// The oldest contract version this build accepts from a peer.
 ///
