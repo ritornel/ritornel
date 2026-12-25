@@ -116,14 +116,14 @@
 # (514), what is stored of a reply and which failures last in the plugin boundary
 # (32), and which those are at Discogs, reading a release there that leaves out
 # what it has none of, and the address of its pages (16).
-# Reading who made an album adds 1,115: the call, how far each source is, what is
-# asked first and the event in the server (382), its command (176) and types
-# (97), the page on the wire in the engine (219), the read in the catalogue
+# Reading who made an album adds 1,129: the call, how far each source is, what is
+# asked first and the event in the server (390), its command (176) and types
+# (97), the page on the wire in the engine (225), the read in the catalogue
 # (194), what a page's entries are from and a limit to the roles that are
 # compared in the domain (38), the names of the two services (4), and passing
 # over the event in the desktop (5).
 # Joining people of two sources by any name of theirs adds 23 in the domain.
-max_shipped_loc = 240346
+max_shipped_loc = 240360
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

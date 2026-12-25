@@ -612,6 +612,39 @@ async fn damaged_link_that_was_rejected_is_waited_for() {
     rig.stop().await;
 }
 
+/// Eight links are asked about, and the link to their album is none of them. It
+/// has a document when another album had its list asked for in vain.
+#[tokio::test]
+async fn link_to_the_editions_is_not_counted_among_those_asked_about() {
+    let mut rig = Rig::new(1, With::Token);
+    let of_album = [format!("master/{}", master(1))].into_iter();
+    let of_others = (1..=8).map(|nth| format!("release/{}", edition(1, nth)));
+    let links: Vec<String> = of_album.chain(of_others).collect();
+    credited_with(&rig, 1, &links);
+    (1..=8).for_each(|nth| {
+        let id = edition(1, nth);
+        rig.discogs.release(id, &misprinted(id));
+    });
+    rig.start();
+    rig.settled(1).await;
+    assert_eq!(rig.asked_discogs().len(), 8);
+    rig.crash(With::Token).await;
+    let eighth = subject_of("discogs:release", edition(1, 8));
+    let no_list = Document {
+        of: subject_of("discogs:master", master(1)),
+        snapshot: None,
+        version: rig.read().documents[&eighth].version,
+        said: Said::Absent,
+    };
+    let keep = |library: &LibraryStore| store(library, vec![no_list]);
+    let kept = rig.core.with_library(|_, library| keep(library));
+    kept.unwrap().unwrap();
+    let id = only_release(&rig);
+    assert_eq!(states(&credits(&rig, &id)), ["fetched", "absent"]);
+    replace(&rig, eighth, "{}");
+    assert_eq!(states(&credits(&rig, &id)), ["fetched", "waiting"]);
+}
+
 /// Compressed bytes that are cut short are a damaged document. The page is made
 /// without, and has it asked for again.
 #[tokio::test]

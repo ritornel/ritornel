@@ -421,7 +421,7 @@ async fn editions_count_once_each() {
         .credit_evidence(album, &SOURCES, links_in)
         .unwrap()
         .unwrap();
-    let counted = Counted::of(&evidence.matched.unwrap(), None).editions;
+    let counted = Counted::of(&evidence.matched.unwrap(), None, |_, _| true).editions;
     let ids: Vec<_> = counted.iter().map(|of| &*of.edition.value).collect();
     assert_eq!(ids, ["1", "2"]);
     // Nothing is made from a source that is not among those that count.
@@ -469,7 +469,7 @@ async fn album_credits_cost() {
             let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
             let began = Instant::now();
             let matched = evidence.matched.unwrap();
-            let page = Counted::of(&matched, Some(&policy)).page(&titles, &words);
+            let page = Counted::of(&matched, Some(&policy), |_, _| true).page(&titles, &words);
             let mut answer = AlbumCredits {
                 release_id: release.into(),
                 identification: evidence.identification,

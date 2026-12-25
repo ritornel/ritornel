@@ -60,7 +60,12 @@ impl Counted {
     /// Reads what is stored. The editions are those of the choices that are
     /// usable. `policy` tells whether one that the release links to is the same
     /// album, as it does when it is chosen. Without one nothing is tested.
-    pub fn of(evidence: &MatchEvidence, policy: Option<&Policy>) -> Self {
+    /// `takes` tells whether a source is asked about a link as a release.
+    pub fn of(
+        evidence: &MatchEvidence,
+        policy: Option<&Policy>,
+        takes: impl Fn(&str, &Identifier) -> bool,
+    ) -> Self {
         let album = &evidence.album;
         let mut counted = Self::default();
         let mut read = BTreeMap::new();
@@ -78,7 +83,9 @@ impl Counted {
         counted.release = of_release.and_then(|of| read.remove(of));
         let mut known = BTreeSet::new();
         for source in album.choices.keys() {
-            if policy.is_some_and(|policy| counted.is_refuted(album, source, &read, policy)) {
+            let links = counted.links().into_iter();
+            let links: Vec<_> = links.filter(|link| takes(source, link)).collect();
+            if policy.is_some_and(|of| counted.is_refuted(album, source, &links, &read, of)) {
                 let of = (album.to.clone(), source.clone());
                 counted.stored.refuted.insert(of);
             }
@@ -98,12 +105,12 @@ impl Counted {
         &self,
         album: &Matched,
         source: &str,
+        links: &[Identifier],
         read: &BTreeMap<&Subject, ReleaseCredits>,
         policy: &Policy,
     ) -> bool {
         let mut linked = Linked::default();
-        let links = self.links().into_iter();
-        let stored = links.map(|link| subject(source, &link));
+        let stored = links.iter().map(|link| subject(source, link));
         let stored = stored.filter(|of| self.stored.asked.contains_key(of) || self.is_damaged(of));
         for of in stored.take(MOST_EDITIONS) {
             if self.is_damaged(&of) {

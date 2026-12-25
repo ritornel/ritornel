@@ -98,7 +98,11 @@ impl Core {
         let Some(matched) = evidence.matched else {
             return Ok(answer);
         };
-        let counted = Counted::of(&matched, self.services.policy.as_deref());
+        let services = self.services.credits.as_ref();
+        let takes = |source: &str, link: &Identifier| {
+            services.is_none_or(|services| services.takes(source, link))
+        };
+        let counted = Counted::of(&matched, self.services.policy.as_deref(), takes);
         answer.providers = self.providers(&matched.album, &counted);
         let titles = evidence.tracks.iter();
         let titles: Vec<&str> = titles
