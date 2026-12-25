@@ -63,7 +63,10 @@
 # in the plugin boundary, which takes the HTTP client and limiter that leave
 # MusicBrainz's (255 lines fewer), and gains editions and pressings.
 # Keeping a release's pictures, labels, genres and styles adds 76.
-max_shipped_loc = 230493
+# Whether an online release is an album's adds 596: the policy and the fit test
+# in the domain (542), what a provider returns read for them in the engine
+# (41), and album titles and version notes from the providers (13).
+max_shipped_loc = 231089
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -252,15 +255,17 @@ shipped = true
 # Reading its barcode and the format of each medium adds 13.
 # The HTTP client and the limiter move to `ritornel-source`, and a release's
 # formats, country and year are read: 255 lines fewer (864 -> 609).
-max_loc = 622
+# The album's title and version notes add 9.
+max_loc = 631
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
 shipped = true
 # The token, two requests, their readers, and the tables and rules for roles
-# and track positions.
+# and track positions, 790 lines. The album title and version notes that it
+# does not have add 2.
 # Keeping a release's pictures, labels, genres and styles adds 60.
-max_loc = 850
+max_loc = 852
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -278,7 +283,8 @@ shipped = true
 # What is kept of a release beside its credits adds 22.
 # The HTTP client and limiter that providers share, moved from
 # `ritornel-musicbrainz`, and editions and pressings add 371 (273 -> 644).
-max_loc = 666
+# The album's title and version notes add 2.
+max_loc = 668
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

@@ -13,6 +13,8 @@
 //! - The scan ([`ScanRun`]): it walks a root, reads what is new or changed
 //!   without writing anything there, records it, and resolves the library
 //!   with the pure resolver in `ritornel-domain`.
+//! - How a provider's release reads to the domain's fit test
+//!   ([`identification`]).
 //! - Backups, portable sync, and `library.db`/`server.db` inspection (`inspect`).
 //!
 //! Nothing reads the system clock or the system's random numbers directly.
@@ -46,6 +48,7 @@ mod evidence_tests;
 mod history_size;
 #[cfg(test)]
 mod history_tests;
+pub mod identification;
 #[cfg(test)]
 mod identity_tests;
 mod inspect;

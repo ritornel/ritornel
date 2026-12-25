@@ -2512,10 +2512,12 @@ version = "0.3.0"
 dependencies = [
  "jiff",
  "proptest",
+ "regex-lite",
  "ritornel-contract",
  "serde",
  "serde_json",
  "sha1",
+ "toml",
  "unicode-normalization",
 ]
 

@@ -37,7 +37,7 @@ The main Cargo workspace (`Cargo.toml`) holds 20 shipped library crates, 2 shipp
 |---|---|
 | `crates/ritornel-build` | Build-script dependency for all three shipped binaries (`ritornel-server`, `ritornelctl`, `ritornel-desktop-gpui`). Computes display versions from release tags or explicit build inputs. |
 | `crates/ritornel-contract` | Every RPC call, event, permission, route, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts`, `contract/contract.json`, `contract/RitornelContract.swift`, and `contract/contract.version`. |
-| `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, and copy selection. No I/O, clock, or SQLite. |
+| `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, copy selection, and whether an online release is an album's. No I/O, clock, or SQLite. |
 | `crates/ritornel-audio` | Probes audio streams, hashes audio packets, preserves raw tags, reads playback gain, decodes/resamples PCM streams with `FileFacts`, and decodes/scales cover artwork. |
 | `crates/ritornel-store` | Pure-SQLite storage layer: connection pools, migrations, typed row decoding (`sql_row!`/`SelectSpec`), `ServerStore`, `LibraryStore`, jobs, links, service sessions, ops authorizer (`OpsConnection`), replica snapshot export (`replica.rs`), and `InvalidationSet`. No async runtime, audio, or networking. |
 | `crates/ritornel-catalog` | Scanning, artwork, ReplayGain persistence, list queries, lookup, curation, statistics, and the resident catalog resolver. |
@@ -176,6 +176,7 @@ Detailed guides for shipped subsystems live under `docs/internals/`:
 - [`docs/internals/history.md`](docs/internals/history.md) — immutable observations, play derivation, monotonic timekeeping, indexed queries, play logs and counters from portable players, Last.fm sync/scrobbling, and portable export.
 - [`docs/internals/corrections.md`](docs/internals/corrections.md) — sidecars kept with audio, CD layouts and disc IDs, MusicBrainz lookups behind the library switch, album/edition proposals, and curation decisions.
 - [`docs/internals/identity.md`](docs/internals/identity.md) — read-only scanning, audio-only hashing, folder watching, normalization, recording resolution, catalog projection, and scrobble matching.
+- [`docs/internals/identification.md`](docs/internals/identification.md) — whether a release an online service describes is the album some files hold: the policy file and the fit test.
 - [`docs/internals/transcoding.md`](docs/internals/transcoding.md) — encoder profiles, cached encodes, tagged copies made for one transfer, scanned ReplayGain, verification commands, and link-session downloads.
 - [`docs/internals/linking.md`](docs/internals/linking.md) — server identity, hub write guard, local credentials, sessions, tickets, media tokens, TLS transport bounds, and hub/satellite linking.
 - [`docs/internals/desktop.md`](docs/internals/desktop.md) — GPUI desktop workspace, server discovery, frame and whole-page navigation, virtualized walls and cover loading, History/Lean back views, queue, Settings, and offscreen testing.

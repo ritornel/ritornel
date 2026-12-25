@@ -20,8 +20,14 @@ serde = { version = "1.0.229", features = ["derive"] }
 # A catalogue's reply is read here, so that its facts are read again with
 # no plugin and no network.
 serde_json = "1.0.154"
-# A CD's disc ID is a SHA-1, and so is a proposal's ID.
+# What taggers add to an album's name is found by patterns. symphonia already
+# builds this version.
+regex-lite = "0.1.9"
+# A CD's disc ID is a SHA-1, and so are a proposal's ID and what is recorded of
+# an identification policy.
 sha1 = "=0.10.7"
+# The identification policy is TOML, as is what a listener overrides in it.
+toml = { version = "1.2.1", default-features = false, features = ["std", "parse", "serde"] }
 # NFKC, the first step of the mechanical normalisation of a name. Pinned
 # exactly: a changed table would change stored match names.
 unicode-normalization = "=0.1.25"

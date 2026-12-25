@@ -68,7 +68,7 @@ A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescri
 | The service has no such release | `Ok(None)` |
 | Failure: unreachable, busy, refused or unreadable | `Err(Error)`, with `retry_after` where the service gave it |
 
-`ReleaseCredits` holds what the source says about one release: the edition it is from, its title, the artists it is credited to, the artists its album is credited to, its `Pressing` (formats, country and year, in the source's own words), its tracks in order, its credits, its links to other services, and `Details` that nothing reads yet: its barcode, and the format of each of its media in order, `None` for one whose format the source does not state, and its pictures (address, size and whether it is the main one), labels, genres and styles. A source fills in what its reply has: MusicBrainz the barcode and the media, and Discogs the rest and each line of its formats. Each `Track` has a title, a length where known, whether it is an ordinary, hidden pregap or data track or only a heading, and its recording where the source tells recordings apart. Each `Credit` has:
+`ReleaseCredits` holds what the source says about one release: the edition it is from, its title, its album's title where that is another, notes about which version it is, the artists it is credited to, the artists its album is credited to, its `Pressing` (formats, country and year, in the source's own words), its tracks in order, its credits, its links to other services, and `Details` that nothing reads yet: its barcode, and the format of each of its media in order, `None` for one whose format the source does not state, and its pictures (address, size and whether it is the main one), labels, genres and styles. A source fills in what its reply has: MusicBrainz the barcode and the media, and Discogs the rest and each line of its formats. Each `Track` has a title, a length where known, whether it is an ordinary, hidden pregap or data track or only a heading, and its recording where the source tells recordings apart. Each `Credit` has:
 
 - **A contributor:** the printed name and any `ExternalId`s, which are open `(scheme, value)` pairs such as `musicbrainz:artist`. Two contributors with one name are told apart by them.
 - **A class:** an open word to group by. The `class` module holds the shared ones. Another word is valid, and a source uses `other` where it has no class for a role.
@@ -86,7 +86,8 @@ Nothing in the server calls a credit source yet.
 - **Credits:** each relationship to an artist on the release, its tracks' recordings or the works they perform is one credit. Those on a recording or a work are on the tracks that hold it. `class_of` maps relationship types to classes, and a type it does not know is kept as `other`. The attribute `executive` makes any credit `business`.
 - **Role:** the relationship type, qualified by its attributes.
 - **Links:** the Discogs releases and masters linked from the release or its release group, read only from Discogs addresses with an ID that Discogs could be asked by.
-- **Album artists:** those of the release group.
+- **Album artists and album title:** those of the release group.
+- **Version notes:** the group's secondary types, such as `Live`, and the release's disambiguation.
 
 #### Discogs
 
@@ -100,7 +101,7 @@ Every request goes through one limiter, 1.05 seconds apart, which stays within t
 - **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`, which is every line at an `A` followed by a digit or a hyphen, such as `A1` or `A-I`), a line (`#3`), a range (`A1 to A4`) or a list of these, with commas or the word `and` between them. A hyphen makes a range only between the positions of two lines, since `1-3` may be a track. A range that ends at a position of several lines cannot be read. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
 - **Roles:** the text is split at commas outside brackets, and what the brackets say qualifies the role, so `Guitar [Lead]` is `Guitar` qualified by `Lead`. `KINDS` and `PATTERNS` in `roles.rs` give each role its class. A role that no pattern matches is a `player`.
 - **Names** are as printed on the release, without the number Discogs tells artists of one name apart by. An artist with no page there has no ID.
-- **Album artists** are the release's own.
+- **Album artists** are the release's own. The reply has no album title or version note.
 
 ## Devices
 

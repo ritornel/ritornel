@@ -190,6 +190,12 @@ pub struct ReleaseCredits {
     pub edition: ExternalId,
     /// The release's title.
     pub title: String,
+    /// The album's own title, where the source has another than the
+    /// release's.
+    pub album_title: Option<String>,
+    /// What the source says beside the titles about which version this is,
+    /// such as `Live` or `demo tape`.
+    pub version_notes: Vec<String>,
     /// The artists this release is credited to.
     pub artists: Vec<Contributor>,
     /// The artists the album is credited to, whichever its edition. They
