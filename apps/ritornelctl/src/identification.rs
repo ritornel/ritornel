@@ -322,7 +322,7 @@ fn line(of: &Identification) -> String {
         text.push_str(&format!("    chosen by hand: {choice}\n"));
     }
     let decisions = of.dormant_choices.iter();
-    let decisions = decisions.map(|choice| ("dormant choice (files changed)", choice));
+    let decisions = decisions.map(|choice| ("dormant choice", choice));
     let refusals = of.refusals.iter().map(|refusal| ("refused", refusal));
     for (what, decision) in decisions.chain(refusals) {
         let title = safe_text(&decision.release.title);
@@ -461,8 +461,8 @@ mod tests {
         };
         let shown = format!(
             "{}  pending  Tin Weather by Moss Arcade, 1991, 3 tracks\n    \
-             dormant choice (files changed): Tin Weather, {}\n    \
-             dormant choice (files changed): Tin Weather, {}\n    refused: Tin Weather, {}\n    \
+             dormant choice: Tin Weather, {}\n    \
+             dormant choice: Tin Weather, {}\n    refused: Tin Weather, {}\n    \
              and 2 older \
              refusals: see --release {}\n",
             release(1),

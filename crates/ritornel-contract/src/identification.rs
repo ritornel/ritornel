@@ -173,8 +173,9 @@ pub struct Identification {
     /// `identification.undo` takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice_decision_id: Option<DecisionId>,
-    /// Choices for other files than the release has now, the oldest first. Each
-    /// counts again once one release has just the files it was made for.
+    /// Choices for other files than the release has now, or that were refused
+    /// since, the oldest first. Each counts again once one release has just the
+    /// files it was made for and no such refusal stands.
     pub dormant_choices: Vec<MatchDecision>,
     /// How many older ones there are besides those listed: the last ten of each
     /// row, and more of one that was asked for by its `releaseId`.

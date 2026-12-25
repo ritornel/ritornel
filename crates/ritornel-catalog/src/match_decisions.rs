@@ -114,7 +114,8 @@ pub(crate) struct ByHand {
     /// album it is.
     pub(crate) chosen: Option<Standing>,
     /// The choices that were made about some of them and others, the oldest
-    /// first. They wait for their files to be one release again.
+    /// first. They wait for their files to be one release again. So does one
+    /// that was refused since, until that is undone.
     pub(crate) dormant: Vec<Standing>,
     /// The refusals of any of its files, the oldest first.
     pub(crate) refusals: Vec<Standing>,
@@ -128,6 +129,16 @@ impl ByHand {
             .iter()
             .flat_map(|refusal| refusal.record.ids());
         ids.cloned().collect()
+    }
+
+    /// Adds a refusal, which is the newest decision so far. No choice from
+    /// before it stands for the same release or album.
+    fn refuse(&mut self, refusal: Standing) {
+        let is_refused = |id: &Identifier| refusal.record.ids().any(|of| of == id);
+        let chosen = &mut self.chosen;
+        let refused = chosen.take_if(|choice| choice.record.ids().any(is_refused));
+        self.dormant.extend(refused);
+        self.refusals.push(refusal);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -177,7 +188,7 @@ pub(crate) fn by_hand(connection: &Connection) -> Result<BTreeMap<i64, ByHand>, 
         for release in releases_of(connection, &standing.record.items)? {
             let on = all.entry(release).or_default();
             if is_refusal {
-                on.refusals.push(standing.clone());
+                on.refuse(standing.clone());
             } else if files_of(connection, release)? == standing.record.items {
                 on.dormant.extend(on.chosen.replace(standing.clone()));
             } else {

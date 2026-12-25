@@ -104,13 +104,13 @@
 # the engine that hand the roles over, and one each for the words of Discogs
 # and MusicBrainz.
 # Which Discogs roles are no music, and the editors of books, add 29.
-# Deciding a match by hand adds 1,518: the decisions, what they apply to and how
-# they are listed in the catalogue (800), the three calls in the server (222),
+# Deciding a match by hand adds 1,525: the decisions, what they apply to and how
+# they are listed in the catalogue (807), the three calls in the server (222),
 # their commands (231) and types (135), a tie and the refused in the domain (53),
 # what a refusal keeps the steps from finding in the engine (59), the album of a
 # release from its services (6), the word and the errors for it in the store (6),
 # and passing over it in the desktop (6).
-max_shipped_loc = 237374
+max_shipped_loc = 237381
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -290,8 +290,8 @@ max_loc = 13500
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
-# Deciding a match by hand brings it to 15,776.
-max_loc = 15776
+# Deciding a match by hand brings it to 15,783.
+max_loc = 15783
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

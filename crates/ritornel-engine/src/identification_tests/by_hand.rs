@@ -137,6 +137,13 @@ fn open(rig: &Rig) -> BTreeMap<String, Id> {
     named.collect()
 }
 
+/// What the release of this album is identified by.
+fn only_named(rig: &Rig, album: &str) -> Evidence {
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let mut releases = read.releases.into_iter().map(|(_, evidence)| evidence);
+    releases.find(|of| of.album.names[0] == album).unwrap()
+}
+
 /// The only release, with "1" of album "g" stored as its match.
 async fn matched(policy: &Policy) -> (Rig, Id) {
     let rig = ripped();
@@ -552,6 +559,63 @@ async fn choice_is_dormant_while_its_files_are_apart() {
     assert_eq!(
         (checked.withdrawn, checked.pending),
         (vec![release], vec![])
+    );
+}
+
+/// An album is chosen for two files, and refused for them and a third, be it by
+/// the same edition or by another. Back at two files, the choice is the older
+/// word of the two, and waits for as long as the refusal stands.
+#[tokio::test]
+async fn choice_does_not_stand_against_a_later_refusal() {
+    for edition in ["1", "2"] {
+        let mut rig = ripped();
+        third_file_on(&mut rig, "Copper Hours");
+        let release = open(&rig)["Tin Weather"];
+        let mut part = tagged(&FIRST[..2]).1.releases.remove(0);
+        part.edition.value = edition.to_owned();
+        let part = crate::identification::candidate(&part, None);
+        let album = only_named(&rig, "Tin Weather").album;
+        let limits = Policy::shipped().unwrap();
+        ritornel_domain::identify::fit(&album, &part, limits.limits()).unwrap();
+        let shown = (release, seen(&rig.library, release));
+        let choice = rig.library.choose_match(request(1), shown, part, kept);
+        let choice = id_in(choice).unwrap();
+
+        third_file_on(&mut rig, "Tin Weather");
+        store(&rig, decided(&only(&rig), &one()).await);
+        let refusal = refuse(&rig.library, 2, release, "1").unwrap();
+        third_file_on(&mut rig, "Copper Hours");
+        let listed = row(&rig, release);
+        assert_eq!(listed.outcome, IdentificationOutcome::Pending, "{edition}");
+        assert_eq!((&listed.matched, listed.choice_decision_id), (&None, None));
+        assert_eq!(listed.dormant_choices[0].decision_id, choice.into());
+        assert_eq!(listed.refusals[0].decision_id, refusal.into());
+        // It is the background's to look up, which passes over the refused.
+        assert_eq!(open(&rig)["Tin Weather"], release);
+        assert_eq!(only_named(&rig, "Tin Weather").refused.len(), 2);
+        let checked = checked(&rig, &attaching(""), READER);
+        assert!(checked.pending.iter().any(|(id, _)| *id == release));
+
+        undo(&rig.library, 3, refusal).unwrap();
+        let again = row(&rig, release);
+        assert_eq!(again.outcome, IdentificationOutcome::Chosen);
+        assert_eq!(again.choice_decision_id, Some(choice.into()));
+        assert_eq!(again.dormant_choices, []);
+        assert!(!open(&rig).contains_key("Tin Weather"));
+    }
+}
+
+/// The other way round it is the choice that is the later word.
+#[tokio::test]
+async fn choice_stands_against_an_earlier_refusal() {
+    let (rig, release) = attached_match().await;
+    refuse(&rig.library, 1, release, "1").unwrap();
+    choose(&rig.library, 2, release, "1").unwrap();
+    let listed = row(&rig, release);
+    assert_eq!(listed.outcome, IdentificationOutcome::Chosen);
+    assert_eq!(
+        (listed.refusals.len(), listed.dormant_choices.len()),
+        (1, 0)
     );
 }
 

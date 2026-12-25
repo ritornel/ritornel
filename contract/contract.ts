@@ -5886,8 +5886,9 @@ export type Identification = {
    */
   choiceDecisionId?: `decision_${string}`,
   /**
-   * Choices for other files than the release has now, the oldest first. Each
-   * counts again once one release has just the files it was made for.
+   * Choices for other files than the release has now, or that were refused
+   * since, the oldest first. Each counts again once one release has just the
+   * files it was made for and no such refusal stands.
    */
   dormantChoices: Array<MatchDecision>,
   /**

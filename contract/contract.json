@@ -7312,7 +7312,7 @@
               "type": "integer"
             },
             "dormantChoices": {
-              "description": "Choices for other files than the release has now, the oldest first. Each counts again once one release has just the files it was made for.",
+              "description": "Choices for other files than the release has now, or that were refused since, the oldest first. Each counts again once one release has just the files it was made for and no such refusal stands.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/MatchDecision"
               },
