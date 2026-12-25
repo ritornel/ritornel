@@ -11,7 +11,8 @@ use ritornel_source::{
     Evidence, ExternalId, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track,
     TrackKind, class,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz};
 
@@ -82,11 +83,19 @@ struct Release {
     id: String,
     title: String,
     /// Empty for a release that is known to have none.
+    #[serde(default, deserialize_with = "text")]
     barcode: Option<String>,
     artist_credit: Vec<ArtistCredit>,
     release_group: ReleaseGroup,
     media: Vec<Medium>,
     relations: Vec<Relation>,
+}
+
+/// Text, or nothing where there is anything else. It is for what the credits do
+/// not need, so that a reply is not refused for it.
+fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    let said = Value::deserialize(from)?;
+    Ok(said.as_str().map(str::to_owned))
 }
 
 #[derive(Deserialize)]
@@ -114,6 +123,7 @@ struct Artist {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Medium {
+    #[serde(default, deserialize_with = "text")]
     format: Option<String>,
     /// How many `tracks` there are, without the hidden and data ones.
     track_count: usize,
@@ -491,7 +501,7 @@ impl MusicBrainz {
 mod tests {
     use std::slice;
 
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use crate::fake::FakeMusicBrainz;
@@ -672,6 +682,26 @@ mod tests {
             release["barcode"] = barcode;
             assert_eq!(read(&release).details.barcode.as_deref(), kept);
         }
+    }
+
+    #[test]
+    fn details_in_another_shape_cost_no_credits() {
+        let credits = [by("producer", &[], 10, "Wren Calloway")];
+        let mut release = reply(&credits, &[], &[track("Low Sun", 21, &[])]);
+        let without = read(&release);
+        assert_eq!(without.credits.len(), 1);
+        for odd in [
+            json!(600_000_000_017_u64),
+            json!({}),
+            json!([]),
+            json!(true),
+        ] {
+            release["barcode"] = odd.clone();
+            release["media"][0]["format"] = odd;
+            assert_eq!(read(&release), without);
+        }
+        release["barcode"] = json!("");
+        assert_eq!(read(&release), without);
     }
 
     #[test]

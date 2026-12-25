@@ -58,8 +58,8 @@
 # A primary button's own ground in the dark, worked out for a system accent too, adds 28 shared UI lines.
 # Release credits add 500 lines: 111 for their types in the plugin boundary and
 # 389 for MusicBrainz's release request and reply reader.
-# Keeping a release's barcode and what each of its media is adds 12.
-max_shipped_loc = 229504
+# Keeping a release's barcode and what each of its media is adds 19.
+max_shipped_loc = 229511
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -245,8 +245,8 @@ shipped = true
 # pacing lock, and `Retry-After` in both its forms add 149 lines (326 -> 475).
 # One release request and the reader that turns its reply into credits, with
 # the table of role classes, add 389 lines (475 -> 864).
-# Reading its barcode and the format of each medium adds 6.
-max_loc = 870
+# Reading its barcode and the format of each medium adds 13.
+max_loc = 877
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
