@@ -137,6 +137,8 @@ impl Core {
         // It says who made the release too.
         self.lookup_library_async(move |library| store(library, said).map_err(match_refused))
             .await?;
+        // That stays, also when nothing is chosen.
+        self.crediting().wake();
         let (named, misfit) = found.ok_or_else(|| {
             RpcError::new(
                 ErrorCode::NotFound,

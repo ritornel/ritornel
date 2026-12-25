@@ -526,7 +526,7 @@ struct Pass {
     there: Stored,
     /// Tells when the task was woken since the matches were last looked at.
     wakes: watch::Receiver<u64>,
-    /// What to list of what failed or could not be read.
+    /// What to list of what failed or could not be read: the last of each album.
     failed: Vec<(String, &'static str, String)>,
     /// Why a service was left alone.
     outage: Option<String>,
@@ -619,12 +619,14 @@ impl Pass {
                 true
             }
         };
-        self.running.progress.failed += i64::from(!to_list.is_empty());
-        let title = album.title.as_deref().unwrap_or_default();
-        self.failed.extend(to_list.into_iter().map(|why| {
+        if let Some(why) = to_list.pop() {
             let release = ReleaseId::from(album.release).to_string();
-            (release, "failed", format!("{title}: {why}"))
-        }));
+            let title = album.title.as_deref().unwrap_or_default();
+            self.failed.retain(|(of, ..)| *of != release);
+            self.failed
+                .push((release, "failed", format!("{title}: {why}")));
+        }
+        self.running.progress.failed = self.failed.len() as i64;
         self.running.progress.done += i64::from(is_over);
         self.running.save_progress().await
     }

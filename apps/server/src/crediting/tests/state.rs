@@ -1081,6 +1081,34 @@ async fn job_ends_when_a_service_may_be_asked_again_meanwhile() {
     rig.stop().await;
 }
 
+/// An album whose hour passes while the job is at work with another is tried
+/// again by it. The job lists it once, by what it failed for last.
+#[tokio::test]
+async fn album_that_fails_twice_in_a_job_is_listed_once() {
+    let mut rig = Rig::new(2, With::Token);
+    rig.discogs.refuse(edition(2, 1), 400, &[]);
+    let held = rig.discogs.hold(edition(1, 1));
+    rig.start();
+    until("asked about both", || rig.asked_discogs().len() == 2).await;
+    assert_eq!(rig.asked_discogs()[0], release(edition(2, 1)));
+    rig.discogs.refuse(edition(2, 1), 405, &[]);
+    lock(&rig.core.crediting().trouble).failed.clear();
+    drop(held);
+    rig.settled(2).await;
+    let again = rig.asked_discogs().into_iter();
+    assert_eq!(again.filter(|of| *of == release(edition(2, 1))).count(), 2);
+    let job = rig.jobs().into_iter().find(|job| job.failed > 0).unwrap();
+    assert_eq!(job.failed, 1);
+    let job = ritornel_contract::JobId::from(job.public_id);
+    let detail = rig.call("jobs.get", json!({"jobId": job}));
+    let [failed] = &detail["failedItems"].as_array().unwrap()[..] else {
+        panic!("{detail}");
+    };
+    let detail = failed["detail"].as_str().unwrap();
+    assert!(detail.contains("(405)"), "{detail}");
+    rig.stop().await;
+}
+
 /// Nothing more is asked about an album that was matched wrongly. What came
 /// before stays.
 #[tokio::test]

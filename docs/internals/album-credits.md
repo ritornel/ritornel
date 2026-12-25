@@ -164,7 +164,7 @@ Whenever a match changes, the job looks at whether the album that it asks about 
 
 **Failures** are remembered for as long as the server runs, and not by the job (`Trouble`):
 
-- An album that a service failed for is listed by the job, and asked about again an hour later, after those that did not fail. A job that a stop or a crash cut off is finished by the next run of the server, and lists and counts only what failed in that run.
+- An album that a service failed for is listed by the job, once, by what it failed for last, and asked about again an hour later, after those that did not fail. A job that a stop or a crash cut off is finished by the next run of the server, and lists and counts only what failed in that run.
 - After five requests in a row without a usable answer, a service is left alone for an hour. The other goes on, and the job says why as it ends. Replies that cannot be read count here too, as a service that is out of order may send any.
 - When Discogs refuses the token (401 or 403), nothing more is sent to it until the server starts again. The job and the log say so once, without the token. MusicBrainz goes on.
 
