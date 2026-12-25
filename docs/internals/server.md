@@ -182,11 +182,14 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Online lookups | `--no-lookups` for one run (`lookups.enabled` in the file) | `RITORNEL_NO_LOOKUPS` | On (`true`) |
 | MusicBrainz | None (`lookups.musicbrainz` in the file) | None | On (`true`) |
 | Discogs | None (`lookups.discogs` in the file) | None | On (`true`) |
+| Cover Art Archive | None (`lookups.coverartarchive` in the file) | None | On (`true`) |
+| iTunes | None (`lookups.itunes` in the file) | None | On (`true`) |
+| iTunes by artist and title | None (`lookups.itunes_names` in the file) | None | On (`true`) |
 | Identification policy | None (`[identification.policy]`) | None | The shipped policy |
 | MusicBrainz server | None (`musicbrainz.url` in the file) | None | `https://musicbrainz.org/ws/2` |
 | MusicBrainz pace | None (`musicbrainz.pace_ms` in the file) | None | `1100` milliseconds |
 
-Only a hub uses the last six. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
+Only a hub uses the last nine. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). The Cover Art Archive and iTunes are not asked anything yet. What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 

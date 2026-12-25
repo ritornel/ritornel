@@ -889,6 +889,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn picture_keeps_the_pace_and_the_rests_too() {
+        let service = Service::start();
+        service.refuse(MOSS, 503, &[]);
+        service.fake.reply(path(MOSS, 1), 200, &[], "a picture");
+        let (client, address) = (
+            Arc::clone(&service.client),
+            format!("{}{}", service.fake.base_url(), path(MOSS, 1)),
+        );
+        let picture = tokio::spawn(async move { client.join(Background).picture(&address).await });
+        service.sees(1, MOSS, 1).await;
+        service.starts(2, MOSS, 1, secs(2)).await;
+        until("downloaded it", || picture.is_finished()).await;
+        assert!(picture.await.unwrap().unwrap().is_some());
+        let next = service.ask(FERN, Interactive);
+        service.starts(3, FERN, 1, secs(3)).await;
+        ended(next).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn request_under_way_ends_before_an_interactive_one_starts() {
         let service = Service::start();
         let held = service.fake.hold(&path(MOSS, 1));

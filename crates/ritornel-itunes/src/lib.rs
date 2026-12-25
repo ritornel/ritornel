@@ -1,0 +1,250 @@
+//! iTunes as a [`PictureSource`]: asks Apple's search service for an album's
+//! covers, by the barcode of a release or by the album's artist and title. See
+//! "Pictures" in docs/internals/plugins.md.
+//!
+//! What leaves the machine is that barcode or those names, and a User-Agent that
+//! names Ritornel and its version. It takes no key.
+
+// Tests may unwrap and index. Everything else is held to the workspace's
+// lints, which CI denies.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::disallowed_methods
+    )
+)]
+
+mod names;
+
+use std::time::Duration;
+
+use ritornel_source::client::{Client, Habits};
+use ritornel_source::{
+    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
+    Priority,
+};
+use serde::Deserialize;
+use url::form_urlencoded::Serializer;
+
+use crate::names::{same_name, same_title};
+
+/// Where the search service is.
+const BASE_URL: &str = "https://itunes.apple.com/";
+
+/// Apple's search service, and a little under the 20 requests a minute that it
+/// says it takes (<https://performance-partners.apple.com/search-api>). It does
+/// not say how long it wants to be left alone.
+const DESCRIPTION: Description = Description {
+    key: "itunes",
+    name: "iTunes",
+    pace: Duration::from_millis(3_200),
+    concurrency: 1,
+    backoff: &[
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    ],
+};
+
+const HABITS: Habits = Habits {
+    hosts: &["mzstatic.com"],
+    busy_is_403: true,
+    nothing_is_a_page: false,
+};
+
+/// The most a reply may hold: that of 50 albums takes less than a tenth.
+const MAX_REPLY_BYTES: usize = 1024 * 1024;
+
+/// iTunes, asked on the caller's Tokio runtime.
+#[derive(Debug)]
+pub struct ITunes {
+    client: Client,
+    by_names: bool,
+}
+
+impl ITunes {
+    /// Builds the client. Nothing is sent. Without `by_names` it is asked by
+    /// barcode alone, and no name ever leaves the machine.
+    pub fn new(by_names: bool) -> Result<Self, Error> {
+        let client = Client::new(&DESCRIPTION, BASE_URL, None)?.with(HABITS);
+        Ok(Self { client, by_names })
+    }
+
+    /// The same for a fake at a loopback address, with no pause but one it asks
+    /// for. Any other address is refused.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn on_loopback(url: &str, by_names: bool) -> Result<Self, Error> {
+        let description = Description {
+            pace: Duration::ZERO,
+            backoff: &[],
+            ..DESCRIPTION
+        };
+        let client = Client::on_loopback(&description, url, None)?.with(HABITS);
+        Ok(Self { client, by_names })
+    }
+
+    /// The request that a key makes, if iTunes is asked by it.
+    fn path(&self, key: &PictureKey) -> Option<String> {
+        let mut query = Serializer::new(String::new());
+        let service = match key {
+            PictureKey::Barcode { barcode, .. } => {
+                query.append_pair("upc", &upc(barcode)?);
+                "lookup"
+            }
+            PictureKey::Names { artist, title } => {
+                let (artist, title) = (artist.trim(), title.trim());
+                if !self.by_names || artist.is_empty() || title.is_empty() {
+                    return None;
+                }
+                query.append_pair("term", &format!("{artist} {title}"));
+                // As many as it gives unasked.
+                query.append_pair("limit", "50");
+                "search"
+            }
+            PictureKey::Id(_) => return None,
+        };
+        query.append_pair("entity", "album");
+        Some(format!("{service}?{}", query.finish()))
+    }
+
+    async fn ask(&self, key: &PictureKey, priority: Priority) -> Result<Vec<PictureOffer>, Error> {
+        let path = self.path(key).ok_or_else(|| {
+            Error::source("iTunes is asked here only by a barcode, or by an artist and a title")
+        })?;
+        let reply = self
+            .client
+            .join(priority)
+            .get(&path, MAX_REPLY_BYTES)
+            .await?;
+        if reply.status != 200 {
+            return Err(Error::source(format!("iTunes failed ({})", reply.status)));
+        }
+        read_covers(&reply.body, key)
+    }
+}
+
+/// A barcode as Apple has it: twelve digits, or thirteen that do not start with
+/// a 0, which would be the same number with one more. None for anything else.
+fn upc(barcode: &str) -> Option<String> {
+    let mut digits: String = barcode
+        .chars()
+        .filter(|char| !matches!(char, ' ' | '-'))
+        .collect();
+    if digits.len() == 13 && digits.starts_with('0') {
+        digits.remove(0);
+    }
+    let is_one = matches!(digits.len(), 12 | 13) && digits.bytes().all(|of| of.is_ascii_digit());
+    is_one.then_some(digits)
+}
+
+/// The parts of a reply that are read.
+#[derive(Deserialize)]
+struct Reply {
+    results: Vec<Found>,
+}
+
+/// It answers with other things than it was asked for, such as videos.
+#[derive(Deserialize)]
+#[serde(tag = "wrapperType", rename_all = "lowercase")]
+enum Found {
+    Collection(Album),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Album {
+    collection_id: u64,
+    artist_name: String,
+    collection_name: String,
+    /// Left out of an album without a cover.
+    artwork_url100: Option<String>,
+}
+
+/// Reads the covers of those albums in a reply that this key may have been for,
+/// in Apple's order. It uses no network and no clock.
+fn read_covers(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error> {
+    // Only where it went wrong: serde's own message quotes the reply.
+    let reply: Reply = serde_json::from_str(body).map_err(|error| {
+        let (line, column) = (error.line(), error.column());
+        Error::unreadable(format!(
+            "iTunes's reply is not as expected: line {line}, column {column}"
+        ))
+    })?;
+    let albums = reply.results.into_iter().filter_map(|found| match found {
+        Found::Collection(album) if album.answers(key) => Some(album),
+        _ => None,
+    });
+    Ok(albums.filter_map(|album| album.offer(key)).collect())
+}
+
+impl Album {
+    /// Whether this is the album that was asked about. Nothing but the names says
+    /// so in a search, so both have to agree. A barcode says so itself, but now
+    /// and then Apple has it for another album, and then neither does.
+    fn answers(&self, key: &PictureKey) -> bool {
+        let same = |artist: &str, title: &str| {
+            let artist = same_name(artist, &self.artist_name);
+            (artist, same_title(title, &self.collection_name))
+        };
+        match key {
+            PictureKey::Barcode { artist, title, .. } => same(artist, title) != (false, false),
+            PictureKey::Names { artist, title } => same(artist, title) == (true, true),
+            PictureKey::Id(_) => false,
+        }
+    }
+
+    fn offer(self, key: &PictureKey) -> Option<PictureOffer> {
+        // The last part of the address is the size, and Apple draws any. It
+        // makes none larger than the one it has.
+        let artwork = self.artwork_url100?;
+        let (picture, size) = artwork.rsplit_once('/')?;
+        let (_, path) = picture.split_once("/image/thumb/").unwrap_or(("", picture));
+        Some(PictureOffer {
+            kind: PictureKind::AlbumCover,
+            found_by: key.clone(),
+            reference: format!("{}/{path}", self.collection_id),
+            address: format!("{picture}/{}", size.replace("100x100", "1500x1500")),
+            size: None,
+            credit: None,
+        })
+    }
+}
+
+impl PictureSource for ITunes {
+    fn description(&self) -> &Description {
+        &DESCRIPTION
+    }
+
+    fn takes(&self, key: &PictureKey) -> bool {
+        self.path(key).is_some()
+    }
+
+    fn offers<'a>(
+        &'a self,
+        key: &'a PictureKey,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
+        Box::pin(self.ask(key, priority))
+    }
+
+    fn download<'a>(
+        &'a self,
+        offer: &'a PictureOffer,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
+        Box::pin(async move { self.client.join(priority).picture(&offer.address).await })
+    }
+
+    fn stop(&self) {
+        self.client.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,6 +2,10 @@
 //! its Discogs ID, or about the editions of a master, and hands over what
 //! the editions print. See "Credits" in docs/internals/plugins.md.
 //!
+//! It is a [`PictureSource`] too, for the pictures that a release it was asked
+//! about came with. It is not asked again for them, and they are downloaded
+//! within the same limits and without the token.
+//!
 //! Discogs answers no request without a credential, so a [`Discogs`] is
 //! made from the listener's own [`Token`]. Without one there is no source to
 //! ask, and [`NoToken`] says why.
@@ -33,10 +37,11 @@ mod token;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use ritornel_source::client::{Client, Lookup};
+use ritornel_source::client::{Client, Habits, Lookup};
 use ritornel_source::{
-    BoxFuture, CreditDescription, CreditSource, Description, Edition, EditionSource, Error,
-    Evidence, ExternalId, Priority, ReleaseCredits,
+    BoxFuture, CreditDescription, CreditSource, Description, Download, Edition, EditionSource,
+    Error, Evidence, ExternalId, PictureCredit, PictureKey, PictureKind, PictureOffer,
+    PictureSource, Priority, ReleaseCredits,
 };
 
 pub use crate::reply::read_release;
@@ -81,6 +86,16 @@ const DESCRIPTION: Description = Description {
     ],
 };
 
+const HABITS: Habits = Habits {
+    hosts: &["i.discogs.com"],
+    busy_is_403: false,
+    nothing_is_a_page: false,
+};
+
+/// What Discogs asks to be shown with what it provides
+/// (<https://support.discogs.com/hc/en-us/articles/360009334593-API-Terms-of-Use>).
+const CREDIT_LINE: &str = "Data provided by Discogs";
+
 const CREDITS: CreditDescription = CreditDescription {
     evidence: Evidence::Editions,
     supplies: &[MASTER],
@@ -121,7 +136,9 @@ impl Discogs {
             None => Client::new(&DESCRIPTION, BASE_URL, Some(&authorization)),
             Some(url) => Client::on_loopback(&unpaced, url, Some(&authorization)),
         }?;
-        Ok(Self { client })
+        Ok(Self {
+            client: client.with(HABITS),
+        })
     }
 
     async fn ask_release(
@@ -289,6 +306,60 @@ impl EditionSource for Discogs {
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Vec<Edition>>, Error>> {
         Box::pin(self.ask_editions(album, priority))
+    }
+}
+
+impl PictureSource for Discogs {
+    fn description(&self) -> &Description {
+        &DESCRIPTION
+    }
+
+    /// It is asked for no picture: it tells of them with a release's credits.
+    fn takes(&self, _key: &PictureKey) -> bool {
+        false
+    }
+
+    fn offers<'a>(
+        &'a self,
+        _key: &'a PictureKey,
+        _priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
+        let refused = Error::source("Discogs is not asked for pictures");
+        Box::pin(std::future::ready(Err(refused)))
+    }
+
+    /// The picture that Discogs shows for the release: the main one, or the first
+    /// where none is marked. It does not say which picture is of the front.
+    fn offers_in(&self, release: &ReleaseCredits) -> Vec<PictureOffer> {
+        let id = &release.edition;
+        let pictures = &release.details.pictures;
+        let main = pictures.iter().find(|of| of.is_primary);
+        let shown = main.or(pictures.first()).filter(|_| takes(id));
+        let offer = shown.map(|picture| PictureOffer {
+            kind: PictureKind::AlbumCover,
+            found_by: PictureKey::Id(id.clone()),
+            // It has no other name for one.
+            reference: picture.address.clone(),
+            address: picture.address.clone(),
+            size: Some((picture.width, picture.height)),
+            credit: page(id).map(|link| PictureCredit {
+                line: CREDIT_LINE.to_owned(),
+                link,
+            }),
+        });
+        offer.into_iter().collect()
+    }
+
+    fn download<'a>(
+        &'a self,
+        offer: &'a PictureOffer,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
+        Box::pin(async move { self.client.join(priority).picture(&offer.address).await })
+    }
+
+    fn stop(&self) {
+        self.client.stop();
     }
 }
 

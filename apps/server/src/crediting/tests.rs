@@ -10,6 +10,7 @@ use ritornel_discogs::{Discogs, Token};
 use ritornel_engine::{Id, JobState, ScanSettings, SystemClock};
 use ritornel_musicbrainz::MusicBrainz;
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
+use ritornel_source::PictureSource;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
@@ -115,6 +116,7 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         enabled: with != With::NoLookups,
         musicbrainz: with != With::NoMusicBrainz,
         discogs: with != With::NoDiscogs,
+        ..Lookups::default()
     };
     let credits = online.credits((with != With::NoToken).then_some(discogs), lookups);
     CoreServices {
@@ -271,6 +273,16 @@ impl Rig {
         let mut choices = self.read().albums.remove(0).choices;
         let linked = choices.remove("discogs")?.linked?;
         Some(linked.value.parse().unwrap())
+    }
+
+    /// Where the covers are that Discogs offers for the first album.
+    fn covers(&self) -> Vec<String> {
+        let linked = self.linked_edition();
+        let stored = linked.and_then(|id| self.stored("discogs:release", id)?);
+        let token = Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
+        let discogs = Discogs::new(&token, Some(&self.discogs.base_url())).unwrap();
+        let offers = stored.iter().flat_map(|of| discogs.offers_in(of));
+        offers.map(|offer| offer.address).collect()
     }
 
     /// What the document about this holds, if there is one.
@@ -608,6 +620,42 @@ async fn album_without_a_link_has_no_editions() {
     rig.settled(1).await;
     assert_eq!(rig.editions(1), Some(Vec::new()));
     assert_eq!(rig.asked_discogs(), [""; 0]);
+    rig.stop().await;
+}
+
+/// The album number 1, linked to `link` at Discogs, where its first edition has a
+/// picture.
+fn with_a_picture(link: String) -> Rig {
+    let mut rig = Rig::new(1, With::Token);
+    let first = edition(1, 1);
+    let mut release: Value = serde_json::from_str(&printed(1, first, 3)).unwrap();
+    release["images"] = json!([{"type": "primary", "uri": "https://i.discogs.com/front.jpeg",
+        "width": 600, "height": 590}]);
+    rig.discogs.release(first, &release.to_string());
+    rig.musicbrainz
+        .release(&release_id(1), &described(1, &[link]));
+    rig.start();
+    rig
+}
+
+/// Credits have stored what covers go by.
+#[tokio::test]
+async fn cover_of_the_linked_edition_takes_no_request() {
+    let rig = with_a_picture(format!("release/{}", edition(1, 1)));
+    rig.settled(1).await;
+    let asked = rig.asked_discogs().len();
+    assert_eq!(rig.covers(), ["https://i.discogs.com/front.jpeg"]);
+    assert_eq!(rig.asked_discogs().len(), asked);
+    rig.stop().await;
+}
+
+/// The same edition is chosen, but from the list of the master.
+#[tokio::test]
+async fn album_with_only_a_link_to_a_master_has_no_cover() {
+    let rig = with_a_picture(format!("master/{}", master(1)));
+    rig.settled(1).await;
+    assert!(rig.editions(1).unwrap().contains(&edition(1, 1)));
+    assert_eq!(rig.covers(), [""; 0]);
     rig.stop().await;
 }
 

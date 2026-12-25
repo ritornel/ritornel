@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ritornel_source::Picture;
 use ritornel_source::Priority::{self, Background, Interactive};
 use ritornel_source::client::USER_AGENT;
 use ritornel_source::fake::until;
@@ -341,7 +342,7 @@ async fn listener_goes_before_the_background() {
 async fn stopped_source_asks_nothing() {
     let fake = FakeDiscogs::start();
     let discogs = discogs(&fake);
-    discogs.stop();
+    CreditSource::stop(&discogs);
     let stopped = ask(&discogs, MOSS).await.unwrap_err();
     assert_eq!(stopped.to_string(), "Discogs lookup stopped");
     assert!(fake.seen().is_empty());
@@ -374,7 +375,7 @@ fn service_is_asked_at_its_own_pace() {
 
 #[test]
 fn declares_edition_evidence_by_release_id() {
-    let discogs = Discogs::new(&token(), None).unwrap();
+    let discogs: &dyn CreditSource = &Discogs::new(&token(), None).unwrap();
     assert_eq!(discogs.description().key, "discogs");
     let declared = discogs.credit_description();
     assert_eq!(declared.evidence, Evidence::Editions);
@@ -387,7 +388,7 @@ fn declares_edition_evidence_by_release_id() {
 
 #[test]
 fn only_a_release_number_is_taken() {
-    let discogs = discogs(&FakeDiscogs::start());
+    let discogs: &dyn CreditSource = &discogs(&FakeDiscogs::start());
     let takes = |scheme: &str, value: &str| discogs.takes(&ExternalId::new(scheme, value));
     for usable in ["1", "70010001", "1234567890123456789"] {
         assert!(takes(RELEASE, usable), "{usable}");
@@ -413,4 +414,76 @@ fn release_and_master_have_a_page() {
     assert_eq!(page(RELEASE, "70010001"), expected("release/70010001"));
     assert_eq!(page(MASTER, "70020001"), expected("master/70020001"));
     assert_eq!(page("musicbrainz:release", "1"), None);
+}
+
+/// A release with these pictures, by address and whether each is the main one,
+/// as it is read back from where it was stored.
+fn with_pictures(edition: &ExternalId, pictures: &[(&str, bool)]) -> ReleaseCredits {
+    let mut read = read_release(&release(MOSS)).unwrap();
+    read.edition = edition.clone();
+    let pictures = pictures.iter().map(|(name, is_primary)| Picture {
+        address: format!("https://i.discogs.com/{name}.jpeg"),
+        width: 600,
+        height: 590,
+        is_primary: *is_primary,
+    });
+    read.details.pictures = pictures.collect();
+    read
+}
+
+#[tokio::test]
+async fn main_picture_is_offered_without_a_request() {
+    let fake = FakeDiscogs::start();
+    let discogs = discogs(&fake);
+    let id = ExternalId::new(RELEASE, MOSS.to_string());
+    let offer = |name: &str| PictureOffer {
+        kind: PictureKind::AlbumCover,
+        found_by: PictureKey::Id(id.clone()),
+        reference: format!("https://i.discogs.com/{name}.jpeg"),
+        address: format!("https://i.discogs.com/{name}.jpeg"),
+        size: Some((600, 590)),
+        credit: Some(PictureCredit {
+            line: "Data provided by Discogs".to_owned(),
+            link: format!("https://www.discogs.com/release/{MOSS}"),
+        }),
+    };
+    let marked = with_pictures(&id, &[("back", false), ("front", true)]);
+    assert_eq!(discogs.offers_in(&marked), [offer("front")]);
+    let unmarked = with_pictures(&id, &[("first", false), ("second", false)]);
+    assert_eq!(discogs.offers_in(&unmarked), [offer("first")]);
+    assert_eq!(discogs.offers_in(&with_pictures(&id, &[])), []);
+    assert_eq!(fake.seen(), []);
+}
+
+#[tokio::test]
+async fn release_of_another_service_is_offered_nothing() {
+    let discogs = discogs(&FakeDiscogs::start());
+    for scheme in [MASTER, "musicbrainz:release"] {
+        let id = ExternalId::new(scheme, ALBUM.to_string());
+        let release = with_pictures(&id, &[("front", true)]);
+        assert_eq!(discogs.offers_in(&release), [], "{scheme}");
+    }
+}
+
+#[tokio::test]
+async fn token_is_not_sent_for_a_picture() {
+    let fake = FakeDiscogs::start();
+    fake.release(MOSS, &release(MOSS));
+    let discogs = discogs(&fake);
+    let id = ExternalId::new(RELEASE, MOSS.to_string());
+    let mut offer = discogs
+        .offers_in(&with_pictures(&id, &[("front", true)]))
+        .remove(0);
+    ask(&discogs, MOSS).await.unwrap();
+    // An address of the service that takes the token elsewhere.
+    offer.address = format!("{}releases/{MOSS}", fake.base_url());
+    assert!(
+        discogs
+            .download(&offer, Interactive)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let sent = fake.seen().into_iter().map(|seen| seen.authorization);
+    assert_eq!(sent.collect::<Vec<_>>(), ["Discogs token=SENTINEL", ""]);
 }

@@ -30,6 +30,7 @@ mod backup;
 mod bounds;
 mod cli;
 mod config;
+mod covers;
 mod credential;
 mod crediting;
 mod data_dir;
@@ -87,6 +88,7 @@ pub use config::{
     ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
     TranscodeConfig,
 };
+pub use covers::cover_sources;
 pub use crediting::DiscogsRun;
 pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]

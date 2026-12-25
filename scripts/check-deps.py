@@ -103,6 +103,9 @@ forbid("ritornel-engine", "ritornel-musicbrainz", "reqwest")
 only("ritornel-discogs", "ritornel-source")
 forbid("ritornel-discogs", "rusqlite")
 forbid("ritornel-engine", "ritornel-discogs")
+only("ritornel-itunes", "ritornel-source")
+forbid("ritornel-itunes", "rusqlite")
+forbid("ritornel-engine", "ritornel-itunes")
 
 # A device family builds on these traits and on nothing of the core's, and
 # the core builds on no family but the folder, which it holds itself.
@@ -165,7 +168,7 @@ def server_built_with(*features: str) -> list[str]:
 
 # The headless hub has no Last.fm code, no media session and no audio output, so
 # on Linux it builds with no ALSA or D-Bus library installed.
-hub = server_built_with("--features", "musicbrainz,discogs,portable-sync,extra-image-formats")
+hub = server_built_with("--features", "musicbrainz,discogs,itunes,portable-sync,extra-image-formats")
 for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "souvlaki", "zbus", "windows", "cpal", "alsa", "alsa-sys", "mdns-sd"):
     if crate in hub:
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
@@ -177,9 +180,9 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ri
         failed = True
 
 # Built without any feature, it has no plugin, and no reqwest, which only the
-# MusicBrainz plugin brings.
+# plugins that ask a web service bring.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", "ritornel-itunes", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True
