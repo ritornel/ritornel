@@ -166,6 +166,37 @@ async fn misleading_link_leaves_the_choice_that_stands() {
     rig.stop().await;
 }
 
+/// What is stored tells the linked edition from those that the album's list
+/// gave. It is none of them once it turns out to be another album, be the list
+/// there or not.
+#[tokio::test]
+async fn choice_says_which_edition_is_the_linked_one() {
+    let mut rig = Rig::new(1, With::Token);
+    let [first, second, third] = [1, 2, 3].map(|nth| edition(1, nth));
+    rig.musicbrainz
+        .release(&release_id(1), &described(1, &linked_with_master(1)));
+    rig.start();
+    rig.settled(1).await;
+    assert_eq!(rig.linked_edition(), Some(first));
+    rig.discogs.release(first, &misprinted(first));
+    rig.discogs.refuse_versions_once(master(1), 1, 400, &[]);
+    rig.old_reader("discogs");
+    for is_complete in [false, true] {
+        rig.restart(With::Token).await;
+        rig.settled(1).await;
+        assert_eq!(super::is_complete(&rig), is_complete);
+        assert_eq!(rig.editions(1), Some(vec![second, third]));
+        assert_eq!(rig.linked_edition(), None);
+    }
+    rig.discogs.release(first, &printed(1, first, 3));
+    rig.old_reader("discogs");
+    rig.restart(With::Token).await;
+    rig.settled(1).await;
+    assert_eq!(rig.editions(1), Some(vec![first, second, third]));
+    assert_eq!(rig.linked_edition(), Some(first));
+    rig.stop().await;
+}
+
 /// Editions are chosen by what the release links to and by its pressing. When a
 /// listener has it looked up again and either has changed there, so may they.
 #[tokio::test]

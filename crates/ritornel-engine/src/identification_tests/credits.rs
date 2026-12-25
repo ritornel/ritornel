@@ -107,6 +107,7 @@ async fn choice_takes_the_place_of_the_one_before() {
     let store = |source: &str, documents: &[&str], basis: &str| {
         let choice = Choice {
             documents: documents.iter().copied().map(release_of).collect(),
+            linked: None,
             basis: basis.to_owned(),
         };
         let stored =
@@ -136,6 +137,7 @@ async fn choice_takes_the_place_of_the_one_before() {
             scheme: "press:album".to_owned(),
             value: "m:9".to_owned(),
         }],
+        linked: None,
         basis: "of 1 December".to_owned(),
     };
     let stored = library.store_credit_choice(release_of("1"), "press".to_owned(), choice.clone());
@@ -151,6 +153,7 @@ async fn documents_of_a_choice_keep_their_stored_form() {
     let library = &rig.library;
     let choice = Choice {
         documents: vec![release_of("5"), release_of("4")],
+        linked: Some(release_of("5")),
         basis: "6".to_owned(),
     };
     let to = release_of("1");
@@ -162,11 +165,11 @@ async fn documents_of_a_choice_keep_their_stored_form() {
         Ok(connection.query_row(text, [], |row| row.get::<_, String>(0))?)
     });
     let stored = concat!(
-        r#"[{"scheme":"musicbrainz:release","value":"5"},"#,
+        r#"[{"scheme":"musicbrainz:release","value":"5","linked":true},"#,
         r#"{"scheme":"musicbrainz:release","value":"4"}]"#
     );
     assert_eq!(text.unwrap(), stored);
-    let with_more = stored.replace(r#""5"}"#, r#""5","since":2}"#);
+    let with_more = stored.replace(r#""4"}"#, r#""4","since":2}"#);
     tamper(
         library,
         &format!("UPDATE credit_album SET documents_json = '{with_more}'"),
@@ -187,6 +190,7 @@ async fn credits_that_contradict_themselves_are_refused() {
     library.store_credit_documents(documents, |_| true).unwrap();
     let choice = Choice {
         documents: vec![release_of("2")],
+        linked: None,
         basis: "6".to_owned(),
     };
     library

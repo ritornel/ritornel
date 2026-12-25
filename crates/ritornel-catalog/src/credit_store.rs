@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope, cold};
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
@@ -74,8 +75,43 @@ const UNREADABLE: &str = "unreadable";
 pub struct Choice {
     /// What they are about, in the order they were chosen.
     pub documents: Vec<Identifier>,
+    /// Which of them the match's own release links to and was told to be the same
+    /// album. The others come from a list of the album's editions, as all of them
+    /// do where there is no such one. Nothing reads it yet.
+    pub linked: Option<Identifier>,
     /// What it was made under. The choice is made again under any other.
     pub basis: String,
+}
+
+/// A document of a choice, as it is stored.
+#[derive(Serialize, Deserialize)]
+struct Chosen {
+    #[serde(flatten)]
+    id: Identifier,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    linked: bool,
+}
+
+impl Choice {
+    /// A choice from what is stored, or `None` when that cannot be read.
+    fn read(documents: &str, basis: String) -> Option<Self> {
+        let documents: Vec<Chosen> = serde_json::from_str(documents).ok()?;
+        let linked = documents.iter().find(|of| of.linked);
+        Some(Self {
+            linked: linked.map(|of| of.id.clone()),
+            documents: documents.into_iter().map(|of| of.id).collect(),
+            basis,
+        })
+    }
+
+    /// Its documents, to store.
+    fn stored(&self) -> Result<String, Error> {
+        let documents = self.documents.iter().map(|id| Chosen {
+            id: id.clone(),
+            linked: self.linked.as_ref() == Some(id),
+        });
+        Ok(serde_json::to_string(&documents.collect::<Vec<_>>())?)
+    }
 }
 
 /// An album that credits are wanted of.
@@ -184,8 +220,7 @@ fn choices(
     )?;
     let mut choices: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
     for ((to, source), documents, basis) in stored {
-        if let Ok(documents) = serde_json::from_str(&documents) {
-            let choice = Choice { documents, basis };
+        if let Some(choice) = Choice::read(&documents, basis) {
             choices.entry(to).or_default().insert(source, choice);
         }
     }
@@ -337,7 +372,7 @@ impl Catalog {
                     &to.scheme,
                     &to.value,
                     &source,
-                    serde_json::to_string(&choice.documents)?,
+                    choice.stored()?,
                     &choice.basis,
                     write.rev(),
                 ))?;

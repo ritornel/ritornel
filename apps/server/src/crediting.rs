@@ -711,6 +711,7 @@ impl Pass {
         }
         let choice = Choice {
             documents: self.without_others(source, editions, &linked).await?,
+            linked: linked.same.map(|(link, _)| link),
             basis: basis.with(&leads),
         };
         Ok(self.choose(source, album, choice).await?)
@@ -731,10 +732,8 @@ impl Pass {
         if documents.len() == before.documents.len() {
             return Ok(());
         }
-        *before = Choice {
-            documents,
-            basis: LEFT_OVER.to_owned(),
-        };
+        before.documents = documents;
+        before.basis = LEFT_OVER.to_owned();
         self.choose(source, album, before.clone()).await
     }
 

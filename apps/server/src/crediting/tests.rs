@@ -252,6 +252,13 @@ impl Rig {
         Some(ids.collect())
     }
 
+    /// Which of them is said to be the one that MusicBrainz links to.
+    fn linked_edition(&self) -> Option<u64> {
+        let mut choices = self.read().albums.remove(0).choices;
+        let linked = choices.remove("discogs")?.linked?;
+        Some(linked.value.parse().unwrap())
+    }
+
     /// What the document about this holds, if there is one.
     fn stored(&self, scheme: &str, value: impl ToString) -> Option<Option<ReleaseCredits>> {
         let of = subject_of(scheme, value);

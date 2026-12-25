@@ -135,6 +135,7 @@ fn decide(data_dir: &Path) {
     keep(&library, vec![document]).unwrap();
     let choice = Choice {
         documents: vec![to.clone()],
+        linked: None,
         basis: "invented".to_owned(),
     };
     let source = "invented".to_owned();
