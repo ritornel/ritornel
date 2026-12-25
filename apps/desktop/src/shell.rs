@@ -2103,7 +2103,7 @@ impl Shell {
 
     /// The page is ready: a cover waiting for it is aimed at where its
     /// target rests now, before the page hops (`stage.ready`).
-    fn aim(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+    fn aim(&mut self, width: f32, height: f32, now: Instant, cx: &mut Context<Self>) {
         let Some(carry) = &self.carry else { return };
         if !matches!(carry.phase, Phase::Waiting) {
             return;
@@ -2122,7 +2122,6 @@ impl Shell {
                 .then(|| Self::portrait_bounds(width, 0.)),
             Target::Nowhere => None,
         };
-        let now = Instant::now();
         let Some(carry) = &mut self.carry else { return };
         let top = match carry.target {
             Target::Wall(_) => TITLE_BAR + self.wall.read(cx).strip(),
@@ -2545,7 +2544,7 @@ impl Render for Shell {
                 if ready() { "" } else { ", not ready" }
             ));
             self.arrival.ready = Some(now);
-            self.aim(width, height, cx);
+            self.aim(width, height, now, cx);
         }
 
         // The wash: the colours the pages borrowed, the last over the ones
@@ -6445,7 +6444,9 @@ pub(crate) mod reopen_tests {
         let (top, clip) = cover(cx, "album-cover");
         assert!(top < TITLE_BAR && clip == Some(TITLE_BAR), "{top} {clip:?}");
 
-        // From here the clock goes on only as it is told to.
+        // From here the clock goes on only as it is told to, and motion is on
+        // even on headless runners whose system disables animations.
+        let _motion = crate::platform::MotionGuard::reduce_motion(false);
         let start = Instant::now();
         let clock = crate::moves::PinGuard::at(start);
         cx.update(|window, cx| shell.update(cx, |s, cx| s.back(window, cx)));
