@@ -171,6 +171,21 @@ die() {
     exit 1
 }
 
+port_free() {
+    # Asked here because macOS lets one address of a port that is taken on all
+    # of them be taken again.
+    ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null || die "Port $1 is taken: choose another with --port."
+}
+
+# A server probes the speakers its config.toml names even on loopback, and no
+# flag turns that off. A file that cannot be read is refused too.
+names_no_speakers() {
+    python3 -c 'import sys, tomllib
+if tomllib.load(open(sys.argv[1], "rb")).get("external_players"):
+    sys.exit("It names external_players, which a sandbox must not reach: remove them.")' "$1" \
+        || die "A sandbox cannot use $1."
+}
+
 sandbox() {
     local dir='' label=Sandbox port=4791 music='' token='' config='' reset='' no_lookups=''
     local path name desktop server ctl clean
@@ -181,67 +196,74 @@ sandbox() {
             --dir | --name | --port | --music | --discogs-token | --config) ;;
             *) die "unknown argument $1" ;;
         esac
-        [[ -n ${2:-} ]] || die "$1 needs a value"
+        [[ ${2:-} == *[![:space:]]* ]] || die "$1 needs a value"
         case $1 in
             --dir) dir=$2 ;;
             --name) label=$2 ;;
             --port) port=$2 ;;
-            --music) music=$(cd "$2" && pwd -P) ;;
+            --music) music=$(cd -- "$2" && pwd -P) ;;
             --discogs-token) token=$2 ;;
             --config) config=$2 ;;
         esac
         shift 2
     done
     [[ -n $dir ]] || die "sandbox needs --dir"
-    [[ $port =~ ^[1-9][0-9]*$ ]] || die "--port needs a port number"
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || die "--port needs a port number, up to 65535"
     for path in "$token" "$config"; do
         [[ -z $path || -f $path ]] || die "no file at $path"
     done
+    # The files themselves, since --reset may delete a link to one.
+    [[ -z $token ]] || token=$(realpath -- "$token")
+    [[ -z $config ]] || config=$(realpath -- "$config")
+    [[ -z $config ]] || names_no_speakers "$config"
     hide
 
     # Only a new folder, an empty one or an earlier sandbox is ever written to.
-    mkdir -p "$dir"
-    dir=$(cd "$dir" && pwd -P)
-    if [[ ! -f $dir/.ritornel-sandbox ]]; then
-        [[ -z $(ls -A "$dir") ]] || die "$dir is not empty and is not a sandbox: nothing was changed."
+    mkdir -p -- "$dir"
+    dir=$(cd -- "$dir" && pwd -P)
+    if [[ -L $dir/.ritornel-sandbox || ! -f $dir/.ritornel-sandbox ]]; then
+        [[ -z $(ls -A -- "$dir") ]] || die "$dir is not empty and is not a sandbox: nothing was changed."
         touch "$dir/.ritornel-sandbox"
     fi
     data=$dir/data
-    [[ ! -L $data && ! -L $dir/home && ! -L $dir/bin ]] || die "$dir holds a link out of the sandbox."
+    [[ ! -L $data && ! -L $dir/home && ! -L $dir/bin && ! -L $dir/backups ]] \
+        || die "$dir holds a link out of the sandbox."
     # The server holds this lock for as long as it runs.
     if [[ -e $data/server.lock ]] && ! python3 -c 'import fcntl, sys
 fcntl.flock(open(sys.argv[1]), fcntl.LOCK_SH | fcntl.LOCK_NB)' "$data/server.lock" 2>/dev/null; then
         die "A server is running on $data: quit it first."
     fi
-    # Asked here because macOS lets one address of a port that is taken on all
-    # of them be taken again.
-    ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || die "Port $port is taken: choose another with --port."
+    port_free "$port"
     if [[ -n $reset ]]; then
-        for path in "$music" "${token:+$(dirname "$token")}" "${config:+$(dirname "$config")}"; do
-            [[ -z $path || $(cd "$path" && pwd -P)/ != "$dir"/* ]] \
+        for path in "$music" "${token:+$(dirname -- "$token")}" "${config:+$(dirname -- "$config")}"; do
+            [[ -z $path || $(cd -- "$path" && pwd -P)/ != "$dir"/* ]] \
                 || die "--reset would delete $path: keep it outside $dir."
         done
         # A copy of a read-only folder cannot be removed until it is writable.
-        chmod -R u+rwX "$dir"
-        find "$dir" -mindepth 1 -maxdepth 1 ! -name .ritornel-sandbox -exec rm -rf {} +
+        chmod -R -- u+rwX "$dir"
+        find "$dir" -mindepth 1 -maxdepth 1 ! -name .ritornel-sandbox -exec rm -rf -- {} +
     fi
 
     # The app is copied to a folder with no server beside it, so that it never
     # starts one of its own. Replaced, not written over: macOS kills a signed
     # program that is changed in place.
     desktop=$(build_desktop_release --features dev-tools)
-    rm -rf "$dir/bin"
-    mkdir -p "$dir/bin" "$dir/home" "$dir/backups"
-    mkdir -p -m 700 "$data"
+    rm -rf -- "$dir/bin"
+    mkdir -p -- "$dir/bin" "$dir/home" "$dir/backups"
+    mkdir -p -m 700 -- "$data"
     cp "$desktop" "$dir/bin/ritornel-desktop"
     ctl=$(python3 "$root/scripts/build-bin.py" apps/ritornelctl/Cargo.toml ritornelctl --release)
     server=$(build_server --release)
     [[ -z $config ]] || install -m 600 "$config" "$data/config.toml"
     [[ -z $token ]] || install -m 600 "$token" "$data/discogs.token"
+    # Also one kept from an earlier run, or changed since it was asked about.
+    [[ ! -e $data/config.toml ]] || names_no_speakers "$data/config.toml"
 
     # Nothing of the caller's environment but this reaches the programs. The app
     # also gets what a window on Linux needs, and what a developer set for it.
     clean=(env -i "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-en_US.UTF-8}" "HOME=$dir/home")
+    # The builds may have taken minutes.
+    port_free "$port"
     # A backup folder that config.toml names may be a real one.
     start "${clean[@]}" "$server" serve --owned --data-dir "$data" --listen "127.0.0.1:$port" \
         --output null --no-volumes --no-media-session --no-watch --backup-dir "$dir/backups" \
@@ -259,7 +281,7 @@ fcntl.flock(open(sys.argv[1]), fcntl.LOCK_SH | fcntl.LOCK_NB)' "$data/server.loc
         fi
     fi
     for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS \
-        RITORNEL_OFFSCREEN RITORNEL_TEST_DISPLAY RITORNEL_GPUI_ACCENT; do
+        RITORNEL_OFFSCREEN RITORNEL_TEST_DISPLAY RITORNEL_GPUI_ACCENT RITORNEL_GPUI_APPEARANCE; do
         [[ -z ${!name:-} ]] || clean+=("$name=${!name}")
     done
     "${clean[@]}" "$dir/bin/ritornel-desktop" --data-dir "$data" --sandbox "$label"

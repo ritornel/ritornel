@@ -127,7 +127,10 @@ fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 return Err("--script requires building with `--features dev-tools`".to_owned());
             }
             #[cfg(feature = "dev-tools")]
-            "--sandbox" => args.sandbox = Some(value()?),
+            "--sandbox" => match value()? {
+                label if label.trim().is_empty() => return Err("--sandbox needs a name".to_owned()),
+                label => args.sandbox = Some(label),
+            },
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -207,14 +210,15 @@ fn main() {
             }
         })
         .detach();
+        // Before the link, which starts no server on a sandbox.
+        if let Some(label) = &args.sandbox {
+            cx.set_global(sandbox::Sandbox::new(label));
+        }
         let link = link::new(args.data_dir.as_deref(), cx);
         let state = AppState::new(link.clone(), cx);
         cx.set_global(menu::AppPlayer(state.player.clone()));
         // How the app looks, as remembered, for every window to follow.
         cx.set_global(remember::Looks::remembered());
-        if let Some(label) = &args.sandbox {
-            cx.set_global(sandbox::Sandbox::new(label));
-        }
         let scripted = args.script.is_some();
         settings::install(link.clone(), scripted, cx);
         let stop = link.read(cx).stop_started();
@@ -648,6 +652,7 @@ mod arg_tests {
     fn sandbox_needs_a_data_dir_and_dev_tools() {
         let parsed = |list: &[&str]| parse_args(list.iter().map(|&arg| arg.to_owned()));
         assert!(parsed(&["--sandbox", "tones"]).is_err());
+        assert!(parsed(&["--sandbox", " ", "--data-dir", "/invented"]).is_err());
         let whole = parsed(&["--sandbox", "tones", "--data-dir", "/invented"]);
         assert_eq!(
             whole.ok().and_then(|args| args.sandbox).as_deref(),

@@ -123,8 +123,8 @@
 # compared in the domain (38), the names and IDs of the two services (10), and passing
 # over the event in the desktop (5).
 # Joining people of two sources by any name of theirs adds 23 in the domain.
-# Marking the desktop app when it runs on a development sandbox adds 60.
-max_shipped_loc = 240424
+# Marking the desktop app when it runs on a development sandbox adds 63.
+max_shipped_loc = 240427
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -219,8 +219,8 @@ shipped = true
 # The History tab on contract 20 (every level from All time to the Day scroll, chosen music, lists and lenses, finder, neighbours, and Latest plays) raises it to 60,348 lines.
 # Passing over what only identification changed adds 6.
 # Passing over changed credits adds 5.
-# Marking the app when it runs on a development sandbox adds 60.
-max_loc = 60419
+# Marking the app when it runs on a development sandbox adds 63.
+max_loc = 60422
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
