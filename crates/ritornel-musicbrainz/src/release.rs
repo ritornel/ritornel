@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use ritornel_source::{
     BoxFuture, Contributor, Credit, CreditDescription, CreditSource, Description, Details, Error,
-    Evidence, ExternalId, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope, Track,
-    TrackKind, class,
+    Evidence, ExternalId, Pressing, Priority, Qualifier, ReleaseCredits, Resolves, Role, Scope,
+    Track, TrackKind, class,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -41,7 +41,7 @@ const CREDITS: CreditDescription = CreditDescription {
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 2,
+    reader_version: 3,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -86,6 +86,9 @@ struct Release {
     #[serde(default, deserialize_with = "text")]
     barcode: Option<String>,
     artist_credit: Vec<ArtistCredit>,
+    /// Neither comes for a release that MusicBrainz has no date or place of.
+    country: Option<String>,
+    date: Option<String>,
     release_group: ReleaseGroup,
     media: Vec<Medium>,
     relations: Vec<Relation>,
@@ -266,12 +269,19 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         title: release.title.clone(),
         artists: contributors(&release.artist_credit),
         album_artists: contributors(&group.artist_credit),
+        pressing: Pressing::new(
+            release.media.iter().filter_map(|of| of.format.clone()),
+            release.country,
+            release.date.as_deref().and_then(Pressing::year_of),
+        ),
         tracks: tracks.iter().map(|(kind, of)| of.read(*kind)).collect(),
         credits,
         links,
         details: Details {
             barcode: release.barcode.filter(|barcode| !barcode.is_empty()),
             media: release.media.iter().map(|of| of.format.clone()).collect(),
+            // The reply has no pictures, and labels and genres are not asked for.
+            ..Details::default()
         },
     })
 }
@@ -465,7 +475,7 @@ impl CreditSource for MusicBrainz {
     }
 
     fn stop(&self) {
-        self.stopped.send_replace(true);
+        self.client.stop();
     }
 }
 
@@ -480,13 +490,10 @@ impl MusicBrainz {
                 "MusicBrainz is asked for credits only by a release ID",
             ));
         }
-        let url = format!(
-            "{}release/{}?inc={RELEASE_INCLUDES}&fmt=json",
-            self.base_url, release.value
-        );
-        let reply = self
-            .fetch_paced(&mut self.limiter.join(priority), &url, MAX_REPLY_BYTES)
-            .await?;
+        let path = format!("release/{}?inc={RELEASE_INCLUDES}&fmt=json", release.value);
+        let mut lookup = self.client.join(priority);
+        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+        drop(lookup);
         if reply.status == 404 {
             return Ok(None);
         }
@@ -500,7 +507,9 @@ impl MusicBrainz {
 #[cfg(test)]
 mod tests {
     use std::slice;
+    use std::sync::Arc;
 
+    use ritornel_source::fake::until;
     use serde_json::json;
 
     use super::*;
@@ -702,6 +711,28 @@ mod tests {
         }
         release["barcode"] = json!("");
         assert_eq!(read(&release), without);
+    }
+
+    #[test]
+    fn pressing_is_its_formats_country_and_year() {
+        let mut put_out = reply(&[], &[], &[]);
+        assert_eq!(read(&put_out).pressing, Pressing::default());
+        put_out["country"] = json!("GB");
+        put_out["date"] = json!("1987-10");
+        put_out["media"] = json!([
+            {"position": 1, "track-count": 0, "format": "CD"},
+            {"position": 2, "track-count": 0, "format": "CD"},
+            {"position": 3, "track-count": 0, "format": "12\" Vinyl"},
+            {"position": 4, "track-count": 0, "format": null},
+        ]);
+        let pressing = Pressing {
+            formats: vec!["CD".to_owned(), "12\" Vinyl".to_owned()],
+            country: Some("GB".to_owned()),
+            year: Some(1987),
+        };
+        assert_eq!(read(&put_out).pressing, pressing);
+        put_out["date"] = json!("");
+        assert_eq!(read(&put_out).pressing.year, None);
     }
 
     #[test]
@@ -1074,7 +1105,16 @@ mod tests {
     #[test]
     fn declares_recording_evidence_by_release_id() {
         let source: &dyn CreditSource = &MusicBrainz::new(None).unwrap();
-        assert_eq!(source.description().key, "musicbrainz");
+        let Description {
+            key,
+            pace,
+            concurrency,
+            ..
+        } = *source.description();
+        assert_eq!(
+            (key, pace, concurrency),
+            ("musicbrainz", Duration::from_secs(1), 1)
+        );
         let CreditDescription {
             evidence, resolves, ..
         } = *source.credit_description();
@@ -1127,6 +1167,56 @@ mod tests {
         let found = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap();
         let edition = ExternalId::new("musicbrainz:release", mbid(5));
         assert_eq!(found.unwrap().edition, edition);
+    }
+
+    #[tokio::test]
+    async fn releases_and_discs_share_one_queue() {
+        use ritornel_source::Priority::{Background, Interactive};
+        const MOSS: &str = "MossArcade.TinWeather.Disc1-";
+        const FERN: &str = "FernDepot.PaperTides.Disc01-";
+
+        let fake = FakeMusicBrainz::start();
+        let source = Arc::new(MusicBrainz::new(Some(&fake.base_url())).unwrap());
+        let disc = |id: &'static str, priority| {
+            let source = Arc::clone(&source);
+            tokio::spawn(async move {
+                let catalogue: &dyn ritornel_source::Catalogue = &*source;
+                catalogue.ask(&catalogue.disc(id), priority).await.unwrap();
+            })
+        };
+        let release = |number, priority| {
+            let source = Arc::clone(&source);
+            tokio::spawn(async move {
+                let release = ExternalId::new(RELEASE, mbid(number));
+                source.release_credits(&release, priority).await.unwrap();
+            })
+        };
+        // All queue behind the first, which has no reply yet.
+        let held = fake.hold(MOSS);
+        let mut asked = vec![disc(MOSS, Background)];
+        until("asked for the first", || fake.seen().len() == 1).await;
+        asked.push(release(1, Background));
+        asked.push(disc(FERN, Background));
+        asked.push(release(2, Interactive));
+        // Each joins the queue when first run.
+        tokio::task::yield_now().await;
+        drop(held);
+        for asking in asked {
+            asking.await.unwrap();
+        }
+        let ids = [MOSS, &mbid(2), &mbid(1), FERN];
+        for (seen, id) in fake.seen().iter().zip(ids) {
+            assert!(seen.path.contains(id), "{} is not about {id}", seen.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_reply_says_how_long_to_wait() {
+        let fake = FakeMusicBrainz::start();
+        fake.reply_page_with(&mbid(1), 0, 503, &[("Retry-After", "7")], "");
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let busy = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
+        assert_eq!(busy.retry_after(), Some(Duration::from_secs(7)));
     }
 
     #[tokio::test]

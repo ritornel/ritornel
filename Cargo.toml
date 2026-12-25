@@ -20,6 +20,7 @@ members = [
     "crates/ritornel-sync",
     "crates/ritornel-lastfm",
     "crates/ritornel-musicbrainz",
+    "crates/ritornel-discogs",
     "crates/ritornel-windows",
     "crates/ritornel-conformance-server",
     "crates/ritornel-diff",

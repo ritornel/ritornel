@@ -29,6 +29,8 @@ ASYNC_CRATES = {
     "crates/ritornel-client",
     "crates/ritornel-lastfm",
     "crates/ritornel-musicbrainz",
+    "crates/ritornel-source",
+    "crates/ritornel-discogs",
 }
 
 LAYER_METHOD_BANS: dict[str, set[str]] = {

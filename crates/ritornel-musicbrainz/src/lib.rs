@@ -27,26 +27,17 @@
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
-mod limiter;
 mod release;
 
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, DATE, HeaderMap, HeaderName, RETRY_AFTER};
+use ritornel_source::client::Client;
+pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
-use crate::limiter::{Limiter, Place};
 pub use crate::release::{RELEASE_INCLUDES, read_release};
-
-/// The User-Agent every request carries, as MusicBrainz asks: the program,
-/// its version and where to learn about it.
-pub const USER_AGENT: &str = concat!(
-    "Ritornel/",
-    env!("CARGO_PKG_VERSION"),
-    " ( https://ritornel.app )"
-);
 
 /// Where MusicBrainz's web service is.
 const BASE_URL: &str = "https://musicbrainz.org/ws/2/";
@@ -63,9 +54,6 @@ const DESCRIPTION: Description = Description {
     concurrency: 1,
 };
 
-/// How long one request may take.
-const TIMEOUT: Duration = Duration::from_secs(30);
-
 /// The most a reply may hold. One about a disc, with every release that
 /// holds it and their recordings, is far smaller; a larger one is not
 /// kept.
@@ -78,13 +66,10 @@ const PAGE_LIMIT: usize = 25;
 /// The most pages one disc lookup may fetch before giving up.
 const MAX_PAGES: usize = 100;
 
-/// MusicBrainz's async HTTP client, driven on the caller's Tokio runtime.
+/// MusicBrainz, asked on the caller's Tokio runtime.
 #[derive(Debug)]
 pub struct MusicBrainz {
-    client: reqwest::Client,
-    base_url: String,
-    limiter: Limiter,
-    stopped: tokio::sync::watch::Sender<bool>,
+    client: Client,
 }
 
 impl MusicBrainz {
@@ -92,56 +77,16 @@ impl MusicBrainz {
     /// to a loopback address instead, with no pause between them; any
     /// other address is refused.
     pub fn new(test_url: Option<&str>) -> Result<Self, Error> {
-        let (base_url, pace) = match test_url {
-            None => (BASE_URL.to_owned(), DESCRIPTION.pace),
-            Some(url) => (loopback(url)?, Duration::ZERO),
+        let unpaced = Description {
+            pace: Duration::ZERO,
+            ..DESCRIPTION
         };
-        // One request is one request: no redirect is followed and nothing is
-        // sent again behind the pacing's back. A test's loopback address
-        // takes no proxy.
-        let mut builder = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-        if test_url.is_some() {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|error| Error::source(format!("cannot make MusicBrainz's client: {error}")))?;
-        Ok(Self {
-            client,
-            base_url,
-            limiter: Limiter::new(pace, DESCRIPTION.concurrency),
-            stopped: tokio::sync::watch::Sender::new(false),
-        })
+        let client = match test_url {
+            None => Client::new(&DESCRIPTION, BASE_URL, None),
+            Some(url) => Client::on_loopback(&unpaced, url, None),
+        }?;
+        Ok(Self { client })
     }
-}
-
-/// A test's address, if it is plain HTTP to a loopback host with no
-/// credentials in it, ending in `/`.
-fn loopback(url: &str) -> Result<String, Error> {
-    let refused = || Error::source("a test address must be plain HTTP on loopback");
-    let parsed = reqwest::Url::parse(url).map_err(|_| refused())?;
-    let on_loopback = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(name)) => name == "localhost",
-        None => false,
-    };
-    if parsed.scheme() != "http"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || !on_loopback
-    {
-        return Err(refused());
-    }
-    let mut url = parsed.to_string();
-    if !url.ends_with('/') {
-        url.push('/');
-    }
-    Ok(url)
 }
 
 /// Whether text is a disc ID: 28 characters of MusicBrainz's alphabet.
@@ -174,17 +119,17 @@ impl Catalogue for MusicBrainz {
     }
 
     fn stop(&self) {
-        self.stopped.send_replace(true);
+        self.client.stop();
     }
 }
 
 impl MusicBrainz {
-    fn disc_url(&self, question: &Question, offset: usize) -> String {
+    fn disc_path(question: &Question, offset: usize) -> String {
         // CD stubs are left out: they are not releases. MusicBrainz defaults
         // to `limit=25` and `offset=0` on `/ws/2/discid/`.
         let mut url = format!(
-            "{}discid/{}?inc={}&cdstubs=no&fmt=json",
-            self.base_url, question.key, question.includes
+            "discid/{}?inc={}&cdstubs=no&fmt=json",
+            question.key, question.includes
         );
         if offset > 0 {
             url.push_str(&format!("&limit={PAGE_LIMIT}&offset={offset}"));
@@ -199,9 +144,9 @@ impl MusicBrainz {
         {
             return Err(Error::source("MusicBrainz is asked only about a disc ID"));
         }
-        let mut place = self.limiter.join(priority);
-        let first = self
-            .fetch_paced(&mut place, &self.disc_url(question, 0), MAX_REPLY_BYTES)
+        let mut lookup = self.client.join(priority);
+        let first = lookup
+            .get(&Self::disc_path(question, 0), MAX_REPLY_BYTES)
             .await?;
         if first.status != 200 {
             return Ok(first);
@@ -216,8 +161,8 @@ impl MusicBrainz {
         let mut fetched_bytes = first.body.len();
         for page in 1..MAX_PAGES {
             let budget = MAX_REPLY_BYTES.saturating_sub(fetched_bytes);
-            let next = self
-                .fetch_paced(&mut place, &self.disc_url(question, state.offset), budget)
+            let next = lookup
+                .get(&Self::disc_path(question, state.offset), budget)
                 .await?;
             if next.status != 200 {
                 return Err(Error::source(format!(
@@ -237,119 +182,12 @@ impl MusicBrainz {
             }
             if page_len < PAGE_LIMIT {
                 // No request follows, so those waiting need not wait for this.
-                drop(place);
+                drop(lookup);
                 return encode_merged(state.merged).await;
             }
         }
         Err(Error::source("MusicBrainz returned too many pages"))
     }
-
-    async fn fetch_paced(
-        &self,
-        place: &mut Place<'_>,
-        url: &str,
-        max_bytes: usize,
-    ) -> Result<Reply, Error> {
-        let mut stopped = self.stopped.subscribe();
-        tokio::select! {
-            biased;
-            _ = stopped.wait_for(|stopped| *stopped) => {
-                Err(Error::source("MusicBrainz lookup stopped"))
-            }
-            result = async {
-                // The turn is held until the reply is in, and a busy reply
-                // holds every later request back before the turn is given up.
-                let turn = place.turn().await;
-                let result = self.fetch(url, max_bytes).await;
-                if let Err(error) = &result
-                    && let Some(delay) = error.retry_after()
-                {
-                    turn.cool_down(delay);
-                }
-                result
-            } => result,
-        }
-    }
-
-    async fn fetch(&self, url: &str, max_bytes: usize) -> Result<Reply, Error> {
-        let mut response = self
-            .client
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|error| {
-                let what = if error.is_timeout() {
-                    "did not answer in time"
-                } else {
-                    "could not be reached"
-                };
-                Error::source(format!("MusicBrainz {what}"))
-            })?;
-        let status = response.status().as_u16();
-        match status {
-            200 | 404 => {}
-            503 | 429 => {
-                return Err(Error::busy(
-                    format!("MusicBrainz is busy ({status}): ask again later"),
-                    retry_after(response.headers()),
-                ));
-            }
-            400..=499 => {
-                return Err(Error::source(format!(
-                    "MusicBrainz will not take this request ({status})"
-                )));
-            }
-            _ => {
-                return Err(Error::source(format!("MusicBrainz failed ({status})")));
-            }
-        }
-        // Only JSON is a reply: a page from something between here and
-        // MusicBrainz is a failure.
-        let json = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json"));
-        if !json {
-            return Err(Error::source(format!(
-                "MusicBrainz's reply ({status}) was not JSON"
-            )));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Error::source("MusicBrainz's reply was cut off"))?
-        {
-            if bytes.len() + chunk.len() > max_bytes {
-                return Err(Error::source("MusicBrainz's reply was too large"));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8(bytes)
-            .map_err(|_| Error::source("MusicBrainz's reply was not UTF-8"))?;
-        Ok(Reply { status, body })
-    }
-}
-
-/// How long a busy reply asks to be left alone: `Retry-After` in seconds,
-/// or as a date, which is read against the reply's own `Date`, or this
-/// machine's clock when it has none that can be read. Anything else is no
-/// advice, and nor is a wait of more seconds than 32 bits hold.
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let text = |name: HeaderName| headers.get(name)?.to_str().ok();
-    let advice = text(RETRY_AFTER)?;
-    if advice.bytes().all(|byte| byte.is_ascii_digit()) {
-        let seconds = advice.parse::<u32>().ok()?;
-        return Some(Duration::from_secs(seconds.into()));
-    }
-    let until = httpdate::parse_http_date(advice).ok()?;
-    let replied = text(DATE)
-        .and_then(|date| httpdate::parse_http_date(date).ok())
-        .unwrap_or_else(SystemTime::now);
-    let delay = until.duration_since(replied).unwrap_or_default();
-    (delay.as_secs() <= u32::MAX.into()).then_some(delay)
 }
 
 struct PageState {
@@ -572,22 +410,10 @@ mod tests {
                 .is_err()
         );
         assert!(fake.seen().is_empty());
-        for url in [
-            "https://example.com/ws/2/",
-            "http://127.0.0.1:@example.com/ws/2/",
-            "http://localhost:1@example.com/ws/2/",
-            "http://user:secret@127.0.0.1:9/ws/2/",
-            "https://127.0.0.1:9/ws/2/",
-        ] {
-            assert!(MusicBrainz::new(Some(url)).is_err(), "{url}");
-        }
-        assert_eq!(
-            loopback("http://[::1]:9/ws/2").unwrap(),
-            "http://[::1]:9/ws/2/"
-        );
+        assert!(MusicBrainz::new(Some("https://example.com/ws/2/")).is_err());
     }
 
-    pub(crate) fn disc_page(disc_id: &str, range: std::ops::Range<usize>) -> String {
+    fn disc_page(disc_id: &str, range: std::ops::Range<usize>) -> String {
         let releases: Vec<serde_json::Value> = range
             .map(|n| {
                 serde_json::json!({
@@ -716,40 +542,5 @@ mod tests {
         let musicbrainz = MusicBrainz::new(Some(&oversized.base_url())).unwrap();
         let err = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(err.to_string(), "MusicBrainz's reply was too large");
-    }
-
-    #[test]
-    fn retry_after_is_read_as_seconds_or_a_date() {
-        let read = |headers: &[(HeaderName, &'static str)]| {
-            let headers = headers
-                .iter()
-                .map(|(name, value)| (name.clone(), value.parse().unwrap()))
-                .collect();
-            retry_after(&headers).map(|delay| delay.as_secs())
-        };
-        let now = (DATE, "Wed, 04 Mar 2026 10:00:00 GMT");
-        let dated = |date| read(&[now.clone(), (RETRY_AFTER, date)]);
-        assert_eq!(read(&[(RETRY_AFTER, "120")]), Some(120));
-        assert_eq!(read(&[(RETRY_AFTER, "0")]), Some(0));
-        assert_eq!(dated("Wed, 04 Mar 2026 10:02:00 GMT"), Some(120));
-        // A date that has passed asks for no wait.
-        assert_eq!(dated("Wed, 04 Mar 2026 09:00:00 GMT"), Some(0));
-        // With no date of its own to compare, the reply came now.
-        let undated = read(&[(RETRY_AFTER, "Fri, 01 Jan 2100 00:00:00 GMT")]);
-        assert!(undated.unwrap() > 365 * 24 * 60 * 60);
-
-        assert_eq!(read(std::slice::from_ref(&now)), None);
-        for refused in [
-            "",
-            "soon",
-            "-1",
-            "+3600",
-            "1.5",
-            "4294967296",
-            "Wed, 04 Mar",
-            "Fri, 01 Jan 9999 00:00:00 GMT",
-        ] {
-            assert_eq!(dated(refused), None, "{refused}");
-        }
     }
 }

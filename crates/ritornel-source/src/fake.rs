@@ -1,0 +1,186 @@
+//! A fake web service on a loopback socket, for tests: recorded replies,
+//! and what it was asked.
+//!
+//! It is small on purpose: one request a connection. What it has no reply
+//! for is not found.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "test code, which serves on threads of its own"
+)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// One request the fake answered. `Debug` does not show its Authorization.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// The path and query.
+    pub path: String,
+    /// The User-Agent it came with.
+    pub user_agent: String,
+    /// The Authorization it came with, or empty.
+    pub authorization: String,
+}
+
+impl fmt::Debug for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Seen")
+            .field("path", &self.path)
+            .field("user_agent", &self.user_agent)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A reply to give: its status, its header lines and its body.
+#[derive(Clone)]
+struct Recorded {
+    status: u16,
+    headers: String,
+    body: String,
+}
+
+#[derive(Default)]
+struct State {
+    replies: HashMap<String, Recorded>,
+    /// Keys whose next reply waits for the other end to be dropped.
+    held: HashMap<String, Receiver<()>>,
+    seen: Vec<Seen>,
+}
+
+/// A fake service. Its thread serves until the test process ends. `Debug`
+/// shows its address, and nothing that it was sent.
+pub struct Fake {
+    addr: SocketAddr,
+    root: &'static str,
+    state: Arc<Mutex<State>>,
+}
+
+impl fmt::Debug for Fake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Fake").field(&self.base_url()).finish()
+    }
+}
+
+impl Fake {
+    /// Starts serving, with no replies yet. `root` is the path its base
+    /// address has, such as `/ws/2/`. `keys` gives the keys that a path
+    /// below it goes by, the first with a reply winning.
+    pub fn start(root: &'static str, keys: fn(&str) -> Vec<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State::default()));
+        let serving = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&serving);
+                std::thread::spawn(move || answer(stream, root, keys, &state));
+            }
+        });
+        Self { addr, root, state }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// The address to point a client at.
+    pub fn base_url(&self) -> String {
+        format!("http://{}{}", self.addr, self.root)
+    }
+
+    /// Answers what goes by `key` with this status, these headers and this
+    /// body from now on.
+    pub fn reply(&self, key: String, status: u16, headers: &[(&str, &str)], body: &str) {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"));
+        let reply = Recorded {
+            status,
+            headers: headers.collect(),
+            body: body.to_owned(),
+        };
+        self.state().replies.insert(key, reply);
+    }
+
+    /// Holds the next reply to what goes by `key` back until what this
+    /// returns is dropped. The request is seen all the same.
+    pub fn hold(&self, key: &str) -> SyncSender<()> {
+        let (release, held) = sync_channel(0);
+        self.state().held.insert(key.to_owned(), held);
+        release
+    }
+
+    /// Every request answered so far, in order.
+    pub fn seen(&self) -> Vec<Seen> {
+        self.state().seen.clone()
+    }
+}
+
+fn answer(stream: TcpStream, root: &str, keys: fn(&str) -> Vec<String>, state: &Mutex<State>) {
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    let Some(Ok(first)) = lines.next() else {
+        return;
+    };
+    let path = first.split_whitespace().nth(1).unwrap_or_default();
+    let mut seen = Seen {
+        path: path.to_owned(),
+        user_agent: String::new(),
+        authorization: String::new(),
+    };
+    for line in lines.map_while(Result::ok) {
+        let Some((name, value)) = line.split_once(':') else {
+            break;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "user-agent" => seen.user_agent = value.trim().to_owned(),
+            "authorization" => seen.authorization = value.trim().to_owned(),
+            _ => {}
+        }
+    }
+    let keys = path.strip_prefix(root).map(keys).unwrap_or_default();
+    let (reply, held) = {
+        let mut state = state.lock().unwrap();
+        state.seen.push(seen);
+        let reply = keys.iter().find_map(|key| state.replies.get(key)).cloned();
+        let held = keys.iter().find_map(|key| state.held.remove(key));
+        (reply, held)
+    };
+    if let Some(held) = held {
+        let _ = held.recv();
+    }
+    let Recorded {
+        status,
+        headers,
+        body,
+    } = reply.unwrap_or_else(|| Recorded {
+        status: 404,
+        headers: "Content-Type: application/json\r\n".to_owned(),
+        body: r#"{"error":"Not Found"}"#.to_owned(),
+    });
+    let mut stream = stream;
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// Runs the other tasks until `done`, with the clock standing still. A
+/// paused clock moves by itself once every task waits, and would run out a
+/// request's timeout while the fake is still answering, so a test with one
+/// waits for the network only here.
+pub async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "never {what}");
+        tokio::task::yield_now().await;
+    }
+}

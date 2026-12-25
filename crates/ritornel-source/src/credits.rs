@@ -88,6 +88,8 @@ pub enum Scope {
     /// The whole album.
     Album,
     /// These tracks only, as places in [`ReleaseCredits::tracks`] from 0.
+    /// None, when it is for tracks that the source names in no way that can
+    /// be read: that is still not the whole album.
     Tracks(Vec<usize>),
 }
 
@@ -104,7 +106,7 @@ pub struct Credit {
     pub scope: Scope,
 }
 
-/// Where on its disc a track is.
+/// What a track is on its disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
     /// Among the disc's numbered tracks.
@@ -113,19 +115,71 @@ pub enum TrackKind {
     Pregap,
     /// Among its data, such as a video.
     Data,
+    /// No track, but a line of the track list: a heading, or the name of a
+    /// work whose parts follow.
+    Heading,
 }
 
-/// One track of a release.
+/// One line of a release's track list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
     /// Its title there.
     pub title: String,
     /// How long it is, where the source knows.
     pub length: Option<Duration>,
-    /// Where on its disc it is.
+    /// What it is on its disc.
     pub kind: TrackKind,
     /// The recording it holds, where the source tells recordings apart.
     pub recording: Option<ExternalId>,
+}
+
+/// How one edition was put out, in the source's own words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pressing {
+    /// What it is on, such as `CD` or `Vinyl`, each named once.
+    pub formats: Vec<String>,
+    /// Where it came out: a name or a code, as the source has it.
+    pub country: Option<String>,
+    /// The year it came out.
+    pub year: Option<u16>,
+}
+
+impl Pressing {
+    /// A pressing with these formats, in order, and what `country` and `year`
+    /// say, if anything. A year has four digits.
+    pub fn new(
+        formats: impl IntoIterator<Item = String>,
+        country: Option<String>,
+        year: Option<u16>,
+    ) -> Self {
+        let mut named = Vec::new();
+        for format in formats {
+            if !named.contains(&format) {
+                named.push(format);
+            }
+        }
+        Self {
+            formats: named,
+            country: country.filter(|country| !country.is_empty()),
+            year: year.filter(|year| (1000..=9999).contains(year)),
+        }
+    }
+
+    /// The year of a date that starts with one, such as `1987` or
+    /// `1987-10-00`.
+    pub fn year_of(date: &str) -> Option<u16> {
+        let (year, _) = date.split_once('-').unwrap_or((date, ""));
+        year.parse().ok().filter(|_| year.len() == 4)
+    }
+}
+
+/// One edition of an album, before its credits are asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edition {
+    /// What [`CreditSource::release_credits`] takes.
+    pub id: ExternalId,
+    /// How it was put out.
+    pub pressing: Pressing,
 }
 
 /// What a source says about one release.
@@ -139,8 +193,11 @@ pub struct ReleaseCredits {
     /// The artists this release is credited to.
     pub artists: Vec<Contributor>,
     /// The artists the album is credited to, whichever its edition. They
-    /// may be other than the release's own.
+    /// may be other than the release's own, and are the release's own where
+    /// the source does not tell the two apart.
     pub album_artists: Vec<Contributor>,
+    /// How it was put out.
+    pub pressing: Pressing,
     /// Its tracks, in order across all its discs.
     pub tracks: Vec<Track>,
     /// Its credits, one for each the source has.
@@ -159,8 +216,40 @@ pub struct Details {
     pub barcode: Option<String>,
     /// What each thing in the package is, such as `CD` or `Cassette`, in order.
     /// One is `None` where the source does not say, so that a release is only
-    /// told to be all of one kind when each of them is stated to be.
+    /// told to be all of one kind when each of them is stated to be. A source
+    /// may name several of a kind once.
     pub media: Vec<Option<String>>,
+    /// Its pictures, in the source's order.
+    pub pictures: Vec<Picture>,
+    /// The labels it is on.
+    pub labels: Vec<Label>,
+    /// Its genres, in the source's words.
+    pub genres: Vec<String>,
+    /// Its styles, which say more than a genre, in the source's words.
+    pub styles: Vec<String>,
+}
+
+/// A picture of a release that its source has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    /// Where the source has it, in its full size.
+    pub address: String,
+    /// How many pixels wide it is.
+    pub width: u32,
+    /// How many pixels high it is.
+    pub height: u32,
+    /// Whether the source has it as the main one.
+    pub is_primary: bool,
+}
+
+/// A label that a release is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    /// Its name.
+    pub name: String,
+    /// The release's number there, as the source writes it. It may be a word
+    /// that says there is none.
+    pub catalogue_number: String,
 }
 
 /// What a source's credits are evidence of. How they are weighed follows
@@ -216,6 +305,47 @@ pub trait CreditSource: fmt::Debug + Send + Sync {
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>;
 
+    /// The editions it can list, if it lists any.
+    fn editions(&self) -> Option<&dyn EditionSource> {
+        None
+    }
+
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}
+}
+
+/// A [`CreditSource`] that can list the editions of an album.
+pub trait EditionSource: Send + Sync {
+    /// The scheme of the albums it takes.
+    fn album_scheme(&self) -> &'static str;
+
+    /// Asks for every edition of an album, as
+    /// [`CreditSource::release_credits`] asks for a release.
+    fn editions_of<'a>(
+        &'a self,
+        album: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<Vec<Edition>>, Error>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn year_has_four_digits() {
+        let year = |date| Pressing::new([], None, Pressing::year_of(date)).year;
+        for date in ["1987", "1987-10", "1987-10-00"] {
+            assert_eq!(year(date), Some(1987), "{date}");
+        }
+        assert_eq!((year("1000"), year("9999")), (Some(1000), Some(9999)));
+        for date in [
+            "", "0", "0000", "0999", "87", "987-10", "19870", "01987", "+987", "1987/10", "in 1987",
+        ] {
+            assert_eq!(year(date), None, "{date}");
+        }
+        for number in [0, 999, 10_000, 19_870] {
+            assert_eq!(Pressing::new([], None, Some(number)).year, None, "{number}");
+        }
+    }
 }

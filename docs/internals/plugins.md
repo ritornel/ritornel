@@ -2,7 +2,7 @@
 
 Optional integrations in Ritornel are compiled-in Rust crates behind narrow traits, toggled by Cargo features on `ritornel-server`. The core server owns the library, identity resolution, listening history, audio playback, and the wire contract (`ARCHITECTURE.md`); plugins extend that core without forcing every build to carry every dependency.
 
-This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), the Rockbox and Zune device families (`crates/ritornel-device-rockbox`, `crates/ritornel-device-zune`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
+This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), the Discogs plugin that nothing uses yet (`crates/ritornel-discogs`), the Rockbox and Zune device families (`crates/ritornel-device-rockbox`, `crates/ritornel-device-zune`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
 
 ## Plugin model
 
@@ -12,6 +12,7 @@ A plugin is a Rust crate compiled into `ritornel-server` behind an optional Carg
 ritornel-source ◄── ritornel-engine
 ritornel-source ◄── ritornel-lastfm ◄── ritornel-server (feature = "lastfm")
 ritornel-source ◄── ritornel-musicbrainz ◄── ritornel-server (feature = "musicbrainz")
+ritornel-source ◄── ritornel-discogs
 ```
 
 This boundary is checked in CI by `scripts/check-deps.py`:
@@ -22,6 +23,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
+- `ritornel-discogs` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it.
 - `ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
 ## Traits and storage boundary
@@ -37,7 +39,17 @@ Plugins do no database storage of their own. A history source parses its externa
 
 Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind` (`Source` or `Sink`) and a single-line log-safe message that never contains credentials. One from a busy service (`Error::busy`) also carries how long the service asked to be left alone, if it said (`retry_after`). Neither a catalogue nor a credit source retries: whoever asked decides when to ask again.
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins implement them. `ritornel-device` now serves both mounted-volume families and USB MTP families.
+### The shared client
+
+The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz and Discogs use one implementation. Without the feature the crate has no dependencies. `ritornel-history` and `ritornel-engine` never ask for it, but Cargo builds one `ritornel-source` for all of a server, so in a build with `musicbrainz` they link the one that has it.
+
+- **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, gives a listener's request its turn before a background one, and holds every request back for as long as a busy reply (429 or 503) asks. A `Lookup` of several pages keeps its place in the queue.
+- **One request is sent once, to one host.** Redirects are not followed and nothing is retried. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
+- **A reply is JSON of a limited size,** with status 200 or 404. Anything else is a failure.
+
+Its `fake` feature adds the loopback service that the plugins' tests ask.
+
+Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource`, but nothing in the server calls it yet. `ritornel-device` now serves both mounted-volume families and USB MTP families.
 
 ### Credits
 
@@ -56,14 +68,18 @@ A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescri
 | The service has no such release | `Ok(None)` |
 | Failure: unreachable, busy, refused or unreadable | `Err(Error)`, with `retry_after` where the service gave it |
 
-`ReleaseCredits` holds what the source says about one release: the edition it is from, its title, the artists it is credited to, the artists its album is credited to, its tracks in order, its credits, its links to other services, and `Details` that nothing reads yet: its barcode, and the format of each of its media in order, `None` for one whose format the source does not state. Each `Track` has a title, a length where known, whether it is an ordinary, hidden pregap or data track, and its recording where the source tells recordings apart. Each `Credit` has:
+`ReleaseCredits` holds what the source says about one release: the edition it is from, its title, the artists it is credited to, the artists its album is credited to, its `Pressing` (formats, country and year, in the source's own words), its tracks in order, its credits, its links to other services, and `Details` that nothing reads yet: its barcode, and the format of each of its media in order, `None` for one whose format the source does not state, and its pictures (address, size and whether it is the main one), labels, genres and styles. A source fills in what its reply has: MusicBrainz the barcode and the media, and Discogs the rest and each line of its formats. Each `Track` has a title, a length where known, whether it is an ordinary, hidden pregap or data track or only a heading, and its recording where the source tells recordings apart. Each `Credit` has:
 
 - **A contributor:** the printed name and any `ExternalId`s, which are open `(scheme, value)` pairs such as `musicbrainz:artist`. Two contributors with one name are told apart by them.
 - **A class:** an open word to group by. The `class` module holds the shared ones. Another word is valid, and a source uses `other` where it has no class for a role.
 - **A role:** the source's own name for what they did, and its qualifiers in the order given. A qualifier has a name, its spelling in this credit where that differs, and any free text given with it. Nothing is put together for display.
-- **A scope:** the whole album, or places in the track list.
+- **A scope:** the whole album, or places in the track list. A credit for tracks that cannot be made out has no places, and is never on the whole album.
 
-Nothing in the server calls `release_credits` yet.
+A source that can list an album's editions gives an `EditionSource` from `editions`, which is `None` by default. `editions_of` takes an album's ID in its `album_scheme` and returns each `Edition`, with its ID and `Pressing`.
+
+Nothing in the server calls a credit source yet.
+
+#### MusicBrainz
 
 `ritornel-musicbrainz` implements both traits over one client and one limiter, so stopping either stops both. It asks for a release by its MusicBrainz ID in one request (`RELEASE_INCLUDES`), and `read_release` reads the reply with no network and no clock.
 
@@ -71,6 +87,20 @@ Nothing in the server calls `release_credits` yet.
 - **Role:** the relationship type, qualified by its attributes.
 - **Links:** the Discogs releases and masters linked from the release or its release group, read only from Discogs addresses with an ID that Discogs could be asked by.
 - **Album artists:** those of the release group.
+
+#### Discogs
+
+Discogs answers no request without a credential. `Token::find` takes the listener's personal access token from `RITORNEL_DISCOGS_TOKEN`, or from the file `discogs.token` in the data directory. On Unix the file is refused if its mode gives anybody but its owner any access. On Windows its access rules are not checked: it is as private as the data directory. The default one, in `%LOCALAPPDATA%`, is private to the user. A custom `--data-dir` keeps whatever access it was given, so a token belongs there only if that folder is private. The file must be a regular one, of 1,024 bytes at most. A `Discogs` is made from a `Token`, so without one there is no source to ask, and `NoToken` says why.
+
+Every request goes through one limiter, 1.05 seconds apart, which stays within the 60 a minute that Discogs allows one credential.
+
+- **A release** is one request. `read_release` reads its credits as evidence of an edition.
+- **The editions of a master** are read across pages of 100. The first page says how many pages and editions there are. A later page that says otherwise, an edition listed twice, a page of another size, or a total that does not add up is a failure, and so is a list of more than 100 pages. A list in which one edition took the place of another between two requests is not noticed when the total stays the same and none is listed twice.
+- **Lines:** the track list includes headings and the names of works with parts, marked `TrackKind::Heading`. Discogs says what each line is (`type_`): a `track`, a `heading`, or an `index`, which names a work and whose parts are lines of their own.
+- **Scope:** a credit with tracks is on the lines they name: a track (`A1`, `2-3`), a side (`A`, which is every line at an `A` followed by a digit or a hyphen, such as `A1` or `A-I`), a line (`#3`), a range (`A1 to A4`) or a list of these, with commas or the word `and` between them. A hyphen makes a range only between the positions of two lines, since `1-3` may be a track. A range that ends at a position of several lines cannot be read. A track names its parts (`14` is `14a` and `14b`). A track's own credits are on its line. A credit without tracks is on the whole album.
+- **Roles:** the text is split at commas outside brackets, and what the brackets say qualifies the role, so `Guitar [Lead]` is `Guitar` qualified by `Lead`. `KINDS` and `PATTERNS` in `roles.rs` give each role its class. A role that no pattern matches is a `player`.
+- **Names** are as printed on the release, without the number Discogs tells artists of one name apart by. An artist with no page there has no ID.
+- **Album artists** are the release's own.
 
 ## Devices
 
@@ -125,18 +155,19 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 
 | Crate or feature | Role |
 |---|---|
-| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `ExternalId`, `Error`). Zero workspace dependencies. |
+| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `Edition`, `ExternalId`, `Error`). Its `client` feature adds the HTTP client and limiter of the web-service plugins, and `fake` a loopback service for their tests. Zero workspace dependencies. |
 | `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, its capabilities (`MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`), and data types (`Description`, `ObjectKeyKind`, `MetadataMode`, `PlaySource`, `Attachment`, `MtpEndpoint`, `TrackMetadata`, `CarryUsage`, `ObjectUsage`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `PlayLine`, `RootMarker`, `DeviceError`), and the session every mounted volume shares (`mounted`). No workspace dependency but `ritornel-windows`, on Windows. |
 | `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. Enabled with `portable-sync` (included in default and headless hub builds), since a mounted volume needs no system library. |
 | `crates/ritornel-device-zune` | Microsoft Zune as an MTPZ device family: `ZuneDriver`, `ZuneSession` (`ObjectDbStorage` and `PlayCounterSource`), bundled MTPZ session handshake, out-of-band `0xBA03` album/cover management, and `UseCount`/`Rating` counter reads on `mtp-rs`. |
 | `crates/ritornel-sync` | Registers the families a build drives (`families`: Rockbox, and Zune behind its `mtp` feature), Zune's description for a build without it (`zune_description`), USB MTP discovery (`list_mtp_endpoints`, `watch_mtp_endpoints`, behind `mtp`), and `ritornel-device` re-exported as `device` beside `RockboxDriver`, whose description stands in for an unknown family. The server reaches every family through it. |
 | `crates/ritornel-lastfm` | Last.fm plugin built on `scrobl`. Implements `HistorySource` (`LastfmSource`) for chunked, page-checked history import and loved tracks, plus sign-in (`SignIn`, `Account`), Now Playing, and scrobbling (`scrobble` module). Exposes a `fake` feature providing a loopback mock server for integration tests. |
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue` and a `CreditSource`, on `reqwest` with rustls running asynchronously on the caller's Tokio runtime: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) and a release's credits (`RELEASE_INCLUDES`) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, at most one request a second. Exposes a `fake` feature providing a loopback mock server for tests. |
+| `crates/ritornel-discogs` | Discogs as a `CreditSource` and `EditionSource`, over the shared client, with the listener's own token. Exposes a `fake` feature providing a loopback mock server for tests. No feature of `ritornel-server` includes it yet. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `curation.lookup`. The hub is built with it. Without it, `curation.lookup` answers `unsupported` with the reason `not_built`. |
 | `ritornel-server` feature `lastfm` | Default-on feature (`dep:ritornel-lastfm`) that wires Last.fm sign-in, sync jobs, Now Playing, and scrobbling into `apps/server`. Disabling it removes all Last.fm and `scrobl` code from the binary. |
 | `ritornel-server` feature `mtp` | Default-on feature (`portable-sync`, `ritornel-sync/mtp`) that wires USB MTP discovery (`SystemMtp`), hotplug watching, and `ZuneDriver` into `apps/server`. Disabling it removes all `ritornel-device-zune` and `mtp-rs` code from the binary. |
 
-`Lastfm` inside `ritornel-lastfm` and `MusicBrainz` inside `ritornel-musicbrainz` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
+`Lastfm` inside `ritornel-lastfm`, `MusicBrainz` inside `ritornel-musicbrainz` and `Discogs` inside `ritornel-discogs` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
 Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, `extra-image-formats`, and `upnp` as default features so a headless hub (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, UPnP/mDNS, or Last.fm dependencies (adding `upnp` restores external network renderers without any system library). `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 
@@ -159,3 +190,5 @@ Alongside `lastfm`, `mtp`, and `musicbrainz`, `ritornel-server` gates `audio-out
 
 - MusicBrainz relationships between a release group and an artist are not read as credits.
 - `read_release` rejects a release with more than 500 recordings, with a message of its own, because MusicBrainz omits their relationships. The release itself may well have credits.
+- A credit on the name of a Discogs work with parts is on that line alone, and not on its parts.
+- A credit whose Discogs tracks cannot be read has no tracks, and its text is not kept.
