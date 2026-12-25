@@ -391,3 +391,23 @@ fn declares_edition_evidence_by_release_id() {
     let editions = discogs.editions().unwrap();
     assert_eq!(editions.album_scheme(), "discogs:master");
 }
+
+#[test]
+fn only_a_release_number_is_taken() {
+    let discogs = discogs(&FakeDiscogs::start());
+    let takes = |scheme: &str, value: &str| discogs.takes(&ExternalId::new(scheme, value));
+    for usable in ["1", "70010001", "1234567890123456789"] {
+        assert!(takes(RELEASE, usable), "{usable}");
+        assert!(!takes(MASTER, usable), "{usable}");
+    }
+    for unusable in [
+        "",
+        "not-a-number",
+        "0",
+        "070010001",
+        "-1",
+        "12345678901234567890",
+    ] {
+        assert!(!takes(RELEASE, unusable), "{unusable}");
+    }
+}

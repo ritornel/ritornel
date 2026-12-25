@@ -1,14 +1,16 @@
 //! The traits a plugin implements, and what it hands the core through them.
 //! See "Traits and storage boundary" in docs/internals/plugins.md.
 //!
-//! There are three. [`HistorySource`] brings plays in from elsewhere, under
+//! There are four. [`HistorySource`] brings plays in from elsewhere, under
 //! its own history endpoint, through the one ingest call; Last.fm
 //! (`ritornel-lastfm`) is the first. [`Catalogue`] answers questions about
 //! what the files are, such as which releases a CD's disc ID belongs to;
 //! MusicBrainz (`ritornel-musicbrainz`) is the first. [`CreditSource`] says
 //! who made a release; MusicBrainz is one, and Discogs (`ritornel-discogs`)
 //! another. One that can list an album's editions gives an
-//! [`EditionSource`] too.
+//! [`EditionSource`] too. [`DiscSource`] says which releases have a CD, as
+//! observations to identify an album by, where a catalogue's reply is kept
+//! to correct the library by; MusicBrainz is the first.
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
@@ -16,16 +18,19 @@
 //! gives a history source a [`Sink`], which writes what it is handed in one
 //! transaction with the cursor that says how far the source has read. A
 //! catalogue returns each reply to a [`Question`] as it came, and the core
-//! keeps it and reads it. A credit source reads its service's replies itself,
-//! and hands over plain observations of one shape whatever the service.
+//! keeps it and reads it. A credit source and a disc source read their
+//! service's replies themselves, and hand over plain observations of one shape
+//! whatever the service.
 //!
 //! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
-//! Two implement [`CreditSource`], but nothing in the server calls it yet.
+//! Two implement [`CreditSource`], and only a developer's command of the
+//! server calls it yet.
 
 #[cfg(feature = "client")]
 pub mod client;
 mod credits;
+mod discs;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
@@ -39,6 +44,7 @@ pub use credits::{
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Resolves, Role,
     Scope, Track, TrackKind, class,
 };
+pub use discs::{DiscRelease, DiscSource, Medium};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -208,7 +214,7 @@ pub trait HistorySource: Send + Sync {
     ) -> BoxFuture<'a, Result<Synced, Error>>;
 }
 
-/// What a [`Catalogue`] or [`CreditSource`] is, and the limits its service
+/// What a [`Catalogue`], [`CreditSource`] or [`DiscSource`] is, and the limits its service
 /// sets a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {

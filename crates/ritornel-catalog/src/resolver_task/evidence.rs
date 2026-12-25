@@ -696,6 +696,15 @@ fn load_evidence_snapshot(
     })
 }
 
+/// Every disc layout of the library's files, read afresh: what the evidence
+/// cache keeps, for a caller with a connection and no resolver.
+pub(crate) fn read_discs(connection: &Connection) -> Result<Arc<Vec<InRamDisc>>, Error> {
+    let (_, key) = evidence_key(connection)?;
+    // The names of the roots are only for display.
+    let layouts = hydrate_layouts(connection, key.sidecar_rev, HashMap::new())?;
+    Ok(layouts.discs)
+}
+
 fn hydrate_layouts(
     connection: &Connection,
     sidecar_rev: i64,

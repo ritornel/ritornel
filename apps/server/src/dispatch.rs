@@ -48,7 +48,7 @@ mod backup;
 mod calls;
 #[cfg(feature = "invent")]
 mod churn;
-mod corrections;
+pub(crate) mod corrections;
 #[cfg(feature = "portable-sync")]
 mod devices;
 #[cfg(not(feature = "portable-sync"))]

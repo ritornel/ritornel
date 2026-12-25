@@ -678,7 +678,7 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ritornel_contract::{CommandId, ProposalId};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -695,8 +695,9 @@ mod tests {
     use crate::testing::{Scratch, SetClock};
 
     /// The engine's invented disc: three tracks of 75, 120 and 90 sectors.
-    const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
-    const REPLY: &str = include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
+    pub(crate) const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
+    pub(crate) const REPLY: &str =
+        include_str!("../../../../fixtures/musicbrainz/disc-tin-weather.json");
 
     /// What the catalogues of these tests say they are.
     const RECORDED: Description = Description {
@@ -820,7 +821,7 @@ mod tests {
 
     /// An AIFF file of CD audio exactly `sectors` long, tagged in an ID3
     /// chunk with its title, artist, album and track.
-    fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
         let frames = sectors * 588;
         let mut frames_of_tags = Vec::new();
         for (id, text) in tags {
@@ -862,6 +863,11 @@ mod tests {
 
     /// Writes the invented disc, tagged, and its log, into a folder.
     fn write_disc(folder: &std::path::Path) {
+        write_disc_as(folder, "Tin Weather");
+    }
+
+    /// The same, tagged as this album.
+    pub(crate) fn write_disc_as(folder: &std::path::Path, album: &str) {
         std::fs::create_dir_all(folder).unwrap();
         let mut log =
             String::from("Exact Audio Copy\n Track | Start | Length | Start sector | End sector\n");
@@ -873,7 +879,7 @@ mod tests {
             let tags = [
                 ("TIT2", "A Song"),
                 ("TPE1", "Moss Arcade"),
-                ("TALB", "Tin Weather"),
+                ("TALB", album),
                 ("TRCK", number.as_str()),
             ];
             std::fs::write(
@@ -904,7 +910,15 @@ mod tests {
     ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let scratch = Scratch::new();
         write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
+        scanned(scratch, catalogue, clock)
+    }
 
+    /// A hub whose library is the folder `music` in `scratch`, scanned.
+    pub(crate) fn scanned(
+        scratch: Scratch,
+        catalogue: Option<Arc<dyn Catalogue>>,
+        clock: Arc<dyn ritornel_engine::Clock>,
+    ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();

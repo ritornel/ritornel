@@ -39,6 +39,8 @@ mod error;
 #[cfg(feature = "upnp")]
 pub(crate) mod external;
 mod hub_catalog;
+#[cfg(all(feature = "invent", feature = "musicbrainz"))]
+mod identify;
 mod imports;
 #[cfg(feature = "invent")]
 mod invent;

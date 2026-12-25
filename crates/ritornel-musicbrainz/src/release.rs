@@ -14,7 +14,7 @@ use ritornel_source::{
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz};
+use crate::{DESCRIPTION, MAX_REPLY_BYTES, MusicBrainz, is_not_found};
 
 /// What a release lookup asks to be included: its tracks' recordings, its
 /// album, and the relationships of each of them and of the works recorded
@@ -23,7 +23,7 @@ pub const RELEASE_INCLUDES: &str = "artist-credits+recordings+release-groups\
     +url-rels+artist-rels+work-rels\
     +recording-level-rels+work-level-rels+release-group-level-rels";
 
-const RELEASE: &str = "musicbrainz:release";
+pub(crate) const RELEASE: &str = "musicbrainz:release";
 const RECORDING: &str = "musicbrainz:recording";
 const ARTIST: &str = "musicbrainz:artist";
 const DISCOGS_RELEASE: &str = "discogs:release";
@@ -41,7 +41,7 @@ const CREDITS: CreditDescription = CreditDescription {
     }],
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
     // Raised when `read_release` would read the same reply differently.
-    reader_version: 5,
+    reader_version: 6,
 };
 
 /// The class of a type of relationship to an artist, by MusicBrainz's exact
@@ -132,7 +132,7 @@ struct ReleaseGroup {
 }
 
 #[derive(Deserialize)]
-struct ArtistCredit {
+pub(crate) struct ArtistCredit {
     name: String,
     artist: Artist,
 }
@@ -148,9 +148,9 @@ struct Artist {
 /// when it is empty.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Medium {
+pub(crate) struct Medium {
     #[serde(default, deserialize_with = "text")]
-    format: Option<String>,
+    pub(crate) format: Option<String>,
     /// How many `tracks` there are, without the hidden and data ones.
     track_count: usize,
     pregap: Option<ReleaseTrack>,
@@ -234,8 +234,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         let (line, column) = (error.line(), error.column());
         unexpected(format_args!("line {line}, column {column}"))
     })?;
-    let whole = |medium: &Medium| medium.track_count == medium.tracks.len();
-    if !release.media.iter().all(whole) {
+    if !release.media.iter().all(Medium::is_whole) {
         return Err(unexpected("a disc without all its tracks"));
     }
     let tracks: Vec<_> = release.media.iter().flat_map(Medium::tracks).collect();
@@ -290,7 +289,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     Ok(ReleaseCredits {
-        edition: ExternalId::new(RELEASE, &release.id),
+        edition: identity(RELEASE, &release.id)
+            .ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))?,
         album_title: Some(&group.title)
             .filter(|title| **title != release.title)
             .cloned(),
@@ -357,7 +357,7 @@ fn credits_in(relations: &[Relation], scope: &Scope) -> impl Iterator<Item = Cre
     })
 }
 
-fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
+pub(crate) fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
     let contributors = credited.iter().map(|of| of.artist.credited(&of.name));
     contributors.collect()
 }
@@ -409,6 +409,18 @@ fn is_language(text: &str) -> bool {
 }
 
 impl Medium {
+    /// Whether it came with all its tracks.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.track_count == self.tracks.len()
+    }
+
+    /// What its tracks say, in order.
+    pub(crate) fn read(&self) -> Vec<Track> {
+        self.tracks()
+            .map(|(kind, track)| track.read(kind))
+            .collect()
+    }
+
     /// Its tracks in order.
     fn tracks(&self) -> impl Iterator<Item = (TrackKind, &ReleaseTrack)> {
         let of_kind = |kind| move |track| (kind, track);
@@ -486,6 +498,12 @@ fn is_mbid(text: &str) -> bool {
         })
 }
 
+/// What goes by this ID in a reply, in lower case, as MusicBrainz takes either.
+/// `None` for text that is no MusicBrainz ID.
+pub(crate) fn identity(scheme: &str, id: &str) -> Option<ExternalId> {
+    is_mbid(id).then(|| ExternalId::new(scheme, id.to_ascii_lowercase()))
+}
+
 /// Over the client and the limiter that disc lookups use, so stopping
 /// either stops both.
 impl CreditSource for MusicBrainz {
@@ -495,6 +513,10 @@ impl CreditSource for MusicBrainz {
 
     fn credit_description(&self) -> &'static CreditDescription {
         &CREDITS
+    }
+
+    fn takes(&self, release: &ExternalId) -> bool {
+        release.scheme == RELEASE && is_mbid(&release.value)
     }
 
     fn release_credits<'a>(
@@ -516,7 +538,7 @@ impl MusicBrainz {
         release: &ExternalId,
         priority: Priority,
     ) -> Result<Option<ReleaseCredits>, Error> {
-        if release.scheme != RELEASE || !is_mbid(&release.value) {
+        if !self.takes(release) {
             return Err(Error::source(
                 "MusicBrainz is asked for credits only by a release ID",
             ));
@@ -525,7 +547,7 @@ impl MusicBrainz {
         let mut lookup = self.client.join(priority);
         let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
         drop(lookup);
-        if reply.status == 404 {
+        if is_not_found(&reply)? {
             return Ok(None);
         }
         tokio::task::spawn_blocking(move || read_release(&reply.body))
@@ -1100,6 +1122,38 @@ mod tests {
         }
         for body in ["", "[]", "{}", r#"{"error":"Not Found"}"#] {
             read_release(body).unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_musicbrainzs_own_not_found_is_no_release() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::new(Some(&fake.base_url())).unwrap();
+        let known = include_str!("../../../fixtures/musicbrainz/not-found.json");
+        fake.reply(&mbid(1), 404, known);
+        assert_eq!(ask(&musicbrainz, RELEASE, &mbid(1)).await, Ok(None));
+        for other in [
+            r#"{"error":"no route to upstream"}"#,
+            r#"["upstream missing"]"#,
+        ] {
+            fake.reply(&mbid(1), 404, other);
+            let failed = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
+            assert!(
+                failed.to_string().ends_with("not its own (404)"),
+                "{failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn edition_goes_by_a_musicbrainz_id_in_lower_case() {
+        let mut other = reply(&[], &[], &[]);
+        other["id"] = json!("ABCDEF00-0000-4000-8000-0000000000C1");
+        let edition = read(&other).edition;
+        assert_eq!(edition.value, "abcdef00-0000-4000-8000-0000000000c1");
+        for wrong in ["", "not an ID"] {
+            other["id"] = json!(wrong);
+            assert!(read_release(&other.to_string()).is_err(), "{wrong}");
         }
     }
 

@@ -7,7 +7,9 @@
 //!
 //! It is a [`CreditSource`](ritornel_source::CreditSource) too, over the same
 //! client and limits: it asks about a release by its MusicBrainz ID, reads
-//! the reply here ([`read_release`]), and hands over its credits.
+//! the reply here ([`read_release`]), and hands over its credits. And it is a
+//! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
+//! same disc lookup here ([`read_disc`]), for what tells an album by it.
 //!
 //! What leaves the machine is the disc ID or release ID and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
@@ -25,6 +27,7 @@
     )
 )]
 
+mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod release;
@@ -37,6 +40,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
+pub use crate::disc::read_disc;
 pub use crate::release::{RELEASE_INCLUDES, read_release};
 
 /// Where MusicBrainz's web service is.
@@ -99,6 +103,22 @@ impl MusicBrainz {
         }?;
         Ok(Self { client })
     }
+}
+
+/// Whether a reply is MusicBrainz's own answer that it has nothing by an ID:
+/// its JSON for a 404. Any other 404 is from something else, or is about the
+/// request, and is a failure.
+fn is_not_found(reply: &Reply) -> Result<bool, Error> {
+    if reply.status != 404 {
+        return Ok(false);
+    }
+    let body: Option<Value> = serde_json::from_str(&reply.body).ok();
+    if body.is_some_and(|body| body.get("error").and_then(Value::as_str) == Some("Not Found")) {
+        return Ok(true);
+    }
+    Err(Error::source(
+        "MusicBrainz's reply that there is nothing was not its own (404)",
+    ))
 }
 
 /// Whether text is a disc ID: 28 characters of MusicBrainz's alphabet.
