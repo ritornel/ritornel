@@ -116,7 +116,14 @@
 # (514), what is stored of a reply and which failures last in the plugin boundary
 # (32), and which those are at Discogs, reading a release there that leaves out
 # what it has none of, and the address of its pages (16).
-max_shipped_loc = 239208
+# Reading who made an album adds 1,133: the call, how far each source is, what is
+# asked first and the event in the server (388), its command (176) and types
+# (97), the page on the wire in the engine (225), the read in the catalogue
+# (194), what a page's entries are from and a limit to the roles that are
+# compared in the domain (38), the names and IDs of the two services (10), and passing
+# over the event in the desktop (5).
+# Joining people of two sources by any name of theirs adds 23 in the domain.
+max_shipped_loc = 240364
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -170,16 +177,17 @@ max_replica_virtual_tables = 1
 [contract]
 # Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
 # Contract 20 adds seven History reads.
-# Contract 21 adds four identification calls.
-max_rpcs = 127
+# Contract 21 adds four identification calls and `albums.credits`.
+max_rpcs = 128
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
 # 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
 # server writes at an outermost answer position.
 # Contract 20 adds the types of its History reads.
-# Contract 21 adds the sixteen types of its identification calls.
-max_wire_types = 555
+# Contract 21 adds the sixteen types of its identification calls and the nine of
+# `albums.credits`.
+max_wire_types = 564
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -209,7 +217,8 @@ shipped = true
 # Library typography, two-line album titles, script-aware wrapping and a fixed filter header add 97 desktop lines.
 # The History tab on contract 20 (every level from All time to the Day scroll, chosen music, lists and lenses, finder, neighbours, and Latest plays) raises it to 60,348 lines.
 # Passing over what only identification changed adds 6.
-max_loc = 60354
+# Passing over changed credits adds 5.
+max_loc = 60359
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -229,7 +238,8 @@ shipped = true
 # Showing the decisions about albums, and whether they are looked up, adds 151.
 # Saying what the switch for disc lookups is about adds 4.
 # Deciding which album a release is adds 231.
-max_loc = 9178
+# Showing who made an album adds 176.
+max_loc = 9354
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -260,7 +270,8 @@ baseline_loc = 7641
 shipped = true
 # The types of the contract-20 History reads.
 # The types of the contract-21 identification calls bring it to 10,441.
-max_loc = 10441
+# The types of `albums.credits` add 97.
+max_loc = 10538
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -292,14 +303,18 @@ shipped = true
 # Arranging merged credits for a page adds 794: reading how each source words its
 # roles, the vote on them, and the headings, order and tracks.
 # What a tie names, and a release that was refused, add 53.
-max_loc = 13500
+# What a page's entries are from, and comparing two hundred roles of one person
+# at most, add 38.
+# Comparing every name of somebody that two sources name adds 23.
+max_loc = 13561
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
 # Deciding a match by hand brings it to 15,783.
 # What is stored of who made an album adds 350.
-max_loc = 16133
+# Reading what an album's credits are made from adds 194.
+max_loc = 16327
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -339,7 +354,8 @@ shipped = true
 # address and pace, with what each may be, add 98 (883 -> 981).
 # How it words its roles is a file, and adds 1.
 # The album that a release is of adds 4.
-max_loc = 999
+# Its key and its name add 2, and which IDs are of its releases 3.
+max_loc = 1004
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -356,7 +372,8 @@ shipped = true
 # Telling pages that do not fit together from a reply that cannot be read adds 3.
 # Reading a release that leaves out what it has none of adds 5.
 # The address of its pages adds 8.
-max_loc = 910
+# Its key and its name add 2, and which IDs are of its releases 3.
+max_loc = 915
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0

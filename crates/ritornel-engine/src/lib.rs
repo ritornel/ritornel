@@ -43,6 +43,7 @@ pub mod backup;
 #[cfg(test)]
 mod covers_tests;
 mod credit_format;
+pub mod credit_page;
 pub mod credit_sources;
 #[cfg(test)]
 mod credit_tests;

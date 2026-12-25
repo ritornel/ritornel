@@ -595,12 +595,15 @@ async fn choice_does_not_stand_against_a_later_refusal() {
         assert_eq!(only_named(&rig, "Tin Weather").refused.len(), 2);
         let checked = checked(&rig, &attaching(""), READER);
         assert!(checked.pending.iter().any(|(id, _)| *id == release));
+        // Nobody is asked who made what was refused.
+        assert_eq!(rig.library.credited().unwrap().albums, []);
 
         undo(&rig.library, 3, refusal).unwrap();
         let again = row(&rig, release);
         assert_eq!(again.outcome, IdentificationOutcome::Chosen);
         assert_eq!(again.choice_decision_id, Some(choice.into()));
         assert_eq!(again.dormant_choices, []);
+        assert_eq!(rig.library.credited().unwrap().albums[0].to.value, edition);
         assert!(!open(&rig).contains_key("Tin Weather"));
     }
 }

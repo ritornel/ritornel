@@ -35,11 +35,13 @@ const VERSIONS: [&str; 16] = [
 ];
 
 /// What a name is compared by, or `None` for one without a letter or digit as
-/// it is written, such as `_` or `&`. That names nobody.
+/// it is written, such as `_` or `&`, or of which nothing is left in plain form,
+/// as of a mark that only changes the letter before it. Those name nobody.
 pub(super) fn name_form(name: &str) -> Option<String> {
     let is_letter = |c| c != '_' && in_word(c);
     let says = without_number(name).chars().any(is_letter);
     says.then(|| plain_form(name))
+        .filter(|plain| !plain.is_empty())
 }
 
 /// A name or title by its letters, digits and underscores.

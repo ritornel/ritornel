@@ -108,11 +108,13 @@ pub enum Key {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credited {
     /// What they are known by: one key, or two for somebody that two sources
-    /// name and that were taken for one person.
+    /// name and that were taken for one person. That is by their name, and on
+    /// this album alone: two keys here are no proof that they are one person.
     pub keys: Vec<Key>,
     /// The name to print.
     pub name: String,
-    /// Whether somebody else that the album credits prints the same name.
+    /// Whether somebody else prints the same name, whom the album credits in a
+    /// class that a page shows.
     pub same_name: bool,
     /// Whether they stand for nobody in particular.
     pub placeholder: bool,
@@ -216,12 +218,20 @@ pub fn merge(titles: &[&str], editions: &[Release], recordings: Option<&Release>
     }
 
     let credited: BTreeSet<Key> = merged.values().flat_map(|of| of.keys().cloned()).collect();
+    // One who is on no page is not somebody else of the name there.
+    let shown = merged.iter().filter(|(class, _)| page::is_shown(class));
+    let shown: BTreeSet<Key> = shown.flat_map(|(_, of)| of.keys().cloned()).collect();
     let mentions = Mentions::new(&credited, &identities, &editions, recordings);
+    let names = mentions.names(&shown);
+    let is_shared = |key: &Key| {
+        let others = names.get(mentions.name(key)).copied().unwrap_or_default();
+        others > usize::from(shown.contains(key))
+    };
     let classes = merged.into_iter().map(|(class, people)| {
         let people = people.iter().map(|(key, (titles, basis))| Credited {
             keys: identities.keys(key),
             name: mentions.name(key).to_owned(),
-            same_name: mentions.is_shared(key),
+            same_name: is_shared(key),
             placeholder: album.placeholders.contains(key),
             scope: scope(titles, ours, listed),
             basis: *basis,

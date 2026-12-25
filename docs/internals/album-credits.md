@@ -1,6 +1,6 @@
 # Album credits
 
-The merge turns what online sources say about an album's releases into one list of credits: who, in which class of work, and on which of the listener's tracks. It is pure logic in `crates/ritornel-domain/src/credits/`. `crates/ritornel-engine/src/album_credits.rs` turns what a provider returns into the evidence it reads. `arrange`, in the `page` folder there, turns the result into what an album's page shows. A hub fetches what they need in the background and stores it (`apps/server/src/crediting.rs`, `crates/ritornel-catalog/src/credit_store.rs`), and nothing shows it yet. See [`docs/internals/plugins.md`](plugins.md), "Credits", for the providers, and [`docs/internals/identification.md`](identification.md) for how a release is found to be the album.
+The merge turns what online sources say about an album's releases into one list of credits: who, in which class of work, and on which of the listener's tracks. It is pure logic in `crates/ritornel-domain/src/credits/`. `crates/ritornel-engine/src/album_credits.rs` turns what a provider returns into the evidence it reads. `arrange`, in the `page` folder there, turns the result into what an album's page shows. A hub fetches what they need in the background and stores it (`apps/server/src/crediting.rs`, `crates/ritornel-catalog/src/credit_store.rs`). `albums.credits` works the page out from that each time it is read (`crates/ritornel-engine/src/credit_page.rs`), and `ritornelctl album credits` prints it. See [`docs/internals/plugins.md`](plugins.md), "Credits", for the providers, and [`docs/internals/identification.md`](identification.md) for how a release is found to be the album.
 
 ## How it works
 
@@ -27,7 +27,13 @@ These are the rules that [ritornel/atlas](https://github.com/ritornel/atlas) pub
 A person is known by a `Key`: their identifier, or the plain form of their own name when the source gives none. A name without a letter or digit as it is written, such as `_` or `&`, names nobody: it joins no keys, and a credit with such a name and no identifier is left out. Two people with one name stay two. `Identities` settles which keys are one person before anything is counted, so the rule treats them as it treats one identifier. It joins keys in two cases:
 
 - **A name within one source of editions.** Editions leave the identifier out of some credits. Such a credit is given to the person of that source who has the name, when exactly one person with an identifier has it. Their own name and the names printed for them count, in every credit that the source's releases give, whatever its class.
-- **A person that two sources name.** Sources seldom give each other's identifiers. Two keys are joined when exactly those two have a name, they come from different sources, and at least one is an identifier. Names are the same when their plain form is, so "Ada Quill-Farrow" is "Áda Quíll Farrow", and "A. Quill" is not "Ada Quill". A key's name in a source is the one it prints most for them, and the artists that a release is credited to count as well as the people in its credits. Two identifiers of one service are never joined. The person keeps both keys.
+- **A person that two sources name.** Sources seldom give each other's identifiers. Two keys are joined when exactly those two have a name, they come from different sources, and at least one is an identifier. Names are the same when their plain form is, so "Ada Quill-Farrow" is "Áda Quíll Farrow", and "A. Quill" is not "Ada Quill". The artists that a release is credited to count as well as the people in its credits. Two identifiers of one service are never joined. The person keeps both keys. Which names are compared goes in two passes (`Names`):
+  1. The one that each source prints most for a key. That is the surer sign.
+  2. For those who have nobody by that, every name that a source prints for the key, and the person's own name there. A sleeve may have "Quill" throughout for somebody whom Discogs knows as "Ada Quill". The own name is compared and is not counted as printed, so it changes neither which name is printed most nor the one that is shown.
+
+  Nobody whom the first pass joined is joined again in the second, by a third source either, and nobody in particular, such as "Traditional", is joined there: a sleeve may have a real name where the source has them. The names of both still count, so one that two others share with them joins nobody.
+
+**A pair that was joined by name holds for its album alone.** It is there so that an album's page shows one person once, and it can be wrong. Nothing may take it for the same person across albums, store it, or go by it from an artist at one service to one at another. Whatever joins people across albums does so by verified identifiers only.
 
 ### Classes
 
@@ -58,7 +64,7 @@ Scopes are given as the listener's tracks. Two tracks whose titles are the same 
 
 ### Names
 
-`same_name` marks people who share a printed name with somebody else on the album.
+`same_name` marks people who share a printed name with somebody else whom the album credits in a class that a page shows.
 
 The name to print is the one printed most often, or the first by alphabet of several. Evidence of recordings that credits the person with studio work names them before editions do.
 
@@ -72,7 +78,7 @@ Each `Credited` lists every credit that was taken to be of that person (`SourceC
 
 `arrange` takes the merged credits, the titles, editions and recordings that they were merged from, and the words of the sources. It gives a `Page`: headings with their entries, in order and in words. How many entries fit, what is folded and how a count is drawn are up to the client.
 
-**Headings.** A class goes under one of seven, and empty ones are left out:
+**Headings.** A class goes under one of six, and empty ones are left out:
 
 | Heading | Classes | |
 |---|---|---|
@@ -82,13 +88,12 @@ Each `Credited` lists every credit that was taken to be of that person (`SourceC
 | Assistants | those same classes, for somebody whose every role in the class has the mark "assistant" | Later |
 | Artwork | `artwork` | Later |
 | Business | `business`, with executive producers | Later |
-| This pressing | `pressing`, with liner notes | Later |
 
-No other class is shown. That includes `other`, which is what a source has no class for, such as thanks.
+No other class is shown. That includes `other`, which is what a source has no class for, such as thanks, and for now `pressing`, the work on one edition with its liner notes: nothing says yet that it is the edition that the listener has.
 
 **One entry for each person.** Somebody has one entry under a heading, whatever the number of classes. Whoever assisted on the recording and also mixed is under Assistants for the first and under Production and sound for the second. An assistant in a class that is not split, such as artwork, stays there. Two people of one name have an entry each, marked `same_name`. An entry also keeps the mark `placeholder`.
 
-**Roles.** An entry has each role once, by class in the order of the table, and in a class by most tracks, then as editions print them, then by alphabet. Roles on the same tracks stay together. A role goes before each one that more editions print after it than before it, and the role that goes before most others comes first. Three editions can disagree in a circle, where each role goes before one other, and then the alphabet decides. When nobody says what somebody did, the class gives a word, such as "Performer".
+**Roles.** An entry has each role once, by class in the order of the table, and in a class by most tracks, then as editions print them, then by alphabet. Roles on the same tracks stay together. A role goes before each one that more editions print after it than before it, and the role that goes before most others comes first. Three editions can disagree in a circle, where each role goes before one other, and then the alphabet decides. When nobody says what somebody did, the class gives a word, such as "Performer", and the role is marked `implied`.
 
 - **Which roles count.** The editions that credited the person vote. A role stands when at least half of them give it. A specific role also qualifies when at least two editions name it and they make up at least half of the editions that name any specific role: many print no more than "Performer". When no specific role stands, the evidence of recordings may name one. Editions that say on which tracks a role is vote among themselves first, so those that cannot say never outvote them.
 - **Which marks count.** "Assistant", "additional" and the like are marks on a role. A role with other marks is another role: an assistant engineer who is also a second engineer has both. On each track, a set of marks stands when at least half of the editions with the role there give it. If none does, those that most give stand. To stand by its half, no mark at all takes more than that, as an edition that prints none says nothing against one that does. It can still be what most give: with two editions that print none, one "assistant" and one "second", the role is plain.
@@ -143,7 +148,7 @@ Whenever a match changes, the job looks at whether the album that it asks about 
 
 **A choice is stored once every edition in it is in,** with its basis: the versions of the readers of its release and of the editions, the library revision at which that release was stored, and what it leads to, which is the Discogs releases and masters that it links to and its format, country and year. An edition is in when it was found, is not there or cannot be read. One that failed for now is not, and is tried again by the usual rule (see "What comes of a request"). Until then the choice before stands, and what is shown is made from that. So what is stored in `credit_album` always is a whole set. The one thing that is taken out of a choice that stands is a release that turns out to be another album: at once, before the list is asked for, so the others stay when that fails. A choice that was cut off is worked out again from the documents, and takes one more list and no release twice. It is made again under any other basis. When only the revision is another, as after a listener has the same release looked up again, and it leads to the same as before, the choice stays without a request. One that is not whole any more is always made again: it is marked before anything is asked for, as a release that is read again may name another master.
 
-**A choice counts when it is usable:** when every document that it names is stored and can be read. One function says so (`Stored::usable` in `crates/ritornel-engine/src/credit_sources.rs`). One that is not usable counts as no choice, and is work that is left.
+**A choice counts when it is usable:** when every document that it names is stored, can be read, and is not another album, and each link that decided on it can be read. So one that is rightly empty does not outlive the document that says why. One function says so (`Stored::usable` in `crates/ritornel-engine/src/credit_sources.rs`). One that is not usable counts as no choice, and is work that is left.
 
 **Nothing is chosen while MusicBrainz's document cannot be read,** or is not there. It names the editions, so Discogs is not asked about the album.
 
@@ -187,6 +192,91 @@ A job ends once nothing can be asked now. **A job is made for new work alone.** 
 - **`snapshot` is for a source that reads a dated catalogue,** and says which state of it was asked last. It is not the one that a document is of, where a later one had less to say: the source would be asked about that for ever. It is empty for both services, which answer for today.
 - **Nothing that is made from them is stored:** no merged credits and no page.
 
+## Reading them
+
+`albums.credits` reads the documents of one album, merges them with the titles that its tracks have now, and arranges the page. So a retag changes the page without a request. The call waits for no service. For its shape, see [`docs/internals/contract.md`](contract.md), "Identification calls".
+
+**What counts:**
+
+- **MusicBrainz's document,** as soon as it is there. It counts before the job has come to the album too, as when it was what the album was identified by, or with lookups off.
+- **Discogs's editions of the choice that is stored,** when it is usable: every document that it names is stored, can be read, and is not another album by what the release links to now, and each link that decided on it can be read. They count each once, by the ID that Discogs has it by now. Of a choice that is not usable nothing counts, as a part of it could turn a vote. Only the services that are asked about by this build count, whatever else is stored. A choice is stored once all of it is in, so the page is MusicBrainz's alone until then and its rows change once and not eight times. Such a page has the five studio classes and nobody else: mastering, artwork and business are about an edition, and only editions credit anybody in them (see "Classes").
+- **What was stored before,** while a new version of a reader has it fetched again, and through any failure.
+
+**How far each service is** (`crates/ritornel-contract/src/album_credits.rs`, `CreditState`) is one function of what is stored, of what each service may be asked, and of what is left to ask it (`AlbumProgress` in `apps/server/src/crediting/progress.rs`). The first line that holds is the state:
+
+| When | State |
+|---|---|
+| Something that it said counts in the credits, whatever else holds | `fetched` |
+| It has all been asked by the reader of now, or it is not asked for want of a switch or a token, and the last word was that there is nothing | `absent` |
+| The same, and the last word was nothing that can be read | `unreadable` |
+| Lookups are off, or its own switch is | `lookups_off` |
+| It is Discogs, and there is no token | `no_token` |
+| It is Discogs, and it refused the token | `token_refused` |
+| It is Discogs, and MusicBrainz has failed, has nothing that can be read, or is switched off with nothing stored | `blocked` |
+| It failed about the album or is left alone, and its hour is not over | `failed` |
+| Otherwise | `waiting` |
+
+What an older reader could not find or read is so no last word while the service can be asked again. A choice that is not usable is no word at all: it is waited for, and reading the page has it made again, with what is damaged asked for. The job, the state and the page ask one function whether it is (`Stored::usable`). An album that is matched to one of which no release is known is `absent` at each service that is asked, as nothing leads to it there. An album without a match has no services.
+
+**The pages of a service** are those of the releases behind an entry that is shown: the editions whose vote put somebody there, and MusicBrainz's release where its credits did, or where it named what the editions left open. A service that was read and has no part in the page has none.
+
+**The album that somebody looks at goes first.** While something about it can be asked right now, the call has the job ask that next (`Crediting::look_at`): before the releases that are left, and before the rest of another album's editions, once the request under way is done. The other album goes on afterwards, by a list of then. What decides is what is left to ask, and not the state: an album with a page that a new reader has yet to read again goes first too, and one that waits for its hour does not. There is one such album, the last that somebody looked at, and none once nothing is left of it.
+
+**Clients are told** by a `library` event of the word `credits` (`tell` in `apps/server/src/crediting.rs`). The task keeps what clients know of each album: the last revision that changed any of its documents or its choice, and every state. Whatever differs is told, so a failure, a refused token, and an hour that begins or ends is told as a new document is, and so is an album that shares an edition with the one that was fetched. The word names no album, so whoever hears it reads the credits that they show again.
+
+- When the answer for the album that somebody looks at has changed, it is told at once.
+- Any other change is told half a minute after the last word at the soonest (`TELL_EVERY`), and together with all that changed by then.
+
+An album whose match changes has other credits too, and that is told as `identification`.
+
+**What it costs.** An album of 20 tracks, with 300 credits at MusicBrainz and 150 in each of eight editions, takes 9 ms to read, merge and arrange in a release build on an Apple silicon Mac with mains power that was at other work too, and its 175 entries are 52 KB. With 6,000 credits in each of the nine, which no album is known to have, it is half a second, and 2,137 of its 6,000 entries fit (`album_credits_cost` in `crates/ritornel-engine`). So nothing worked out is kept.
+
+## Where this differs from the published rules
+
+The merge follows the rules in [`docs/HUB-SPEC.md`](https://github.com/ritornel/atlas/blob/main/docs/HUB-SPEC.md) of `ritornel/atlas`, which are written for a catalogue built from whole databases. Titles, the vote, acts and the classes of roles are the same but for what is listed here. The numbers are the sections there.
+
+**Because the app reads replies about one album:**
+
+- **One MusicBrainz release** is read, the one that the album is matched to, and not every release of its group (7, 13.2). A person who has studio credits only on another release of the group does not get MusicBrainz's name from there (9).
+- **Eight Discogs editions** are read at most, and not all of a master's (13.2).
+- **No links between the services' artists** are read (13.6). Somebody whom the two name differently is two people here.
+- **Discogs's artists for nobody in particular** are known by four IDs: Various, Unknown Artist, No Artist and Traditional (8). Another one counts as a person.
+
+**People and names:**
+
+- **A name can join two sources' people,** by its plain form, be it the one that is printed most, one that is seldom printed or their own, for one album and under the conditions in "People". The published rules join by ID alone (13.6, 13.7).
+- **A name without a letter or digit names nobody.** Without an identifier, its credit is left out (13.3).
+- **The name to print** is MusicBrainz's where it credits somebody with studio work, and that of the editions otherwise. The published rules take MusicBrainz's for whoever is in its part (9).
+- **The mark `same_name`** is for two people under headings that are shown. In the published rules everybody in the result counts (9).
+- **The most printed name** counts an edition's credit once for each of its roles, and not once in all (13.7).
+- **Plain forms** differ for a few characters (4). Capitals are set aside by lower case and not by full case folding, a number in brackets is left out only in ASCII digits, and letters in a filled circle or square count as letters.
+
+**Tracks of a Discogs edition:**
+
+- **Tracks that cannot be made out** are not known. The published rules put such a credit on the whole album (13.3). An edition that cannot say which tracks has no vote on them, and does not outvote others on roles.
+- **The track list** is the lines that Discogs calls tracks, and not those with a position (13.3).
+- **Positions** are read differently in four cases (13.4):
+  - The word "and" separates positions, as a comma does.
+  - A side also has the lines with a hyphen after its letter, such as `A-I`. Digits after the letter count in ASCII or raised form only.
+  - A range with a hyphen, such as `A1-A4`, needs the position of a line at both ends. `A-B` is not read.
+  - A range is not read when several lines have the position at one of its ends.
+
+**Roles on the page:**
+
+- **Details in brackets** can be marks, such as "assistant" or "additional", and the editions vote on them. The published rules leave them out (15.1).
+- **Attributes at MusicBrainz** can be marks too, and each instrument or voice is a role of its own (15.2).
+- **A specific role needs fewer editions:** two are enough when they are half of those that name any specific role (15.5).
+- **MusicBrainz may name a role** when the editions name no specific one. The published rules never take roles from the other source (15.5).
+- **General words,** such as "Performer", are left out beside a specific role (15.5).
+
+**What is not shown:**
+
+- **Work on one pressing,** liner notes included, is under no heading for now (9).
+- **The edition that a listener owns** has no say of its own over mastering, artwork and business (15.6). The editions vote on those as on the rest.
+- **An entry has 50 roles** at most, and a page has a limit in size. What is left out is counted.
+
+Two identifiers that were joined by name are not given to clients as a pair.
+
 ## Decisions
 
 - **Evidence kind and not provider.** Another source of editions can join without a change to the rule.
@@ -204,6 +294,9 @@ A job ends once nothing can be asked now. **A job is made for new work alone.** 
 
 ## Known limits
 
+- An answer has 512 KiB at most, its track IDs included, and an entry 50 roles. What is left out is counted. Whoever is last under the last headings goes first. An album of more than some 12,000 tracks has no entries at all.
+- Of the roles of one person in one class, two hundred at most are put in the order that most editions print them in. The others follow as they are first printed.
+- Reading an album's credits reads every standing decision by hand, as those go by files. Only the files of the album itself are looked up.
 - Two albums may be matched to the two IDs of one release that MusicBrainz has merged. When a new reader cannot read what one of the IDs gives, that album keeps the document that it had, and may show other editions than the other until the next reader.
 - A document is never deleted, also when no album is matched to its release any more.
 - An edition that the service refuses each time with another status than 404, 401 or 403 keeps the choice that it is in from being stored. The album has the editions of the choice before, or none when there was none. It is asked for each hour.

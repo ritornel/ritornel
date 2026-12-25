@@ -406,6 +406,7 @@ impl Server {
                 catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
                 online: online.filter(|_| enabled && run.lookups.musicbrainz),
                 credits,
+                policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
                 #[cfg(feature = "transcode")]

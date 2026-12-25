@@ -42,11 +42,17 @@ use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Questi
 use serde_json::Value;
 
 pub use crate::disc::{read_close, read_disc};
-pub use crate::release::{RELEASE_INCLUDES, read_release};
+pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};
 pub use crate::server::{Server, ServerError};
 
 /// How its roles are worded on an album's page, for the domain's `Words`.
 pub const ROLE_WORDS: &str = include_str!("words.toml");
+
+/// What it goes by, which never changes.
+pub const KEY: &str = "musicbrainz";
+
+/// What it is called.
+pub const NAME: &str = "MusicBrainz";
 
 /// What a disc lookup asks to be included: each release's credits, its
 /// album, and its tracks' recordings.
@@ -58,8 +64,8 @@ pub const DISC_INCLUDES: &str = "artist-credits+release-groups+recordings";
 /// the limit it refuses every request
 /// (<https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting>).
 const DESCRIPTION: Description = Description {
-    key: "musicbrainz",
-    name: "MusicBrainz",
+    key: KEY,
+    name: NAME,
     pace: Duration::from_millis(1_100),
     concurrency: 1,
     backoff: &[

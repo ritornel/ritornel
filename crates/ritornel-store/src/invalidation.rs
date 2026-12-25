@@ -95,7 +95,10 @@ mod tests {
         let mut set = InvalidationSet::RATINGS | InvalidationSet::MEMBERSHIP;
         set |= InvalidationSet::STATS | InvalidationSet::PORTRAITS;
         set |= InvalidationSet::IDENTIFICATION;
-        assert_eq!(set.library_changes(), LibraryChange::ALL);
+        // Changed credits are told by whoever fetched them, with the albums.
+        let all = LibraryChange::ALL.iter();
+        let all = all.filter(|of| **of != LibraryChange::Credits).cloned();
+        assert_eq!(set.library_changes(), all.collect::<Vec<_>>());
         assert!(set.contains(InvalidationSet::MEMBERSHIP | InvalidationSet::RATINGS));
     }
 

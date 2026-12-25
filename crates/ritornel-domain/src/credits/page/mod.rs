@@ -12,7 +12,8 @@ use self::words::Rank;
 pub use self::words::Words;
 use super::titles::name_form;
 use super::{
-    Basis, Credited, Credits, Evidence, Key, Lines, Release, Scope, SourceCredit, Sources, scope,
+    Basis, Credited, Credits, Evidence, Identifier, Key, Lines, Release, Scope, SourceCredit,
+    Sources, scope,
 };
 
 /// The credits of an album, as its page shows them. Tracks are the
@@ -51,8 +52,6 @@ pub enum Heading {
     Artwork,
     /// Whoever did the business around it.
     Business,
-    /// Whoever worked on one edition.
-    ThisPressing,
 }
 
 /// Somebody under a heading.
@@ -72,6 +71,8 @@ pub struct Entry {
     pub same_name: bool,
     /// Whether they stand for nobody in particular.
     pub placeholder: bool,
+    /// The releases whose credits put them here, and told what they did.
+    pub releases: BTreeSet<Identifier>,
 }
 
 /// One thing that somebody did.
@@ -85,6 +86,9 @@ pub struct EntryRole {
     /// What says so. It is more than one only when two classes under a
     /// heading have the role.
     pub basis: BTreeSet<Basis>,
+    /// Whether nobody says what they did, and this is only the word for the
+    /// class.
+    pub implied: bool,
 }
 
 impl Heading {
@@ -99,7 +103,7 @@ const SOUND: Heading = Heading::ProductionAndSound;
 /// The classes that a page shows, in the order that somebody's roles are
 /// given: the heading of each, what to call somebody of whom nobody says what
 /// they did, and where that goes in production and sound.
-const CLASSES: [(&str, Heading, &str, Rank); 9] = [
+const CLASSES: [(&str, Heading, &str, Rank); 8] = [
     ("player", Heading::Performers, "Performer", Rank::Other),
     ("writer", Heading::Writing, "Writer", Rank::Other),
     ("producer", SOUND, "Producer", Rank::Producer),
@@ -108,13 +112,12 @@ const CLASSES: [(&str, Heading, &str, Rank); 9] = [
     ("mastering", SOUND, "Mastering engineer", Rank::Mastering),
     ("artwork", Heading::Artwork, "Artwork", Rank::Other),
     ("business", Heading::Business, "Business", Rank::Other),
-    (
-        "pressing",
-        Heading::ThisPressing,
-        "This pressing",
-        Rank::Other,
-    ),
 ];
+
+/// Whether a class goes under a heading.
+pub(super) fn is_shown(class: &str) -> bool {
+    CLASSES.iter().any(|(shown, ..)| *shown == class)
+}
 
 /// Arranges `credits`, which [`merge`](super::merge) made from the titles and
 /// releases given here, for a page. `words` are those of the sources. An album
@@ -145,7 +148,9 @@ pub fn arrange(
     for (class, heading, word, rank) in CLASSES {
         for of in credits.get(class).into_iter().flatten() {
             let tracks = sources.on(&of.scope);
-            let labels = labels(&sources.behind(class, of, &tracks), words);
+            let behind = sources.behind(class, of, &tracks);
+            let labels = labels(&behind, words);
+            let releases: Vec<Identifier> = behind.releases(&labels).collect();
             let assists = !labels.is_empty() && labels.iter().all(|of| of.assists);
             let heading = if heading == SOUND && assists {
                 Heading::Assistants
@@ -159,6 +164,7 @@ pub fn arrange(
                     text: word.to_owned(),
                     tracks: tracks.clone(),
                     basis: BTreeSet::from([of.basis]),
+                    implied: true,
                 };
                 roles.push((role, rank));
             }
@@ -172,10 +178,12 @@ pub fn arrange(
                     Some(known) => {
                         known.tracks.extend(role.tracks);
                         known.basis.extend(role.basis);
+                        known.implied &= role.implied;
                     }
                     None => entry.roles.push(role),
                 }
             }
+            entry.releases.extend(releases);
             entry.tracks.extend(tracks);
         }
     }
@@ -209,6 +217,7 @@ fn entry_of(of: &Credited) -> Entry {
         tracks: BTreeSet::new(),
         same_name: of.same_name,
         placeholder: of.placeholder,
+        releases: BTreeSet::new(),
     }
 }
 
@@ -235,7 +244,7 @@ impl Sources<'_> {
                 Some((&credit.role, on))
             });
             Said {
-                scheme: &release.id.scheme,
+                release: &release.id,
                 roles: roles.collect(),
             }
         };

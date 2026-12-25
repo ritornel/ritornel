@@ -50,6 +50,13 @@ const BASE_URL: &str = "https://api.discogs.com/";
 pub const ROLE_WORDS: &str = include_str!("words.toml");
 
 const RELEASE: &str = "discogs:release";
+
+/// What it goes by, which never changes.
+pub const KEY: &str = "discogs";
+
+/// What it is called.
+pub const NAME: &str = "Discogs";
+
 const MASTER: &str = "discogs:master";
 const ARTIST: &str = "discogs:artist";
 
@@ -60,8 +67,8 @@ const ARTIST: &str = "discogs:artist";
 /// for unasked
 /// (<https://www.discogs.com/developers#page:home,header:home-rate-limiting>).
 const DESCRIPTION: Description = Description {
-    key: "discogs",
-    name: "Discogs",
+    key: KEY,
+    name: NAME,
     pace: Duration::from_millis(1_100),
     concurrency: 1,
     backoff: &[
@@ -222,6 +229,11 @@ fn id_in<'a>(scheme: &str, id: &'a ExternalId) -> Result<&'a str, Error> {
     Ok(number)
 }
 
+/// Whether this is the ID of a release at Discogs, and none of a master.
+pub fn takes(release: &ExternalId) -> bool {
+    id_in(RELEASE, release).is_ok()
+}
+
 /// The page about a release or a master at Discogs, for a person to open.
 pub fn page(id: &ExternalId) -> Option<String> {
     let kind = [(RELEASE, "release"), (MASTER, "master")];
@@ -239,7 +251,7 @@ impl CreditSource for Discogs {
     }
 
     fn takes(&self, release: &ExternalId) -> bool {
-        id_in(RELEASE, release).is_ok()
+        takes(release)
     }
 
     fn page(&self, release: &ExternalId) -> Option<String> {

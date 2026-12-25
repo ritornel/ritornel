@@ -489,6 +489,12 @@ methods! {
     AlbumsGet: "albums.get", Query, needs: [LibraryRead],
     AlbumGetParams => AlbumPage, on_satellite: Forward;
 
+    /// `albums.credits`: who made one album, as the services say that its
+    /// release was asked about. It waits for none of them. Given a release
+    /// group, the release the group is set to show.
+    AlbumsCredits: "albums.credits", Query, needs: [LibraryRead],
+    AlbumGetParams => AlbumCredits, on_satellite: Forward, since: 21;
+
     /// `artists.get`: one artist, as the Artists list has them, and the
     /// colour of their picture.
     ArtistsGet: "artists.get", Query, needs: [LibraryRead],
@@ -1107,6 +1113,7 @@ mod tests {
                 "tracks.locate",
                 "library.search",
                 "albums.get",
+                "albums.credits",
                 "artists.get",
                 "media.token",
                 "playback.get",

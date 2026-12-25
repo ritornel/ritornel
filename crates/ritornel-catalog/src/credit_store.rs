@@ -3,15 +3,19 @@
 //! by the services' own IDs, and nothing that is made from them is stored.
 //! See "What is stored" in docs/internals/album-credits.md.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use ritornel_contract::{AlbumRef, Identification, IdentificationOutcome};
 use ritornel_domain::identify::Identifier;
-use ritornel_store::{InvalidationSet, WriteScope, cold};
-use rusqlite::{Connection, OptionalExtension};
+use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::library_store::Write;
-use crate::match_decisions::by_hand;
+use crate::list::pages::{group_and_release, tracks_of};
+use crate::match_decisions::{by_hand, by_hand_about};
+use crate::match_row::{RowReader, found};
 use crate::resolver_task::rows;
 use crate::{Catalog, Error, Id, WriteRequest};
 
@@ -126,6 +130,9 @@ pub struct Matched {
     pub title: Option<String>,
     /// The choice that was made last for each source, by its key.
     pub choices: BTreeMap<String, Choice>,
+    /// The last library revision that changed any of what is stored of it: what
+    /// was said of its release, the choices, and their documents. 0 for nothing.
+    pub rev: i64,
 }
 
 /// What was asked about something.
@@ -135,6 +142,8 @@ pub struct Asked {
     pub version: u32,
     /// Whether anything was read of it, then or before.
     pub is_found: bool,
+    /// Whether nothing of it could be read.
+    pub is_unreadable: bool,
     /// The library revision that this was stored at.
     pub rev: i64,
 }
@@ -145,8 +154,36 @@ pub struct Credited {
     /// The albums, the most played first, and of those played alike the one that
     /// came into the library last.
     pub albums: Vec<Matched>,
+    /// The library revision and the catalog revision that this was read at.
+    pub revisions: (u64, u64),
     /// What was asked about, each with a document.
     pub documents: BTreeMap<Subject, Asked>,
+}
+
+/// All that an album's credits are made from, as one read of the library found
+/// it.
+#[derive(Debug)]
+pub struct CreditEvidence {
+    /// The release of the library.
+    pub release: Id,
+    /// Its tracks in order, with their titles as they are now.
+    pub tracks: Vec<(Id, Option<String>)>,
+    /// Which album it is, as a page of `identification.list` has it.
+    pub identification: Identification,
+    /// What there is by its match, if one is in force.
+    pub matched: Option<MatchEvidence>,
+    /// The library revision that this was read at.
+    pub library_revision: u64,
+}
+
+/// What is stored of the release that an album is matched to.
+#[derive(Debug)]
+pub struct MatchEvidence {
+    /// The album, with what was chosen for it.
+    pub album: Matched,
+    /// What each source said about the release, about what was chosen for it, and
+    /// about what it links to.
+    pub documents: BTreeMap<Subject, (Document, Asked)>,
 }
 
 /// The release at a service that each release of the library is matched to, by
@@ -204,27 +241,35 @@ fn matches(connection: &Connection) -> Result<BTreeMap<i64, Identifier>, Error> 
     Ok(matches)
 }
 
-/// The choices that were made for each release that albums are matched to, by
-/// source. One that cannot be read counts as none, and is made again.
-fn choices(
-    connection: &Connection,
-) -> Result<BTreeMap<Identifier, BTreeMap<String, Choice>>, Error> {
-    let stored = rows(
-        connection,
-        "SELECT match_scheme, match_value, source, documents_json, basis FROM credit_album",
-        |row| {
-            let (scheme, value) = (row.get(0)?, row.get(1)?);
-            let of = (Identifier { scheme, value }, row.get(2)?);
-            Ok((of, row.get::<_, String>(3)?, row.get(4)?))
-        },
-    )?;
-    let mut choices: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
-    for ((to, source), documents, basis) in stored {
-        if let Some(choice) = Choice::read(&documents, basis) {
-            choices.entry(to).or_default().insert(source, choice);
-        }
-    }
-    Ok(choices)
+/// The choices for one match, by source, each with the library revision that it
+/// was stored at.
+type Choices = BTreeMap<String, (Choice, i64)>;
+
+/// The columns that `choice` reads.
+const CHOICE: &str = "source, documents_json, basis, rev";
+
+/// A choice, with its source. One that cannot be read counts as none, and is
+/// made again.
+fn choice(row: &Row<'_>) -> rusqlite::Result<Option<(String, (Choice, i64))>> {
+    let documents: String = row.get("documents_json")?;
+    let Some(choice) = Choice::read(&documents, row.get("basis")?) else {
+        return Ok(None);
+    };
+    Ok(Some((row.get("source")?, (choice, row.get("rev")?))))
+}
+
+/// The columns that `asked` reads.
+const ASKED: &str = "asked_version, outcome, rev";
+
+/// What was asked, by its document.
+fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
+    let outcome: String = row.get("outcome")?;
+    Ok(Asked {
+        version: row.get("asked_version")?,
+        is_found: outcome == "found",
+        is_unreadable: outcome == UNREADABLE,
+        rev: row.get("rev")?,
+    })
 }
 
 impl Catalog {
@@ -232,7 +277,32 @@ impl Catalog {
     pub fn credited(&self) -> Result<Credited, Error> {
         self.read_snapshot(|connection| {
             let mut matches = matches(connection)?;
-            let mut choices = choices(connection)?;
+            let stored = rows(
+                connection,
+                &format!("SELECT match_scheme, match_value, {CHOICE} FROM credit_album"),
+                |row| {
+                    let (scheme, value) = (row.get(0)?, row.get(1)?);
+                    Ok((Identifier { scheme, value }, choice(row)?))
+                },
+            )?;
+            let mut choices: BTreeMap<_, Choices> = BTreeMap::new();
+            for (to, choice) in stored {
+                choices.entry(to).or_default().extend(choice);
+            }
+            let documents = rows(
+                connection,
+                &format!("SELECT source, scheme, value, {ASKED} FROM credit_document"),
+                |row| {
+                    let (scheme, value) = (row.get(1)?, row.get(2)?);
+                    let of = Subject {
+                        source: row.get(0)?,
+                        id: Identifier { scheme, value },
+                    };
+                    Ok((of, asked(row)?))
+                },
+            )?;
+            let documents: BTreeMap<_, _> = documents.into_iter().collect();
+            let sources: BTreeSet<&str> = documents.keys().map(|of| &*of.source).collect();
             let by_plays = rows(
                 connection,
                 "SELECT id, public_uuid, display_title FROM release
@@ -246,36 +316,64 @@ impl Catalog {
                     continue;
                 };
                 if known.insert(to.clone()) {
-                    albums.push(Matched {
-                        choices: choices.remove(&to).unwrap_or_default(),
-                        to,
-                        release,
-                        title,
-                    });
+                    let choices = choices.remove(&to).unwrap_or_default();
+                    let of = (release, title);
+                    albums.push(album_of(to, of, choices, &documents, &sources));
                 }
             }
-            let documents = rows(
-                connection,
-                "SELECT source, scheme, value, asked_version, outcome = 'found', rev
-                 FROM credit_document",
-                |row| {
-                    let (scheme, value) = (row.get(1)?, row.get(2)?);
-                    let of = Subject {
-                        source: row.get(0)?,
-                        id: Identifier { scheme, value },
-                    };
-                    let asked = Asked {
-                        version: row.get(3)?,
-                        is_found: row.get(4)?,
-                        rev: row.get(5)?,
-                    };
-                    Ok((of, asked))
-                },
-            )?;
             Ok(Credited {
                 albums,
-                documents: documents.into_iter().collect(),
+                revisions: list_catalog_revisions(connection)?,
+                documents,
             })
+        })
+    }
+
+    /// What the credits of an album are made from, or `None` when the library has
+    /// no such album. `sources` are the keys of those that count, and `links`
+    /// reads what a release links to.
+    pub fn credit_evidence(
+        &self,
+        album: AlbumRef,
+        sources: &[&str],
+        links: impl Fn(&Document) -> Vec<Identifier>,
+    ) -> Result<Option<CreditEvidence>, Error> {
+        self.read_snapshot(|connection| {
+            let Some((_, release)) = group_and_release(connection, album)? else {
+                return Ok(None);
+            };
+            let on = by_hand_about(connection, release)?;
+            let found = found(connection, release, &on)?;
+            let row = RowReader::new(connection)?.read(release, found, on)?;
+            let row = row.listed(connection, false)?;
+            let is_match = matches!(
+                row.outcome,
+                IdentificationOutcome::Attached | IdentificationOutcome::Chosen
+            );
+            let matched = row.matched.as_ref().filter(|_| is_match);
+            let matched = match matched.and_then(|of| of.id()) {
+                None => None,
+                Some(id) => {
+                    let to = Identifier {
+                        scheme: id.scheme.clone(),
+                        value: id.value.clone(),
+                    };
+                    let title = row.release.as_ref().and_then(|shown| shown.title.clone());
+                    let of = (row.release_id.into(), title);
+                    Some(match_evidence(connection, to, of, sources, links)?)
+                }
+            };
+            let (library_revision, _) = list_catalog_revisions(connection)?;
+            Ok(Some(CreditEvidence {
+                release: row.release_id.into(),
+                tracks: tracks_of(connection, release)?
+                    .into_iter()
+                    .map(|(_, id, title)| (id, title))
+                    .collect(),
+                identification: row,
+                matched,
+                library_revision,
+            }))
         })
     }
 
@@ -286,7 +384,7 @@ impl Catalog {
 
     /// The document about this, if there is one.
     pub fn credit_document(&self, of: &Subject) -> Result<Option<Document>, Error> {
-        self.read(|connection| document(connection, of))
+        self.read(|connection| Ok(document(connection, of)?.map(|(document, _)| document)))
     }
 
     /// Stores what sources said. What was read once stays, for as long as
@@ -406,7 +504,7 @@ fn is_found(
     of: &Subject,
     is_readable: fn(&str) -> bool,
 ) -> Result<bool, Error> {
-    let stored = document(connection, of)?.map(|stored| stored.said);
+    let stored = document(connection, of)?.map(|(document, _)| document.said);
     Ok(matches!(stored, Some(Said::Found(body)) if is_readable(&body)))
 }
 
@@ -418,24 +516,110 @@ fn unpacked(packed: Vec<u8>) -> String {
     text.unwrap_or_default()
 }
 
-fn document(connection: &Connection, of: &Subject) -> Result<Option<Document>, Error> {
+/// An album with the choices that were made for it, by the documents that there
+/// are of these sources about its release, and about what was chosen.
+fn album_of(
+    to: Identifier,
+    (release, title): (Id, Option<String>),
+    choices: Choices,
+    documents: &BTreeMap<Subject, Asked>,
+    sources: &BTreeSet<&str>,
+) -> Matched {
+    let rev_of = |source: &str, id: &Identifier| {
+        let of = Subject {
+            source: source.to_owned(),
+            id: id.clone(),
+        };
+        documents.get(&of).map(|of| of.rev)
+    };
+    let of_release = sources.iter().filter_map(|source| rev_of(source, &to));
+    let of_choices = choices.iter().flat_map(|(source, (choice, rev))| {
+        let chosen = choice.documents.iter();
+        chosen.filter_map(|id| rev_of(source, id)).chain([*rev])
+    });
+    let rev = of_release.chain(of_choices).max();
+    let choices = choices.into_iter();
+    Matched {
+        rev: rev.unwrap_or_default(),
+        choices: choices
+            .map(|(source, (choice, _))| (source, choice))
+            .collect(),
+        to,
+        release,
+        title,
+    }
+}
+
+/// Reads by key what these sources have said about the release that an album is
+/// matched to, and what was chosen for it.
+fn match_evidence(
+    connection: &Connection,
+    to: Identifier,
+    of: (Id, Option<String>),
+    sources: &[&str],
+    links: impl Fn(&Document) -> Vec<Identifier>,
+) -> Result<MatchEvidence, Error> {
+    let choices = connection
+        .prepare_cached(&format!(
+            "SELECT {CHOICE} FROM credit_album WHERE match_scheme = ?1 AND match_value = ?2"
+        ))?
+        .query_map((&to.scheme, &to.value), choice)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut choices: Choices = choices.into_iter().flatten().collect();
+    choices.retain(|source, _| sources.contains(&source.as_str()));
+    let mut documents = BTreeMap::new();
+    let read = |documents: &mut BTreeMap<_, _>, source: &str, id: &Identifier| {
+        let of = Subject {
+            source: source.to_owned(),
+            id: id.clone(),
+        };
+        if let Entry::Vacant(slot) = documents.entry(of)
+            && let Some(found) = document(connection, slot.key())?
+        {
+            slot.insert(found);
+        }
+        Ok::<_, Error>(())
+    };
+    for source in sources {
+        read(&mut documents, source, &to)?;
+    }
+    let of_release = documents.values();
+    let linked: Vec<Identifier> = of_release.flat_map(|(of, _)| links(of)).collect();
+    for (source, (choice, _)) in &choices {
+        for id in choice.documents.iter().chain(&linked) {
+            read(&mut documents, source, id)?;
+        }
+    }
+    let asked = documents.iter();
+    let asked = asked.map(|(of, (_, asked))| (of.clone(), *asked)).collect();
+    let sources = sources.iter().copied().collect();
+    Ok(MatchEvidence {
+        album: album_of(to, of, choices, &asked, &sources),
+        documents,
+    })
+}
+
+/// The document about this, and what was asked for it.
+fn document(connection: &Connection, of: &Subject) -> Result<Option<(Document, Asked)>, Error> {
     let found = connection
-        .prepare_cached(
-            "SELECT snapshot, reader_version, outcome, document_zstd
-             FROM credit_document WHERE source = ?1 AND scheme = ?2 AND value = ?3",
-        )?
+        .prepare_cached(&format!(
+            "SELECT snapshot, reader_version, {ASKED},
+                    document_zstd
+             FROM credit_document WHERE source = ?1 AND scheme = ?2 AND value = ?3"
+        ))?
         .query_row((&of.source, &of.id.scheme, &of.id.value), |row| {
-            let is_unreadable = row.get::<_, String>("outcome")? == UNREADABLE;
-            Ok(Document {
+            let asked = asked(row)?;
+            let document = Document {
                 of: of.clone(),
                 snapshot: row.get("snapshot")?,
                 version: row.get("reader_version")?,
                 said: match row.get("document_zstd")? {
                     Some(packed) => Said::Found(unpacked(packed)),
-                    None if is_unreadable => Said::Unreadable,
+                    None if asked.is_unreadable => Said::Unreadable,
                     None => Said::Absent,
                 },
-            })
+            };
+            Ok((document, asked))
         });
     Ok(found.optional()?)
 }

@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::{Basis, Role};
+use super::super::{Basis, Identifier, Role};
 use super::EntryRole;
 use super::words::{Kind, Mark, Marks, Rank, Terms, Words};
 
@@ -13,8 +13,8 @@ pub(super) type Tracks = BTreeSet<usize>;
 
 /// What one release credits somebody with in one class.
 pub(super) struct Said<'a> {
-    /// The scheme of the release, which tells whose words these are.
-    pub(super) scheme: &'a str,
+    /// Which release it is. Its scheme tells whose words these are.
+    pub(super) release: &'a Identifier,
     /// Each role, on the listener's tracks, in the order given.
     pub(super) roles: Vec<(&'a Role, Tracks)>,
 }
@@ -32,6 +32,21 @@ pub(super) struct Behind<'a> {
     pub(super) recordings: Option<Said<'a>>,
 }
 
+impl Behind<'_> {
+    /// The releases that these labels are from. The evidence of recordings counts
+    /// where it credited them, or named what the editions left open.
+    pub(super) fn releases(&self, labels: &[Label]) -> impl Iterator<Item = Identifier> {
+        let named = labels
+            .iter()
+            .any(|of| of.role.basis.contains(&Basis::Recordings));
+        let is_recorded = self.basis == Basis::Recordings || named;
+        let recordings = self.recordings.iter().filter(move |_| is_recorded);
+        let saying = self.editions.iter().chain(recordings);
+        let saying = saying.filter(|said| !said.roles.is_empty());
+        saying.map(|said| said.release.clone())
+    }
+}
+
 /// One role, as it is printed, with what decides its place.
 pub(super) struct Label {
     pub(super) role: EntryRole,
@@ -47,6 +62,11 @@ type Task<'a> = (&'a str, Terms);
 /// One release's roles, by task: what it says of each, on which tracks, and
 /// at which place.
 type Sheet<'a> = BTreeMap<Task<'a>, Vec<(Marks, &'a Tracks, usize)>>;
+
+/// How many roles of somebody in one class are put in the order that editions
+/// print them in. Each is compared with every other for that. No album has
+/// nearly as many, and an entry of the page lists fewer.
+const MOST_COMPARED: usize = 200;
 
 /// Roles with what is said of each, and on which tracks.
 type Standing<'a> = BTreeMap<(Task<'a>, Marks), Tracks>;
@@ -114,18 +134,27 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
         }
     }
 
+    let mut compared: Vec<(&String, &Printed)> = printed.iter().collect();
+    if compared.len() > MOST_COMPARED {
+        compared.sort_by_cached_key(|(text, of)| {
+            let first = sheets.iter().filter_map(|sheet| of.place(sheet)).min();
+            (Reverse(of.tracks.len()), first.is_none(), first, *text)
+        });
+    }
+    let others = compared.split_off(compared.len().min(MOST_COMPARED));
+    let others: Vec<String> = others.into_iter().map(|(text, _)| text.clone()).collect();
     let places = sheets.iter().map(|sheet| {
-        let places = printed.values().map(|of| of.place(sheet));
+        let places = compared.iter().map(|(_, of)| of.place(sheet));
         places.collect::<Vec<_>>()
     });
-    let beats = beats(printed.len(), &places.collect::<Vec<_>>());
+    let beats = beats(compared.len(), &places.collect::<Vec<_>>());
     // The best of those on the same tracks, and the first by alphabet.
     let mut groups: BTreeMap<&Tracks, (usize, &String)> = BTreeMap::new();
-    for ((text, of), beats) in printed.iter().zip(&beats) {
-        let (most, _) = groups.entry(&of.tracks).or_insert((*beats, text));
-        *most = (*most).max(*beats);
+    for ((text, of), beats) in compared.iter().zip(&beats) {
+        let (most, first) = groups.entry(&of.tracks).or_insert((*beats, text));
+        (*most, *first) = ((*most).max(*beats), (*first).min(text));
     }
-    let order = printed.iter().zip(beats).map(|((text, of), beats)| {
+    let order = compared.into_iter().zip(beats).map(|((text, of), beats)| {
         let group = groups
             .get(&of.tracks)
             .map(|(most, first)| (Reverse(*most), *first));
@@ -134,13 +163,14 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
     let mut order: Vec<_> = order.collect();
     order.sort_unstable();
     let order: Vec<String> = order.into_iter().map(|(.., text)| text.clone()).collect();
-    let labels = order.into_iter().filter_map(|text| {
+    let labels = order.into_iter().chain(others).filter_map(|text| {
         let of = printed.remove(&text)?;
         Some(Label {
             role: EntryRole {
                 text,
                 tracks: of.tracks,
                 basis: of.basis,
+                implied: false,
             },
             rank: of.rank,
             assists: of.assists,
@@ -151,12 +181,13 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
 
 /// The roles of a release.
 fn sheet<'a>(said: &'a Said<'a>, class: &str, words: &Words) -> Sheet<'a> {
-    let words = words.of(said.scheme);
+    let scheme = said.release.scheme.as_str();
+    let words = words.of(scheme);
     let mut sheet = Sheet::new();
     for (place, (role, tracks)) in said.roles.iter().enumerate() {
         let (roles, marks) = words.read(role, class);
         for terms in roles {
-            let said = sheet.entry((said.scheme, terms)).or_default();
+            let said = sheet.entry((scheme, terms)).or_default();
             said.push((marks.clone(), tracks, place));
         }
     }

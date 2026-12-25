@@ -513,7 +513,7 @@ impl CreditSource for MusicBrainz {
     }
 
     fn takes(&self, release: &ExternalId) -> bool {
-        release.scheme == RELEASE && is_mbid(&release.value)
+        takes(release)
     }
 
     fn page(&self, release: &ExternalId) -> Option<String> {
@@ -533,8 +533,13 @@ impl CreditSource for MusicBrainz {
     }
 }
 
+/// Whether this is the ID of a release at MusicBrainz.
+pub fn takes(release: &ExternalId) -> bool {
+    release.scheme == RELEASE && is_mbid(&release.value)
+}
+
 /// The page about a release at MusicBrainz itself, whichever server is asked.
-pub(crate) fn page(release: &ExternalId) -> Option<String> {
+pub fn page(release: &ExternalId) -> Option<String> {
     let is_release = release.scheme == RELEASE;
     is_release.then(|| format!("https://musicbrainz.org/release/{}", release.value))
 }

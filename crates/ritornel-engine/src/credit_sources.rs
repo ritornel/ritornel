@@ -89,12 +89,17 @@ pub struct Stored {
     /// What was asked about, each with a document. One that turned out to be
     /// damaged is not here, as if it had never been asked for.
     pub asked: BTreeMap<Subject, Asked>,
+    /// The choices, by match and source, that do not hold by what was read since:
+    /// an edition turned out to be another album, or a link that decided on them
+    /// is damaged.
+    pub refuted: BTreeSet<(Identifier, String)>,
 }
 
 impl Stored {
     /// An album's choice of this source, if it is usable: if every document that
-    /// it names is stored and can be read. Whatever goes by a choice asks here,
-    /// so one that is not usable is the same to all of them: it is not there.
+    /// it names is stored, can be read, and is not another album, and so can each
+    /// link that decided on it. Whatever goes by a choice asks here, so one that
+    /// is not usable is the same to all of them: it is not there.
     pub fn usable<'a>(&self, album: &'a Matched, source: &str) -> Option<&'a Choice> {
         let choice = album.choices.get(source)?;
         let is_good = |id: &Identifier| {
@@ -104,7 +109,9 @@ impl Stored {
             };
             self.asked.contains_key(&of)
         };
-        choice.documents.iter().all(is_good).then_some(choice)
+        let of = (album.to.clone(), source.to_owned());
+        let is_usable = !self.refuted.contains(&of) && choice.documents.iter().all(is_good);
+        is_usable.then_some(choice)
     }
 }
 

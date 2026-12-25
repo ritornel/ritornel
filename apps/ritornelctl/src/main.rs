@@ -14,6 +14,7 @@
     )
 )]
 
+mod album;
 mod artists;
 mod backup;
 mod cli;

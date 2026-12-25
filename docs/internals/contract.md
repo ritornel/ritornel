@@ -626,7 +626,7 @@ Sessions opt into server-pushed notifications via `events.subscribe` and `events
 | `servers` | Full `ServerInfo` snapshot | `serverId` | Replace server entry (keep higher `revision`). |
 | `players` | Change hint | Singleton | Read `players.list` again. |
 | `jobs` | Full `Job` summary (`target` included) | `jobId` | Replace job entry (requires `status:read`). |
-| `library` | `libraryRevision` + `catalogRevision` + `changed` (`membership`, `metadata`, `stats`, `ratings`, `identification`) | Singleton | Re-read catalog walls/pages when `catalogRevision` advances, or history/ratings when `libraryRevision` advances. `identification` alone concerns only `identification.list`. |
+| `library` | `libraryRevision` + `catalogRevision` + `changed` (`membership`, `metadata`, `stats`, `ratings`, `identification`, `credits`) | Singleton | Re-read catalog walls/pages when `catalogRevision` advances, or history/ratings when `libraryRevision` advances. `identification` alone concerns only `identification.list` and `albums.credits`, and `credits` alone only `albums.credits`. |
 | `playback` | Full `PlaybackState` snapshot | Player | Replace playback state (keep `revision >=` current). |
 | `progress` | `entryId`, `positionMs`, `playing` | Player | Anchor position and extrapolate locally between ~1 s ticks. |
 | `queue` | `queueRevision` | Player | Re-read visible queue windows. |
@@ -732,7 +732,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Linking | `link.invite`, `link.manage`, `link.status`, `link.tracks`, `link.copies`, `link.observation`, `link.event`, `link.ping`, `link.renew`, `link.confirm`, `link.handoff` |
 | Library & sources | `library.create`, `sources.list`, `sources.add`, `sources.items`, `library.scan`, `library.stats`, `sources.setWatching`, `library.settings`, `library.setSettings`, `images.import`, `images.folders` |
 | Jobs & identity | `jobs.list`, `jobs.get`, `jobs.cancel`, `ops.identityReview` |
-| Browse & media | `artists.list`, `artists.locate`, `albums.list`, `albums.locate`, `tracks.list`, `tracks.locate`, `library.search`, `albums.get`, `artists.get`, `tracks.get`, `media.token` |
+| Browse & media | `artists.list`, `artists.locate`, `albums.list`, `albums.locate`, `tracks.list`, `tracks.locate`, `library.search`, `albums.get`, `albums.credits`, `artists.get`, `tracks.get`, `media.token` |
 | Playback & queue | `playback.get`, `playback.play`, `playback.pause`, `playback.resume`, `playback.stop`, `playback.seek`, `playback.skip`, `playback.jump`, `playback.set`, `playback.move`, `playback.setMediaTarget`, `queue.window`, `queue.edit`, `player.loadTracks` |
 | History & ratings | `history.recent`, `history.onThisDay`, `history.artist`, `history.album`, `history.artists`, `history.albums`, `history.songs`, `history.neighbors`, `history.search`, `history.recording`, `history.stream`, `history.span`, `history.plays`, `history.sessions`, `history.session`, `history.rebuild`, `history.timeZones`, `history.setTimeZones`, `history.export`, `library.setRating` |
 | Last.fm | `lastfm.status`, `lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`, `lastfm.sync`, `lastfm.setScrobbling`, `lastfm.report` |
@@ -744,7 +744,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 
 ## Identification calls
 
-Contract 21 adds four calls, and changes no shape that contract 20 has. What they are about is in [`docs/internals/identification.md`](identification.md).
+Contract 21 adds five calls, and changes no shape that contract 20 has. What four of the calls are about is in [`docs/internals/identification.md`](identification.md), and `albums.credits` in [`docs/internals/album-credits.md`](album-credits.md).
 
 - **`identification.list`** (query, `library:read`, forwarded) gives the decisions about which album at an online service each release is, that about the release that came into the library last first. `releaseId` asks about one release, which is given also when nothing was found or decided about it, and `outcome` for one outcome. `limit` is from 1 to 500, 50 when left out, and one out of range is refused as `invalid`. `beforeReleaseId`, the `nextReleaseId` of the page before, gives the next page. A release's place does not change when it is decided about again, so a list read in pages misses none that was there from the start. A decision that cannot be read is left out. `automaticLookups` says whether the hub looks albums up by itself in this run. It is `false` as well when the hub cannot ask MusicBrainz. No call changes it: it is a setting of the hub's `config.toml` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)).
   - `seen` stands for all that the row shows and that a decision about the release would rest on. The two commands below take it, so that a listener decides about what they were shown. It is opaque: a client compares it with nothing and keeps it with the row.
@@ -760,11 +760,20 @@ Contract 21 adds four calls, and changes no shape that contract 20 has. What the
 - **`identification.refuse`** (command, `library:write`, forwarded) says that a release is not `named`, which its row shows as `matched` or among `tied`, and is named as `accept` does. It takes the row's `seen` as `identification.choose` does. The result has the refusal's `decisionId` and the `release` that was refused.
 - **`identification.undo`** (command, `library:write`, forwarded) takes back a choice or a refusal by its `decisionId`, and no other decision. As in the result of `curation.apply`, `decisionId` is the undo's own and `undoesDecisionId` that of what it undid.
 
+- **`albums.credits`** (query, `library:read`, forwarded) says who made one album. It takes a `ref` as `albums.get` does, and answers `not_found` for an album the library does not have. It waits for no service.
+  - `identification` is the row that a page of `identification.list` gives for the release, so an album's page needs one call. The album has credits while a match is in force, which is the outcomes `attached` and `chosen`. `identification.refuse` and `identification.undo` take what the row says.
+  - `providers` has each service, in the order they are asked: its `key`, which never changes (`musicbrainz`, `discogs`), its `name`, its `state`, and the `pages` that the entries in this answer are from, with an address for each. There are no services without a match. A client that shows credits names each service that has pages, as in "Data provided by Discogs.", and links to them.
+  - The states are `fetched` (what it said counts here), `waiting`, `failed` (for now, and asked again within the hour), `blocked` (it is asked by what the service before it says, which has failed or gave nothing that can be read), `lookups_off` (all of them, or the service's own switch), `no_token`, `token_refused`, `absent` (the service has no such album, or nothing leads to one there) and `unreadable`.
+  - `sections` has the headings in order, those of less interest marked `secondary`, and none that is empty. An entry has a `name`, the `tracks` they are on and their `roles`, each with its own tracks. A role is `implied` when nobody says what they did and its text is only the server's word for the heading. Tracks are spans of places in `trackIds`, which is in the order of `albums.get` and is there when `sections` has any. No tracks means that it is not known which. Two entries of one name under one heading are two people.
+  - Names and roles of more than 200 characters are cut, an entry has 50 roles at most, and the whole answer 512 KiB. `moreRoles` counts the roles that are left out of an entry, and `moreEntries` the entries that are left out at the end of the page.
+
 The three commands take a `commandId` and answer with a receipt, as every command does. IDs are compared without regard to capitals.
 
 Every change to what `identification.list` gives sends a `library` event with the word `identification`, once for each write: a command's, and in the background one for each batch of a job and each check that took something back. The word stands alone unless the same write changed something else, and a client that shows no matches passes over it. While a job runs, its `jobs` events tell how far it has come.
 
-A client of contract 21 on an older server, or on a satellite whose hub is one, does not find the call there: `Descriptor::can` says so before a call.
+Whatever changes the answer of `albums.credits` for any album sends a `library` event with the word `credits`: credits that were fetched, and a service that fails, refuses the token or may be asked again. It is sent at once for the album whose credits were last read, while something is left to ask about it, and otherwise every half a minute at most. It does not say which albums it is about, and how far a service is moves no `libraryRevision`. So a client reads the credits that it shows again on the word, whatever the revision, and once it is connected again. A change of an album's match, told by `identification`, changes its credits too.
+
+A client of contract 21 on an older server, or on a satellite whose hub is one, finds none of the calls there: `Descriptor::can` says so before a call.
 
 ## Decisions
 

@@ -208,17 +208,34 @@ fn refused(release: ReleaseId, done: &MatchRefused, server: &ServerArgs) -> Stri
 }
 
 /// The command that undoes a decision, on the server that made it.
-fn undo_with(decision: DecisionId, server: &ServerArgs) -> String {
-    let on = server.data_dir.as_ref().map_or_else(String::new, |dir| {
-        let dir = safe_text(&dir.display().to_string());
-        let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-:\\".contains(c);
-        if dir.chars().all(is_plain) {
-            format!(" --data-dir {dir}")
-        } else {
-            format!(" --data-dir '{}'", dir.replace('\'', r"'\''"))
-        }
-    });
+pub(crate) fn undo_with(decision: DecisionId, server: &ServerArgs) -> String {
+    let on = on_same(server);
     format!("Undo: ritornelctl identification undo {decision}{on}\n")
+}
+
+/// The command that refuses a release's match, by the ID that names it.
+pub(crate) fn refuse_with(release: ReleaseId, id: &ExternalId, server: &ServerArgs) -> String {
+    let (id, on) = (argument(&id.value), on_same(server));
+    format!("ritornelctl identification refuse {release} {id}{on}")
+}
+
+/// What has a command ask the server that this one asked.
+fn on_same(server: &ServerArgs) -> String {
+    let dir = server.data_dir.as_ref();
+    dir.map_or_else(String::new, |dir| {
+        format!(" --data-dir {}", argument(&dir.display().to_string()))
+    })
+}
+
+/// Text as one argument of a command, in quotes when it needs them.
+fn argument(text: &str) -> String {
+    let text = safe_text(text);
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-:\\".contains(c);
+    if !text.is_empty() && text.chars().all(is_plain) {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// Why a release does not fit, in words for the reasons that are known here.
@@ -342,7 +359,7 @@ fn line(of: &Identification) -> String {
 }
 
 /// An album at a service, with what tells it from others of its name.
-fn in_full(of: &MatchedRelease) -> String {
+pub(crate) fn in_full(of: &MatchedRelease) -> String {
     let mut parts = vec![named(of)];
     parts.extend(of.year.map(|year| year.to_string()));
     parts.extend(of.country.as_deref().map(safe_text));

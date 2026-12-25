@@ -295,7 +295,7 @@ pace_ms = 0
 
 ## Known limits
 
-- No page of a client shows what is stored. The hub fetches an album's credits by it.
+- No page of a client shows what is stored. The hub fetches an album's credits by it, and `albums.credits` says which match they go by.
 - An album that misses a track for good, as when it was deleted, is not looked up by the hub. A listener can still say which album it is.
 - A decision by hand makes a `curation.apply` that was planned before it stale, as any answer does.
 - A release that is chosen is not compared again when its files' tags change.

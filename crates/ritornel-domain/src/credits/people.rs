@@ -7,7 +7,7 @@ use super::rule::STUDIO;
 use super::titles::name_form;
 use super::{Evidence, Identifier, Key, Person, Release, SourceCredit};
 
-/// How often each name is printed.
+/// How often each name is printed. A name of theirs that never is counts as 0.
 type Printed<'a> = BTreeMap<&'a str, usize>;
 
 /// The name that is printed most, or of several the first by alphabet.
@@ -16,6 +16,15 @@ fn most_printed<'a>(names: &Printed<'a>) -> Option<&'a str> {
         .iter()
         .min_by_key(|(name, times)| (Reverse(**times), **name));
     most.map(|(name, _)| *name)
+}
+
+/// Which names of somebody are compared between sources.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// The one that a source prints most.
+    MostPrinted,
+    /// Every one that a source prints, and their own name there.
+    All,
 }
 
 /// Which keys are one person. It is settled before anything is counted, so
@@ -34,7 +43,12 @@ impl<'a> Identities<'a> {
             linked: linked_names(editions),
             joined: BTreeMap::new(),
         };
-        identities.joined = identities.pairs(editions, recordings);
+        // The name that is printed most is the surer sign, so a pair by any other
+        // is only of people who have none by that.
+        for by in [Names::MostPrinted, Names::All] {
+            let pairs = identities.pairs(editions, recordings, by);
+            identities.joined.extend(pairs);
+        }
         identities
     }
 
@@ -80,21 +94,40 @@ impl<'a> Identities<'a> {
         keys
     }
 
-    /// The keys to join: two that one name is printed for, when no third has
-    /// it, neither source names both, and nothing else tells them apart. Names
-    /// are compared in plain form, as services write the same one with another
+    /// The keys to join: two that have one of these names, when no third has it,
+    /// neither source names both, and nothing else tells them apart. Names are
+    /// compared in plain form, as services write the same one with another
     /// accent, hyphen or space.
+    ///
+    /// By [`Names::All`] nobody is joined who is already, and nobody in
+    /// particular is: a source may print anybody's name for those. Their names
+    /// still count as a third's.
+    ///
+    /// **It holds for this album alone.** A shared name is no proof that the two
+    /// are one person, so nothing may take a pair from here to another album,
+    /// store it, or follow it from an artist at one service to one at another.
+    /// Whatever goes across albums joins people by verified identifiers only.
     fn pairs(
         &self,
         editions: &[&'a Release],
         recordings: Option<&'a Release>,
+        by: Names,
     ) -> BTreeMap<Key, Key> {
+        let settled = match by {
+            Names::MostPrinted => BTreeSet::new(),
+            Names::All => {
+                let mut settled = self.placeholders(editions, recordings);
+                settled.extend(self.joined.values().cloned());
+                settled
+            }
+        };
         let mut printed: BTreeMap<(Key, &str), Printed> = BTreeMap::new();
         for release in editions.iter().copied().chain(recordings) {
             for person in people(release) {
                 if let Some(key) = self.key(release, person) {
                     let names = printed.entry((key, &release.id.scheme)).or_default();
                     *names.entry(&person.printed).or_default() += 1;
+                    names.entry(&person.name).or_default();
                 }
             }
         }
@@ -102,7 +135,10 @@ impl<'a> Identities<'a> {
         let mut by_name: BTreeMap<String, BTreeSet<&Key>> = BTreeMap::new();
         for ((key, source), names) in &printed {
             sources.entry(key).or_default().insert(source);
-            if let Some(name) = most_printed(names).and_then(name_form) {
+            let most = most_printed(names);
+            let names = names.keys().copied();
+            let names = names.filter(|name| by == Names::All || Some(*name) == most);
+            for name in names.filter_map(name_form) {
                 by_name.entry(name).or_default().insert(key);
             }
         }
@@ -112,12 +148,13 @@ impl<'a> Identities<'a> {
                 continue;
             };
             let apart = sources.get(a).zip(sources.get(b));
-            if may_be_one(a, b) && apart.is_some_and(|(a, b)| a.is_disjoint(b)) {
+            let is_open = !settled.contains(*a) && !settled.contains(*b);
+            if is_open && may_be_one(a, b) && apart.is_some_and(|(a, b)| a.is_disjoint(b)) {
                 pairs.entry(a).or_default().insert(b);
                 pairs.entry(b).or_default().insert(a);
             }
         }
-        // Sources may print another name for one key, and so pair it twice.
+        // One key may have several names, and so be paired twice.
         let only = |key: &Key| pairs.get(key).filter(|others| others.len() == 1)?.first();
         let sure = pairs.keys().filter_map(|key| {
             let other = only(key)?;
@@ -237,11 +274,13 @@ impl<'a> Mentions<'a> {
         self.0.get(key).map(Mentioned::name).unwrap_or_default()
     }
 
-    /// Whether that is the name of somebody else, too.
-    pub(super) fn is_shared(&self, key: &Key) -> bool {
-        let name = self.name(key);
-        let same = self.0.values().filter(|of| of.name() == name);
-        same.count() > 1
+    /// How many of these people print each name.
+    pub(super) fn names(&self, of: &BTreeSet<Key>) -> BTreeMap<&'a str, usize> {
+        let mut names = BTreeMap::new();
+        for key in of {
+            *names.entry(self.name(key)).or_default() += 1;
+        }
+        names
     }
 
     /// Where the credits of somebody came from.

@@ -23,7 +23,7 @@ fn list_that_changed() -> String {
     json!({"pagination": pagination, "versions": rows}).to_string()
 }
 
-fn linked_with_master(n: u64) -> [String; 2] {
+pub(super) fn linked_with_master(n: u64) -> [String; 2] {
     [
         format!("release/{}", edition(n, 1)),
         format!("master/{}", master(n)),
@@ -115,7 +115,7 @@ async fn choice_stands_until_the_next_one() {
 }
 
 /// Another album with the same track list, as Discogs describes it.
-fn misprinted(id: u64) -> String {
+pub(super) fn misprinted(id: u64) -> String {
     let mut printed: Value = serde_json::from_str(&printed(1, id, 3)).unwrap();
     printed["title"] = json!("Distant Shore");
     printed.to_string()
@@ -336,7 +336,7 @@ async fn nothing_is_chosen_without_a_release_to_go_by() {
 
 /// Puts something else in the place of what was found about this, as if the
 /// reader of now had stored it.
-fn replace(rig: &Rig, of: Subject, body: &str) {
+pub(super) fn replace(rig: &Rig, of: Subject, body: &str) {
     let version = rig.read().documents[&of].version;
     let document = Document {
         of,
@@ -1081,7 +1081,7 @@ async fn album_waits_while_its_service_is_left_alone() {
 }
 
 /// Whether all that is left is to be asked later.
-fn is_complete_but_for_time(rig: &Rig) -> bool {
+pub(super) fn is_complete_but_for_time(rig: &Rig) -> bool {
     let left = rig
         .core
         .with_library(|_, library| left(&rig.core, library).unwrap().0);

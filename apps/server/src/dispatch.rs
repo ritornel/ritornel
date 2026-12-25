@@ -72,6 +72,7 @@ enum DeviceMethod {
     Resolve,
     Sync,
 }
+mod album_credits;
 mod export;
 mod external;
 mod handoff;
@@ -277,6 +278,9 @@ pub(crate) struct CoreServices {
     pub(crate) online: Option<crate::identifying::Online>,
     /// Who is asked who made the library's albums. None when `online` is.
     pub(crate) credits: Option<crate::crediting::CreditServices>,
+    /// What albums are identified by, and what tells whether a linked release is
+    /// the same one, also with lookups off.
+    pub(crate) policy: Option<Arc<ritornel_engine::identification::Policy>>,
     pub(crate) watch: Option<crate::watch::Watching>,
     pub(crate) backups: Option<crate::backup::Backups>,
     #[cfg(feature = "transcode")]
@@ -2419,6 +2423,11 @@ impl Core {
             MethodId::AlbumsGet => {
                 self.run_stored::<methods::AlbumsGet>(external, params, |stores, params| {
                     self.album_get(stores, &params)
+                })
+            }
+            MethodId::AlbumsCredits => {
+                self.run_stored::<methods::AlbumsCredits>(external, params, |stores, params| {
+                    self.album_credits(stores, &params)
                 })
             }
             MethodId::ArtistsGet => {
