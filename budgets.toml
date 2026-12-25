@@ -129,10 +129,10 @@
 # of the decisions in the catalogue (65), and one line each in the engine and for
 # the pace of Discogs.
 # Identifying an album that is there twice, and three smaller mismatches, add
-# 105: taking the copies of a track as one in the catalogue (39), telling copies
+# 107: taking the copies of a track as one in the catalogue (42), telling copies
 # and the numbers of each file, names of symbols alone and a renamed sheet of an
-# enhanced CD in the domain (47), and the own names of artists in the engine (19).
-max_shipped_loc = 241382
+# enhanced CD in the domain (47), and the own names of artists in the engine (18).
+max_shipped_loc = 241384
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -332,8 +332,8 @@ shipped = true
 # What is stored of who made an album adds 350.
 # Reading what an album's credits are made from adds 194.
 # Counting the releases by what is decided about them adds 65.
-# Identifying the copies of a track as one adds 39.
-max_loc = 16430
+# Identifying the copies of a track as one adds 42.
+max_loc = 16433
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

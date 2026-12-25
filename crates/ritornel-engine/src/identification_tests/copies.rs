@@ -151,6 +151,25 @@ fn retagged_copy_is_none() {
     }
 }
 
+/// The files share a track from when neither named a disc, and stay on it.
+#[test]
+fn copy_that_names_no_disc_is_on_the_first() {
+    let mut rig = Rig::new();
+    let mut put = |folder: &str, disc: &[(&str, &str)]| {
+        let named = [("TIT2", "Low Sun"), ("TALB", "Tin Weather"), ("TRCK", "1")];
+        let tags = [&named[..], &[SAME_ID], disc].concat();
+        write(&mut rig, &format!("{folder}/a.aiff"), &aiff(75, 1, &tags));
+        rig.scan();
+        let tracks = "SELECT count(DISTINCT track_id) FROM placement";
+        assert_eq!(rig.one(tracks), "1");
+        only(&rig).album.files.len()
+    };
+    assert_eq!(put(RIP, &[]), 1);
+    assert_eq!(put(DOWNLOAD, &[]), 1);
+    assert_eq!(put(DOWNLOAD, &[("TPOS", "1/1")]), 1);
+    assert_eq!(put(DOWNLOAD, &[("TPOS", "2")]), 2);
+}
+
 /// Each disc has a first track, and two copies of it.
 #[tokio::test]
 async fn copies_of_a_set_are_told_apart_by_disc() {

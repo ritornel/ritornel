@@ -237,17 +237,20 @@ struct Track {
 ///
 /// Files that sound alike may be on one track of the library and still be two
 /// tracks of the album. So copies must have the same `numbers` now, whatever
-/// the library shows for the track, and a track number among them.
+/// the library shows for the track, and a track number among them. A file that
+/// names no disc is on the first.
 fn copies(tracks: Vec<Track>, facts: &HashMap<i64, Facts>, numbers: &Numbers) -> Vec<Copies> {
     let agree = tracks.iter().all(|track| {
+        if track.files.len() == 1 {
+            return true;
+        }
         let on = track.files.iter().map(|id| {
-            let of = numbers.get(&SourceItemKey::from_raw(*id));
-            of.copied().unwrap_or_default()
+            let (disc, track) = *numbers.get(&SourceItemKey::from_raw(*id))?;
+            Some((disc.unwrap_or(1), track?))
         });
         let places: HashSet<_> = on.collect();
-        let one_place = places.len() == 1 && places.iter().all(|(_, track)| track.is_some());
         let said = track.files.iter().map(|id| file(*id, facts));
-        track.files.len() == 1 || one_place && are_copies(&said.collect::<Vec<_>>())
+        places.len() == 1 && !places.contains(&None) && are_copies(&said.collect::<Vec<_>>())
     });
     let files = tracks.into_iter().map(|track| track.files);
     if agree {

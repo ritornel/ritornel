@@ -20,7 +20,7 @@ library ──► Releases::evidence ──► identify (engine), step by step:
 
 ### Copies of a track
 
-A release can have several files on one track of the library, as when an album is there as a rip and as a download. They are taken for one file when they agree: the same disc and track number, the same title and the same artist, as those are compared, and lengths within 100 ms of each other (`are_copies`). The numbers are each file's own (`file_numbers`): what its tags say now, with their corrections, or the disc that its album's title or its folder implies. The number that the library shows for the track is not enough, because a file that is tagged as another disc or track and scanned again may stay on the track it was on. That file has the title, artist and length of the first copy in the library and the release IDs of all of them. The names and artists of the album are counted over every copy. A disc is known when a layout places a copy of each of its tracks, and the logs beside two copies are of one disc.
+A release can have several files on one track of the library, as when an album is there as a rip and as a download. They are taken for one file when they agree: the same disc and track number, the same title and the same artist, as those are compared, and lengths within 100 ms of each other (`are_copies`). The numbers are each file's own (`file_numbers`): what its tags say now, with their corrections, or the disc that its album's title or its folder implies. A file without a disc number counts as on disc 1. The number that the library shows for the track is not enough, because a file that is tagged as another disc or track and scanned again may stay on the track it was on. That file has the title, artist and length of the first copy in the library and the release IDs of all of them. The names and artists of the album are counted over every copy. A disc is known when a layout places a copy of each of its tracks, and the logs beside two copies are of one disc.
 
 **It is all or nothing.** When the copies of any one track differ, or have no track number, every file of the release counts alone. Nothing then says which copy the album has, so none is picked, and the release fits only an album with as many tracks as files.
 
@@ -330,6 +330,7 @@ pace_ms = 0
 - One file that holds a whole disc is not split into tracks by the scan, so its release has too few files.
 - Files without an album tag are on no release of the library, so nothing is looked up for them.
 - An album with two copies of a track that differ in disc or track number, title, artist or length, or that have no track number, has more files than tracks.
+- A copy without a disc number and one that says disc 1 are taken as one only where the library has them on one track. It puts new files that differ so on two tracks, and the album then has more files than tracks.
 - Two lossless copies of a track in one folder leave its rip log without a file for each track, so the disc is not known. Copies in folders of their own do not.
 - Two copies whose logs divide the tracks into discs in different ways leave their album without known discs.
 - An artist whose name has no letter or digit is like no other, not even itself.
