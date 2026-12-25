@@ -43,6 +43,7 @@ mod player;
 mod problem;
 mod record;
 mod remember;
+mod sandbox;
 #[cfg(feature = "dev-tools")]
 mod script;
 mod search;
@@ -84,6 +85,8 @@ struct Args {
     seed: u64,
     label: String,
     script: Option<String>,
+    /// What the sandbox the app runs on is called (`sandbox.rs`).
+    sandbox: Option<String>,
 }
 
 fn args() -> Result<Args, String> {
@@ -100,6 +103,7 @@ fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
         seed: 7,
         label: String::new(),
         script: None,
+        sandbox: None,
     };
     let mut list = list.into_iter();
     while let Some(arg) = list.next() {
@@ -122,8 +126,15 @@ fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--script" => {
                 return Err("--script requires building with `--features dev-tools`".to_owned());
             }
+            #[cfg(feature = "dev-tools")]
+            "--sandbox" => args.sandbox = Some(value()?),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    // `scripts/check-shipped-server.py` looks for these words in a shipped app.
+    #[cfg(feature = "dev-tools")]
+    if args.sandbox.is_some() && args.data_dir.is_none() {
+        return Err("--sandbox needs --data-dir, so it never opens your own library".to_owned());
     }
     Ok(args)
 }
@@ -201,6 +212,9 @@ fn main() {
         cx.set_global(menu::AppPlayer(state.player.clone()));
         // How the app looks, as remembered, for every window to follow.
         cx.set_global(remember::Looks::remembered());
+        if let Some(label) = &args.sandbox {
+            cx.set_global(sandbox::Sandbox::new(label));
+        }
         let scripted = args.script.is_some();
         settings::install(link.clone(), scripted, cx);
         let stop = link.read(cx).stop_started();
@@ -564,7 +578,7 @@ fn open_main(
         // entry and icon on Linux (Wayland's app ID, X11's class).
         app_id: Some("dev.ritornel.desktop".into()),
         titlebar: Some(TitlebarOptions {
-            title: Some("Ritornel".into()),
+            title: Some(sandbox::title("Ritornel", cx)),
             appears_transparent: true,
             traffic_light_position: Some(point(px(20.), px(19.))),
         }),
@@ -628,6 +642,17 @@ mod arg_tests {
                 "default build should reject --script with a dev-tools hint"
             );
         }
+    }
+
+    #[test]
+    fn sandbox_needs_a_data_dir_and_dev_tools() {
+        let parsed = |list: &[&str]| parse_args(list.iter().map(|&arg| arg.to_owned()));
+        assert!(parsed(&["--sandbox", "tones"]).is_err());
+        let whole = parsed(&["--sandbox", "tones", "--data-dir", "/invented"]);
+        assert_eq!(
+            whole.ok().and_then(|args| args.sandbox).as_deref(),
+            cfg!(feature = "dev-tools").then_some("tones")
+        );
     }
 }
 

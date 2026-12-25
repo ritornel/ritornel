@@ -207,7 +207,7 @@ fn open_window(model: Entity<Model>, quiet: bool, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
         titlebar: Some(TitlebarOptions {
-            title: Some(section.title().into()),
+            title: Some(crate::sandbox::title(section.title(), cx)),
             appears_transparent: true,
             traffic_light_position: None,
         }),
@@ -440,7 +440,7 @@ impl Render for Settings {
         let title = self.section.title();
         if self.title != title {
             // Named after the section shown, for the Window menu.
-            window.set_window_title(title);
+            window.set_window_title(&crate::sandbox::title(title, cx));
             self.title = title;
         }
         let (measured, fitted, quiet) = (
@@ -523,6 +523,7 @@ impl Render for Settings {
                     .child(section)
                     .child(measure),
             )
+            .children(crate::sandbox::line(cx))
             .children(crate::drawn::layer(window, cx))
     }
 }

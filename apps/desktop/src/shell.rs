@@ -551,6 +551,7 @@ impl Render for MainWindow {
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
+            .children(crate::sandbox::line(cx))
     }
 }
 
@@ -3021,6 +3022,7 @@ impl Render for Shell {
                         self.shown().bannered(),
                         server,
                         unconnected,
+                        cx.has_global::<crate::sandbox::Sandbox>(),
                         self.search.clone().into_any_element(),
                         frame::DevicesTab {
                             offered: devices_offered,

@@ -250,6 +250,8 @@ pub(crate) fn title_bar(
     // What is said while there is none, and its status: working while the
     // server is looked for or prepares, failed when there is none to reach.
     unconnected: (String, Status),
+    // Whether the app runs on a sandbox, which the connection then shows.
+    sandboxed: bool,
     search: gpui::AnyElement,
     devices: DevicesTab,
     on_back: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
@@ -390,7 +392,7 @@ pub(crate) fn title_bar(
                 .text_size(px(12.5))
                 .text_color(theme::dim())
                 .whitespace_nowrap()
-                .child(connection(server, unconnected, window)),
+                .child(connection(server, unconnected, sandboxed, window)),
         )
         .child(search)
         .when(platform::CHROME.app_buttons, |bar| {
@@ -412,12 +414,21 @@ fn connection_mark(away: Option<bool>, unconnected: Status) -> Mark {
 fn connection(
     server: Option<Server>,
     unconnected: (String, Status),
+    sandboxed: bool,
     window: &Window,
 ) -> impl IntoElement {
     let (unconnected, status) = unconnected;
     if server.is_none() && unconnected.is_empty() {
         return div().into_any_element();
     }
+    let shown = |mark, words| {
+        let shown = said(mark, words).text_color(theme::dim());
+        if sandboxed {
+            crate::sandbox::ground(shown)
+        } else {
+            shown
+        }
+    };
     let mark = connection_mark(server.as_ref().map(|server| server.away), status);
     let Some(Server {
         name,
@@ -427,17 +438,14 @@ fn connection(
         ..
     }) = server
     else {
-        return said(mark, unconnected)
-            .text_color(theme::dim())
-            .into_any_element();
+        return shown(mark, unconnected.into()).into_any_element();
     };
     let anchor = bounds.get().map(|bounds| OverlayAnchor::Bounds {
         bounds,
         placement: AnchorPlacement::BelowEnd,
         gap: 6.,
     });
-    said(mark, name)
-        .text_color(theme::dim())
+    shown(mark, name)
         .id("connection")
         .relative()
         .on_hover(move |over, window, cx| on_hover(*over, window, cx))
@@ -599,6 +607,7 @@ mod tests {
                 false,
                 None,
                 ("Connecting…".to_owned(), Status::Working),
+                false,
                 div().into_any_element(),
                 DevicesTab {
                     offered: self.offered,
