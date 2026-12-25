@@ -1186,6 +1186,31 @@ fn refusal(rig: &Rig, method: &str, album: &Value) -> Option<ritornel_contract::
     response.outcome.err().map(|refused| refused.data.code)
 }
 
+/// Naming the same release again looks it up and chooses nothing. What it says
+/// by now is kept, and clients are told.
+#[tokio::test]
+async fn choice_that_is_refused_tells_of_the_release_it_looked_up() {
+    let mut rig = Rig::new(1, With::NoToken);
+    credited(&rig, 1);
+    rig.start();
+    rig.settled(1).await;
+    look_up(&rig, 0x9a, &release_id(1)).await;
+    rig.settled(1).await;
+    let id = only_release(&rig);
+    assert_eq!(names(&credits(&rig, &id)), ["Ada Quill"]);
+    rig.pass_time(HOUR).await;
+    subscribe(&rig);
+    told(&rig);
+    rig.musicbrainz.release(&release_id(1), &described(1, &[]));
+    let refused = try_look_up(&rig, 0x9b, &release_id(1)).await.unwrap_err();
+    let reason = refused.reason();
+    assert_eq!(reason, Some(ritornel_contract::ErrorReason::AlreadyChosen));
+    rig.pass_time(TELL_EVERY).await;
+    until("told", || told(&rig)).await;
+    assert_eq!(names(&credits(&rig, &id)), [""; 0]);
+    rig.stop().await;
+}
+
 /// An album is found by all that `albums.get` finds it by, and no more.
 #[tokio::test]
 async fn album_is_found_as_its_page_is() {

@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use ritornel_contract::{CommandId, Frame, Request, RequestId};
+use ritornel_contract::{CommandId, Frame, Request, RequestId, RpcError};
 use ritornel_discogs::fake::FakeDiscogs;
 use ritornel_discogs::{Discogs, Token};
 use ritornel_engine::{Id, JobState, ScanSettings, SystemClock};
@@ -452,6 +452,10 @@ async fn every_release_is_asked_for_before_any_edition() {
 
 /// Has the only album matched to this release of MusicBrainz, as a listener does.
 async fn look_up(rig: &Rig, command: u8, to: &str) {
+    try_look_up(rig, command, to).await.unwrap();
+}
+
+async fn try_look_up(rig: &Rig, command: u8, to: &str) -> Result<Value, RpcError> {
     let row = rig.call("identification.list", json!({}))["identifications"][0].clone();
     let params = json!({
         "commandId": CommandId::from(Id::from_bytes([command; 16])),
@@ -468,7 +472,7 @@ async fn look_up(rig: &Rig, command: u8, to: &str) {
     let Frame::Response(response) = answer else {
         panic!("a request gets a response");
     };
-    response.outcome.unwrap();
+    response.outcome
 }
 
 /// What a listener named was looked up, and is not asked for again.
