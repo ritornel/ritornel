@@ -2,7 +2,9 @@
 //! here, which nothing else uses. The types that a source is read into may
 //! change with any release, and what is stored may not. What nothing reads is
 //! left out: the recording of a track, how a credit spells a qualifier, and any
-//! identifier of somebody after the first. See "What is stored" in
+//! identifier of somebody after the first. The details of a release are kept
+//! ahead of what is to read them, as each release would have to be asked for
+//! again otherwise. See "What is stored" in
 //! docs/internals/album-credits.md.
 
 use std::time::Duration;
@@ -47,6 +49,34 @@ struct Release {
     tracks: Vec<Track>,
     credits: Vec<Credit>,
     links: Vec<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    barcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<Label>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    styles: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Picture {
+    address: String,
+    width: u32,
+    height: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    primary: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Label {
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    catalogue_number: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -240,8 +270,49 @@ impl From<Credit> for source::Credit {
     }
 }
 
+impl From<&source::Picture> for Picture {
+    fn from(of: &source::Picture) -> Self {
+        Self {
+            address: of.address.clone(),
+            width: of.width,
+            height: of.height,
+            primary: of.is_primary,
+        }
+    }
+}
+
+impl From<Picture> for source::Picture {
+    fn from(of: Picture) -> Self {
+        Self {
+            address: of.address,
+            width: of.width,
+            height: of.height,
+            is_primary: of.primary,
+        }
+    }
+}
+
+impl From<&source::Label> for Label {
+    fn from(of: &source::Label) -> Self {
+        Self {
+            name: of.name.clone(),
+            catalogue_number: of.catalogue_number.clone(),
+        }
+    }
+}
+
+impl From<Label> for source::Label {
+    fn from(of: Label) -> Self {
+        Self {
+            name: of.name,
+            catalogue_number: of.catalogue_number,
+        }
+    }
+}
+
 impl From<&ReleaseCredits> for Release {
     fn from(of: &ReleaseCredits) -> Self {
+        let details = &of.details;
         Self {
             edition: (&of.edition).into(),
             album: of.album.as_ref().map(Into::into),
@@ -256,6 +327,12 @@ impl From<&ReleaseCredits> for Release {
             tracks: of.tracks.iter().map(Into::into).collect(),
             credits: of.credits.iter().map(Into::into).collect(),
             links: of.links.iter().map(Into::into).collect(),
+            barcode: details.barcode.clone(),
+            media: details.media.clone(),
+            pictures: details.pictures.iter().map(Into::into).collect(),
+            labels: details.labels.iter().map(Into::into).collect(),
+            genres: details.genres.clone(),
+            styles: details.styles.clone(),
         }
     }
 }
@@ -274,6 +351,14 @@ impl From<Release> for ReleaseCredits {
             tracks: of.tracks.into_iter().map(Into::into).collect(),
             credits: of.credits.into_iter().map(Into::into).collect(),
             links: of.links.into_iter().map(Into::into).collect(),
+            details: source::Details {
+                barcode: of.barcode,
+                media: of.media,
+                pictures: of.pictures.into_iter().map(Into::into).collect(),
+                labels: of.labels.into_iter().map(Into::into).collect(),
+                genres: of.genres,
+                styles: of.styles,
+            },
         }
     }
 }
@@ -281,7 +366,7 @@ impl From<Release> for ReleaseCredits {
 #[cfg(test)]
 mod tests {
     use ritornel_source::{
-        Contributor, ExternalId, Pressing, Qualifier, Role, Scope, Track, TrackKind,
+        Contributor, Details, ExternalId, Pressing, Qualifier, Role, Scope, Track, TrackKind,
     };
 
     use super::*;
@@ -315,6 +400,16 @@ mod tests {
             credited_as: None,
             value: Some("solo".to_owned()),
         };
+        let picture = |name: &str, is_primary| source::Picture {
+            address: format!("https://img.example/{name}"),
+            width: 600,
+            height: 590,
+            is_primary,
+        };
+        let label = |name: &str, number: &str| source::Label {
+            name: name.to_owned(),
+            catalogue_number: number.to_owned(),
+        };
         ReleaseCredits {
             edition: id("release", "1"),
             album: Some(id("master", "2")),
@@ -346,7 +441,14 @@ mod tests {
                 ),
             ],
             links: vec![id("master", "2")],
-            details: ritornel_source::Details::default(),
+            details: Details {
+                barcode: Some("0600000000017".to_owned()),
+                media: vec![Some("CD".to_owned()), None],
+                pictures: vec![picture("front", true), picture("back", false)],
+                labels: vec![label("Fern Depot", "FD 12"), label("Low Tide", "")],
+                genres: vec!["Rock".to_owned()],
+                styles: vec!["Indie Rock".to_owned()],
+            },
         }
     }
 
@@ -369,7 +471,13 @@ mod tests {
         r#""qualifiers":[{"name":"Lead","value":"solo"}],"tracks":[1,2]},"#,
         r#"{"person":{"name":"Trad.","placeholder":true},"class":"player","#,
         r#""role":"Bells"},{"person":{"name":"Tom Reed"},"class":"player","#,
-        r#""role":"Drums","tracks":[]}],"links":[{"scheme":"tin:master","value":"2"}]}}"#,
+        r#""role":"Drums","tracks":[]}],"links":[{"scheme":"tin:master","value":"2"}],"#,
+        r#""barcode":"0600000000017","media":["CD",null],"#,
+        r#""pictures":[{"address":"https://img.example/front","width":600,"height":590,"#,
+        r#""primary":true},"#,
+        r#"{"address":"https://img.example/back","width":600,"height":590}],"#,
+        r#""labels":[{"name":"Fern Depot","catalogue_number":"FD 12"},{"name":"Low Tide"}],"#,
+        r#""genres":["Rock"],"styles":["Indie Rock"]}}"#,
     );
 
     #[test]
@@ -377,6 +485,19 @@ mod tests {
         assert_eq!(FORMAT, 1);
         assert_eq!(write(&whole()).unwrap(), STORED);
         assert_eq!(read(STORED), Some(whole()));
+    }
+
+    /// One that was stored without the details has none.
+    #[test]
+    fn document_without_details_is_read() {
+        let details = STORED.find(r#","barcode""#).unwrap();
+        let before = format!("{}}}}}", &STORED[..details]);
+        let without = ReleaseCredits {
+            details: Details::default(),
+            ..whole()
+        };
+        assert_eq!(read(&before), Some(without.clone()));
+        assert_eq!(write(&without).unwrap(), before);
     }
 
     /// What nothing reads is not stored.
@@ -403,6 +524,7 @@ mod tests {
             tracks: Vec::new(),
             credits: Vec::new(),
             links: Vec::new(),
+            details: Details::default(),
             ..whole()
         };
         let stored = write(&bare).unwrap();
