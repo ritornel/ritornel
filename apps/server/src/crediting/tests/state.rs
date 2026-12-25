@@ -222,6 +222,8 @@ async fn release_that_leads_elsewhere_has_its_editions_chosen_again() {
         rig.musicbrainz.release(&release_id(1), &release);
         let asked = (rig.asked().len(), rig.asked_discogs().len());
         look_up(&rig, 0x91, &release_id(1)).await;
+        rig.settled(1).await;
+        // All of it is there, so another run asks for none of it.
         rig.restart(With::Token).await;
         rig.settled(1).await;
         assert_eq!(rig.asked().len(), asked.0 + 1);
