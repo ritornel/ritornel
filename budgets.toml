@@ -103,7 +103,8 @@
 # Arranging an album's credits for its page adds 807: 794 in the domain, 11 in
 # the engine that hand the roles over, and one each for the words of Discogs
 # and MusicBrainz.
-max_shipped_loc = 235827
+# Which Discogs roles are no music, and the editors of books, add 29.
+max_shipped_loc = 235856
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -330,8 +331,9 @@ shipped = true
 # Keeping a release's pictures, labels, genres and styles adds 60.
 # An artist's own name and the artists that stand for nobody in particular
 # add 10. How long Discogs is left alone adds 6. Which identifiers it takes adds 3.
-# How it words its roles is a file, and adds 1.
-max_loc = 864
+# How it words its roles is a file, and adds 1. Which roles are no music, and
+# the editors of books, add 29.
+max_loc = 893
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0

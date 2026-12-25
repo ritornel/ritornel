@@ -19,7 +19,7 @@ use crate::{ARTIST, MASTER, RELEASE, roles};
 
 /// The version of both readers here. It goes up when either would read the
 /// same reply differently.
-pub(crate) const READER_VERSION: u32 = 4;
+pub(crate) const READER_VERSION: u32 = 5;
 
 /// The artists that stand for nobody in particular.
 const PLACEHOLDERS: [u64; 4] = [

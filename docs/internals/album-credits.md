@@ -20,6 +20,8 @@ Editions spell titles differently, so titles are compared in a plain form (`norm
 
 An edition is *compatible* when every title of both lists is paired.
 
+These are the rules that [ritornel/atlas](https://github.com/ritornel/atlas) publishes for its credits, and a test runs that repository's cases of them (`fixtures/credits/`).
+
 ### People
 
 A person is known by a `Key`: their identifier, or the plain form of their own name when the source gives none. A name without a letter or digit as it is written, such as `_` or `&`, names nobody: it joins no keys, and a credit with such a name and no identifier is left out. Two people with one name stay two. `Identities` settles which keys are one person before anything is counted, so the rule treats them as it treats one identifier. It joins keys in two cases:

@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use ritornel_source::{Qualifier, Role, class};
+use unicode_normalization::char::is_combining_mark;
 
 /// What a role is about, before its class is settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,10 @@ const KINDS: [(Kind, &str); 9] = [
         "copyright|publish|attribution|sleeve notes|reissue|public relations|publicity|lighting\
          |camera|^model$|cgi|copyist|concept by|booklet editor|score editor|screenwriter\
          |handwriting|set design|^misc$|^other$|^band$|costume|director of photography\
-         |choreograph|luthier|instrument builder|script by|post.?production|adapted by",
+         |choreograph|luthier|instrument builder|script by|post.?production|adapted by\
+         |administrator|merchandis|^advisor$|abridged by|animation|cinematograph|collected by\
+         |commissioned by|^assemblage$|^equipment$|footage|gaffer|^grip$|librarian|scenograph\
+         |^tuner$|^vj$",
     ),
     (
         Kind::Player,
@@ -39,7 +43,8 @@ const KINDS: [(Kind, &str); 9] = [
     (
         Kind::Design,
         "artwork|art direction|art by|design|photo|layout|illustrat|cover|paint|graphic|logo\
-         |letter|typograph|drawing|sleeve|package|packaging|collage|image",
+         |letter|typograph|drawing|sleeve|package|packaging|collage|image|^art$|calligraph\
+         |lithograph|screen printing",
     ),
     (
         Kind::Other,
@@ -73,11 +78,15 @@ struct Patterns<T> {
     mixing: T,
     arranging: T,
     business: T,
+    /// What an editor's detail says of a book, and what of a recording.
+    book: T,
+    recorded: T,
 }
 
 const PATTERNS: Patterns<&str> = Patterns {
     pressing: "lacquer|\\bcut\\b|re-?master|reissue|transfer|restor|compil|liner notes\
-               |sleeve notes|booklet editor|research|pressing|direct metal|\\bplated\\b",
+               |sleeve notes|booklet editor|research|pressing|direct metal|\\bplated\\b\
+               |curated by|proofread",
     telling: "executive|photo|publicity",
     assisting: "assist|asst|coordinat",
     mastering: "master",
@@ -85,7 +94,10 @@ const PATTERNS: Patterns<&str> = Patterns {
     arranging: "arrang|orchestrat|conduct",
     business: "manage|booking|legal|a ?& ?r\\b|artists and repertoire|marketing|coordinat\
                |executive|product manager|publicity|public relations|promotion|representation\
-               |administrat|crew|technician|\\btech\\b",
+               |administrat|crew|technician|\\btech\\b|merchandis|^advisor$|commissioned by\
+               |^equipment$|librarian|^tuner$",
+    book: "\\bbook( editor| edited by)?$",
+    recorded: "audio|music|sound|digital|pro ?tools",
 };
 
 /// The table and the patterns, compiled.
@@ -107,6 +119,8 @@ impl Compiled {
                 mixing: Regex::new(PATTERNS.mixing)?,
                 arranging: Regex::new(PATTERNS.arranging)?,
                 business: Regex::new(PATTERNS.business)?,
+                book: Regex::new(PATTERNS.book)?,
+                recorded: Regex::new(PATTERNS.recorded)?,
             },
         })
     }
@@ -119,9 +133,10 @@ impl Compiled {
     /// The class of a role, given what its brackets say.
     fn class_of(&self, role: &str, detail: &str) -> &'static str {
         let of = &self.patterns;
-        let (role, detail) = (role.to_ascii_lowercase(), detail.to_ascii_lowercase());
+        let (role, detail) = (matchable(role), matchable(detail));
         let both = format!("{role} {detail}");
         let kind = self.kind_of(&role);
+        let edits_book = of.book.is_match(&detail) && !of.recorded.is_match(&detail);
         // An instrument's, a writer's or a designer's detail is not about
         // the pressing.
         let telling_of_pressing = match kind {
@@ -142,6 +157,9 @@ impl Compiled {
             Kind::Producer => class::PRODUCER,
             Kind::Engineer if of.mastering.is_match(&both) => class::MASTERING,
             Kind::Engineer if of.mixing.is_match(&both) => class::MIXING,
+            Kind::Engineer if edits_book && matches!(&*role, "editor" | "edited by") => {
+                class::PRESSING
+            }
             Kind::Engineer => class::RECORDING,
             Kind::Other if of.arranging.is_match(&role) => class::PLAYER,
             Kind::Other if of.business.is_match(&role) => class::BUSINESS,
@@ -151,6 +169,26 @@ impl Compiled {
             Kind::Player => class::PLAYER,
         }
     }
+}
+
+/// Text as the patterns take it: in lower case, by ASCII alone, and with a `_`
+/// for any other character that is part of a word. To `regex-lite` a word is
+/// ASCII, and `\b` would find a "book" in "ébook".
+fn matchable(text: &str) -> String {
+    let characters = text.chars().map(|c| match c {
+        c if c.is_ascii() => c.to_ascii_lowercase(),
+        c if in_word(c) => '_',
+        c => c,
+    });
+    characters.collect()
+}
+
+/// Whether a character that is not ASCII is part of a word: a letter or a
+/// number of any script. Rust also counts some marks on letters, and letters
+/// in a circle or a square.
+fn in_word(c: char) -> bool {
+    let enclosed = matches!(c, 'Ⓐ'..='ⓩ' | '🄰'..='🅉' | '🅐'..='🅩' | '🅰'..='🆉');
+    c.is_alphanumeric() && !is_combining_mark(c) && !enclosed
 }
 
 /// `None` only if a pattern above is not one, which the tests would show.
@@ -290,6 +328,60 @@ mod tests {
             ("Primary Artist", "other"),
         ] {
             assert_eq!(class(role), expected, "{role}");
+        }
+    }
+
+    /// A copy of `conformance/roles.json` in ritornel/atlas at
+    /// 2cb9427ded8677ab6a0c78b641161a9d038784d3, whose `docs/HUB-SPEC.md` has
+    /// the same rules in section 13.5: role texts, each with the letter of its
+    /// class, or null for none.
+    #[test]
+    fn classes_are_those_of_the_published_rules() {
+        let cases = include_str!("../../../fixtures/discogs/roles.json");
+        let cases: Vec<(String, Option<char>)> = serde_json::from_str(cases).unwrap();
+        assert_eq!(cases.len(), 78);
+        for (text, letter) in cases {
+            let expected = match letter {
+                Some('p') => class::PRODUCER,
+                Some('w') => class::WRITER,
+                Some('l') => class::PLAYER,
+                Some('r') => class::RECORDING,
+                Some('m') => class::MIXING,
+                Some('M') => class::MASTERING,
+                Some('a') => class::ARTWORK,
+                Some('x') => class::PRESSING,
+                Some('b') => class::BUSINESS,
+                None => class::OTHER,
+                Some(letter) => panic!("{text}: {letter}"),
+            };
+            assert_eq!(self::class(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn letter_of_any_script_is_part_of_a_word() {
+        for (text, expected) in [
+            // No book, but the end of another word.
+            ("Editor [ébook]", "recording"),
+            ("Edited By [本Book]", "recording"),
+            ("Editor [²book]", "recording"),
+            ("Écutter", "player"),
+            ("Écut", "player"),
+            ("Éplated", "player"),
+            ("Érecorder", "recording"),
+            ("Techéno", "player"),
+            ("Engineer [Émix]", "recording"),
+            ("Film A&Ré", "other"),
+            ("Film Étech", "other"),
+            // A sign, a mark on a letter and a letter in a circle are none.
+            ("Editor [–Book]", "pressing"),
+            ("Editor [e\u{301}book]", "pressing"),
+            ("Editor [की Book]", "pressing"),
+            ("Editor [कीBook]", "pressing"),
+            ("Editor [ⒶBook]", "pressing"),
+            ("Editor [🅰Book]", "pressing"),
+        ] {
+            assert_eq!(class(text), expected, "{text}");
         }
     }
 
