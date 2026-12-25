@@ -37,10 +37,11 @@ pub enum NoToken {
 
 impl Token {
     /// Finds the token: in the environment when it is set there, otherwise
-    /// in [`TOKEN_FILE`] in `data_dir`. A blank one is none.
+    /// in [`TOKEN_FILE`] in `data_dir`. A blank one is none, and a byte-order
+    /// mark that an editor left before it is no part of it.
     pub fn find(env: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self, NoToken> {
         let from = |text: String| {
-            let token = text.trim();
+            let token = text.trim_start_matches('\u{feff}').trim();
             (!token.is_empty()).then(|| Self(token.to_owned()))
         };
         if let Some(token) = env(TOKEN_VARIABLE).and_then(from) {
@@ -123,6 +124,17 @@ mod tests {
         assert_eq!(found(Some(" ENV_SENTINEL ")), "Discogs token=ENV_SENTINEL");
         assert_eq!(found(None), "Discogs token=FILE_SENTINEL");
         assert_eq!(found(Some("  ")), "Discogs token=FILE_SENTINEL");
+    }
+
+    #[test]
+    fn byte_order_mark_is_no_part_of_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        write_token(dir.path(), "\u{feff}FILE_SENTINEL\r\n");
+        let found = Token::find(|_| None, dir.path()).unwrap();
+        assert_eq!(found.authorization(), "Discogs token=FILE_SENTINEL");
+        write_token(dir.path(), "\u{feff}\r\n");
+        let blank = Token::find(|_| None, dir.path()).unwrap_err();
+        assert_eq!(blank, NoToken::Missing);
     }
 
     #[test]
