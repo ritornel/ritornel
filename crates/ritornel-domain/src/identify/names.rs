@@ -129,11 +129,12 @@ pub(super) fn tidy(album: &str) -> String {
         name = notes.disc.replace_all(&name, " ").into_owned();
     }
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    match name.trim_matches([' ', '-', '_', '.']) {
-        // All that the name is, as in `...`.
-        "" => name,
-        trimmed => trimmed.to_owned(),
+    // Symbols are all that such a name is, as in `...!`.
+    if is_symbols(&key(&name)) {
+        return name;
     }
+    // At its start they may be a name too, as in `... (Deluxe)`.
+    name.trim_end_matches([' ', '-', '_', '.']).to_owned()
 }
 
 /// A name without a note in brackets at its end, unless that is all of it.
@@ -242,7 +243,12 @@ mod tests {
             ("Tin  Weather - CD1", "Tin Weather"),
             ("Tin Weather, Disk Two", "Tin Weather"),
             ("Tin Weather Discography", "Tin Weather Discography"),
+            ("Tin Weather (Deluxe) - CD1", "Tin Weather (Deluxe)"),
             ("... [FLAC]", "..."),
+            ("...!", "...!"),
+            ("!...", "!..."),
+            ("... (Deluxe)", "... (Deluxe)"),
+            ("... (Deluxe) - [FLAC]", "... (Deluxe)"),
             ("[FLAC]", ""),
         ] {
             assert_eq!(tidy(name), expected, "{name}");
@@ -255,6 +261,7 @@ mod tests {
             ("Tin Weather (Deluxe) ", "Tin Weather"),
             ("Tin Weather (Deluxe) [Remaster]", "Tin Weather (Deluxe)"),
             ("Tin (Weather) Vane", "Tin (Weather) Vane"),
+            ("... (Deluxe)", "..."),
             ("(Untitled)", "(Untitled)"),
             ("Tin Weather)", "Tin Weather)"),
         ] {

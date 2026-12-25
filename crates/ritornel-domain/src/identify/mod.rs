@@ -666,9 +666,9 @@ fn title_key(title: &str) -> String {
 /// Whether two titles, by [`title_key`], are the same.
 fn same_title(a: &str, b: &str, limits: &Thresholds) -> bool {
     let shorter = a.chars().count().min(b.chars().count());
-    let part =
-        shorter > limits.contained_title_over && !is_symbols(a) && (a.contains(b) || b.contains(a));
-    part || likeness_of(a, b) >= limits.title
+    let part = shorter > limits.contained_title_over && (a.contains(b) || b.contains(a));
+    let worded = !is_symbols(a) && !is_symbols(b);
+    worded && part || likeness_of(a, b) >= limits.title
 }
 
 /// The best likeness of any of `ours` to any of `theirs`.

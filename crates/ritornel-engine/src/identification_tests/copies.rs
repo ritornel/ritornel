@@ -123,6 +123,77 @@ fn log_of_each_copy_is_of_the_one_disc() {
     assert_eq!(put(30), [both]);
 }
 
+/// The library keeps both files on the track they shared, and shows one number
+/// for it. The disc is that of the tag, or of the album's title.
+#[test]
+fn retagged_copy_is_none() {
+    const ALBUM: &str = "Tin Weather";
+    for moved in [
+        (ALBUM, "2", "1"),
+        (ALBUM, "1", "2"),
+        ("Tin Weather (Disc 2)", "1", "1"),
+    ] {
+        let mut rig = Rig::new();
+        let mut put = |folder: &str, (album, disc, track)| {
+            let named = [("TIT2", "Low Sun"), ("TALB", album), SAME_ID];
+            let tags = [&named[..], &[("TPOS", disc), ("TRCK", track)]].concat();
+            write(&mut rig, &format!("{folder}/a.aiff"), &aiff(75, 1, &tags));
+            rig.scan();
+            let tracks = "SELECT count(DISTINCT track_id) FROM placement";
+            assert_eq!(rig.one(tracks), "1");
+            only(&rig).album.files.len()
+        };
+        assert_eq!(put(RIP, (ALBUM, "1", "1")), 1);
+        assert_eq!(put(DOWNLOAD, (ALBUM, "1", "1")), 1);
+        assert_eq!(put(DOWNLOAD, moved), 2, "{moved:?}");
+        // The other follows, so they are copies again.
+        assert_eq!(put(RIP, moved), 1, "{moved:?}");
+    }
+}
+
+/// Each disc has a first track, and two copies of it.
+#[tokio::test]
+async fn copies_of_a_set_are_told_apart_by_disc() {
+    let mut rig = Rig::new();
+    for folder in [RIP, DOWNLOAD] {
+        for (disc, songs, seed) in [("1", FIRST, 10), ("2", SECOND, 20)] {
+            let folder = format!("{folder}/CD{disc}");
+            let tags = [("TALB", "Tin Weather"), ("TPOS", disc), SAME_ID];
+            files(&mut rig, &folder, &songs, seed, &tags);
+            let path = format!("{folder}/rip.log");
+            write(&mut rig, &path, log(&songs, 0).as_bytes());
+        }
+    }
+    rig.scan();
+    assert_eq!(rig.one("SELECT count(*) FROM placement"), "12");
+    let evidence = only(&rig);
+    assert_eq!(evidence.album, only(&set()).album);
+    assert_eq!(evidence.discs, [disc(&FIRST, 0), disc(&SECOND, 3)]);
+    let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    let mut on_second = both.clone();
+    for medium in &mut on_second.media {
+        medium.is_disc = !medium.is_disc;
+    }
+    let mut fake = known(&[both]);
+    fake.discs.insert(disc_id(&SECOND), vec![on_second]);
+    assert_eq!(attached(found(&evidence, &fake).await).2, "1");
+}
+
+/// A track has a file while any copy of it is there.
+#[test]
+fn missing_copy_leaves_the_track_to_the_other() {
+    let mut rig = with_copy(&FIRST, 40);
+    std::fs::remove_file(rig.root().join(RIP).join("01 Paper Tides.aiff")).unwrap();
+    rig.scan();
+    let evidence = only(&rig);
+    assert_eq!(evidence.album, only(&rip()).album);
+    // The log is beside a rip that is no longer whole.
+    assert_eq!(evidence.discs, []);
+    std::fs::remove_file(rig.root().join(DOWNLOAD).join("01 Paper Tides.aiff")).unwrap();
+    rig.scan();
+    assert_eq!(super::evidence(&rig), BTreeMap::new());
+}
+
 /// Without a number, two tracks that sound alike are told from two copies of
 /// one by nothing.
 #[test]

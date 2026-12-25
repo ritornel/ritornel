@@ -50,6 +50,7 @@ mod tests;
 pub mod values;
 
 pub use catalog::{CATALOG_VERSION, resolve};
+pub use discs::file_numbers;
 pub use extract::{Claim, EXTRACTOR_VERSION, Facts, Scope, Source, extract};
 pub use key::{
     ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EndpointKey, EntityKey, ImageKey, Key,

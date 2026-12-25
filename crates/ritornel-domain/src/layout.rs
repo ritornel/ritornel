@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::key::{SidecarRevisionKey, SourceItemKey};
 
@@ -835,6 +836,19 @@ fn fold(text: &str) -> String {
         .collect()
 }
 
+/// Whether a name ends in this title, by [`fold`], from the start of a word:
+/// `01 - One` ends in `One`, and `Stone` does not.
+fn ends_in(name: &str, title: &str) -> bool {
+    let title = fold(title);
+    let mut in_word = false;
+    !title.is_empty()
+        && name.char_indices().any(|(at, c)| {
+            let starts = c.is_alphanumeric() && !in_word;
+            in_word = c.is_alphanumeric() || is_combining_mark(c);
+            starts && name.get(at..).is_some_and(|rest| fold(rest) == title)
+        })
+}
+
 /// A file name without its folder and its last extension.
 fn stem(name: &str) -> &str {
     let name = name.rsplit('/').next().unwrap_or(name);
@@ -969,10 +983,10 @@ fn number_in_name(name: &str) -> Option<u64> {
 
 /// A CUE sheet whose files were renamed since it was written: its files
 /// taken in the order of the folder's track numbers. It counts only if a
-/// CDDB ID it prints agrees, or if every file's title ends the name the sheet
-/// gave it where no ID can be checked: with none printed, or on an enhanced CD
-/// (`extra`) with one that counts the data track. The names are not the
-/// files' here, so that count alone would not say whose sheet it is.
+/// CDDB ID it prints agrees, or if every file's title [ends](ends_in) the name
+/// the sheet gave it where no ID can be checked: with none printed, or on an
+/// enhanced CD (`extra`) with one that counts the data track. The names are not
+/// the files' here, so that count alone would not say whose sheet it is.
 fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String], extra: bool) -> Option<Toc> {
     let refs: Vec<String> = lines(text)
         .filter_map(|line| {
@@ -998,10 +1012,10 @@ fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String], extra: bool) ->
         .map(|(name, (_, file))| (name.as_str(), file.sectors))
         .collect();
     let toc = cue_toc(text, &renamed)?;
-    let titles_agree = refs.iter().zip(&by_number).all(|(name, (_, file))| {
-        let title = fold(file.title.as_deref().unwrap_or_default());
-        !title.is_empty() && fold(stem(name)).ends_with(&title)
-    });
+    let titles_agree = refs
+        .iter()
+        .zip(&by_number)
+        .all(|(name, (_, file))| ends_in(stem(name), file.title.as_deref().unwrap_or_default()));
     let printed = cddb.contains(&toc.cddb());
     let unchecked = cddb.is_empty() || (extra && counts_data_track(cddb, &toc));
     (printed || (unchecked && titles_agree)).then_some(toc)

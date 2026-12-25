@@ -443,6 +443,31 @@ fn a_cue_sheet_of_renamed_files_is_matched_by_track_number() {
     assert!(one("a", wrong, vec![("a", sidecar(1, "a.cue", &text))]).is_empty());
 }
 
+#[test]
+fn titles_end_names_from_the_start_of_a_word() {
+    for (name, title) in [
+        ("One.wav", "One"),
+        ("01 One.wav", "One"),
+        ("01 - One.wav", "one"),
+        ("01_One.wav", "One"),
+        ("Someone - 01 - What's One.wav", "What’s One"),
+        ("01.\u{c9}t\u{e9}.wav", "E\u{301}te\u{301}"),
+    ] {
+        assert!(ends_in(stem(name), title), "{name} / {title}");
+    }
+    for (name, title) in [
+        ("Stone.wav", "One"),
+        ("Train.wav", "Rain"),
+        ("Heart.wav", "Art"),
+        // An accent apart from its letter does not end the word.
+        ("Re\u{301}one.wav", "One"),
+        ("One.wav", ""),
+        ("One.wav", "!"),
+    ] {
+        assert!(!ends_in(stem(name), title), "{name} / {title}");
+    }
+}
+
 /// The CDDB ID of an enhanced CD covers its data track, so the titles say
 /// whose sheet it is, as they do where none is printed.
 #[test]

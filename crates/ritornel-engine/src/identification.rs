@@ -630,11 +630,14 @@ fn all_names(artists: &[Contributor], album_artists: &[Contributor]) -> Vec<Stri
     all
 }
 
-/// The artists, each credited by their own name.
+/// The artists, each credited by their own name. What a source calls nobody in
+/// particular is no name of an artist, so such a one stays as credited.
 fn by_own_name(artists: &[Contributor]) -> Vec<Contributor> {
     let mut artists = artists.to_vec();
     for artist in &mut artists {
-        if let Some(own) = artist.own_name.take() {
+        if let Some(own) = artist.own_name.take()
+            && !artist.placeholder
+        {
             artist.name = own;
         }
     }

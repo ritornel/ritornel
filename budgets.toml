@@ -128,11 +128,11 @@
 # that is sent in the server (520), its types (128), its command (135), the count
 # of the decisions in the catalogue (65), and one line each in the engine and for
 # the pace of Discogs.
-# Identifying an album that is there twice adds 79: taking the copies of a track
-# as one in the catalogue (35), telling copies, names of symbols alone and a
-# renamed sheet of an enhanced CD in the domain (27), and the own names of
-# artists in the engine (17).
-max_shipped_loc = 241356
+# Identifying an album that is there twice, and three smaller mismatches, add
+# 105: taking the copies of a track as one in the catalogue (39), telling copies
+# and the numbers of each file, names of symbols alone and a renamed sheet of an
+# enhanced CD in the domain (47), and the own names of artists in the engine (19).
+max_shipped_loc = 241382
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -320,9 +320,10 @@ shipped = true
 # What a page's entries are from, and comparing two hundred roles of one person
 # at most, add 38.
 # Comparing every name of somebody that two sources name adds 23.
-# Telling copies of a track, comparing names of symbols alone, and the sheet of
-# an enhanced CD whose files were renamed add 27.
-max_loc = 13588
+# Telling copies of a track, the disc and track number that each file has, names
+# of symbols alone, and the sheet of an enhanced CD whose files were renamed add
+# 47.
+max_loc = 13608
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -331,8 +332,8 @@ shipped = true
 # What is stored of who made an album adds 350.
 # Reading what an album's credits are made from adds 194.
 # Counting the releases by what is decided about them adds 65.
-# Identifying the copies of a track as one adds 35.
-max_loc = 16426
+# Identifying the copies of a track as one adds 39.
+max_loc = 16430
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

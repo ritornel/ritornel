@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use ritornel_domain::Facts;
 use ritornel_domain::identify::{Album, File, Identifier, are_copies};
 use ritornel_domain::layout::Toc;
+use ritornel_domain::{Facts, SourceItemKey, file_numbers};
 use ritornel_store::{cold, migrate, sqlite};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -72,6 +72,9 @@ pub struct Disc {
 /// The files that count as one: the copies of a track, or a file alone.
 type Copies = Vec<i64>;
 
+/// The disc and the track number of each file, by [`file_numbers`].
+type Numbers = HashMap<SourceItemKey, (Option<i64>, Option<i64>)>;
+
 /// The library's releases with what each is identified by, as one read of
 /// the library found them.
 #[derive(Debug)]
@@ -106,10 +109,9 @@ impl Releases {
         let mut tracks: BTreeMap<(Id, i64), bool> = BTreeMap::new();
         // Tracks without a number come last, in the order they were found:
         // scan by scan, and in one scan by the names of their files.
-        for (release, track, is_numbered, file, is_there) in rows(
+        for (release, track, file, is_there) in rows(
             connection,
             "SELECT r.public_uuid, ta.id AS track_id, si.id,
-                    ta.display_track_number IS NOT NULL AS is_numbered,
                     si.missing_since_ms IS NULL AS is_there
              FROM placement a
              JOIN source_item si ON si.id = a.source_item_id
@@ -123,9 +125,8 @@ impl Releases {
             |row| {
                 let release: [u8; 16] = row.get("public_uuid")?;
                 let (track, file): (i64, i64) = (row.get("track_id")?, row.get("id")?);
-                let is_numbered: bool = row.get("is_numbered")?;
                 let is_there: bool = row.get("is_there")?;
-                Ok((Id::from_bytes(release), track, is_numbered, file, is_there))
+                Ok((Id::from_bytes(release), track, file, is_there))
             },
         )? {
             *tracks.entry((release, track)).or_default() |= is_there;
@@ -135,7 +136,6 @@ impl Releases {
                     Some(last) => last.files.push(file),
                     None => tracks.push(Track {
                         id: track,
-                        is_numbered,
                         files: vec![file],
                     }),
                 }
@@ -149,11 +149,12 @@ impl Releases {
         }
         // With the corrections made to the files' tags.
         let (library, _) = load_in(connection)?;
+        let numbers = file_numbers(&library);
         let items = library.items.into_iter();
         let facts: HashMap<i64, Facts> = items.map(|item| (item.id.raw(), item.facts)).collect();
         let files = files.into_iter();
         let files = files
-            .map(|(release, tracks)| (release, copies(tracks, &facts)))
+            .map(|(release, tracks)| (release, copies(tracks, &facts, &numbers)))
             .collect();
         Ok(Self {
             facts,
@@ -227,19 +228,26 @@ pub(crate) fn public_id(connection: &Connection, entity: i64) -> Result<Id, Erro
 /// A track of a release, with those of its files that are there.
 struct Track {
     id: i64,
-    /// Files without a track number may be on one track of the library, and
-    /// still be two tracks of the album that sound alike.
-    is_numbered: bool,
     files: Vec<i64>,
 }
 
 /// The files of a release that count as one, in playing order: those of each
 /// track, when they agree on every track that has several. Otherwise nothing
 /// says which of them the album has, so each counts alone.
-fn copies(tracks: Vec<Track>, facts: &HashMap<i64, Facts>) -> Vec<Copies> {
+///
+/// Files that sound alike may be on one track of the library and still be two
+/// tracks of the album. So copies must have the same `numbers` now, whatever
+/// the library shows for the track, and a track number among them.
+fn copies(tracks: Vec<Track>, facts: &HashMap<i64, Facts>, numbers: &Numbers) -> Vec<Copies> {
     let agree = tracks.iter().all(|track| {
+        let on = track.files.iter().map(|id| {
+            let of = numbers.get(&SourceItemKey::from_raw(*id));
+            of.copied().unwrap_or_default()
+        });
+        let places: HashSet<_> = on.collect();
+        let one_place = places.len() == 1 && places.iter().all(|(_, track)| track.is_some());
         let said = track.files.iter().map(|id| file(*id, facts));
-        track.files.len() == 1 || track.is_numbered && are_copies(&said.collect::<Vec<_>>())
+        track.files.len() == 1 || one_place && are_copies(&said.collect::<Vec<_>>())
     });
     let files = tracks.into_iter().map(|track| track.files);
     if agree {

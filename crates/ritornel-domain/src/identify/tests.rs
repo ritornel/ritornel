@@ -238,6 +238,8 @@ fn title_of_symbols_matches_only_itself() {
     ] {
         let found = same_title(&title_key(ours), &title_key(theirs), step.limits().0);
         assert_eq!(found, same, "{ours} / {theirs}");
+        let found = same_title(&title_key(theirs), &title_key(ours), step.limits().0);
+        assert_eq!(found, same, "{theirs} / {ours}");
     }
 }
 
@@ -247,6 +249,11 @@ fn album_named_by_symbols_fits_only_itself() {
         ("!", "!", Ok(())),
         ("... [FLAC]", "...", Ok(())),
         ("? (Deluxe)", "?", Ok(())),
+        ("...!", "...!", Ok(())),
+        ("...!", "!", Err(Misfit::Album)),
+        ("!", "...!", Err(Misfit::Album)),
+        ("... (Deluxe)", "...", Ok(())),
+        ("... (Deluxe)", "!", Err(Misfit::Album)),
         ("!", "?", Err(Misfit::Album)),
         ("!", WEATHER, Err(Misfit::Album)),
         ("", "", Err(Misfit::Album)),

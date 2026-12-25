@@ -27,7 +27,7 @@ Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UT
 |---|---|---|
 | `log` | A drive's table of sectors in a rip log, as EAC and XLD print it, or the start sectors cdda2wav prints | Nothing more: the drive read the disc. An end sector is the track's last, and on an enhanced CD the audio ends where the 11,400-sector gap before the data session begins |
 | `cue` | A CUE sheet, with each `INDEX 01` taken from its `FILE` and the exact length of each file it names. A declared `PREGAP` or `POSTGAP` is added. A data track after the audio ends the audio where its `INDEX 00` says | The CDDB ID the sheet itself prints in `REM DISCID`, if any, counting a data track. A sheet that disagrees gives a **provisional** layout |
-| `renamed_cue` | A CUE sheet whose files were renamed since: its `FILE` names matched to the folder's files by track number | The CDDB ID the sheet prints. With none printed, or on an enhanced CD with one that counts the data track and so cannot be checked, every file's title ending the name the sheet gave it |
+| `renamed_cue` | A CUE sheet whose files were renamed since: its `FILE` names matched to the folder's files by track number | The CDDB ID the sheet prints. With none printed, or on an enhanced CD with one that counts the data track and so cannot be checked, every file's title ending the name the sheet gave it, from the start of a word (`One` ends `01 - One.wav` and not `Stone.wav`) |
 | `accuraterip` | The files' lengths in order | An AccurateRip disc ID printed in an `.accurip` report, with its pregap |
 | `cddb` | The files' lengths in order | A CDDB ID any CUE sheet of the folder prints, when a renamed sheet was the only other way found |
 
