@@ -155,6 +155,94 @@ fn version_note_counts_when_a_length_is_unknown() {
     assert_eq!(by_id(&live, &candidate), Ok(Fit::Near));
 }
 
+/// Which release it is, is no classification of the album.
+#[test]
+fn version_that_a_release_says_of_itself_has_to_be_in_the_files() {
+    let mut candidate = release(4);
+    candidate.disambiguation = Some("acoustic re-recording".to_owned());
+    assert_eq!(by_id(&files(4), &candidate), Err(Misfit::Version));
+    candidate.version_notes = texts(&["Acoustic"]);
+    assert_eq!(by_id(&files(4), &candidate), Err(Misfit::Version));
+    let mut acoustic = files(4);
+    acoustic.names = texts(&["Tin Weather (Acoustic)"]);
+    assert_eq!(by_id(&acoustic, &candidate), Ok(Fit::Exact));
+    // What names no version tells nothing.
+    candidate.version_notes.clear();
+    candidate.disambiguation = Some("red box".to_owned());
+    assert_eq!(by_id(&files(4), &candidate), Ok(Fit::Exact));
+}
+
+#[test]
+fn version_of_a_title_counts_whatever_is_excused() {
+    for named in ["Tin Weather (Instrumental)", "Tin Weather (A Cappella)"] {
+        let mut candidate = release(4);
+        candidate.title = named.to_owned();
+        assert_eq!(by_id(&files(4), &candidate), Err(Misfit::Version));
+        candidate.tracks[1].length_ms = None;
+        assert_eq!(by_id(&files(4), &candidate), Err(Misfit::Version));
+        let mut album = files(4);
+        album.names = texts(&[named]);
+        assert_eq!(by_id(&album, &candidate), Ok(Fit::Near));
+    }
+}
+
+/// A live record often ends with a longer last track, which is then what tells.
+#[test]
+fn version_note_counts_when_the_last_length_is_free() {
+    let mut candidate = release(4);
+    candidate.version_notes = texts(&["Live"]);
+    let longer = longer(3, 300_000);
+    assert_eq!(by_id(&longer, &candidate), Err(Misfit::Version));
+    let mut live = longer;
+    live.names = texts(&["Tin Weather (Live)"]);
+    assert_eq!(by_id(&live, &candidate), Ok(Fit::Near));
+}
+
+/// The titles of a live take and of the song are alike, or one is part of the
+/// other.
+#[test]
+fn version_of_a_track_is_another_title() {
+    type Lengths = fn(&mut Candidate);
+    let unknown: Lengths = |of| of.tracks.iter_mut().for_each(|of| of.length_ms = None);
+    let last_free: Lengths = |of| of.tracks[3].length_ms = length(9);
+    for version in ["Live", "Acoustic", "Demo", "Remix", "Instrumental"] {
+        for lengths in [unknown, last_free] {
+            let (mut plain, mut marked) = (release(4), release(4));
+            let mut album = files(4);
+            for (track, file) in marked.tracks.iter_mut().zip(&mut album.files) {
+                track.title = format!("{} ({version})", track.title);
+                file.title.clone_from(&track.title);
+            }
+            lengths(&mut plain);
+            lengths(&mut marked);
+            assert_eq!(by_id(&files(4), &marked), Err(Misfit::Titles), "{version}");
+            assert_eq!(by_id(&album, &plain), Err(Misfit::Titles), "{version}");
+            assert_eq!(by_id(&album, &marked), Ok(Fit::Near), "{version}");
+            // The album may say it for all its tracks, on either side.
+            let mut titled = files(4);
+            titled.names = texts(&[&format!("Tin Weather ({version})")]);
+            marked.version_notes = texts(&[version]);
+            assert_eq!(by_id(&titled, &marked), Ok(Fit::Near), "{version}");
+            album.names.clone_from(&titled.names);
+            plain.version_notes = texts(&[version]);
+            assert_eq!(by_id(&album, &plain), Ok(Fit::Near), "{version}");
+        }
+    }
+    // Where every length agrees, a tagger only left it out.
+    let mut marked = release(4);
+    for track in &mut marked.tracks {
+        track.title.push_str(" (Live)");
+    }
+    assert_eq!(by_id(&files(4), &marked), Ok(Fit::Exact));
+    marked.version_notes = texts(&["Live"]);
+    assert_eq!(by_id(&files(4), &marked), Ok(Fit::Near));
+    // It is not enough that an ID excuses how far off they are.
+    for track in &mut marked.tracks {
+        track.length_ms = track.length_ms.map(|length| length + 3_001);
+    }
+    assert_eq!(by_id(&files(4), &marked), Err(Misfit::Titles));
+}
+
 #[test]
 fn same_placeholders_match_in_their_places() {
     for (ours, theirs, expected) in [
@@ -163,6 +251,8 @@ fn same_placeholders_match_in_their_places() {
         ("Track 0#", "Track #", Ok(Fit::Near)),
         ("0# Track", "# Track", Ok(Fit::Near)),
         ("Untitled #", "Untitled", Err(Misfit::Titles)),
+        ("Track 0", "Track", Err(Misfit::Titles)),
+        ("Track 00", "Track 0", Ok(Fit::Near)),
         ("Track #", "Untitled #", Err(Misfit::Titles)),
         ("Track #", "Track 1#", Err(Misfit::Titles)),
         // No title at all is not even a placeholder.
@@ -392,7 +482,9 @@ fn one_medium_of_a_set_is_a_part_of_it() {
         assert_eq!(fit, Fit::Part, "{media:?}");
         // Without the other media.
         assert_eq!(found.tracks, release(4).tracks, "{media:?}");
-        assert_eq!(found.summary().track_count, 4);
+        // Which has all its tracks still, whatever is compared again.
+        let all = media.iter().sum::<usize>();
+        assert_eq!(found.summary().track_count, all, "{media:?}");
     }
 }
 
@@ -437,6 +529,85 @@ fn discs_of_a_part_hold_every_file_in_order() {
     // Nor is the second disc known, or it is the first again.
     assert_eq!(part_by(&[(first, &one), (second, &[])]), misfit);
     assert_eq!(part_by(&[(first, &one), (second, &one)]), misfit);
+}
+
+/// Six files that only their numbers tell apart, of two discs that take turns.
+/// Each fits a medium alone, and all fit the release, but not where they are.
+#[test]
+fn discs_that_take_turns_are_no_part() {
+    let numbered = |place: usize| {
+        (
+            format!("Movement {}", place + 1),
+            180_000 + 1_000 * place as u64,
+        )
+    };
+    let mut album = files(6);
+    for (place, file) in album.files.iter_mut().enumerate() {
+        let (title, length_ms) = numbered(place);
+        (file.title, file.length_ms) = (title, Some(length_ms));
+    }
+    let (first, second) = ([0, 3, 5], [1, 2, 4]);
+    for bonus in [0, 2] {
+        let (mut told, _) = on_disc(("1", "a", None));
+        let tracks = first.iter().chain(&second).map(|place| {
+            let (title, length_ms) = numbered(*place);
+            CandidateTrack {
+                hidden: false,
+                title,
+                length_ms: Some(length_ms),
+            }
+        });
+        told.release.tracks = tracks.chain((0..bonus).map(extra)).collect();
+        told.media = if bonus == 0 {
+            vec![3, 3]
+        } else {
+            vec![3, 3, bonus]
+        };
+        let policy = policy("");
+        let mut search = DiscSearch::new(&album, disc_step(&policy));
+        for (medium, files) in [first, second].iter().enumerate() {
+            search
+                .add(files, [(told.clone(), Some(vec![medium]))])
+                .unwrap();
+        }
+        search.found().unwrap_err();
+    }
+}
+
+/// One ID may be of several media, and which it is shows with the others.
+#[test]
+fn disc_may_be_another_medium_of_its_id() {
+    let mut told = on_disc(("1", "a", None)).0;
+    let own = release(6).tracks;
+    // The first medium ends with silence, which only the last track may.
+    let mut longer = own[..3].to_vec();
+    longer[2].length_ms = length(9);
+    told.release.tracks = [&longer, &own[..3], &own[3..]].concat();
+    told.media = vec![3, 3, 3];
+    let (policy, album) = (policy(""), files(6));
+    let mut search = DiscSearch::new(&album, disc_step(&policy));
+    search
+        .add(&[0, 1, 2], [(told.clone(), Some(vec![0, 1]))])
+        .unwrap();
+    search.add(&[3, 4, 5], [(told, Some(vec![2]))]).unwrap();
+    let (fit, found) = search.found().unwrap();
+    assert_eq!((fit, found.tracks), (Fit::Part, own));
+}
+
+/// Whoever adds the releases, as lengths alone never say which medium it is.
+#[test]
+fn contents_find_no_part() {
+    let (policy, album) = (policy(""), files(4));
+    let found = policy.steps().find_map(|step| match step {
+        Step::Toc { discs, .. } => Some(discs),
+        Step::FileIdentifier(_) | Step::DiscId(_) => None,
+    });
+    let mut search = DiscSearch::new(&album, found.unwrap());
+    search
+        .add(ALL, [set(("1", "a"), &[4, 3], 0, &[0])])
+        .unwrap();
+    assert_eq!(search.found(), Err(Misfit::TrackCount.into()));
+    assert!(!search.is_open());
 }
 
 /// The disc that is not known yet may be the rest of the files.

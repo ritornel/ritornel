@@ -63,7 +63,7 @@ const COPIES_WITHIN_MS: u64 = 100;
 /// in all that is compared, so that any of them can stand for the others.
 /// Those without a length do not.
 pub fn are_copies(files: &[File]) -> bool {
-    let said = |file: &File| (title_key(&file.title), key(&file.artist));
+    let said = |file: &File| (title_key(&file.title).0, key(&file.artist));
     let same = files.windows(2).all(|pair| match pair {
         [a, b] => said(a) == said(b),
         _ => true,
@@ -98,12 +98,18 @@ pub struct Candidate {
     pub link: Option<String>,
     /// The title of the album it is an edition of, where that is another.
     pub album_title: Option<String>,
-    /// What is said beside the titles about which version it is.
+    /// What the album is classified as beside the titles, such as `Live`. It
+    /// need not be so of this release.
     pub version_notes: Vec<String>,
+    /// What is said beside the title of this very release, such as `demo tape`.
+    pub disambiguation: Option<String>,
     /// The names that its artists go under: each, and all together.
     pub artists: Vec<String>,
     /// Its tracks in order, without what is no track to compare.
     pub tracks: Vec<CandidateTrack>,
+    /// How many tracks all of the release has, without the hidden ones, when
+    /// those above are of some of its media alone.
+    pub edition_track_count: Option<usize>,
 }
 
 impl Candidate {
@@ -111,6 +117,11 @@ impl Candidate {
     /// release. One of the two is always known of what a service names.
     pub fn id(&self) -> Option<&Identifier> {
         self.edition.as_ref().or(self.album.as_ref())
+    }
+
+    fn track_count(&self) -> usize {
+        let numbered = || self.tracks.iter().filter(|track| !track.hidden).count();
+        self.edition_track_count.unwrap_or_else(numbered)
     }
 
     /// It, to keep and to show.
@@ -126,7 +137,7 @@ impl Candidate {
             country: self.country.clone().map(short),
             formats: formats.map(short).collect(),
             link: self.link.clone(),
-            track_count: self.tracks.iter().filter(|track| !track.hidden).count(),
+            track_count: self.track_count(),
         }
     }
 
@@ -139,7 +150,8 @@ impl Candidate {
     fn told(&self) -> impl PartialEq + '_ {
         let ids = (&self.edition, &self.album);
         let names = (&self.title, &self.artist, &self.artists, &self.album_title);
-        (ids, names, self.year, &self.version_notes, &self.tracks)
+        let notes = (&self.version_notes, &self.disambiguation);
+        (ids, names, self.year, notes, &self.tracks)
     }
 }
 
@@ -403,7 +415,8 @@ pub struct DiscSearch<'a> {
     album: &'a Album,
     step: Discs<'a>,
     editions: BTreeMap<Identifier, Edition>,
-    discs: usize,
+    /// The places of each disc's files.
+    discs: Vec<Vec<usize>>,
 }
 
 /// What is known of one edition.
@@ -420,17 +433,10 @@ struct Edition {
 }
 
 impl Edition {
-    /// The media that the first `discs` discs are, each a later one than the
-    /// one before, if the files of each fit its medium alone.
-    fn media(&self, discs: usize) -> Option<Vec<usize>> {
-        let mut from = 0;
-        let media = (0..discs).map(|disc| {
-            let mut later = self.alone.range((disc, from)..=(disc, usize::MAX));
-            let (_, medium) = *later.next()?;
-            from = medium + 1;
-            Some(medium)
-        });
-        media.collect()
+    /// The media from the place `from` that a disc's files fit alone.
+    fn alone_from(&self, disc: usize, from: usize) -> impl Iterator<Item = usize> {
+        let later = self.alone.range((disc, from)..=(disc, usize::MAX));
+        later.map(|(_, medium)| *medium)
     }
 }
 
@@ -447,7 +453,7 @@ impl<'a> DiscSearch<'a> {
             album,
             step,
             editions: BTreeMap::new(),
-            discs: 0,
+            discs: Vec::new(),
         }
     }
 
@@ -485,19 +491,19 @@ impl<'a> DiscSearch<'a> {
             if edition.told.media != told.media || !edition.told.release.agrees(&told.release) {
                 return Err(Unusable);
             }
-            let named = is_disc.iter().flatten();
-            let fits = named.filter(|medium| fit(&disc, &told.of(&[**medium]), limits).is_ok());
-            edition
-                .alone
-                .extend(fits.map(|medium| (self.discs, *medium)));
+            // Only an ID says which medium a disc is.
+            let named = is_disc.iter().flatten().filter(|_| limits.named);
+            let fits = named.filter(|of| fit(&disc, &told.part(&[**of]).release, limits).is_ok());
+            let place = self.discs.len();
+            edition.alone.extend(fits.map(|medium| (place, *medium)));
             let may_be = is_disc.unwrap_or_else(|| (0..told.media.len()).collect());
             if let Ok(whole) = &edition.whole
                 && may_be.iter().any(|medium| told.on(*medium, whole) == files)
             {
-                edition.discs.insert(self.discs);
+                edition.discs.insert(place);
             }
         }
-        self.discs += 1;
+        self.discs.push(files.to_vec());
         Ok(())
     }
 
@@ -505,8 +511,9 @@ impl<'a> DiscSearch<'a> {
     /// an edition: those so far are, and there are tracks on a later one.
     pub fn is_open(&self) -> bool {
         self.editions.values().any(|edition| {
-            edition.media(self.discs).is_some_and(|media| {
-                let used = media.last().map_or(0, |last| last + 1);
+            let mut discs = 0..self.discs.len();
+            let next = |from, disc| Some(edition.alone_from(disc, from).next()? + 1);
+            discs.try_fold(0, next).is_some_and(|used| {
                 let mut later = edition.told.media.iter().skip(used);
                 later.any(|tracks| *tracks > 0)
             })
@@ -534,7 +541,7 @@ impl<'a> DiscSearch<'a> {
         }
         let (fit, albums) = fitting.pop_first().ok_or(nearest)?;
         let stands = self.step.representative;
-        let standing = albums.values().filter_map(|of| stands.of(fit, of));
+        let standing = albums.values().filter_map(|of| stands.of(of));
         let standing: Vec<_> = standing.collect();
         match standing[..] {
             [only] => Ok((fit, only.clone())),
@@ -547,25 +554,43 @@ impl<'a> DiscSearch<'a> {
     /// the same files again.
     fn fitting(&self, edition: &Edition) -> Result<(Fit, Candidate), Misfit> {
         let misfit = match &edition.whole {
-            Ok(whole) if edition.discs.len() == self.discs => {
+            Ok(whole) if edition.discs.len() == self.discs.len() => {
                 return Ok((whole.fit, edition.told.release.clone()));
             }
             Ok(_) => Misfit::Discs,
             Err(misfit) => *misfit,
         };
-        let media = edition.media(self.discs).ok_or(misfit)?;
-        let part = edition.told.of(&media);
-        fit(self.album, &part, self.step.limits()).map_err(|_| misfit)?;
+        let part = self.part(edition, &[]).ok_or(misfit)?;
         Ok((Fit::Part, part))
+    }
+
+    /// The first of an edition's media, of which these are the first discs,
+    /// that are the discs in order and together fit the files, each file on
+    /// the medium that its disc is. All the media are no part.
+    fn part(&self, edition: &Edition, media: &[usize]) -> Option<Candidate> {
+        if media.len() < self.discs.len() {
+            let from = media.last().map_or(0, |last| last + 1);
+            let mut later = edition.alone_from(media.len(), from);
+            return later.find_map(|next| self.part(edition, &[media, &[next]].concat()));
+        }
+        if media.len() == edition.told.media.len() {
+            return None;
+        }
+        let part = edition.told.part(media);
+        let whole = fitted(self.album, &part.release, self.step.limits()).ok()?;
+        let mut discs = self.discs.iter().enumerate();
+        let in_place = discs.all(|(place, files)| part.on(place, &whole) == *files);
+        in_place.then_some(part.release)
     }
 }
 
 impl Representative {
     /// The one of these pressings, which fit alike, that stands for their album.
-    fn of(self, fit: Fit, pressings: &[Candidate]) -> Option<&Candidate> {
+    fn of(self, pressings: &[Candidate]) -> Option<&Candidate> {
+        let alike = Ok(Fit::Exact);
         let pressings = pressings.iter();
         match self {
-            Self::Earliest => pressings.min_by(|a, b| rank(Ok(fit), a).cmp(&rank(Ok(fit), b))),
+            Self::Earliest => pressings.min_by(|a, b| rank(alike, a).cmp(&rank(alike, b))),
         }
     }
 }
@@ -589,13 +614,18 @@ impl DiscCandidate {
             .collect()
     }
 
-    /// The release with the tracks on these of its media alone.
-    fn of(&self, media: &[usize]) -> Candidate {
-        let tracks = media.iter().flat_map(|medium| self.places(*medium));
+    /// The release with these of its media alone.
+    fn part(&self, media: &[usize]) -> Self {
+        let places = media.iter().map(|medium| self.places(*medium));
+        let tracks = places.clone().flatten();
         let tracks = tracks.filter_map(|track| self.release.tracks.get(track));
-        Candidate {
-            tracks: tracks.cloned().collect(),
-            ..self.release.clone()
+        Self {
+            release: Candidate {
+                tracks: tracks.cloned().collect(),
+                edition_track_count: Some(self.release.track_count()),
+                ..self.release.clone()
+            },
+            media: places.map(|of| of.len()).collect(),
         }
     }
 }
@@ -641,13 +671,15 @@ fn fitted(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<Fi
         named: false,
         ..limits
     };
-    let exact = paired(album, candidate, strict, true).map(as_fit(Fit::Exact));
+    let said = Said::new(album, limits.fit);
+    let exact = paired(album, &said, candidate, strict, true).map(as_fit(Fit::Exact));
     if exact.is_ok() || !limits.named {
         return exact;
     }
-    let near = paired(album, candidate, limits, true).map(as_fit(Fit::Near));
+    let near = paired(album, &said, candidate, limits, true).map(as_fit(Fit::Near));
+    let Err(misfit) = near else { return near };
     let hidden = album.files.iter().filter(|file| file.hidden).count();
-    if near.is_ok() || hidden == 0 {
+    if hidden == 0 {
         return near;
     }
     let listed = candidate.tracks.iter().filter(|track| track.hidden).count();
@@ -656,14 +688,15 @@ fn fitted(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<Fi
     } else {
         Fit::Part
     };
-    let numbered = paired(album, candidate, limits, false).map(as_fit(fit));
-    near.or_else(|misfit| numbered.map_err(|other| misfit.max(other)))
+    let numbered = paired(album, &said, candidate, limits, false).map(as_fit(fit));
+    numbered.map_err(|other| misfit.max(other))
 }
 
 /// The files that are compared with the release, by their places, each with the
 /// place of its track, if they fit.
 fn paired(
     album: &Album,
+    said: &Said,
     candidate: &Candidate,
     limits: Limits<'_>,
     with_hidden: bool,
@@ -688,7 +721,7 @@ fn paired(
         .zip(tracks)
         .map(|((file, ours), (track, theirs))| ((file, track), (ours, theirs)))
         .unzip();
-    Said::new(album, limits.fit).test(candidate, &compared, limits)?;
+    said.test(candidate, &compared, limits)?;
     Ok(places)
 }
 
@@ -748,22 +781,54 @@ impl Said {
         let fit = limits.fit;
         let last = compared.len().checked_sub(1);
         let free = last.filter(|_| limits.frees_last_of(compared.len()));
-        let near = compared.iter().enumerate().all(|(place, (file, track))| {
-            let Some((ours, theirs)) = file.length_ms.zip(known(track.length_ms)) else {
-                return limits.named;
-            };
-            free == Some(place) || ours.abs_diff(theirs) <= limits.length_tolerance_ms()
-        });
-        if !near {
+        // Whether a file is about as long as its track, where that is known.
+        let is_close = |(file, track): &(&File, &CandidateTrack)| {
+            let (ours, theirs) = file.length_ms.zip(known(track.length_ms))?;
+            Some(ours.abs_diff(theirs) <= limits.length_tolerance_ms())
+        };
+        let mut placed = compared.iter().enumerate();
+        if !placed.all(|(place, of)| free == Some(place) || is_close(of).unwrap_or(limits.named)) {
             return Err(Misfit::Lengths);
         }
 
-        let ours = compared.iter().map(|(file, _)| file.title.as_str());
+        let mut titles = vec![candidate.title.as_str()];
+        titles.extend(candidate.album_title.as_deref());
+        // The kinds of version that the release says itself, and those that its
+        // album is said to be as well.
+        let own = titles
+            .iter()
+            .copied()
+            .chain(candidate.disambiguation.as_deref());
+        let own: BTreeSet<_> = own.flat_map(versions).collect();
+        let notes = candidate
+            .version_notes
+            .iter()
+            .flat_map(|note| versions(note));
+        let said: BTreeSet<_> = notes.chain(own.iter().copied()).collect();
+
+        let ours = compared
+            .iter()
+            .map(|(of, _)| (of.title.as_str(), of.length_ms));
         let ours: Vec<Title> = ours.enumerate().map(Title::new).collect();
-        let theirs = compared.iter().map(|(_, track)| track.title.as_str());
+        let theirs = compared
+            .iter()
+            .map(|(_, of)| (of.title.as_str(), known(of.length_ms)));
         let theirs: Vec<Title> = theirs.enumerate().map(Title::new).collect();
+        // A live take has the title of the song, more or less. Where only one
+        // side says which it is, the track's own length has to tell, as it does
+        // in the strict test.
+        let is_version = |a: &Title, b: &Title| {
+            let unsaid = |of: &Title, other: &Title, album: &BTreeSet<_>| {
+                let mut kinds = of.versions.iter();
+                kinds.any(|kind| !other.versions.contains(kind) && !album.contains(kind))
+            };
+            let apart = a.length_ms.zip(b.length_ms).map(|(a, b)| a.abs_diff(b));
+            apart.is_none_or(|apart| apart > fit.length_tolerance_ms)
+                && (unsaid(b, a, &self.versions) || unsaid(a, b, &said))
+        };
         let matching = in_order(&ours, &theirs, |a, b| {
-            same_title(&a.key, &b.key, fit) || limits.named && a.is_same_placeholder(b)
+            let same = same_title(&a.key, &b.key, fit);
+            same && !(limits.named && is_version(a, b)) || limits.named && a.is_same_placeholder(b)
         });
         if (matching as f64) / (compared.len() as f64) < fit.titles {
             return Err(Misfit::Titles);
@@ -780,8 +845,6 @@ impl Said {
             names.iter().map(|of| key(without_note(of))).collect()
         };
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        let mut titles = vec![candidate.title.as_str()];
-        titles.extend(candidate.album_title.as_deref());
         let theirs = keys(&titles);
         let without_notes = alike(&bare(&names), &theirs).max(alike(&bare(&names), &bare(&titles)));
         let named = alike(&keys(&names), &theirs);
@@ -789,16 +852,12 @@ impl Said {
             return Err(Misfit::Album);
         }
 
-        let titled: BTreeSet<_> = titles.into_iter().flat_map(versions).collect();
-        let notes = candidate.version_notes.iter();
-        let mut said: BTreeSet<_> = notes.flat_map(|note| versions(note)).collect();
-        said.extend(&titled);
-        // What only a note says may be of the album rather than of this release,
-        // and the files then need not say it. Its lengths have to tell, so each
-        // must be known.
-        let all_known = compared.iter().all(|(_, of)| known(of.length_ms).is_some());
-        let unsaid = titled.is_subset(&self.versions) && self.versions.is_subset(&said);
-        if self.versions != said && !(limits.named && all_known && unsaid) {
+        // What only the album is said to be need not be so of this release, and
+        // the files then need not say it. The lengths have to tell, so each must
+        // be close, that of the last track too.
+        let unsaid = own.is_subset(&self.versions) && self.versions.is_subset(&said);
+        let tells = || compared.iter().all(|of| is_close(of) == Some(true));
+        if self.versions != said && !(limits.named && unsaid && tells()) {
             return Err(Misfit::Version);
         }
         Ok(())
@@ -813,14 +872,21 @@ struct Title {
     key: String,
     /// It by [`placeholder`].
     placeholder: Option<String>,
+    /// The kinds of version it says.
+    versions: BTreeSet<&'static str>,
+    /// How long its file or its track is, where that is known.
+    length_ms: Option<u64>,
 }
 
 impl Title {
-    fn new((place, title): (usize, &str)) -> Self {
+    fn new((place, (title, length_ms)): (usize, (&str, Option<u64>))) -> Self {
+        let (key, placeholder) = title_key(title);
         Self {
             place,
-            key: title_key(title),
-            placeholder: placeholder(title),
+            key,
+            placeholder,
+            versions: versions(title),
+            length_ms,
         }
     }
 
@@ -832,24 +898,27 @@ impl Title {
 }
 
 /// A title by [`key`], or nothing for a [`placeholder`], which says nothing
-/// about the track.
-fn title_key(title: &str) -> String {
-    match placeholder(title) {
-        Some(_) => String::new(),
-        None => key(title),
+/// about the track and comes beside.
+fn title_key(title: &str) -> (String, Option<String>) {
+    let key = key(title);
+    match placeholder(&key) {
+        None => (key, None),
+        placeholder => (String::new(), placeholder),
     }
 }
 
-/// A title that is a placeholder, numbered or not, by [`key`] and without the
+/// A title, by [`key`], that is a placeholder, numbered or not, without the
 /// zeros before its number. An empty one is none.
 fn placeholder(title: &str) -> Option<String> {
-    let title = key(title);
     let word = title.trim_matches(|c: char| c.is_ascii_digit());
     if word.is_empty() || !is_placeholder(word) {
         return None;
     }
     let (before, after) = title.split_once(word)?;
-    let [before, after] = [before, after].map(|number| number.trim_start_matches('0'));
+    let [before, after] = [before, after].map(|number| match number.trim_start_matches('0') {
+        "" if !number.is_empty() => "0",
+        number => number,
+    });
     Some(format!("{before}{word}{after}"))
 }
 

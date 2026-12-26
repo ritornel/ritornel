@@ -313,12 +313,15 @@ impl From<Label> for source::Label {
 impl From<&ReleaseCredits> for Release {
     fn from(of: &ReleaseCredits) -> Self {
         let details = &of.details;
+        // Both are among the notes here: no more is made of a stored release
+        // than whether another is the same album, which takes them alike.
+        let notes = of.version_notes.iter().chain(&of.disambiguation);
         Self {
             edition: (&of.edition).into(),
             album: of.album.as_ref().map(Into::into),
             title: of.title.clone(),
             album_title: of.album_title.clone(),
-            version_notes: of.version_notes.clone(),
+            version_notes: notes.cloned().collect(),
             artists: of.artists.iter().map(Into::into).collect(),
             album_artists: of.album_artists.iter().map(Into::into).collect(),
             formats: of.pressing.formats.clone(),
@@ -345,6 +348,7 @@ impl From<Release> for ReleaseCredits {
             title: of.title,
             album_title: of.album_title,
             version_notes: of.version_notes,
+            disambiguation: None,
             artists: of.artists.into_iter().map(Into::into).collect(),
             album_artists: of.album_artists.into_iter().map(Into::into).collect(),
             pressing: source::Pressing::new(of.formats, of.country, of.year),
@@ -416,6 +420,7 @@ mod tests {
             title: "Tin Weather (Live)".to_owned(),
             album_title: Some("Tin Weather".to_owned()),
             version_notes: vec!["Live".to_owned()],
+            disambiguation: None,
             artists: vec![person("Moss Arcade", None, &["3"])],
             album_artists: vec![person("The Moss Arcade", None, &["3"])],
             pressing: Pressing::new(["CD".to_owned()], Some("UK".to_owned()), Some(1987)),
@@ -509,6 +514,20 @@ mod tests {
         release.credits[0].role.qualifiers[0].credited_as = Some("first".to_owned());
         release.tracks[1].recording = Some(ExternalId::new("tin:recording", "4"));
         assert_eq!(write(&release).unwrap(), STORED);
+    }
+
+    /// As one of the notes, among which it always was.
+    #[test]
+    fn disambiguation_is_stored_as_a_note() {
+        let release = ReleaseCredits {
+            disambiguation: Some("demo tape".to_owned()),
+            ..whole()
+        };
+        let stored = write(&release).unwrap();
+        assert!(stored.contains(r#""version_notes":["Live","demo tape"],"#));
+        let read = read(&stored).unwrap();
+        assert_eq!(read.version_notes, ["Live", "demo tape"]);
+        assert_eq!(read.disambiguation, None);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -14,6 +15,10 @@ const SHIPPED: &str = include_str!("policy.toml");
 /// one [keeps](Policy::keeps_matches_of). Whoever raises `version` decides
 /// whether that still holds.
 const SHIPPED_BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
+
+/// The policy as shipped, read once. `None` only if it cannot be used, which the
+/// tests would show.
+static SHIPPED_POLICY: LazyLock<Option<Policy>> = LazyLock::new(|| Policy::shipped().ok());
 
 /// How an album's release is identified: the steps to try, in order.
 /// `policy.toml` beside this file says what each setting is for. There is
@@ -391,9 +396,10 @@ impl Policy {
     /// Whether a match or a tie that was decided under the policy of this
     /// recorded version stands as if this one had decided it. That is so of the
     /// policy as shipped and the version before it: what fitted then fits
-    /// exactly now, and only a release that fitted nothing may fare better.
+    /// exactly now, but for kinds of version that were not read then, and only a
+    /// release that fitted nothing may fare better.
     pub fn keeps_matches_of(&self, recorded: &str) -> bool {
-        recorded == SHIPPED_BEFORE && Self::shipped().is_ok_and(|shipped| shipped == *self)
+        recorded == SHIPPED_BEFORE && SHIPPED_POLICY.as_ref() == Some(self)
     }
 }
 

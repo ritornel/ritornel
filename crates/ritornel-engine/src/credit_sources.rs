@@ -302,6 +302,7 @@ mod tests {
             title: title.to_owned(),
             album_title: None,
             version_notes: Vec::new(),
+            disambiguation: None,
             artists: vec![artist.clone()],
             album_artists: vec![artist],
             pressing: Pressing::default(),

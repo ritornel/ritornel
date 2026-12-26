@@ -14,10 +14,12 @@ pub use ritornel_catalog::identification_store::{
 };
 pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{
-    self, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Fit, Outcome, Step,
+    self, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Outcome, Step,
     Unmatched,
 };
-pub use ritornel_domain::identify::{Candidate, Identifier, Misfit, Policy, PolicyError, Summary};
+pub use ritornel_domain::identify::{
+    Candidate, Fit, Identifier, Misfit, Policy, PolicyError, Summary,
+};
 use ritornel_domain::layout;
 use ritornel_source::{
     Contributor, CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, Priority,
@@ -588,8 +590,10 @@ pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
         link,
         album_title: release.album_title.clone(),
         version_notes: release.version_notes.clone(),
+        disambiguation: release.disambiguation.clone(),
         artists: all_names(&release.artists, &release.album_artists),
         tracks: music(&release.tracks),
+        edition_track_count: None,
     }
 }
 
@@ -617,8 +621,10 @@ fn disc_candidate(on: &DiscRelease, from: &dyn DiscSource) -> DiscCandidate {
             link: from.page(&on.edition),
             album_title: on.album_title.clone(),
             version_notes: on.version_notes.clone(),
+            disambiguation: on.disambiguation.clone(),
             artists: all_names(&on.artists, &on.album_artists),
             tracks: media.into_iter().flatten().collect(),
+            edition_track_count: None,
         },
     }
 }
@@ -720,6 +726,7 @@ mod tests {
             title: "Tin Weather".to_owned(),
             album_title: Some("Tin Weather Nights".to_owned()),
             version_notes: vec!["Live".to_owned()],
+            disambiguation: Some("demo tape".to_owned()),
             artists: vec![artist("Moss Arcade"), artist("Fern Depot")],
             album_artists: vec![artist("The Moss Arcade")],
             pressing: Pressing::default(),
@@ -760,6 +767,7 @@ mod tests {
         assert_eq!(candidate.title, "Tin Weather");
         assert_eq!(candidate.album_title.as_deref(), Some("Tin Weather Nights"));
         assert_eq!(candidate.version_notes, ["Live"]);
+        assert_eq!(candidate.disambiguation.as_deref(), Some("demo tape"));
     }
 
     /// What a person tells two pressings apart by.

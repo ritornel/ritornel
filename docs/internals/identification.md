@@ -49,10 +49,10 @@ A disc ID is computed from the layout that a rip log or CUE sheet gives a folder
 
 `DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
-1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, or when an edition comes without an identifier of its album, the answers contradict each other, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
+1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes, disambiguation and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, or when an edition comes without an identifier of its album, the answers contradict each other, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
 2. An edition must pass the fit test, as any other, or some of its media must (step 4).
 3. It must have every known disc: the medium that the disc ID names must be the one whose numbered tracks are that disc's files. So each disc is a medium of its own, and a later one than the disc before. The next disc is asked about only while an edition may still be found, or while none is known yet.
-4. An edition that does not fit as a whole may still fit by its media, as a CD does whose set has a DVD that was never ripped. Each disc's files must fit the medium that its ID names, alone, each medium must be a later one than the one before, and together the media must fit the album. So the known discs hold every file, but for a hidden one. This is a `Part`. The match has the tracks of those media and no others, so that `fit` can test what is stored again. While only some discs were asked about, the edition stays open (`DiscSearch::is_open`) as long as it has a later medium for the next.
+4. An edition that does not fit as a whole may still fit by its media, as a CD does whose set has a DVD that was never ripped. Each disc's files must fit the medium that its ID names, alone, each medium must be a later one than the one before, and together the media must fit the album, with each disc's files on its own medium. So the known discs hold every file, but for a hidden one, and none takes turns with another. An ID may be of several media, and the first choice of them that fits counts. Media that are all of the release are no part of it: only step 3 says whether they fit. This is a `Part`. The match has the tracks of those media and no others, so that `fit` can test what is stored again, and beside them how many tracks the whole edition has (`Candidate::edition_track_count`), which is what is shown. While only some discs were asked about, the edition stays open (`DiscSearch::is_open`) as long as it has a later medium for the next.
 5. The editions of the best tier are grouped by album. Those of one album are its pressings, and the files are that album. Editions of two albums or more are a tie, which attaches nothing.
 6. One of them stands for the album. Nothing says that the files are of that very edition: another may have the same discs, and a service need not know them all.
 
@@ -89,9 +89,9 @@ file_identifier.outcome = "attach"
 
 An unknown step or setting, a value of the wrong type or form, or a number out of range is an error, in the file and in an override. A server with such an override does not start, and says what is wrong with it. `Policy::effective` is the only way to make a `Policy`, and a `Policy` the only source of a `Step`, so the rules never run on settings that were not checked.
 
-`Policy::recorded_version` is stored with each decision: the shipped version, a hyphen, and the SHA-1 of every setting in force, such as `7-cc9e…`. It is made from the settings and not from how they were written, so an override that changes nothing gives the shipped value.
+`Policy::recorded_version` is stored with each decision: the shipped version, a hyphen, and the SHA-1 of every setting in force, such as `7-83fc…`. It is made from the settings and not from how they were written, so an override that changes nothing gives the shipped value.
 
-**From version 6 to 7, only what found nothing is looked up again.** Version 7 fits all that version 6 did, and exactly. So while the shipped version 7 is in force, a match or a tie that the shipped version 6 decided counts as its own (`Policy::keeps_matches_of`), with lookups on or off. Only a decision of `nothing` is made again, once. A hub with overrides that change a setting has another policy after the upgrade, as after any change.
+**From version 6 to 7, only what found nothing is looked up again.** Version 7 fits what version 6 did, and exactly. The one exception is a release whose title says it is instrumental or a cappella where the files do not say so, and a match with one stands until it is looked up again for another reason. So while the shipped version 7 is in force, a match or a tie that the shipped version 6 decided counts as its own (`Policy::keeps_matches_of`), with lookups on or off. Only a decision of `nothing` is made again, once. A hub with overrides that change a setting has another policy after the upgrade, as after any change.
 
 ## The fit test
 
@@ -113,7 +113,7 @@ All of these must hold for an `Exact` fit, with the shipped thresholds:
 | At least 9 in 10 titles match, in order. | `Titles` |
 | An artist's name is at least 0.8 alike. | `Artist` |
 | The album's name is at least 0.8 alike to the release's title or its album's. | `Album` |
-| The files' names for the album say the same kinds of version (live, acoustic, demo, remix or karaoke) as the release does in its titles and notes, or neither says any. | `Version` |
+| The files' names for the album say the same kinds of version (live, acoustic, demo, remix, karaoke, instrumental or a cappella) as the release does in its titles, its disambiguation and its version notes, or neither says any. | `Version` |
 
 **The looser test** changes these rules and no other, and only for `file_identifier` and `disc_id`. It is tried where the strict one fails:
 
@@ -122,7 +122,8 @@ All of these must hold for an `Exact` fit, with the shipped thresholds:
 | Unknown lengths | A track whose length the service does not know is not compared by it. Each file's own length is needed still. |
 | Lengths | A file may be 8 seconds from its track. The last track of three or more may be of any length, for the silence and the hidden track that some pressings end with. |
 | Placeholders | Two placeholders in the same place match when they are the same, but for zeros before a number: `[untitled]` and `Untitled`, or `Track 01` and `Track 1`. An empty title matches nothing still. |
-| Versions | A kind that only the release's notes say need not be in the files' names, as the notes may be of the album as a whole: MusicBrainz's are its release group's types. This holds only while the length of every track compared is known. A kind that a title of the release says must be in the files' names, and a kind that the files say must be somewhere on the release. |
+| Versions | A kind that only the version notes say need not be in the files' names, as the notes are of the album as a whole: MusicBrainz's are its release group's secondary types. The lengths then have to tell, so each track compared, the last one too, must have a known length within the 8 seconds. A kind that a title or the disambiguation of the release says must be in the files' names, and a kind that the files say must be somewhere on the release. |
+| Titles | These are stricter here. A track's title that says a kind of version, such as `(Live)`, does not match one that does not, unless the other side says it of the album, or the two lengths are known and within 3 seconds. |
 | Hidden files | When the files still do not fit, those numbered 0 (`File::hidden`) and the release's hidden tracks are left out of the comparison. It is a `Near` when the release lists at least as many hidden tracks, and a `Part` when it does not. |
 
 **`rank` puts releases in order** for whoever has to choose among them: by the tier, then those that do not fit by what came nearest, then by the earliest known year and the lowest identifier. A step picks among its best tier by it, and a tie lists its releases so.
@@ -132,10 +133,10 @@ The steps add `NoEvidence`, when there is nothing to look a release up by, `TooF
 - **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s". A title of a track or an album that has no letter or digit, such as `!`, is compared by its symbols, and is like nothing but the same ones.
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side, in the strict test.
 - **Album names** from the files are compared without what taggers add (a format or a year in brackets, a disc number). The release's titles are compared as they are. Both are compared again without a note in brackets at the end, which counts for a little less.
-- **Versions** are read from every name that the files give the album, as it is written. A note such as `(Live 2021)` is not compared as part of the name, and still says that the record is live.
+- **Versions** are read from every name that the files give the album, as it is written. A release's disambiguation is what its service tells it from others of its title by, such as `acoustic re-recording`. It is of that very release, so it counts as a title does. A note such as `(Live 2021)` is not compared as part of the name, and still says that the record is live.
 - **A release** fits as a whole. Its tracks on every disc are compared with all the files. Only media that disc IDs name can stand for it ("By disc" above).
 - **Hidden tracks** before a disc's first are compared when there are as many files as tracks with them, and left out otherwise.
-- **Hidden files** are those numbered 0, by `file_numbers`. That is in `describing_hash` only for an album that has one, so the hashes of every other are what they were.
+- **Hidden files** are those numbered 0, by `file_numbers`: by their tags, or by the start of their names when the tags have no number ([`docs/internals/identity.md`](identity.md), "Tag extraction"). That is in `describing_hash` only for an album that has one, so the hashes of every other are what they were.
 - **An artist** is compared by the name that the release credits and by their own name at the service, where that is another.
 - **Various artists** on the release fit files whose album artist says so, or that name more than 2 track artists and more than one for every 3 files.
 
@@ -376,6 +377,8 @@ pace_ms = 0
 - An album whose tags give a shortened name does not fit a release with the fuller name, even when a CUE sheet beside the files has the fuller one.
 - There is no search by name.
 - Files that hold some of a release's hidden tracks and not others do not fit.
+- A match that was stored before a release's disambiguation was kept apart has it among its version notes, where the looser test may excuse it when a tag changes. A lookup puts it right.
+- A disambiguation that says how an edition was mixed, such as `remixed and remastered`, counts as a version. Files that do not say so do not fit that edition, and may fit another of the album by their discs.
 - One track without a length keeps a release from fitting exactly, so also from being suggested by its table of contents. Discogs leaves out many.
 - Discogs gives no version note and no title of the album apart from the release's, so for its releases a version is read from the title alone.
 - An album of untitled tracks fits only a release that an ID names and that has the same placeholders. Where the service has no lengths either, the names, the number of tracks and the ID are all there is to tell it by.

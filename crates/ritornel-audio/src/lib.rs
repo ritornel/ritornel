@@ -25,7 +25,7 @@ use symphonia::core::errors::Error as Symphonia;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::{MetadataOptions, RawValue, StandardVisualKey, Visual};
+use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag, StandardVisualKey, Visual};
 
 /// The scheme of the audio hash this reader computes.
 pub const HASH_SCHEME: u32 = 1;
@@ -423,11 +423,20 @@ fn read_tags(format: &mut dyn FormatReader, mut visuals: Option<VisualSink<'_>>)
                             _ => false,
                         }
                 });
-                tags.extend(
-                    frames
-                        .filter_map(|frame| frame.first())
-                        .map(|read| tag(block, read)),
-                );
+                let mut all = container.tags.iter();
+                let is_numbered = all.any(|of| matches!(of.std, Some(StandardTag::TrackNumber(_))));
+                tags.extend(frames.filter_map(|frame| frame.first()).map(|read| {
+                    let mut tag = tag(block, read);
+                    // The number of an MP4 atom is left out when it is 0, and
+                    // its total alone would be taken for the number.
+                    if !is_numbered
+                        && tag.key == "trkn"
+                        && let Some(StandardTag::TrackTotal(total)) = read.std
+                    {
+                        tag.values = vec![format!("0/{total}")];
+                    }
+                    tag
+                }));
                 if let Some(sink) = visuals.as_mut() {
                     for found in &container.visuals {
                         let pic = visual(found);

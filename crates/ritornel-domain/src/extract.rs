@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::payload::{Payload, Tag};
 
 /// The version of this extractor. Claims are rebuilt when it changes.
-pub const EXTRACTOR_VERSION: i64 = 5;
+pub const EXTRACTOR_VERSION: i64 = 6;
 
 /// The kind of entity a claim describes. It is never a pointer to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -500,6 +500,14 @@ fn from_file_name(path: &str) -> (Option<u32>, Option<String>) {
     }
 }
 
+/// Whether a file's name begins with its track's number, and that is not 0. The
+/// first number of `1-00` is its disc's.
+fn is_numbered_in_name(path: &str) -> bool {
+    let (number, title) = from_file_name(path);
+    let after = title.as_deref().and_then(leading_number);
+    number.is_some_and(|number| number > 0) && after != Some(0)
+}
+
 /// Extracts every claim one payload makes.
 pub fn extract(payload: &Payload) -> Vec<Claim> {
     let mut claims = Vec::new();
@@ -556,43 +564,33 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
     // then the total. The others hold `3` or `3/12`.
     let track = values(payload, names::TRACK);
     let disc = values(payload, names::DISC);
-    let total = |position: &[&str], totals: &[&str]| {
-        let positive = |n: &u32| *n > 0;
-        position
-            .first()
-            .and_then(|value| after_slash(value))
-            .filter(positive)
-            .or_else(|| {
-                totals
-                    .iter()
-                    .find_map(|value| leading_number(value).filter(positive))
-            })
-            .or_else(|| {
-                position
-                    .get(1)
-                    .and_then(|value| leading_number(value))
-                    .filter(positive)
-            })
+    let totals = |position: &[&str], stated: &[&str]| -> Vec<u32> {
+        let after = position.first().and_then(|value| after_slash(value));
+        let second = position.get(1).and_then(|value| leading_number(value));
+        let stated = stated.iter().filter_map(|value| leading_number(value));
+        after.into_iter().chain(stated).chain(second).collect()
     };
-    let track_total = total(&track, &values(payload, names::TRACK_TOTAL));
-    let disc_total = total(&disc, &values(payload, names::DISC_TOTAL));
-    let position = |values: &[&str]| {
-        values
-            .first()
-            .and_then(|v| leading_number(v))
-            .filter(|n| *n > 0)
-    };
+    let known = |totals: &[u32]| totals.iter().copied().find(|total| *total > 0);
+    let track_totals = totals(&track, &values(payload, names::TRACK_TOTAL));
+    let track_total = known(&track_totals);
+    let disc_total = known(&totals(&disc, &values(payload, names::DISC_TOTAL)));
+    let position = |values: &[&str]| values.first().and_then(|value| leading_number(value));
+    // A track may be numbered 0, before its disc's first. It is not when it is 0
+    // of 0, nor when the file's name has another number: some taggers write 0
+    // for want of one.
+    let is_unset = track_total.is_none() && !track_totals.is_empty();
+    let is_track = |number: &u32| *number > 0 || !is_unset && !is_numbered_in_name(&payload.path);
     metadata(
         TrackAppearance,
         "track_number",
-        number(position(&track)),
+        number(position(&track).filter(is_track)),
         tags,
     );
     metadata(TrackAppearance, "track_total", number(track_total), tags);
     metadata(
         TrackAppearance,
         "disc_number",
-        number(position(&disc)),
+        number(position(&disc).filter(|number| *number > 0)),
         tags,
     );
     metadata(TrackAppearance, "disc_total", number(disc_total), tags);
@@ -1065,6 +1063,50 @@ mod tests {
             ],
         ));
         assert!(!claims.iter().any(|c| c.name.ends_with("_total")));
+    }
+
+    #[test]
+    fn track_may_be_numbered_0() {
+        let track = |name: &str, tags: Vec<Tag>| {
+            Facts::from_claims(&extract(&payload(&format!("a/{name}"), tags))).track
+        };
+        let hidden = "Tin Overture.flac";
+        for tags in [
+            vec![tag("TRACKNUMBER", "0")],
+            vec![tag("TRCK", "00")],
+            vec![tag("TRCK", "0/12")],
+            vec![tag("trkn", "0"), tag("trkn", "12")],
+            vec![tag("TRACKNUMBER", "0"), tag("TRACKTOTAL", "12")],
+        ] {
+            assert_eq!(track(hidden, tags.clone()), Some(0), "{tags:?}");
+        }
+        // 0 of 0 is no number at all.
+        for tags in [
+            vec![tag("TRCK", "0/0")],
+            vec![tag("trkn", "0"), tag("trkn", "0")],
+            vec![tag("TRACKNUMBER", "0"), tag("TRACKTOTAL", "0")],
+        ] {
+            assert_eq!(track(hidden, tags.clone()), None, "{tags:?}");
+        }
+        for (name, expected) in [
+            ("00 Tin Overture.flac", Some(0)),
+            ("1-00 Tin Overture.flac", Some(0)),
+            ("1979.flac", Some(0)),
+            // As a tagger has it that writes 0 for want of a number.
+            ("03 Relay.flac", Some(3)),
+            ("1-03 Relay.flac", Some(1)),
+        ] {
+            let found = track(name, vec![tag("TRACKNUMBER", "0")]);
+            assert_eq!(found, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn disc_is_never_numbered_0() {
+        let claims = extract(&payload("x.flac", vec![tag("DISCNUMBER", "0/2")]));
+        let facts = Facts::from_claims(&claims);
+        assert_eq!(facts.disc, None);
+        assert!(claims.iter().any(|c| c.name == "disc_total"));
     }
 
     #[test]

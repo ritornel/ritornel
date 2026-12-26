@@ -62,6 +62,7 @@ fn release(count: usize) -> Candidate {
         link: None,
         album_title: None,
         version_notes: Vec::new(),
+        disambiguation: None,
         artists: texts(&[MOSS]),
         tracks: tracks
             .map(|(place, title)| CandidateTrack {
@@ -70,6 +71,7 @@ fn release(count: usize) -> Candidate {
                 length_ms: length(place),
             })
             .collect(),
+        edition_track_count: None,
     }
 }
 
@@ -241,9 +243,9 @@ fn title_of_symbols_matches_only_itself() {
         (" ", " ", false),
         ("", "!", false),
     ] {
-        let found = same_title(&title_key(ours), &title_key(theirs), step.limits().fit);
+        let found = same_title(&title_key(ours).0, &title_key(theirs).0, step.limits().fit);
         assert_eq!(found, same, "{ours} / {theirs}");
-        let found = same_title(&title_key(theirs), &title_key(ours), step.limits().fit);
+        let found = same_title(&title_key(theirs).0, &title_key(ours).0, step.limits().fit);
         assert_eq!(found, same, "{theirs} / {ours}");
     }
 }

@@ -101,11 +101,15 @@ async fn discs_of_a_larger_set_attach_it() {
     assert_eq!(asked(&fake), [disc_id(&FIRST), second.clone()]);
     assert_eq!(found.outcome, DecisionOutcome::Attached);
     // With the media that the files are, and no others.
-    assert_eq!(found.matched.as_ref().unwrap().tracks.len(), 6);
+    let matched = found.matched.clone().unwrap();
+    assert_eq!(matched.tracks.len(), 6);
+    assert_eq!(matched.summary().track_count, 9);
 
     // So it still fits by itself once a tag has changed.
     store(&rig, found);
     assert_eq!(fate(&rig, ""), SETTLED);
+    let mut stored = rig.library.identifiable().unwrap().unwrap().decisions;
+    assert_eq!(stored.pop_first().unwrap().1.matched, Some(matched));
     for (disc, songs, seed) in [("1", FIRST, 10), ("2", SECOND, 20)] {
         let tags = [("TALB", "Tin Weather!"), ("TPOS", disc)];
         files(&mut rig, &format!("{FOLDER}/CD{disc}"), &songs, seed, &tags);
@@ -146,6 +150,35 @@ async fn file_numbered_0_is_hidden_and_still_attaches() {
     assert_eq!(found.outcome, DecisionOutcome::Attached);
     store(&rig, found);
     assert_eq!(fate(&rig, ""), SETTLED);
+}
+
+/// Its tag alone numbers it, whatever its name begins with.
+#[tokio::test]
+async fn file_tagged_0_is_hidden_by_any_name() {
+    for name in ["HTOA", "1-00 Tin Overture"] {
+        let mut rig = Rig::new();
+        let on = [("TALB", "Tin Weather"), ("TPOS", "1")];
+        files(&mut rig, FOLDER, &FIRST, 10, &on);
+        write(
+            &mut rig,
+            &format!("{FOLDER}/rip.log"),
+            log(&FIRST, 0).as_bytes(),
+        );
+        let mut tags = vec![("TIT2", "Tin Overture"), ("TPE1", "Moss Arcade")];
+        tags.extend([("TRCK", "0"), ("TALB", "Tin Weather"), ("TPOS", "1")]);
+        write(
+            &mut rig,
+            &format!("{FOLDER}/{name}.aiff"),
+            &aiff(300, 40, &tags),
+        );
+        rig.scan();
+        let evidence = only(&rig);
+        let hidden: Vec<_> = evidence.album.files.iter().map(|of| of.hidden).collect();
+        assert_eq!(hidden, [true, false, false, false], "{name}");
+        assert_eq!(evidence.discs, [disc(&FIRST, 1)], "{name}");
+        let found = found(&evidence, &one()).await;
+        assert_eq!(attached(found).0, "disc_id", "{name}");
+    }
 }
 
 /// Nothing is written of the others, so what was decided about them stands.
