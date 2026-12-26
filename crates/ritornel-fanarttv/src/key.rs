@@ -36,28 +36,25 @@ pub struct Key {
 }
 
 impl Key {
-    /// Finds the program's key: the one that this build was given, else in the
-    /// environment, else in [`KEY_FILE`] in `data_dir`. The personal one is looked
-    /// for in the environment and in [`CLIENT_KEY_FILE`]. `None` if there is no key
-    /// to ask with. An error is about a file that cannot be used, and never says
-    /// what is in it.
+    /// Finds the program's key: in the environment, else in [`KEY_FILE`] in
+    /// `data_dir`, else the one that this build was given. So a listener's own goes
+    /// before what is built in. The personal one is looked for in the environment
+    /// and in [`CLIENT_KEY_FILE`]. `None` if there is no key to ask with. An error
+    /// is about a file that cannot be used, and never says what is in it.
     pub fn find(
         env: impl Fn(&str) -> Option<String>,
         data_dir: &Path,
     ) -> Result<Option<Self>, Error> {
-        Self::find_after(BUILT_IN, env, data_dir)
+        Self::find_or(BUILT_IN, env, data_dir)
     }
 
-    fn find_after(
+    fn find_or(
         built_in: &str,
         env: impl Fn(&str) -> Option<String>,
         data_dir: &Path,
     ) -> Result<Option<Self>, Error> {
-        let project = match Secret::new(built_in) {
-            Some(key) => Some(key),
-            None => Secret::find(KEY_VARIABLE, KEY_FILE, &env, data_dir)?,
-        };
-        let Some(project) = project else {
+        let given = Secret::find(KEY_VARIABLE, KEY_FILE, &env, data_dir)?;
+        let Some(project) = given.or_else(|| Secret::new(built_in)) else {
             return Ok(None);
         };
         let personal = Secret::find(CLIENT_KEY_VARIABLE, CLIENT_KEY_FILE, &env, data_dir)?;
@@ -85,18 +82,18 @@ mod tests {
     }
 
     #[test]
-    fn key_of_the_build_comes_first_and_the_file_last() {
+    fn listeners_key_comes_before_that_of_the_build() {
         let dir = tempfile::tempdir().unwrap();
-        write_key(dir.path(), KEY_FILE, "file\n");
         let env = |name: &str| (name == KEY_VARIABLE).then(|| "env".to_owned());
         let project = |built_in: &str, is_set: bool| {
             let env = |name: &str| env(name).filter(|_| is_set);
-            let found = Key::find_after(built_in, env, dir.path());
+            let found = Key::find_or(built_in, env, dir.path());
             exposed(&found.unwrap().unwrap()).0.to_owned()
         };
-        assert_eq!(project("built in", true), "built in");
-        assert_eq!(project("", true), "env");
-        assert_eq!(project("", false), "file");
+        assert_eq!(project("built in", false), "built in");
+        write_key(dir.path(), KEY_FILE, "file\n");
+        assert_eq!(project("built in", false), "file");
+        assert_eq!(project("built in", true), "env");
     }
 
     #[test]
@@ -104,14 +101,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_key(dir.path(), CLIENT_KEY_FILE, "file");
         let env = |name: &str| (name == CLIENT_KEY_VARIABLE).then(|| "env".to_owned());
-        let found = Key::find_after("ours", env, dir.path()).unwrap().unwrap();
+        let found = Key::find_or("ours", env, dir.path()).unwrap().unwrap();
         assert_eq!(exposed(&found), ("ours", Some("env")));
-        let found = Key::find_after("ours", |_| None, dir.path())
-            .unwrap()
-            .unwrap();
+        let found = Key::find_or("ours", |_| None, dir.path()).unwrap().unwrap();
         assert_eq!(exposed(&found), ("ours", Some("file")));
         // Alone it is not enough.
-        let alone = Key::find_after("", env, dir.path()).unwrap();
+        let alone = Key::find_or("", env, dir.path()).unwrap();
         assert!(alone.is_none());
     }
 
@@ -123,7 +118,7 @@ mod tests {
                 (name == KEY_VARIABLE && file == CLIENT_KEY_FILE).then(|| "env".to_owned())
             };
             std::fs::create_dir(dir.path().join(file)).unwrap();
-            let refused = Key::find_after("", env, dir.path()).unwrap_err();
+            let refused = Key::find_or("built in", env, dir.path()).unwrap_err();
             assert!(refused.to_string().contains(file), "{refused}");
         }
     }

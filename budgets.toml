@@ -163,12 +163,12 @@
 # the types of the calls (213), the commands in ritornelctl (232), and what runs at
 # the end of a catalog projection in the store (25).
 # The desktop artwork chooser, Undo and the album page's source credit add 1,064.
-# Portraits and headers of artists add 1,060: crates for Fanart.tv (220),
-# TheAudioDB (193) and Wikimedia Commons (436), what an artist is and their links in
-# MusicBrainz's crate (85), Discogs's pictures of an artist (1, as the file of its
-# token is now read in one place for every source), credentials and the types in the
-# plugin boundary (122), and a credit without a link in the engine (3).
-max_shipped_loc = 249348
+# Portraits and headers of artists add 1,083: crates for Fanart.tv (234),
+# TheAudioDB (191) and Wikimedia Commons (446), what an artist is and their links in
+# MusicBrainz's crate (85), Discogs's pictures of an artist (7, as the file of its
+# token is now read in one place for every source), and credentials and the types in
+# the plugin boundary (121). A credit without a link takes 1 from the engine.
+max_shipped_loc = 249371
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -405,8 +405,8 @@ shipped = true
 # What an album still is that a cover was found by, and what is stored of an offer,
 # add 54, and the covers of a service that is not asked any more 29.
 # The tiles of the pictures that an album can show add 212.
-# A credit that may have no link adds 3.
-max_loc = 12714
+# A credit that may have no link takes 1.
+max_loc = 12710
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -466,9 +466,9 @@ shipped = true
 # Its key and its name add 2, and which IDs are of its releases 3.
 # Its pace as a constant of its own adds 1.
 # Offering the picture of a release that it told of before adds 55.
-# Offering an artist's pictures adds 44. Reading the token's file moves to
+# Offering an artist's pictures adds 50. Reading the token's file moves to
 # `ritornel-source`: 43 fewer.
-max_loc = 972
+max_loc = 978
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
@@ -481,20 +481,20 @@ max_loc = 239
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its two keys are found.
-max_loc = 220
+max_loc = 234
 
 [crates."crates/ritornel-theaudiodb"]
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its key is found.
-max_loc = 193
+max_loc = 191
 
 [crates."crates/ritornel-wikimedia"]
 baseline_loc = 0
 shipped = true
 # The requests to Wikidata and Commons, the readers of their replies, and the
 # credit, whose author comes as HTML.
-max_loc = 436
+max_loc = 446
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -526,8 +526,8 @@ shipped = true
 # Finding a credential in the environment or in a file that its owner alone may
 # read, which was in Discogs's crate, adds 67, and one in a header of its own 15.
 # The kinds of an artist's pictures, what an artist is with their links, and which
-# IDs are MusicBrainz's and Wikidata's add 40.
-max_loc = 1283
+# IDs are MusicBrainz's and Wikidata's add 39.
+max_loc = 1282
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

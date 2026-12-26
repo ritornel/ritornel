@@ -218,20 +218,22 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
 /// without pictures.
 #[derive(Deserialize)]
 struct ArtistPage {
-    /// Not used: a reply without it is about no artist.
-    #[serde(rename = "id")]
-    _id: NonZeroU64,
+    id: Option<NonZeroU64>,
     #[serde(default, deserialize_with = "usable")]
     images: Vec<Image>,
 }
 
-/// Reads the pictures of an artist, the main ones first and otherwise in
-/// Discogs's order.
-pub(crate) fn read_artist_pictures(body: &str) -> Result<Vec<Picture>, Error> {
+/// Reads the number that an artist goes by, if the reply says, and their pictures,
+/// the main ones first and otherwise in Discogs's order. The number is another than
+/// was asked for where the artist was merged into that one.
+pub(crate) fn read_artist(body: &str) -> Result<(Option<NonZeroU64>, Vec<Picture>), Error> {
     let artist: ArtistPage = parse("artist", body)?;
     let mut pictures = pictures(artist.images);
+    if artist.id.is_none() && pictures.is_empty() {
+        return Err(unexpected("artist", "neither an ID nor a picture"));
+    }
     pictures.sort_by_key(|picture| !picture.is_primary);
-    Ok(pictures)
+    Ok((artist.id, pictures))
 }
 
 /// The pictures that have an address.

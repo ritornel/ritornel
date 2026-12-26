@@ -545,6 +545,21 @@ async fn pictures_of_an_artist_are_offered_with_the_main_one_first() {
 }
 
 #[tokio::test]
+async fn credit_links_to_the_artist_that_the_reply_names() {
+    let fake = FakeDiscogs::start();
+    let discogs = discogs(&fake);
+    let key = artist_key("72");
+    for (id, page) in [(json!(80), "80"), (json!(null), "72")] {
+        let artist = json!({"id": id, "images": [image("primary", "face", 500)]});
+        fake.artist(72, 200, &artist.to_string());
+        let offer = discogs.offers(&key, Interactive).await.unwrap().remove(0);
+        assert_eq!(offer.found_by, key);
+        let link = offer.credit.unwrap().link.unwrap();
+        assert_eq!(link, format!("https://www.discogs.com/artist/{page}"));
+    }
+}
+
+#[tokio::test]
 async fn artist_without_pictures_is_an_answer() {
     let fake = FakeDiscogs::start();
     fake.artist(72, 200, r#"{"id":72,"name":"Wren Calloway"}"#);

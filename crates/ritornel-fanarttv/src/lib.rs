@@ -126,6 +126,11 @@ fn path(key: &PictureKey) -> Option<String> {
 /// The parts of a reply that are read. It leaves out a kind that it has none of.
 #[derive(Deserialize)]
 struct Reply {
+    /// `error` when it fails, and what went wrong.
+    #[serde(default)]
+    status: Value,
+    #[serde(default, alias = "error message")]
+    error: Value,
     #[serde(default)]
     artistthumb: Vec<Picture>,
     #[serde(default)]
@@ -147,13 +152,26 @@ struct Picture {
 /// Reads the pictures in a reply, the most liked of each kind first and otherwise
 /// in Fanart.tv's order. It uses no network and no clock.
 fn read_pictures(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error> {
+    let unexpected = |problem: &str| {
+        Error::unreadable(format!("Fanart.tv's reply is not as expected: {problem}"))
+    };
+    // Serde would read a list as an artist without pictures.
+    if !body.trim_start().starts_with('{') {
+        return Err(unexpected("no object"));
+    }
     // Only where it went wrong: serde's own message quotes the reply.
     let reply: Reply = serde_json::from_str(body).map_err(|error| {
         let (line, column) = (error.line(), error.column());
-        Error::unreadable(format!(
-            "Fanart.tv's reply is not as expected: line {line}, column {column}"
-        ))
+        unexpected(&format!("line {line}, column {column}"))
     })?;
+    if reply.status == "error" || !reply.error.is_null() {
+        let said = text(&reply.error).to_ascii_lowercase();
+        return Err(if said.contains("api key") || said.contains("api_key") {
+            Error::denied("Fanart.tv refuses the key")
+        } else {
+            Error::source("Fanart.tv could not answer: ask again later")
+        });
+    }
     let mut offers = Vec::new();
     for (kind, name, mut pictures) in [
         (
@@ -190,8 +208,10 @@ fn read_pictures(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Erro
 }
 
 impl Picture {
-    fn likes(&self) -> i64 {
-        text(&self.likes).trim().parse().unwrap_or(0)
+    /// None for what is no number, and the most there can be for one too large.
+    fn likes(&self) -> u64 {
+        let likes = text(&self.likes).trim().parse::<f64>();
+        likes.map_or(0, |likes| likes as u64)
     }
 }
 

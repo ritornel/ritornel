@@ -46,6 +46,8 @@ async fn most_liked_of_each_kind_comes_first() {
             picture(thumb, 5, json!("1")),
             picture(thumb, 6, json!("many")),
             picture(thumb, 7, json!(9)),
+            picture(thumb, 9, json!("-3")),
+            picture(thumb, 10, json!("99999999999999999999")),
         ],
         "hdmusiclogo": [picture("hdmusiclogo", 8, json!("99"))],
         "albums": {},
@@ -66,7 +68,7 @@ async fn most_liked_of_each_kind_comes_first() {
             link: None,
         }),
     };
-    let mut expected: Vec<_> = [4, 7, 3, 5, 6]
+    let mut expected: Vec<_> = [10, 4, 7, 3, 5, 6, 9]
         .map(|id| offer(PictureKind::ArtistPortrait, thumb, id))
         .into();
     expected.extend([2, 1].map(|id| offer(PictureKind::ArtistHeader, background, id)));
@@ -149,11 +151,44 @@ async fn unknown_artist_is_an_answer() {
 #[tokio::test]
 async fn reply_that_is_not_as_expected_is_a_failure() {
     let fake = fake();
-    for body in ["SENTINEL", "[]x", r#"{"artistthumb":"SENTINEL"}"#] {
+    for body in [
+        "SENTINEL",
+        "[]x",
+        "[]",
+        "null",
+        r#"{"artistthumb":"SENTINEL"}"#,
+    ] {
         fake.reply(format!("music/{ID}"), 200, &JSON, body);
         let failed = fanart(&fake, None).offers(&artist(ID), Interactive).await;
         let failed = failed.unwrap_err();
         assert!(failed.is_unreadable(), "{failed}");
+        assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
+    }
+}
+
+#[tokio::test]
+async fn error_in_a_reply_is_no_answer() {
+    let fake = fake();
+    for (body, is_denied) in [
+        (r#"{"status":"error"}"#, false),
+        (
+            r#"{"status":"error","error message":"SENTINEL down"}"#,
+            false,
+        ),
+        (
+            r#"{"status":"error","error message":"A valid API key is required"}"#,
+            true,
+        ),
+        (
+            r#"{"error":"missing api_key or client_key parameter"}"#,
+            true,
+        ),
+    ] {
+        fake.reply(format!("music/{ID}"), 200, &JSON, body);
+        let failed = fanart(&fake, None).offers(&artist(ID), Interactive).await;
+        let failed = failed.unwrap_err();
+        assert_eq!(failed.is_denied(), is_denied, "{body}");
+        assert!(!failed.is_unreadable(), "{body}");
         assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
     }
 }

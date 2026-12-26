@@ -45,7 +45,7 @@ use ritornel_source::{
 };
 
 pub use crate::reply::read_release;
-use crate::reply::{Pagination, read_artist_pictures, read_editions, unexpected};
+use crate::reply::{Pagination, read_artist, read_editions, unexpected};
 pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};
 
 /// Where Discogs's web service is.
@@ -180,8 +180,11 @@ impl Discogs {
         if reply.status == 404 {
             return Ok(Vec::new());
         }
-        let pictures = read_artist_pictures(&reply.body)?;
-        let offers = pictures.iter().map(|picture| offer_of(artist, picture));
+        let (number, pictures) = read_artist(&reply.body)?;
+        let number = number.map(|number| ExternalId::new(ARTIST, number.to_string()));
+        let shown_at = page(number.as_ref().unwrap_or(artist));
+        let offers = pictures.iter();
+        let offers = offers.map(|picture| offer_of(artist, shown_at.clone(), picture));
         Ok(offers.collect())
     }
 
@@ -291,8 +294,9 @@ pub fn page(id: &ExternalId) -> Option<String> {
     Some(format!("https://www.discogs.com/{kind}/{}", id.value))
 }
 
-/// A picture that Discogs has of the release or the artist with this ID.
-fn offer_of(id: &ExternalId, picture: &Picture) -> PictureOffer {
+/// A picture that Discogs has of the release or the artist with this ID, and the
+/// page that it is credited to.
+fn offer_of(id: &ExternalId, page: Option<String>, picture: &Picture) -> PictureOffer {
     let is_artist = id.scheme == ARTIST;
     PictureOffer {
         kind: if is_artist {
@@ -307,7 +311,7 @@ fn offer_of(id: &ExternalId, picture: &Picture) -> PictureOffer {
         size: (picture.width > 0 && picture.height > 0).then_some((picture.width, picture.height)),
         credit: Some(PictureCredit {
             line: CREDIT_LINE.to_owned(),
-            link: page(id),
+            link: page,
         }),
     }
 }
@@ -386,7 +390,8 @@ impl PictureSource for Discogs {
         let pictures = &release.details.pictures;
         let main = pictures.iter().find(|of| of.is_primary);
         let shown = main.or(pictures.first()).filter(|_| takes(id));
-        shown.map(|of| offer_of(id, of)).into_iter().collect()
+        let offer = shown.map(|of| offer_of(id, page(id), of));
+        offer.into_iter().collect()
     }
 
     fn download<'a>(

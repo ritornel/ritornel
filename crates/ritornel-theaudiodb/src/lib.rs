@@ -102,12 +102,12 @@ impl TheAudioDb {
             .join(priority)
             .get(&format!("artist-mb.php?i={id}"), MAX_REPLY_BYTES)
             .await?;
-        // An artist that it does not know is a reply with none. This is about the
-        // key.
+        // An artist that it does not know is a 200 with none. This is how it answers
+        // a wrong key, in JSON. A page with a 404, as from a proxy, never gets here.
         if reply.status == 404 {
             return Err(Error::denied("TheAudioDB does not know the key (404)"));
         }
-        read_pictures(&reply.body, &id, key)
+        read_pictures(&reply.body, key)
     }
 }
 
@@ -142,7 +142,7 @@ struct Artist {
 }
 
 /// Reads the pictures of the artist in a reply. It uses no network and no clock.
-fn read_pictures(body: &str, id: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error> {
+fn read_pictures(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error> {
     // Only where it went wrong: serde's own message quotes the reply.
     let reply: Reply = serde_json::from_str(body).map_err(|error| {
         let (line, column) = (error.line(), error.column());
@@ -154,18 +154,20 @@ fn read_pictures(body: &str, id: &str, key: &PictureKey) -> Result<Vec<PictureOf
         return Ok(Vec::new());
     };
     let pictures = [
-        (PictureKind::ArtistPortrait, "thumb", artist.thumb),
-        (PictureKind::ArtistHeader, "fanart", artist.fanart),
-        (PictureKind::ArtistHeader, "fanart2", artist.fanart2),
-        (PictureKind::ArtistHeader, "fanart3", artist.fanart3),
-        (PictureKind::ArtistHeader, "fanart4", artist.fanart4),
+        (PictureKind::ArtistPortrait, artist.thumb),
+        (PictureKind::ArtistHeader, artist.fanart),
+        (PictureKind::ArtistHeader, artist.fanart2),
+        (PictureKind::ArtistHeader, artist.fanart3),
+        (PictureKind::ArtistHeader, artist.fanart4),
     ];
-    let offers = pictures.into_iter().filter_map(|(kind, name, address)| {
+    let offers = pictures.into_iter().filter_map(|(kind, address)| {
         let address = address.filter(|address| !address.trim().is_empty())?;
+        // Its path, and not the field that it is in, which another picture may take.
+        let (_, path) = address.split_once("/images/").unwrap_or(("", &address));
         Some(PictureOffer {
             kind,
             found_by: key.clone(),
-            reference: format!("{id}/{name}"),
+            reference: path.to_owned(),
             address,
             size: None,
             credit: Some(PictureCredit {

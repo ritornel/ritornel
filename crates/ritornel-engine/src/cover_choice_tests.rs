@@ -1,13 +1,19 @@
 //! What a listener has an album show, as the ledger keeps it and as it follows the
 //! files that it was said about.
 
+use std::collections::HashMap;
+
 use ritornel_contract::AlbumRef;
 use ritornel_domain::artwork::KeyKind;
 
 use ritornel_store::{InvalidationSet, WriteScope};
 
-use crate::artwork::{CoverChoice, CoverChoices, OfferId, PickedCover};
-use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, store};
+use crate::artwork::{
+    AlbumCoverInput, CoverAnswer, CoverChoice, CoverChoices, CoverOffer, CoverPolicy, OfferId,
+    PickedCover,
+};
+use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, store, subject};
+use crate::cover_tiles::tiles;
 use crate::covers::{Covers, FetchedPicture};
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
@@ -643,4 +649,48 @@ fn seen_changes_with_the_picture_of_a_pick() {
     let seen = choices(&rig, of).seen;
     lose_pictures(&rig, &covers);
     assert_ne!(choices(&rig, of).seen, seen);
+}
+
+/// The tile has it, and so has what is kept of the pick and what shows by it.
+#[test]
+fn credit_without_a_link_stays_with_a_pick() {
+    let (rig, covers, of) = album(&["front"]);
+    let input = AlbumCoverInput {
+        artist: "Moss Arcade",
+        title: "Tin Weather",
+        matched: None,
+    };
+    let policy = CoverPolicy::shipped().unwrap();
+    let by = policy.rules().find_map(|rule| input.key_of(rule));
+    let by = by.unwrap().asked_by();
+    let answer = CoverAnswer {
+        of: subject(&rig.library, of),
+        by: by.clone(),
+        cassette_only: false,
+        offers: vec![CoverOffer {
+            reference: "back".to_owned(),
+            address: "https://pictures.invalid/back".to_owned(),
+            size: None,
+            credit: Some(("Fanart.tv".to_owned(), None)),
+        }],
+    };
+    assert!(rig.library.store_cover_answer(answer).unwrap());
+    let back = OfferId {
+        release: of,
+        by,
+        reference: "back".to_owned(),
+    };
+    store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
+    let tile = tiles(&input, &policy, &choices(&rig, of), &HashMap::new())
+        .tiles
+        .remove(0);
+    let source = &tile.sources[0];
+    let credit = (source.credit.as_deref(), source.credit_url.as_deref());
+    assert_eq!(credit, (Some("Fanart.tv"), None));
+    let pick = tile.pick.unwrap();
+    choose(&rig, of, CoverChoice::Picture(pick.clone())).unwrap();
+    let kept = choices(&rig, of).chosen.unwrap().picked;
+    assert_eq!(kept, Some(pick));
+    let shown = "SELECT credit_line, credit_url IS NULL FROM artwork_display";
+    assert_eq!(rig.rows(shown), ["Fanart.tv|1"]);
 }

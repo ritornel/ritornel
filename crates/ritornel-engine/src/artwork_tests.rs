@@ -312,6 +312,33 @@ fn new_answer_takes_the_place_of_the_old() {
 }
 
 #[test]
+fn credit_without_a_link_is_stored_and_shown() {
+    let (rig, release) = album();
+    let credit = Some(("Fanart.tv".to_owned(), None));
+    let answer = CoverAnswer {
+        of: subject(&rig.library, release),
+        by: by(KeyKind::Names),
+        cassette_only: false,
+        offers: vec![CoverOffer {
+            reference: "front".to_owned(),
+            address: "https://pictures.invalid/front".to_owned(),
+            size: None,
+            credit: credit.clone(),
+        }],
+    };
+    assert!(rig.library.store_cover_answer(answer).unwrap());
+    let record = rig.library.cover_record(release).unwrap().unwrap();
+    assert_eq!(record.answers[0].offers[0].0.credit, credit);
+    let front = offer(release, KeyKind::Names, "front");
+    show(&rig, &covers(&rig), &front, png(80, [200, 30, 30]));
+    let album = AlbumRef::Release { id: release.into() };
+    let page = rig.library.album_page(album).unwrap().unwrap();
+    let source = page.cover_source.unwrap();
+    let shown = (source.credit.as_deref(), source.credit_url);
+    assert_eq!(shown, (Some("Fanart.tv"), None));
+}
+
+#[test]
 fn key_of_a_match_needs_one() {
     let (rig, release) = album();
     let answer = CoverAnswer {

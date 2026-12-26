@@ -31,7 +31,7 @@ A **hub** is the single `ritornel-server` allowed to write a `library.db` (enfor
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds 21 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
+The main Cargo workspace (`Cargo.toml`) holds 24 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
 
 | Path | Role |
 |---|---|
@@ -46,7 +46,7 @@ The main Cargo workspace (`Cargo.toml`) holds 21 shipped library crates, 2 shipp
 | `crates/ritornel-transcode` | Encoder profiles and probing, content-addressed derivative disk cache, worker pool, and ephemeral transfer packaging over `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract`. No `ritornel-engine`, device crates, or platform audio dependency. |
 | `crates/ritornel-engine` | Backups, portable sync planning, database inspection, test fixtures, and wiring between catalog, history, transcode, playback, and stores. No networking or audio output. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch, TLS/loopback/in-memory transports, and typed contract calls. |
-| `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, `DiscSource`, `PictureSource`). Its `client` feature adds the rate-limited HTTP client that web-service plugins share. |
+| `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, `DiscSource`, `PictureSource`). It also finds and hides a listener's credentials (`secret::Secret`). Its `client` feature adds the rate-limited HTTP client that web-service plugins share. |
 | `crates/ritornel-device` | Traits and transport-independent types for synced portable players and folders (`DeviceDriver`, `DeviceSession`, `MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`) plus the shared mounted-volume session. |
 | `crates/ritornel-device-rockbox` | Rockbox portable-player driver implementing `ritornel-device`. |
 | `crates/ritornel-device-zune` | Microsoft Zune MTPZ driver implementing `ritornel-device`. |
@@ -55,6 +55,9 @@ The main Cargo workspace (`Cargo.toml`) holds 21 shipped library crates, 2 shipp
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue`, `CreditSource` and `DiscSource`, with the Cover Art Archive as a `PictureSource`, behind the server's `musicbrainz` feature. |
 | `crates/ritornel-discogs` | Discogs plugin implementing `ritornel-source`'s `CreditSource`, `EditionSource` and `PictureSource` with the listener's own token. |
 | `crates/ritornel-itunes` | iTunes plugin implementing `ritornel-source`'s `PictureSource` behind the server's `itunes` feature. |
+| `crates/ritornel-fanarttv` | Fanart.tv plugin implementing `ritornel-source`'s `PictureSource` for artists. The server does not link it yet. |
+| `crates/ritornel-theaudiodb` | TheAudioDB plugin implementing `ritornel-source`'s `PictureSource` for artists. The server does not link it yet. |
+| `crates/ritornel-wikimedia` | Wikimedia Commons plugin implementing `ritornel-source`'s `PictureSource` for artists and credited people, by their Wikidata item or a file's name. The server does not link it yet. |
 | `crates/ritornel-windows` | Safe wrappers around the Win32 and WinRT calls the standard library cannot make (byte-range locks, file identity, relative folder traversal, durable renames, interrupt clock, machine GUID/name, locale, hidden shutdown window, and System Media Transport Controls behind `media`). Empty on non-Windows. |
 | `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
@@ -79,6 +82,7 @@ ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desk
 ritornel-ui       ◄── ritornel-desktop-gpui
 ritornel-source   ◄── ritornel-history, ritornel-engine, ritornel-server
 ritornel-source   ◄── ritornel-lastfm, ritornel-musicbrainz, ritornel-discogs, ritornel-itunes ◄── ritornel-server (optional)
+ritornel-source   ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wikimedia
 ritornel-device   ◄── ritornel-history (optional), ritornel-engine (optional)
 ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional)
 ritornel-device   ◄── ritornel-device-zune    ◄── ritornel-sync (optional)
@@ -86,7 +90,7 @@ ritornel-device   ◄── ritornel-device-zune    ◄── ritornel-sync (opt
 
 Key boundary rules:
 
-- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`.
+- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`. `ritornel-client`, `ritornelctl` and `ritornel-desktop-gpui` link no source of pictures either (`ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`).
 - `ritornel-audio` depends directly only on `ritornel-domain` and (behind `confinement`, on Windows) `ritornel-windows`. It has no SQLite, async runtime, or platform audio dependency.
 - `ritornel-store` depends directly only on `ritornel-contract` among workspace crates (`scripts/check-deps.py` caps its workspace dependencies to `ritornel-domain` and `ritornel-contract`). It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-catalog` and `ritornel-history` never depend on each other; both sit over `ritornel-store`, `ritornel-domain`, and `ritornel-contract`.
@@ -95,7 +99,7 @@ Key boundary rules:
 - `ritornel-playback` never depends on `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, `ritornel-source`, `ritornel-transcode`, device crates, or HTTP/mDNS networking.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
 - Neither `ritornel-engine` nor any shipped crate links `ritornel-conformance-server` or `ritornel-diff`.
-- `ritornel-engine` never depends on any plugin or device-family crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-discogs`, `ritornel-itunes`, `ritornel-device-rockbox` in normal dependencies, `ritornel-device-zune`, `ritornel-sync`, `scrobl`, `reqwest`). Among workspace crates, a plugin depends only on `ritornel-source` and a device family depends only on `ritornel-device` (plus `ritornel-windows` on Windows), with no `rusqlite`. `ritornel-server` reaches portable device families solely through `ritornel-sync` (never declaring `ritornel-device*` in any `apps/server/Cargo.toml` dependency table).
+- `ritornel-engine` never depends on any plugin or device-family crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`, `ritornel-device-rockbox` in normal dependencies, `ritornel-device-zune`, `ritornel-sync`, `scrobl`, `reqwest`). Among workspace crates, a plugin depends only on `ritornel-source` and a device family depends only on `ritornel-device` (plus `ritornel-windows` on Windows), with no `rusqlite`. `ritornel-server` reaches portable device families solely through `ritornel-sync` (never declaring `ritornel-device*` in any `apps/server/Cargo.toml` dependency table).
 - Every shipped crate in the main workspace forbids `unsafe_code` except `ritornel-windows` (where `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` are denied). Unshipped `ritornel-playback-alloc-test` sets `unsafe_code = "deny"` for its counting global allocator integration test. In `apps/desktop`, `ritornel-ui` forbids `unsafe_code`, while `ritornel-desktop-gpui` sets `unsafe_code = "deny"` with scoped allows inside `apps/desktop/src/platform/`.
 - OS-specific behavior sits in a `platform` module per crate (one file per OS behind identical plain functions); outside `platform` modules, OS `cfg` is kept to platform-specific tests, target/feature wiring (such as audio backends in `ritornel-playback` or macOS swipe helpers in `apps/desktop`), and `ritornel-windows`. See [`docs/internals/platforms.md`](docs/internals/platforms.md).
 
@@ -172,7 +176,7 @@ Detailed guides for shipped subsystems live under `docs/internals/`:
 - [`docs/internals/platforms.md`](docs/internals/platforms.md) — macOS, Linux, Windows, headless hub/player, and embedded iOS support, OS boundaries, and platform decisions.
 - [`docs/internals/contract.md`](docs/internals/contract.md) — wire schema, TypeScript/JSON/Swift generation, HTTP routes and tickets, JSON-RPC framing, list views, events, commands, and cover media.
 - [`docs/internals/schema.md`](docs/internals/schema.md) — two-database split, replica schema, durable vs. rebuildable tables, immutability triggers, ratings, revision stamping, and migrations.
-- [`docs/internals/plugins.md`](docs/internals/plugins.md) — compiled-in plugin boundary (`ritornel-source`), `ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-discogs`, `ritornel-itunes`, device families (`ritornel-device`, the folder, `ritornel-device-rockbox`, `ritornel-device-zune`), and Cargo feature gating.
+- [`docs/internals/plugins.md`](docs/internals/plugins.md) — compiled-in plugin boundary (`ritornel-source`), `ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`, device families (`ritornel-device`, the folder, `ritornel-device-rockbox`, `ritornel-device-zune`), and Cargo feature gating.
 - [`docs/internals/playback.md`](docs/internals/playback.md) — audio pipeline, gapless transitions, copy selection, persisted queue, frame-counted listen recording, OS media sessions, and portable sync planning.
 - [`docs/internals/history.md`](docs/internals/history.md) — immutable observations, play derivation, monotonic timekeeping, indexed queries, play logs and counters from portable players, Last.fm sync/scrobbling, and portable export.
 - [`docs/internals/corrections.md`](docs/internals/corrections.md) — sidecars kept with audio, CD layouts and disc IDs, MusicBrainz lookups behind the library switch, album/edition proposals, and curation decisions.

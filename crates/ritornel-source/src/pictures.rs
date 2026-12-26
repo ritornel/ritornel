@@ -10,12 +10,10 @@ use crate::{BoxFuture, Description, Error, ExternalId, Priority, ReleaseCredits}
 pub enum PictureKind {
     /// The front of an album.
     AlbumCover,
-    /// An artist, to show small, such as in a circle.
+    /// An artist or somebody credited, to show small, such as in a circle.
     ArtistPortrait,
     /// An artist, to show wide, such as across the top of their page.
     ArtistHeader,
-    /// Somebody credited on an album.
-    PersonPortrait,
 }
 
 /// What a picture was found by.

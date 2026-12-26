@@ -16,7 +16,7 @@ fn fake() -> Fake {
 }
 
 fn audiodb(fake: &Fake) -> TheAudioDb {
-    let key = Key::find_after("SENTINEL", |_| None, Path::new("")).unwrap();
+    let key = Key::find_or("SENTINEL", |_| None, Path::new("")).unwrap();
     TheAudioDb::on_loopback(&fake.base_url(), &key).unwrap()
 }
 
@@ -52,7 +52,7 @@ async fn portrait_and_headers_are_offered() {
     let offer = |kind, name: &str| PictureOffer {
         kind,
         found_by: key.clone(),
-        reference: format!("{ID}/{name}"),
+        reference: format!("media/artist/{name}.jpg"),
         address: address(name),
         size: None,
         credit: Some(PictureCredit {
@@ -67,6 +67,30 @@ async fn portrait_and_headers_are_offered() {
     ];
     assert_eq!(offers, expected);
     assert_eq!(fake.seen()[0].path, format!("/json/{PATH}"));
+}
+
+#[tokio::test]
+async fn picture_that_takes_the_place_of_another_has_its_own_reference() {
+    let fake = fake();
+    let audiodb = audiodb(&fake);
+    let mut references = Vec::new();
+    for name in ["one", "two"] {
+        let body = reply(json!([{"strArtistThumb": address(name)}]));
+        fake.reply(PATH.to_owned(), 200, &JSON, body);
+        let offers = audiodb.offers(&artist(ID), Interactive).await.unwrap();
+        references.extend(offers.into_iter().map(|offer| offer.reference));
+    }
+    assert_eq!(references, ["media/artist/one.jpg", "media/artist/two.jpg"]);
+}
+
+#[tokio::test]
+async fn page_with_a_404_does_not_refuse_the_key() {
+    let fake = fake();
+    let html = [("Content-Type", "text/html")];
+    fake.reply(PATH.to_owned(), 404, &html, "<h1>Not Found</h1>");
+    let failed = audiodb(&fake).offers(&artist(ID), Interactive).await;
+    let failed = failed.unwrap_err();
+    assert!(!failed.is_denied() && !failed.is_unreadable(), "{failed}");
 }
 
 #[tokio::test]
@@ -108,7 +132,7 @@ async fn picture_is_downloaded_without_the_key() {
     let offer = PictureOffer {
         kind: PictureKind::ArtistPortrait,
         found_by: artist(ID),
-        reference: format!("{ID}/thumb"),
+        reference: "thumb.jpg".to_owned(),
         address: format!("{}thumb.jpg", fake.base_url()),
         size: None,
         credit: None,
