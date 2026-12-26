@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use ritornel_contract::{ArtworkSource, ArtworkSubject, ArtworkTarget};
-use ritornel_domain::artwork::{ArtworkRole, KeyKind, Picture};
+use ritornel_domain::artwork::{ArtworkRole, KeyKind, MIN_OWN_COVER_PX, OwnArt, Picture};
 use ritornel_domain::identify::Identifier;
-use ritornel_store::{InvalidationSet, WriteScope};
+use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
 use crate::artwork_decisions::project_choices;
@@ -212,6 +212,20 @@ impl SubjectRow {
             .optional()?;
         Ok(own.flatten())
     }
+
+    /// What that says of whether another is looked for.
+    pub(crate) fn own_art(self, connection: &Connection) -> Result<OwnArt, Error> {
+        let Some(own) = self.own_image(connection)? else {
+            return Ok(OwnArt::None);
+        };
+        if self.role != ArtworkRole::Cover {
+            return Ok(OwnArt::Usable);
+        }
+        let size: (Option<u32>, Option<u32>) = connection
+            .prepare_cached("SELECT width, height FROM image WHERE id = ?1")?
+            .query_row([own], |row| Ok((row.get("width")?, row.get("height")?)))?;
+        Ok(OwnArt::of_cover(size.0.zip(size.1)))
+    }
 }
 
 /// The portraits of people who are credited, each with where it comes from.
@@ -329,8 +343,8 @@ pub struct SubjectState {
     pub of: ArtworkOf,
     /// What it is known by.
     pub known_by: KnownBy,
-    /// Whether it has a picture of its own, which a listener put there.
-    pub has_own_art: bool,
+    /// The picture of its own that it has, which a listener put there.
+    pub own_art: OwnArt,
 }
 
 /// What an album or an artist is known by.
@@ -463,6 +477,10 @@ const STATUSES: [(&str, Picture); 3] = [
 /// other read of the offers has it, so it is no tile and no cover to fall back on.
 pub(crate) const PICKED: &str = "picked";
 
+/// What `artwork_display` has for the source and the reference of a picture where a listener
+/// said that a subject's own is to show. No source has this key.
+pub(crate) const OWN: &str = "own";
+
 /// The offers of a subject that wait for the same download as the one of row `?1`: a
 /// service may tell of one picture by several keys.
 const SAME_PICTURE: &str = "status = 'pending'
@@ -476,11 +494,11 @@ fn album(
     release: i64,
     matched: CoverMatch,
 ) -> Result<SubjectState, Error> {
+    let own_art = SubjectRow::cover(release).own_art(connection)?;
     let album = connection
         .prepare_cached(
             "SELECT r.public_uuid, coalesce(c.display_text, '') AS artist,
-                    coalesce(r.display_title, '') AS title,
-                    r.display_image_id IS NOT NULL AS has_own_art
+                    coalesce(r.display_title, '') AS title
              FROM release r LEFT JOIN artist_credit c ON c.id = r.display_artist_credit_id
              WHERE r.id = ?1",
         )?
@@ -492,7 +510,7 @@ fn album(
                     title: row.get("title")?,
                     matched,
                 },
-                has_own_art: row.get("has_own_art")?,
+                own_art,
             })
         })?;
     Ok(album)
@@ -511,7 +529,7 @@ pub(crate) fn state_now(
     Ok(SubjectState {
         of: subject.of(connection)?,
         known_by: KnownBy::Artist(artist_mbid(connection, subject.id)?),
-        has_own_art: subject.own_image(connection)?.is_some(),
+        own_art: subject.own_art(connection)?,
     })
 }
 
@@ -528,13 +546,14 @@ fn state_of(
     Ok(SubjectState {
         of,
         known_by: KnownBy::Artist(Some(person.identifier())),
-        has_own_art: false,
+        own_art: OwnArt::None,
     })
 }
 
 /// Whether a subject still is all that it was when a source was asked for pictures of
-/// it, or a picture was asked for: it has got no picture of its own since, and it has
-/// the same names and match. What a listener chose meanwhile changes none of that.
+/// it, or a picture was asked for: it has got no picture of its own since that changes
+/// what is looked for, and it has the same names and match. What a listener chose
+/// meanwhile changes none of that.
 fn is_still(
     connection: &Connection,
     state: &SubjectState,
@@ -607,10 +626,10 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
     let display = connection
         .prepare_cached(
             "SELECT d.override_own, d.source, d.reference, d.edition_unsure, p.public_uuid
-             FROM artwork_display d LEFT JOIN image p ON p.id = d.image_id
+             FROM artwork_display d LEFT JOIN image p ON p.id = d.image_id AND d.source <> ?3
              WHERE d.subject_kind = ?1 AND d.subject_key = ?2",
         )?
-        .query_row(stored_by, |row| {
+        .query_row((stored_by.0, stored_by.1, OWN), |row| {
             let shown = match row.get::<_, Option<_>>("public_uuid")? {
                 None => None,
                 Some(image) => Some(ShownPicture {
@@ -739,6 +758,22 @@ fn settle_by(
         write.touch(InvalidationSet::ARTWORK);
     }
     Ok(())
+}
+
+/// Clears the small covers that show by themselves for albums that have got a small one of
+/// their own since, which stays rather than give way to another.
+pub(crate) fn clear_small_over_own(connection: &Connection) -> Result<bool, Error> {
+    let cleared = connection
+        .prepare_cached(concat!(
+            "DELETE FROM artwork_display AS d
+             WHERE subject_kind = 'album_cover' AND override_own = 0
+               AND (SELECT max(width, height) < ?1 FROM image WHERE id = d.image_id)
+               AND EXISTS (SELECT 1 FROM release r WHERE r.id = d.entity_id AND ",
+            small_own_cover!("r"),
+            ")"
+        ))?
+        .execute([MIN_OWN_COVER_PX])?;
+    Ok(cleared > 0)
 }
 
 /// Deletes the pictures of these rows that nothing in the library has any more.
@@ -1081,9 +1116,9 @@ impl Catalog {
 
     /// What a picture is wanted for in this role, with what is stored of each: the
     /// most played first, and of those played alike the one that came into the
-    /// library last. Those that have a picture of their own, or that a listener said
-    /// what shows for, are left out, and so are artists without a MusicBrainz ID. Nobody
-    /// is wanted for being credited.
+    /// library last. Those that have a picture of their own, unless it is a small cover, or
+    /// that a listener said what shows for, are left out, and so are artists without a
+    /// MusicBrainz ID. Nobody is wanted for being credited.
     pub fn artwork_wanted(&self, role: ArtworkRole) -> Result<Vec<ArtworkRecord>, Error> {
         self.read_snapshot(|connection| {
             let mut records = Vec::new();
@@ -1105,13 +1140,16 @@ impl Catalog {
             let mut matches = cover_matches(connection, self.suggested_covers)?;
             let wanted: Vec<i64> = rows(
                 connection,
-                "SELECT r.id FROM release r
-                 WHERE tile_key IS NOT NULL AND display_image_id IS NULL
-                   AND NOT EXISTS (
+                concat!(
+                    "SELECT r.id FROM release r
+                 WHERE tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
+                    small_own_cover!("r"),
+                    ") AND NOT EXISTS (
                      SELECT 1 FROM artwork_display d
                      WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id
                        AND d.override_own = 1)
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC",
+                 ORDER BY plays DESC, added_at_ms DESC, id DESC"
+                ),
                 |row| row.get("id"),
             )?;
             for id in wanted {
@@ -1366,26 +1404,28 @@ impl Catalog {
                 .prepare_cached(
                     "SELECT p.content_hash FROM image p
                      WHERE p.public_uuid = ?1
-                       AND (EXISTS (SELECT 1 FROM artwork_display WHERE image_id = p.id)
+                       AND (EXISTS (SELECT 1 FROM artwork_display
+                                    WHERE image_id = p.id AND source <> ?2)
                          OR EXISTS (SELECT 1 FROM artwork_offer WHERE image_id = p.id))",
                 )?
-                .query_row([art.as_bytes()], |row| row.get("content_hash"))
+                .query_row((art.as_bytes(), OWN), |row| row.get("content_hash"))
                 .optional()?;
             Ok(hash)
         })
     }
 
-    /// The pictures that show or that a listener picked, also where that waits, and with
+    /// The downloaded pictures that show or that a listener picked, also where that waits, and with
     /// `offered` those of every offer as well.
     pub(crate) fn fetched_pictures(&self, offered: bool) -> Result<HashSet<ContentHash>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(
                 "SELECT p.content_hash FROM image p WHERE p.id IN (
-                   SELECT image_id FROM artwork_display WHERE image_id IS NOT NULL
+                   SELECT image_id FROM artwork_display WHERE source <> ?3
                    UNION SELECT image_id FROM artwork_offer
                    WHERE (?1 OR key_kind = ?2) AND image_id IS NOT NULL)",
             )?;
-            let hashes = statement.query_map((offered, PICKED), |row| row.get("content_hash"))?;
+            let hashes =
+                statement.query_map((offered, PICKED, OWN), |row| row.get("content_hash"))?;
             Ok(hashes.collect::<Result<_, _>>()?)
         })
     }

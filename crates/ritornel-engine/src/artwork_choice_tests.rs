@@ -12,7 +12,7 @@ use crate::artwork::{
     AlbumCoverInput, ArtworkAnswer, ArtworkChoices, ArtworkOf, ArtworkOffer, ArtworkPolicy,
     ArtworkRole, LookedFor as _, NewChoice, OfferId, PickedPicture,
 };
-use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, store, subject};
+use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, show, store, subject};
 use crate::artwork_tiles::tiles;
 use crate::covers::{Covers, FetchedPicture};
 use crate::proposal_tests::{aiff, write};
@@ -66,6 +66,11 @@ fn choose(rig: &Rig, release: Id, choice: NewChoice) -> Result<(), Error> {
         .library
         .choose_artwork(request, shown, choice, None, |_, _| String::new());
     chosen.map(drop)
+}
+
+/// Has the album show the cover of its files.
+pub(crate) fn choose_own(rig: &Rig, release: Id) {
+    choose(rig, release, NewChoice::Own).unwrap();
 }
 
 /// The picture of this name that iTunes has.
@@ -690,8 +695,51 @@ fn credit_without_a_link_stays_with_a_pick() {
     assert_eq!(credit, (Some("Fanart.tv"), None));
     let pick = tile.pick.unwrap();
     choose(&rig, of, NewChoice::Picture(pick.clone())).unwrap();
-    let kept = choices(&rig, of).chosen.unwrap().picked;
+    let kept = choices(&rig, of).chosen.unwrap().picked().cloned();
     assert_eq!(kept, Some(pick));
     let shown = "SELECT credit_line, credit_url IS NULL FROM artwork_display";
     assert_eq!(rig.rows(shown), ["Fanart.tv|1"]);
+}
+
+/// The small cover of the files is a choice, for as long as they have that one.
+#[test]
+fn choice_of_small_art_goes_with_it() {
+    let (mut rig, covers, of) = album(&["front", "large"]);
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(200, [20, 30, 220])).unwrap();
+    rig.scan();
+    let own = on_the_wall(&rig);
+    let large = offer(of, KeyKind::Names, "large");
+    let found = show(&rig, &covers, &large, png(500, [20, 200, 30]));
+    assert_eq!(on_the_wall(&rig), Some(found));
+    choose_own(&rig, of);
+    assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec!["own".into()]));
+    let again = choose(&rig, of, NewChoice::Own);
+    assert!(matches!(again, Err(Error::AlreadyChosen)));
+    let wanted = rig.library.artwork_wanted(ArtworkRole::Cover).unwrap();
+    assert_eq!(wanted, []);
+    // Another small one is not what was chosen.
+    std::fs::write(&file, png(210, [20, 30, 220])).unwrap();
+    rig.scan();
+    assert!(!is_in_force(&rig, of));
+    assert_eq!(chosen(&rig), [""; 0]);
+    std::fs::write(&file, png(200, [20, 30, 220])).unwrap();
+    rig.scan();
+    assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec!["own".into()]));
+}
+
+/// It shows without one.
+#[test]
+fn art_that_is_not_small_is_no_choice() {
+    let (mut rig, _, of) = album(&["front"]);
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(300, [20, 30, 220])).unwrap();
+    rig.scan();
+    let own = on_the_wall(&rig);
+    let refused = choose(&rig, of, NewChoice::Own);
+    assert!(matches!(refused, Err(Error::AlreadyChosen)));
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    assert_ne!(on_the_wall(&rig), own);
+    choose_own(&rig, of);
+    assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec![]));
 }

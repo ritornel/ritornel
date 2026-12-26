@@ -1081,12 +1081,12 @@
               "oneOf": [
                 {
                   "const": "own",
-                  "description": "The art that its files have, or the artist's portrait in a picture folder.",
+                  "description": "The art that its files have, or the artist's portrait in a picture folder. `decisionId` is there where the listener said so of a small cover.",
                   "type": "string"
                 },
                 {
                   "const": "automatic",
-                  "description": "The first that was found, if any was, as there is none of its own.",
+                  "description": "The first that was found, if any was, as there is none of its own, or only a small cover.",
                   "type": "string"
                 },
                 {
@@ -1238,7 +1238,7 @@
               "type": "array"
             },
             "subjects": {
-              "description": "What one is wanted for. For covers: the albums that have no art of their own. For portraits: the artists with a MusicBrainz ID who have none in a picture folder. For headers: all artists with such an ID. Those that a listener has chosen for are never among them.",
+              "description": "What one is wanted for. For covers: the albums that have no art of their own, or only a small cover. For portraits: the artists with a MusicBrainz ID who have none in a picture folder. For headers: all artists with such an ID. Those that a listener has chosen for are never among them.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -19279,7 +19279,7 @@
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "The picture of a tile. Its own is what shows without a choice.",
+              "description": "The picture of a tile. Its own is what shows without a choice, unless it is a small cover that gives way to one that was found.",
               "properties": {
                 "tileId": {
                   "description": "Its `tileId`.",

@@ -191,7 +191,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Which cover comes first
 
-`ArtworkPolicy` (`ritornel-domain`, `artwork/covers.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
+`ArtworkPolicy` (`ritornel-domain`, `artwork/covers.toml`) lists where the cover of an album without art of its own, or with only a small cover, is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
 
 | Rule | Asked by | Needs a match | May be another edition's |
 |---|---|---|---|

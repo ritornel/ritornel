@@ -104,6 +104,8 @@ fn last_song(library: &Library) -> Id {
 /// album is not known in the history, and of one that is bound to nothing.
 fn played() -> (Library, Id) {
     let library = library_drawing(6);
+    // No cover is small, unless a test says so.
+    tamper(&library.store, "UPDATE image SET width = 640, height = 640");
     let history = library.store.history();
     let listener = history.default_listener().unwrap().unwrap();
     set_zone(&library.store, listener, "UTC");
@@ -219,6 +221,42 @@ fn every_read_for_display_takes_a_fetched_cover() {
     tamper(&library.store, "DELETE FROM artwork_display");
     for ((name, own), (_, without)) in own.iter().zip(answers(&library, listener)) {
         assert_ne!(*own, without, "{name}");
+    }
+}
+
+/// Gives every release with art of its own this small cover in its place.
+fn has_small_art(library: &Library) {
+    tamper(
+        &library.store,
+        "INSERT INTO image
+           (public_uuid, content_hash, mime_type, width, height, size_bytes, dominant_color, rev)
+         VALUES (zeroblob(16), zeroblob(32), 'image/png', 200, 200, 1, 300, 1);
+         UPDATE release SET display_image_id =
+           (SELECT id FROM image WHERE content_hash = zeroblob(32))
+         WHERE display_image_id IS NOT NULL",
+    );
+}
+
+/// A small cover gives way to a downloaded one, unless a listener chose it.
+#[test]
+fn every_read_for_display_takes_a_fetched_cover_over_small_art() {
+    let (library, listener) = played();
+    let large = answers(&library, listener);
+    fetch(&library, "display_image_id");
+    has_small_art(&library);
+    assert_eq!(answers(&library, listener), large);
+    tamper(
+        &library.store,
+        "UPDATE artwork_display
+         SET override_own = 1, source = 'own', reference = 'own',
+             image_id = (SELECT id FROM image WHERE content_hash = zeroblob(32))",
+    );
+    let chosen = answers(&library, listener);
+    tamper(&library.store, "DELETE FROM artwork_display");
+    let small = answers(&library, listener);
+    assert_eq!(chosen, small);
+    for ((name, large), (_, small)) in large.iter().zip(&small) {
+        assert_ne!(large, small, "{name}");
     }
 }
 

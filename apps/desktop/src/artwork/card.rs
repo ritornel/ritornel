@@ -113,9 +113,10 @@ impl Chooser {
         let source = sources(tile, self.labels);
         let caption = details(tile);
         let id = tile.tile_id.clone();
-        let own = tile.kind == ArtworkTileKind::Own;
-        let no_change = tile.is_chosen || (own && !manual);
-        let (choice, message) = if own {
+        // A small cover of the files gives way to one that was found, and is then a choice.
+        let restores = tile.kind == ArtworkTileKind::Own && tile.is_automatic;
+        let no_change = tile.is_chosen || (restores && !manual);
+        let (choice, message) = if restores {
             (ArtworkChoice::Automatic {}, self.labels.restored.into())
         } else {
             let choice = ArtworkChoice::Tile {

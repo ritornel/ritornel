@@ -4,13 +4,14 @@
 use std::path::PathBuf;
 
 use ritornel_contract::{AlbumRef, IMAGE_SIZES, IdentificationListParams, ListParams};
-use ritornel_domain::artwork::KeyKind;
+use ritornel_domain::artwork::{ArtworkRole, KeyKind, OwnArt};
 use ritornel_domain::identify::Identifier;
 use ritornel_playback::Catalog as _;
 
 use crate::artwork::{
     ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId, PersonId, SubjectState,
 };
+use crate::artwork_choice_tests::choose_own;
 use crate::covers::{CoverError, Covers, FetchedPicture};
 use crate::scan_tests::Rig;
 use crate::testing::{CountingEntropy, FixedClock};
@@ -223,7 +224,7 @@ fn colour_is_stored_with_the_picture() {
 #[test]
 fn own_art_goes_before_a_fetched_cover() {
     let (mut rig, covers, _, art) = covered();
-    let own = png(50, [20, 30, 220]);
+    let own = png(300, [20, 30, 220]);
     std::fs::write(rig.root().join("Tin Weather/cover.png"), &own).unwrap();
     rig.scan();
     let shown = on_the_wall(&rig).unwrap();
@@ -235,6 +236,68 @@ fn own_art_goes_before_a_fetched_cover() {
         Some(own)
     );
     covers.render(&rig.library, &rig.server, shown, 64).unwrap();
+}
+
+/// The bounds are those of the policy, and both reads of what is wanted have them.
+#[test]
+fn covers_are_wanted_over_small_art_alone() {
+    let (mut rig, release) = album();
+    let own = png(50, [20, 30, 220]);
+    std::fs::write(rig.root().join("Tin Weather/cover.png"), &own).unwrap();
+    rig.scan();
+    for (width, height, art) in [
+        ("240", "240", OwnArt::Small),
+        ("299", "299", OwnArt::Small),
+        ("299", "120", OwnArt::Small),
+        ("300", "272", OwnArt::Usable),
+        ("272", "300", OwnArt::Usable),
+        ("300", "300", OwnArt::Usable),
+        ("360", "360", OwnArt::Usable),
+        ("NULL", "NULL", OwnArt::Usable),
+    ] {
+        let size = format!("UPDATE image SET width = {width}, height = {height}");
+        crate::invent::testing::tamper(&rig.library, &size);
+        assert_eq!(subject(&rig.library, release).own_art, art, "{width}");
+        let wanted = rig.library.artwork_wanted(ArtworkRole::Cover).unwrap();
+        let is_wanted = art == OwnArt::Small;
+        assert_eq!(!wanted.is_empty(), is_wanted, "{width} x {height}");
+    }
+}
+
+/// The one of the files stays, whether anybody looks for covers or not.
+#[test]
+fn small_art_goes_before_a_small_fetched_cover() {
+    let (mut rig, _, release, art) = covered();
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(50, [20, 30, 220])).unwrap();
+    rig.scan();
+    assert!(on_the_wall(&rig).is_some_and(|shown| shown != art));
+    assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
+    let page = AlbumRef::Release { id: release.into() };
+    let page = rig.library.album_page(page).unwrap().unwrap();
+    assert_eq!(page.cover_source, None);
+}
+
+/// A picture of its files is asked for while it cannot be read, and is none that the
+/// cache could have.
+#[test]
+fn art_that_was_chosen_is_not_one_of_the_cache() {
+    let (mut rig, release) = album();
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(50, [20, 30, 220])).unwrap();
+    rig.scan();
+    let (covers, art) = (covers(&rig), on_the_wall(&rig).unwrap());
+    choose_own(&rig, release);
+    let row = "SELECT source, image_id = (SELECT display_image_id FROM release), override_own
+               FROM artwork_display";
+    let before = rig.rows(row);
+    assert_eq!(before, ["own|1|1"]);
+    let at = rig.revision();
+    std::fs::remove_file(&file).unwrap();
+    assert!(covers.render(&rig.library, &rig.server, art, 64).is_err());
+    let check = covers.reconcile_displayed_artwork(&rig.library, &rig.server);
+    check.unwrap();
+    assert_eq!((rig.rows(row), rig.revision()), (before, at));
 }
 
 /// What a device is sent is read from the library's own files.
@@ -575,7 +638,7 @@ fn cover_that_shows_already_is_not_written_again() {
 #[test]
 fn override_goes_before_own_art() {
     let (mut rig, covers, release, art) = covered();
-    let own = png(50, [20, 30, 220]);
+    let own = png(300, [20, 30, 220]);
     std::fs::write(rig.root().join("Tin Weather/cover.png"), &own).unwrap();
     rig.scan();
     let own = on_the_wall(&rig);

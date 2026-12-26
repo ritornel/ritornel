@@ -9,7 +9,7 @@ use ritornel_contract::{
     ArtworkTile, ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ErrorCode, ErrorReason,
     Event, Id, LibraryChange, LibraryEvent, Receipt, RpcError,
 };
-use ritornel_engine::artwork::{NewChoice, OfferId};
+use ritornel_engine::artwork::{NewChoice, OfferId, Shows};
 use ritornel_engine::artwork_tiles::{Tile, TileSource};
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::{LibraryStore, WriteRequest, Written};
@@ -106,10 +106,11 @@ impl Core {
             seen: tiles.seen,
             tiles: tiles.tiles.into_iter().map(tile).collect(),
             keys: keys.collect(),
-            in_force: match &choices.chosen {
-                Some(chosen) if chosen.picked.is_some() => ArtworkInForce::Picked,
-                Some(_) => ArtworkInForce::None,
-                None if choices.own.is_some() => ArtworkInForce::Own,
+            in_force: match choices.chosen.as_ref().map(|chosen| &chosen.shows) {
+                Some(Shows::Picture(_)) => ArtworkInForce::Picked,
+                Some(Shows::Own) => ArtworkInForce::Own,
+                Some(Shows::None) => ArtworkInForce::None,
+                None if choices.own.is_some() && tiles.automatic.is_none() => ArtworkInForce::Own,
                 None => ArtworkInForce::Automatic,
             },
             decision_id: choices.chosen.map(|chosen| chosen.id.into()),
@@ -176,8 +177,7 @@ impl Core {
                     })?;
                     match &tile.pick {
                         Some(pick) => NewChoice::Picture(pick.clone()),
-                        // Its own shows once nothing is chosen.
-                        None => NewChoice::Automatic,
+                        None => NewChoice::Own,
                     }
                 }
             };

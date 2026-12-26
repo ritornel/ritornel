@@ -504,7 +504,8 @@ impl Rig {
     }
 }
 
-/// Discogs may have the cover that an album lacks, and MusicBrainz has none.
+/// Discogs may have the cover that an album lacks, or has only a small one of, and MusicBrainz
+/// has none.
 #[tokio::test]
 async fn album_without_a_cover_comes_first_at_discogs() {
     let mut rig = Rig::started(5, With::NoToken);
@@ -512,7 +513,7 @@ async fn album_without_a_cover_comes_first_at_discogs() {
     let albums = rig.read().albums;
     rig.crash(With::Token).await;
     let releases = [0, 1, 2, 3, 4].map(|at| albums[at].release);
-    let [own, shown, hidden, artless, last] = releases;
+    let [own, shown, hidden, artless, small] = releases;
     let row = |release: Id| {
         format!(
             "(SELECT id FROM entity WHERE public_uuid = X'{}')",
@@ -528,9 +529,12 @@ async fn album_without_a_cover_comes_first_at_discogs() {
     rig.tamper(&format!(
         "INSERT INTO image
            (id, public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
-         VALUES (1, randomblob(16), randomblob(32), 'image/png', 80, 80, 100, 1);
-         UPDATE release SET display_image_id = 1 WHERE id = {};",
-        row(own)
+         VALUES (1, randomblob(16), randomblob(32), 'image/png', 300, 300, 100, 1),
+           (2, randomblob(16), randomblob(32), 'image/png', 299, 299, 100, 1);
+         UPDATE release SET display_image_id = 1 WHERE id = {};
+         UPDATE release SET display_image_id = 2 WHERE id = {};",
+        row(own),
+        row(small)
     ));
     for (release, override_own, image, source) in
         [(shown, 0, "1", "'tin'"), (hidden, 1, "NULL", "NULL")]
@@ -544,11 +548,11 @@ async fn album_without_a_cover_comes_first_at_discogs() {
             row(release)
         ));
     }
-    assert_eq!(rig.queue(), [artless, last, own, shown, hidden]);
+    assert_eq!(rig.queue(), [artless, small, own, shown, hidden]);
 
     let crediting = rig.core.crediting();
     *lock(&crediting.looked_at) = Some(albums[2].to.clone());
-    assert_eq!(rig.queue(), [hidden, artless, last, own, shown]);
+    assert_eq!(rig.queue(), [hidden, artless, small, own, shown]);
     *lock(&crediting.looked_at) = None;
 
     // What failed comes after all else, whichever of it failed first.
@@ -558,7 +562,7 @@ async fn album_without_a_cover_comes_first_at_discogs() {
         lock(&crediting.trouble).failed.insert(key, Instant::now());
         tokio::time::advance(HOUR).await;
     }
-    assert_eq!(rig.queue(), [last, shown, hidden, artless, own]);
+    assert_eq!(rig.queue(), [small, shown, hidden, artless, own]);
 
     rig.tamper("DELETE FROM credit_document");
     assert_eq!(rig.queue(), releases);

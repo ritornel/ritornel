@@ -67,7 +67,7 @@ fn at(key: usize, offer: usize) -> At {
 }
 
 fn next(keys: &[Asked]) -> NextStep {
-    policy().next_step(keys, NOW)
+    policy().next_step(keys, OwnArt::None, NOW)
 }
 
 fn done(key: usize, offer: usize) -> NextStep {
@@ -149,11 +149,11 @@ mod order {
             ArtworkPolicy::effective(ArtworkRole::Cover, &overrides.parse().unwrap()).unwrap();
         let order = policy.in_order(&keys);
         assert_eq!(order, [at(3, 0), at(2, 0), at(1, 0), at(0, 0)]);
-        assert_eq!(policy.automatic(&keys), Some(at(3, 0)));
-        assert_eq!(policy.next_step(&keys, NOW), done(3, 0));
+        assert_eq!(policy.automatic(&keys, OwnArt::None), Some(at(3, 0)));
+        assert_eq!(policy.next_step(&keys, OwnArt::None, NOW), done(3, 0));
         // A key that no rule asks for is not work either.
         assert_eq!(
-            policy.next_step(&keys[4..], NOW),
+            policy.next_step(&keys[4..], OwnArt::None, NOW),
             NextStep::Done(None),
             "it is off"
         );
@@ -161,7 +161,7 @@ mod order {
 
     #[test]
     fn first_stored_picture_shows() {
-        let shown = |keys: &[Asked]| policy().automatic(keys);
+        let shown = |keys: &[Asked]| policy().automatic(keys, OwnArt::None);
         assert_eq!(shown(&[]), None);
         let unstored = there(&[Pending, Picture::Dropped, Picture::NotNow]);
         let mut keys = album([
@@ -249,13 +249,13 @@ mod steps {
         // The album is matched.
         let mut keys = vec![by_names, asked("coverartarchive.release", Unasked)];
         assert_eq!(next(&keys), NextStep::Ask(1));
-        assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(0, 0)));
         keys[1].answer = one(Pending);
         assert_eq!(next(&keys), NextStep::Download(at(1, 0)));
-        assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(0, 0)));
         keys[1].answer = one(Stored);
         assert_eq!(next(&keys), done(1, 0));
-        assert_eq!(policy().automatic(&keys), Some(at(1, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(1, 0)));
         // Where it has nothing, the cover stays.
         keys[1].answer = NONE;
         assert_eq!(next(&keys), done(0, 0));
@@ -272,7 +272,10 @@ mod steps {
         let week = "not_there_days = 7".parse().unwrap();
         let week = ArtworkPolicy::effective(ArtworkRole::Cover, &week).unwrap();
         let of_week = of(NOW - DAYS_30 / 30 * 7);
-        assert_eq!(week.next_step(&of_week, NOW), NextStep::Ask(0));
+        assert_eq!(
+            week.next_step(&of_week, OwnArt::None, NOW),
+            NextStep::Ask(0)
+        );
         assert_eq!(next(&of_week), NextStep::Done(None));
     }
 
@@ -322,10 +325,10 @@ mod steps {
     fn cassette_that_is_stored_does_not_end_the_search() {
         let mut keys = cassette_album([one(Stored), NONE, NONE, Unasked, NONE]);
         assert_eq!(next(&keys), NextStep::Ask(3));
-        assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(0, 0)));
         keys[3].answer = one(Stored);
         assert_eq!(next(&keys), done(3, 0));
-        assert_eq!(policy().automatic(&keys), Some(at(3, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(3, 0)));
     }
 
     #[test]
@@ -386,7 +389,7 @@ mod together {
 
     fn step(answers: [(Answer, Option<u32>); 2]) -> NextStep {
         let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
-        policy.next_step(&keys(answers), NOW)
+        policy.next_step(&keys(answers), OwnArt::None, NOW)
     }
 
     #[test]
@@ -462,13 +465,13 @@ mod covers {
     /// The search is over, and the same picture shows.
     fn assert_done(keys: &[Asked], shown: Option<At>) {
         assert_eq!(next(keys), NextStep::Done(shown), "{keys:?}");
-        assert_eq!(policy().automatic(keys), shown, "{keys:?}");
+        assert_eq!(policy().automatic(keys, OwnArt::None), shown, "{keys:?}");
     }
 
     #[test]
     fn misshapen_cover_never_shows_by_itself() {
         for unfolded in [sized(2000, 996), sized(996, 2000), sized(630, 1000)] {
-            assert!(!policy().may_show(unfolded.size));
+            assert!(!policy().may_show(unfolded.size, OwnArt::None));
             assert_done(&fronts(&[unfolded]), None);
             assert_eq!(next(&fronts(&[unfolded, PENDING])), download(0, 1));
             assert_done(&fronts(&[unfolded, square(300)]), Some(at(0, 1)));
@@ -489,7 +492,11 @@ mod covers {
             (sized(u32::MAX, u32::MAX), true),
             (STORED, true),
         ] {
-            assert_eq!(policy().may_show(size.size), may_show, "{size:?}");
+            assert_eq!(
+                policy().may_show(size.size, OwnArt::None),
+                may_show,
+                "{size:?}"
+            );
         }
     }
 
@@ -520,9 +527,9 @@ mod covers {
                     key: key.clone(),
                     answer: There(vec![size, PENDING]),
                 }];
-                assert!(policy.may_show(size.size));
-                assert_eq!(policy.next_step(&keys, NOW), done(0, 0));
-                assert_eq!(policy.automatic(&keys), Some(at(0, 0)));
+                assert!(policy.may_show(size.size, OwnArt::None));
+                assert_eq!(policy.next_step(&keys, OwnArt::None, NOW), done(0, 0));
+                assert_eq!(policy.automatic(&keys, OwnArt::None), Some(at(0, 0)));
             }
         }
     }
@@ -534,7 +541,7 @@ mod covers {
         let mut keys = album([one(small), Unasked, Unasked, Unasked, one(PENDING)]);
         for key in 1..4 {
             assert_eq!(next(&keys), NextStep::Ask(key));
-            assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+            assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(0, 0)));
             keys[key].answer = NONE;
         }
         assert_eq!(next(&keys), download(4, 0));
@@ -569,12 +576,53 @@ mod covers {
         assert_done(&keys, Some(at(1, 0)));
     }
 
+    /// The step for these keys where the album has a small cover of its own.
+    fn over_small(keys: &[Asked]) -> NextStep {
+        policy().next_step(keys, OwnArt::Small, NOW)
+    }
+
+    #[test]
+    fn small_own_cover_gives_way_to_no_small_one() {
+        for side in [200, 299] {
+            let mut keys = fronts(&[square(side)]);
+            assert_done(&keys, Some(at(0, 0)));
+            assert_eq!(over_small(&keys), NextStep::Done(None));
+            assert_eq!(policy().automatic(&keys, OwnArt::Small), None);
+            // Nor is it downloaded, or waited for.
+            for picture in [Pending, Picture::NotNow] {
+                let size = Some((side, side));
+                keys[0].answer = one(Offered { picture, size });
+                assert_eq!(over_small(&keys), NextStep::Done(None));
+            }
+        }
+    }
+
+    #[test]
+    fn small_own_cover_gives_way_to_one_that_is_not() {
+        for cover in [square(300), square(500), sized(300, 270), STORED] {
+            let keys = fronts(&[cover]);
+            assert_eq!(over_small(&keys), done(0, 0));
+            assert_eq!(policy().automatic(&keys, OwnArt::Small), Some(at(0, 0)));
+        }
+        assert_eq!(over_small(&fronts(&[square(200), square(400)])), done(0, 1));
+        let unfolded = fronts(&[sized(1200, 598)]);
+        assert_eq!(over_small(&unfolded), NextStep::Done(None));
+    }
+
+    #[test]
+    fn nothing_is_looked_for_over_a_usable_own_cover() {
+        let keys = album([one(square(900)), Unasked, Unasked, Unasked, Unasked]);
+        let step = policy().next_step(&keys, OwnArt::Usable, NOW);
+        assert_eq!(step, NextStep::Done(None));
+        assert_eq!(policy().automatic(&keys, OwnArt::Usable), None);
+    }
+
     #[test]
     fn small_cover_shows_while_a_later_rule_is_waited_for() {
         for failed in [NotNow, one(of_no_size(Picture::NotNow))] {
             let keys = album([one(square(200)), NONE, failed, Unasked, Unasked]);
             assert_eq!(next(&keys), NextStep::Wait);
-            assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+            assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(0, 0)));
         }
     }
 
@@ -738,13 +786,13 @@ mod covers {
         }
         // What is here shows meanwhile.
         let keys = fronts(&[spine, better]);
-        assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(0, 0)));
         // Of small ones only the largest, once nobody has a large one.
         let mut keys = album([one(lost(small)), Unasked, one(small), NONE, NONE]);
         assert_eq!(next(&keys), NextStep::Ask(1));
         keys[1].answer = one(lost(square(250)));
         assert_eq!(next(&keys), download(1, 0));
-        assert_eq!(policy().automatic(&keys), Some(at(2, 0)));
+        assert_eq!(policy().automatic(&keys, OwnArt::None), Some(at(2, 0)));
         // It was tried within the hour.
         keys[1].answer = one(Offered {
             picture: Picture::NotNow,

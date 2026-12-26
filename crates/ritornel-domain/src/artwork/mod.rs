@@ -1,6 +1,7 @@
-//! Which picture is shown for an album or an artist that has none of its own, and
-//! what is to be asked or downloaded next to find it. The order is in an
-//! [`ArtworkPolicy`]. See "Which cover comes first" in docs/internals/plugins.md.
+//! Which picture is shown for an album or an artist that has none of its own, or an
+//! album that has only a small one, and what is to be asked or downloaded next to find it.
+//! The order is in an [`ArtworkPolicy`]. See "Which cover comes first" in
+//! docs/internals/plugins.md.
 
 mod policy;
 mod search;
@@ -126,6 +127,34 @@ impl KeyKind {
     /// told, and changes nothing in the order.
     pub fn is_edition_unsure(self) -> bool {
         matches!(self, Self::ReleaseGroup | Self::Names)
+    }
+}
+
+/// A cover whose longer side has fewer pixels is small. The files' own goes before all that
+/// is found unless it is, and one that is found ends no search if it is.
+/// `ritornel_store::small_own_cover!` says the same in SQL.
+pub const MIN_OWN_COVER_PX: u32 = 300;
+
+/// What a subject has of its own: the art of an album's files, or the portrait of an artist
+/// in a picture folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnArt {
+    /// Nothing, so whatever is found shows.
+    None,
+    /// A [small](MIN_OWN_COVER_PX) cover, which only one that is not small takes the place of.
+    Small,
+    /// A picture that nothing takes the place of, unless a listener says so.
+    Usable,
+}
+
+impl OwnArt {
+    /// That of an album whose files have a cover this wide and high. One of no known size is
+    /// not small.
+    pub fn of_cover(size: Option<(u32, u32)>) -> Self {
+        match size {
+            Some((width, height)) if width.max(height) < MIN_OWN_COVER_PX => Self::Small,
+            _ => Self::Usable,
+        }
     }
 }
 
@@ -260,15 +289,18 @@ impl ArtworkPolicy {
     }
 
     /// Whether a picture of this size may show without anybody picking it. The cover of an
-    /// album may not where it is far from square, as the scan of an unfolded sleeve is.
-    pub fn may_show(&self, size: Option<(u32, u32)>) -> bool {
-        may_show(self.role(), size)
+    /// album may not where it is far from square, as the scan of an unfolded sleeve is, or
+    /// where it is as small as the album's own.
+    pub fn may_show(&self, size: Option<(u32, u32)>, own: OwnArt) -> bool {
+        let is_small = size.is_some_and(|size| OwnArt::of_cover(Some(size)) == OwnArt::Small);
+        may_show(self.role(), size) && !(own == OwnArt::Small && is_small)
     }
 
     /// The picture to show, of those that are stored by now: what
     /// [`next_step`](Self::next_step) would come to without the others.
-    pub fn automatic(&self, keys: &[Asked]) -> Option<At> {
-        self.search(keys, true, |_| false).unwrap_or_default()
+    pub fn automatic(&self, keys: &[Asked], own: OwnArt) -> Option<At> {
+        let found = self.search((keys, own), true, |_| false);
+        found.unwrap_or_default()
     }
 
     /// The next step down the list of the keys, in the order of
@@ -278,10 +310,13 @@ impl ArtworkPolicy {
     /// rules that are tried together each has its first picture stored before it ends, as
     /// only then it is known which is the larger.
     ///
+    /// For a subject with a [usable](OwnArt::Usable) picture of its own it comes to none.
+    ///
     /// The cover of an album has three exceptions, all in `search.rs`:
     ///
     /// - A small one does not end the search. That goes on until there is a large one, and
-    ///   comes to the largest that was found if there is none.
+    ///   comes to the largest that was found if there is none. Where the album's own is small,
+    ///   it comes to none rather than to another small one.
     /// - A front of the Cover Art Archive that is not quite square gives way to a square
     ///   one among the next few that the archive has by the same key.
     /// - One whose size is known is judged by that before it is downloaded, which it is only
@@ -290,9 +325,9 @@ impl ArtworkPolicy {
     /// The key of a linked release is never to be [`Unasked`](Answer::Unasked):
     /// nobody can be asked by it. Its answer starts as what `ritornel-engine`'s
     /// `ArtworkKey::first_answer` says.
-    pub fn next_step(&self, keys: &[Asked], now_ms: i64) -> NextStep {
+    pub fn next_step(&self, keys: &[Asked], own: OwnArt, now_ms: i64) -> NextStep {
         let is_due = |none_at: Option<i64>| none_at.is_none_or(|at| self.is_outdated(at, now_ms));
-        let found = self.search(keys, false, is_due);
+        let found = self.search((keys, own), false, is_due);
         found.map_or_else(|step| step, NextStep::Done)
     }
 
@@ -301,7 +336,7 @@ impl ArtworkPolicy {
     pub fn asks_again_at(&self, keys: &[Asked]) -> Option<i64> {
         let mut again = Vec::new();
         // What it comes to is not asked here.
-        let _ = self.search(keys, false, |none_at| {
+        let _ = self.search((keys, OwnArt::None), false, |none_at| {
             again.extend(none_at.map(|at| self.outdated_at(at)));
             none_at.is_none()
         });
@@ -314,11 +349,14 @@ impl ArtworkPolicy {
     /// `only_stored` says to come to nothing else.
     fn search(
         &self,
-        keys: &[Asked],
+        (keys, own): (&[Asked], OwnArt),
         only_stored: bool,
         takes: impl FnMut(Option<i64>) -> bool,
     ) -> Result<Option<At>, NextStep> {
-        let mut search = Search::new(self.role(), only_stored, takes);
+        if own == OwnArt::Usable {
+            return Ok(None);
+        }
+        let mut search = Search::new((self.role(), own), only_stored, takes);
         let mut last = None;
         for Ranked { rank, key, asked } in self.ordered(keys) {
             if search.is_over() && last != Some(rank) {

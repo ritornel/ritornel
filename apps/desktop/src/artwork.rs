@@ -567,11 +567,9 @@ fn needs_look(offers: &ArtworkOffers) -> bool {
         .any(|state| matches!(state, NotAsked | NotNow))
 }
 
+/// Whether what shows is as a listener said.
 fn chosen(offers: &ArtworkOffers) -> bool {
-    matches!(
-        offers.in_force,
-        ArtworkInForce::Picked | ArtworkInForce::None
-    )
+    offers.decision_id.is_some()
 }
 
 // Keep the earliest slot of a merged picture, even if its new representative
