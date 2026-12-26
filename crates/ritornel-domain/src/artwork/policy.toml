@@ -1,0 +1,40 @@
+# Where the cover of an album without art of its own is looked for. The rules
+# are tried in order, and the first picture that can be had is the cover. One
+# from a release that is all cassettes comes after every other.
+#
+# A rule is a source and what it is asked by, and goes by both, such as
+# `itunes.names`. An override can turn one off, or put them in another order
+# with `order`, which names every rule.
+
+# How many days until a source that had nothing is asked again.
+not_there_days = 30
+
+# The covers of the release that the album is matched to.
+[[rule]]
+source = "coverartarchive"
+key = "release"
+on = true
+
+# The covers of any edition of that release's album.
+[[rule]]
+source = "coverartarchive"
+key = "release_group"
+on = true
+
+# By the barcode of the release.
+[[rule]]
+source = "itunes"
+key = "barcode"
+on = true
+
+# By the album's artist and title, with a match or without one.
+[[rule]]
+source = "itunes"
+key = "names"
+on = true
+
+# The picture of the release that the matched one links to there.
+[[rule]]
+source = "discogs"
+key = "linked_release"
+on = true

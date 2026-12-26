@@ -81,7 +81,7 @@ pub struct Choice {
     pub documents: Vec<Identifier>,
     /// Which of them the match's own release links to and was told to be the same
     /// album. The others come from a list of the album's editions, as all of them
-    /// do where there is no such one. Nothing reads it yet.
+    /// do where there is no such one. Its pictures may be the album's cover.
     pub linked: Option<Identifier>,
     /// What it was made under. The choice is made again under any other.
     pub basis: String,

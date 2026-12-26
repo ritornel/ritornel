@@ -224,8 +224,8 @@ pub struct ReleaseCredits {
 }
 
 /// What a source says about a release that its credits do not need. It is kept.
-/// A [`PictureSource`](crate::PictureSource) may offer its pictures, and nothing
-/// reads the rest yet.
+/// Covers are looked for by its barcode, its media and its pictures, which a
+/// [`PictureSource`](crate::PictureSource) may offer. Nothing reads the rest yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Details {
     /// The barcode, as the source writes it.

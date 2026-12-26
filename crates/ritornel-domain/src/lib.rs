@@ -13,6 +13,8 @@
 //!   the album some files hold (docs/internals/identification.md).
 //! - [`credits`] merges what online sources say about who made an album
 //!   (docs/internals/album-credits.md).
+//! - [`artwork`] tells which cover an album without art of its own shows, and
+//!   where to look for it next (docs/internals/plugins.md, "Pictures").
 //! - [`library`] is what those are given and what they return.
 //! - [`history`] derives plays from listens and judges them by the play
 //!   rule (docs/internals/history.md).
@@ -25,6 +27,7 @@
 //!
 //! See docs/internals/identity.md.
 
+pub mod artwork;
 pub mod catalog;
 pub mod credits;
 mod discs;
