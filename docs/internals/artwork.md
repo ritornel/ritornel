@@ -78,7 +78,7 @@ The first cover in the order is not always one to end the search with. `ArtworkP
 - **Only a small cover leads to later rules.** One of 300 pixels ends the search, though a later rule may have a larger one.
 - **A small cover shows while a later service is waited for,** after a failure or while the service rests.
 - **Four fronts of a key are looked at,** from the first that may show. One that was dropped counts too, so a release with dozens of broken fronts is not gone through. Until one may show, there is no limit.
-- **A front that cannot be had for now is not waited for** where another of the same key can show in its place, also where its size is known. The next front is tried instead.
+- **When looking for a straighter alternative to an askew front,** the search skips a front that is temporarily unavailable, even if its size is known.
 - **The size outlives the picture.** It is kept with the offer. A cover that lost to another and that the cache has let go of is not downloaded again to find that out, and one whose source states its size is judged before it is downloaded.
 
 ### A small cover of the files
