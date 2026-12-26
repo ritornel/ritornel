@@ -4,7 +4,9 @@
 use ritornel_contract::AlbumRef;
 use ritornel_domain::artwork::KeyKind;
 
-use crate::artwork::{CoverChoice, CoverChoices, PickedCover};
+use ritornel_store::{InvalidationSet, WriteScope};
+
+use crate::artwork::{CoverChoice, CoverChoices, OfferId, PickedCover};
 use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, store};
 use crate::covers::{Covers, FetchedPicture};
 use crate::proposal_tests::{aiff, write};
@@ -238,7 +240,8 @@ fn restored_choice_shows_nothing_until_it_has_its_picture() {
     let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture);
     assert_eq!(on_the_wall(&rig), stored.unwrap());
     // Its offer has it too.
-    assert_eq!(rig.one("SELECT status FROM artwork_offer"), "stored");
+    let status = "SELECT status FROM artwork_offer WHERE key_kind = 'names'";
+    assert_eq!(rig.one(status), "stored");
 }
 
 /// A file of the album has the very picture that was picked, so the cache need not.
@@ -289,4 +292,232 @@ fn choice_of_a_cover_is_no_evidence() {
     choose(&rig, of, CoverChoice::Automatic).unwrap();
     assert_eq!(rig.library.identification_mark().unwrap(), mark);
     assert_eq!(rig.rows(catalog), before);
+}
+
+fn undo(rig: &Rig, decision: Id, automatic: Vec<(String, OfferId)>) -> Result<(), Error> {
+    let request = WriteRequest {
+        method: "test.undo",
+        command: None,
+        client: None,
+    };
+    let undone = rig
+        .library
+        .undo_cover_choice(request, decision, automatic, |_| String::new());
+    undone.map(drop)
+}
+
+fn decision(rig: &Rig, release: Id) -> Id {
+    choices(rig, release).chosen.unwrap().id
+}
+
+/// Puts the second song on an album of its own, or back.
+fn part(rig: &mut Rig, album: &str) {
+    song(rig, "Tin Weather/2.aiff", 2, album);
+    rig.scan();
+}
+
+fn lose_pictures(rig: &Rig, covers: &Covers) {
+    let pictures = rig.scratch.path().join("cache/pictures");
+    for file in std::fs::read_dir(pictures).unwrap() {
+        std::fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    covers
+        .reconcile_displayed_artwork(&rig.library, &rig.server)
+        .unwrap();
+}
+
+/// The album has art of its own for a while, so a choice made without waits.
+fn wait_a_while(rig: &mut Rig, art: &[u8]) {
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, art).unwrap();
+    rig.scan();
+    std::fs::remove_file(&file).unwrap();
+    rig.scan();
+}
+
+fn images(rig: &Rig) -> String {
+    rig.one("SELECT count(*) FROM image")
+}
+
+/// It would put back one that was about the other file too, for which there is a later
+/// one.
+#[test]
+fn undo_is_stale_once_a_file_of_what_it_puts_back_has_another_choice() {
+    let (mut rig, _, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    part(&mut rig, "Copper Hours");
+    let (one, other) = (release(&rig, "Tin Weather"), release(&rig, "Copper Hours"));
+    choose(&rig, one, CoverChoice::Nothing).unwrap();
+    let first = decision(&rig, one);
+    choose(&rig, other, CoverChoice::Nothing).unwrap();
+    let undone = undo(&rig, first, Vec::new());
+    assert!(matches!(undone, Err(Error::PlanStale)), "{undone:?}");
+    part(&mut rig, "Tin Weather");
+    assert_eq!(chosen(&rig), [""; 0]);
+}
+
+#[test]
+fn undo_puts_back_each_choice_that_was_replaced() {
+    let (mut rig, _, _) = album(&["front"]);
+    part(&mut rig, "Copper Hours");
+    for title in ["Tin Weather", "Copper Hours"] {
+        choose(&rig, release(&rig, title), CoverChoice::Nothing).unwrap();
+    }
+    part(&mut rig, "Tin Weather");
+    let both = release(&rig, "Tin Weather");
+    choose(&rig, both, CoverChoice::Nothing).unwrap();
+    undo(&rig, decision(&rig, both), Vec::new()).unwrap();
+    assert_eq!(chosen(&rig), [""; 0]);
+    part(&mut rig, "Copper Hours");
+    assert_eq!(chosen(&rig), ["-", "-"]);
+}
+
+/// What it was worked out from is another by now. That is no reason to refuse the undo.
+#[test]
+fn undo_shows_an_automatic_cover_only_as_it_was_seen() {
+    let (rig, _, of) = album(&["front"]);
+    let front = || offer(of, KeyKind::Names, "front");
+    for (is_seen, shows) in [(false, false), (true, true)] {
+        choose(&rig, of, CoverChoice::Nothing).unwrap();
+        let mut seen = choices(&rig, of).seen;
+        if !is_seen {
+            seen.clear();
+        }
+        undo(&rig, decision(&rig, of), vec![(seen, front())]).unwrap();
+        assert!(!is_in_force(&rig, of));
+        assert_eq!(on_the_wall(&rig).is_some(), shows);
+    }
+}
+
+/// A file had the very picture once. That is nowhere to have it from.
+#[test]
+fn picture_of_an_earlier_revision_does_not_stand_in_for_a_lost_pick() {
+    let (mut rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    let art = on_the_wall(&rig).unwrap();
+    wait_a_while(&mut rig, &png(80, RED));
+    assert!(is_in_force(&rig, of));
+    assert_eq!(on_the_wall(&rig), Some(art));
+    assert!(rig.library.picture_sources(art).unwrap().is_empty());
+    assert_ne!(rig.rows("SELECT image_id FROM revision_image"), [""; 0]);
+    let is_missing = |rig: &Rig| {
+        assert_eq!(chosen(rig), ["-"]);
+        assert_eq!(rig.library.missing_picks().unwrap().len(), 1);
+    };
+    lose_pictures(&rig, &covers);
+    is_missing(&rig);
+    // Nor when it is looked at again.
+    song(&mut rig, "Copper Hours/1.aiff", 9, "Copper Hours");
+    rig.scan();
+    is_missing(&rig);
+}
+
+/// It is in a folder of portraits, and served from there.
+#[test]
+fn pick_that_is_a_portrait_too_outlasts_the_cache() {
+    let (rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    let request = WriteRequest {
+        method: "test.portrait",
+        command: None,
+        client: None,
+    };
+    let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    let portrait = rig.library.write(scoped, |write| {
+        write.connection().execute(
+            "INSERT INTO artist_image
+               (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+             SELECT (SELECT min(id) FROM artist), 'portrait', (SELECT id FROM image),
+                    (SELECT min(id) FROM source), 'portrait.png', 'name', ?1",
+            [write.rev()],
+        )?;
+        Ok(String::new())
+    });
+    portrait.unwrap();
+    lose_pictures(&rig, &covers);
+    assert_eq!(chosen(&rig), ["front"]);
+}
+
+/// Neither a backup nor an undo is to find a picture that nobody has the bytes of.
+#[test]
+fn picture_goes_with_the_choice_that_alone_had_it() {
+    let (rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    answer(&rig.library, of, KeyKind::Names, &[]);
+    assert_eq!(
+        (chosen(&rig), images(&rig)),
+        (vec!["front".into()], "1".into())
+    );
+    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    assert_eq!(images(&rig), "0");
+    lose_pictures(&rig, &covers);
+    undo(&rig, decision(&rig, of), Vec::new()).unwrap();
+    assert_eq!(chosen(&rig), ["-"]);
+    assert_eq!(rig.library.missing_picks().unwrap().len(), 1);
+}
+
+/// It was put back, and nothing in the library had its picture by then.
+#[test]
+fn pick_that_is_put_back_shows_from_the_cache() {
+    let (rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    answer(&rig.library, of, KeyKind::Names, &[]);
+    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    undo(&rig, decision(&rig, of), Vec::new()).unwrap();
+    covers.show_held_picks(&rig.library, &rig.server).unwrap();
+    let art = on_the_wall(&rig).unwrap();
+    let served = covers.render(&rig.library, &rig.server, art, 64);
+    served.unwrap();
+}
+
+/// It was picked before it was downloaded, so the choice does not say which bytes it
+/// is. Its offer went, and the choice waited for a while.
+#[test]
+fn pick_keeps_a_picture_that_came_after_it() {
+    let (mut rig, covers, of) = album(&["front", "back"]);
+    choose(&rig, of, picked("back", None)).unwrap();
+    let back = offer(of, KeyKind::Names, "back");
+    let art = store(&rig, &covers, &back, png(90, [20, 200, 30]));
+    assert!(art.is_some());
+    answer(&rig.library, of, KeyKind::Names, &["front"]);
+    wait_a_while(&mut rig, &png(50, [20, 30, 220]));
+    assert!(is_in_force(&rig, of));
+    assert_eq!(on_the_wall(&rig), art);
+    // Neither is it offered again.
+    let found = choices(&rig, of);
+    let offers = found.record.answers.iter().flat_map(|of| &of.offers);
+    let offers: Vec<_> = offers.map(|(offer, _)| &*offer.reference).collect();
+    assert_eq!(offers, ["front"]);
+    let pictures = found.pictures.into_keys().map(|(_, reference)| reference);
+    assert_eq!(pictures.collect::<Vec<_>>(), ["front"]);
+}
+
+/// The pick waits, and its picture shows as any that is found does, until no source
+/// has it.
+#[test]
+fn picture_that_only_a_waiting_pick_has_is_no_automatic_cover() {
+    let (mut rig, covers, of) = album(&["front"]);
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(50, [20, 30, 220])).unwrap();
+    rig.scan();
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    rig.scan();
+    assert!(!is_in_force(&rig, of));
+    let front = offer(of, KeyKind::Names, "front");
+    let shown = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    assert!(shown.unwrap());
+    answer(&rig.library, of, KeyKind::Names, &[]);
+    assert_eq!(on_the_wall(&rig), None);
+}
+
+/// Nothing else says that the picture is there, as its offer is gone.
+#[test]
+fn seen_changes_with_the_picture_of_a_pick() {
+    let (rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    answer(&rig.library, of, KeyKind::Names, &[]);
+    let seen = choices(&rig, of).seen;
+    lose_pictures(&rig, &covers);
+    assert_ne!(choices(&rig, of).seen, seen);
 }

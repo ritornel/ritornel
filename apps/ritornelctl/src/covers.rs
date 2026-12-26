@@ -8,9 +8,9 @@ use ritornel_client::contract::methods::{
     ArtworkChoose, ArtworkLook, ArtworkOffersCall, ArtworkUndo,
 };
 use ritornel_client::contract::{
-    AlbumGetParams, ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce,
-    ArtworkKeyState, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkTile,
-    ArtworkTileKind, ArtworkUndoParams, DecisionId,
+    ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce, ArtworkKeyState,
+    ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkOffersParams, ArtworkSubject,
+    ArtworkTile, ArtworkTileKind, ArtworkUndoParams, DecisionId,
 };
 use ritornel_client::{self as client, Client, local};
 
@@ -34,13 +34,17 @@ pub(crate) fn cover(
 
 /// The covers of the album as they are now. What is changed by them is only what they
 /// show: the server refuses it when they are others by then.
-async fn read(client: &mut Client, album: AlbumGetParams) -> Result<ArtworkOffers, client::Error> {
+async fn read(
+    client: &mut Client,
+    album: ArtworkOffersParams,
+) -> Result<ArtworkOffers, client::Error> {
     client.call::<ArtworkOffersCall>(&album).await
 }
 
-fn album(text: &str) -> Result<AlbumGetParams, Error> {
-    Ok(AlbumGetParams {
-        album: album_ref(text)?,
+fn album(text: &str) -> Result<ArtworkOffersParams, Error> {
+    let album = album_ref(text)?;
+    Ok(ArtworkOffersParams {
+        subject: ArtworkSubject::AlbumCover { album },
     })
 }
 
@@ -55,15 +59,14 @@ fn look(args: &CoverArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<()
     let done = server::ask(&args.server, env, async |client| {
         let params = ArtworkLookParams {
             command_id: client::idempotency_key()?.into(),
-            release_id: read(client, album).await?.release_id,
+            target: read(client, album).await?.target,
         };
         client.call::<ArtworkLook>(&params).await
     })?;
     server::print(&args.server, out, &done, |done: &ArtworkLookResult| {
         if done.looking {
-            let on = on_same(&args.server);
-            let release = done.release_id;
-            format!("Looking. See: ritornelctl album cover offers {release}{on}\n")
+            let (album, on) = (&args.album, on_same(&args.server));
+            format!("Looking. See: ritornelctl album cover offers {album}{on}\n")
         } else {
             "Nobody has anything more to say about this album's covers now.\n".to_owned()
         }
@@ -79,27 +82,23 @@ fn choose(args: &CoverChooseArgs, env: local::Env<'_>, out: &mut dyn Write) -> R
             tile_id: tile.to_owned(),
         },
     };
-    let (release, done) = server::ask(&args.server, env, async |client| {
-        let ArtworkOffers {
-            release_id, seen, ..
-        } = read(client, album).await?;
+    let done = server::ask(&args.server, env, async |client| {
+        let ArtworkOffers { target, seen, .. } = read(client, album).await?;
         let params = ArtworkChooseParams {
             command_id: client::idempotency_key()?.into(),
-            release_id,
+            target,
             seen,
             choice,
         };
-        let done = client.call::<ArtworkChoose>(&params).await?;
-        Ok((release_id, done))
+        client.call::<ArtworkChoose>(&params).await
     })?;
     server::print(&args.server, out, &done, |done: &ArtworkChosen| {
         let (decision, on) = (done.decision_id, on_same(&args.server));
-        format!("Chosen.\nUndo: ritornelctl album cover undo {release} {decision}{on}\n")
+        format!("Chosen.\nUndo: ritornelctl album cover undo {decision}{on}\n")
     })
 }
 
 fn undo(args: &CoverUndoArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
-    let album = album(&args.album)?;
     let decision_id: DecisionId = args
         .decision
         .parse()
@@ -108,7 +107,6 @@ fn undo(args: &CoverUndoArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resul
         let params = ArtworkUndoParams {
             command_id: client::idempotency_key()?.into(),
             decision_id,
-            seen: read(client, album).await?.seen,
         };
         client.call::<ArtworkUndo>(&params).await
     })?;
@@ -215,7 +213,9 @@ mod tests {
     #[test]
     fn covers_are_listed_with_their_sources() {
         let offers = json!({
-            "releaseId": "release_00000000000070008000000000000001", "seen": "s",
+            "target": {"kind": "album_cover",
+                "releaseId": "release_00000000000070008000000000000001"},
+            "seen": "s",
             "tiles": [
                 {"tileId": "own", "kind": "own", "sources": [], "width": 500, "height": 490,
                     "imageId": "image_00000000000070008000000000000002",

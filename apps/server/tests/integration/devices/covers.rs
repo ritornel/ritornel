@@ -8,9 +8,9 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     AlbumGetParams, AlbumPage, ArtworkChoice, ArtworkChooseParams, ArtworkInForce,
-    ArtworkKeyProgress, ArtworkKeyState, ArtworkLookParams, ArtworkOffers, ArtworkState,
-    CoverSource, ImageId, ListParams, LookupState, LookupsStatus, MEDIA_TOKEN_PARAM, PlaySource,
-    PlaybackGetParams, PlaybackPlayParams, route,
+    ArtworkKeyProgress, ArtworkKeyState, ArtworkLookParams, ArtworkOffers, ArtworkOffersParams,
+    ArtworkState, ArtworkSubject, CoverSource, ImageId, ListParams, LookupState, LookupsStatus,
+    MEDIA_TOKEN_PARAM, PlaySource, PlaybackGetParams, PlaybackPlayParams, route,
 };
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
 use ritornel_playback::Output;
@@ -159,7 +159,8 @@ impl Rig {
     async fn offers(&self) -> ArtworkOffers {
         let page = self.client.call::<AlbumsList>(&ListParams::default()).await;
         let album = page.unwrap().items[0].album;
-        let params = AlbumGetParams { album };
+        let subject = ArtworkSubject::AlbumCover { album };
+        let params = ArtworkOffersParams { subject };
         self.client
             .call::<ArtworkOffersCall>(&params)
             .await
@@ -283,7 +284,7 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         let offers = rig.offers().await;
         let look = ArtworkLookParams {
             command_id: key().into(),
-            release_id: offers.release_id,
+            target: offers.target,
         };
         assert!(rig.client.call::<ArtworkLook>(&look).await.unwrap().looking);
         let offers = loop {
@@ -302,7 +303,7 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         ] {
             let choose = ArtworkChooseParams {
                 command_id: key().into(),
-                release_id: offers.release_id,
+                target: offers.target,
                 seen: rig.offers().await.seen,
                 choice,
             };

@@ -345,10 +345,10 @@ export type MethodMap = {
   "identification.choose": { params: IdentificationChooseParams; result: MatchChosen };
   "identification.refuse": { params: IdentificationRefuseParams; result: MatchRefused };
   "identification.undo": { params: IdentificationUndoParams; result: MatchUndone };
-  "artwork.offers": { params: AlbumGetParams; result: ArtworkOffers };
+  "artwork.offers": { params: ArtworkOffersParams; result: ArtworkOffers };
   "artwork.look": { params: ArtworkLookParams; result: ArtworkLookResult };
   "artwork.choose": { params: ArtworkChooseParams; result: ArtworkChosen };
-  "artwork.undo": { params: ArtworkUndoParams; result: ArtworkUndone };
+  "artwork.undo": { params: ArtworkUndoParams; result: Receipt };
   "lookups.status": { params: NoParams; result: LookupsStatus };
   "ops.db": { params: NoParams; result: DbInspection };
   "ops.table": { params: OpsTableParams; result: TablePage };
@@ -1284,9 +1284,9 @@ export type ArtworkChooseParams = {
    */
   commandId: `command_${string}`,
   /**
-   * The release of the library.
+   * What it is for, as `artwork.offers` gave it.
    */
-  releaseId: `release_${string}`,
+  target: ArtworkTarget,
   /**
    * The `seen` of its offers, as the listener was shown them. When that is
    * another by now, nothing is chosen, and the answer is `plan_stale`.
@@ -1409,19 +1409,15 @@ export type ArtworkLookParams = {
    */
   commandId: `command_${string}`,
   /**
-   * The release of the library.
+   * What to look for, as `artwork.offers` gave it.
    */
-  releaseId: `release_${string}`,
+  target: ArtworkTarget,
 };
 
 /**
  * The result of `artwork.look`.
  */
 export type ArtworkLookResult = {
-  /**
-   * The release.
-   */
-  releaseId: `release_${string}`,
   /**
    * Whether anybody is asked now. `artwork.offers` says how far each is, and a
    * `library` event with `artwork_offers` when to read it again.
@@ -1454,16 +1450,15 @@ export type ArtworkLookResult = {
 };
 
 /**
- * The result of `artwork.offers`: the covers that one album can show.
+ * The result of `artwork.offers`: the pictures that its subject can show.
  */
 export type ArtworkOffers = {
   /**
-   * The release that this is about, which the other calls name.
+   * What this is about, which `artwork.look` and `artwork.choose` take.
    */
-  releaseId: `release_${string}`,
+  target: ArtworkTarget,
   /**
-   * Stands for all that a choice would rest on. `artwork.choose` and
-   * `artwork.undo` take it.
+   * Stands for all that a choice would rest on. `artwork.choose` takes it.
    */
   seen: string,
   /**
@@ -1491,6 +1486,16 @@ export type ArtworkOffers = {
    * The library revision that this was read at.
    */
   libraryRevision: number,
+};
+
+/**
+ * The params of `artwork.offers`.
+ */
+export type ArtworkOffersParams = {
+  /**
+   * What to give the pictures of.
+   */
+  subject: ArtworkSubject,
 };
 
 /**
@@ -1532,6 +1537,26 @@ export type ArtworkStateCount = {
    * How many subjects.
    */
   count: number,
+};
+
+/**
+ * What `artwork.offers` is asked about: a kind of picture, and whose.
+ */
+export type ArtworkSubject = { "kind": "album_cover",
+  /**
+   * The release, or the group whose release it is.
+   */
+  album: AlbumRef,
+};
+
+/**
+ * The one thing that a choice is made for: a kind of picture, and whose.
+ */
+export type ArtworkTarget = { "kind": "album_cover",
+  /**
+   * The release of the library.
+   */
+  releaseId: `release_${string}`,
 };
 
 /**
@@ -1620,45 +1645,11 @@ export type ArtworkUndoParams = {
    */
   commandId: `command_${string}`,
   /**
-   * What to take back, as `artwork.choose` gave it.
+   * What to take back, as `artwork.choose` gave it. When another choice was made
+   * for any of the same files since, nothing is undone, and the answer is
+   * `plan_stale`.
    */
   decisionId: `decision_${string}`,
-  /**
-   * The `seen` of the release's offers, read after that choice. When that is
-   * another by now, or another choice was made for its files since, nothing is
-   * undone, and the answer is `plan_stale`.
-   */
-  seen: string,
-};
-
-/**
- * The result of `artwork.undo`.
- */
-export type ArtworkUndone = {
-  /**
-   * The command's ID, as it was sent.
-   */
-  commandId: `command_${string}`,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  libraryRevision?: number,
-  /**
-   * The catalog revision the command's change is projected at, for a
-   * command that changes what the catalog shows.
-   */
-  catalogRevision?: number,
-  /**
-   * Whether the catalog shows the change yet, for a command that changes
-   * what it shows: `false` when the decision is kept but its projection
-   * is still to come.
-   */
-  projected?: boolean,
 };
 
 /**

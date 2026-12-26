@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use ritornel_store::active_curation_rows;
 use rusqlite::Connection;
 
 use crate::Result;
@@ -70,34 +69,23 @@ fn expect_write(
     Ok((rev, stamp))
 }
 
-/// The part of a listener's choice of a cover that says which bytes it was.
-#[derive(serde::Deserialize)]
-struct Picked {
-    hash: Option<String>,
-}
-
 /// No backup has the pictures that were downloaded, so the first start names none
 /// of them any more, in one write before it serves anything. A cover that a listener
-/// picked keeps its row, without a picture, unless a file has the same one.
+/// picked keeps its row, without a picture, unless a file that is there or an artist's
+/// portrait is the same one. What says that the cache has it goes.
 fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usize>) -> Result<()> {
     db.execute_batch(
-        "CREATE TEMP TABLE downloaded AS
+        "CREATE TEMP TABLE in_a_file AS
+         SELECT image_id FROM artist_image
+         UNION SELECT rp.image_id FROM revision_image rp
+         JOIN source_item si ON si.current_revision_id=rp.revision_id
+         WHERE si.retired_at_ms IS NULL AND si.missing_since_ms IS NULL;
+         CREATE TEMP TABLE downloaded AS
          SELECT image_id FROM artwork_display
          WHERE image_id IS NOT NULL
-           AND (override_own=0 OR image_id NOT IN (SELECT image_id FROM revision_image))
+           AND (override_own=0 OR image_id NOT IN (SELECT image_id FROM in_a_file))
          UNION SELECT image_id FROM artwork_offer WHERE image_id IS NOT NULL",
     )?;
-    // One that waits, as its files have other art by now, has a picture all the same.
-    for (_, choice) in active_curation_rows(db, "cover_choice")? {
-        let picked: Picked = serde_json::from_str(&choice)?;
-        db.execute(
-            "INSERT INTO downloaded SELECT id FROM image
-             WHERE lower(hex(content_hash))=?1 AND id NOT IN (SELECT image_id FROM downloaded)
-               AND id NOT IN (SELECT image_id FROM revision_image)
-               AND id NOT IN (SELECT image_id FROM artist_image)",
-            [picked.hash],
-        )?;
-    }
     let any: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM downloaded)", [], |r| r.get(0))?;
     if any {
         let (rev, stamp) = expect_write(db, "library.artwork", counts)?;
@@ -109,17 +97,21 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
             "UPDATE artwork_display
              SET image_id=NULL,source=NULL,reference=NULL,edition_unsure=0,credit_line=NULL,
                  credit_url=NULL,shown_at_ms=?1,rev=?2
-             WHERE image_id IS NOT NULL
-               AND image_id NOT IN (SELECT image_id FROM revision_image)",
+             WHERE image_id IS NOT NULL AND image_id NOT IN (SELECT image_id FROM in_a_file)",
             (stamp, rev),
         )?;
         counts.insert("artwork_display", gone + missing);
+        let held = db.execute("DELETE FROM artwork_offer WHERE key_kind='picked'", [])?;
+        if held > 0 {
+            db.execute("DELETE FROM artwork_lookup WHERE key_kind='picked'", [])?;
+            counts.insert("artwork_lookup", held);
+        }
         let offers = db.execute(
             "UPDATE artwork_offer SET status='pending',image_id=NULL,updated_at_ms=?1,rev=?2
              WHERE status='stored'",
             (stamp, rev),
         )?;
-        counts.insert("artwork_offer", offers);
+        counts.insert("artwork_offer", held + offers);
         let images = db.execute(
             "DELETE FROM image WHERE id IN (SELECT image_id FROM downloaded)
                AND id NOT IN (SELECT image_id FROM revision_image)
@@ -130,6 +122,6 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
         )?;
         counts.insert("image", images);
     }
-    db.execute_batch("DROP TABLE downloaded")?;
+    db.execute_batch("DROP TABLE downloaded; DROP TABLE in_a_file")?;
     Ok(())
 }

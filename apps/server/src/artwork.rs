@@ -374,14 +374,14 @@ struct Releases<'a> {
     unidentified: Option<BTreeSet<Id>>,
 }
 
-/// One album of the library, whether a cover is wanted for it or not. `None` when it
+/// The album of this record, whether a cover is wanted for it or not. `None` when it
 /// is not one any more.
-fn one(core: &Core, library: &LibraryStore, album: AlbumRef) -> Result<Option<Album>, Error> {
+fn one(core: &Core, library: &LibraryStore, record: CoverRecord) -> Result<Option<Album>, Error> {
+    let album = AlbumRef::Release {
+        id: record.of.release.into(),
+    };
     let sources: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
     let Some(evidence) = library.credit_evidence(album, &sources, links_in)? else {
-        return Ok(None);
-    };
-    let Some(record) = library.cover_record(evidence.release)? else {
         return Ok(None);
     };
     let (mut asked, mut albums) = (BTreeMap::new(), BTreeMap::new());
@@ -751,8 +751,10 @@ impl Pass<'_> {
                 let record =
                     move |_: &Core, _: &_, library: &LibraryStore| library.cover_record(release);
                 match self.asking.library(record).await?.flatten() {
-                    Some(record) if record.of == album.record.of => album.record = record,
-                    // It is worked out again what it is looked for by.
+                    Some(record) if record.of == album.record.of && !record.is_chosen => {
+                        album.record = record;
+                    }
+                    // It is worked out again what it is looked for by, if it is.
                     _ => return Ok(()),
                 }
             }

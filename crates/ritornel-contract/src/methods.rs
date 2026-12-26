@@ -946,10 +946,10 @@ methods! {
     IdentificationUndo: "identification.undo", Command, needs: [LibraryWrite],
     IdentificationUndoParams => MatchUndone, on_satellite: Forward, since: 21;
 
-    /// `artwork.offers`: the covers that one album can show, who has each, which
-    /// shows, and how far each service is that has more.
+    /// `artwork.offers`: the pictures that an album can show as its cover, who has
+    /// each, which shows, and how far each service is that has more.
     ArtworkOffersCall: "artwork.offers", Query, needs: [LibraryRead],
-    AlbumGetParams => ArtworkOffers, on_satellite: Forward, since: 23;
+    ArtworkOffersParams => ArtworkOffers, on_satellite: Forward, since: 23;
 
     /// `artwork.look`: has every service asked now that has not said which covers
     /// it has for a release, ahead of all else that is looked for, and each picture
@@ -965,7 +965,7 @@ methods! {
 
     /// `artwork.undo`: takes back what `artwork.choose` did.
     ArtworkUndo: "artwork.undo", Command, needs: [LibraryWrite],
-    ArtworkUndoParams => ArtworkUndone, on_satellite: Forward, since: 23;
+    ArtworkUndoParams => Receipt, on_satellite: Forward, since: 23;
 
     /// `lookups.status`: how far the hub's online lookups are, which services
     /// it asks, and what is in the way of any. It starts no lookup.

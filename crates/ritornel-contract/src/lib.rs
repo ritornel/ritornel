@@ -60,8 +60,9 @@ pub use album_credits::{
 };
 pub use artwork::{
     ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce, ArtworkKeyProgress,
-    ArtworkKeyState, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkTile,
-    ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ArtworkUndone,
+    ArtworkKeyState, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkOffersParams,
+    ArtworkSubject, ArtworkTarget, ArtworkTile, ArtworkTileKind, ArtworkTileSource,
+    ArtworkUndoParams,
 };
 pub use transcode::{
     JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome, TranscodeParams,

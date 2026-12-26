@@ -16,10 +16,10 @@ use ritornel_client::contract::methods::{
     ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
-    AlbumGetParams, ArtworkChoice, ArtworkChooseParams, ArtworkInForce, ArtworkLookParams,
-    ArtworkUndoParams, Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id,
-    ImageId, InviteLink, LibraryChange, LibraryCreateParams, LinkInviteParams, LinkManageParams,
-    LinkObservationParams, LinkPingParams, LinkRequest, LinkStatus, ListParams,
+    ArtworkChoice, ArtworkChooseParams, ArtworkInForce, ArtworkLookParams, ArtworkOffersParams,
+    ArtworkSubject, ArtworkUndoParams, Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event,
+    HelloParams, Id, ImageId, InviteLink, LibraryChange, LibraryCreateParams, LinkInviteParams,
+    LinkManageParams, LinkObservationParams, LinkPingParams, LinkRequest, LinkStatus, ListParams,
     MIN_CONTRACT_VERSION, NoParams, ObservationTaken, Permission, PermissionSet, PlaySource,
     PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind,
     QueryCollection, QueueOrder, QueueWindowParams, RatingSetParams, ScanStartParams, SecretString,
@@ -1052,20 +1052,22 @@ async fn cover_is_chosen_through_a_satellite() {
         join(&desk_client, &invited.into_inner()).await.unwrap();
         desk_client.subscribe(&[Topic::Library]).await.unwrap();
         let albums = hub_client.call::<AlbumsList>(&ListParams::default()).await;
-        let of = AlbumGetParams {
-            album: albums.unwrap().items[0].album,
+        let of = ArtworkOffersParams {
+            subject: ArtworkSubject::AlbumCover {
+                album: albums.unwrap().items[0].album,
+            },
         };
         let offers = desk_client.call::<ArtworkOffersCall>(&of).await.unwrap();
         let look = ArtworkLookParams {
             command_id: key().into(),
-            release_id: offers.release_id,
+            target: offers.target,
         };
         let looked = desk_client.call::<ArtworkLook>(&look).await.unwrap();
         // The hub of a test may ask nobody.
         assert!(!looked.looking);
         let choose = ArtworkChooseParams {
             command_id: key().into(),
-            release_id: offers.release_id,
+            target: offers.target,
             seen: offers.seen,
             choice: ArtworkChoice::None {},
         };
@@ -1083,7 +1085,6 @@ async fn cover_is_chosen_through_a_satellite() {
         let undo = ArtworkUndoParams {
             command_id: key().into(),
             decision_id: chosen.decision_id,
-            seen: at_hub.seen,
         };
         desk_client.call::<ArtworkUndo>(&undo).await.unwrap();
         let at_hub = hub_client.call::<ArtworkOffersCall>(&of).await.unwrap();

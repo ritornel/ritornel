@@ -1126,7 +1126,7 @@
                 },
                 {
                   "const": "asking",
-                  "description": "It is being asked, or its pictures downloaded, or either is next. Looking is over once nothing is in this state.",
+                  "description": "It is being asked, or its pictures downloaded, or either is next. Looking is over once neither a key nor `pickState` is in this state.",
                   "type": "string"
                 },
                 {
@@ -1250,12 +1250,6 @@
               "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
               "type": "boolean"
             },
-            "releaseId": {
-              "description": "The release.",
-              "pattern": "^release_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "release"
-            },
             "status": {
               "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
               "description": "How far the command has got."
@@ -1264,13 +1258,12 @@
           "required": [
             "commandId",
             "status",
-            "releaseId",
             "looking"
           ],
           "type": "object"
         },
         "ArtworkOffers": {
-          "description": "The result of `artwork.offers`: the covers that one album can show.",
+          "description": "The result of `artwork.offers`: the pictures that its subject can show.",
           "properties": {
             "decisionId": {
               "description": "The listener's choice, while one is in force.",
@@ -1299,15 +1292,13 @@
               "$ref": "#/$defs/fromServer/$defs/ArtworkKeyState",
               "description": "Why the picture that the listener picked does not show, while the server does not have it. Nothing shows in its place."
             },
-            "releaseId": {
-              "description": "The release that this is about, which the other calls name.",
-              "pattern": "^release_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "release"
-            },
             "seen": {
-              "description": "Stands for all that a choice would rest on. `artwork.choose` and `artwork.undo` take it.",
+              "description": "Stands for all that a choice would rest on. `artwork.choose` takes it.",
               "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkTarget",
+              "description": "What this is about, which `artwork.look` and `artwork.choose` take."
             },
             "tiles": {
               "description": "The pictures in order, that of the files first.",
@@ -1318,7 +1309,7 @@
             }
           },
           "required": [
-            "releaseId",
+            "target",
             "seen",
             "tiles",
             "keys",
@@ -1409,6 +1400,32 @@
             "count"
           ],
           "type": "object"
+        },
+        "ArtworkTarget": {
+          "description": "The one thing that a choice is made for: a kind of picture, and whose.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The cover of a release.",
+              "properties": {
+                "kind": {
+                  "const": "album_cover",
+                  "type": "string"
+                },
+                "releaseId": {
+                  "description": "The release of the library.",
+                  "pattern": "^release_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "release"
+                }
+              },
+              "required": [
+                "kind",
+                "releaseId"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "ArtworkTile": {
           "description": "One picture that an album can show. The same picture from two services is one.",
@@ -1520,42 +1537,6 @@
             "key",
             "name",
             "editionUnsure"
-          ],
-          "type": "object"
-        },
-        "ArtworkUndone": {
-          "description": "The result of `artwork.undo`.",
-          "properties": {
-            "catalogRevision": {
-              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "commandId": {
-              "description": "The command's ID, as it was sent.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "libraryRevision": {
-              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "projected": {
-              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
-              "type": "boolean"
-            },
-            "status": {
-              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
-              "description": "How far the command has got."
-            }
-          },
-          "required": [
-            "commandId",
-            "status"
           ],
           "type": "object"
         },
@@ -19251,20 +19232,18 @@
               "type": "string",
               "x-ritornel-id-prefix": "command"
             },
-            "releaseId": {
-              "description": "The release of the library.",
-              "pattern": "^release_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "release"
-            },
             "seen": {
               "description": "The `seen` of its offers, as the listener was shown them. When that is another by now, nothing is chosen, and the answer is `plan_stale`.",
               "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkTarget",
+              "description": "What it is for, as `artwork.offers` gave it."
             }
           },
           "required": [
             "commandId",
-            "releaseId",
+            "target",
             "seen",
             "choice"
           ],
@@ -19280,18 +19259,80 @@
               "type": "string",
               "x-ritornel-id-prefix": "command"
             },
-            "releaseId": {
-              "description": "The release of the library.",
-              "pattern": "^release_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "release"
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkTarget",
+              "description": "What to look for, as `artwork.offers` gave it."
             }
           },
           "required": [
             "commandId",
-            "releaseId"
+            "target"
           ],
           "type": "object"
+        },
+        "ArtworkOffersParams": {
+          "additionalProperties": false,
+          "description": "The params of `artwork.offers`.",
+          "properties": {
+            "subject": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkSubject",
+              "description": "What to give the pictures of."
+            }
+          },
+          "required": [
+            "subject"
+          ],
+          "type": "object"
+        },
+        "ArtworkSubject": {
+          "description": "What `artwork.offers` is asked about: a kind of picture, and whose.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The cover of an album.",
+              "properties": {
+                "album": {
+                  "$ref": "#/$defs/toServer/$defs/AlbumRef",
+                  "description": "The release, or the group whose release it is."
+                },
+                "kind": {
+                  "const": "album_cover",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "album"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ArtworkTarget": {
+          "description": "The one thing that a choice is made for: a kind of picture, and whose.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The cover of a release.",
+              "properties": {
+                "kind": {
+                  "const": "album_cover",
+                  "type": "string"
+                },
+                "releaseId": {
+                  "description": "The release of the library.",
+                  "pattern": "^release_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "release"
+                }
+              },
+              "required": [
+                "kind",
+                "releaseId"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "ArtworkUndoParams": {
           "additionalProperties": false,
@@ -19304,20 +19345,15 @@
               "x-ritornel-id-prefix": "command"
             },
             "decisionId": {
-              "description": "What to take back, as `artwork.choose` gave it.",
+              "description": "What to take back, as `artwork.choose` gave it. When another choice was made for any of the same files since, nothing is undone, and the answer is `plan_stale`.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "decision"
-            },
-            "seen": {
-              "description": "The `seen` of the release's offers, read after that choice. When that is another by now, or another choice was made for its files since, nothing is undone, and the answer is `plan_stale`.",
-              "type": "string"
             }
           },
           "required": [
             "commandId",
-            "decisionId",
-            "seen"
+            "decisionId"
           ],
           "type": "object"
         },
@@ -26608,7 +26644,7 @@
       ],
       "onSatellite": "forward",
       "params": {
-        "$ref": "#/$defs/toServer/$defs/AlbumGetParams"
+        "$ref": "#/$defs/toServer/$defs/ArtworkOffersParams"
       },
       "playerRouted": false,
       "requiresCapability": null,
@@ -26633,7 +26669,7 @@
       "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/ArtworkUndone"
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
       },
       "since": 23
     },

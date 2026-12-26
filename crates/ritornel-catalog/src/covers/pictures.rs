@@ -155,8 +155,44 @@ impl Covers {
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, CoverError> {
         self.store_picture(library, servers, picture, || {
-            library.store_picked_picture(pick, picture)
+            library.store_picked_picture(pick, picture.facts())
         })
+    }
+
+    /// Has each pick show that names no picture and whose bytes are held all the same:
+    /// one that was put back once nothing else in the library had them.
+    pub fn show_held_picks(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+    ) -> Result<(), CoverError> {
+        let _using = self.pictures.using()?;
+        for pick in library.missing_picks()? {
+            let hash = pick.picked.hash.as_deref().and_then(hex::decode_array);
+            let Some(hash) = hash.filter(|hash| self.holds(servers, hash).unwrap_or(false)) else {
+                continue;
+            };
+            let facts = servers.read(|connection| {
+                let facts = connection.query_row(
+                    "SELECT mime_type, width, height, size_bytes FROM picture_cache
+                     WHERE content_hash = ?1",
+                    [hash],
+                    |row| {
+                        Ok(NewImage {
+                            hash,
+                            mime: row.get("mime_type")?,
+                            width: row.get("width")?,
+                            height: row.get("height")?,
+                            bytes: row.get("size_bytes")?,
+                            color: None,
+                        })
+                    },
+                )?;
+                Ok(facts)
+            })?;
+            library.store_picked_picture(&pick, &facts)?;
+        }
+        Ok(())
     }
 
     /// Keeps a picture, which the library is told of by `name`.
