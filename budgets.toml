@@ -191,9 +191,9 @@
 # method), names as Apple writes them (46), asking again for such an offer and albums
 # without a cover first at Discogs in the server (18), and an offer whose address changed,
 # which picture shows and which albums lack a cover in the catalogue (58).
-# Local cover discovery and validation add 173 lines in the catalog. Reading
-# picture metadata from the bytes alone removes 18 in audio, for 155 net.
-max_shipped_loc = 252249
+# Local cover discovery and validation add 280 lines in the catalog. Reading
+# picture metadata from the bytes alone removes 18 in audio, for 262 net.
+max_shipped_loc = 252356
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -454,8 +454,8 @@ shipped = true
 # albums that credits are wanted of lack a cover 12. The picture of each offer and of what
 # shows, by which a larger copy is told from a smaller one, adds 40.
 # Ranking local covers, resolving their paths, sharing decode results and
-# rechecking earlier picture metadata add 173 lines.
-max_loc = 19232
+# rechecking earlier picture metadata add 280 lines.
+max_loc = 19339
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

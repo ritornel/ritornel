@@ -592,13 +592,9 @@ fn read_source(roots: &[(String, String)], source: &Source) -> Option<Vec<u8>> {
     match &source.place {
         Place::FolderImage(name) => {
             let image = crate::local_art::path(&source.path, name)?;
-            crate::artist_pictures::read_inside(
-                root,
-                &image,
-                crate::media::MAX_PICTURE_BYTES as u64,
-            )
-            .ok()
-            .filter(same)
+            crate::local_art::read(root, &image, name, crate::media::MAX_PICTURE_BYTES as u64)
+                .ok()
+                .filter(same)
         }
         // A portrait is read as it was imported: inside its folder, a
         // regular file of bounded size.

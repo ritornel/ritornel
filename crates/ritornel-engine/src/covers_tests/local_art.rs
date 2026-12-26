@@ -11,7 +11,12 @@ use crate::media_fixtures::fixtures;
 /// 600-pixel PNG, even when its payload is missing or corrupt.
 fn with_front(bytes: &[u8]) -> Vec<u8> {
     let mut flac = fs::read(fixtures().join("b.flac")).unwrap();
-    let mut block = 3_u32.to_be_bytes().to_vec();
+    insert_picture(&mut flac, 3, bytes);
+    flac
+}
+
+fn insert_picture(flac: &mut Vec<u8>, kind: u32, bytes: &[u8]) {
+    let mut block = kind.to_be_bytes().to_vec();
     block.extend(9_u32.to_be_bytes());
     block.extend(b"image/png");
     for value in [0, 600, 600, 24, 0, bytes.len() as u32] {
@@ -21,7 +26,6 @@ fn with_front(bytes: &[u8]) -> Vec<u8> {
     let mut header = (block.len() as u32).to_be_bytes();
     header[0] = 6;
     flac.splice(42..42, header.into_iter().chain(block));
-    flac
 }
 
 fn wants_cover(rig: &Rig) {
@@ -209,12 +213,9 @@ fn resolver_checks_stored_image_facts_before_ranking() {
     }
 }
 
-#[test]
-fn rescan_rechecks_unverified_tag_dimensions_once() {
-    let mut rig = Rig::new();
+fn seed_old_front(rig: &Rig, bytes: &[u8]) {
     let path = "song.flac";
-    let png = picture(400, 400, ImageFormat::Png);
-    fs::write(rig.root().join(path), with_front(&png[..33])).unwrap();
+    fs::write(rig.root().join(path), with_front(bytes)).unwrap();
     let mut old = crate::media::read_file(&rig.root(), path, 0, 0, Vec::new());
     old.v = 1;
     old.pictures[0].width = Some(600);
@@ -231,6 +232,13 @@ fn rescan_rechecks_unverified_tag_dimensions_once() {
             String::new(),
         )
         .unwrap();
+}
+
+#[test]
+fn rescan_rechecks_unverified_tag_dimensions_once() {
+    let mut rig = Rig::new();
+    let png = picture(400, 400, ImageFormat::Png);
+    seed_old_front(&rig, &png[..33]);
     rig.library.catch_up_catalog().unwrap();
     assert!(on_the_wall(&rig).is_some());
     assert_eq!(rig.scan().changed, 1);
@@ -262,4 +270,158 @@ fn artwork_file_replaced_by_symlink_is_never_read() {
     );
     assert_eq!(rig.scan().bytes_read, 0);
     wants_cover(&rig);
+}
+
+#[test]
+fn decoded_dimensions_win_when_jpeg_header_walk_stops_early() {
+    let mut jpeg = picture(400, 400, ImageFormat::Jpeg);
+    assert_eq!(&jpeg[..4], &[0xff, 0xd8, 0xff, 0xe0]);
+    let end = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+    jpeg.splice(end..end, [0, 0]);
+    assert_eq!(ritornel_audio::image_size(&jpeg), None);
+
+    for embedded in [true, false] {
+        let mut rig = Rig::new();
+        if embedded {
+            fs::write(rig.root().join("01.flac"), with_front(&jpeg)).unwrap();
+        } else {
+            rig.put("01.flac", "b.flac");
+            fs::write(rig.root().join("cover.jpg"), &jpeg).unwrap();
+        }
+        rig.scan();
+        assert_eq!(rig.one("SELECT width, height FROM image"), "400|400");
+        assert_eq!(original(&rig), jpeg);
+
+        // A fresh read of the same bytes now uses the stored measurement.
+        rig.stamp(
+            &rig.root()
+                .join(if embedded { "01.flac" } else { "cover.jpg" }),
+        );
+        assert_eq!(rig.scan().changed, 1);
+        assert_eq!(rig.one("SELECT width, height FROM image"), "400|400");
+        assert_eq!(original(&rig), jpeg);
+    }
+}
+
+#[test]
+fn broken_front_falls_back_to_another_embedded_picture() {
+    let mut rig = Rig::new();
+    let png = picture(400, 400, ImageFormat::Png);
+    let mut flac = fs::read(fixtures().join("b.flac")).unwrap();
+    insert_picture(&mut flac, 4, &png);
+    insert_picture(&mut flac, 3, &png[..33]);
+    fs::write(rig.root().join("01.flac"), flac).unwrap();
+    rig.scan();
+    assert_eq!(
+        rig.rows("SELECT picture_type FROM revision_image ORDER BY position"),
+        ["3", "4"]
+    );
+    assert_eq!(original(&rig), png);
+}
+
+#[test]
+fn top_level_disc_inherits_cover_from_root() {
+    let mut rig = Rig::new();
+    rig.put("CD1/01.flac", "b.flac");
+    let jpeg = picture(400, 400, ImageFormat::Jpeg);
+    fs::write(rig.root().join("cover.jpg"), &jpeg).unwrap();
+    rig.scan();
+    assert_eq!(
+        rig.one("SELECT file_name FROM revision_image"),
+        "../cover.jpg"
+    );
+    assert_eq!(original(&rig), jpeg);
+}
+
+#[test]
+fn only_standard_siblings_follow_file_links() {
+    use crate::platform::{link_file, link_folder};
+    let mut rig = Rig::new();
+    rig.put("Album/01.flac", "b.flac");
+    let album = rig.root().join("Album");
+    let outside = rig.scratch.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let target = outside.join("front.jpg");
+    let jpeg = picture(400, 400, ImageFormat::Jpeg);
+    fs::write(&target, &jpeg).unwrap();
+    link_folder(&outside, &album.join("Artwork"));
+    link_file(&target, &album.join("FrontCover.jpg"));
+    link_file(&target, &album.join("Album.jpg"));
+    rig.scan();
+    wants_cover(&rig);
+    for name in ["cover.jpg", "Folder.JPG", "front.jpg"] {
+        let link = album.join(name);
+        link_file(&target, &link);
+        rig.scan();
+        assert_eq!(original(&rig), jpeg);
+        assert_eq!(rig.scan().unchanged, 1);
+        fs::remove_file(link).unwrap();
+    }
+
+    // The same standard name is no longer a sibling when the audio moves down.
+    link_file(&target, &album.join("cover.jpg"));
+    fs::create_dir(album.join("CD1")).unwrap();
+    fs::rename(album.join("01.flac"), album.join("CD1/01.flac")).unwrap();
+    rig.scan();
+    wants_cover(&rig);
+}
+
+#[test]
+fn unreadable_artwork_directory_keeps_its_place_before_parent() {
+    for disc in ["", "CD1"] {
+        let mut rig = Rig::new();
+        rig.put("Album/CD1/01.flac", "b.flac");
+        let album = rig.root().join("Album");
+        let art = album.join(disc).join("Artwork");
+        fs::create_dir(&art).unwrap();
+        let png = picture(350, 350, ImageFormat::Png);
+        fs::write(art.join("front.png"), &png).unwrap();
+        if !disc.is_empty() {
+            fs::write(
+                album.join("cover.jpg"),
+                picture(310, 310, ImageFormat::Jpeg),
+            )
+            .unwrap();
+        }
+        rig.scan();
+        assert_eq!(original(&rig), png);
+        let revision = rig.revision();
+        crate::platform::set_listable(&art, false);
+        let summary = rig.scan();
+        crate::platform::set_listable(&art, true);
+        assert_eq!(summary.unchanged, 1);
+        assert_eq!(rig.revision(), revision);
+        assert_eq!(original(&rig), png);
+        fs::remove_dir_all(art).unwrap();
+        assert_eq!(rig.scan().changed, 1);
+    }
+}
+
+#[test]
+fn cover_only_update_does_not_restore_old_tag_claims() {
+    let mut rig = Rig::new();
+    let png = picture(400, 400, ImageFormat::Png);
+    seed_old_front(&rig, &png);
+    // Another copy has already supplied the real dimensions and colour.
+    crate::invent::testing::tamper(
+        &rig.library,
+        "UPDATE image SET width = 400, height = 400, dominant_color = 90",
+    );
+    rig.library.catch_up_catalog().unwrap();
+    // Both folders participate in one batch. The first reads the same
+    // picture hash, while the second reuses its old embedded picture.
+    rig.put("Other/02.flac", "b.flac");
+    rig.scan();
+    fs::write(rig.root().join("Other/front.png"), &png).unwrap();
+    fs::write(
+        rig.root().join("cover.png"),
+        picture(20, 20, ImageFormat::Png),
+    )
+    .unwrap();
+    let summary = rig.scan();
+    assert_eq!((summary.changed, summary.bytes_read), (2, 0));
+    assert_eq!(
+        rig.rows("SELECT width FROM image ORDER BY width"),
+        ["20", "400"]
+    );
 }

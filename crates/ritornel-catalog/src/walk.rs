@@ -45,8 +45,8 @@ pub(crate) struct Walked {
     pub(crate) files: Vec<Seen>,
     /// Images in preference order, keyed by the audio folder.
     pub(crate) images: local_art::Images,
-    /// Regular image files pending classification until the walk completes.
-    image_files: Vec<Seen>,
+    /// Image files and whether the last component was a link.
+    image_files: Vec<(Seen, bool)>,
     /// Every file that may be a sidecar, by its name and size, in the order
     /// of their paths: a rip log, a CUE sheet, a checksum report, or a text
     /// file that may be a rip log. See "Disc layouts" in
@@ -113,7 +113,7 @@ fn unreadable(walked: &mut Walked, rel: &str) {
     };
     walked.files.retain(|seen| !inside(&seen.path));
     walked.sidecars.retain(|seen| !inside(&seen.path));
-    walked.image_files.retain(|file| !inside(&file.path));
+    walked.image_files.retain(|(file, _)| !inside(&file.path));
     walked.unreadable.retain(|folder| !inside(folder));
     walked.unreadable.push(rel.to_owned());
     walked
@@ -176,9 +176,9 @@ fn list(
             folders.push(path);
             continue;
         }
-        // Cover files, like the directories leading to them, must not be links.
+        // Only a standard cover beside the audio can be a file link.
         let image = local_art::extension(text);
-        if image && kind == Kind::Link {
+        if image && kind == Kind::Link && !local_art::standard_sibling(text) {
             continue;
         }
         // A link to an audio file or sidecar is followed. A link to a folder is not: it
@@ -218,7 +218,7 @@ fn list(
             if seen.size > MAX_PICTURE_BYTES as u64 {
                 continue;
             }
-            walked.image_files.push(seen);
+            walked.image_files.push((seen, kind == Kind::Link));
         } else if layout::kind(text).is_some() && seen.size <= layout::SIDECAR_MAX_BYTES {
             walked.sidecars.push(seen);
         }

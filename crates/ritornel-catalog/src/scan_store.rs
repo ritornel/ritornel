@@ -4,16 +4,15 @@
 //! docs/internals/identity.md. Which recording a file is comes after, in
 //! `resolver_task`.
 
+use std::collections::HashMap;
+
+use ritornel_domain::payload::{FolderImage, Payload, Picture};
 use ritornel_store::WriteScope;
-use std::collections::{HashMap, HashSet};
-
-use ritornel_contract::DominantColor;
-
-use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, Picture};
 use rusqlite::OptionalExtension;
 
 use crate::covers::{NewImage, image_row, pack_color};
 use crate::library_store::Write;
+use crate::scan::BatchPictures;
 use crate::{Catalog, Error, Id, InvalidationSet, WriteRequest, Written};
 
 /// The write that records a scan's sidecars. It changes nothing shown.
@@ -81,8 +80,8 @@ pub(crate) struct Known {
     pub(crate) io_failed: bool,
     /// A previous scan could have taken an embedded picture's size on trust.
     pub(crate) check_embedded: bool,
-    /// The same for a folder image whose header alone gave its size.
-    pub(crate) check_folder: bool,
+    /// Names of folder images whose dimensions still need checking.
+    pub(crate) unchecked_folder: Vec<String>,
     /// Its folder's images as last recorded.
     pub(crate) folder_images: Vec<FolderImage>,
 }
@@ -98,6 +97,7 @@ pub enum RecordOp {
     UpdateFolderImages {
         item: i64,
         folder_images: Vec<FolderImage>,
+        version: u32,
     },
     /// The file of this item is now at the payload's path: the same item,
     /// re-keyed.
@@ -146,18 +146,12 @@ fn signed(number: u64) -> i64 {
 /// The rows a recording writes through.
 struct Recorder<'a> {
     write: &'a Write<'a>,
-    picture_colors: &'a HashMap<String, Option<DominantColor>>,
+    pictures: &'a BatchPictures,
 }
 
 impl<'a> Recorder<'a> {
-    fn new(
-        write: &'a Write<'a>,
-        picture_colors: &'a HashMap<String, Option<DominantColor>>,
-    ) -> Self {
-        Self {
-            write,
-            picture_colors,
-        }
+    fn new(write: &'a Write<'a>, pictures: &'a BatchPictures) -> Self {
+        Self { write, pictures }
     }
 
     /// The asset with this audio, made if the library has not seen it.
@@ -211,8 +205,8 @@ impl<'a> Recorder<'a> {
         Ok(Some(connection.last_insert_rowid()))
     }
 
-    fn picture(&self, picture: &Picture) -> Result<i64, Error> {
-        let color = self.picture_colors.get(&picture.hash).copied().flatten();
+    fn picture(&self, picture: &Picture, verified: bool) -> Result<i64, Error> {
+        let color = self.pictures.colors.get(&picture.hash).copied();
         let image = NewImage {
             hash: ritornel_contract::hex::decode_array(&picture.hash)
                 .ok_or(Error::Corrupt("a hash that is not hex of its length"))?,
@@ -225,7 +219,7 @@ impl<'a> Recorder<'a> {
         let row = image_row(self.write, &image)?;
         // An earlier scan may have recorded the tag's claims for these exact
         // bytes. Correct the shared row only from a picture we checked.
-        if self.picture_colors.contains_key(&picture.hash) {
+        if verified {
             self.write
                 .connection()
                 .prepare_cached(
@@ -246,7 +240,7 @@ impl<'a> Recorder<'a> {
     /// Records the payload as the item's current revision, with its asset and
     /// its pictures. A payload the item has had before is that revision again,
     /// and none is written twice.
-    fn revision(&self, item: i64, payload: &Payload) -> Result<bool, Error> {
+    fn revision(&self, item: i64, payload: &Payload, read_audio: bool) -> Result<bool, Error> {
         let (connection, rev) = (self.write.connection(), self.write.rev());
         let asset = self.asset(payload)?;
         let json = serde_json::to_string(payload)?;
@@ -292,6 +286,9 @@ impl<'a> Recorder<'a> {
                     .filter(|image| crate::local_art::eligible(image))
                     .map(|image| (&image.picture, Some(&image.name)));
                 for (position, (picture, file_name)) in embedded.chain(folder).enumerate() {
+                    let verified = file_name.map_or(read_audio, |name| {
+                        self.pictures.reads.verified(&payload.path, name)
+                    });
                     let kind = if file_name.is_some() {
                         "folder_image"
                     } else {
@@ -306,7 +303,7 @@ impl<'a> Recorder<'a> {
                         )?
                         .execute((
                             revision,
-                            self.picture(picture)?,
+                            self.picture(picture, verified)?,
                             signed(position as u64),
                             kind,
                             file_name,
@@ -361,7 +358,7 @@ impl<'a> Recorder<'a> {
                 self.write.now_ms(),
                 self.write.rev(),
             ))?;
-        let _ = self.revision(connection.last_insert_rowid(), payload)?;
+        let _ = self.revision(connection.last_insert_rowid(), payload, true)?;
         Ok(())
     }
 
@@ -371,6 +368,7 @@ impl<'a> Recorder<'a> {
         &self,
         item: i64,
         folder_images: Vec<FolderImage>,
+        version: u32,
     ) -> Result<bool, Error> {
         let raw: Option<Vec<u8>> = self
             .write
@@ -385,9 +383,9 @@ impl<'a> Recorder<'a> {
             .optional()?;
         let raw = raw.ok_or(Error::Corrupt("a source item with no current revision"))?;
         let mut payload: Payload = serde_json::from_slice(&raw)?;
-        payload.v = PAYLOAD_VERSION;
+        payload.v = version;
         payload.folder_images = folder_images;
-        self.revision(item, &payload)
+        self.revision(item, &payload, false)
     }
 }
 
@@ -497,7 +495,7 @@ impl Catalog {
     pub(crate) fn known_items(
         &self,
         source: i64,
-        colored: &HashSet<String>,
+        colored: &HashMap<String, (u32, u32)>,
     ) -> Result<HashMap<String, Known>, Error> {
         self.read(|connection| {
             // `hex(NULL)` is '', not NULL, so a revision with no audio is
@@ -531,8 +529,11 @@ impl Catalog {
                     .and_then(|bytes| serde_json::from_slice::<Images>(&bytes).ok())
                     .unwrap_or_default();
                 // A stored colour proves that the bytes have decoded before.
-                let unchecked = |pic: &Picture| images.v < 2 && !colored.contains(&pic.hash);
-                let check_folder = images.folder_images.iter().any(|img| unchecked(&img.picture));
+                let unchecked = |pic: &Picture| images.v < 2 && !colored.contains_key(&pic.hash);
+                let unchecked_folder = images.folder_images.iter()
+                    .filter(|img| unchecked(&img.picture))
+                    .map(|img| img.name.clone())
+                    .collect();
                 Ok((
                     row.get(0)?,
                     Known {
@@ -547,7 +548,7 @@ impl Catalog {
                             .unwrap_or_default(),
                         io_failed: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
                         check_embedded: images.pictures.iter().any(unchecked),
-                        check_folder,
+                        unchecked_folder,
                         folder_images: images.folder_images,
                     },
                 ))
@@ -570,23 +571,20 @@ impl Catalog {
         })
     }
 
-    /// Hex content hashes of images that already have a stored `dominant_color`,
-    /// so a rescan does not re-decode pictures whose colour is already known.
-    pub(crate) fn colored_image_hashes(&self) -> Result<HashSet<String>, Error> {
+    /// Stored colour proves the picture decoded. Seed its dimensions too,
+    /// since a header alone may not tell us its size.
+    pub(crate) fn colored_image_hashes(&self) -> Result<HashMap<String, (u32, u32)>, Error> {
+        let types = crate::media::COVER_TYPES;
         self.read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT lower(hex(content_hash)) AS hash FROM image
+            let mut statement = connection.prepare(&format!(
+                "SELECT lower(hex(content_hash)) AS hash, width, height FROM image
                  WHERE dominant_color IS NOT NULL AND width > 0 AND height > 0
-                   AND lower(mime_type) IN ('image/jpeg', 'image/jpg', 'image/png',
-                                            'image/gif', 'image/webp', 'image/bmp')",
-            )?;
-            let mut rows = statement.query([])?;
-            let mut hashes = HashSet::new();
-            while let Some(row) = rows.next()? {
-                let hash: String = row.get("hash")?;
-                hashes.insert(hash);
-            }
-            Ok(hashes)
+                   AND lower(mime_type) IN ({types})"
+            ))?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get("hash")?, (row.get("width")?, row.get("height")?)))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
         })
     }
 
@@ -600,7 +598,14 @@ impl Catalog {
         ops: Vec<RecordOp>,
         receipt: String,
     ) -> Result<Written, Error> {
-        self.record_with(request, source, ops, HashMap::new(), receipt, None)
+        self.record_with(
+            request,
+            source,
+            ops,
+            BatchPictures::default(),
+            receipt,
+            None,
+        )
     }
 
     pub(crate) fn record_with(
@@ -608,7 +613,7 @@ impl Catalog {
         request: WriteRequest,
         source: i64,
         ops: Vec<RecordOp>,
-        picture_colors: HashMap<String, Option<DominantColor>>,
+        pictures: BatchPictures,
         receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
@@ -617,7 +622,7 @@ impl Catalog {
             .scoped(WriteScope::ItemsOnly, InvalidationSet::NONE)
             .search_when_marked();
         self.write_guarded(scoped, cancel, move |write| {
-            let recorder = Recorder::new(write, &picture_colors);
+            let recorder = Recorder::new(write, &pictures);
             let retire = |item: &i64| {
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = ?2, rev = ?3 WHERE id = ?1",
@@ -648,13 +653,18 @@ impl Catalog {
                 match op {
                     RecordOp::New(payload) => recorder.new_item(source, payload)?,
                     RecordOp::Update { item, payload } | RecordOp::Move { item, payload } => {
-                        reclaimed |= recorder.revision(*item, payload)?;
+                        reclaimed |= recorder.revision(*item, payload, true)?;
                     }
                     RecordOp::UpdateFolderImages {
                         item,
                         folder_images,
+                        version,
                     } => {
-                        reclaimed |= recorder.update_folder_images(*item, folder_images.clone())?;
+                        reclaimed |= recorder.update_folder_images(
+                            *item,
+                            folder_images.clone(),
+                            *version,
+                        )?;
                     }
                     RecordOp::Retire { item, payload } => {
                         retire(item)?;

@@ -14,18 +14,27 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use symphonia::core::{formats::probe::Hint, io::MediaSource};
 
+/// SQL list used for both cover selection and seeding known decodes.
+pub(crate) const COVER_TYPES: &str =
+    "'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'";
+
 /// Maximum number of pictures decoded concurrently for dominant colour during a
 /// scan. Caps concurrent decoded image buffers regardless of scan worker count.
 pub(crate) const MAX_SCAN_COLOR_DECODES: usize = 2;
 
 /// A successful decode can have no colour (a grey picture). A failed one
 /// cannot be a cover. Workers sharing a hash wait for the same result.
-type Measurement = Result<Option<DominantColor>, ()>;
+#[derive(Clone, Copy, Debug)]
+struct Measurement {
+    width: u32,
+    height: u32,
+    color: Option<DominantColor>,
+}
 
 /// Shared picture validation and colour measurements for one scan.
 #[derive(Debug)]
 pub(crate) struct ScanColors {
-    seen: Mutex<HashMap<String, Arc<OnceLock<Measurement>>>>,
+    seen: Mutex<HashMap<String, Arc<OnceLock<Option<Measurement>>>>>,
     active: Mutex<usize>,
     available: Condvar,
     max_concurrent: usize,
@@ -59,10 +68,15 @@ impl ScanColors {
 
     /// Marks hashes that already have a stored colour in `library.db` so the
     /// scan skips re-decoding them.
-    pub(crate) fn seed_known(&mut self, hashes: impl IntoIterator<Item = String>) {
+    pub(crate) fn seed_known(&mut self, hashes: HashMap<String, (u32, u32)>) {
         if let Ok(seen) = self.seen.get_mut() {
-            for hash in hashes {
-                seen.insert(hash, Arc::new(OnceLock::from(Ok(None))));
+            for (hash, (width, height)) in hashes {
+                let known = Measurement {
+                    width,
+                    height,
+                    color: None,
+                };
+                seen.insert(hash, Arc::new(OnceLock::from(Some(known))));
             }
         }
     }
@@ -83,30 +97,34 @@ impl ScanColors {
                 if self.panic_on_decode {
                     panic!("injected colour decoder panic");
                 }
-                crate::covers::color_of_bytes(bytes)
+                let decoded = crate::covers::decode(bytes).ok()?;
+                Some(Measurement {
+                    width: decoded.width(),
+                    height: decoded.height(),
+                    color: crate::covers::color_of(&decoded),
+                })
             }))
             .ok()
-            .and_then(Result::ok)
-            .ok_or(())
+            .flatten()
         });
-        if result.is_err() {
-            picture.width = None;
-            picture.height = None;
-        }
+        picture.width = result.map(|m| picture.width.unwrap_or(m.width));
+        picture.height = result.map(|m| picture.height.unwrap_or(m.height));
     }
 
     /// Copies the recorded colour entries for `hashes` under a single lock.
     pub(crate) fn copy_for<'a>(
         &self,
         hashes: impl IntoIterator<Item = &'a str>,
-    ) -> HashMap<String, Option<DominantColor>> {
+    ) -> HashMap<String, DominantColor> {
         let Ok(seen) = self.seen.lock() else {
             return HashMap::new();
         };
         let mut needed = HashMap::new();
         for hash in hashes {
-            if let Some(result) = seen.get(hash).and_then(|cell| cell.get()) {
-                needed.insert(hash.to_owned(), result.unwrap_or_default());
+            if let Some(Some(measured)) = seen.get(hash).and_then(|cell| cell.get())
+                && let Some(color) = measured.color
+            {
+                needed.insert(hash.to_owned(), color);
             }
         }
         needed
@@ -119,7 +137,14 @@ impl ScanColors {
 
     #[cfg(test)]
     pub(crate) fn get(&self, hash: &str) -> Option<Option<DominantColor>> {
-        Some(self.seen.lock().ok()?.get(hash)?.get()?.unwrap_or_default())
+        Some(
+            self.seen
+                .lock()
+                .ok()?
+                .get(hash)?
+                .get()?
+                .and_then(|m| m.color),
+        )
     }
 
     fn acquire_permit(&self) -> Option<DecodePermit<'_>> {
@@ -238,7 +263,7 @@ pub(crate) enum FolderImageRead {
 }
 
 /// A folder's own image, the file at `rel` under `root`, read whole to hash
-/// it, without following links. One larger than
+/// it. One larger than
 /// [`MAX_PICTURE_BYTES`] is [`FolderImageRead::Absent`], as a picture that
 /// large in a file is, and no more of it than that is read.
 #[cfg(test)]
@@ -279,7 +304,7 @@ fn folder_image(
     cap: usize,
     colors: &ScanColors,
 ) -> FolderImageRead {
-    match crate::artist_pictures::read_inside(root, rel, cap as u64) {
+    match crate::local_art::read(root, rel, name, cap as u64) {
         Ok(bytes) => {
             let mut pic = picture(&bytes, None);
             colors.check(&mut pic, &bytes);
@@ -549,6 +574,23 @@ mod tests {
             trailing.iter().any(|tag| tag.key == "GENRE"),
             "{trailing:?}"
         );
+    }
+
+    #[test]
+    fn rereading_a_picture_prefers_its_header_to_seeded_tag_dimensions() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(400, 400)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = png.into_inner();
+        let mut pic = picture(&bytes, Some(3));
+        let mut colors = ScanColors::new();
+        colors.seed_known(HashMap::from([(pic.hash.clone(), (600, 600))]));
+
+        colors.check(&mut pic, &bytes);
+
+        assert_eq!((pic.width, pic.height), (Some(400), Some(400)));
+        assert_eq!(colors.decode_count(), 0);
     }
 
     #[test]
