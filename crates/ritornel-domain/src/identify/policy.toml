@@ -9,10 +9,11 @@
 # `[identification.policy]` in the server's config.toml can change any setting:
 # those of `fit`, a step's by its kind, and with `order`, which names every
 # step, the order.
-version = 6
+version = 7
 
-# When a release fits the files, whichever step found it. Shares and
-# likenesses are from 0 to 1, and the least that passes.
+# When a release fits the files, whichever step found it. `fit.named` has what
+# is looser for one that an ID names. Shares and likenesses are from 0 to 1, and
+# the least that passes.
 [fit]
 # How far a file's length may be from its track's.
 length_tolerance_ms = 3000
@@ -34,6 +35,17 @@ names = 3
 # artists, and more than one for every `various_files` files.
 various_over = 2
 various_files = 3
+
+# What is looser for a release that the files name by its ID, or that a disc of
+# theirs is known to be on by its ID (`file_identifier` and `disc_id`). An exact
+# fit still goes before any that needs this. `toc` never uses it.
+[fit.named]
+# How far a file's length may be from its track's, where that is more than
+# `fit.length_tolerance_ms`.
+length_tolerance_ms = 8000
+# The last track may be of any length on a release of at least this many tracks:
+# silence and a hidden track often follow it in one pressing and not in another.
+free_last_length_from = 3
 
 # A release that the album's files name by its ID at a service, however few
 # they are.

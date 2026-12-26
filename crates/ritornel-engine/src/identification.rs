@@ -14,7 +14,7 @@ pub use ritornel_catalog::identification_store::{
 };
 pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{
-    self, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Outcome, Step,
+    self, CandidateTrack, DiscCandidate, DiscSearch, Discs, FileIdentifier, Fit, Outcome, Step,
     Unmatched,
 };
 pub use ritornel_domain::identify::{Candidate, Identifier, Misfit, Policy, PolicyError, Summary};
@@ -86,8 +86,8 @@ pub enum Decision {
     /// It seems to be this album, which is left to the listener: by the
     /// policy, or because the match is not [complete](Match::complete).
     Ask(Match),
-    /// These releases fit it and cannot be told apart, so nothing is attached
-    /// and no later step was tried.
+    /// These releases fit it alike and cannot be told apart, and no step found
+    /// one that fits better, so nothing is attached.
     Tie(Vec<Summary>),
     /// No release fits, and why the nearest did not.
     Nothing(Misfit),
@@ -98,6 +98,8 @@ pub enum Decision {
 pub struct Match {
     /// What fits: a release that stands for the album, or the album alone.
     pub found: Candidate,
+    /// How well it fits.
+    pub fit: Fit,
     /// Whether every release that a service might have named was looked at.
     /// Otherwise another album may fit as well, which nobody would see.
     pub complete: bool,
@@ -158,13 +160,19 @@ pub struct Checked {
 /// search, unless another search could find no other: that is one of files that
 /// [name](is_named) it. After that it is a suggestion, if the policy might
 /// still find it. A tie is withdrawn then: nothing is kept that it could be
-/// compared by.
+/// compared by. A match or a tie of a policy that this one
+/// [stands in for](Policy::keeps_matches_of) counts as this one's.
 pub fn check(
     mut read: Identifiable,
     policy: &Policy,
     reader: Option<&str>,
 ) -> Result<Checked, crate::Error> {
     let in_force = policy.recorded_version();
+    let is_in_force = |of: &StoredDecision| {
+        let recorded = &of.versions.policy;
+        let found = of.outcome != DecisionOutcome::Nothing;
+        *recorded == in_force || found && policy.keeps_matches_of(recorded)
+    };
     let is_attached = |of: &StoredDecision| of.outcome == DecisionOutcome::Attached;
     read.decisions
         .retain(|release, _| !read.gone.contains(release));
@@ -176,7 +184,7 @@ pub fn check(
         if let Some(decision) = read.decisions.remove(&release) {
             let now = evidence.hashes()?;
             let is_read = reader.is_none_or(|reader| reader == decision.versions.reader);
-            if decision.evidence == now && decision.versions.policy == in_force {
+            if decision.evidence == now && is_in_force(&decision) {
                 if is_read {
                     continue;
                 }
@@ -198,7 +206,7 @@ pub fn check(
     }
     // Those of releases that miss a file, which there is nothing to look up by.
     for (release, decision) in read.decisions {
-        let is_changed = decision.versions.policy != in_force;
+        let is_changed = !is_in_force(&decision);
         let is_tie = decision.outcome == DecisionOutcome::Tie;
         if is_changed && is_tie || !might_find(policy, &decision, None) {
             checked.withdrawn.push(release);
@@ -222,7 +230,7 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
     decision.matched.as_ref().is_none_or(|matched| {
         let fits = |of: &Evidence| {
             of.album.files.len() >= step.min_files()
-                && identify::fit(&of.album, matched, policy.limits()).is_ok()
+                && identify::fit(&of.album, matched, step.limits()).is_ok()
         };
         matched.id().is_some_and(|id| step.may_find(&id.scheme)) && files.is_none_or(fits)
     })
@@ -231,22 +239,28 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
 /// Whether a match that still fits is what the files name, so that a search
 /// would look up that release again and no other: their one release ID is what
 /// it was found by, and the step still attaches what that names. It has to be
-/// the first step, as one before it may find another album by the new names.
-/// The files are known to have the identifiers that they had then.
+/// the first step, as one before it may find another album by the new names. So
+/// may one after it, by the files' discs, unless the match fits exactly. The
+/// files are known to have the identifiers that they had then.
 fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> bool {
     let found_by = policy.steps().next().filter(|step| {
         matches!(step, Step::FileIdentifier(_)) && decision.step.as_deref() == Some(step.name())
     });
     let named: BTreeSet<&Identifier> = files.identifiers.iter().flatten().collect();
-    found_by.is_some_and(|step| step.outcome() == Outcome::Attach) && named.len() == 1
+    let is_exact = |of| identify::fit(&files.album, of, policy.limits()).is_ok();
+    found_by.is_some_and(|step| step.outcome() == Outcome::Attach)
+        && named.len() == 1
+        && (!any_disc(files) || decision.matched.as_ref().is_some_and(is_exact))
 }
 
 /// Tries the steps of `policy` in order, up to the first that finds one album
-/// for certain, or a tie. Whether a step may attach what it finds or only
-/// suggest it changes what the answer is called, and nothing of the search. A
-/// step that has nothing to look up is passed over. A service that fails is an
-/// error, and never an answer: a later step might otherwise find what an
-/// earlier one would have ruled out.
+/// for certain that fits exactly, or a tie of such. Another match or tie is
+/// kept while the later steps are tried, and gives way only to one that fits
+/// better, or as well and for certain. Whether a step may attach what it finds
+/// or only suggest it changes what the answer is called, and nothing of the
+/// search. A step that has nothing to look up is passed over. A service that
+/// fails is an error, and never an answer: a later step might otherwise find
+/// what an earlier one would have ruled out.
 ///
 /// `unanswered` counts the lookups in a row, over any number of calls, that
 /// the service gave no usable answer to. What was said of any release goes into
@@ -262,6 +276,9 @@ pub async fn identify(
         step: None,
         decision: Decision::Nothing(Misfit::NoEvidence),
     };
+    // How good that is, the least the best: how well it fits, and whether
+    // another may fit as well that nobody looked at. A tie has several already.
+    let mut standing = None;
     // Whether a service named any release to test.
     let mut seen = false;
     for step in policy.steps() {
@@ -281,29 +298,32 @@ pub async fn identify(
             let step = step.name();
             Failed { step, error }
         })?;
-        let decision = match found {
+        let (stands, decision) = match found {
             None => continue,
-            Some(Ok(found)) if found.complete && step.outcome() == Outcome::Attach => {
-                Decision::Attach(found)
+            Some(Ok(found)) => {
+                let attaches = found.complete && step.outcome() == Outcome::Attach;
+                let as_decided = if attaches {
+                    Decision::Attach
+                } else {
+                    Decision::Ask
+                };
+                (Some((found.fit, !found.complete)), as_decided(found))
             }
-            Some(Ok(found)) => Decision::Ask(found),
-            Some(Err(Unmatched::Tie(tied))) => Decision::Tie(tied),
-            Some(Err(Unmatched::Misfit(misfit))) => Decision::Nothing(misfit),
+            Some(Err(Unmatched::Tie(fit, tied))) => (Some((fit, false)), Decision::Tie(tied)),
+            Some(Err(Unmatched::Misfit(misfit))) => (None, Decision::Nothing(misfit)),
         };
-        let (ends, nearer) = match (&nearest.decision, &decision) {
-            (_, Decision::Attach(_) | Decision::Tie(_)) => (true, true),
-            (_, Decision::Ask(found)) if found.complete => (true, true),
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => (false, misfit >= had),
-            (Decision::Nothing(_), Decision::Ask(_)) => (false, true),
-            _ => (false, false),
+        let nearer = match (&nearest.decision, &decision) {
+            (Decision::Nothing(had), Decision::Nothing(misfit)) => misfit >= had,
+            _ => stands.is_some_and(|new| standing.is_none_or(|had| new < had)),
         };
         if nearer {
             nearest = Identified {
                 step: Some(step.name()),
                 decision,
             };
+            standing = stands;
         }
-        if ends {
+        if standing == Some((Fit::Exact, false)) {
             break;
         }
     }
@@ -401,8 +421,9 @@ async fn by_file_identifier(
     }
     *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
-    Ok(refusals.answer(found.map(|found| Match {
+    Ok(refusals.answer(found.map(|(fit, found)| Match {
         found: found.clone(),
+        fit,
         complete: all,
     })))
 }
@@ -421,7 +442,7 @@ fn any_disc(evidence: &Evidence) -> bool {
 }
 
 /// Asks about one disc after another, for as long as a release that has them
-/// all may fit.
+/// all may fit, or some of its media may.
 async fn by_disc_id(
     evidence: &Evidence,
     step: Discs<'_>,
@@ -460,12 +481,14 @@ async fn by_disc_id(
         // Another disc may yet be known, and may yet settle a tie.
         if let Err(Unmatched::Misfit(misfit)) = found
             && misfit != Misfit::NoCandidate
+            && !search.is_open()
         {
             break;
         }
     }
-    Ok(refusals.answer(found.map(|found| Match {
+    Ok(refusals.answer(found.map(|(fit, found)| Match {
         found,
+        fit,
         complete: true,
     })))
 }
@@ -514,11 +537,15 @@ async fn by_toc(
         }
         *unanswered = 0;
         found = search.found();
-        if matches!(found, Ok(_) | Err(Unmatched::Tie(_))) {
+        if matches!(found, Ok(_) | Err(Unmatched::Tie(..))) {
             break;
         }
     }
-    Ok(refusals.answer(found.map(|found| Match { found, complete })))
+    Ok(refusals.answer(found.map(|(fit, found)| Match {
+        found,
+        fit,
+        complete,
+    })))
 }
 
 /// Looks up a release that the listener named. It comes with why it does not

@@ -10,6 +10,11 @@ use toml::{Table, Value};
 /// The policy as shipped.
 const SHIPPED: &str = include_str!("policy.toml");
 
+/// The recorded version of the policy shipped before, whose matches the shipped
+/// one [keeps](Policy::keeps_matches_of). Whoever raises `version` decides
+/// whether that still holds.
+const SHIPPED_BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
+
 /// How an album's release is identified: the steps to try, in order.
 /// `policy.toml` beside this file says what each setting is for. There is
 /// none that [`Policy::effective`] did not check.
@@ -37,7 +42,7 @@ pub enum Step<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FileIdentifier<'a> {
     settings: &'a FileIdentifierSettings,
-    fit: &'a Thresholds,
+    limits: Limits<'a>,
 }
 
 /// A step that tries an album's discs.
@@ -46,13 +51,34 @@ pub struct Discs<'a> {
     min_files: usize,
     outcome: Outcome,
     pub(super) representative: Representative,
-    fit: &'a Thresholds,
+    limits: Limits<'a>,
 }
 
-/// When a release fits, by a [`Policy`]. Its steps have no limits of their own,
-/// so a release that one refuses for its fit is refused by all.
+/// When a release fits, by a [`Policy`]. Its steps share one set of numbers. A
+/// release that an ID names may also fit less than exactly, which one that was
+/// found by its lengths may not.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Limits<'a>(pub(super) &'a Thresholds);
+pub struct Limits<'a> {
+    pub(super) fit: &'a Thresholds,
+    /// Whether an ID names the release.
+    pub(super) named: bool,
+}
+
+impl Limits<'_> {
+    /// How far a file's length may be from its track's.
+    pub(super) fn length_tolerance_ms(self) -> u64 {
+        let strict = self.fit.length_tolerance_ms;
+        if self.named {
+            return strict.max(self.fit.named.length_tolerance_ms);
+        }
+        strict
+    }
+
+    /// Whether the last of so many tracks may be of any length.
+    pub(super) fn frees_last_of(self, tracks: usize) -> bool {
+        self.named && tracks >= self.fit.named.free_last_length_from
+    }
+}
 
 impl Step<'_> {
     /// Its kind, as the policy file names it.
@@ -80,6 +106,14 @@ impl Step<'_> {
         }
     }
 
+    /// When a release fits, by how the step finds it.
+    pub fn limits(&self) -> Limits<'_> {
+        match self {
+            Self::FileIdentifier(step) => step.limits(),
+            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.limits(),
+        }
+    }
+
     /// The most that the step may do with a release that fits.
     pub fn outcome(self) -> Outcome {
         match self {
@@ -98,7 +132,7 @@ impl<'a> FileIdentifier<'a> {
 
     /// When a release fits.
     pub fn limits(self) -> Limits<'a> {
-        Limits(self.fit)
+        self.limits
     }
 
     pub(super) fn settings(self) -> &'a FileIdentifierSettings {
@@ -114,7 +148,7 @@ impl<'a> Discs<'a> {
 
     /// When a release fits.
     pub fn limits(self) -> Limits<'a> {
-        Limits(self.fit)
+        self.limits
     }
 }
 
@@ -214,6 +248,20 @@ pub(super) struct Thresholds {
     pub various_over: usize,
     /// And more than one for every so many files.
     pub various_files: usize,
+    /// What is looser for a release that an ID names.
+    pub named: NamedThresholds,
+}
+
+/// The numbers of the fit test that are looser for a release that an ID names,
+/// be it in the files or of a disc of theirs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NamedThresholds {
+    /// How far a file's length may be from its track's, where that is more than
+    /// for any release.
+    pub length_tolerance_ms: u64,
+    /// The last of this many tracks or more may be of any length.
+    pub free_last_length_from: usize,
 }
 
 /// Why a policy cannot be used.
@@ -289,34 +337,42 @@ impl Policy {
 
     /// The steps that are on, in the order to try them.
     pub fn steps(&self) -> impl Iterator<Item = Step<'_>> {
-        self.0.steps.iter().filter_map(|step| match step {
+        let named = Limits {
+            named: true,
+            ..self.limits()
+        };
+        self.0.steps.iter().filter_map(move |step| match step {
             StepSettings::FileIdentifier(step) => {
                 step.on.then_some(Step::FileIdentifier(FileIdentifier {
                     settings: step,
-                    fit: &self.0.fit,
+                    limits: named,
                 }))
             }
             StepSettings::DiscId(step) => step.on.then_some(Step::DiscId(Discs {
                 min_files: step.min_files,
                 outcome: step.outcome,
                 representative: step.representative,
-                fit: &self.0.fit,
+                limits: named,
             })),
             StepSettings::Toc(step) => step.on.then_some(Step::Toc {
                 discs: Discs {
                     min_files: step.min_files,
                     outcome: step.outcome,
                     representative: step.representative,
-                    fit: &self.0.fit,
+                    limits: self.limits(),
                 },
                 only_without_candidate: step.only_without_candidate,
             }),
         })
     }
 
-    /// When a release fits, however it was found, or named by a person.
+    /// When a release fits [exactly](super::Fit::Exact), which is asked of one
+    /// that no ID in the files or of their discs names.
     pub fn limits(&self) -> Limits<'_> {
-        Limits(&self.0.fit)
+        Limits {
+            fit: &self.0.fit,
+            named: false,
+        }
     }
 
     /// What to record with what this policy decided about a release, such as
@@ -330,6 +386,14 @@ impl Policy {
         let digest = Sha1::digest(settings);
         let digits = digest.iter().map(|byte| format!("{byte:02x}"));
         format!("{}-{}", self.0.version, digits.collect::<String>())
+    }
+
+    /// Whether a match or a tie that was decided under the policy of this
+    /// recorded version stands as if this one had decided it. That is so of the
+    /// policy as shipped and the version before it: what fitted then fits
+    /// exactly now, and only a release that fitted nothing may fare better.
+    pub fn keeps_matches_of(&self, recorded: &str) -> bool {
+        recorded == SHIPPED_BEFORE && Self::shipped().is_ok_and(|shipped| shipped == *self)
     }
 }
 
@@ -372,13 +436,17 @@ impl Settings {
 impl Thresholds {
     fn check(&self) -> Result<(), PolicyError> {
         let refused = |what: &str| Err(PolicyError(what.to_owned()));
-        for (setting, value) in [("names", self.names), ("various_files", self.various_files)] {
+        for (setting, value) in [
+            ("names", self.names),
+            ("various_files", self.various_files),
+            ("free_last_length_from", self.named.free_last_length_from),
+        ] {
             counts(setting, value, 1_000)?;
         }
         if self.contained_title_over > 1_000 || self.various_over > 1_000 {
             return refused("`contained_title_over` and `various_over` are 1000 at most");
         }
-        if self.length_tolerance_ms > 60_000 {
+        if self.length_tolerance_ms.max(self.named.length_tolerance_ms) > 60_000 {
             return refused("`length_tolerance_ms` is 60000 at most");
         }
         let shares = [
@@ -516,10 +584,13 @@ mod tests {
             titles,
             artist,
             album,
+            named,
             ..
         } = shipped().0.fit;
         assert_eq!(length_tolerance_ms, 3_000);
         assert_eq!((titles, artist, album), (0.9, 0.8, 0.8));
+        assert_eq!(named.length_tolerance_ms, 8_000);
+        assert_eq!(named.free_last_length_from, 3);
     }
 
     #[test]
@@ -648,12 +719,19 @@ mod tests {
             ("fit.various_over = 1001", "1000 at most"),
             ("fit.contained_title_over = 1001", "1000 at most"),
             ("fit.length_tolerance_ms = 60001", "60000 at most"),
+            ("fit.named.length_tolerance_ms = 60001", "60000 at most"),
+            (
+                "fit.named.free_last_length_from = 0",
+                "`free_last_length_from` is from 1",
+            ),
+            ("fit.named.titles = 0.8", "unknown field `titles`"),
+            ("fit.named = [8000, 3]", "`named` is a table"),
             ("fit.without_note = 0", "over 0"),
             ("fit.without_note = 1.1", "1 at most"),
             ("fit.title = 1.1", "1 at most"),
             ("[file_identifier]\noutcome = { ask = [] }", "invalid type"),
             (
-                "fit = [3000, 0.9, 0.8, 0.8, 0.8, 4, 0.97, 3, 2, 3]",
+                "fit = [3000, 0.9, 0.8, 0.8, 0.8, 4, 0.97, 3, 2, 3, [8000, 3]]",
                 "`fit` is a table",
             ),
             ("[disc_id]\nschemes = [\"a\"]", "unknown field `schemes`"),
@@ -687,6 +765,8 @@ mod tests {
             ("fit.various_over", 1_000),
             ("fit.contained_title_over", 1_000),
             ("fit.length_tolerance_ms", 60_000),
+            ("fit.named.length_tolerance_ms", 60_000),
+            ("fit.named.free_last_length_from", 1_000),
         ] {
             let of = if setting.starts_with("fit") {
                 ""
@@ -704,11 +784,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 6", "version = 0", "counts from 1"),
-            ("version = 6", "", "missing field `version`"),
+            ("version = 7", "version = 0", "counts from 1"),
+            ("version = 7", "", "missing field `version`"),
             (
-                "version = 6",
-                "version = 6\nname = \"x\"",
+                "version = 7",
+                "version = 7\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -753,7 +833,7 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("6", 40));
+        assert_eq!((version, digest.len()), ("7", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
@@ -780,6 +860,8 @@ mod tests {
             ("fit.names", "4"),
             ("fit.various_over", "3"),
             ("fit.various_files", "4"),
+            ("fit.named.length_tolerance_ms", "8001"),
+            ("fit.named.free_last_length_from", "4"),
         ] {
             let of = if setting.starts_with("fit") {
                 ""
@@ -799,9 +881,9 @@ mod tests {
         let turned = recorded("order = [\"disc_id\", \"file_identifier\", \"toc\"]");
         assert!(seen.insert(turned));
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 6", "version = 7", 1);
+        let next = SHIPPED.replacen("version = 7", "version = 8", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("7-"));
+        assert!(next.recorded_version().starts_with("8-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
@@ -811,7 +893,30 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "6-539dd2bb2d3c9af63699866a28a262b1c55825e6"
+            "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf"
         );
+    }
+
+    /// Whoever changes the policy decides anew what it keeps.
+    #[test]
+    fn matches_of_the_policy_before_are_kept_as_shipped_alone() {
+        let before = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
+        assert!(shipped().keeps_matches_of(before));
+        for other in [
+            "6-539dd2bb",
+            "5-539dd2bb2d3c9af63699866a28a262b1c55825e6",
+            "",
+        ] {
+            assert!(!shipped().keeps_matches_of(other), "{other}");
+        }
+        assert!(
+            effective("fit.titles = 0.9")
+                .unwrap()
+                .keeps_matches_of(before)
+        );
+        for changed in ["fit.titles = 0.95", "toc.on = false", "fit.names = 4"] {
+            let policy = effective(changed).unwrap();
+            assert!(!policy.keeps_matches_of(before), "{changed}");
+        }
     }
 }

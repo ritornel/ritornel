@@ -27,6 +27,7 @@ mod by_hand;
 mod copies;
 mod credits;
 mod list_size;
+mod tiers;
 
 const FOLDER: &str = "Moss Arcade/Tin Weather";
 
@@ -655,11 +656,22 @@ async fn set_with_one_disc_known_is_attached() {
 }
 
 #[tokio::test]
-async fn version_notes_keep_a_live_release_out() {
-    let mut live = pressing("1", "g", 1987, &[&FIRST]);
-    live.version_notes.push("Live".to_owned());
-    let found = found(&only(&ripped()), &known(&[live])).await;
-    assert_eq!(found, nothing(Some("disc_id"), Misfit::Version));
+async fn titles_keep_a_live_release_out_where_notes_do_not() {
+    let live = |change: fn(&mut DiscRelease)| {
+        let mut live = pressing("1", "g", 1987, &[&FIRST]);
+        live.version_notes.push("Live".to_owned());
+        change(&mut live);
+        known(&[live])
+    };
+    let evidence = only(&ripped());
+    let noted = found(&evidence, &live(|_| {})).await;
+    assert_eq!(attached(noted).0, "disc_id");
+    let version = nothing(Some("disc_id"), Misfit::Version);
+    let titled = live(|of| of.title.push_str(" (Live)"));
+    assert_eq!(found(&evidence, &titled).await, version);
+    // Nor does a note say little when a length could say more.
+    let unknown = live(|of| of.media[0].tracks[1].length = None);
+    assert_eq!(found(&evidence, &unknown).await, version);
 }
 
 #[tokio::test]

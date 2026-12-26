@@ -1,5 +1,7 @@
 use super::*;
 
+mod tiers;
+
 const MOSS: &str = "Moss Arcade";
 const WEATHER: &str = "Tin Weather";
 
@@ -40,6 +42,7 @@ fn files(count: usize) -> Album {
                 title: (*title).to_owned(),
                 artist: MOSS.to_owned(),
                 length_ms: length(place),
+                hidden: false,
             })
             .collect(),
     }
@@ -98,7 +101,9 @@ fn file_identifier(policy: &Policy) -> FileIdentifier<'_> {
 /// The test with these settings changed.
 fn judged_by(settings: &str, album: &Album, candidate: &Candidate) -> Result<(), Misfit> {
     let policy = policy(settings);
-    fit(album, candidate, policy.limits())
+    let found = fit(album, candidate, policy.limits())?;
+    assert_eq!(found, Fit::Exact);
+    Ok(())
 }
 
 fn judged(album: &Album, candidate: &Candidate) -> Result<(), Misfit> {
@@ -236,9 +241,9 @@ fn title_of_symbols_matches_only_itself() {
         (" ", " ", false),
         ("", "!", false),
     ] {
-        let found = same_title(&title_key(ours), &title_key(theirs), step.limits().0);
+        let found = same_title(&title_key(ours), &title_key(theirs), step.limits().fit);
         assert_eq!(found, same, "{ours} / {theirs}");
-        let found = same_title(&title_key(theirs), &title_key(ours), step.limits().0);
+        let found = same_title(&title_key(theirs), &title_key(ours), step.limits().fit);
         assert_eq!(found, same, "{theirs} / {ours}");
     }
 }
@@ -273,6 +278,7 @@ fn copies_say_the_same_of_a_track() {
         title: title.to_owned(),
         artist: artist.to_owned(),
         length_ms,
+        hidden: false,
     };
     let one = of("Low Sun", MOSS, Some(181_000));
     for (other, agree) in [
@@ -340,7 +346,7 @@ fn title_matches_by_likeness_or_as_a_part() {
         ("Relay", "Relay at the Harbour", true),
         ("Vane", "Vane at the Harbour", false),
     ] {
-        let found = same_title(&plain(ours), &plain(theirs), step.limits().0);
+        let found = same_title(&plain(ours), &plain(theirs), step.limits().fit);
         assert_eq!(found, same, "{ours} / {theirs}");
     }
 }
@@ -535,6 +541,7 @@ fn files_are_all_of_a_release_and_never_a_part() {
             title: track.title.clone(),
             artist: MOSS.to_owned(),
             length_ms: track.length_ms,
+            hidden: false,
         };
         album.files.insert(0, file);
     }
@@ -624,13 +631,13 @@ fn named(scheme: &str, value: &str, count: usize) -> Candidate {
 fn found(candidates: &[Candidate]) -> Result<String, Unmatched> {
     let policy = policy("file_identifier.schemes = [\"tin\", \"fern\"]");
     let step = file_identifier(&policy);
-    let id = identify(&files(4), candidates, step)?.id().unwrap();
+    let id = identify(&files(4), candidates, step)?.1.id().unwrap();
     Ok(format!("{}:{}", id.scheme, id.value))
 }
 
 /// The releases of a tie, by their IDs.
 fn tied<T: std::fmt::Debug>(found: Result<T, Unmatched>) -> Vec<String> {
-    let Err(Unmatched::Tie(tied)) = found else {
+    let Err(Unmatched::Tie(_, tied)) = found else {
         panic!("{found:?}");
     };
     tied.into_iter()
@@ -793,7 +800,7 @@ fn by_discs(discs: &[(&[usize], &[Named])]) -> Result<(String, String), Unmatche
     for (files, releases) in discs {
         search.add(files, releases.to_vec()).unwrap();
     }
-    let found = search.found()?;
+    let (_, found) = search.found()?;
     Ok((found.album.unwrap().value, found.edition.unwrap().value))
 }
 
@@ -985,7 +992,7 @@ fn hidden_track_is_not_one_of_the_discs() {
         let Step::DiscId(step) = step else { continue };
         let mut search = DiscSearch::new(&without, step);
         search.add(&[0, 1, 2, 3], [hidden.clone()]).unwrap();
-        assert_eq!(search.found(), Ok(hidden.0.release.clone()));
+        assert_eq!(search.found(), Ok((Fit::Exact, hidden.0.release.clone())));
     }
 }
 
@@ -1060,33 +1067,43 @@ fn album_without_a_release_goes_by_its_own_identifier() {
     assert_eq!(tied(found(&[alone("7"), alone("8")])), ["7", "8"]);
 }
 
-/// A release that one step refuses for its fit is refused by every step.
+/// Each step has the policy's numbers for the names. Only a release that was
+/// found by its lengths has to have them all exactly.
 #[test]
-fn every_step_has_the_same_limits() {
+fn steps_differ_by_the_id_alone() {
     let policy = policy("fit.album = 1.0\nfile_identifier.schemes = [\"tin\"]");
-    let mut misfit = on_disc(("1", "a", None));
-    misfit.0.release.title = "Tin Weathers".to_owned();
-    let release = misfit.0.release.clone();
-    assert_eq!(judged_by("", &files(4), &release), Ok(()));
+    let mut other_name = on_disc(("1", "a", None));
+    other_name.0.release.title = "Tin Weathers".to_owned();
     assert_eq!(
-        fit(&files(4), &release, policy.limits()),
-        Err(Misfit::Album)
+        judged_by("", &files(4), &other_name.0.release),
+        Ok(()),
+        "by the limits as shipped"
     );
+    let mut drifted = on_disc(("1", "a", None));
+    drifted.0.release.tracks[0].length_ms = length(0).map(|length| length + 5_000);
     let album = files(4);
-    let mut steps = 0;
-    for step in policy.steps() {
-        let found = match step {
-            Step::FileIdentifier(step) => {
-                identify(&album, std::slice::from_ref(&release), step).map(drop)
-            }
-            Step::DiscId(step) | Step::Toc { discs: step, .. } => {
-                let mut search = DiscSearch::new(&album, step);
-                search.add(&[0, 1, 2, 3], [misfit.clone()]).unwrap();
-                search.found().map(drop)
-            }
-        };
-        assert_eq!(found, Err(Misfit::Album.into()), "{}", step.name());
-        steps += 1;
-    }
-    assert_eq!(steps, 3);
+    let by = |step: Step<'_>, named: &Named| match step {
+        Step::FileIdentifier(step) => {
+            let release = std::slice::from_ref(&named.0.release);
+            identify(&album, release, step).map(|(fit, _)| fit)
+        }
+        Step::DiscId(step) | Step::Toc { discs: step, .. } => {
+            let mut search = DiscSearch::new(&album, step);
+            search.add(&[0, 1, 2, 3], [named.clone()]).unwrap();
+            search.found().map(|(fit, _)| fit)
+        }
+    };
+    let found: Vec<_> = policy
+        .steps()
+        .map(|step| (step.name(), by(step, &other_name), by(step, &drifted)))
+        .collect();
+    let misnamed = || Err(Misfit::Album.into());
+    assert_eq!(
+        found,
+        [
+            ("file_identifier", misnamed(), Ok(Fit::Near)),
+            ("disc_id", misnamed(), Ok(Fit::Near)),
+            ("toc", misnamed(), Err(Misfit::Lengths.into())),
+        ]
+    );
 }
