@@ -15,6 +15,8 @@ use crate::toc::DiscToc;
 pub struct Found {
     pub model: Model,
     pub disc: Option<String>,
+    pub serial: Option<String>,
+    pub stable_id: Option<String>,
 }
 
 /// Every CD drive of the machine. One whose disc is among `busy` is left alone.
@@ -28,6 +30,8 @@ pub fn drives(busy: &[String]) -> Vec<Found> {
                 revision: found.revision,
             },
             disc: found.disc,
+            serial: found.serial,
+            stable_id: found.stable_id,
         })
         .collect()
 }

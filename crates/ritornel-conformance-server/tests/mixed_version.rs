@@ -11,7 +11,7 @@
     clippy::indexing_slicing
 )]
 
-use ritornel_contract::{CommandId, DeviceId, ImportRunId, ServerId};
+use ritornel_contract::{BootId, CommandId, DeviceId, ImportRunId, ServerId};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -653,6 +653,94 @@ fn satellite_asks_an_older_hub_only_for_topics_it_knows() {
     });
 }
 
+/// A hub of contract 22 refuses `discs` (`since: 23`) while accepting `lookups`
+/// (`since: 22`); a hub of contract 23 relays `Event::Discs` through a satellite
+/// and the satellite refuses `discs.setProfile` as `HubOnly`.
+#[test]
+fn satellite_gates_discs_topic_at_contract_23_and_refuses_set_profile_locally() {
+    run_async(async {
+        let older_hub = SyntheticPeer::start(PeerConfig {
+            contract_range: ContractRange::new(22, MIN_CONTRACT_VERSION),
+            ..PeerConfig::floor_compatible_hub(34)
+        })
+        .await
+        .unwrap();
+        let dir = scratch_dir();
+        let sat = start_real_server(dir.path()).await;
+        let mut sat_client = connect_local_owner(dir.path(), &sat).await;
+        sat_client
+            .call::<LinkManage>(&LinkManageParams::Join {
+                command_id: test_id(34).into(),
+                link: SecretUrl::new(older_hub.invite_link().to_string()),
+            })
+            .await
+            .unwrap();
+        let held = sat_client
+            .subscribe(&[Topic::Library, Topic::Lookups, Topic::Discs])
+            .await
+            .unwrap()
+            .topics;
+        assert!(held.contains(&Topic::Discs));
+        assert!(held.contains(&Topic::Lookups));
+        older_hub.push_raw_notification("event", json!({"topic": "lookups"}));
+        while !matches!(next_event(&mut sat_client).await, Event::Lookups) {}
+
+        // HubOnly::DiscProfiles is refused locally on the satellite without forwarding.
+        let refused = sat_client
+            .call_raw(
+                "discs.setProfile",
+                json!({
+                    "commandId": CommandId::from(test_id(35)),
+                    "driveKey": "drive-0000000000000000",
+                    "reset": true,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, Error::Call(ref e) if e.kind() == ErrorCode::Unsupported),
+            "{refused:?}"
+        );
+        drop(sat_client);
+        sat.stop().await.unwrap();
+        older_hub.stop().await;
+
+        // Current contract 23 hub relays Event::Discs through a satellite.
+        let v23_hub = SyntheticPeer::start(PeerConfig {
+            contract_range: ContractRange::CURRENT,
+            ..PeerConfig::floor_compatible_hub(36)
+        })
+        .await
+        .unwrap();
+        let dir2 = scratch_dir();
+        let sat2 = start_real_server(dir2.path()).await;
+        let mut sat2_client = connect_local_owner(dir2.path(), &sat2).await;
+        sat2_client
+            .call::<LinkManage>(&LinkManageParams::Join {
+                command_id: test_id(36).into(),
+                link: SecretUrl::new(v23_hub.invite_link().to_string()),
+            })
+            .await
+            .unwrap();
+        sat2_client.subscribe(&[Topic::Discs]).await.unwrap();
+        let boot_id = BootId::from(test_id(37));
+        v23_hub.push_raw_notification(
+            "event",
+            json!({"topic": "discs", "bootId": boot_id, "revision": 5}),
+        );
+        loop {
+            if let Event::Discs(ev) = next_event(&mut sat2_client).await {
+                assert_eq!(ev.boot_id, boot_id);
+                assert_eq!(ev.revision, 5);
+                break;
+            }
+        }
+        drop(sat2_client);
+        sat2.stop().await.unwrap();
+        v23_hub.stop().await;
+    });
+}
+
 async fn next_event(client: &mut Client) -> Event {
     let event = client.next_event().await.expect("the stream is open");
     event.expect("no decode error")
@@ -876,7 +964,37 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
             .unwrap_err();
         assert_redacted_unknown_field_invalid(stream_bad);
 
-        // 4. Unknown future RPC method returns Unsupported.
+        // 4. Contract 23 discs.* and ripping settings reject unknown fields.
+        let set_profile_bad = client
+            .call_raw(
+                "discs.setProfile",
+                json!({
+                    "commandId": CommandId::from(test_id(58)),
+                    "driveKey": "drive-0000000000000000",
+                    "reset": true,
+                    "futureProfileFlag": true,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_unknown_field_invalid(set_profile_bad, "futureProfileFlag");
+
+        let ripping_settings_bad = client
+            .call_raw(
+                "server.setSettings",
+                json!({
+                    "commandId": CommandId::from(test_id(59)),
+                    "ripping": {
+                        "autoLookup": false,
+                        "futureRippingFlag": 1,
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_unknown_field_invalid(ripping_settings_bad, "futureRippingFlag");
+
+        // 5. Unknown future RPC method returns Unsupported.
         let unknown_method = client
             .call_raw("catalog.futureV15Method", json!({}))
             .await

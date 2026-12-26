@@ -46,12 +46,13 @@ mod media;
 
 /// The topics whose events come from the hub. The rest are this server's
 /// own: its player, its queue, and its status.
-pub(crate) const HUB_TOPICS: [Topic; 5] = [
+pub(crate) const HUB_TOPICS: [Topic; 6] = [
     Topic::Library,
     Topic::Jobs,
     Topic::Players,
     Topic::Devices,
     Topic::Lookups,
+    Topic::Discs,
 ];
 
 /// Whether the hub at the other end of this connection knows a topic. One that
@@ -107,9 +108,8 @@ fn wait_for(method: &str, call_wait: std::time::Duration) -> Option<std::time::D
         "curation.lookup" | "identification.choose" => {
             Some(call_wait.max(crate::bounds::HUB_LOOKUP_WAIT))
         }
-        "devices.eject" | "devices.forget" | "devices.formats" | "discs.eject" => {
-            Some(call_wait.max(crate::bounds::HUB_DEVICE_WAIT))
-        }
+        "devices.eject" | "devices.forget" | "devices.formats" | "discs.eject" | "discs.lookup"
+        | "discs.calibrate" | "discs.verify" => Some(call_wait.max(crate::bounds::HUB_DEVICE_WAIT)),
         "history.setTimeZones" => Some(call_wait.max(crate::bounds::HUB_REBUILD_WAIT)),
         "history.rebuild" => None,
         _ => Some(call_wait),

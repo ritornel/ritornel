@@ -89,7 +89,7 @@ pub use bounds::{
 pub use cli::run;
 pub use config::{
     ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
-    TranscodeConfig,
+    RippingConfig, TranscodeConfig,
 };
 pub use crediting::DiscogsRun;
 pub use data_dir::HeldDir;

@@ -145,9 +145,10 @@ fn key(event: &Event) -> String {
     match event {
         Event::Servers(event) => event.server.server_id.to_string(),
         Event::Jobs(event) => event.job.job_id.to_string(),
-        // The library, the player and the queue are one resource each.
+        // The library, the player, the queue, and discs are one resource each.
         Event::Players
         | Event::Lookups
+        | Event::Discs(_)
         | Event::Library(_)
         | Event::Playback(_)
         | Event::Progress(_)
@@ -198,6 +199,11 @@ fn merge(unsent: &mut Event, newer: Event) {
             } else {
                 held.changed = new.changed;
             }
+        }
+        (Event::Discs(held), Event::Discs(new))
+            if new.boot_id != held.boot_id || new.revision > held.revision =>
+        {
+            *held = new;
         }
         // The key is per topic, so the two are always of one topic.
         _ => {}

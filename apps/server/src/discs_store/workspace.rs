@@ -44,6 +44,18 @@ impl WorkspaceState {
     }
 }
 
+fn default_flac_compression() -> String {
+    "best".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_naming_template() -> String {
+    "auto".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FrozenPlan {
     pub(crate) library_id: String,
@@ -54,8 +66,22 @@ pub(crate) struct FrozenPlan {
     pub(crate) manual_metadata: Option<Value>,
     pub(crate) rip_mode: String,
     pub(crate) output_format: String,
+    #[serde(default = "default_flac_compression")]
+    pub(crate) flac_compression: String,
     pub(crate) gap_mode: String,
+    #[serde(default = "default_true")]
+    pub(crate) compute_replaygain: bool,
     pub(crate) deemphasize: bool,
+    #[serde(default = "default_true")]
+    pub(crate) write_cue: bool,
+    #[serde(default = "default_true")]
+    pub(crate) write_log: bool,
+    #[serde(default)]
+    pub(crate) strict_edges: bool,
+    #[serde(default)]
+    pub(crate) eject_after_rip: bool,
+    #[serde(default = "default_naming_template")]
+    pub(crate) naming_template: String,
     pub(crate) selected_tracks: Option<Vec<u8>>,
 }
 
@@ -128,6 +154,13 @@ pub(crate) struct ReconcileReport {
     pub(crate) reverted_to_held: Vec<String>,
     pub(crate) pending_publish: Vec<String>,
     pub(crate) failed: Vec<String>,
+}
+
+pub(crate) struct LoadedGeneration {
+    pub(crate) spool: fs::File,
+    pub(crate) evidence: Vec<u8>,
+    pub(crate) report: Vec<u8>,
+    pub(crate) cover: Option<(Vec<u8>, String)>,
 }
 
 impl WorkspaceManifest {
@@ -262,6 +295,23 @@ fn check_descendants(root: &Path, path: &Path) -> io::Result<()> {
         check_dir(&current)?;
     }
     Ok(())
+}
+
+/// Removes any leftover ownership-marked `.ritornel-stage-<rip-id>` directory
+/// under `destination_root` when that root is online and the marker confirms
+/// ownership for `(rip_id, library_id)`.
+pub(crate) fn clean_owned_stage_for_rip(destination_root: &Path, rip_id: &str, library_id: &str) {
+    let stage_dir = destination_root.join(format!(".ritornel-stage-{rip_id}"));
+    let cleanup = || -> io::Result<()> {
+        open_root_subdir(destination_root)?;
+        check_descendants(destination_root, &stage_dir)?;
+        remove_owned_stage_dir(&stage_dir, rip_id, library_id)
+    };
+    if let Err(error) = cleanup()
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, %rip_id, "leaving leftover rip stage in place");
+    }
 }
 
 #[derive(Debug)]
@@ -483,6 +533,14 @@ impl WorkspaceStore {
         files.verify(&self.dir(id)?.join("generations"))?;
         m.active_generation = Some(files);
         self.save(&m)?;
+        // A newly committed generation supersedes any prior publish override files.
+        let ws_dir = self.dir(id)?;
+        if let Err(err) = fs::remove_file(ws_dir.join("published_report.json"))
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%id, %err, "could not remove stale published_report.json");
+        }
+        self.remove_stale_published_covers(&ws_dir, None);
         if let Err(error) = self.sweep(&m) {
             tracing::warn!(%id, %error, "could not remove old rip generations");
         }
@@ -491,6 +549,253 @@ impl WorkspaceStore {
 
     pub(crate) fn verify_active_generation(&self, id: &str) -> io::Result<()> {
         self.verify_active(&self.load(id)?)
+    }
+
+    /// Reads and verifies only `report.json` of the active generation without
+    /// rehashing `spool.pcm`.
+    pub(crate) fn load_active_report(&self, id: &str) -> io::Result<Vec<u8>> {
+        let m = self.load(id)?;
+        let files = m
+            .active_generation
+            .as_ref()
+            .ok_or_else(|| invalid_data("no active generation"))?;
+        let generations = self.dir(id)?.join("generations");
+        check_dir(&generations)?;
+        let path = generations
+            .join(format!("{:06}", files.generation))
+            .join("report.json");
+        verify(&path, files.report_len, &files.report_blake3)?;
+        let mut report = Vec::new();
+        super::open_file(&path)?.read_to_end(&mut report)?;
+        Ok(report)
+    }
+
+    /// Reads and verifies only `cover.bin` of the active generation without
+    /// rehashing `spool.pcm`.
+    pub(crate) fn load_active_cover(&self, id: &str) -> io::Result<Option<(Vec<u8>, String)>> {
+        let m = self.load(id)?;
+        let files = m
+            .active_generation
+            .as_ref()
+            .ok_or_else(|| invalid_data("no active generation"))?;
+        let (Some(len), Some(hash), Some(mime)) =
+            (&files.cover_len, &files.cover_blake3, &files.cover_mime)
+        else {
+            return Ok(None);
+        };
+        let generations = self.dir(id)?.join("generations");
+        check_dir(&generations)?;
+        let path = generations
+            .join(format!("{:06}", files.generation))
+            .join("cover.bin");
+        verify(&path, *len, hash)?;
+        let mut bytes = Vec::new();
+        super::open_file(&path)?.read_to_end(&mut bytes)?;
+        Ok(Some((bytes, mime.clone())))
+    }
+
+    pub(crate) fn load_active_generation_files(&self, id: &str) -> io::Result<LoadedGeneration> {
+        let m = self.load(id)?;
+        let files = m
+            .active_generation
+            .as_ref()
+            .ok_or_else(|| invalid_data("no active generation"))?;
+        let generations = self.dir(id)?.join("generations");
+        files.verify(&generations)?;
+        let gen_dir = generations.join(format!("{:06}", files.generation));
+        let spool = super::open_file(&gen_dir.join("spool.pcm"))?;
+        let mut evidence = Vec::new();
+        super::open_file(&gen_dir.join("evidence.bin"))?.read_to_end(&mut evidence)?;
+        let mut report = Vec::new();
+        super::open_file(&gen_dir.join("report.json"))?.read_to_end(&mut report)?;
+        let cover = match &files.cover_mime {
+            Some(mime) => {
+                let mut bytes = Vec::new();
+                super::open_file(&gen_dir.join("cover.bin"))?.read_to_end(&mut bytes)?;
+                Some((bytes, mime.clone()))
+            }
+            None => None,
+        };
+        Ok(LoadedGeneration {
+            spool,
+            evidence,
+            report,
+            cover,
+        })
+    }
+
+    pub(crate) fn mark_reading(&self, id: &str, now: &str) -> io::Result<WorkspaceManifest> {
+        let mut m = self.load(id)?;
+        m.transition(WorkspaceState::Reading, now)?;
+        m.error = None;
+        self.save(&m)?;
+        Ok(m)
+    }
+
+    pub(crate) fn revert_to_held(
+        &self,
+        id: &str,
+        error: Option<&str>,
+        now: &str,
+    ) -> io::Result<WorkspaceManifest> {
+        let mut m = self.load(id)?;
+        self.verify_active(&m)?;
+        m.transition(WorkspaceState::Held, now)?;
+        m.error = error.map(str::to_owned);
+        self.save(&m)?;
+        Ok(m)
+    }
+
+    pub(crate) fn mark_interrupted(&self, id: &str, now: &str) -> io::Result<WorkspaceManifest> {
+        let mut m = self.load(id)?;
+        m.transition(WorkspaceState::Interrupted, now)?;
+        self.save(&m)?;
+        Ok(m)
+    }
+
+    pub(crate) fn update_held_metadata(
+        &self,
+        id: &str,
+        selected_edition: Option<String>,
+        manual_metadata: Option<Value>,
+        now: &str,
+    ) -> io::Result<WorkspaceManifest> {
+        let mut m = self.load(id)?;
+        if m.state != WorkspaceState::Held {
+            return Err(invalid_data("workspace is not held"));
+        }
+        m.plan.selected_edition = selected_edition;
+        m.plan.manual_metadata = manual_metadata;
+        m.updated_at = now.to_owned();
+        self.save(&m)?;
+        Ok(m)
+    }
+
+    /// Writes content-addressed cover bytes (`published_cover_<hash>.bin`) in
+    /// `work/<id>/` without overwriting any previous cover file, returning the
+    /// filename to store inside `published_report.json`.
+    pub(crate) fn stage_published_cover(&self, id: &str, bytes: &[u8]) -> io::Result<String> {
+        let dir = self.dir(id)?;
+        check_dir(&dir)?;
+        let hash = blake3::hash(bytes).to_hex();
+        let file_name = format!("published_cover_{}.bin", &hash[..24]);
+        let path = dir.join(&file_name);
+        if !path.is_file() {
+            atomic_bytes(&path, bytes)?;
+        }
+        Ok(file_name)
+    }
+
+    /// Atomically commits `published_report.json` (the single crash-consistent
+    /// commit point referencing `keep_cover_file` + its MIME type), then cleans
+    /// up any older unreferenced `published_cover*.bin` files.
+    pub(crate) fn commit_published_report(
+        &self,
+        id: &str,
+        report: &impl Serialize,
+        keep_cover_file: Option<&str>,
+    ) -> io::Result<()> {
+        let dir = self.dir(id)?;
+        check_dir(&dir)?;
+        let report_bytes = serde_json::to_vec(report)?;
+        atomic_bytes(&dir.join("published_report.json"), &report_bytes)?;
+        self.remove_stale_published_covers(&dir, keep_cover_file);
+        Ok(())
+    }
+
+    fn remove_stale_published_covers(&self, ws_dir: &Path, keep: Option<&str>) {
+        let Ok(entries) = fs::read_dir(ws_dir) else {
+            return;
+        };
+        let mut removed = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let is_cover = name_str == "published_cover.bin"
+                || (name_str.starts_with("published_cover_") && name_str.ends_with(".bin"));
+            if is_cover && keep != Some(name_str) && fs::remove_file(entry.path()).is_ok() {
+                removed = true;
+            }
+        }
+        if removed {
+            let _ = sync_dir(ws_dir);
+        }
+    }
+
+    /// Reads `published_report.json` from `work/<id>/` if present.
+    pub(crate) fn load_published_report(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let path = self.dir(id)?.join("published_report.json");
+        match super::open_file(&path) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads a content-addressed `published_cover_<hash>.bin` referenced by
+    /// `published_report.json`.
+    pub(crate) fn load_published_cover_file(
+        &self,
+        id: &str,
+        file_name: &str,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let valid = file_name
+            .strip_prefix("published_cover_")
+            .and_then(|s| s.strip_suffix(".bin"))
+            .is_some_and(|hex| hex.len() == 24 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid {
+            return Err(invalid_data("invalid published cover filename"));
+        }
+        let path = self.dir(id)?.join(file_name);
+        match super::open_file(&path) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn update_result_summary(
+        &self,
+        id: &str,
+        summary: Value,
+    ) -> io::Result<TerminalResult> {
+        let mut result = self.load_result(id)?;
+        result.summary = Some(summary);
+        atomic_json(&self.result_path(id)?, &result)?;
+        Ok(result)
+    }
+
+    pub(crate) fn save_log(&self, id: &str, text: &str) -> io::Result<String> {
+        validate_id(id)?;
+        let dir = self.0.join("results");
+        check_dir(&dir)?;
+        let blake3 = blake3::hash(text.as_bytes()).to_hex().to_string();
+        super::atomic_bytes(&dir.join(format!("{id}.log")), text.as_bytes())?;
+        Ok(blake3)
+    }
+
+    pub(crate) fn load_log(&self, id: &str) -> io::Result<Option<String>> {
+        validate_id(id)?;
+        let path = self.0.join("results").join(format!("{id}.log"));
+        match super::open_file(&path) {
+            Ok(mut file) => {
+                let mut text = String::new();
+                file.read_to_string(&mut text)?;
+                Ok(Some(text))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn verify_active(&self, m: &WorkspaceManifest) -> io::Result<()> {
@@ -548,6 +853,43 @@ impl WorkspaceStore {
         self.save(&m)
     }
 
+    pub(crate) fn record_saved_unimported_error(
+        &self,
+        id: &str,
+        error: &str,
+        now: &str,
+    ) -> io::Result<()> {
+        let mut m = self.load(id)?;
+        if m.state != WorkspaceState::SavedUnimported {
+            return Err(invalid_data("workspace is not saved_unimported"));
+        }
+        m.error = Some(error.to_owned());
+        m.updated_at = now.to_owned();
+        self.save(&m)
+    }
+
+    /// Narrowly updates only the destination directory of an active
+    /// `Publishing` target on rename collision, preserving `stage_dir`,
+    /// `expected_artifacts`, and `started_at`.
+    pub(crate) fn update_publish_destination(
+        &self,
+        id: &str,
+        new_destination: PathBuf,
+        now: &str,
+    ) -> io::Result<()> {
+        let mut m = self.load(id)?;
+        if m.state != WorkspaceState::Publishing {
+            return Err(invalid_data("workspace is not publishing"));
+        }
+        let target = m
+            .publish
+            .as_mut()
+            .ok_or_else(|| invalid_data("missing publication target"))?;
+        target.destination_dir = new_destination;
+        m.updated_at = now.to_owned();
+        self.save(&m)
+    }
+
     pub(crate) fn abort_publish_to_held(&self, id: &str, now: &str) -> io::Result<()> {
         let mut m = self.load(id)?;
         if m.state != WorkspaceState::Publishing {
@@ -576,6 +918,9 @@ impl WorkspaceStore {
         summary: Option<Value>,
         now: &str,
     ) -> io::Result<()> {
+        if release_id.trim().is_empty() {
+            return Err(invalid_data("missing release id"));
+        }
         let mut m = self.load(id)?;
         if m.target()?.destination_dir != destination_dir {
             return Err(invalid_data("unexpected publication destination"));
@@ -624,6 +969,14 @@ impl WorkspaceStore {
         atomic_json(&self.result_path(&result.rip_id)?, &result)?;
         self.remove_work(&result.rip_id)?;
         self.prune()
+    }
+
+    pub(crate) fn remove_work_if_present(&self, id: &str) -> io::Result<()> {
+        match self.remove_work(id) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn remove_work(&self, id: &str) -> io::Result<()> {
@@ -684,6 +1037,12 @@ impl WorkspaceStore {
         }
         for item in results.into_iter().skip(MAX_RESULTS) {
             fs::remove_file(self.result_path(&item.rip_id)?)?;
+            let log = self.0.join("results").join(format!("{}.log", item.rip_id));
+            if let Err(err) = fs::remove_file(log)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err);
+            }
         }
         sync_dir(&self.0.join("results"))
     }
@@ -744,13 +1103,22 @@ impl WorkspaceStore {
 
             use WorkspaceState::*;
             match m.state {
+                Reading if m.active_generation.is_some() => {
+                    clean_owned_stage_for_rip(&m.plan.destination_root, &id, &m.plan.library_id);
+                    m.transition(Held, now)?;
+                    self.save(&m)?;
+                    report.reverted_to_held.push(id);
+                }
                 Reading => {
                     m.transition(Interrupted, now)?;
                     self.save(&m)?;
                     report.interrupted.push(id);
                 }
                 Interrupted => report.interrupted.push(id),
-                Held => report.held.push(id),
+                Held => {
+                    clean_owned_stage_for_rip(&m.plan.destination_root, &id, &m.plan.library_id);
+                    report.held.push(id);
+                }
                 Failed => report.failed.push(id),
                 SavedUnimported => report.saved_unimported.push(id),
                 Publishing => {
@@ -808,8 +1176,15 @@ mod tests {
             manual_metadata: Some(json!({"title": "Fixture"})),
             rip_mode: "secure".into(),
             output_format: "flac".into(),
+            flac_compression: "best".into(),
             gap_mode: "append".into(),
+            compute_replaygain: true,
             deemphasize: false,
+            write_cue: true,
+            write_log: true,
+            strict_edges: false,
+            eject_after_rip: false,
+            naming_template: "auto".into(),
             selected_tracks: Some(vec![1, 3]),
         }
     }
@@ -1443,5 +1818,73 @@ mod tests {
         assert_eq!(store.list_results(usize::MAX).unwrap().len(), MAX_RESULTS);
         assert_eq!(store.list_results(1).unwrap(), [result]);
         assert!(store.list_results(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconcile_cleans_pre_publish_owned_stage_beside_held_workspace() {
+        let (temp, store) = held();
+        let stage_dir = temp.path().join(format!(".ritornel-stage-{ID}"));
+        fs::create_dir(&stage_dir).unwrap();
+        marker().write(&stage_dir).unwrap();
+        fs::write(stage_dir.join("01 One.flac"), b"partial").unwrap();
+
+        let report = restart(&temp);
+        assert_eq!(report.held, [ID]);
+        assert!(
+            !stage_dir.exists(),
+            "owned leftover stage dir must be removed on startup"
+        );
+        assert_eq!(store.load(ID).unwrap().state, Held);
+    }
+
+    #[test]
+    fn crash_during_retry_restores_verified_held_generation() {
+        let (temp, store) = held();
+        store.mark_reading(ID, "03").unwrap();
+        let stage_dir = temp.path().join(format!(".ritornel-stage-{ID}"));
+        fs::create_dir(&stage_dir).unwrap();
+        marker().write(&stage_dir).unwrap();
+
+        let report = restart(&temp);
+        assert_eq!(report.reverted_to_held, [ID]);
+        assert!(report.interrupted.is_empty());
+        assert!(!stage_dir.exists());
+        assert_eq!(store.load(ID).unwrap().state, Held);
+        store.verify_active_generation(ID).unwrap();
+    }
+
+    #[test]
+    fn publishing_forbids_self_transition_and_updates_destination_only() {
+        assert!(!Publishing.can_transition(Publishing));
+        let (temp, store, t) = publishing();
+        let next_dest = temp.path().join("Album (2)");
+        store
+            .update_publish_destination(ID, next_dest.clone(), "04")
+            .unwrap();
+        let m = store.load(ID).unwrap();
+        let updated = m.publish.unwrap();
+        assert_eq!(updated.destination_dir, next_dest);
+        assert_eq!(updated.stage_dir, t.stage_dir);
+        assert_eq!(updated.expected_artifacts, t.expected_artifacts);
+        assert_eq!(updated.started_at, t.started_at);
+        // Empty release_id must be rejected by mark_completed.
+        assert!(
+            store
+                .mark_completed(ID, "", &next_dest, None, "05")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn load_active_report_ignores_spool() {
+        let (_temp, store) = held();
+        // Corrupt spool.pcm: load_active_report must still verify & read report.json
+        // without hashing spool.pcm.
+        let spool = store.dir(ID).unwrap().join("generations/000001/spool.pcm");
+        fs::write(&spool, b"corrupted").unwrap();
+        let raw = store.load_active_report(ID).unwrap();
+        let val: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(val["generation"], 1);
+        assert!(store.verify_active_generation(ID).is_err());
     }
 }

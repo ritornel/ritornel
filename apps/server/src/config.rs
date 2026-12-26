@@ -15,7 +15,9 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use ritornel_contract::MAX_CLIENT_TEXT;
+use ritornel_contract::{
+    DiscFlacCompression, DiscGapMode, DiscOutputFormat, DiscRipMode, MAX_CLIENT_TEXT,
+};
 use ritornel_engine::identification::{Policy, PolicyError};
 use ritornel_playback::VolumeCurve;
 use serde::Deserialize;
@@ -293,6 +295,39 @@ impl MusicBrainzServer {
     }
 }
 
+/// Validates a ripping filename naming template.
+pub(crate) fn validate_naming_template(template: &str) -> Result<(), &'static str> {
+    if template.trim().is_empty()
+        || template.chars().count() > 256
+        || template.chars().any(char::is_control)
+        || template.contains("..")
+    {
+        return Err(
+            "naming_template must be 1 to 256 non-control characters and must not contain '..'",
+        );
+    }
+    Ok(())
+}
+
+/// Startup ripping defaults from CLI flags, `RITORNEL_*` environment, and
+/// `[ripping]` in `config.toml`, each paired with its origin when set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RippingConfig {
+    pub output_dir: Option<(PathBuf, Origin)>,
+    pub rip_mode: Option<(DiscRipMode, Origin)>,
+    pub output_format: Option<(DiscOutputFormat, Origin)>,
+    pub flac_compression: Option<(DiscFlacCompression, Origin)>,
+    pub gap_mode: Option<(DiscGapMode, Origin)>,
+    pub compute_replaygain: Option<(bool, Origin)>,
+    pub deemphasize: Option<(bool, Origin)>,
+    pub write_cue: Option<(bool, Origin)>,
+    pub write_log: Option<(bool, Origin)>,
+    pub strict_edges: Option<(bool, Origin)>,
+    pub auto_lookup: Option<(bool, Origin)>,
+    pub eject_after_rip: Option<(bool, Origin)>,
+    pub naming_template: Option<(String, Origin)>,
+}
+
 /// The settings a run uses, each already resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settings {
@@ -308,6 +343,8 @@ pub(crate) struct Settings {
     /// The folder CDs are ripped into, as an absolute path. With none it is a
     /// folder of its own in the person's music folder.
     pub(crate) rips_dir: Option<PathBuf>,
+    /// Startup ripping overrides from flags, environment, and `[ripping]`.
+    pub(crate) ripping: RippingConfig,
     /// What the server is called, in place of the name it has stored,
     /// at every start. With none the stored name stands.
     pub(crate) name: Option<String>,
@@ -403,6 +440,27 @@ struct File {
     identification: IdentificationFile,
     #[serde(default)]
     musicbrainz: MusicBrainzFile,
+    #[serde(default)]
+    ripping: RippingFile,
+}
+
+/// `[ripping]` defaults in `config.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RippingFile {
+    output_dir: Option<String>,
+    rip_mode: Option<DiscRipMode>,
+    output_format: Option<DiscOutputFormat>,
+    flac_compression: Option<DiscFlacCompression>,
+    gap_mode: Option<DiscGapMode>,
+    compute_replaygain: Option<bool>,
+    deemphasize: Option<bool>,
+    write_cue: Option<bool>,
+    write_log: Option<bool>,
+    strict_edges: Option<bool>,
+    auto_lookup: Option<bool>,
+    eject_after_rip: Option<bool>,
+    naming_template: Option<String>,
 }
 
 /// Each is on unless it says otherwise.
@@ -541,6 +599,8 @@ pub enum ConfigError {
     BackupRelative(Origin),
     /// The folder for rips is not an absolute path.
     RipsRelative(Origin),
+    /// A setting under `[ripping]` is invalid.
+    Ripping(String),
     /// The backup folder is the data directory or inside it, where a
     /// backup would be lost with what it copies.
     BackupInside(Origin),
@@ -586,6 +646,7 @@ impl fmt::Display for ConfigError {
                 "{} is not an absolute path to a folder",
                 origin.place("--rips-dir", RIPS_DIR_VAR, "rips_dir")
             ),
+            Self::Ripping(why) => write!(f, "config.toml: ripping.{why}"),
             Self::BackupRelative(origin) => write!(
                 f,
                 "{} must be an absolute path",
@@ -633,6 +694,7 @@ impl std::error::Error for ConfigError {
             | Self::Listen(_)
             | Self::BackupRelative(_)
             | Self::RipsRelative(_)
+            | Self::Ripping(_)
             | Self::BackupInside(_)
             | Self::Name(_)
             | Self::CacheBudget(_)
@@ -748,13 +810,39 @@ fn resolve(
         }
         None => None,
     };
-    let rips_dir = match chosen(flags.rips_dir.as_deref(), env(RIPS_DIR_VAR), file.rips_dir) {
-        Some((text, origin)) => Some(
-            text.map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or(ConfigError::RipsRelative(origin))?,
-        ),
-        None => None,
+    let file_rips_dir = file.ripping.output_dir.or(file.rips_dir);
+    let rips_dir_with_origin =
+        match chosen(flags.rips_dir.as_deref(), env(RIPS_DIR_VAR), file_rips_dir) {
+            Some((text, origin)) => {
+                let path = text
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or(ConfigError::RipsRelative(origin))?;
+                Some((path, origin))
+            }
+            None => None,
+        };
+    let rips_dir = rips_dir_with_origin.as_ref().map(|(path, _)| path.clone());
+    if let Some(ref template) = file.ripping.naming_template {
+        validate_naming_template(template).map_err(|why| ConfigError::Ripping(why.to_owned()))?;
+    }
+    fn from_file<T>(opt: Option<T>) -> Option<(T, Origin)> {
+        opt.map(|v| (v, Origin::File))
+    }
+    let ripping = RippingConfig {
+        output_dir: rips_dir_with_origin,
+        rip_mode: from_file(file.ripping.rip_mode),
+        output_format: from_file(file.ripping.output_format),
+        flac_compression: from_file(file.ripping.flac_compression),
+        gap_mode: from_file(file.ripping.gap_mode),
+        compute_replaygain: from_file(file.ripping.compute_replaygain),
+        deemphasize: from_file(file.ripping.deemphasize),
+        write_cue: from_file(file.ripping.write_cue),
+        write_log: from_file(file.ripping.write_log),
+        strict_edges: from_file(file.ripping.strict_edges),
+        auto_lookup: from_file(file.ripping.auto_lookup),
+        eject_after_rip: from_file(file.ripping.eject_after_rip),
+        naming_template: from_file(file.ripping.naming_template),
     };
     let name = match chosen(flags.name.as_deref(), env(NAME_VAR), file.name) {
         Some((text, origin)) => {
@@ -823,6 +911,7 @@ fn resolve(
         listen,
         backup_dir,
         rips_dir,
+        ripping,
         name,
         cache_bytes,
         volume_curve,
@@ -1576,6 +1665,7 @@ mod tests {
                 listen: Listen::DEFAULT,
                 backup_dir: None,
                 rips_dir: None,
+                ripping: RippingConfig::default(),
                 name: None,
                 transcode: Default::default(),
                 cache_bytes: None,

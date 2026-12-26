@@ -125,6 +125,8 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         musicbrainz: settings.musicbrainz.clone(),
         log_level: Some(settings.log_level),
         origins: settings.origins,
+        #[cfg(feature = "discs")]
+        ripping: settings.ripping.clone(),
         #[cfg(feature = "portable-sync")]
         devices: crate::DevicesRun {
             // `--no-volumes` leaves the machine's own players and cards out.
@@ -136,11 +138,7 @@ pub(crate) fn configured(settings: &Settings) -> Run {
             ..crate::DevicesRun::default()
         },
         #[cfg(feature = "discs")]
-        discs: crate::DiscsRun {
-            folder: settings.rips_dir.clone(),
-            #[cfg(any(test, feature = "test-hooks"))]
-            image: None,
-        },
+        discs: Default::default(),
         scan: Default::default(),
         playback: Default::default(),
         lastfm: Default::default(),
@@ -149,6 +147,10 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
     };
+    #[cfg(feature = "discs")]
+    {
+        run.discs.folder = settings.rips_dir.clone();
+    }
     run.playback.volume_curve = settings.volume_curve;
     run.playback.media_session = !settings.no_media_session;
     run

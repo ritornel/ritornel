@@ -256,7 +256,10 @@ fn is_hash_blob_column(column: &str) -> bool {
 }
 
 fn path_carrying_setting_key(key: &str) -> bool {
-    matches!(key, "backup_dir" | "backup.last" | "backup.failed")
+    matches!(
+        key,
+        "backup_dir" | "backup.last" | "backup.failed" | "discs.ripping"
+    )
 }
 
 /// Whether the stored receipt of a command can name a host path: that of

@@ -1173,7 +1173,24 @@ mod tests {
             .unwrap_err();
         assert!(matches!(probe, InspectTableError::Forbidden(_)));
 
-        // backup.last and backup.failed in server_setting carry paths and are redacted without folders:manage.
+        // backup.last, backup.failed, and discs.ripping in server_setting
+        // carry paths and are redacted without folders:manage.
+        store
+            .change_once(
+                crate::Command {
+                    id: Id::from_bytes([0xde; 16]),
+                    fingerprint: crate::Fingerprint::of("server.setSettings", b"ripping"),
+                },
+                "server.setSettings",
+                crate::SettingChange::ServerSettings {
+                    awake: None,
+                    ripping: Some(ritornel_contract::SetRippingSettingsParams {
+                        output_dir: ritornel_contract::Patch::Set("/srv/rips".to_owned()),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap();
         let settings = store
             .ops_table(
                 &OpsTableParams {
@@ -1200,6 +1217,7 @@ mod tests {
             .unwrap();
         let mut saw_last = false;
         let mut saw_failed = false;
+        let mut saw_ripping = false;
         for row in &settings.rows {
             if row[key_idx].as_str() == Some("backup.last") {
                 saw_last = true;
@@ -1209,8 +1227,12 @@ mod tests {
                 saw_failed = true;
                 assert_eq!(row[val_idx], Value::Null);
             }
+            if row[key_idx].as_str() == Some("discs.ripping") {
+                saw_ripping = true;
+                assert_eq!(row[val_idx], Value::Null);
+            }
         }
-        assert!(saw_last && saw_failed);
+        assert!(saw_last && saw_failed && saw_ripping);
 
         // Filtering on job.error or observation_outbox.last_error without folders:manage is forbidden.
         for (tbl, col) in [

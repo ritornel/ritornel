@@ -43,9 +43,51 @@ fn settings(lookups: Option<bool>) -> LibrarySettings {
     }
 }
 
+/// All MusicBrainz trait handles built over one shared rate-limited client.
+pub(crate) struct MbClientSet {
+    pub(crate) catalogue: Arc<dyn Catalogue>,
+    pub(crate) online: Online,
+    #[cfg(feature = "discs")]
+    pub(crate) disc_source: Arc<dyn ritornel_source::DiscSource>,
+    #[cfg(feature = "discs")]
+    pub(crate) release_details: Arc<dyn ritornel_source::ReleaseDetailsSource>,
+}
+
+/// Builds all MusicBrainz trait handles over one shared client.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn musicbrainz_services(
+    server: &MusicBrainzServer,
+    policy: Arc<Policy>,
+) -> Option<MbClientSet> {
+    match MusicBrainz::new(server) {
+        Ok(musicbrainz) => {
+            let mb = Arc::new(musicbrainz);
+            let online = Online::new(mb.clone(), mb.clone(), policy);
+            Some(MbClientSet {
+                catalogue: mb.clone(),
+                online,
+                #[cfg(feature = "discs")]
+                disc_source: mb.clone(),
+                #[cfg(feature = "discs")]
+                release_details: mb,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(%error, "MusicBrainz cannot be asked");
+            None
+        }
+    }
+}
+
+/// Builds no MusicBrainz services when built without `musicbrainz`.
+#[cfg(not(feature = "musicbrainz"))]
+pub(crate) fn musicbrainz_services(_: &MusicBrainzServer, _: Arc<Policy>) -> Option<MbClientSet> {
+    None
+}
+
 /// The catalogue this build asks, and what it identifies albums by:
 /// MusicBrainz, when it is built in, for both.
-#[cfg(feature = "musicbrainz")]
+#[cfg(all(test, feature = "musicbrainz"))]
 pub(crate) fn catalogue(
     server: &MusicBrainzServer,
     policy: Arc<Policy>,
@@ -62,7 +104,7 @@ pub(crate) fn catalogue(
 /// The two services that ask through this client: the catalogue for what a
 /// listener looks up, and what identifies albums. This is the one place that
 /// makes them, so that its pace and its rests hold for all that is asked.
-#[cfg(feature = "musicbrainz")]
+#[cfg(all(any(test, feature = "invent"), feature = "musicbrainz"))]
 pub(crate) fn services_over(
     musicbrainz: MusicBrainz,
     policy: Arc<Policy>,
@@ -73,7 +115,7 @@ pub(crate) fn services_over(
 }
 
 /// The catalogue this build asks: none, in a build without MusicBrainz.
-#[cfg(not(feature = "musicbrainz"))]
+#[cfg(all(test, not(feature = "musicbrainz")))]
 pub(crate) fn catalogue(
     _: &MusicBrainzServer,
     _: Arc<Policy>,

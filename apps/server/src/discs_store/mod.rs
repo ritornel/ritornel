@@ -2,10 +2,6 @@
 //! directory lock and serializes mutations for each drive and rip.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the disc worker is being connected separately")
-)]
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -39,6 +35,7 @@ impl DiscsStore {
         Ok(Self { root })
     }
 
+    #[cfg(test)]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -53,6 +50,26 @@ impl DiscsStore {
 
     pub(crate) fn workspaces(&self) -> workspace::WorkspaceStore {
         workspace::WorkspaceStore(self.root.clone())
+    }
+
+    /// Advances the persisted monotonic `media_rev` boot epoch by 1 and
+    /// returns the starting base for this boot (`0` on first boot,
+    /// `1_000_000` on second boot, ...). Guarantees `media_rev` never collides
+    /// across server restarts even after a crash during `discs.eject`.
+    pub(crate) fn advance_media_rev_epoch(&self) -> io::Result<u64> {
+        #[derive(Serialize, Deserialize)]
+        struct MediaRevEpoch {
+            epoch: u64,
+        }
+        let path = self.root.join("media_rev_epoch.json");
+        let current = match read_json::<MediaRevEpoch>(&path) {
+            Ok(v) => v.epoch,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(_) => 1,
+        };
+        let next = current.saturating_add(1);
+        atomic_json(&path, &MediaRevEpoch { epoch: next })?;
+        Ok(current.saturating_mul(1_000_000))
     }
 }
 
@@ -158,6 +175,7 @@ pub(crate) struct StageMarker {
 }
 
 impl StageMarker {
+    #[cfg(test)]
     pub(crate) fn write(&self, dir: &Path) -> io::Result<()> {
         validate_id(&self.rip_id)?;
         if self.schema_version != SCHEMA_VERSION || self.library_id.is_empty() {

@@ -113,7 +113,9 @@ pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
+#[cfg(test)]
 pub(crate) use corrections::catalogue;
+pub(crate) use corrections::musicbrainz_services;
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
 pub(crate) use external::Slot;
@@ -280,6 +282,16 @@ pub(crate) struct CoreServices {
     /// catalogue in a build that has one.
     pub(crate) musicbrainz_off: bool,
     pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
+    #[cfg(feature = "discs")]
+    pub(crate) disc_source: Option<Arc<dyn ritornel_source::DiscSource>>,
+    #[cfg(feature = "discs")]
+    pub(crate) mb_details: Option<Arc<dyn ritornel_source::ReleaseDetailsSource>>,
+    #[cfg(feature = "discs")]
+    pub(crate) discogs_details: Option<Arc<dyn ritornel_source::ReleaseDetailsSource>>,
+    #[cfg(feature = "discs")]
+    pub(crate) lookups_flags: crate::Lookups,
+    #[cfg(feature = "discs")]
+    pub(crate) boot_id: Option<Id>,
     /// What the library's albums are identified by, over the catalogue's own
     /// client where that is the same service. None when online lookups are off
     /// for this run, or it has no service to ask.
@@ -613,7 +625,13 @@ impl Core {
         #[cfg(any(feature = "portable-sync", feature = "discs"))]
         let mut services = services;
         #[cfg(feature = "discs")]
-        let discs = crate::discs::Discs::new(std::mem::take(&mut services.discs));
+        let discs = {
+            let boot = services
+                .boot_id
+                .or_else(|| ritornel_engine::new_id(started_at_ms, &*entropy).ok())
+                .unwrap_or_else(|| Id::from_bytes([0; 16]));
+            crate::discs::Discs::new(std::mem::take(&mut services.discs), dir.root(), boot)?
+        };
         #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Devices::new(
             std::mem::take(&mut services.devices),
@@ -2307,9 +2325,24 @@ impl Core {
                     self.devices_forget(handles, session, p)
                 })
             }
-            MethodId::DiscsList => run::<methods::DiscsList>(params, |_| self.discs_list()),
+            MethodId::DiscsList => {
+                run::<methods::DiscsList>(params, |params| self.discs_list(&params, show_paths))
+            }
+            MethodId::DiscsGet => {
+                self.run_stored::<methods::DiscsGet>(external, params, |stores, params| {
+                    self.discs_get(stores, &params, show_paths)
+                })
+            }
             MethodId::DiscsCover => {
                 run::<methods::DiscsCover>(params, |params| self.discs_cover(&params))
+            }
+            MethodId::DiscsLog => {
+                run::<methods::DiscsLog>(params, |params| self.discs_log(&params))
+            }
+            MethodId::DiscsLookup => {
+                self.run_stored::<methods::DiscsLookup>(external, params, |stores, params| {
+                    self.discs_lookup(stores, session, &params)
+                })
             }
             MethodId::DiscsRip => {
                 self.run_stored::<methods::DiscsRip>(external, params, |stores, params| {
@@ -2321,11 +2354,30 @@ impl Core {
                     self.discs_keep(stores, session, &params)
                 })
             }
-            MethodId::DiscsStop => {
-                run::<methods::DiscsStop>(params, |params| self.discs_stop(&params))
+            MethodId::DiscsDiscard => {
+                self.run_stored::<methods::DiscsDiscard>(external, params, |stores, params| {
+                    self.discs_discard(stores, &params)
+                })
             }
             MethodId::DiscsEject => {
-                run::<methods::DiscsEject>(params, |params| self.discs_eject(&params))
+                self.run_stored::<methods::DiscsEject>(external, params, |stores, params| {
+                    self.discs_eject(stores, &params)
+                })
+            }
+            MethodId::DiscsCalibrate => {
+                self.run_stored::<methods::DiscsCalibrate>(external, params, |stores, params| {
+                    self.discs_calibrate(stores, session, &params)
+                })
+            }
+            MethodId::DiscsSetProfile => {
+                self.run_stored::<methods::DiscsSetProfile>(external, params, |stores, params| {
+                    self.discs_set_profile(stores, &params)
+                })
+            }
+            MethodId::DiscsVerify => {
+                self.run_stored::<methods::DiscsVerify>(external, params, |stores, params| {
+                    self.discs_verify(stores, session, &params)
+                })
             }
             MethodId::LibraryScan => {
                 self.run_stored::<methods::LibraryScan>(external, params, |stores, params| {

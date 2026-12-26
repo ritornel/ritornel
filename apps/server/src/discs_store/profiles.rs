@@ -1,10 +1,11 @@
 //! Calibration follows the physical drive across changes of mount point and firmware.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use super::{
     SCHEMA_VERSION, atomic_json, check_dir, invalid_data, read_json, sync_dir, validate_id,
@@ -58,6 +59,12 @@ impl DriveKey {
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub(crate) fn parse(raw: &str) -> io::Result<Self> {
+        let key = Self(raw.to_owned());
+        key.validate()?;
+        Ok(key)
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -147,6 +154,46 @@ impl ProfileStore {
         atomic_json(&self.path(&profile.drive_key)?, profile)
     }
 
+    /// Writes and fsyncs a profile to a temporary file inside `profiles/`
+    /// before committing its receipt, failing early on permission/ENOSPC
+    /// errors with zero side effects.
+    pub(crate) fn stage_save(&self, profile: &DriveProfile) -> io::Result<NamedTempFile> {
+        if profile.schema_version != SCHEMA_VERSION {
+            return Err(invalid_data("unsupported drive profile"));
+        }
+        let _ = self.path(&profile.drive_key)?;
+        check_dir(&self.0)?;
+        let mut temp = NamedTempFile::new_in(&self.0)?;
+        {
+            let mut buf = io::BufWriter::new(temp.as_file_mut());
+            serde_json::to_writer(&mut buf, profile)?;
+            buf.flush()?;
+        }
+        temp.as_file().sync_all()?;
+        Ok(temp)
+    }
+
+    /// Atomically persists a previously staged profile temp file and syncs the
+    /// directory.
+    pub(crate) fn commit_staged(&self, key: &DriveKey, staged: NamedTempFile) -> io::Result<()> {
+        let path = self.path(key)?;
+        check_dir(&self.0)?;
+        staged.persist(path).map_err(|e| e.error)?;
+        sync_dir(&self.0)
+    }
+
+    /// Verifies `profiles/` is writable before committing a delete receipt
+    /// when the target profile currently exists.
+    pub(crate) fn check_writable_for_delete(&self, key: &DriveKey) -> io::Result<()> {
+        let path = self.path(key)?;
+        check_dir(&self.0)?;
+        if path.exists() {
+            let probe = NamedTempFile::new_in(&self.0)?;
+            drop(probe);
+        }
+        Ok(())
+    }
+
     pub(crate) fn list(&self) -> io::Result<Vec<DriveProfile>> {
         self.scan(false)
     }
@@ -184,6 +231,7 @@ impl ProfileStore {
         Ok(profiles)
     }
 
+    #[cfg(test)]
     pub(crate) fn reset_overrides(&self, key: &DriveKey, now: &str) -> io::Result<()> {
         let mut profile = self.load(key)?;
         profile.overrides = DriveOverrides::default();
