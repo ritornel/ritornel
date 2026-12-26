@@ -64,6 +64,32 @@ async fn suggestion_or_tie_is_no_match() {
     assert_eq!(wanted(&rig.library), [""; 0]);
 }
 
+/// One of no known size is not small, so nothing is wanted in its place.
+#[tokio::test]
+async fn album_with_a_small_cover_is_artless() {
+    let (rig, _) = attached_match().await;
+    tamper(
+        &rig.library,
+        "INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+         VALUES (999, randomblob(16), randomblob(32), 'image/png', 100, 1);
+         UPDATE release SET display_image_id = 999",
+    );
+    for (width, height, is_artless) in [
+        ("299", "299", true),
+        ("300", "272", false),
+        ("NULL", "200", false),
+        ("200", "NULL", false),
+        ("NULL", "NULL", false),
+    ] {
+        let size = format!("UPDATE image SET width = {width}, height = {height}");
+        tamper(&rig.library, &size);
+        let credited = rig.library.credited().unwrap();
+        assert_eq!(credited.albums.len(), 1);
+        let is_so = !credited.artless.is_empty();
+        assert_eq!(is_so, is_artless, "{width} x {height}");
+    }
+}
+
 /// Two copies of an album share what is fetched for it, which names the one
 /// that came last.
 #[tokio::test]

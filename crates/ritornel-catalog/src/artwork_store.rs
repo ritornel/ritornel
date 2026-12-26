@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use ritornel_contract::{ArtworkSource, ArtworkSubject, ArtworkTarget};
-use ritornel_domain::artwork::{ArtworkRole, KeyKind, MIN_OWN_COVER_PX, OwnArt, Picture};
+use ritornel_domain::artwork::{ArtworkRole, KeyKind, OwnArt, Picture, may_show};
 use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
@@ -760,20 +760,31 @@ fn settle_by(
     Ok(())
 }
 
-/// Clears the small covers that show by themselves for albums that have got a small one of
-/// their own since, which stays rather than give way to another.
-pub(crate) fn clear_small_over_own(connection: &Connection) -> Result<bool, Error> {
-    let cleared = connection
-        .prepare_cached(concat!(
-            "DELETE FROM artwork_display AS d
-             WHERE subject_kind = 'album_cover' AND override_own = 0
-               AND (SELECT max(width, height) < ?1 FROM image WHERE id = d.image_id)
-               AND EXISTS (SELECT 1 FROM release r WHERE r.id = d.entity_id AND ",
-            small_own_cover!("r"),
-            ")"
-        ))?
-        .execute([MIN_OWN_COVER_PX])?;
-    Ok(cleared > 0)
+/// Clears the covers that show by themselves for albums that have got a small one of their
+/// own since, which gives way to none that is [small too or misshapen](may_show). Says
+/// whether there were any.
+pub(crate) fn clear_unfit_over_own(connection: &Connection) -> Result<bool, Error> {
+    let mut unfit: Vec<(i64, Option<_>, Option<_>)> = rows(
+        connection,
+        concat!(
+            "SELECT d.entity_id, p.width, p.height
+             FROM artwork_display d
+             JOIN release r ON r.id = d.entity_id JOIN image p ON p.id = d.image_id
+             WHERE d.subject_kind = 'album_cover' AND d.override_own = 0 AND ",
+            small_own_cover!("r")
+        ),
+        |row| Ok((row.get("entity_id")?, row.get("width")?, row.get("height")?)),
+    )?;
+    unfit.retain(|(_, width, height)| {
+        !may_show(ArtworkRole::Cover, width.zip(*height), OwnArt::Small)
+    });
+    for (release, ..) in &unfit {
+        connection.execute(
+            "DELETE FROM artwork_display WHERE subject_kind = 'album_cover' AND entity_id = ?1",
+            [release],
+        )?;
+    }
+    Ok(!unfit.is_empty())
 }
 
 /// Deletes the pictures of these rows that nothing in the library has any more.
@@ -869,9 +880,32 @@ fn waiting_row(
     offer_row(connection, of, "pending")
 }
 
+/// Whether the picture of the stored offer of this row [may show](may_show) by itself, by
+/// what its subject has of its own now.
+fn may_show_now(connection: &Connection, offer: i64) -> Result<bool, Error> {
+    let cover: Option<(i64, Option<_>, Option<_>)> = connection
+        .prepare_cached(
+            "SELECT o.entity_id, p.width, p.height
+             FROM artwork_offer o JOIN image p ON p.id = o.image_id
+             WHERE o.rowid = ?1 AND o.subject_kind = 'album_cover'",
+        )?
+        .query_row([offer], |row| {
+            Ok((row.get("entity_id")?, row.get("width")?, row.get("height")?))
+        })
+        .optional()?;
+    let Some((release, width, height)) = cover else {
+        return Ok(true);
+    };
+    let own = SubjectRow::cover(release).own_art(connection)?;
+    Ok(may_show(ArtworkRole::Cover, width.zip(height), own))
+}
+
 /// Has the stored offer of this row show for its subject, unless a listener said
-/// what does. Says whether that changed anything.
+/// what does or it may not without one. Says whether that changed anything.
 pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
+    if !may_show_now(write.connection(), offer)? {
+        return Ok(false);
+    }
     let changed = write.connection().execute(
         "INSERT INTO artwork_display
            (subject_kind, subject_key, entity_id, image_id, source, reference,
@@ -1305,8 +1339,8 @@ impl Catalog {
             .transpose()
     }
 
-    /// Has a stored offer show for its subject, unless a listener said what does.
-    /// Says whether it shows. Nothing is written where it did already.
+    /// Has a stored offer show for its subject, unless a listener said what does or it may
+    /// not without one. Says whether it shows. Nothing is written where it did already.
     pub(crate) fn show_offer(&self, of: OfferId) -> Result<bool, Error> {
         let offer = of.clone();
         self.write_artwork(move |write| {

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{
     ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OWN, OfferId, PICKED, StoredAnswer,
-    StoredOffer, SubjectRow, artist_mbid, clear_small_over_own, offer_row, prune, record, show,
+    StoredOffer, SubjectRow, artist_mbid, clear_unfit_over_own, offer_row, prune, record, show,
     state_now,
 };
 use crate::covers::{FetchedPicture, HAS_A_FILE, NewImage, image_id, image_row};
@@ -424,10 +424,20 @@ fn show_choice(
     Ok(changed > 0)
 }
 
+/// Brings what shows into line with the library as it is now: with the art that the files
+/// have, and with the choices in force. It runs in the transaction of each catalog
+/// projection, which may change the files of a release or their art, or which artist has an
+/// ID, and at start.
+pub(crate) fn project_shown(write: &Write<'_>) -> Result<(), Error> {
+    if clear_unfit_over_own(write.connection())? {
+        write.touch(InvalidationSet::ARTWORK);
+    }
+    project_choices(write)
+}
+
 /// Brings what shows into line with the choices in force. It runs in the transaction
-/// of each write that changes a choice, and of each catalog projection, which may
-/// change the files of a release or their art, or which artist has an ID. A picture
-/// that only a choice had which stands no longer goes from the library.
+/// of each write that changes a choice too. A picture that only a choice had which
+/// stands no longer goes from the library.
 pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
     let connection = write.connection();
     let mut shown = overridden(connection, false)?;
@@ -453,7 +463,7 @@ pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
         }
     }
     shown.retain(|subject| !wanted.contains_key(subject));
-    let mut is_changed = clear_small_over_own(connection)? || !shown.is_empty();
+    let mut is_changed = !shown.is_empty();
     for subject in shown {
         connection.execute(
             "DELETE FROM artwork_display
@@ -916,7 +926,7 @@ impl Catalog {
                     hold(write, subject, (id, picked), image)?;
                 }
             }
-            project_choices(write)?;
+            project_shown(write)?;
             Ok((connection.total_changes() > before).then(String::new))
         });
         projected.map(drop)

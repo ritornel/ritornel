@@ -70,7 +70,7 @@ impl Catalog {
         match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
         find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
     ) -> Self {
-        store.on_catalog_projected(artwork_decisions::project_choices);
+        store.on_catalog_projected(artwork_decisions::project_shown);
         let inner = Arc::new(store);
         let resolver = resolver_task::ResolverHandle::start(Arc::clone(&inner));
         Self {

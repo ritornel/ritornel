@@ -743,3 +743,83 @@ fn art_that_is_not_small_is_no_choice() {
     choose_own(&rig, of);
     assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec![]));
 }
+
+/// The tile of the files' own cover: whether it is the automatic one, and the chosen one.
+fn own_tile(rig: &Rig, release: Id) -> (bool, bool) {
+    let album = AlbumCoverInput {
+        artist: "Moss Arcade",
+        title: "Tin Weather",
+        matched: None,
+    };
+    let policy = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
+    let tiles = tiles(&album, &policy, &choices(rig, release), &HashMap::new()).tiles;
+    assert_eq!((&*tiles[0].id, &tiles[0].pick), ("own", &None));
+    (tiles[0].is_automatic, tiles[0].is_chosen)
+}
+
+/// Gives the album's folder a cover of this size, and the album nothing that may show
+/// in its place.
+fn with_art(side: u32) -> (Rig, Covers, Id, Option<Id>) {
+    let (mut rig, covers, of) = album(&["front", "large"]);
+    std::fs::write(rig.root().join("Tin Weather/cover.png"), png(side, RED)).unwrap();
+    rig.scan();
+    let own = on_the_wall(&rig);
+    (rig, covers, of, own)
+}
+
+#[test]
+fn small_art_is_kept_before_a_better_cover_is_found() {
+    let (rig, covers, of, own) = with_art(299);
+    // It shows, but only until then.
+    assert_eq!(own_tile(&rig, of), (false, false));
+    choose_own(&rig, of);
+    assert_eq!(own_tile(&rig, of), (false, true));
+    let wanted = rig.library.artwork_wanted(ArtworkRole::Cover).unwrap();
+    assert_eq!(wanted, []);
+    let large = offer(of, KeyKind::Names, "large");
+    store(&rig, &covers, &large, png(500, [20, 200, 30])).unwrap();
+    let shown = covers.show_fetched_picture(&rig.library, &rig.server, large);
+    assert!(!shown.unwrap());
+    assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec!["own".into()]));
+}
+
+#[test]
+fn small_art_is_kept_in_place_of_no_cover() {
+    let (rig, _, of, own) = with_art(299);
+    choose(&rig, of, NewChoice::Nothing).unwrap();
+    assert_eq!(on_the_wall(&rig), None);
+    assert_eq!(own_tile(&rig, of), (false, false));
+    choose_own(&rig, of);
+    assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec!["own".into()]));
+    assert_eq!(own_tile(&rig, of), (false, true));
+}
+
+#[test]
+fn tile_of_art_that_is_not_small_is_automatic() {
+    let (rig, _, of, own) = with_art(300);
+    assert_eq!(own_tile(&rig, of), (true, false));
+    choose(&rig, of, NewChoice::Nothing).unwrap();
+    assert_eq!(own_tile(&rig, of), (true, false));
+    choose_own(&rig, of);
+    assert_eq!((on_the_wall(&rig), chosen(&rig)), (own, vec![]));
+}
+
+/// It is as small as the files' own, which only what shows by itself gives way to.
+#[test]
+fn small_pick_stays_over_small_art() {
+    let (mut rig, covers, of, own) = with_art(299);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    let art = on_the_wall(&rig);
+    assert_ne!(art, own);
+    song(&mut rig, "Low Tide/1.aiff", 3, "Low Tide");
+    rig.scan();
+    covers
+        .reconcile_displayed_artwork(&rig.library, &rig.server)
+        .unwrap();
+    assert_eq!(chosen(&rig), ["front"]);
+    let shown = "SELECT i.public_uuid FROM artwork_display d JOIN image i ON i.id = d.image_id";
+    let shown = rig
+        .library
+        .read(|db| Ok(db.query_row(shown, [], |row| row.get(0))?));
+    assert_eq!(Some(Id::from_bytes(shown.unwrap())), art);
+}

@@ -198,12 +198,12 @@
 # becomes of it with that, and the size that an offer keeps in the catalogue (149), the
 # keys that a suggestion has in the engine (11), and the setting, what was tried of each
 # picture and what shows meanwhile in the server (46).
-# Looking for a better cover where the files have only a small one adds 140: the SQL for what
+# Looking for a better cover where the files have only a small one adds 183: the SQL for what
 # a release shows, once for every crate that reads it (41), what is wanted, and a listener's
-# choice to keep the small one, in the catalogue (60), which own cover is small and gives way
-# to what in the domain (23), and what those take in the engine (3), the server (4), the
-# history (7) and playback (5). The desktop's chooser is 3 shorter.
-max_shipped_loc = 252833
+# choice to keep the small one, in the catalogue (96), which own cover is small and gives way
+# to what in the domain (25), and what those take in the engine (4), the server (4), the
+# history (7), playback (5) and the desktop's chooser (1).
+max_shipped_loc = 252876
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -320,8 +320,9 @@ shipped = true
 # Reading covers again once others were downloaded adds 69.
 # Choosing a cover, undoing the choice and crediting its source add 1,064.
 # Artist headers, picture credits and choices add 250.
-# The chooser goes by the decision that is in force, which takes away 3.
-max_loc = 61802
+# The chooser goes by the decision that is in force, and marks the files' own cover by
+# whether that shows, which adds 1.
+max_loc = 61806
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -446,8 +447,8 @@ shipped = true
 # A policy for each kind of picture, and the larger of two first, add 90.
 # Which roles are a company's, who may have a portrait, and their policy add 89.
 # The search for a cover that is neither small nor far from square adds 131.
-# Which cover of the files is small, and that it gives way to no other small one, add 23.
-max_loc = 14211
+# Which cover of the files is small, and that it gives way to no other small one, add 25.
+max_loc = 14213
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -473,9 +474,9 @@ shipped = true
 # rechecking earlier picture metadata add 280 lines.
 # Covers by suggested matches, which follow each decision in its transaction and the
 # setting at start, and the size that an offer keeps, add 149.
-# Wanting a cover where the files have only a small one, choosing to keep that, and taking
-# away a small one that was fetched before it, add 60.
-max_loc = 19548
+# Wanting a cover where the files have only a small one, choosing to keep that, and having
+# no small or misshapen one show in its place, add 96.
+max_loc = 19584
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -489,8 +490,8 @@ shipped = true
 # What an artist is asked about by, and the stored form of their links, add 125.
 # Who a credit is, and the portraits that fit on the page, add 76.
 # The keys that a suggested match has, and the size of each offer for the policy, add 11.
-# The tile of a small cover of the files adds 3.
-max_loc = 12925
+# The tile of a small cover of the files adds 4.
+max_loc = 12926
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

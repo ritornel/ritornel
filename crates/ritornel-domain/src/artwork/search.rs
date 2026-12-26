@@ -22,10 +22,14 @@ fn is_narrower((width, height): Size, hundredths: u64) -> bool {
     u64::from(shorter) * 100 < u64::from(longer) * hundredths
 }
 
-/// Whether a picture of this size may show without anybody picking it. An unfolded
-/// sleeve and the card of a cassette may not. The front of a digipak may, at 0.84 to 0.89.
-pub(super) fn may_show(role: ArtworkRole, size: Option<Size>) -> bool {
-    role != ArtworkRole::Cover || !size.is_some_and(|size| is_narrower(size, 72))
+/// Whether a picture of this size may show without anybody picking it, for a subject that
+/// has this of its own. The cover of an album may not where it is far from square, as an
+/// unfolded sleeve and the card of a cassette are, or where it is as small as the album's
+/// own. The front of a digipak may, at 0.84 to 0.89.
+pub fn may_show(role: ArtworkRole, size: Option<Size>, own: OwnArt) -> bool {
+    let is_misshapen = size.is_some_and(|size| is_narrower(size, 72));
+    let is_as_small = own == OwnArt::Small && OwnArt::of_cover(size) == OwnArt::Small;
+    role != ArtworkRole::Cover || !(is_misshapen || is_as_small)
 }
 
 /// A picture that may show, once it is stored.
@@ -126,7 +130,8 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
             }
             Picture::Dropped => return Ok(None),
         }
-        Ok(may_show(self.role, is.size).then_some(Found { at, is }))
+        // Whether the album's own gives way to it is said at the end.
+        Ok(may_show(self.role, is.size, OwnArt::None).then_some(Found { at, is }))
     }
 
     /// Goes through what the source has by one key.

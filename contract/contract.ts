@@ -1652,7 +1652,8 @@ export type ArtworkTile = {
    */
   cassetteOnly: boolean,
   /**
-   * Whether it is what shows without a choice.
+   * Whether it is what shows without a choice. A small cover of the files never is, though
+   * it shows until a better one is found: picking it is a choice.
    */
   isAutomatic: boolean,
   /**

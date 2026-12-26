@@ -3,15 +3,14 @@
 
 /// SQL: whether the art that a release's own files have is small, for the `release` of this
 /// alias. It is when its longer side has fewer than 300 pixels, as `OwnArt::of_cover` in
-/// `ritornel-domain` has it. Not true, and maybe NULL, where there is none or its size is
-/// not known.
+/// `ritornel-domain` has it. Never NULL: it is 0 where there is none or its size is not known.
 #[macro_export]
 macro_rules! small_own_cover {
     ($release:literal) => {
         concat!(
-            "(SELECT max(own.width, own.height) < 300 FROM image own WHERE own.id = ",
+            "EXISTS (SELECT 1 FROM image own WHERE own.id = ",
             $release,
-            ".display_image_id)"
+            ".display_image_id AND max(own.width, own.height) < 300)"
         )
     };
 }
@@ -24,11 +23,11 @@ macro_rules! fetched_cover_first {
         concat!(
             "(",
             $display,
-            ".override_own = 1 OR ",
+            ".override_own = 1 OR (",
             $display,
             ".image_id IS NOT NULL AND ",
             $crate::small_own_cover!($release),
-            ")"
+            "))"
         )
     };
 }

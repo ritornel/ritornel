@@ -110,7 +110,8 @@ pub struct ArtworkTile {
     pub height: Option<u32>,
     /// Whether it was found by a release that is all cassettes.
     pub cassette_only: bool,
-    /// Whether it is what shows without a choice.
+    /// Whether it is what shows without a choice. A small cover of the files never is, though
+    /// it shows until a better one is found: picking it is a choice.
     pub is_automatic: bool,
     /// Whether the listener picked it.
     pub is_chosen: bool,

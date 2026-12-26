@@ -7,7 +7,8 @@ use ritornel_contract::hex;
 
 use crate::artwork::{
     Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, At, LookedFor,
-    OfferId, Offered as OfferedPicture, PickedPicture, Picture, Shows, StoredOffer, StoredPicture,
+    OfferId, Offered as OfferedPicture, OwnArt, PickedPicture, Picture, Shows, StoredOffer,
+    StoredPicture,
 };
 
 /// The ID of the tile that is the subject's own picture.
@@ -30,7 +31,8 @@ pub struct Tile {
     pub sources: Vec<TileSource>,
     /// Whether it was found by a release that is all cassettes.
     pub cassette_only: bool,
-    /// Whether it is what shows without a choice.
+    /// Whether it is what shows without a choice. A small cover of the files never is, though
+    /// it shows until a better one is found: picking it is a choice.
     pub is_automatic: bool,
     /// Whether the listener picked it.
     pub is_chosen: bool,
@@ -165,7 +167,7 @@ pub fn tiles(
             pick: None,
             sources: Vec::new(),
             cassette_only: false,
-            is_automatic: automatic.is_none(),
+            is_automatic: choices.record.of.own_art == OwnArt::Usable,
             is_chosen: choices
                 .chosen
                 .as_ref()
@@ -265,7 +267,7 @@ mod tests {
     use crate::Id;
     use crate::artwork::{
         AlbumCoverInput, ArtworkOf, ArtworkRecord, ArtworkRole, ChosenPicture, KeyKind, KnownBy,
-        MatchedAlbum, OwnArt, StoredAnswer, SubjectState,
+        MatchedAlbum, StoredAnswer, SubjectState,
     };
 
     /// What names an offer: who has it, by which key, and its own name for it.
