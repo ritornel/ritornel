@@ -1077,6 +1077,7 @@ async fn release_credits_wake_both_artist_lookups() {
     release["artist-credit"][0]["artist"]["id"] = json!(ARTIST);
     crate::crediting::tests::store_release(&rig.core, release).await;
     assert!(wakes.has_changed().unwrap());
+    rig.core.crediting().wake();
     rig.settled().await;
     assert!(is_near(rig.middle().await, RED));
     assert_eq!(rig.sizes("artist_header"), ["1200 x 400"]);
