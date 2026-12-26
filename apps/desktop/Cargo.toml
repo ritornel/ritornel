@@ -35,7 +35,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", default-fe
 
 # The connection runs on Tokio, as ritornel-client's does; covers come over
 # HTTP from the server on the same runtime.
-tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 hyper = { version = "=1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
 http-body-util = "=0.1.5"
