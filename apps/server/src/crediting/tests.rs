@@ -19,7 +19,7 @@ use crate::dispatch::corrections::services_over;
 use crate::dispatch::corrections::tests::scanned_with;
 use crate::dispatch::{CoreServices, LookupRun};
 use crate::identifying::tests::{
-    fitting_release, policy, release_id, reopened, until, write_tagged,
+    fitting_release, policy, release_id, reopened, rescan, until, write_tagged,
 };
 use crate::jobs::Worker;
 use crate::session::Session;

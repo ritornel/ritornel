@@ -96,14 +96,11 @@ async fn copies_that_conflict_attach_nothing() {
     other[1].0 = "Quarry Road";
     let evidence = only(&with_copy(&other, 10));
     assert_eq!(evidence.album.files.len(), 6);
-    for fake in [one(), close(&[pressing("1", "g", 1987, &[&FIRST])])] {
-        let found = found(&evidence, &fake).await;
-        assert_eq!(
-            found.decision,
-            Decision::Nothing(Misfit::TrackCount),
-            "{found:?}"
-        );
-    }
+    let by_id = near(found(&evidence, &one()).await);
+    assert_eq!(by_id, ("disc_id", Misfit::TrackCount));
+    let close = close(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let by_contents = found(&evidence, &close).await;
+    assert_eq!(by_contents, nothing(Some("toc"), Misfit::TrackCount));
 }
 
 #[test]
@@ -269,7 +266,7 @@ async fn copies_that_were_counted_twice_are_looked_up_again() {
     twice.album.files = files.flat_map(|of| [of.clone(), of.clone()]).collect();
     assert_eq!(twice.album.files.len(), 6);
     let before = decided(&twice, &one()).await;
-    assert_eq!(before.outcome, DecisionOutcome::Nothing);
+    assert_eq!(before.reason.as_deref(), Some("track_count"));
     store(&rig, before);
     assert_eq!(fate(&rig, ""), WITHDRAWN);
 }

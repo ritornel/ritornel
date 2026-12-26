@@ -628,6 +628,14 @@ fn found(candidates: &[Candidate]) -> Result<String, Unmatched> {
     Ok(format!("{}:{}", id.scheme, id.value))
 }
 
+/// Why none fits, and the release that came nearest, by its ID.
+fn near<T: std::fmt::Debug>(found: Result<T, Unmatched>) -> (Misfit, Option<String>) {
+    let Err(Unmatched::Misfit(misfit, nearest)) = found else {
+        panic!("{found:?}");
+    };
+    (misfit, nearest.map(|of| of.id().unwrap().value.clone()))
+}
+
 /// The releases of a tie, by their IDs.
 fn tied<T: std::fmt::Debug>(found: Result<T, Unmatched>) -> Vec<String> {
     let Err(Unmatched::Tie(tied)) = found else {
@@ -681,7 +689,7 @@ fn only_one_release_of_a_scheme_may_fit() {
     let mut other_length = named("tin", "3", 4);
     other_length.tracks[0].length_ms = length(9);
     let none = [named("tin", "2", 5), other_length, named("tin", "4", 6)];
-    assert_eq!(found(&none), Err(Misfit::Lengths.into()));
+    assert_eq!(near(found(&none)), (Misfit::Lengths, Some("3".to_owned())));
     let one = [named("tin", "2", 5), named("tin", "1", 4)];
     assert_eq!(found(&one), Ok("tin:1".to_owned()));
     let two = [named("tin", "1", 4), named("tin", "2", 4)];
@@ -689,6 +697,30 @@ fn only_one_release_of_a_scheme_may_fit() {
     // Two identifiers of one release, which the service has merged.
     let merged = [named("tin", "1", 4), named("tin", "1", 4)];
     assert_eq!(found(&merged), Ok("tin:1".to_owned()));
+}
+
+/// Releases that come as near stand for their album by the first of them, and
+/// for none when they are of two. One without an album is one of its own.
+#[test]
+fn nearest_release_is_of_one_album() {
+    let of = |scheme: &str, value: &str, album: &str, count: usize| Candidate {
+        album: (!album.is_empty()).then(|| identifier("tin-album", album)),
+        ..named(scheme, value, count)
+    };
+    let near = |all: &[Candidate]| near(found(all)).1;
+    let mut nearer = of("fern", "9", "b", 4);
+    nearer.title = "Copper Hours".to_owned();
+    let (first, second) = (of("tin", "2", "a", 5), of("tin", "1", "a", 6));
+    let pressings = [first.clone(), second, of("fern", "8", "a", 5)];
+    assert_eq!(near(&pressings), Some("2".to_owned()));
+    assert_eq!(near(&[first.clone(), of("fern", "8", "b", 5)]), None);
+    assert_eq!(near(&[first.clone(), of("tin", "3", "", 5)]), None);
+    assert_eq!(near(&[of("tin", "3", "", 5), of("tin", "4", "", 5)]), None);
+    // Only those that came nearest count.
+    assert_eq!(
+        near(&[first, of("tin", "3", "c", 5), nearer]),
+        Some("9".to_owned())
+    );
 }
 
 #[test]
@@ -816,7 +848,8 @@ fn release_that_does_not_fit_is_none_of_a_discs() {
     assert_eq!(by_disc(&[longer.clone(), one.clone()]), says("a", "5"));
     // One release named twice is one.
     assert_eq!(by_disc(&[one.clone(), one]), says("a", "5"));
-    assert_eq!(by_disc(&[longer]), Err(Misfit::TrackCount.into()));
+    let nearest = (Misfit::TrackCount, Some("4".to_owned()));
+    assert_eq!(near(by_disc(&[longer])), nearest);
 }
 
 #[test]
@@ -848,10 +881,32 @@ fn two_albums_on_a_disc_are_a_tie() {
 fn names_that_disagree_do_not_fit_by_disc() {
     let mut other = on_disc(("1", "a", None));
     other.0.release.title = "Copper Hours".to_owned();
-    assert_eq!(by_disc(&[other]), Err(Misfit::Album.into()));
+    assert_eq!(near(by_disc(&[other])).0, Misfit::Album);
     let mut other = on_disc(("1", "a", None));
     other.0.release.artists = texts(&["Fern Depot"]);
-    assert_eq!(by_disc(&[other]), Err(Misfit::Artist.into()));
+    assert_eq!(near(by_disc(&[other])).0, Misfit::Artist);
+}
+
+#[test]
+fn nearest_release_of_a_disc_is_its_albums_earliest() {
+    let mut all = [
+        ("1", "a", None),
+        ("3", "a", Some(1991)),
+        ("2", "a", Some(1987)),
+    ]
+    .map(on_disc);
+    all.iter_mut()
+        .for_each(|(of, _)| of.release.title = "Copper Hours".to_owned());
+    assert_eq!(near(by_disc(&all)), (Misfit::Album, Some("2".to_owned())));
+    // One of another album that came less near does not count, and one that
+    // came as near leaves none.
+    let mut other = on_disc(("4", "b", Some(1950)));
+    other.0.release.tracks[0].length_ms = length(9);
+    let with = |other: &Named| near(by_disc(&[&all[..], std::slice::from_ref(other)].concat()));
+    assert_eq!(with(&other), (Misfit::Album, Some("2".to_owned())));
+    other = on_disc(("4", "b", Some(1950)));
+    other.0.release.title = "Copper Hours".to_owned();
+    assert_eq!(with(&other), (Misfit::Album, None));
 }
 
 #[test]
@@ -905,10 +960,8 @@ fn unknown_disc_leaves_no_release() {
     assert_eq!(by_discs(&[]), Err(Misfit::NoCandidate.into()));
     assert_eq!(by_disc(&[]), Err(Misfit::NoCandidate.into()));
     let after: (&[usize], &[Named]) = (&[], &[]);
-    assert_eq!(
-        by_discs(&[(&[0, 1, 2, 3], &one), after]),
-        Err(Misfit::Discs.into())
-    );
+    let found = by_discs(&[(&[0, 1, 2, 3], &one), after]);
+    assert_eq!(near(found), (Misfit::Discs, Some("1".to_owned())));
 }
 
 #[test]
@@ -922,7 +975,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
     for (discs, expected) in [
         (
             vec![(first, on(&[2, 2], &[0])), (second, on(&[2, 2], &[1]))],
-            says("a", "1"),
+            Ok(()),
         ),
         // A medium without music may stand between them.
         (
@@ -930,7 +983,7 @@ fn disc_is_the_medium_its_tracks_are_on() {
                 (first, on(&[2, 0, 2], &[0])),
                 (second, on(&[2, 0, 2], &[2])),
             ],
-            says("a", "1"),
+            Ok(()),
         ),
         // Two media are alike, and each disc is one of them.
         (
@@ -938,30 +991,34 @@ fn disc_is_the_medium_its_tracks_are_on() {
                 (first, on(&[2, 2], &[0, 1])),
                 (second, on(&[2, 2], &[0, 1])),
             ],
-            says("a", "1"),
+            Ok(()),
         ),
         // Both are the first medium, or each is the other's.
         (
             vec![(first, on(&[2, 2], &[0])), (second, on(&[2, 2], &[0]))],
-            Err(Misfit::Discs.into()),
+            Err(Misfit::Discs),
         ),
         (
             vec![(first, on(&[2, 2], &[1])), (second, on(&[2, 2], &[0]))],
-            Err(Misfit::Discs.into()),
+            Err(Misfit::Discs),
         ),
         // The media divide the tracks in another way.
         (
             vec![(first, on(&[3, 1], &[0])), (second, on(&[3, 1], &[1]))],
-            Err(Misfit::Discs.into()),
+            Err(Misfit::Discs),
         ),
         // No medium is the disc, or one that is not there.
-        (vec![(first, on(&[2, 2], &[]))], Err(Misfit::Discs.into())),
-        (vec![(first, on(&[2, 2], &[2]))], Err(Misfit::Discs.into())),
+        (vec![(first, on(&[2, 2], &[]))], Err(Misfit::Discs)),
+        (vec![(first, on(&[2, 2], &[2]))], Err(Misfit::Discs)),
         // The second disc is not known, so the release may be another set's.
-        (vec![(first, on(&[2, 2], &[0]))], says("a", "1")),
+        (vec![(first, on(&[2, 2], &[0]))], Ok(())),
     ] {
         let discs: Vec<_> = discs.iter().map(|(files, on)| (*files, &on[..])).collect();
-        assert_eq!(by_discs(&discs), expected, "{discs:?}");
+        let found = by_discs(&discs);
+        match expected {
+            Ok(()) => assert_eq!(found, says("a", "1"), "{discs:?}"),
+            Err(misfit) => assert_eq!(near(found).0, misfit, "{discs:?}"),
+        }
     }
 }
 
@@ -1085,7 +1142,7 @@ fn every_step_has_the_same_limits() {
                 search.found().map(drop)
             }
         };
-        assert_eq!(found, Err(Misfit::Album.into()), "{}", step.name());
+        assert_eq!(near(found), (Misfit::Album, Some("1".to_owned())));
         steps += 1;
     }
     assert_eq!(steps, 3);

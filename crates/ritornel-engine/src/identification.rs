@@ -37,6 +37,14 @@ pub struct Services<'a> {
     pub discs: &'a dyn DiscSource,
 }
 
+/// Ends the reader version of every decision since the nearest release that
+/// does not fit is suggested. A search from before that is made again if it
+/// found nothing, and stands if it found something.
+pub(crate) const NEAREST_KEPT: &str = ", nearest kept";
+
+/// Why a match that fits is only suggested: another may fit as well.
+const INCOMPLETE: &str = "incomplete_answer";
+
 impl Services<'_> {
     /// The versions of how each reads its service's replies, as one text.
     pub fn reader_version(&self) -> String {
@@ -46,7 +54,8 @@ impl Services<'_> {
         });
         let discs = self.discs.description().key;
         let discs = format!("{discs} discs {}", self.discs.reader_version());
-        releases.chain([discs]).collect::<Vec<_>>().join(", ")
+        let all = releases.chain([discs]).collect::<Vec<_>>().join(", ");
+        all + NEAREST_KEPT
     }
 
     /// What a decision by `policy` is made with, when these are asked.
@@ -62,8 +71,8 @@ impl Services<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identified {
     /// The step that decided it, as the policy names it: of those that found
-    /// nothing, the last that came nearest. There is none when no step had
-    /// anything to look up.
+    /// none that fits, the last that came nearest. There is none when no step
+    /// had anything to look up.
     pub step: Option<&'static str>,
     /// What the step decided.
     pub decision: Decision,
@@ -89,6 +98,9 @@ pub enum Decision {
     /// These releases fit it and cannot be told apart, so nothing is attached
     /// and no later step was tried.
     Tie(Vec<Summary>),
+    /// No release fits, and this one came nearest, but for this. It is left to
+    /// the listener.
+    Near(Candidate, Misfit),
     /// No release fits, and why the nearest did not.
     Nothing(Misfit),
 }
@@ -113,10 +125,13 @@ impl Identified {
     ) -> Result<StoredDecision, crate::Error> {
         let mut tied = Vec::new();
         let (outcome, found, reason) = match self.decision {
-            Decision::Attach(found) => (DecisionOutcome::Attached, Some(found), None),
-            Decision::Ask(found) => {
-                let reason = (!found.complete).then_some("incomplete_answer");
-                (DecisionOutcome::Suggested, Some(found), reason)
+            Decision::Attach(of) => (DecisionOutcome::Attached, Some(of.found), None),
+            Decision::Ask(of) => {
+                let reason = (!of.complete).then_some(INCOMPLETE);
+                (DecisionOutcome::Suggested, Some(of.found), reason)
+            }
+            Decision::Near(found, misfit) => {
+                (DecisionOutcome::Suggested, Some(found), Some(misfit.name()))
             }
             Decision::Tie(releases) => {
                 tied = releases;
@@ -128,7 +143,7 @@ impl Identified {
             outcome,
             step: self.step.map(str::to_owned),
             reason: reason.map(str::to_owned),
-            matched: found.map(|of| of.found),
+            matched: found,
             tied,
             evidence: evidence.hashes()?,
             versions,
@@ -157,8 +172,8 @@ pub struct Checked {
 /// attached for no longer than the evidence and the policy are those of its
 /// search, unless another search could find no other: that is one of files that
 /// [name](is_named) it. After that it is a suggestion, if the policy might
-/// still find it. A tie is withdrawn then: nothing is kept that it could be
-/// compared by.
+/// still find it. A decision that [says nothing](lapses) of other files is
+/// withdrawn then.
 pub fn check(
     mut read: Identifiable,
     policy: &Policy,
@@ -175,12 +190,12 @@ pub fn check(
     for (release, evidence) in read.releases {
         if let Some(decision) = read.decisions.remove(&release) {
             let now = evidence.hashes()?;
-            let is_read = reader.is_none_or(|reader| reader == decision.versions.reader);
+            let is_read = reader.is_none_or(|reader| is_read_by(&decision, reader));
             if decision.evidence == now && decision.versions.policy == in_force {
                 if is_read {
                     continue;
                 }
-            } else if decision.outcome == DecisionOutcome::Tie
+            } else if lapses(&decision)
                 || decision.evidence.identifying != now.identifying
                 || decision.matched.is_none() && decision.evidence.describing != now.describing
                 || !might_find(policy, &decision, Some(&evidence))
@@ -199,14 +214,29 @@ pub fn check(
     // Those of releases that miss a file, which there is nothing to look up by.
     for (release, decision) in read.decisions {
         let is_changed = decision.versions.policy != in_force;
-        let is_tie = decision.outcome == DecisionOutcome::Tie;
-        if is_changed && is_tie || !might_find(policy, &decision, None) {
+        if is_changed && lapses(&decision) || !might_find(policy, &decision, None) {
             checked.withdrawn.push(release);
         } else if is_changed && is_attached(&decision) {
             checked.demoted.push(release);
         }
     }
     Ok(checked)
+}
+
+/// Whether another search by this reader is of no use. What was found before the
+/// [nearest was kept](NEAREST_KEPT) is not searched for again.
+fn is_read_by(decision: &StoredDecision, reader: &str) -> bool {
+    let read_by = &decision.versions.reader;
+    let found_something = decision.outcome != DecisionOutcome::Nothing;
+    reader == read_by || found_something && reader.strip_suffix(NEAREST_KEPT) == Some(read_by)
+}
+
+/// Whether a decision is of its evidence and its policy alone. Of a tie nothing
+/// is kept that its releases could be compared by, and a release that did not
+/// fit is suggested for a reason that may be another now.
+fn lapses(decision: &StoredDecision) -> bool {
+    let is_misfit = |of: &str| decision.matched.is_some() && of != INCOMPLETE;
+    decision.outcome == DecisionOutcome::Tie || decision.reason.as_deref().is_some_and(is_misfit)
 }
 
 /// Whether the policy might still find what was decided: the step that did is
@@ -246,7 +276,8 @@ fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> boo
 /// suggest it changes what the answer is called, and nothing of the search. A
 /// step that has nothing to look up is passed over. A service that fails is an
 /// error, and never an answer: a later step might otherwise find what an
-/// earlier one would have ruled out.
+/// earlier one would have ruled out. A release that does not fit ends nothing,
+/// and gives way to any that does.
 ///
 /// `unanswered` counts the lookups in a row, over any number of calls, that
 /// the service gave no usable answer to. What was said of any release goes into
@@ -288,13 +319,19 @@ pub async fn identify(
             }
             Some(Ok(found)) => Decision::Ask(found),
             Some(Err(Unmatched::Tie(tied))) => Decision::Tie(tied),
-            Some(Err(Unmatched::Misfit(misfit))) => Decision::Nothing(misfit),
+            Some(Err(Unmatched::Misfit(misfit, near))) => match near {
+                // Many albums have a disc of about the same lengths, so one
+                // that does not fit is most often another.
+                Some(near) if !matches!(step, Step::Toc { .. }) => Decision::Near(*near, misfit),
+                _ => Decision::Nothing(misfit),
+            },
         };
         let (ends, nearer) = match (&nearest.decision, &decision) {
             (_, Decision::Attach(_) | Decision::Tie(_)) => (true, true),
             (_, Decision::Ask(found)) if found.complete => (true, true),
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => (false, misfit >= had),
-            (Decision::Nothing(_), Decision::Ask(_)) => (false, true),
+            (Decision::Nothing(had), Decision::Nothing(misfit))
+            | (Decision::Near(_, had), Decision::Near(_, misfit)) => (false, misfit >= had),
+            (Decision::Nothing(_), _) | (Decision::Near(..), Decision::Ask(_)) => (false, true),
             _ => (false, false),
         };
         if nearer {
@@ -345,7 +382,7 @@ impl<'a> Refusals<'a> {
     /// refused says more than why none of those fits, but not than a tie.
     fn answer(&self, found: Result<Match, Unmatched>) -> Tried {
         Some(found.map_err(|why| match why {
-            Unmatched::Misfit(_) if self.met.get() => Misfit::Refused.into(),
+            Unmatched::Misfit(..) if self.met.get() => Misfit::Refused.into(),
             why => why,
         }))
     }
@@ -458,8 +495,8 @@ async fn by_disc_id(
         search.add(&disc.files, releases).map_err(contradicts)?;
         found = search.found();
         // Another disc may yet be known, and may yet settle a tie.
-        if let Err(Unmatched::Misfit(misfit)) = found
-            && misfit != Misfit::NoCandidate
+        if let Err(Unmatched::Misfit(misfit, _)) = &found
+            && *misfit != Misfit::NoCandidate
         {
             break;
         }

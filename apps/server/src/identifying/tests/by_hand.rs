@@ -152,6 +152,34 @@ async fn refused_album_is_not_attached_until_that_is_undone() {
     rig.stop().await;
 }
 
+/// A release that the files name and that does not fit is not suggested again
+/// once it was refused, whatever looks at it next.
+#[tokio::test]
+async fn refused_misfit_does_not_return() {
+    let id = release_id(1);
+    let mut rig = Rig::with("", |music| write_tagged(music, "Album 1", &id));
+    rig.fake.release(&id, &described(&id, "Copper Hours", 3));
+    rig.start();
+    rig.ended(1).await;
+    let listed = rig.listed();
+    assert_eq!(
+        (&listed["outcome"], &listed["reason"]),
+        (&json!("suggested"), &json!("album"))
+    );
+    rig.refuse(1, &id).await.unwrap();
+    rig.ended(2).await;
+    rig.rescan().await;
+    rig.restart(true).await;
+    rig.look_again().await;
+    let listed = rig.listed();
+    assert_eq!(
+        (&listed["outcome"], &listed["reason"]),
+        (&json!("nothing"), &json!("refused"))
+    );
+    assert!(listed.get("matched").is_none());
+    rig.stop().await;
+}
+
 /// Another release takes the place of an attached match, and no scan, job or
 /// restart takes it away.
 #[tokio::test]

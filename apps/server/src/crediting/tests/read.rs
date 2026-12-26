@@ -98,14 +98,8 @@ fn credited(rig: &Rig, n: u32) {
 
 /// The same with these links to Discogs.
 fn credited_with(rig: &Rig, n: u32, links: &[String]) {
-    let mut release = described(n, links);
-    release["media"][0]["tracks"][0]["recording"]["relations"] = json!([{
-        "type": "instrument", "target-type": "artist", "direction": "backward",
-        "attributes": ["guitar"], "attribute-credits": {}, "attribute-values": {},
-        "target-credit": "",
-        "artist": {"id": release_id(31), "name": "Ada Quill", "sort-name": "Ada Quill"},
-    }]);
-    rig.musicbrainz.release(&release_id(n), &release);
+    rig.musicbrainz
+        .release(&release_id(n), &played(described(n, links)));
     for nth in 1..=3 {
         let id = edition(n.into(), nth);
         let mut printed: Value = serde_json::from_str(&printed(n, id, 3)).unwrap();
@@ -113,6 +107,17 @@ fn credited_with(rig: &Rig, n: u32, links: &[String]) {
             json!([{"id": 62, "name": "Tom Reed", "anv": "", "role": "Drums", "tracks": ""}]);
         rig.discogs.release(id, &printed.to_string());
     }
+}
+
+/// This release of MusicBrainz, whose first track Ada Quill plays on.
+fn played(mut release: Value) -> Value {
+    release["media"][0]["tracks"][0]["recording"]["relations"] = json!([{
+        "type": "instrument", "target-type": "artist", "direction": "backward",
+        "attributes": ["guitar"], "attribute-credits": {}, "attribute-values": {},
+        "target-credit": "",
+        "artist": {"id": release_id(31), "name": "Ada Quill", "sort-name": "Ada Quill"},
+    }]);
+    release
 }
 
 /// The page is MusicBrainz's until all editions are in, and then does not
@@ -807,6 +812,67 @@ async fn album_has_no_credits_without_a_match() {
     let accepted = credits(&rig, &release);
     assert_eq!(accepted["identification"]["outcome"], "chosen");
     assert_eq!(names(&accepted), ["Ada Quill"]);
+}
+
+/// A release that the files name and that has another title is suggested. Once
+/// a listener accepts it, it is the album as any other that is chosen, though
+/// it fits as little as before.
+#[tokio::test]
+async fn accepted_misfit_has_credits_and_stays() {
+    let mut rig = Rig::new(1, With::NoToken);
+    let mut other = played(described(1, &[]));
+    other["title"] = json!("Copper Hours");
+    other["release-group"]["title"] = json!("Copper Hours");
+    rig.musicbrainz.release(&release_id(1), &other);
+    rig.start();
+    let release = only_release(&rig);
+    let row = |rig: &Rig| credits(rig, &release)["identification"].clone();
+    let is_suggested = |rig: &Rig| row(rig)["outcome"] == "suggested";
+    until("suggested", || is_suggested(&rig)).await;
+    assert_eq!(row(&rig)["reason"], "album");
+    assert_eq!(credits(&rig, &release)["sections"], json!([]));
+    // What was said as it was found would do, and is to be fetched here.
+    rig.crash(With::NoToken).await;
+    rig.tamper("DELETE FROM credit_document");
+    rig.start();
+    let shown = row(&rig);
+    let choice = json!({
+        "commandId": CommandId::from(Id::from_bytes([0x9c; 16])), "releaseId": release,
+        "seen": shown["seen"], "mode": "accept", "named": shown["matched"]["edition"],
+    });
+    let request = Request {
+        id: RequestId::Number(1),
+        method: "identification.choose".to_owned(),
+        params: Some(choice),
+    };
+    let (core, session) = (Arc::clone(&rig.core), Arc::clone(&rig.session));
+    let answer = Core::dispatch_request_async(core, session, request).await;
+    assert!(matches!(answer, Frame::Response(response) if response.outcome.is_ok()));
+    let is_credited = |rig: &Rig| names(&credits(rig, &release)) == ["Ada Quill"];
+    until("credited", || is_credited(&rig)).await;
+    assert_eq!(rig.asked(), [release_id(1), release_id(1)]);
+
+    // Neither a check with nobody to ask nor a scan takes it away.
+    let chosen = row(&rig)["choiceDecisionId"].clone();
+    for with in [With::NoLookups, With::NoToken] {
+        rig.restart(with).await;
+        rescan(&rig.core, |method, params| rig.call(method, params)).await;
+        rig.pass_time(Duration::from_secs(1)).await;
+        let now = row(&rig);
+        assert_eq!(
+            (&now["outcome"], &now["choiceDecisionId"]),
+            (&json!("chosen"), &chosen)
+        );
+        assert!(is_credited(&rig));
+    }
+    assert_eq!(rig.asked().len(), 2);
+    // Without the choice it is a misfit still.
+    let undo = json!({"commandId": CommandId::from(Id::from_bytes([0x9d; 16])),
+        "decisionId": chosen});
+    rig.call("identification.undo", undo);
+    until("suggested again", || is_suggested(&rig)).await;
+    assert_eq!(row(&rig)["reason"], "album");
+    rig.stop().await;
 }
 
 /// Somebody that MusicBrainz credits, by number.
