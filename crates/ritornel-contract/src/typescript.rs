@@ -768,7 +768,7 @@ fn the_maps_follow_the_method_table_and_the_topics() {
     assert!(text.contains("  \"jobs\": Extract<Event, { topic: \"jobs\" }>;\n"));
     assert!(text.contains(
         "export const TOPICS = [\"servers\", \"players\", \"jobs\", \"library\", \"playback\", \
-         \"progress\", \"queue\", \"devices\", \"lookups\"] as const;\n"
+         \"progress\", \"queue\", \"devices\", \"lookups\", \"discs\"] as const;\n"
     ));
     assert!(text.contains("export type ListParams = {"));
     let list_params = text.split("export type ListParams = {").nth(1).unwrap();

@@ -100,8 +100,8 @@ pub use device::{HardwareKind, Platform, PlayedVia};
 pub use disc::*;
 pub use error::{ErrorCode, ErrorData, ErrorReason, RpcError};
 pub use event::{
-    EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ServersEvent, Subscriptions,
-    Topic, TopicsParams,
+    DiscsEvent, EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ServersEvent,
+    Subscriptions, Topic, TopicsParams,
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
@@ -221,8 +221,8 @@ pub use server::{
 };
 pub use settings::{
     LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, OptionalSetting,
-    ServerSettings, ServerSettingsSet, SetBy, SetLibrarySettingsParams, SetServerSettingsParams,
-    Setting,
+    RippingSettings, ServerSettings, ServerSettingsSet, SetBy, SetLibrarySettingsParams,
+    SetRippingSettingsParams, SetServerSettingsParams, Setting,
 };
 pub use sync_device::*;
 pub use ticket::{SocketTicket, TICKET_PARAM};

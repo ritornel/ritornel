@@ -58,6 +58,8 @@ pub enum HubOnly {
     Transcodes,
     /// A folder to sync to.
     DeviceFolders,
+    /// The hub's CD drive profiles.
+    DiscProfiles,
     /// The Last.fm account.
     Lastfm,
 }
@@ -1077,36 +1079,55 @@ methods! {
     DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
     DeviceCommandParams => Receipt, on_satellite: Forward, capability: Devices;
 
-    /// `discs.list`: every CD drive of the hub's machine, with the disc in
-    /// it and how its rip stands. A drive is looked at when this is called,
-    /// at most every other second, so a page that shows drives calls it
-    /// again and again while it is seen.
+    /// `discs.list`: the hub's drives and one page of recoverable rips.
     DiscsList: "discs.list", Query, needs: [LibraryRead],
-    NoParams => DiscDrives, on_satellite: Forward, since: 23, capability: Discs;
+    DiscListParams => DiscDrives, on_satellite: Forward, since: 23, capability: Discs;
 
-    /// `discs.cover`: the front of the album in a drive.
+    /// `discs.get`: one drive or rip, with tracks and one page of editions.
+    DiscsGet: "discs.get", Query, needs: [LibraryRead],
+    DiscGetParams => DiscDriveDetail, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.cover`: the front cover of a disc, edition or rip.
     DiscsCover: "discs.cover", Query, needs: [LibraryRead],
     DiscCoverParams => DiscCover, on_satellite: Forward, since: 23, capability: Discs;
 
-    /// `discs.rip`: rips the disc in a drive into the folder kept for rips,
-    /// which becomes one of the library's the first time. Of a rip that is
-    /// held, it reads again only the tracks that are not certain.
+    /// `discs.log`: one page of a rip's log and its integrity check.
+    DiscsLog: "discs.log", Query, needs: [LibraryRead],
+    DiscLogParams => DiscLogPage, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.lookup`: looks up the disc or a particular release.
+    /// Read `discs.get` when the job finishes.
+    DiscsLookup: "discs.lookup", Command, needs: [LibraryWrite],
+    DiscLookupParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.rip`: starts a rip or retries uncertain tracks of a held rip.
     DiscsRip: "discs.rip", Command, needs: [LibraryWrite],
-    DiscRipParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+    DiscRipParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
 
-    /// `discs.stop`: ends a rip and keeps nothing of it, though a rip that was
-    /// held before is held again as it was. A rip that is held is dropped.
-    DiscsStop: "discs.stop", Command, needs: [LibraryWrite],
-    DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
-
-    /// `discs.keep`: adds a rip that is held to the library as it is.
+    /// `discs.keep`: publishes a held rip or retries a saved rip's import.
     DiscsKeep: "discs.keep", Command, needs: [LibraryWrite],
-    DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+    DiscKeepParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
 
-    /// `discs.eject`: opens a drive. It is refused as `conflict` with the
-    /// reason `busy` during a rip.
+    /// `discs.discard`: gives up a held rip.
+    DiscsDiscard: "discs.discard", Command, needs: [LibraryWrite],
+    DiscDiscardParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.eject`: ejects the disc shown in a drive.
     DiscsEject: "discs.eject", Command, needs: [LibraryWrite],
-    DiscCommandParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+    DiscEjectParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.calibrate`: checks the drive with the disc in it.
+    DiscsCalibrate: "discs.calibrate", Command, needs: [LibraryWrite],
+    DiscCalibrateParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.setProfile`: changes a drive's overrides on the hub.
+    DiscsSetProfile: "discs.setProfile", Command, needs: [ServerManage],
+    DiscSetProfileParams => DiscProfileSet, on_satellite: Refused(DiscProfiles),
+    since: 23, capability: Discs;
+
+    /// `discs.verify`: checks a saved rip or a release already in the library.
+    DiscsVerify: "discs.verify", Command, needs: [LibraryWrite],
+    DiscVerifyParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -1255,11 +1276,17 @@ mod tests {
                 "devices.eject",
                 "devices.forget",
                 "discs.list",
+                "discs.get",
                 "discs.cover",
+                "discs.log",
+                "discs.lookup",
                 "discs.rip",
-                "discs.stop",
                 "discs.keep",
+                "discs.discard",
                 "discs.eject",
+                "discs.calibrate",
+                "discs.setProfile",
+                "discs.verify",
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

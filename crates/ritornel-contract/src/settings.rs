@@ -5,8 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Awake;
-use crate::CommandId;
+use crate::{
+    Awake, CommandId, DiscFlacCompression, DiscGapMode, DiscOutputFormat, DiscRipMode, Patch,
+};
 
 open_enum! {
     /// What gave a setting its value.
@@ -140,16 +141,88 @@ impl LogLevel {
     }
 }
 
+/// The hub's defaults for new rips, with the source of each value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RippingSettings {
+    /// Folder for new rips. Its path may be hidden from the caller.
+    pub output_dir: OptionalSetting,
+    pub rip_mode: Setting<DiscRipMode>,
+    pub output_format: Setting<DiscOutputFormat>,
+    pub flac_compression: Setting<DiscFlacCompression>,
+    pub gap_mode: Setting<DiscGapMode>,
+    pub compute_replaygain: Setting<bool>,
+    pub deemphasize: Setting<bool>,
+    pub write_cue: Setting<bool>,
+    pub write_log: Setting<bool>,
+    pub strict_edges: Setting<bool>,
+    pub auto_lookup: Setting<bool>,
+    pub eject_after_rip: Setting<bool>,
+    pub naming_template: Setting<String>,
+}
+
+/// Changes to ripping defaults. Omit a field to keep its value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetRippingSettingsParams {
+    /// Send null to return to the default output folder.
+    #[serde(default, skip_serializing_if = "Patch::is_omit")]
+    #[cfg_attr(test, ts(optional))]
+    pub output_dir: Patch<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub rip_mode: Option<DiscRipMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub output_format: Option<DiscOutputFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub flac_compression: Option<DiscFlacCompression>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub gap_mode: Option<DiscGapMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub compute_replaygain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub deemphasize: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub write_cue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub write_log: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub strict_edges: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub auto_lookup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub eject_after_rip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub naming_template: Option<String>,
+}
+
 /// The result of `server.settings`: the settings of the server called,
 /// a satellite's own on a satellite.
 ///
-/// Only `awake` is changed by a call. The rest are given as the server
+/// A call can change `awake` and `ripping`. The rest are given as the server
 /// starts, by a flag, a `RITORNEL_*` variable or `config.toml`, and hold
 /// until it starts again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
+    /// Ripping defaults, when the server supports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub ripping: Option<RippingSettings>,
     /// Encoder capabilities, effective profiles and cache usage on this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -176,7 +249,7 @@ pub struct ServerSettings {
 
 /// The params of `server.setSettings`: the settings to change, each left
 /// out to keep it as it is. At least one is given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetServerSettingsParams {
@@ -190,6 +263,11 @@ pub struct SetServerSettingsParams {
     )]
     #[cfg_attr(test, ts(optional))]
     pub awake: Option<Awake>,
+    /// Changes to the hub's ripping defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 23)))]
+    pub ripping: Option<SetRippingSettingsParams>,
 }
 
 /// The result of `server.setSettings`: the receipt, and the settings as
@@ -283,5 +361,19 @@ mod tests {
             serde_json::to_value(params).unwrap(),
             serde_json::json!({ "commandId": "command_0190d5a41c2b70008000000000000001" })
         );
+    }
+
+    #[test]
+    fn ripping_defaults_can_clear_the_output_folder() {
+        let wire = serde_json::json!({
+            "commandId": CommandId::from_bytes([3; 16]),
+            "ripping": { "outputDir": null, "autoLookup": false }
+        });
+        let params: SetServerSettingsParams = serde_json::from_value(wire.clone()).unwrap();
+        let ripping = params.ripping.as_ref().unwrap();
+        assert_eq!(ripping.output_dir, Patch::Clear);
+        assert_eq!(ripping.auto_lookup, Some(false));
+        assert_eq!(ripping.rip_mode, None);
+        assert_eq!(serde_json::to_value(params).unwrap(), wire);
     }
 }
