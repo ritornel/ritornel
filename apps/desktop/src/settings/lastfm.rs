@@ -96,44 +96,49 @@ pub(super) fn render(
     if !status.configured {
         let reveal = model.data_dir.clone();
         return base.child(
-            group(true).child(heading("Last.fm is not set up")).child(boxed(vec![
-                row().child(
-                    grow()
-                        .child(sentence(
-                            "Ritornel needs a Last.fm API key and secret before it can use your account. Put them in a file named lastfm.env in the data folder, readable only by you, then quit Ritornel and open it again.",
-                            "lastfm.env",
-                        ))
-                        .child(
-                            div()
-                                .mt(px(8.))
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(6.))
-                                .bg(theme::fill())
-                                .font_family(MONO)
-                                .text_size(px(11.))
-                                // Use the monospaced face's own tighter line
-                                // height rather than the body's 1.4 ratio.
-                                .line_height(px(13.))
-                                .child("RITORNEL_LASTFM_API_KEY=…")
-                                .child("RITORNEL_LASTFM_API_SECRET=…"),
-                        ),
-                ),
-                row()
-                    .child(grow().child(sub(data_dir.clone().unwrap_or_else(|| {
-                        "The data folder could not be worked out.".to_owned()
-                    }))))
-                    .child(actions().child(push(
-                        "show-data",
-                        crate::platform::SHOW_FOLDER,
-                        reveal.is_some(),
-                        move |_, _, cx| {
-                            if let Some(dir) = &reveal {
-                                cx.reveal_path(dir);
-                            }
-                        },
-                    ))),
-            ])),
+            group(true)
+                .child(heading("Last.fm is not set up"))
+                .child(boxed(vec![
+                    row().child(
+                        grow()
+                            .child(sentence(
+                                "Ritornel needs a Last.fm API key and secret before it can use \
+                                your account. Put them in a file named lastfm.env in the \
+                                data folder, readable only by you, then quit Ritornel and \
+                                open it again.",
+                                "lastfm.env",
+                            ))
+                            .child(
+                                div()
+                                    .mt(px(8.))
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(theme::fill())
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    // Use the monospaced face's own tighter line
+                                    // height rather than the body's 1.4 ratio.
+                                    .line_height(px(13.))
+                                    .child("RITORNEL_LASTFM_API_KEY=…")
+                                    .child("RITORNEL_LASTFM_API_SECRET=…"),
+                            ),
+                    ),
+                    row()
+                        .child(grow().child(sub(data_dir.clone().unwrap_or_else(|| {
+                            "The data folder could not be worked out.".to_owned()
+                        }))))
+                        .child(actions().child(push(
+                            "show-data",
+                            crate::platform::SHOW_FOLDER,
+                            reveal.is_some(),
+                            move |_, _, cx| {
+                                if let Some(dir) = &reveal {
+                                    cx.reveal_path(dir);
+                                }
+                            },
+                        ))),
+                ])),
         );
     }
     let signed_in = status.account.is_some() && !status.sign_in_again;
@@ -222,16 +227,16 @@ pub(super) fn render(
     };
     let scrobbling = group(false)
         .child(heading("Scrobbling"))
-        .child(boxed(vec![
-            switch_row(
-                "scrobbling",
-                grow().child("Scrobble what you play").child(sub(scrobbling_said)),
-                on,
-                signed_in && !busy(Busy::Scrobbling),
-                active,
-                act(entity, move |model, _, cx| model.set_scrobbling(!on, cx)),
-            ),
-        ]))
+        .child(boxed(vec![switch_row(
+            "scrobbling",
+            grow()
+                .child("Scrobble what you play")
+                .child(sub(scrobbling_said)),
+            on,
+            signed_in && !busy(Busy::Scrobbling),
+            active,
+            act(entity, move |model, _, cx| model.set_scrobbling(!on, cx)),
+        )]))
         .children(model.problems.get(&Group::Scrobbling).cloned().map(problem))
         .children(status.waiting_for_import_since_at_ms.map(|since| {
             note(format!(
@@ -248,7 +253,8 @@ pub(super) fn render(
             ))
         }))
         .child(note(
-            "Sends each play to Last.fm from the moment you turn this on, and shows there what is playing now. Plays from before are never sent.",
+            "Sends each play to Last.fm from the moment you turn this on, and shows there \
+                what is playing now. Plays from before are never sent.",
         ));
 
     // ---- History
@@ -510,7 +516,8 @@ pub(super) fn render(
         .child(list)
         .children(model.problems.get(&Group::Zones).cloned().map(problem))
         .child(note(
-            "Each play Last.fm keeps is dated in the zone you were in then. Add one for every place you lived, from the day you moved; leave the date empty for the first.",
+            "Each play Last.fm keeps is dated in the zone you were in then. Add one for \
+                every place you lived, from the day you moved; leave the date empty for the first.",
         ));
 
     base.child(account)

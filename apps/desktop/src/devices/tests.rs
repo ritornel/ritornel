@@ -115,7 +115,8 @@ fn player(n: u8, name: &str) -> DeviceDetail {
             "musicRoot": "Music",
         },
         "capabilities": {
-            "plays": true, "scrobble": true, "id3v1": true, "embeddedCover": true, "removable": true, "eject": true, "coverSizes": [300, 500],
+            "plays": true, "scrobble": true, "id3v1": true, "embeddedCover": true,
+            "removable": true, "eject": true, "coverSizes": [300, 500],
         },
         "probe": { "readAtMs": NOW, "logging": "on", "notes": [] },
         "room": {
@@ -327,6 +328,7 @@ struct There {
     unmanaged: Vec<Value>,
     formats: Vec<DeviceFormatOffer>,
     calls: Vec<(String, Value)>,
+    cd: Option<ritornel_contract::DiscDriveDetail>,
     /// The descriptor `server.hello` answers with, when a test exercises
     /// contract-version negotiation.
     descriptor: Option<Descriptor>,
@@ -487,6 +489,18 @@ impl Fake {
         };
         Ok(match request.method.as_str() {
             "server.hello" => json!(there.descriptor.as_ref().ok_or_else(none)?),
+            "discs.list" => {
+                let detail = there.cd.as_ref().ok_or_else(none)?;
+                json!({
+                    "bootId": ritornel_contract::BootId::from(id(1)), "revision":1,
+                    "looking":false, "drives":detail.summary.as_slice(),
+                    "recoverableRips":detail.workspace.as_slice(),
+                })
+            }
+            "discs.get" => json!(there.cd.as_ref().ok_or_else(none)?),
+            "discs.rip" | "discs.keep" | "discs.lookup" => {
+                with(json!({"jobId":JobId::from(id(2))}))
+            }
             "devices.list" => {
                 let devices: Vec<&Device> = there.devices.iter().map(|one| &one.device).collect();
                 json!({ "devices": devices })
@@ -642,7 +656,7 @@ fn open<'a>(fake: Fake, mut net: Net, cx: &'a mut TestAppContext) -> Open<'a> {
     let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
     let (page, cx) = cx.add_window_view(|_, cx| {
         let home = cx.focus_handle();
-        DevicesPage::new(devices.clone(), home, cx)
+        DevicesPage::new(devices.clone(), test_drives(&devices, cx), home, cx)
     });
     cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(1400.)));
     link.update(cx, |link, cx| link.connect(net, events, cx));
@@ -682,7 +696,10 @@ impl Open<'_> {
             let reading = self
                 .devices
                 .read_with(self.cx, |devices, _| devices.waits());
-            if waits || (reading && !held) {
+            let discs = self
+                .page
+                .read_with(self.cx, |page, cx| page.drives.read(cx).reading());
+            if waits || ((reading || discs) && !held) {
                 quiet = 0;
             } else {
                 quiet += 1;
@@ -6591,7 +6608,14 @@ fn devices_tab_traversal_arrow_keys_activation_and_escape_work_without_mouse(
     let devices = cx.new(|cx| Devices::new(&link, notices, cx));
     let (host, cx) = cx.add_window_view(|window, cx| {
         let focus = cx.focus_handle();
-        let page = cx.new(|cx| DevicesPage::new(devices.clone(), focus.clone(), cx));
+        let page = cx.new(|cx| {
+            DevicesPage::new(
+                devices.clone(),
+                test_drives(&devices, cx),
+                focus.clone(),
+                cx,
+            )
+        });
         window.focus(&focus, cx);
         DevicesHost { focus, page }
     });
@@ -7467,7 +7491,14 @@ fn read_only_skip_retags_chip_is_inert_while_filters_stay_active(cx: &mut TestAp
         let devices = cx.new(|cx| Devices::new(&link, notices, cx));
         let (host, vcx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
-            let page = cx.new(|cx| DevicesPage::new(devices.clone(), focus.clone(), cx));
+            let page = cx.new(|cx| {
+                DevicesPage::new(
+                    devices.clone(),
+                    test_drives(&devices, cx),
+                    focus.clone(),
+                    cx,
+                )
+            });
             window.focus(&focus, cx);
             DevicesHost { focus, page }
         });
@@ -7563,4 +7594,352 @@ fn read_only_skip_retags_chip_is_inert_while_filters_stay_active(cx: &mut TestAp
         stops_with_skip,
         "writable Skip retags must occupy one tab stop"
     );
+}
+
+fn test_drives(devices: &Entity<Devices>, cx: &mut gpui::App) -> Entity<super::Drives> {
+    let model = devices.read(cx);
+    let (link, notices) = (model.link().clone(), model.notices().clone());
+    cx.new(|cx| super::Drives::new(&link, notices, cx))
+}
+
+pub(super) fn disc_track() -> ritornel_contract::DiscTrackDetail {
+    serde_json::from_value(json!({
+        "number":1, "isData":false, "durationMs":136000, "readDurationMs":136000,
+        "pregapDurationMs":0, "state":"consistent", "preEmphasis":false,
+        "preEmphasisSource":"none", "copyPermitted":true, "fourChannel":false, "hdcd":true,
+        "accurateRipTotal":6, "accurateRipV1":4, "accurateRipV2":2, "accurateRipShift":647,
+        "ctdb":1, "ctdbTotal":2, "testCopyInconclusive":false, "rereadSectors":2,
+        "votedSectors":1, "repairedSamples":0, "missingEdgeSamples":0, "damagedDurationMs":0,
+        "suspiciousRanges":[], "suspiciousRangesTotal":0,
+    }))
+    .unwrap_or_else(|e| unreachable!("invalid fixture: {e}"))
+}
+
+pub(super) fn cd_detail() -> ritornel_contract::DiscDriveDetail {
+    let edition = |id| {
+        json!({
+            "editionId":id, "source":"musicbrainz", "title":id, "artist":"Invented Artist",
+            "discNumber":1, "discTotal":2, "hasCover":false, "approximate":false,
+            "titles":["First light"], "trackArtists":["Guest"],
+        })
+    };
+    serde_json::from_value(json!({
+        "summary": {
+            "drive":"cd", "driveKey":"test", "name":"Optical drive", "vendor":"Vendor",
+            "product":"Test", "revision":"1", "state":"ready", "away":false, "loaded":true,
+            "calibrated":false, "mediaRev":3, "discId":"disc", "inLibrary":false,
+            "uncertainTracks":0, "hasCover":false,
+        },
+        "effectiveOptions":{
+            "readOffset":6, "offsetSource":"calibrated", "ripMode":"secure",
+            "outputFormat":"flac", "flacCompression":"best", "gapMode":"append", "c2Mode":"auto",
+            "defeatCache":true, "overreadLeadIn":false, "overreadLeadOut":false,
+            "computeReplaygain":false, "deemphasize":false, "writeCue":true, "writeLog":true,
+            "strictEdges":false, "ejectAfterRip":false,
+        },
+        "disc":{
+            "discId":"disc", "mediaRev":3, "accurateRipId":"audio", "cddbId":"data",
+            "inLibrary":false, "knownRips":6, "accurateripStatus":"matched",
+            "ctdbStatus":"matched", "metadataStatus":"matched", "hasCover":false,
+            "editions":[edition("Local"), edition("Server")], "editionsTotal":2,
+            "selectedEdition":"Server", "tracks":[disc_track()], "logAvailable":false,
+        }
+    }))
+    .unwrap_or_else(|e| unreachable!("invalid fixture: {e}"))
+}
+
+fn cd_window(cx: &mut TestAppContext, detail: ritornel_contract::DiscDriveDetail) -> Open<'_> {
+    let fake = Fake::default();
+    fake.there().cd = Some(detail);
+    let mut net = Net::test_session(fake.client(), ServerRole::Hub);
+    net.discs = true;
+    open(fake, net, cx)
+}
+
+#[gpui::test]
+fn discs_alone_offer_devices_and_follow_hints_while_hidden(cx: &mut TestAppContext) {
+    let mut open = cd_window(cx, cd_detail());
+    assert!(open.look(Devices::offered));
+    assert!(open.fake.asked("devices.list").is_empty());
+    assert!(open.drawn("cd-rip"));
+    open.click("cd-tile-Edition");
+    open.page.update(open.cx, |page, cx| page.seen(false, cx));
+    let calls = open.fake.asked("discs.list").len();
+    open.cx.executor().advance_clock(Duration::from_secs(20));
+    open.settle();
+    assert_eq!(open.fake.asked("discs.list").len(), calls);
+    {
+        let mut there = open.fake.there();
+        let drive = there
+            .cd
+            .as_mut()
+            .unwrap_or_else(|| unreachable!())
+            .summary
+            .as_mut()
+            .unwrap_or_else(|| unreachable!());
+        drive.state = ritornel_contract::DiscDriveState::Ripping;
+        drive.active_job_id = Some(id(2).into());
+    }
+    open.link.update(open.cx, |_, cx| {
+        cx.emit(crate::link::LinkEvent::Discs(
+            ritornel_contract::DiscsEvent {
+                boot_id: id(1).into(),
+                revision: 2,
+            },
+        ));
+    });
+    open.settle();
+    assert_eq!(open.fake.asked("discs.list").len(), calls + 1);
+    let drives = open.page.read_with(open.cx, |page, _| page.drives.clone());
+    assert_eq!(
+        drives.read_with(open.cx, |d, _| d.badge(None)),
+        Some(Status::Working)
+    );
+    open.page.update(open.cx, |page, cx| page.seen(true, cx));
+    open.settle();
+    assert!(open.drawn("cd-tile-Edition-on"));
+    open.click("cd-stop");
+    assert_eq!(
+        open.fake.asked("jobs.cancel")[0]["jobId"],
+        json!(JobId::from(id(2)))
+    );
+}
+
+#[gpui::test]
+fn dismissed_disc_panel_still_holds_keys_until_focus_moves(cx: &mut TestAppContext) {
+    let mut open = cd_window(cx, cd_detail());
+    open.click("cd-info");
+    open.cx.update(|window, cx| {
+        assert!(ritornel_ui::OverlayHost::dismiss(window, cx));
+        open.page.update(cx, |page, cx| {
+            page.seen(false, cx);
+            assert!(page.panel.is_none());
+            assert!(page.holds_keys(window, cx));
+            assert!(!page.typing(window, cx));
+            window.focus(&page.home, cx);
+            assert!(!page.holds_keys(window, cx));
+        });
+    });
+}
+
+#[gpui::test]
+fn resolving_release_replaces_manual_metadata(cx: &mut TestAppContext) {
+    use ritornel_contract::{DiscLookupAction, DiscLookupSource};
+
+    let mut open = cd_window(cx, cd_detail());
+    open.click("cd-tile-Edition");
+    open.click("cd-edit");
+    open.click("cd-apply");
+    let drives = open.page.read_with(open.cx, |p, _| p.drives.clone());
+    drives.update(open.cx, |d, cx| {
+        let item = d.shown().cloned().unwrap_or_else(|| unreachable!());
+        let disc = cd_detail().disc.unwrap_or_else(|| unreachable!());
+        assert!(d.manual(&item, &disc).is_some());
+        d.lookup(
+            item.key(),
+            DiscLookupAction::ResolveRelease,
+            Some((DiscLookupSource::Discogs, "123".into())),
+            cx,
+        );
+        assert!(d.manual(&item, &disc).is_none());
+    });
+    open.settle();
+    assert_eq!(open.fake.last("discs.lookup")["action"], "resolve_release");
+    open.click("cd-rip");
+    assert!(
+        open.fake.asked("discs.rip")[0]
+            .get("manualMetadata")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn changed_medium_restarts_the_snapshot(cx: &mut TestAppContext) {
+    let mut open = cd_window(cx, cd_detail());
+    let drives = open.page.read_with(open.cx, |p, _| p.drives.clone());
+    // Isolate the immediate retry from the three-second discovery timer.
+    drives.update(open.cx, |d, cx| d.watch(false, cx));
+    let before = open.fake.asked("discs.get").len();
+    open.fake.hold("discs.get", true);
+    drives.update(open.cx, super::Drives::refresh);
+    open.until(|fake| fake.asked("discs.get").len() > before);
+    let mut next = cd_detail();
+    next.summary
+        .as_mut()
+        .unwrap_or_else(|| unreachable!())
+        .media_rev = 4;
+    next.disc
+        .as_mut()
+        .unwrap_or_else(|| unreachable!())
+        .media_rev = Some(4);
+    open.fake.there().cd = Some(next);
+    open.fake.hold("discs.get", false);
+    open.settle();
+    assert_eq!(open.fake.asked("discs.get").len(), before + 2);
+    assert!(!open.drawn("cd-retry"));
+    assert!(open.drawn("cd-rip"));
+}
+
+#[gpui::test]
+fn repeated_media_changes_wait_for_the_next_hint_after_one_retry(cx: &mut TestAppContext) {
+    let mut open = cd_window(cx, cd_detail());
+    let drives = open.page.read_with(open.cx, |p, _| p.drives.clone());
+    drives.update(open.cx, |d, cx| d.watch(false, cx));
+    let before = open.fake.asked("discs.get").len();
+    let mut inconsistent = cd_detail();
+    if let Some(disc) = &mut inconsistent.disc {
+        disc.media_rev = Some(4);
+    }
+    open.fake.there().cd = Some(inconsistent);
+    drives.update(open.cx, super::Drives::refresh);
+    open.settle();
+    assert_eq!(open.fake.asked("discs.get").len(), before + 2);
+    assert!(!open.drawn("cd-retry"));
+}
+
+#[gpui::test]
+fn portable_selection_skips_drive_details(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Player")]);
+    fake.there().cd = Some(cd_detail());
+    let mut net = hub(&fake);
+    net.discs = true;
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.chosen(), Some(id(1)));
+    let drives = open.page.read_with(open.cx, |p, _| p.drives.clone());
+    drives.update(open.cx, super::Drives::refresh);
+    open.settle();
+    assert!(open.fake.asked("discs.get").is_empty());
+    open.click("cd-0");
+    assert!(open.drawn("cd-rip"));
+    let read = open.fake.asked("discs.get").len();
+    open.click("device-Player");
+    drives.update(open.cx, super::Drives::refresh);
+    open.settle();
+    assert_eq!(open.fake.asked("discs.get").len(), read);
+}
+
+#[gpui::test]
+fn held_without_problem_still_offers_save_and_discard(cx: &mut TestAppContext) {
+    let mut detail = cd_detail();
+    let summary = detail.summary.as_mut().unwrap_or_else(|| unreachable!());
+    summary.state = ritornel_contract::DiscDriveState::Held;
+    summary.rip_id = Some("kept".into());
+    let mut open = cd_window(cx, detail);
+    assert!(open.drawn("cd-discard"));
+    open.click("cd-keep");
+    let keep = &open.fake.asked("discs.keep")[0];
+    assert_eq!(keep["expectedState"], "held");
+    assert_eq!(keep["ripId"], "kept");
+}
+
+#[gpui::test]
+fn metadata_editor_passes_audio_titles_without_an_edition(cx: &mut TestAppContext) {
+    let mut detail = cd_detail();
+    let mut data = disc_track();
+    data.number = 2;
+    data.is_data = true;
+    detail
+        .disc
+        .as_mut()
+        .unwrap_or_else(|| unreachable!())
+        .tracks
+        .push(data);
+    let mut open = cd_window(cx, detail);
+    open.click("cd-tile-Edition");
+    open.click("cd-edit");
+    open.click("cd-apply");
+    open.click("cd-rip");
+    let rip = &open.fake.asked("discs.rip")[0];
+    assert!(rip.get("edition").is_none());
+    assert_eq!(rip["mediaRev"], 3);
+    assert_eq!(rip["manualMetadata"]["title"], "Server");
+    assert_eq!(
+        rip["manualMetadata"]["tracks"],
+        json!([
+            { "number":1, "title":"First light", "artist":"Guest" }
+        ])
+    );
+}
+
+#[gpui::test]
+fn detached_import_uses_only_the_saved_rip(cx: &mut TestAppContext) {
+    let mut detail = cd_detail();
+    detail.summary = None;
+    detail
+        .disc
+        .as_mut()
+        .unwrap_or_else(|| unreachable!())
+        .media_rev = None;
+    detail.workspace = Some(
+        serde_json::from_value(json!({
+            "ripId":"saved", "driveKey":"test", "discId":"disc", "state":"saved_unimported",
+            "updatedAtMs":1, "uncertainTracks":0
+        }))
+        .unwrap_or_else(|e| unreachable!("invalid fixture: {e}")),
+    );
+    let mut open = cd_window(cx, detail);
+    assert_eq!(open.fake.asked("discs.get")[0], json!({"ripId":"saved"}));
+    assert!(!open.drawn("cd-discard"));
+    open.click("cd-import");
+    let keep = &open.fake.asked("discs.keep")[0];
+    assert_eq!(keep["expectedState"], "saved_unimported");
+    assert_eq!(keep["ripId"], "saved");
+    assert!(keep.get("manualMetadata").is_none() && keep.get("edition").is_none());
+}
+
+#[gpui::test]
+fn held_track_retry_keeps_the_original_plan(cx: &mut TestAppContext) {
+    let mut detail = cd_detail();
+    let Some(drive) = &mut detail.summary else {
+        unreachable!()
+    };
+    drive.state = ritornel_contract::DiscDriveState::Held;
+    drive.rip_id = Some("retry".into());
+    drive.uncertain_tracks = 2;
+    let Some(disc) = &mut detail.disc else {
+        unreachable!()
+    };
+    let mut track = disc_track();
+    track.state = ritornel_contract::DiscTrackState::Uncertain;
+    disc.tracks = vec![
+        track.clone(),
+        ritornel_contract::DiscTrackDetail { number: 2, ..track },
+    ];
+    let mut open = cd_window(cx, detail);
+    open.click("cd-retry-2");
+    let request = &open.fake.asked("discs.rip")[0];
+    assert_eq!(request["ripId"], "retry");
+    assert_eq!(request["tracks"], json!([2]));
+    assert!(request.get("edition").is_none() && request.get("manualMetadata").is_none());
+}
+
+#[gpui::test]
+fn locked_editions_ignore_clicks(cx: &mut TestAppContext) {
+    let fake = Fake::default();
+    fake.there().cd = Some(cd_detail());
+    let mut net = Net::test_session(fake.client(), ServerRole::Hub);
+    net.discs = true;
+    net.changes_library = false;
+    let mut open = open(fake, net, cx);
+    open.click("cd-tile-Edition");
+    open.click("cd-edition-0");
+    open.click("cd-rip");
+    assert!(open.fake.asked("discs.cover").is_empty());
+    assert!(open.fake.asked("discs.rip").is_empty());
+}
+
+#[gpui::test]
+fn drive_snapshot_failure_is_actionable(cx: &mut TestAppContext) {
+    let mut open = cd_window(cx, cd_detail());
+    let drives = open.page.read_with(open.cx, |p, _| p.drives.clone());
+    for method in ["discs.get", "discs.list"] {
+        open.fake
+            .refuse(method, Some(refusal(ErrorCode::Internal, "")));
+        drives.update(open.cx, super::Drives::refresh);
+        open.settle();
+        assert!(open.drawn("cd-retry"));
+        open.fake.refuse(method, None);
+        open.click("cd-retry");
+        assert!(!open.drawn("cd-retry"));
+    }
 }

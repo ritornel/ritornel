@@ -4,7 +4,8 @@
 //! record's artist says whose it is.
 //!
 //! A double-click plays from that row, and the rest of the list follows.
-//! The + plays the song next, and a row can be carried to Up next. The song playing is marked where its number
+//! The + plays the song next, and a row can be carried to Up next. The song playing is marked
+//! where its number
 //! was. Stars show on a song that has some, and on any while the pointer is
 //! on its row.
 

@@ -119,7 +119,8 @@ pub(crate) fn init(flag: Option<&Path>) {
                 "error",
                 "thread panicked",
                 json!({
-                    "thread": thread, "payload": payload, "location": location, "backtrace": backtrace.to_string(),
+                    "thread": thread, "payload": payload, "location": location,
+                    "backtrace": backtrace.to_string(),
                 }),
             );
             let _ = file.write_all(record.as_bytes());
@@ -132,7 +133,11 @@ pub(crate) fn lifecycle(message: &'static str) {
     event(
         "info",
         message,
-        json!({"version": env!("RITORNEL_VERSION_DISPLAY"), "commit": env!("RITORNEL_VERSION_COMMIT"), "pid": std::process::id()}),
+        json!({
+            "version": env!("RITORNEL_VERSION_DISPLAY"),
+            "commit": env!("RITORNEL_VERSION_COMMIT"),
+            "pid": std::process::id()
+        }),
     );
 }
 

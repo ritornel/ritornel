@@ -556,7 +556,7 @@ impl Places {
                 cx.notify();
             }
             LinkEvent::Server(ritornel_contract::Event::Players) => places.read(cx),
-            LinkEvent::Server(_) => {}
+            LinkEvent::Server(_) | LinkEvent::Discs(_) => {}
         });
         let remembered = crate::remember::load();
         let mut places = Self {

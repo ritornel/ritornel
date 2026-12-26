@@ -12,6 +12,10 @@
 mod changes;
 mod chrome;
 pub(crate) mod drawings;
+mod drive_edit;
+mod drive_log;
+mod drive_menu;
+mod drive_tracks;
 mod drives;
 mod history;
 mod model;
@@ -50,7 +54,7 @@ use ritornel_ui::{
 use crate::controls::Select;
 use crate::menu;
 
-use drives::Drives;
+pub(crate) use drives::Drives;
 pub(crate) use model::Devices;
 use model::{Doing, MainButton, Open, Primary, Shown, View};
 
@@ -115,6 +119,7 @@ pub(crate) struct DevicesPage {
     devices: Entity<Devices>,
     /// The CD drives, whose pages open in a device's place.
     drives: Entity<Drives>,
+    panel: Option<drive_menu::Panel>,
     /// The window's own focus, given back when a field is done with.
     home: FocusHandle,
     field: Entity<Field>,
@@ -165,7 +170,12 @@ pub(crate) struct DevicesPage {
 }
 
 impl DevicesPage {
-    pub(crate) fn new(devices: Entity<Devices>, home: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        devices: Entity<Devices>,
+        drives: Entity<Drives>,
+        home: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let field = cx.new(|cx| Field::new("", cx));
         let typed = cx.subscribe(
             &field,
@@ -176,7 +186,11 @@ impl DevicesPage {
                 FieldEvent::Moved(_) => {}
             },
         );
-        let heard = cx.observe(&devices, |_, _, cx| cx.notify());
+        let heard = cx.observe(&devices, |page: &mut Self, devices, cx| {
+            page.drives
+                .update(cx, |drives, cx| drives.sync_players(&devices, cx));
+            cx.notify();
+        });
         let link = devices.read(cx).link().clone();
         let session = cx.subscribe(
             &link,
@@ -192,15 +206,17 @@ impl DevicesPage {
                 _ => {}
             },
         );
-        let notices = devices.read(cx).notices().clone();
-        let drives = cx.new(|cx| Drives::new(&link, notices, cx));
         let turned = cx.observe(&drives, |_, _, cx| cx.notify());
-        drives.update(cx, |drives, cx| drives.watch(true, cx));
+        drives.update(cx, |drives, cx| {
+            drives.sync_players(&devices, cx);
+            drives.watch(true, cx);
+        });
         devices.update(cx, |devices, cx| devices.watch(true, cx));
         cx.on_release(|page, cx| page.thumbs.drain(cx)).detach();
         Self {
             devices,
             drives,
+            panel: None,
             home,
             field,
             typing: None,
@@ -255,6 +271,9 @@ impl DevicesPage {
     /// with no session to read it through.
     pub(crate) fn ready(&self, cx: &App) -> bool {
         let devices = self.devices.read(cx);
+        if devices.net().is_some_and(|n| n.discs && !n.devices) {
+            return self.drives.read(cx).ready();
+        }
         if !devices.offered() || devices.net().is_none() || devices.list_problem.is_some() {
             return true;
         }
@@ -266,9 +285,9 @@ impl DevicesPage {
         }
     }
 
-    /// Whether the page's field is what has the keys, typed into or put away.
+    /// The shell checks focus after dismissal has already cleared the field or panel.
     pub(crate) fn holds_keys(&self, window: &Window, cx: &App) -> bool {
-        self.field.read(cx).focused(window)
+        self.field.read(cx).focused(window) || self.card_focus.contains_focused(window, cx)
     }
 
     /// The page's field, typed into, for tests.
@@ -280,7 +299,8 @@ impl DevicesPage {
 
     /// Whether a field of the page has the keys.
     pub(crate) fn typing(&self, window: &Window, cx: &App) -> bool {
-        self.typing.is_some() && self.holds_keys(window, cx)
+        (self.typing.is_some() && self.field.read(cx).focused(window))
+            || self.drive_typing(window, cx)
     }
 
     /// The page with `clock` for its time.
@@ -585,12 +605,12 @@ impl DevicesPage {
     fn column(
         &self,
         list: &[Device],
-        drive: Option<&str>,
+        drive: Option<&drives::Key>,
         clock: &Clock,
         cx: &Context<Self>,
     ) -> Div {
         let chosen = self.devices.read(cx).open_id().filter(|_| drive.is_none());
-        let drives = &self.drives.read(cx).list;
+        let drives = self.drives.read(cx).items();
         let ordered = model::in_order(list);
         let group = |device: &Device| match (device.setup, device.kind) {
             (DeviceSetup::Ignored, _) => "Ignored",
@@ -601,7 +621,12 @@ impl DevicesPage {
             .first()
             .is_some_and(|first| ordered.iter().any(|one| group(one) != group(first)));
         // Drives have a heading where devices have theirs.
-        let mixed = mixed || (!drives.is_empty() && !ordered.is_empty());
+        let physical = drives
+            .iter()
+            .take_while(|one| one.drive().is_some())
+            .count();
+        let saved = drives.len() > physical;
+        let mixed = mixed || (!drives.is_empty() && !ordered.is_empty()) || saved;
         let heading = |words: &'static str, first: bool| {
             div()
                 .px(px(10.))
@@ -616,13 +641,15 @@ impl DevicesPage {
             .flex()
             .flex_col()
             .gap(px(3.))
-            .when(mixed && !drives.is_empty(), |column| {
+            .when(mixed && physical > 0, |column| {
                 column.child(heading("CD drives", true))
-            })
-            .children(drives.iter().enumerate().map(|(at, one)| {
-                let here = drive == Some(one.drive.as_str());
-                self.drive_tab(one, here, at, cx)
-            }));
+            });
+        for (at, one) in drives.iter().enumerate() {
+            if at == physical {
+                column = column.child(heading("Recoverable rips", at == 0));
+            }
+            column = column.child(self.drive_tab(one, drive == Some(&one.key()), at, cx));
+        }
         let mut last = None;
         for (at, device) in ordered.into_iter().enumerate() {
             let of = group(device);
@@ -654,9 +681,9 @@ impl DevicesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drives: Vec<String> = {
+        let drives: Vec<_> = {
             let drives = self.drives.read(cx);
-            drives.list.iter().map(|one| one.drive.clone()).collect()
+            drives.items().iter().map(drives::Item::key).collect()
         };
         let devices: Vec<Id> = {
             let list = self.devices.read(cx).list.as_deref().unwrap_or_default();
@@ -730,8 +757,7 @@ impl DevicesPage {
     fn open(&mut self, id: Id, cx: &mut Context<Self>) {
         self.put_away(cx);
         self.drives.update(cx, |drives, cx| {
-            drives.open = None;
-            cx.notify();
+            drives.select(None, cx);
         });
         self.devices
             .update(cx, |devices, cx| devices.choose(id, cx));
@@ -832,14 +858,16 @@ impl DevicesPage {
             crate::controls::notice_with(
                 Status::Need,
                 format!("Forget {}?", devices.name(device)),
-                "Its music stays on it, and its plays and past sync history stay in Ritornel. Its rules and settings are removed, and Ritornel stops tracking the files on it.",
+                "Its music stays on it, and its plays and past sync history stay in \
+                    Ritornel. Its rules and settings are removed, and Ritornel stops \
+                    tracking the files on it.",
                 [
-                    Button::new("forget-cancel", "Cancel", Role::Secondary).on_click(
-                        cx.listener(|page, _, _, cx| {
+                    Button::new("forget-cancel", "Cancel", Role::Secondary).on_click(cx.listener(
+                        |page, _, _, cx| {
                             page.forgetting = None;
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                     Button::new("forget-do", "Forget", Role::Destructive)
                         .busy(doing == Some(Doing::Forgetting))
                         .disabled(!may_change || !model::may_let_go(detail, doing))
@@ -1044,6 +1072,7 @@ impl DevicesPage {
     /// and keyboard state.
     fn close_card(&mut self) {
         self.card = None;
+        self.panel = None;
         self.pointed = None;
         self.marked = None;
     }
@@ -1132,7 +1161,7 @@ impl DevicesPage {
         if mods.platform || mods.control || mods.alt || mods.function || mods.shift {
             return false;
         }
-        if keystroke.key == "escape" && self.card.is_some() {
+        if keystroke.key == "escape" && (self.card.is_some() || self.panel.is_some()) {
             self.close_card_in(true, window, cx);
             return true;
         }
@@ -1515,7 +1544,8 @@ impl DevicesPage {
             None => "What’s chosen doesn’t all fit.".to_owned(),
         };
         let then = format!(
-            "Filled in order, {} would be left out, {} of music. Sync what fits, or choose less or a smaller format.",
+            "Filled in order, {} would be left out, {} of music. Sync what fits, or choose \
+                less or a smaller format.",
             words::amount(&plan.cut, DeviceUnit::Albums),
             words::size(plan.cut.bytes),
         );
@@ -1949,13 +1979,16 @@ impl Render for DevicesPage {
         let net = model.net().cloned();
         let list = model.list.as_deref().unwrap_or_default();
         let drives = self.drives.read(cx);
-        let drive = drives.shown(list.is_empty()).cloned();
+        let drive = drives.shown().cloned();
         // With one device there is nothing to switch between, and its page has
         // what the column offers, which a drive's has not.
-        let adds = !drives.list.is_empty() && model.may_add();
-        let column = (list.len() + drives.list.len() > 1 || adds).then(|| {
-            let open = drive.as_ref().map(|drive| drive.drive.as_str());
-            self.column(list, open, &clock, cx)
+        let adds = !drives.items().is_empty() && model.may_add();
+        let column = (list.len() + drives.items().len() > 1
+            || adds
+            || matches!(drive, Some(drives::Item::Rip(_))))
+        .then(|| {
+            let open = drive.as_ref().map(drives::Item::key);
+            self.column(list, open.as_ref(), &clock, cx)
         });
         let aside = if column.is_some() {
             COLUMN + COLUMN_GAP
@@ -1971,15 +2004,33 @@ impl Render for DevicesPage {
                 cx,
             )
         });
+        let disc_problem = drives
+            .problem
+            .as_ref()
+            .filter(|_| net.as_ref().is_none_or(|n| n.discs))
+            .map(|error| {
+                let retry = Button::new("cd-retry", "Try Again", Role::Secondary).on_click(
+                    cx.listener(|page, _, _, cx| page.drives.update(cx, Drives::refresh)),
+                );
+                crate::controls::notice_with(
+                    Status::Fail,
+                    "Couldn’t read CD drives",
+                    error.clone(),
+                    [retry],
+                )
+                .mb(px(16.))
+            });
         let (head, body) = match (&drive, &model.open, self.blank(model, cx)) {
-            (Some(drive), ..) => self.drive_page(drive, model.may_change(), cx),
+            (Some(drive), ..) => self.drive_page(drive, viewport, cx),
             (None, _, Some(blank)) => (div().child(blank.render(viewport)), None),
             (None, Some(open), None) => self.device(model, open, &clock, content, window, cx),
             (None, None, None) => (div(), None),
         };
-        if self.card.is_some() && !OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
+        let panel = self.drive_panel(drive.as_ref(), window, cx);
+        let has_card = self.card.is_some() || panel.is_some();
+        if has_card && !OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
             self.register_card_overlay(window, cx);
-        } else if self.card.is_none() && OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
+        } else if !has_card && OverlayHost::is_active(DEVICE_CARD_ID, window, cx) {
             OverlayHost::close(DEVICE_CARD_ID, true, window, cx);
         }
         self.want_thumbs(net.as_ref(), cx);
@@ -2062,6 +2113,7 @@ impl Render for DevicesPage {
                         .pt(px(TOP))
                         .pb(px(HEAD_BOTTOM))
                         .children(problem.map(|problem| div().mb(px(16.)).child(problem)))
+                        .children(disc_problem)
                         .child(head),
                 )
                 // A hairline under the header once anything is scrolled under it.
@@ -2083,6 +2135,7 @@ impl Render for DevicesPage {
             .overflow_hidden()
             .on_scroll(cx.listener(Self::on_scroll))
             .child(page)
+            .children(panel)
             .children(column.map(|column| {
                 ritornel_ui::tab_group(
                     1,
@@ -2240,6 +2293,11 @@ impl DevicesPage {
 impl DevicesPage {
     /// What the page says with no device to show.
     fn blank(&self, model: &Devices, cx: &Context<Self>) -> Option<Blank> {
+        if model.net().is_some_and(|n| n.discs && !n.devices) {
+            let drives = self.drives.read(cx);
+            return (drives.ready() && drives.items().is_empty() && drives.problem.is_none())
+                .then(|| Blank::new("No CD drives", "Connect a drive to rip an audio CD."));
+        }
         if !model.offered() {
             return Some(Blank::new(
                 "No devices here.",
@@ -2278,7 +2336,8 @@ impl DevicesPage {
         let mut blank = Blank::new(
             "No devices yet.",
             if model.may_add() {
-                "Plug in a player and it appears here. Or add a folder: a drive, a card, or a folder another app syncs to your phone."
+                "Plug in a player and it appears here. Or add a folder: a drive, a card, or \
+                    a folder another app syncs to your phone."
             } else {
                 "Plug a player into the hub and it appears here."
             },

@@ -876,7 +876,7 @@ impl Wall {
                     wall.heard_library(event.catalog_revision, cx);
                 }
             }
-            LinkEvent::Server(_) => {}
+            LinkEvent::Server(_) | LinkEvent::Discs(_) => {}
         });
         // If a brief reconnect turns into a preparing upgrade or terminal stop,
         // drop the kept read-only wall at once so the launch view takes over.
@@ -4267,7 +4267,8 @@ fn empty_words(kind: WallKind, songs: Option<u64>) -> (&'static str, &'static st
     match (kind, songs) {
         (_, Some(0)) => (
             "Your library is empty.",
-            "There is no music in it yet: when a folder of music has been scanned, your artists and albums will be here.",
+            "There is no music in it yet: when a folder of music has been scanned, your \
+                artists and albums will be here.",
         ),
         (WallKind::Artists, _) => (
             "No artists yet.",

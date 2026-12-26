@@ -146,6 +146,35 @@ impl Capabilities {
 }
 
 impl Net {
+    /// Serialize changes so a late unsubscribe cannot undo a newer subscription.
+    pub(crate) fn follow(&self, topic: Topic, initial: bool) -> tokio::sync::watch::Sender<bool> {
+        let (tx, mut rx) = tokio::sync::watch::channel(initial);
+        let client = Arc::clone(&self.client);
+        self.rt().spawn(async move {
+            let mut subscribed = initial;
+            loop {
+                let want = *rx.borrow_and_update();
+                if want != subscribed {
+                    let ok = if want {
+                        client.subscribe(std::slice::from_ref(&topic)).await.is_ok()
+                    } else {
+                        client
+                            .unsubscribe(std::slice::from_ref(&topic))
+                            .await
+                            .is_ok()
+                    };
+                    if ok {
+                        subscribed = want;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+
     /// Opens a session with a server that has been found: says hello,
     /// subscribes to everything the app follows, and reads what the Library
     /// page needs to say. The events come back apart, to be read on a task
@@ -181,6 +210,9 @@ impl Net {
         if initial.devices {
             topics.push(Topic::Devices);
         }
+        if initial.discs {
+            topics.push(Topic::Discs);
+        }
         client.subscribe(&topics).await?;
         // `events.subscribe` can deliver a newer server snapshot directly into
         // `client.descriptor()` without emitting a separate `servers` event.
@@ -196,6 +228,11 @@ impl Net {
             add.push(Topic::Devices);
         } else if !caps.devices && initial.devices {
             remove.push(Topic::Devices);
+        }
+        if caps.discs && !initial.discs {
+            add.push(Topic::Discs);
+        } else if !caps.discs && initial.discs {
+            remove.push(Topic::Discs);
         }
         if !add.is_empty() {
             client.subscribe(&add).await?;
@@ -264,6 +301,7 @@ impl Net {
                     caps.reads_library = self.reads_library;
                     caps.changes_library = self.changes_library;
                     caps.devices = caps.devices && caps.reads_library;
+                    caps.discs = caps.discs && caps.reads_library;
                 }
                 caps
             },

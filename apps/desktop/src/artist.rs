@@ -2192,7 +2192,8 @@ mod tests {
                 let expected = (((wide + 20.) / step).floor() as usize).max(1).min(count);
                 assert_eq!(
                     columns, expected,
-                    "{count} albums at {width}: expected {expected} in the first row, got {columns}",
+                    "{count} albums at {width}: expected {expected} in the first row, got \
+                        {columns}",
                 );
                 // Each row lies level, its albums under the first row's.
                 let first: Vec<_> = covers.iter().take(columns).map(|at| at.origin.x).collect();

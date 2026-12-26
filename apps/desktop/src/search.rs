@@ -344,7 +344,7 @@ impl SearchBox {
                     search.view.on_away();
                     cx.notify();
                 }
-                LinkEvent::Server(_) => {}
+                LinkEvent::Server(_) | LinkEvent::Discs(_) => {}
             },
         );
         cx.on_release(|search, cx| {

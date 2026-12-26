@@ -503,7 +503,8 @@ thread_local! {
     /// leaves out its gesture and momentum phases as they are (GPUI folds a
     /// touch that lifts without scrolling into a move, and momentum into
     /// moves) and its unaccelerated delta, which WebKit stretches a page by.
-    static LAST_SCROLL: std::cell::Cell<Option<ScrollDetails>> = const { std::cell::Cell::new(None) };
+    static LAST_SCROLL: std::cell::Cell<Option<ScrollDetails>> =
+        const { std::cell::Cell::new(None) };
 }
 
 thread_local! {

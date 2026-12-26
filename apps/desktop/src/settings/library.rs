@@ -312,7 +312,8 @@ pub(super) fn render(
         rows.push(switch_row(
             "watching",
             grow().child("Watch for changes").child(sub_wraps(
-                "Picks up added, changed and removed files, and new artist pictures, by itself. A disk that is unplugged is never taken as deleted.",
+                "Picks up added, changed and removed files, and new artist pictures, by \
+                    itself. A disk that is unplugged is never taken as deleted.",
             )),
             watch.enabled,
             enabled,
@@ -414,7 +415,8 @@ pub(super) fn render(
         .child(boxed(rows))
         .children(model.problems.get(&Group::Pictures).cloned().map(problem))
         .child(note(
-            "A folder of portraits kept apart from the music, one folder for each artist. Import again after it changes.",
+            "A folder of portraits kept apart from the music, one folder for each artist. \
+                Import again after it changes.",
         ));
 
     div()
