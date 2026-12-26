@@ -200,7 +200,8 @@ impl<'a> Open<'a> {
     }
 
     fn change(&mut self) {
-        self.link.update(self.cx, |_, cx| cx.emit(CreditsChanged));
+        self.link
+            .update(self.cx, |_, cx| cx.emit(CreditsChanged::default()));
     }
 
     /// Waits until nothing that the page asked for is on its way.
@@ -741,7 +742,7 @@ fn closed_page_reads_nothing(cx: &mut TestAppContext) {
     drop(page);
     cx.update(|window, _| window.remove_window());
     until(cx, "let go of the page", |_| held.upgrade().is_none());
-    link.update(cx, |_, cx| cx.emit(CreditsChanged));
+    link.update(cx, |_, cx| cx.emit(CreditsChanged::default()));
     crate::net::rt().block_on(async {
         let _ = client.unsubscribe(&[]).await;
     });
@@ -1221,3 +1222,5 @@ fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
     open.finished();
     assert_eq!(open.reads(), 3);
 }
+
+mod identify;

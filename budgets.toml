@@ -149,7 +149,10 @@
 # (227), the three calls in the server (137), their types (128), the search and the
 # list of an album's editions at MusicBrainz (223), the trait for both (51), and one
 # line each in ritornelctl, Discogs and the desktop.
-max_shipped_loc = 244194
+# Desktop lookup status, match filters and the album identification sheet
+# with side-by-side track comparison add 1,289 lines, including 5 in the
+# shared UI to release modal focus on dismissal.
+max_shipped_loc = 245483
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -259,7 +262,9 @@ shipped = true
 # Keeping an album's credits and what can be done about its match right while the
 # hub is away, the tracks are read late or the library is only read adds 22.
 # Naming the filter by a match among those that no device takes adds 1.
-max_loc = 61334
+# Live lookup counts, album match actions and the two-stage picker with
+# track comparisons add 1,284 desktop lines.
+max_loc = 62618
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

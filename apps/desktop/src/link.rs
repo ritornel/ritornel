@@ -187,10 +187,12 @@ pub(crate) struct Link {
 
 impl EventEmitter<LinkEvent> for Link {}
 
-/// The credits of some album may have changed, and nothing else has. It is apart
-/// from `LinkEvent`, as only an album's page has anything to read again. An event
-/// that says more is a `LinkEvent` as it came.
-pub(crate) struct CreditsChanged;
+/// A library event concerning only credits and matches. Only a change to
+/// identification also affects lookup counts and lists filtered by match.
+#[derive(Default)]
+pub(crate) struct CreditsChanged {
+    pub identification: Option<u64>,
+}
 
 impl EventEmitter<CreditsChanged> for Link {}
 
@@ -566,8 +568,15 @@ impl Link {
                 };
                 if link
                     .update(cx, |link, cx| {
-                        if is_of_credits_alone(&event) {
-                            cx.emit(CreditsChanged);
+                        if let Event::Library(update) = &event
+                            && !update.changed.is_empty()
+                            && update.changed.iter().all(is_of_credits)
+                        {
+                            let identification = update
+                                .changed
+                                .contains(&LibraryChange::Identification)
+                                .then_some(update.library_revision);
+                            cx.emit(CreditsChanged { identification });
                             return;
                         }
                         let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
@@ -605,15 +614,6 @@ impl Link {
 /// Whether a change is only to what albums are matched to, or to their credits.
 pub(crate) fn is_of_credits(of: &LibraryChange) -> bool {
     matches!(of, LibraryChange::Identification | LibraryChange::Credits)
-}
-
-/// Whether an event says nothing else. A library whose albums are being looked
-/// up sends one every half a minute, and only an album's page shows any of it.
-fn is_of_credits_alone(event: &Event) -> bool {
-    let Event::Library(event) = event else {
-        return false;
-    };
-    !event.changed.is_empty() && event.changed.iter().all(is_of_credits)
 }
 
 pub(crate) type ServerStop = Shared<BoxFuture<'static, ()>>;
@@ -1155,7 +1155,7 @@ mod tests {
             });
             let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
             let hears = Rc::clone(&heard);
-            let credits = Rc::new(Cell::new(0));
+            let credits = Rc::new(std::cell::RefCell::new(Vec::new()));
             let counts = Rc::clone(&credits);
             let link = cx.update(unlinked);
             let _sub = cx.update(|cx| {
@@ -1167,8 +1167,8 @@ mod tests {
                 })
             });
             let _credited = cx.update(|cx| {
-                cx.subscribe(&link, move |_, _: &CreditsChanged, _| {
-                    counts.set(counts.get() + 1)
+                cx.subscribe(&link, move |_, hint: &CreditsChanged, _| {
+                    counts.borrow_mut().push(hint.identification)
                 })
             });
             link.update(cx, |link, cx| link.connect(net, events, cx));
@@ -1204,7 +1204,7 @@ mod tests {
                 (7, vec![]),
             ];
             assert_eq!(*heard.borrow(), expected);
-            assert_eq!(credits.get(), 3);
+            assert_eq!(*credits.borrow(), [Some(1), None, Some(4)]);
         }
     }
 }

@@ -691,6 +691,7 @@ pub(crate) struct Wall {
     /// disconnect (actions gated until the session returns or grace expires).
     kept: Option<KeptWall>,
     _link: gpui::Subscription,
+    _matches: gpui::Subscription,
     _link_state: gpui::Subscription,
     /// Settings › Appearance, followed.
     _looks: gpui::Subscription,
@@ -806,6 +807,8 @@ pub(crate) struct Wall {
     /// newer than `self.revision` triggers a wall refresh.
     heard_revision: u64,
     heard_library_revision: u64,
+    /// Match counts can legitimately be newer than the wall behind them.
+    match_revision: u64,
     library_revision: u64,
     totals: HashMap<WallKind, u64>,
     /// Which wall, in which order, and whether the large letters stand beside it.
@@ -878,6 +881,15 @@ impl Wall {
             }
             LinkEvent::Server(_) => {}
         });
+        let matches = cx.subscribe(
+            &link,
+            |wall: &mut Self, _, hint: &crate::link::CreditsChanged, cx| {
+                if let Some(revision) = hint.identification {
+                    wall.match_revision = wall.match_revision.max(revision);
+                    wall.matches_changed(revision, cx);
+                }
+            },
+        );
         // If a brief reconnect turns into a preparing upgrade or terminal stop,
         // drop the kept read-only wall at once so the launch view takes over.
         let link_state = cx.observe(&link, |wall: &mut Self, link, cx| {
@@ -912,6 +924,7 @@ impl Wall {
             net: None,
             kept: None,
             _link: followed,
+            _matches: matches,
             _link_state: link_state,
             _looks: looks,
             _playing: playing,
@@ -974,6 +987,7 @@ impl Wall {
             opening: 0,
             heard_revision: 0,
             heard_library_revision: 0,
+            match_revision: 0,
             library_revision: 0,
             totals: HashMap::new(),
             kind: WallKind::Artists,
@@ -1074,6 +1088,7 @@ impl Wall {
         self.panel.lists.clear();
         self.update_support();
         self.heard_revision = 0;
+        self.match_revision = 0;
         self.heard_library_revision = 0;
         self.totals.clear();
         self.header_menu = None;
@@ -1143,12 +1158,15 @@ impl Wall {
             self.start(net, cx);
             return;
         }
+        let matched = self.panel.supports_match(self.kind);
         let previous = self.listening_supported();
         self.net = Some(net);
         self.update_support();
-        let changed = previous != self.listening_supported();
+        let changed = previous != self.listening_supported()
+            || matched != self.panel.supports_match(self.kind);
         if changed
-            && (self.rules.needs_listening()
+            && (self.rules.by_match()
+                || self.rules.needs_listening()
                 || (self.kind == WallKind::Artists
                     && (self.order == BY_PLAYS || self.filters_open)))
         {
@@ -1170,6 +1188,7 @@ impl Wall {
     /// keeping the row at the top where it is. What failed is asked for again.
     fn resume(&mut self, cx: &mut Context<Self>) {
         self.covers.retry_missing();
+        self.match_revision = 0;
         self.heard_revision = 0;
         self.heard_library_revision = 0;
         self.retrying = None;
@@ -1369,6 +1388,11 @@ impl Wall {
             desc.hub_contract_version,
             desc.server.lists,
         );
+    }
+
+    fn unsupported_rules(&self) -> bool {
+        (!self.listening_supported() && self.rules.needs_listening())
+            || (!self.panel.supports_match(self.kind) && self.rules.by_match())
     }
 
     fn listening_supported(&self) -> bool {
@@ -2566,10 +2590,7 @@ impl Wall {
             self.filters_open = false;
             self.drop_filter_search(cx);
         }
-        if !self.listening_supported()
-            && self.rules.needs_listening()
-            && !self.panel.lists.is_empty()
-        {
+        if self.unsupported_rules() && !self.panel.lists.is_empty() {
             self.failed = true;
             self.failed_for_hub = false;
             cx.emit(WallReady);
@@ -3645,7 +3666,7 @@ impl Wall {
             let (title, text) = away.blank();
             return Some(Blank::new(title, text));
         }
-        if self.failed && !self.listening_supported() && self.rules.needs_listening() {
+        if self.failed && self.unsupported_rules() {
             let mut blank = Blank::new(
                 "A newer hub is needed for these filters.",
                 "Clear the filters to browse this collection.",
@@ -4623,6 +4644,14 @@ mod tests {
                                 Some("other") => 0,
                                 _ => ROWS,
                             };
+                        let total = match params
+                            .pointer("/filter/where/state")
+                            .and_then(Value::as_str)
+                        {
+                            Some("review") => 7,
+                            Some("unmatched") => 10 + self.library_revision.load(Ordering::SeqCst),
+                            _ => total,
+                        };
                         let mut items = albums(offset, limit.min(total.saturating_sub(offset)));
                         if self.rotate_albums.load(Ordering::SeqCst) {
                             for (i, item) in items.iter_mut().enumerate() {
@@ -5545,6 +5574,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn identification_refreshes_counts_but_only_reloads_a_match_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::link::CreditsChanged;
+        let fake = Fake::default();
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        wall.update(cx, |w, cx| {
+            w.panel.lists = ritornel_contract::ListSupport::all();
+            w.toggle_filters(cx);
+            w.panel.snap = true;
+        });
+        let count = |w: &Wall, rule| {
+            w.counts
+                .values
+                .get(&Rules::default().toggle(rule, 0))
+                .copied()
+        };
+        until(&wall, &fake, cx, |w| {
+            count(w, Rule::Unmatched) == Some(10) && count(w, Rule::NeedsReview) == Some(7)
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(cx.debug_bounds("Match · Needs review").is_some());
+        let opens = fake.asked_opens("albums.list");
+        fake.library_revision.store(2, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(CreditsChanged {
+                identification: Some(2),
+            })
+        });
+        until(&wall, &fake, cx, |w| count(w, Rule::Unmatched) == Some(12));
+        assert!(wall.read_with(cx, |w, _| w.replacing.is_none()));
+        assert_eq!(fake.asked_opens("albums.list"), opens);
+        wall.update(cx, |w, cx| {
+            w.edit(&Choice::Filter(Some(Rule::Unmatched)), cx)
+        });
+        until(&wall, &fake, cx, |w| w.open && w.total == 12);
+        fake.library_revision.store(3, Ordering::SeqCst);
+        link.update(cx, |_, cx| {
+            cx.emit(CreditsChanged {
+                identification: Some(3),
+            })
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |w| {
+            w.open && w.total == 13 && w.replacing.is_none()
+        });
+        assert_eq!(wall.read_with(cx, |w, _| w.library_revision), 3);
+    }
+
+    #[gpui::test]
     fn artist_filters_follow_the_visit(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
@@ -5611,9 +5692,15 @@ mod tests {
             w.panel.lists = ritornel_contract::ListSupport::all();
             w.toggle_filters(cx);
         });
-        until(&wall, &fake, cx, |w| w.open && w.counts.values.len() == 12);
+        // Three choices in each listening group and two under Match.
+        until(&wall, &fake, cx, |w| w.open && w.counts.values.len() == 11);
         draw(&wall, &fake, 1, cx);
-        for label in ["Listening · Never played", "Total plays · 10 or more"] {
+        for label in [
+            "Listening · Never played",
+            "Total plays · 10 or more",
+            "Match · Needs review",
+            "Match · Unmatched",
+        ] {
             assert!(cx.debug_bounds(label).is_some(), "{label}");
         }
         assert!(cx.debug_bounds("Song rating · 5 stars").is_none());
