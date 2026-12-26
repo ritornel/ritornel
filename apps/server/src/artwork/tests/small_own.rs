@@ -74,6 +74,8 @@ async fn small_cover_stays_where_no_better_one_is_found() {
         assert_eq!(rig.fakes.asked_itunes(), ["/lookup", "/search"]);
         assert_eq!(rig.rows("SELECT source FROM artwork_display"), [""; 0]);
         assert_eq!(rig.in_force().0, "own");
+        // Another may still be found, so picking it is a choice.
+        assert_eq!(rig.chooser(1)["tiles"][0]["isAutomatic"], false);
         let absent = json!([{"state": "absent", "count": 1}]);
         assert_eq!(rig.status()["kinds"][0]["states"], absent);
         rig.stop().await;
@@ -95,6 +97,25 @@ async fn small_cover_shows_until_a_lost_one_is_downloaded_again() {
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("covered", || rig.source(1).is_some()).await;
     rig.assert_found_shows().await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn small_cover_is_kept_where_no_better_one_is_found() {
+    let mut rig = with_own((200, 200), &[]).await;
+    let own = json!({"type": "tile", "tileId": "own"});
+    let first = rig.chooses(own.clone());
+    assert_eq!(rig.in_force(), ("own".into(), vec![true]));
+    rig.undoes(&first).unwrap();
+    assert_eq!(rig.in_force(), ("own".into(), vec![false]));
+
+    rig.chooses(json!({"type": "none"}));
+    assert_eq!(rig.page(1).tile.image_id, None);
+    let chosen = rig.chooses(own);
+    rig.assert_own_shows().await;
+    assert_eq!(rig.chooser(1)["decisionId"], chosen);
+    assert_eq!(rig.in_force(), ("own".into(), vec![true]));
+    assert_eq!(rig.status()["kinds"][0]["subjects"], 0);
     rig.stop().await;
 }
 

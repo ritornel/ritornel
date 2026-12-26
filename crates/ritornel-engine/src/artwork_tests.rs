@@ -19,8 +19,12 @@ use crate::{Id, LibraryStore, ServerStore};
 
 /// A PNG of this colour, whose size depends on how large it is.
 pub(crate) fn png(side: u32, colour: [u8; 3]) -> Vec<u8> {
+    png_of((side, side), colour)
+}
+
+fn png_of((width, height): (u32, u32), colour: [u8; 3]) -> Vec<u8> {
     let mut written = std::io::Cursor::new(Vec::new());
-    image::RgbImage::from_pixel(side, side, image::Rgb(colour))
+    image::RgbImage::from_pixel(width, height, image::Rgb(colour))
         .write_to(&mut written, image::ImageFormat::Png)
         .unwrap();
     written.into_inner()
@@ -264,18 +268,94 @@ fn covers_are_wanted_over_small_art_alone() {
     }
 }
 
+/// Gives the album's folder a cover of 299 x 299.
+fn has_small_art(rig: &mut Rig) {
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(file, png(299, [20, 30, 220])).unwrap();
+    rig.scan();
+}
+
+/// Has the downloaded cover that shows be of this size, as an earlier version let it.
+fn resize_shown(rig: &Rig, (width, height): (&str, &str)) {
+    let size = format!(
+        "UPDATE image SET width = {width}, height = {height}
+         WHERE id = (SELECT image_id FROM artwork_display)"
+    );
+    crate::invent::testing::tamper(&rig.library, &size);
+}
+
 /// The one of the files stays, whether anybody looks for covers or not.
 #[test]
-fn small_art_goes_before_a_small_fetched_cover() {
-    let (mut rig, _, release, art) = covered();
-    let file = rig.root().join("Tin Weather/cover.png");
-    std::fs::write(&file, png(50, [20, 30, 220])).unwrap();
-    rig.scan();
-    assert!(on_the_wall(&rig).is_some_and(|shown| shown != art));
+fn small_art_goes_before_an_unfit_fetched_cover() {
+    for (size, is_unfit) in [
+        (("80", "80"), true),
+        (("299", "299"), true),
+        (("1000", "400"), true),
+        (("400", "1000"), true),
+        (("1000", "719"), true),
+        (("1000", "720"), false),
+        (("300", "272"), false),
+        (("NULL", "NULL"), false),
+    ] {
+        let (mut rig, _, release, art) = covered();
+        resize_shown(&rig, size);
+        has_small_art(&mut rig);
+        assert_eq!(on_the_wall(&rig) != Some(art), is_unfit, "{size:?}");
+        let left = rig.rows("SELECT reference FROM artwork_display");
+        assert_eq!(left.is_empty(), is_unfit, "{size:?}");
+        let page = AlbumRef::Release { id: release.into() };
+        let page = rig.library.album_page(page).unwrap().unwrap();
+        assert_eq!(page.cover_source.is_none(), is_unfit, "{size:?}");
+    }
+}
+
+/// An earlier version may have let it show.
+#[test]
+fn unfit_cover_over_small_art_goes_at_start() {
+    let (mut rig, release) = album();
+    has_small_art(&mut rig);
+    let own = on_the_wall(&rig);
+    let covers = covers(&rig);
+    answer(&rig.library, release, KeyKind::Names, &["front"]);
+    let front = offer(release, KeyKind::Names, "front");
+    let art = show(&rig, &covers, &front, png(500, [200, 30, 30]));
+    resize_shown(&rig, ("1000", "400"));
+    assert_eq!(on_the_wall(&rig), Some(art));
+    let at = rig.revision();
+    for _ in 0..2 {
+        let check = covers.reconcile_displayed_artwork(&rig.library, &rig.server);
+        check.unwrap();
+        assert_eq!((on_the_wall(&rig), rig.revision()), (own, at + 1));
+    }
+}
+
+#[test]
+fn unfit_cover_is_not_shown_over_small_art() {
+    let (mut rig, release) = album();
+    has_small_art(&mut rig);
+    let own = on_the_wall(&rig);
+    let covers = covers(&rig);
+    let names = ["small", "unfolded", "fit"];
+    answer(&rig.library, release, KeyKind::Names, &names);
+    let sizes = [(120, 120), (1000, 400), (500, 500)];
+    let offers = names.map(|name| offer(release, KeyKind::Names, name));
+    for (of, size) in offers.iter().zip(sizes) {
+        store(&rig, &covers, of, png_of(size, [200, 30, 30])).unwrap();
+    }
+    let shows = |of: &OfferId| {
+        let shown = covers.show_fetched_picture(&rig.library, &rig.server, of.clone());
+        shown.unwrap()
+    };
+    let [small, unfolded, fit] = &offers;
+    assert_eq!((shows(small), shows(unfolded)), (false, false));
+    assert_eq!(on_the_wall(&rig), own);
     assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
-    let page = AlbumRef::Release { id: release.into() };
-    let page = rig.library.album_page(page).unwrap().unwrap();
-    assert_eq!(page.cover_source, None);
+    assert!(shows(fit));
+    let found = on_the_wall(&rig);
+    assert_ne!(found, own);
+    // Nor do they take the place of one that may.
+    assert_eq!((shows(small), shows(unfolded)), (false, false));
+    assert_eq!(on_the_wall(&rig), found);
 }
 
 /// A picture of its files is asked for while it cannot be read, and is none that the

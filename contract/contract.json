@@ -1549,7 +1549,7 @@
               "x-ritornel-id-prefix": "image"
             },
             "isAutomatic": {
-              "description": "Whether it is what shows without a choice.",
+              "description": "Whether it is what shows without a choice. A small cover of the files never is, though it shows until a better one is found: picking it is a choice.",
               "type": "boolean"
             },
             "isChosen": {

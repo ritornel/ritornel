@@ -13,7 +13,8 @@ use std::cmp::Reverse;
 use serde::{Deserialize, Serialize};
 
 pub use self::policy::{ArtworkPolicy, Rule};
-use self::search::{Search, may_show};
+use self::search::Search;
+pub use self::search::may_show;
 
 /// What a picture is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -288,12 +289,9 @@ impl ArtworkPolicy {
         offers.collect()
     }
 
-    /// Whether a picture of this size may show without anybody picking it. The cover of an
-    /// album may not where it is far from square, as the scan of an unfolded sleeve is, or
-    /// where it is as small as the album's own.
+    /// Whether a picture of this size [may show](may_show) without anybody picking it.
     pub fn may_show(&self, size: Option<(u32, u32)>, own: OwnArt) -> bool {
-        let is_small = size.is_some_and(|size| OwnArt::of_cover(Some(size)) == OwnArt::Small);
-        may_show(self.role(), size) && !(own == OwnArt::Small && is_small)
+        may_show(self.role(), size, own)
     }
 
     /// The picture to show, of those that are stored by now: what
