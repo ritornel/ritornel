@@ -1,0 +1,117 @@
+//! The key that TheAudioDB is asked with, and where it is found.
+
+use std::path::Path;
+
+use ritornel_source::Error;
+use ritornel_source::secret::Secret;
+
+/// The variable that the key is read from, when Ritornel is built and when it
+/// runs.
+pub const KEY_VARIABLE: &str = "RITORNEL_THEAUDIODB_KEY";
+
+/// The file in the data directory that may hold the key instead, and nothing
+/// else.
+pub const KEY_FILE: &str = "theaudiodb.key";
+
+/// The key that this build was given, or empty.
+const BUILT_IN: &str = match option_env!("RITORNEL_THEAUDIODB_KEY") {
+    Some(key) => key,
+    None => "",
+};
+
+/// The one that the service gives everybody to try it with.
+const FREE: &str = "123";
+
+/// What TheAudioDB is asked with. `Debug` does not show it.
+#[derive(Debug, Clone)]
+pub struct Key(Option<Secret>);
+
+impl Key {
+    /// Finds the key: the one that this build was given, else in the environment,
+    /// else in [`KEY_FILE`] in `data_dir`, else the free one. An error is about a
+    /// file or a key that cannot be used, and never says what the key is.
+    pub fn find(env: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self, Error> {
+        Self::find_after(BUILT_IN, env, data_dir)
+    }
+
+    pub(crate) fn find_after(
+        built_in: &str,
+        env: impl Fn(&str) -> Option<String>,
+        data_dir: &Path,
+    ) -> Result<Self, Error> {
+        let key = match Secret::new(built_in) {
+            Some(key) => Some(key),
+            None => Secret::find(KEY_VARIABLE, KEY_FILE, env, data_dir)?,
+        };
+        Self(key).checked()
+    }
+
+    /// It becomes a part of an address, so it may hold nothing that would lead to
+    /// another.
+    fn checked(self) -> Result<Self, Error> {
+        let mut bytes = self.expose().bytes();
+        if bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+            return Ok(self);
+        }
+        Err(Error::source(
+            "TheAudioDB's key can have only letters, digits, hyphens and underscores",
+        ))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        self.0.as_ref().map_or(FREE, Secret::expose)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_of_the_build_comes_first_and_the_free_one_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = |name: &str| (name == KEY_VARIABLE).then(|| "env".to_owned());
+        let found = |built_in: &str, is_set: bool| {
+            let env = |name: &str| env(name).filter(|_| is_set);
+            let key = Key::find_after(built_in, env, dir.path()).unwrap();
+            key.expose().to_owned()
+        };
+        assert_eq!(found("", false), "123");
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        file.write_all(b"file\n").unwrap();
+        file.persist(dir.path().join(KEY_FILE)).unwrap();
+        assert_eq!(found("", false), "file");
+        assert_eq!(found("", true), "env");
+        assert_eq!(found("built-in", true), "built-in");
+    }
+
+    #[test]
+    fn unusable_file_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(KEY_FILE)).unwrap();
+        let refused = Key::find_after("", |_| None, dir.path()).unwrap_err();
+        assert!(refused.to_string().contains(KEY_FILE), "{refused}");
+    }
+
+    #[test]
+    fn key_that_would_change_the_address_is_refused_without_showing_it() {
+        for key in [
+            "../SENTINEL",
+            "SENTINEL?a",
+            "SENTINEL#",
+            "SENT INEL",
+            "SENTINEL%2F",
+        ] {
+            let refused = Key::find_after(key, |_| None, Path::new("")).unwrap_err();
+            let shown = format!("{refused} {refused:?}");
+            assert!(!shown.contains("SENT"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn debug_does_not_show_it() {
+        let key = Key::find_after("SENTINEL", |_| None, Path::new("")).unwrap();
+        assert!(!format!("{key:?}").contains("SENTINEL"));
+    }
+}

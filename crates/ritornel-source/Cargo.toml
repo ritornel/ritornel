@@ -33,6 +33,8 @@ tokio = { version = "1.54.1", features = ["macros", "sync", "time"], optional = 
 url = { version = "2.5.8", optional = true }
 
 [dev-dependencies]
+# A folder of its own for each test that reads a credential from one.
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "test-util"] }
 
 [lints]

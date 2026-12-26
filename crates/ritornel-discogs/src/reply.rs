@@ -1,4 +1,4 @@
-//! Reads Discogs's replies about a release and about a master's editions.
+//! Reads Discogs's replies about a release, a master's editions and an artist.
 //! It uses no network and no clock, so the same reply always reads the
 //! same.
 
@@ -171,7 +171,6 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
 
     let media = release.formats.iter().map(|of| of.name.clone());
     let media = media.collect();
-    let pictures = release.images.into_iter().filter(|of| !of.uri.is_empty());
     let artists: Vec<_> = release.artists.iter().map(Artist::credited).collect();
     let year = release.year.and_then(|year| year.try_into().ok());
     let formats = release.formats.into_iter().filter_map(|format| format.name);
@@ -206,13 +205,39 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
             .collect(),
         details: Details {
             media,
-            pictures: pictures.map(Image::read).collect(),
+            pictures: pictures(release.images),
             labels: release.labels.into_iter().map(OnLabel::read).collect(),
             genres: release.genres,
             styles: release.styles,
             ..Details::default()
         },
     })
+}
+
+/// The parts of an artist that are read. Discogs leaves the list out for one
+/// without pictures.
+#[derive(Deserialize)]
+struct ArtistPage {
+    /// Not used: a reply without it is about no artist.
+    #[serde(rename = "id")]
+    _id: NonZeroU64,
+    #[serde(default, deserialize_with = "usable")]
+    images: Vec<Image>,
+}
+
+/// Reads the pictures of an artist, the main ones first and otherwise in
+/// Discogs's order.
+pub(crate) fn read_artist_pictures(body: &str) -> Result<Vec<Picture>, Error> {
+    let artist: ArtistPage = parse("artist", body)?;
+    let mut pictures = pictures(artist.images);
+    pictures.sort_by_key(|picture| !picture.is_primary);
+    Ok(pictures)
+}
+
+/// The pictures that have an address.
+fn pictures(images: Vec<Image>) -> Vec<Picture> {
+    let images = images.into_iter().filter(|of| !of.uri.is_empty());
+    images.map(Image::read).collect()
 }
 
 impl Image {

@@ -11,9 +11,10 @@
 //! [`EditionSource`] too. [`DiscSource`] says which releases have a CD, as
 //! observations to identify an album by, where a catalogue's reply is kept
 //! to correct the library by; MusicBrainz is the first. [`PictureSource`] says
-//! which pictures there are of an album, and downloads one; the Cover Art
-//! Archive (in `ritornel-musicbrainz`), iTunes (`ritornel-itunes`) and Discogs
-//! are three.
+//! which pictures there are of an album or an artist, and downloads one; the
+//! Cover Art Archive (in `ritornel-musicbrainz`), iTunes (`ritornel-itunes`),
+//! Discogs, Fanart.tv (`ritornel-fanarttv`), TheAudioDB (`ritornel-theaudiodb`)
+//! and Wikimedia Commons (`ritornel-wikimedia`) are six.
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
@@ -36,6 +37,11 @@ mod discs;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod pictures;
+#[cfg(feature = "client")]
+mod platform;
+#[cfg(feature = "client")]
+pub mod secret;
+mod subjects;
 
 use std::fmt;
 use std::future::Future;
@@ -45,10 +51,11 @@ use std::time::Duration;
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Role, Scope, Track,
-    TrackKind, class,
+    TrackKind, class, is_mbid,
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
 pub use pictures::{Download, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource};
+pub use subjects::{SubjectKind, SubjectLinks, is_wikidata_id};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -1,0 +1,27 @@
+[package]
+name = "ritornel-wikimedia"
+description = "Wikimedia Commons as a picture source: asks it for the pictures of a Wikidata item, or for a file by name."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A client that asks nothing beyond loopback, for tests. Nothing else turns it
+# on.
+fake = ["ritornel-source/fake"]
+
+[dependencies]
+ritornel-source = { workspace = true, features = ["client"] }
+# A reply is read into types. The workspace already builds these versions.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# File names are written into an address. reqwest builds this version.
+url = "2.5.8"
+
+[dev-dependencies]
+ritornel-source = { workspace = true, features = ["fake"] }
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

@@ -6,6 +6,7 @@
 mod limiter;
 mod picture;
 
+use std::fmt;
 use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -107,15 +108,16 @@ enum Failure {
 }
 
 /// An async HTTP client of one web service, driven on the caller's Tokio
-/// runtime. `Debug` does not show its credential.
-#[derive(Debug)]
+/// runtime. `Debug` shows neither its credentials nor its address, whose path
+/// may hold one.
 pub struct Client {
     /// The service's name, for errors.
     name: &'static str,
     http: reqwest::Client,
     /// Ends in `/`.
     base_url: Url,
-    authorization: Option<HeaderValue>,
+    /// The headers that say who asks, each marked as sensitive.
+    credentials: HeaderMap,
     habits: Habits,
     limiter: Limiter,
     stopped: watch::Sender<bool>,
@@ -170,14 +172,6 @@ impl Client {
         if !base_url.path().ends_with('/') {
             base_url.set_path(&format!("{}/", base_url.path()));
         }
-        let authorization = authorization
-            .map(HeaderValue::from_str)
-            .transpose()
-            .map_err(|_| Error::source(format!("{name}'s credential cannot be sent")))?
-            .map(|mut value| {
-                value.set_sensitive(true);
-                value
-            });
         let headers = [(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))];
         let mut http = reqwest::Client::builder();
         // A loopback address takes no proxy.
@@ -194,15 +188,33 @@ impl Client {
             .retry(reqwest::retry::never())
             .build()
             .map_err(|error| Error::source(format!("cannot make {name}'s client: {error}")))?;
-        Ok(Self {
+        let client = Self {
             name,
             http,
             base_url,
-            authorization,
+            credentials: HeaderMap::new(),
             habits: Habits::default(),
             limiter: Limiter::new(pace, concurrency, backoff, jitter),
             stopped: watch::Sender::new(false),
-        })
+        };
+        match authorization {
+            Some(value) => client.with_credential(AUTHORIZATION.as_str(), value),
+            None => Ok(client),
+        }
+    }
+
+    /// The same client, for a service that takes a credential in this header.
+    /// It goes where the authorization goes: to the service itself, and never
+    /// with the request for a picture.
+    pub fn with_credential(mut self, header: &str, value: &str) -> Result<Self, Error> {
+        let name = HeaderName::from_bytes(header.as_bytes()).ok();
+        let value = HeaderValue::from_str(value).ok();
+        let (name, mut value) = name
+            .zip(value)
+            .ok_or_else(|| Error::source(format!("{}'s credential cannot be sent", self.name)))?;
+        value.set_sensitive(true);
+        self.credentials.insert(name, value);
+        Ok(self)
     }
 
     /// The same client, for a service with these habits.
@@ -331,8 +343,8 @@ impl Client {
             Wanted::Picture => "image/jpeg, image/png",
         };
         let mut request = self.http.get(url.clone()).header(ACCEPT, accept);
-        if let Some(authorization) = self.authorization.as_ref().filter(|_| is_own) {
-            request = request.header(AUTHORIZATION, authorization);
+        if is_own {
+            request = request.headers(self.credentials.clone());
         }
         let mut response = request
             .send()
@@ -428,6 +440,16 @@ impl Client {
             status,
             body: bytes,
         })
+    }
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("name", &self.name)
+            .field("habits", &self.habits)
+            .field("limiter", &self.limiter)
+            .finish_non_exhaustive()
     }
 }
 
@@ -660,6 +682,78 @@ mod tests {
             broken.unwrap_err().to_string(),
             "Tin Weather's credential cannot be sent"
         );
+    }
+
+    #[tokio::test]
+    async fn credential_in_a_header_of_its_own_goes_to_the_service_alone() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), Some("Token")).unwrap();
+        let client = client.with_credential("api-key", "SENTINEL").unwrap();
+        fake.reply("busy".to_owned(), 503, &[], "");
+        let failed = get(&client, "busy").await.unwrap_err();
+        let there = format!("{}there", fake.base_url());
+        fake.reply("moved".to_owned(), 302, &[("Location", &there)], "");
+        for path in ["moved", "front"] {
+            download(&client, &format!("{}{path}", fake.base_url()))
+                .await
+                .unwrap();
+        }
+        let sent = fake.seen().into_iter().map(|seen| {
+            let key = seen.header("api-key").map(str::to_owned);
+            (seen.path, seen.authorization, key)
+        });
+        for (path, authorization, key) in sent {
+            let expected = match path.as_str() {
+                "/api/busy" => ("Token", Some("SENTINEL")),
+                _ => ("", None),
+            };
+            assert_eq!((authorization.as_str(), key.as_deref()), expected, "{path}");
+        }
+        for shown in [
+            format!("{client:?}"),
+            format!("{:?}", client.join(Priority::Interactive)),
+            format!("{failed:?} {failed}"),
+            format!("{:?}", fake.seen()),
+        ] {
+            assert!(!shown.contains("SENTINEL"), "{shown}");
+        }
+        for (header, value) in [("api-key", "SENTINEL\n"), ("api key", "SENTINEL")] {
+            let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+            let broken = client.with_credential(header, value).unwrap_err();
+            let why = "Tin Weather's credential cannot be sent";
+            assert_eq!(broken.to_string(), why);
+        }
+    }
+
+    #[tokio::test]
+    async fn key_in_the_address_is_never_shown() {
+        let fake = fake();
+        let address = format!("{}SENTINEL", fake.base_url());
+        let client = Client::on_loopback(&TIN_WEATHER, &address, None).unwrap();
+        let answers = [
+            ("busy", 503),
+            ("failed", 500),
+            ("denied", 403),
+            ("wrong", 400),
+            ("moved", 302),
+            ("page", 200),
+        ];
+        let elsewhere = [("Location", "http://localhost/")];
+        for (path, status) in answers {
+            fake.reply(format!("SENTINEL/{path}"), status, &elsewhere, "");
+            let failed = get(&client, path).await.unwrap_err();
+            let shown = format!("{failed:?} {failed}");
+            assert!(!shown.contains("SENTINEL"), "{shown}");
+        }
+        let outside = get(&client, "../nothing").await.unwrap_err();
+        let gone = Client::new(&TIN_WEATHER, "http:SENTINEL:x", None).unwrap_err();
+        let lookup = client.join(Priority::Interactive);
+        for shown in [
+            format!("{client:?} {lookup:?}"),
+            format!("{outside:?} {gone:?}"),
+        ] {
+            assert!(!shown.contains("SENTINEL"), "{shown}");
+        }
     }
 
     #[tokio::test]
