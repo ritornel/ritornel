@@ -284,10 +284,10 @@ pub(crate) struct CoreServices {
     pub(crate) credits: Option<crate::crediting::CreditServices>,
     /// Who is asked for covers. None when online lookups are off for this run, or
     /// nobody may be asked.
-    pub(crate) covers: Option<crate::artwork::CoverServices>,
+    pub(crate) covers: Option<crate::artwork::ArtworkServices>,
     /// Which cover comes before which, also with lookups off. None is the policy as
     /// shipped.
-    pub(crate) cover_policy: Option<ritornel_engine::artwork::CoverPolicy>,
+    pub(crate) cover_policy: Option<ritornel_engine::artwork::ArtworkPolicy>,
     /// What the settings have of all three.
     pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is

@@ -17,7 +17,7 @@
 //!   how a provider's release reads to the merge of credits
 //!   ([`album_credits`]).
 //! - What an album's covers are looked for by ([`artwork`]), and what a listener
-//!   chooses from ([`cover_tiles`]).
+//!   chooses from ([`artwork_tiles`]).
 //! - Backups, portable sync, and `library.db`/`server.db` inspection (`inspect`).
 //!
 //! Nothing reads the system clock or the system's random numbers directly.
@@ -43,11 +43,11 @@ mod answer_tests;
 mod artist_pictures_tests;
 pub mod artwork;
 #[cfg(test)]
-mod artwork_tests;
-pub mod backup;
+mod artwork_choice_tests;
 #[cfg(test)]
-mod cover_choice_tests;
-pub mod cover_tiles;
+mod artwork_tests;
+pub mod artwork_tiles;
+pub mod backup;
 
 #[cfg(test)]
 mod covers_tests;

@@ -6,8 +6,8 @@ const DAYS_30: i64 = 30 * 86_400_000;
 /// Said a moment ago.
 const NONE: Answer = NotThere { at_ms: NOW - 1 };
 
-fn policy() -> CoverPolicy {
-    CoverPolicy::shipped().unwrap()
+fn policy() -> ArtworkPolicy {
+    ArtworkPolicy::shipped().unwrap()
 }
 
 /// The key of a rule by its name, such as `itunes.names`.
@@ -136,7 +136,7 @@ mod order {
             ]
             discogs.linked_release.on = false
             "#;
-        let policy = CoverPolicy::effective(&overrides.parse().unwrap()).unwrap();
+        let policy = ArtworkPolicy::effective(&overrides.parse().unwrap()).unwrap();
         let order = policy.in_order(&keys);
         assert_eq!(order, [at(3, 0), at(2, 0), at(1, 0), at(0, 0)]);
         assert_eq!(policy.automatic(&keys), Some(at(3, 0)));
@@ -262,7 +262,7 @@ mod steps {
         assert_eq!(next(&of(NOW + DAYS_30)), NextStep::Done(None));
         assert_eq!(next(&of(i64::MIN)), NextStep::Ask(0));
         let week = "not_there_days = 7".parse().unwrap();
-        let week = CoverPolicy::effective(&week).unwrap();
+        let week = ArtworkPolicy::effective(&week).unwrap();
         let of_week = of(NOW - DAYS_30 / 30 * 7);
         assert_eq!(week.next_step(&of_week, NOW), NextStep::Ask(0));
         assert_eq!(next(&of_week), NextStep::Done(None));
