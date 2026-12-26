@@ -5,7 +5,7 @@
 //!
 //! To write the snapshots again after adding a migration: `mise run schema`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
@@ -63,7 +63,9 @@ fn dump(database: &str, migrations: &[Migration]) -> String {
 }
 
 fn check(file: &str, database: &str, migrations: &[Migration]) {
-    let path = Path::new("../../schema").join(file);
+    let package =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("run snapshots with Cargo or nextest");
+    let path = PathBuf::from(package).join("../../schema").join(file);
     let produced = dump(database, migrations);
     if std::env::var_os(BLESS).is_some() {
         std::fs::write(&path, &produced).unwrap();

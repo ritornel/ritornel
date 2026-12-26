@@ -11,7 +11,7 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     let dir = scratch.data_dir();
     let music = scratch.0.join("music");
     std::fs::create_dir_all(&music).unwrap();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let fixtures = Path::new("../../fixtures/audio");
     for name in ["a.mp3", "a.retagged.mp3", "rg.mp3"] {
         std::fs::copy(fixtures.join(name), music.join(name)).unwrap();
     }

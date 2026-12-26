@@ -18,9 +18,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     // lossy in a container no tag is written to.
     for name in ["b.no-artist.flac", "a.retagged.mp3", "a.ogg"] {
         std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/audio")
-                .join(name),
+            Path::new("../../fixtures/audio").join(name),
             music.join(name),
         )
         .unwrap();

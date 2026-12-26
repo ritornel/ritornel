@@ -101,6 +101,9 @@ only("ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-domain"
 forbid("ritornel-transcode", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-playback", "ritornel-audio", "ritornel-contract", "ritornel-domain", "ritornel-store", "ritornel-windows")
 forbid("ritornel-playback", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-source", "ritornel-transcode", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-sync", "hyper", "axum", "reqwest", "scrobl", "souvlaki", "zbus", "mdns-sd")
+# The helper also builds in headless tests without platform audio libraries.
+only("workspace-hack")
+forbid("workspace-hack", "alsa", "alsa-sys", "cpal", "souvlaki")
 only("ritornel-build")
 only("ritornel-crop")
 only("ritornel-contract")

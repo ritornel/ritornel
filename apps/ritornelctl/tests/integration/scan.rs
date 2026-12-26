@@ -20,7 +20,7 @@ fn scratch() -> Scratch {
 /// A folder of the audio fixtures: three files that are audio, and one
 /// that is not.
 fn music(scratch: &Scratch) -> PathBuf {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let fixtures = Path::new("../../fixtures/audio");
     // The path a scan is given is made real, so the test names it so.
     let folder = scratch.0.canonicalize().unwrap().join("music");
     for (to, fixture) in [

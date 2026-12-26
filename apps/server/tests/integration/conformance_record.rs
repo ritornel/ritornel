@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
@@ -442,7 +442,10 @@ fn project_capabilities_for_build(value: &mut Value) {
 }
 
 fn fixture_path(name: &str) -> PathBuf {
-    Path::new("../../crates/ritornel-client/tests/conformance/fixtures")
+    let package =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("run snapshots with Cargo or nextest");
+    PathBuf::from(package)
+        .join("../../crates/ritornel-client/tests/conformance/fixtures")
         .join(format!("{name}.json"))
 }
 
