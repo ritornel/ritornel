@@ -648,9 +648,32 @@ mod covers {
         assert_done(&fronts(&offers), Some(at(0, 0)));
         offers[4] = square(1200);
         assert_done(&fronts(&offers), Some(at(0, 0)));
-        // One that was no picture does not count.
-        offers[1] = of_no_size(Dropped);
-        assert_done(&fronts(&offers), Some(at(0, 4)));
+    }
+
+    /// So a release with many broken fronts is not gone through.
+    #[test]
+    fn dropped_front_counts_among_the_four() {
+        const DROPPED: Offered = of_no_size(Dropped);
+        for first in [sized(1200, 1020), square(200)] {
+            for last in [PENDING, square(1200)] {
+                let offers = [first, DROPPED, DROPPED, DROPPED, last];
+                assert_done(&fronts(&offers), Some(at(0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn four_fronts_start_at_the_first_that_may_show() {
+        const DROPPED: Offered = of_no_size(Dropped);
+        assert_eq!(
+            next(&fronts(&[DROPPED, DROPPED, DROPPED, DROPPED, PENDING])),
+            download(0, 4)
+        );
+        let (unfolded, spine) = (sized(2000, 1000), sized(1200, 1020));
+        let mut offers = [unfolded, DROPPED, spine, DROPPED, DROPPED, PENDING, PENDING];
+        assert_eq!(next(&fronts(&offers)), download(0, 5));
+        offers[5] = DROPPED;
+        assert_done(&fronts(&offers), Some(at(0, 2)));
     }
 
     /// The same bound holds where the first are small.

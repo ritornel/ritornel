@@ -12,8 +12,8 @@ const SMALL: u32 = 300;
 /// What a cover has that ends the search for a larger one.
 const LARGE: u32 = 500;
 
-/// How many fronts of the Cover Art Archive are looked at by one key, once one of them
-/// can show. Some releases have dozens.
+/// How many fronts of the Cover Art Archive are looked at by one key, from the first that
+/// can show. One that was dropped counts too. Some releases have dozens.
 const FRONTS: usize = 4;
 
 /// Whether the shorter side is less than so many hundredths of the longer one.
@@ -66,10 +66,10 @@ pub(super) struct Search<F> {
     fallback: Option<Found>,
 }
 
-impl<F: FnMut(NextStep, Option<i64>) -> bool> Search<F> {
-    /// One that gives each step that would tell more to `takes`, with when the source said
-    /// that it has nothing if it did. That says whether to end with the step. The search
-    /// goes on without it otherwise.
+impl<F: FnMut(Option<i64>) -> bool> Search<F> {
+    /// One that asks `takes` at each step that would tell more whether to end with it. That
+    /// is given when the source said that it has nothing, if it did. The search goes on
+    /// without the step otherwise.
     pub(super) fn new(role: ArtworkRole, only_stored: bool, takes: F) -> Self {
         Self {
             role,
@@ -100,7 +100,7 @@ impl<F: FnMut(NextStep, Option<i64>) -> bool> Search<F> {
 
     /// An error is the step that ends the search.
     pub(super) fn step(&mut self, step: NextStep, none_at: Option<i64>) -> Result<(), NextStep> {
-        if (self.takes)(step, none_at) {
+        if (self.takes)(none_at) {
             return Err(step);
         }
         Ok(())
@@ -133,28 +133,25 @@ impl<F: FnMut(NextStep, Option<i64>) -> bool> Search<F> {
     ) -> Result<(), NextStep> {
         let is_cover = self.role == ArtworkRole::Cover;
         let of_archive = is_cover && by.kind.is_of_archive();
-        let offers = offers.iter().enumerate();
-        let usable = offers.filter(|(_, is)| is.picture != Picture::Dropped);
-        let usable: Vec<(At, Offered)> =
-            usable.map(|(offer, is)| (At { key, offer }, *is)).collect();
-        let most = if of_archive { FRONTS } else { usable.len() };
-        let mut has_one = false;
-        for (place, (at, is)) in usable.iter().enumerate() {
-            if has_one && place >= most {
+        let mut end = offers.len();
+        for (offer, is) in offers.iter().enumerate() {
+            if offer >= end {
                 break;
             }
-            let Some(mut cover) = self.judged(*at, *is)? else {
+            let Some(mut cover) = self.judged(At { key, offer }, *is)? else {
                 continue;
             };
-            has_one = true;
+            if of_archive {
+                end = end.min(offer + FRONTS);
+            }
             if of_archive && cover.is_askew() {
                 // One that cannot be had now is not waited for, as there is one to show.
-                let others = usable.iter().take(most).skip(place + 1);
-                for (at, is) in others {
+                let others = offers.iter().enumerate().take(end).skip(offer + 1);
+                for (offer, is) in others {
                     if is.picture == Picture::NotNow && is.size.is_none() {
                         continue;
                     }
-                    let other = self.judged(*at, *is)?;
+                    let other = self.judged(At { key, offer }, *is)?;
                     if let Some(other) = other.filter(|other| other.is_instead_of(&cover)) {
                         cover = other;
                         break;
