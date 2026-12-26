@@ -295,7 +295,7 @@ impl Album {
 
     fn reset_revision_line(&mut self) {
         self.reading = None;
-        self.credits.drop_read();
+        self.credits.reconnected();
         self.revision = 0;
     }
 
@@ -1414,24 +1414,20 @@ impl Render for Album {
             expects_portrait: false,
             portrait: None,
             picture: (1., 1.),
-            line: Some(
+            // In the light the header is a band of its own, to both edges, and
+            // needs none.
+            line: theme::dark().then(|| {
                 canvas(
                     |_, _, _| (),
                     move |at, (), window, _| {
-                        // In the light the header is a band of its own, to both
-                        // edges.
-                        let long = if theme::dark() {
-                            layout.line(cover_at())
-                        } else {
-                            tracks_width
-                        };
+                        let long = layout.line(cover_at());
                         let line = Bounds::new(at.origin, size(px(long), px(1.)));
                         window.paint_quad(gpui::fill(line, theme::on_media::line()));
                     },
                 )
                 .h(px(1.))
-                .into_any_element(),
-            ),
+                .into_any_element()
+            }),
         };
         let actions = Actions {
             up: Rc::new(|page: &mut Self, cx: &mut Context<Self>| page.up_to_artist(cx)),

@@ -288,6 +288,7 @@ pub(crate) mod credits {
     pub(crate) const TITLE: &str = "Credits";
     pub(crate) const LOOKING: &str = "Looking up credits…";
     pub(crate) const SHOW_LESS: &str = "Show less";
+    pub(crate) const HIDE_LATER: &str = "Hide more credits";
     pub(crate) const NOT_THIS: &str = "Not this album";
     pub(crate) const REMOVED: &str = "Match removed";
     pub(crate) const UNDO: &str = "Undo";
@@ -327,7 +328,7 @@ pub(crate) mod credits {
 
     /// The entries that the server left out.
     pub(crate) fn left_out(count: u32) -> Option<String> {
-        (count > 0).then(|| format!("and {} more", super::thousands(count.into())))
+        (count > 0).then(|| format!("{} not shown", plural(count.into(), "more credit")))
     }
 
     /// The number and the disc that the page's track list has for each track of
@@ -460,7 +461,9 @@ pub(crate) mod credits {
             CreditState::Failed => Some(format!(
                 "Couldn’t get credits from {name}. Trying again within an hour."
             )),
-            CreditState::TokenRefused => Some(format!("{name} rejected the access token.")),
+            CreditState::TokenRefused => Some(format!(
+                "{name} rejected the access token. Update it on the server and restart."
+            )),
             CreditState::Unreadable => Some(format!("Couldn’t read the credits from {name}.")),
             _ => None,
         }
@@ -486,11 +489,15 @@ pub(crate) mod credits {
     }
 
     /// Why a call about the match failed. The server's own words are for when it
-    /// refused, and say nothing to a person of a row that is out of date.
+    /// refused, and say nothing to a person of a row that is out of date or of a
+    /// permission.
     fn failure(what: &str, error: &Error) -> String {
         match error {
             Error::Call(refused) if refused.kind() == ErrorCode::PlanStale => {
                 "The match changed. Check the album and try again.".to_owned()
+            }
+            Error::Call(refused) if refused.kind() == ErrorCode::Forbidden => {
+                format!("{what}: you don’t have permission to change the library.")
             }
             Error::Call(refused) if refused.reason() != Some(ErrorReason::HubUnreachable) => {
                 format!("{what}: {}.", refused.message.trim_end_matches('.'))
@@ -929,7 +936,8 @@ mod credit_tests {
         assert_eq!(show_later(1), "Show 1 more credit");
         assert_eq!(show_later(1200), "Show 1,200 more credits");
         assert_eq!(left_out(0), None);
-        assert_eq!(left_out(40).as_deref(), Some("and 40 more"));
+        assert_eq!(left_out(1).as_deref(), Some("1 more credit not shown"));
+        assert_eq!(left_out(40).as_deref(), Some("40 more credits not shown"));
     }
 
     fn provider(name: &str, state: CreditState) -> CreditProvider {
@@ -952,7 +960,7 @@ mod credit_tests {
         );
         assert_eq!(
             said(CreditState::TokenRefused),
-            line("Discogs rejected the access token.")
+            line("Discogs rejected the access token. Update it on the server and restart.")
         );
         assert_eq!(
             said(CreditState::Unreadable),
@@ -1039,6 +1047,11 @@ mod credit_tests {
         assert_eq!(
             not_removed(&stale),
             "The match changed. Check the album and try again."
+        );
+        let words = "identification.refuse requires library:write";
+        assert_eq!(
+            not_removed(&refused(ErrorCode::Forbidden, words)),
+            "Couldn’t remove the match: you don’t have permission to change the library."
         );
     }
 

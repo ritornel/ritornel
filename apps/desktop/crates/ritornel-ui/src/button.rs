@@ -113,6 +113,7 @@ pub struct Button {
     collapse: f32,
     joined: f32,
     menu_open: bool,
+    expanded: Option<bool>,
     on_click: Option<OnClick>,
 }
 
@@ -138,6 +139,7 @@ impl Button {
             collapse: 0.,
             joined: 0.,
             menu_open: false,
+            expanded: None,
             on_click: None,
         }
     }
@@ -172,6 +174,12 @@ impl Button {
     /// Keeps the playback menu control marked while its menu is open.
     pub fn menu_open(mut self, open: bool) -> Self {
         self.menu_open = open;
+        self
+    }
+
+    /// Whether what it opens on the page is open (`aria_expanded`).
+    pub fn expanded(mut self, open: bool) -> Self {
+        self.expanded = Some(open);
         self
     }
 
@@ -314,6 +322,7 @@ impl RenderOnce for Button {
                 .when(self.disabled, |button| button.opacity(theme::DISABLED))
                 .role(A11yRole::Button)
                 .aria_label(self.name.unwrap_or_else(|| self.label.clone()))
+                .when_some(self.expanded, StatefulInteractiveElement::aria_expanded)
                 .when(!busy && !self.disabled, |button| {
                     button
                         .keyboard_focus(match role {

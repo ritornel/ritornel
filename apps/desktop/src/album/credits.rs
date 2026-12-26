@@ -44,7 +44,8 @@ pub(super) struct Credits {
     /// shows. A group can be set to show another between two reads.
     shown: Option<Shown>,
     reading: Option<Task<()>>,
-    /// Whether something changed while nothing could be read.
+    /// Whether the credits are to be read at the next chance: something changed
+    /// while nothing could be read, or the last read failed.
     missed: bool,
     /// The headings that show everybody, by their words.
     open: Vec<&'static str>,
@@ -59,6 +60,9 @@ pub(super) struct Credits {
 
 /// An answer of `albums.credits` in the words that the page says it in.
 struct Shown {
+    /// Whether it is about other tracks than the page lists. The match may then
+    /// be of files that the listener has not been shown, and is not to be refused.
+    stale: bool,
     matched: Option<Match>,
     sections: Vec<Section>,
     left_out: Option<SharedString>,
@@ -155,32 +159,30 @@ impl Entry {
 
 impl Shown {
     fn of(answer: &AlbumCredits, tracks: &[ritornel_contract::TrackRow]) -> Self {
-        let section = |of: &ritornel_contract::CreditSection, printed: &Printed| {
-            Some(Section {
-                heading: words::heading(&of.heading)?,
-                later: of.secondary,
-                entries: of.entries.iter().map(|e| Entry::of(e, printed)).collect(),
-            })
-        };
         // Who is on which tracks is no use for other tracks than the page has.
         // An answer without sections names none.
         let printed = Printed::of(&answer.track_ids, tracks);
-        let is_stale = printed.is_none() && !answer.sections.is_empty();
-        let sections = answer
-            .sections
-            .iter()
-            .zip(std::iter::repeat(printed.as_ref()));
-        let looking = is_stale.then(|| words::LOOKING.to_owned());
+        let stale = printed.is_none() && !answer.sections.is_empty();
+        let sections = printed.as_ref().map_or_else(Vec::new, |printed| {
+            let section = |of: &ritornel_contract::CreditSection| {
+                Some(Section {
+                    heading: words::heading(&of.heading)?,
+                    later: of.secondary,
+                    entries: of.entries.iter().map(|e| Entry::of(e, printed)).collect(),
+                })
+            };
+            answer.sections.iter().filter_map(section).collect()
+        });
+        let looking = stale.then(|| words::LOOKING.to_owned());
         let fetched = || {
-            let all = answer.providers.iter();
-            all.filter(|of| of.state == CreditState::Fetched)
+            let providers = answer.providers.iter();
+            providers.filter(|of| of.state == CreditState::Fetched)
         };
         Self {
-            sections: sections
-                .filter_map(|(of, printed)| section(of, printed?))
-                .collect(),
+            stale,
+            sections,
             left_out: words::left_out(answer.more_entries)
-                .filter(|_| !is_stale)
+                .filter(|_| !stale)
                 .map(Into::into),
             state: words::states(&answer.providers).or(looking).map(Into::into),
             sources: fetched()
@@ -235,16 +237,11 @@ fn dot() -> Div {
     div().text_color(theme::faint()).child("\u{a0}·\u{a0}")
 }
 
-/// Opens a service's page in the browser. The address comes from the service.
-fn open_page(url: &str, cx: &gpui::App) {
-    if url.starts_with("https://") || url.starts_with("http://") {
-        cx.open_url(url);
-    }
-}
-
-/// A name that opens its page in the browser, or only the name without one.
+/// A name that opens its page in the browser, or only the name without one. The
+/// address comes from a service, and only one of the web is a page.
 fn linked(id: impl Into<gpui::ElementId>, name: SharedString, page: Option<String>) -> Div {
-    let Some(page) = page else {
+    let is_web = |url: &String| url.starts_with("https://") || url.starts_with("http://");
+    let Some(page) = page.filter(is_web) else {
         return div().child(name);
     };
     let selector = name.clone();
@@ -256,7 +253,7 @@ fn linked(id: impl Into<gpui::ElementId>, name: SharedString, page: Option<Strin
             .keyboard_button(name.clone(), theme::focus_ring())
             .hover(|style| style.underline())
             .active(theme::pressed)
-            .on_click(move |_, _, cx| open_page(&page, cx))
+            .on_click(move |_, _, cx| cx.open_url(&page))
             .child(name),
     ))
 }
@@ -309,24 +306,24 @@ impl Album {
         if self.credits.missed {
             return;
         }
-        let client = Arc::clone(&self.net.client);
-        // A server that has said what it can do, and is older than the call.
-        if client
-            .descriptor()
-            .is_some_and(|of| !of.can::<AlbumsCredits>())
-        {
+        if self.net.predates::<AlbumsCredits>() {
             self.credits = Credits::default();
             return;
         }
+        let client = Arc::clone(&self.net.client);
         let params = AlbumGetParams { album: self.album };
         let read = self
             .net
             .rt()
             .spawn(async move { client.call::<AlbumsCredits>(&params).await });
         self.credits.reading = Some(cx.spawn(async move |page, cx| {
-            // What could not be read leaves what is shown as it was.
-            let Ok(Ok(answer)) = read.await else { return };
+            let answer = read.await;
             let _ = page.update(cx, |page, cx| {
+                let Ok(Ok(answer)) = answer else {
+                    // What is shown stays as it was, until the next visit.
+                    page.credits.missed = true;
+                    return;
+                };
                 page.credits.answer = Some(answer);
                 page.arrange_credits();
                 cx.notify();
@@ -352,7 +349,7 @@ impl Album {
 
     /// The match is not this album.
     fn refuse_match(&mut self, cx: &mut Context<Self>) {
-        let shown = self.credits.shown.as_ref();
+        let shown = self.credits.shown.as_ref().filter(|of| !of.stale);
         let Some(matched) = shown.and_then(|of| of.matched.as_ref()) else {
             return;
         };
@@ -372,14 +369,15 @@ impl Album {
                 let decision = done.decision_id;
                 credits.removed = Some(Removed { release, decision });
                 // What is known of the release has the match.
-                credits.answer = credits.answer.take().filter(|of| of.release_id != release);
+                credits.answer = None;
             },
             words::not_removed,
             cx,
         );
     }
 
-    /// Takes the refusal back, which has the hub look for the album again.
+    /// Takes the refusal back. The match does not return with it: the hub looks
+    /// for the album again, if it looks albums up.
     fn undo_refusal(&mut self, removed: Removed, cx: &mut Context<Self>) {
         self.decide::<IdentificationUndo>(
             Subject::Refusal(removed),
@@ -477,6 +475,7 @@ impl Album {
     /// another, or to take that back.
     fn match_line(&self, removed: Option<Removed>, cx: &mut Context<Self>) -> Div {
         let credits = &self.credits;
+        let may_change = self.net.changes_library;
         let line = div()
             .mt(px(2.))
             .flex()
@@ -489,7 +488,10 @@ impl Album {
                 .compact()
                 .busy(credits.deciding.is_some())
         };
-        let line = if let Some(of) = credits.shown.as_ref().and_then(|of| of.matched.as_ref()) {
+        // Its ground under the pointer keeps clear of the words beside it.
+        let apart = |button: Button| div().mx(px(theme::space::SM)).child(button);
+        let shown = credits.shown.as_ref();
+        let line = if let Some(of) = shown.and_then(|of| of.matched.as_ref()) {
             line.child(of.how)
                 .child(dot())
                 .child(
@@ -502,16 +504,21 @@ impl Album {
                     line.child(dot())
                         .child(div().max_w_full().child(of.facts.clone()))
                 })
-                .when(of.named.is_some(), |line| {
-                    let button = button("not-this-album", words::NOT_THIS);
-                    line.child(button.on_click(cx.listener(|page, _, _, cx| page.refuse_match(cx))))
+                .when(may_change && of.named.is_some(), |line| {
+                    let button = button("not-this-album", words::NOT_THIS)
+                        .disabled(shown.is_some_and(|of| of.stale))
+                        .on_click(cx.listener(|page, _, _, cx| page.refuse_match(cx)));
+                    line.child(apart(button))
                 })
         } else if let Some(removed) = removed {
-            let button = button("undo-not-this-album", words::UNDO);
-            line.child(words::REMOVED)
-                .child(button.on_click(cx.listener(move |page, _, _, cx| {
-                    page.undo_refusal(removed, cx);
-                })))
+            line.child(words::REMOVED).when(may_change, |line| {
+                let button = button("undo-not-this-album", words::UNDO);
+                line.child(apart(button.on_click(cx.listener(
+                    move |page, _, _, cx| {
+                        page.undo_refusal(removed, cx);
+                    },
+                ))))
+            })
         } else {
             line
         };
@@ -540,11 +547,13 @@ impl Album {
             });
         let link = folded.map(|count| {
             let label = if self.credits.later {
-                words::SHOW_LESS.to_owned()
+                words::HIDE_LATER.to_owned()
             } else {
                 words::show_later(count)
             };
-            let link = Button::new("later-credits", label, Role::Quiet).compact();
+            let link = Button::new("later-credits", label, Role::Quiet)
+                .expanded(self.credits.later)
+                .compact();
             let toggle = cx.listener(|page, _, _, cx| {
                 page.credits.later = !page.credits.later;
                 cx.notify();
@@ -591,6 +600,7 @@ impl Album {
             let named = words::of_heading(&label, name);
             Button::new(id, label, Role::Quiet)
                 .name(named)
+                .expanded(is_open)
                 .compact()
                 .on_click(cx.listener(move |page, _, _, cx| {
                     let open = &mut page.credits.open;
@@ -658,7 +668,9 @@ impl Credits {
         let matched = self.shown.as_ref().and_then(|of| of.matched.as_ref());
         let is_there = |about: &Subject| match about {
             Subject::Match(named) => matched.and_then(|of| of.named.as_ref()) == Some(named),
-            Subject::Refusal(removed) => self.removed.as_ref() == Some(removed),
+            Subject::Refusal(removed) => {
+                removed.release == page.release_id && self.removed.as_ref() == Some(removed)
+            }
         };
         self.trouble = self.trouble.take().filter(|of| is_there(&of.about));
     }
@@ -670,8 +682,14 @@ impl Credits {
 
     /// A read under way is not to land: it is of an old session, or may be from
     /// before what the listener has decided. Another follows.
-    pub(super) fn drop_read(&mut self) {
+    fn drop_read(&mut self) {
         self.reading = None;
+    }
+
+    /// The server or its hub is back, so that it did not answer is of the past.
+    pub(super) fn reconnected(&mut self) {
+        self.drop_read();
+        self.trouble = None;
     }
 }
 

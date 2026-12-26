@@ -12,12 +12,14 @@ use std::sync::PoisonError;
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualContext as _, VisualTestContext, size};
 use ritornel_contract::{
-    ErrorCode, ErrorReason, Event, Id, LibraryChange, LibraryEvent, RpcError, ServerRole, TrackRow,
+    CONTRACT_VERSION, ClientKind, ErrorCode, ErrorReason, Event, HelloParams, Id, LibraryChange,
+    LibraryEvent, MIN_CONTRACT_VERSION, RpcError, ServerRole, TrackRow,
 };
 use serde_json::{Value, json};
 
 use super::*;
 use crate::album::tests::{album_json, history_json, open_with_link};
+use crate::history::tests::descriptor_with_contract;
 use crate::link::{CreditsChanged, Link, LinkEvent};
 use crate::net::Net;
 use crate::places::tests::{Answers, Asked, Gate, scripted, until};
@@ -224,6 +226,28 @@ impl<'a> Open<'a> {
         page.update(self.cx, |page, cx| page.seen(seen, cx));
     }
 
+    /// The server is a satellite, with a hub of this contract or one that is away.
+    fn linked_to(&mut self, hub: Option<u32>) {
+        let mut said = descriptor_with_contract(ServerRole::Satellite, CONTRACT_VERSION, hub);
+        if hub.is_none() {
+            (said.hub_permissions, said.hub_capabilities) = (None, None);
+        }
+        self.plan("server.hello", Ok(json!(said)));
+        let hello = crate::net::rt().block_on(self.client.hello(&HelloParams {
+            presence: None,
+            name: "ritornel-desktop-gpui".to_owned(),
+            kind: ClientKind::Desktop,
+            version: "0.2.0".to_owned(),
+            contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
+        }));
+        assert!(hello.is_ok(), "{hello:?}");
+        let net = Net::satellite(Arc::clone(&self.client), hub.is_some());
+        self.link
+            .update(self.cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
+        self.finished();
+    }
+
     fn trouble(&self) -> Option<String> {
         self.page.read_with(self.cx, |page, _| {
             let trouble = page.credits.trouble.as_ref();
@@ -390,7 +414,7 @@ fn what_did_not_fit_is_counted_at_the_end(cx: &mut TestAppContext) {
             .and_then(|of| of.left_out.clone())
     };
     let left_out = open.page.read_with(open.cx, |page, _| words(page));
-    assert_eq!(left_out.as_deref(), Some("and 40 more"));
+    assert_eq!(left_out.as_deref(), Some("40 more credits not shown"));
 }
 
 #[gpui::test]
@@ -468,8 +492,7 @@ fn only_web_addresses_are_opened(cx: &mut TestAppContext) {
     let mut answer = credited(vec![], vec![]);
     answer["identification"]["matched"]["link"] = json!("file:///etc/hosts");
     let mut open = Open::new(answer, cx);
-    open.click("page-Tin Weather");
-    assert_eq!(open.cx.opened_url(), None);
+    assert!(open.drawn("not-this-album") && !open.drawn("page-Tin Weather"));
 }
 
 #[gpui::test]
@@ -1000,4 +1023,150 @@ fn credits_of_other_tracks_are_held_back(cx: &mut TestAppContext) {
     open.change();
     open.finished();
     assert!(open.drawn("credit-performers 1") && !open.drawn("credits-state"));
+}
+
+/// Its track list is read later than its credits, or not at all.
+#[gpui::test]
+fn match_of_tracks_not_listed_is_not_refused(cx: &mut TestAppContext) {
+    let providers = vec![provider("Discogs", "fetched")];
+    let mut answer = credited(vec![section("performers", false, 1)], providers);
+    let mut open = Open::new(answer.clone(), cx);
+    answer["identification"]["seen"] = json!("seen-2");
+    answer["trackIds"] = json!((0..3).map(track_id).collect::<Vec<_>>());
+    answer["sections"][0]["entries"] = json!([]);
+    open.plan("albums.get", refused(ErrorCode::Unavailable, "busy"));
+    open.plan("albums.credits", Ok(answer.clone()));
+    open.event(6, vec![LibraryChange::Membership]);
+    open.finished();
+    assert!(open.drawn("page-Tin Weather") && open.drawn("from-discogs"));
+    open.click("not-this-album");
+    let page = open.page.clone();
+    page.update(open.cx, |page, cx| page.refuse_match(cx));
+    open.finished();
+    assert_eq!(open.asked.of("identification.refuse").len(), 0);
+
+    // With the list read, it is the row that goes with it.
+    let mut fewer = page_of(release(), 7);
+    let rows = fewer["tracks"].as_array().map(|rows| rows[..3].to_vec());
+    fewer["tracks"] = json!(rows);
+    open.plan("albums.get", Ok(fewer));
+    open.plan("history.album", Ok(history_json(7, 1)));
+    open.plan("albums.credits", Ok(answer));
+    open.event(7, vec![LibraryChange::Membership]);
+    open.finished();
+    open.plan("identification.refuse", Ok(done(decision(3))));
+    open.click("not-this-album");
+    open.finished();
+    let sent = open.asked.of("identification.refuse");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["seen"], json!("seen-2"));
+}
+
+/// What a satellite's hub can do is not known while it is away.
+#[gpui::test]
+fn undo_outlasts_a_hub_that_goes_away(cx: &mut TestAppContext) {
+    let answer = credited(vec![], vec![]);
+    let mut open = Open::new(answer.clone(), cx);
+    open.linked_to(Some(CONTRACT_VERSION));
+    open.plan("identification.refuse", Ok(done(decision(3))));
+    open.plan("albums.credits", Ok(refused_row(&[decision(3)], 0)));
+    open.click("not-this-album");
+    open.finished();
+
+    open.linked_to(None);
+    assert!(!open.client.can::<AlbumsCredits>());
+    let away = || {
+        let error = RpcError::new(ErrorCode::Unavailable, "no route to 10.0.0.4");
+        Err(error.with_reason(ErrorReason::HubUnreachable))
+    };
+    open.plan("identification.undo", away());
+    open.plan("albums.credits", away());
+    open.click("undo-not-this-album");
+    open.finished();
+    assert_eq!(open.trouble().as_deref(), Some("The hub doesn’t answer."));
+    assert!(open.drawn("credits-trouble") && open.drawn("undo-not-this-album"));
+
+    // Back, it does answer, and can be asked again.
+    open.plan("albums.credits", Ok(refused_row(&[decision(3)], 0)));
+    open.linked_to(Some(CONTRACT_VERSION));
+    assert_eq!(open.trouble(), None);
+    assert!(!open.drawn("credits-trouble") && open.drawn("undo-not-this-album"));
+    open.plan("identification.undo", Ok(done(decision(3))));
+    open.plan("albums.credits", Ok(answer));
+    open.click("undo-not-this-album");
+    open.finished();
+    assert_eq!(open.asked.of("identification.undo").len(), 2);
+    assert!(open.drawn("not-this-album") && !open.drawn("undo-not-this-album"));
+}
+
+#[gpui::test]
+fn older_hub_is_not_asked(cx: &mut TestAppContext) {
+    let mut open = Open::new(credited(vec![], vec![]), cx);
+    open.linked_to(Some(AlbumsCredits::SINCE - 1));
+    let before = open.reads();
+    open.change();
+    open.finished();
+    assert_eq!(open.reads(), before);
+    assert!(!open.drawn("credits"));
+}
+
+#[gpui::test]
+fn trouble_of_an_undo_is_not_said_of_another_release(cx: &mut TestAppContext) {
+    let mut open = Open::new(credited(vec![], vec![]), cx);
+    open.plan("identification.refuse", Ok(done(decision(3))));
+    open.plan("albums.credits", Ok(refused_row(&[decision(3)], 0)));
+    open.click("not-this-album");
+    open.finished();
+    open.plan("identification.undo", refused(ErrorCode::Invalid, "no"));
+    open.plan("albums.credits", Ok(refused_row(&[decision(3)], 0)));
+    open.click("undo-not-this-album");
+    open.finished();
+    assert!(open.drawn("credits-trouble"));
+
+    let other = about(other_release(), credited(vec![], vec![]));
+    open.show(other_release(), 6, Ok(other));
+    assert!(open.drawn("not-this-album") && !open.drawn("credits-trouble"));
+    assert_eq!(open.trouble(), None);
+    // The refusal of the first can still be taken back there.
+    open.show(release(), 7, Ok(refused_row(&[decision(3)], 0)));
+    assert!(open.drawn("undo-not-this-album") && !open.drawn("credits-trouble"));
+}
+
+#[gpui::test]
+fn listener_who_only_reads_is_offered_no_change(cx: &mut TestAppContext) {
+    let mut open = Open::new(credited(vec![], vec![]), cx);
+    let mut net = Net::test_session(Arc::clone(&open.client), ServerRole::Hub);
+    net.changes_library = false;
+    let net = Arc::new(net);
+    let page = open.page.clone();
+    page.update(open.cx, |page, _| page.net = Arc::clone(&net));
+    open.draw();
+    assert!(open.drawn("page-Tin Weather") && !open.drawn("not-this-album"));
+    page.update(open.cx, |page, _| {
+        let (release, decision) = (release(), decision(3));
+        page.credits.removed = Some(Removed { release, decision });
+        page.credits.shown = None;
+    });
+    open.draw();
+    assert!(open.drawn("credits") && !open.drawn("undo-not-this-album"));
+}
+
+#[gpui::test]
+fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
+    let mut open = Open::new(credited(vec![], vec![]), cx);
+    open.plan("albums.credits", refused(ErrorCode::Unavailable, "busy"));
+    open.change();
+    open.finished();
+    assert_eq!(open.reads(), 2);
+    open.seen(false);
+    let sections = vec![section("performers", false, 1)];
+    open.plan("albums.credits", Ok(credited(sections, vec![])));
+    open.seen(true);
+    open.finished();
+    assert!(open.reads() == 3 && open.drawn("credit-performers 1"));
+    // One that was read is not.
+    open.seen(false);
+    open.seen(true);
+    open.finished();
+    assert_eq!(open.reads(), 3);
 }
