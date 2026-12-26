@@ -4,7 +4,9 @@
 use gpui::{App, InteractiveElement, IntoElement, ParentElement, Styled, div};
 use ritornel_contract::{CONTRACT_VERSION, ServerRole};
 
-use super::controls::{actions, boxed, group, grow, heading, label_value, push, row, sub};
+use super::controls::{
+    actions, boxed, group, grow, heading, label_value, push, row, sub, sub_wraps,
+};
 use super::model::Model;
 
 /// What a role means, in a line.
@@ -69,4 +71,11 @@ pub(super) fn render(model: &Model, cx: &App) -> impl IntoElement {
                     },
                 ))),
         ])))
+        .child(
+            group(false)
+                .child(heading("Acknowledgements"))
+                .child(boxed(vec![row().child(
+                    grow().child(sub_wraps(crate::words::credits::ABOUT_DISCOGS)),
+                )])),
+        )
 }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use gpui::{Context, Task};
 use ritornel_client::Error;
-use ritornel_contract::ServerRole;
 use ritornel_contract::methods::{HistorySpanCall, Method};
 use tokio::task::JoinError;
 
@@ -32,21 +31,7 @@ impl Hub {
     /// a contract older than the page's reads, which all came with
     /// `history.span`.
     pub(super) fn of(net: &Arc<Net>) -> Option<Self> {
-        // Asked many times a frame, and nearly always yes, which takes no copy of
-        // the descriptor to say.
-        if !net.client.can::<HistorySpanCall>()
-            && let Some(desc) = net.client.descriptor()
-        {
-            let hub = match desc.server.role {
-                ServerRole::Satellite => desc.hub_contract_version,
-                ServerRole::Hub | ServerRole::Unassigned => None,
-            };
-            let spoken = desc.server.contract_version;
-            if hub.map_or(spoken, |hub| hub.min(spoken)) < HistorySpanCall::SINCE {
-                return None;
-            }
-        }
-        Some(Self(Arc::clone(net)))
+        (!net.predates::<HistorySpanCall>()).then(|| Self(Arc::clone(net)))
     }
 
     /// Asks the hub and hands its answer to the page. A hub that answers is one
