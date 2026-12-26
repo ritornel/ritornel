@@ -43,7 +43,21 @@ The engine pairs the kernel’s `kern.boottime` timestamp with a random ID in th
 
 ## Code organization
 
-What differs between systems sits in a `platform` module in each crate that needs one. It has one file per system offering the same plain functions, and no `cfg` of an operating system appears outside it except in tests whose data is system-specific (such as an absolute path or how a process is killed). `apps/desktop/src/platform/mod.rs` is the model. Calls into Win32 live in `crates/ritornel-windows`, the one crate in the main workspace allowed `unsafe`.
+Most crates isolate system calls in a `platform` module with one file per system and a common interface. `apps/desktop/src/platform/mod.rs` is the model. The two main workspace crates that allow unsafe code are `ritornel-windows` for Windows integration and `ritornel-cdrom` for optical drive access.
+
+### Optical drives
+
+`ritornel-cdrom` selects `mac.rs`, `linux.rs` or `windows.rs` behind `Disc`. `Disc::read_signed` accepts a signed logical block address (LBA) so the [ripper](ripping.md#reading-a-disc) can compensate for drive offset at either edge of the disc. A drive can reject an overread even when the OS can request it.
+
+Linux and Windows share `mmc.rs`. MMC `MODE SENSE (10)` page `0x2A` supplies `DriveCaps`. `READ TOC/PMA/ATIP` format `0x05` returns CD-Text. `READ SUB-CHANNEL` returns the media catalog number (MCN) and per-track ISRC.
+
+| System | Discovery and reads |
+|---|---|
+| macOS | `ioreg` discovery has a 10-second deadline and `diskutil eject` has 30 seconds. The raw device uses `DKIOCCD*` requests for audio, TOC, CD-Text, MCN, ISRC and speed. The BSD interface exposes no mode page and requires an unsigned byte offset. A negative LBA returns `Failed::Unsupported` before the ioctl. |
+| Linux | Discovery reads `/sys/class/block/sr*`. `SG_IO` on `/dev/sr*` accepts `GOOD` with `DRIVER_SENSE` when sense data is absent or reports `NO SENSE` or `RECOVERED ERROR`. `CHECK CONDITION` still reports a problem. |
+| Windows | `IOCTL_SCSI_PASS_THROUGH_DIRECT` sends MMC commands. Discovery caches successful inquiries by drive letter, reuses them while a drive is busy and drops entries for vanished letters or mounted ISO devices. A busy letter without a cached inquiry stands in for the model. |
+
+**Album publication.** `ritornel-rip` stages the album beside its destination. In `write.rs`, `rename_noreplace` requests an exclusive rename with `RENAME_NOREPLACE` on Linux or `RENAME_EXCL` on macOS. If the filesystem rejects that operation as unsupported, the fallback checks for an existing destination before `fs::rename`. Windows also checks the destination before renaming the directory. The separate check and rename lack the atomic exclusion of the native Unix operation.
 
 ## Decisions
 

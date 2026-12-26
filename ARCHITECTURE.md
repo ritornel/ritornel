@@ -46,21 +46,21 @@ The main Cargo workspace (`Cargo.toml`) holds 22 shipped library crates, 2 shipp
 | `crates/ritornel-transcode` | Encoder profiles and probing, content-addressed derivative disk cache, worker pool, and ephemeral transfer packaging over `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract`. No `ritornel-engine`, device crates, or platform audio dependency. |
 | `crates/ritornel-engine` | Backups, portable sync planning, database inspection, test fixtures, and wiring between catalog, history, transcode, playback, and stores. No networking or audio output. |
 | `crates/ritornel-client` | Shared Rust client: server discovery/launch, TLS/loopback/in-memory transports, and typed contract calls. |
-| `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, `DiscSource`). Its `client` feature adds the rate-limited HTTP client that web-service plugins share. |
+| `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, `DiscSource`, `ReleaseDetailsSource`). Its `client` feature adds the rate-limited HTTP client that web-service plugins share. |
 | `crates/ritornel-device` | Traits and transport-independent types for synced portable players and folders (`DeviceDriver`, `DeviceSession`, `MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`) plus the shared mounted-volume session. |
 | `crates/ritornel-device-rockbox` | Rockbox portable-player driver implementing `ritornel-device`. |
 | `crates/ritornel-device-zune` | Microsoft Zune MTPZ driver implementing `ritornel-device`. |
 | `crates/ritornel-sync` | Portable sync registry: registers compiled-in device families (Zune behind `mtp`) and re-exports `ritornel-device`, so `ritornel-server` names no family directly. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
-| `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue`, `CreditSource` and `DiscSource` behind the server's `musicbrainz` feature. |
-| `crates/ritornel-discogs` | Discogs plugin implementing `ritornel-source`'s `CreditSource` and `EditionSource` with the listener's own token. |
+| `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue`, `CreditSource`, `DiscSource` and `ReleaseDetailsSource` behind the server's `musicbrainz` feature. |
+| `crates/ritornel-discogs` | Discogs plugin implementing `ritornel-source`'s `CreditSource`, `EditionSource` and `ReleaseDetailsSource` with the listener's own token. |
 | `crates/ritornel-windows` | Safe wrappers around the Win32 and WinRT calls the standard library cannot make (byte-range locks, file identity, relative folder traversal, durable renames, interrupt clock, machine GUID/name, locale, hidden shutdown window, and System Media Transport Controls behind `media`). Empty on non-Windows. |
-| `crates/ritornel-cdrom` | The CD drives of macOS, Linux, and Windows behind safe functions: which there are, a disc's table of contents and sectors, the speed, and ejecting. All the unsafe code reading a CD takes, and no knowledge of ripping. |
-| `crates/ritornel-rip` | Rips audio CDs: reads through `ritornel-cdrom`, checks against AccurateRip and CTDB, settles and repairs damage, and writes FLAC files with a log and CUE sheet. Behind the server's `discs` feature. |
+| `crates/ritornel-cdrom` | Safe interface to optical drives on macOS, Linux and Windows. Isolates native calls for drive identity and capabilities, disc metadata, signed sector reads, speed control and eject. |
+| `crates/ritornel-rip` | Drive calibration, audio CD extraction and retry, AccurateRip and CTDB checks, repair, metadata lookup through source traits, audio analysis, FLAC and WAV output, CUE sheets, logs and directory verification. |
 | `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
 | `crates/ritornel-playback-alloc-test` | Unshipped test-only crate (`shipped = false`) with a `#[global_allocator]` counting allocator verifying zero heap allocations and deallocations in the real-time audio callback. |
-| `apps/server` | `ritornel-server`: HTTP/WS/TLS listener, auth/sessions, hub/satellite uplink, per-player async `PlayerActor` tasks, job runner, file watcher, UPnP/DLNA external player discovery/streaming, portable-device tending, media keys/Now Playing, and platform service integration. |
+| `apps/server` | `ritornel-server`: HTTP/WS/TLS listener, auth/sessions, hub/satellite uplink, per-player async `PlayerActor` tasks, job runner, file watcher, UPnP/DLNA external player discovery/streaming, portable-device tending, media keys/Now Playing, and platform service integration. With the `discs` feature, `discs` runs drive jobs and imports saved albums. `discs_store` persists profiles, rip generations and publication state. |
 | `apps/ritornelctl` | Command-line client over `ritornel-client`. Never opens SQLite directly. |
 | `apps/desktop` | GPUI desktop app (`ritornel-desktop-gpui`, binary `ritornel-gpui`), built on `ritornel-client`, `ritornel-contract`, and `ritornel-ui`. |
 | `apps/desktop/crates/ritornel-ui` | Shared GPUI palettes, text, icons, controls, accessibility, focus, and elastic scrolling. Free of client, contract, storage, and domain dependencies. |
@@ -83,7 +83,7 @@ ritornel-source   ◄── ritornel-lastfm, ritornel-musicbrainz, ritornel-disc
 ritornel-device   ◄── ritornel-history (optional), ritornel-engine (optional)
 ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional)
 ritornel-device   ◄── ritornel-device-zune    ◄── ritornel-sync (optional)
-ritornel-cdrom, ritornel-domain, ritornel-musicbrainz ◄── ritornel-rip ◄── ritornel-server (optional)
+ritornel-cdrom, ritornel-domain, ritornel-source ◄── ritornel-rip ◄── ritornel-server (optional)
 ```
 
 Key boundary rules:
