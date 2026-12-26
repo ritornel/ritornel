@@ -11,6 +11,7 @@ use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::artwork_store::forget_found_by;
 use crate::curation_store::{DecisionKind, files_of, insert_decision, release_row, withdraw};
 use crate::identification_store::{forget, mark};
 use crate::library_store::Write;
@@ -349,9 +350,9 @@ impl Catalog {
     }
 
     /// Keeps that the release is not the one of this ID, which is listed for
-    /// it, nor the album of that, and takes the match away. This is the one place that
-    /// writes a refusal: what else goes with a refused match goes in its
-    /// transaction.
+    /// it, nor the album of that, and takes the match away, with the covers found by
+    /// it. This is the one place that writes a refusal: what else goes with a refused
+    /// match goes in its transaction.
     pub fn refuse_match(
         &self,
         request: WriteRequest,
@@ -364,6 +365,8 @@ impl Catalog {
             let offered = row.offered(&id).ok_or(NOT_SHOWN)?;
             let kind = DecisionKind::MatchRefusal;
             let decided = row.keep(write, request, kind, offered, &row.on.chosen)?;
+            let refused = decided.release.edition.iter().chain(&decided.release.album);
+            forget_found_by(write, row.release, refused)?;
             Ok(finish(write.rev(), decided))
         })
     }

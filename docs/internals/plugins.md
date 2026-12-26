@@ -166,6 +166,8 @@ The pictures are those of the release's stored credits (`ReleaseCredits::details
 - **A cover that may be another edition's** says so (`KeyKind::is_edition_unsure`), and keeps its place.
 - **A match that is refused** takes with it what was found by every key but the names (`KeyKind::depends_on_match`).
 
+What is stored of the answers, and where the pictures are kept, is in [`docs/internals/artwork.md`](artwork.md).
+
 #### Downloading a picture
 
 `Lookup::picture` in the shared client is the one way that a picture is downloaded.

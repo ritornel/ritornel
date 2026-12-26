@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use ritornel_domain::artwork::{Answer, CoverPolicy, Key, KeyKind, Picture};
+pub use ritornel_catalog::artwork_store::{AskedBy, CoverAnswer, CoverOffer, OfferId};
+pub use ritornel_domain::artwork::KeyKind;
+use ritornel_domain::artwork::{Answer, CoverPolicy, Key, Picture};
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{PictureKey, PictureOffer, PictureSource, ReleaseCredits};
 

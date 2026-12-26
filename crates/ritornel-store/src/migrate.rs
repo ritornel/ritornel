@@ -44,6 +44,11 @@ pub const SERVER: &[Migration] = &[
         name: "0002_server_typed_columns",
         sql: include_str!("../migrations/server/0002_server_typed_columns.sql"),
     },
+    Migration {
+        version: 3,
+        name: "0003_picture_cache",
+        sql: include_str!("../migrations/server/0003_picture_cache.sql"),
+    },
 ];
 
 /// The migrations of `library.db`. A `v0.1` library is not migrated in
@@ -63,6 +68,11 @@ pub const LIBRARY: &[Migration] = &[
         version: 3,
         name: "0003_release_identification",
         sql: include_str!("../migrations/library/0003_release_identification.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "0004_artwork",
+        sql: include_str!("../migrations/library/0004_artwork.sql"),
     },
 ];
 
@@ -740,7 +750,7 @@ mod tests {
         // Run v1 -> v2 migration.
         clock.set(1_760_000_001_000);
         assert_eq!(
-            run(&mut conn, SERVER, &clock).unwrap(),
+            run(&mut conn, &SERVER[..2], &clock).unwrap(),
             Migrated {
                 applied: 1,
                 version: 2,
@@ -976,7 +986,7 @@ mod tests {
             .unwrap();
         }
 
-        run(&mut conn, SERVER, &clock).unwrap();
+        run(&mut conn, &SERVER[..2], &clock).unwrap();
 
         let place: Option<String> = conn
             .query_row(
@@ -1020,5 +1030,128 @@ mod tests {
             .query_row("SELECT count(*) FROM server_setting", [], sql_row::scalar)
             .unwrap();
         assert_eq!(left, 0);
+    }
+    /// A library with a decision about a release, and one more row that refers to
+    /// it once the tables are there.
+    #[test]
+    fn library_v3_to_v4_keeps_its_rows_and_takes_artwork() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let clock = FixedClock::at(1);
+        run(&mut conn, &LIBRARY[..3], &clock).unwrap();
+        conn.execute_batch(
+            "INSERT INTO entity (id, kind, public_uuid, rev)
+             VALUES (1, 'release', randomblob(16), 1);
+             INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+             VALUES (5, randomblob(16), randomblob(32), 'image/png', 1, 1);
+             INSERT INTO release_identification
+               (release_id, outcome, identifying_hash, describing_hash, policy_version,
+                reader_version, decided_at_ms, rev)
+             VALUES (1, 'nothing', zeroblob(32), zeroblob(32), '1', '1', 1, 1);",
+        )
+        .unwrap();
+        let migrated = run(&mut conn, LIBRARY, &clock).unwrap();
+        assert_eq!((migrated.applied, migrated.version), (1, 4));
+        for table in ["image", "release_identification"] {
+            let kept: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM {table}"),
+                    [],
+                    sql_row::scalar,
+                )
+                .unwrap();
+            assert_eq!(kept, 1, "{table}");
+        }
+        let lookup = |kind: &str, entity: &str, matched: &str| {
+            conn.execute_batch(&format!(
+                "INSERT INTO artwork_lookup VALUES
+                   ('{kind}', 'a', {entity}, 'shop', 'names', 'a', 'there', {matched}, 1, 1)"
+            ))
+        };
+        lookup("album_cover", "1", "NULL, NULL").unwrap();
+        lookup("person_portrait", "NULL", "'a', 'b'").unwrap();
+        for (kind, entity, matched) in [
+            ("album_cover", "NULL", "NULL, NULL"),
+            ("person_portrait", "1", "NULL, NULL"),
+            ("artist_header", "1", "'a', NULL"),
+            ("artist_header", "1", "'', ''"),
+            ("booklet", "1", "NULL, NULL"),
+        ] {
+            assert!(
+                lookup(kind, entity, matched).is_err(),
+                "{kind} {entity} {matched}"
+            );
+        }
+        // An offer is stored exactly when it has a picture.
+        let offer = |reference: &str, state: &str| {
+            conn.execute_batch(&format!(
+                "INSERT INTO artwork_offer
+                   (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, reference,
+                    source_order, address, edition_unsure, cassette_only, status, image_id,
+                    updated_at_ms, rev)
+                 VALUES ('album_cover', 'a', 1, 'shop', 'names', 'a', '{reference}', 0, 'b', 0, 0,
+                         {state}, 1, 1)"
+            ))
+        };
+        offer("a", "'stored', 5").unwrap();
+        offer("b", "'pending', NULL").unwrap();
+        assert!(offer("c", "'stored', NULL").is_err());
+        assert!(offer("c", "'dropped', 5").is_err());
+        // A credit may have no page to link to, but a page has a line.
+        let credit = |of: &str| {
+            let set = format!("UPDATE artwork_offer SET {of} WHERE reference = 'a'");
+            conn.execute_batch(&set)
+        };
+        credit("credit_line = 'by a'").unwrap();
+        assert!(credit("credit_line = NULL, credit_url = 'b'").is_err());
+        // What was offered goes with its lookup.
+        conn.execute_batch("DELETE FROM artwork_lookup").unwrap();
+        let left = "SELECT count(*) FROM artwork_offer";
+        let left: i64 = conn.query_row(left, [], sql_row::scalar).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// A release shows one picture, or none because a listener said so.
+    #[test]
+    fn artwork_display_takes_a_picture_or_an_override() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, LIBRARY, &FixedClock::at(1)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO entity (id, kind, public_uuid, rev)
+             VALUES (1, 'release', randomblob(16), 1);
+             INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+             VALUES (5, randomblob(16), randomblob(32), 'image/png', 1, 1);",
+        )
+        .unwrap();
+        let display = |key: &str, shown: &str| {
+            conn.execute_batch(&format!(
+                "INSERT INTO artwork_display
+                   (subject_kind, subject_key, entity_id, override_own, image_id, source,
+                    reference, edition_unsure, credit_line, credit_url, shown_at_ms, rev)
+                 VALUES ('album_cover', '{key}', 1, {shown}, 1, 1)"
+            ))
+        };
+        for shown in [
+            "0, 5, 'shop', 'a', 1, NULL, NULL",
+            "0, 5, 'shop', 'a', 0, 'by a', NULL",
+            "1, 5, 'shop', 'a', 0, 'by a', 'b'",
+            "1, NULL, NULL, NULL, 0, NULL, NULL",
+        ] {
+            display("a", shown).unwrap();
+            assert!(display("b", shown).is_err(), "a release shows one cover");
+            conn.execute_batch("DELETE FROM artwork_display").unwrap();
+        }
+        for refused in [
+            "0, NULL, NULL, NULL, 0, NULL, NULL",
+            "1, NULL, 'shop', NULL, 0, NULL, NULL",
+            "1, NULL, NULL, 'a', 0, NULL, NULL",
+            "1, NULL, NULL, NULL, 1, NULL, NULL",
+            "1, NULL, NULL, NULL, 0, 'by a', NULL",
+            "0, 5, NULL, 'a', 0, NULL, NULL",
+            "0, 5, 'shop', NULL, 0, NULL, NULL",
+            "0, 5, 'shop', 'a', 0, NULL, 'b'",
+        ] {
+            assert!(display("a", refused).is_err(), "{refused}");
+        }
     }
 }

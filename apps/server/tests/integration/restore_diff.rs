@@ -7,8 +7,8 @@
 //! What only an import or an earlier restore leaves behind (a dormant hold,
 //! a post-restore window, a delivery an import marked to be sent again) is
 //! written into the stopped hub's library before the backup is taken. So are a
-//! decision about which album its release is, and what a service said about who
-//! made one.
+//! decision about which album its release is, what a service said about who made
+//! one, and a cover that was downloaded.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibraryScan, PlaybackPlay, ServerBackup, ServerStatus, SourcesAdd, TracksList,
+    AlbumsList, LibraryCreate, LibraryScan, PlaybackPlay, ServerBackup, ServerStatus, SourcesAdd,
+    TracksList,
 };
 use ritornel_client::contract::{
     BackupParams, CONTRACT_VERSION, ClientKind, CommandId, Event, HelloParams,
@@ -41,6 +42,13 @@ use super::tone;
 
 /// The detail an import leaves on a delivery the service does not have.
 const SEND_AGAIN: &str = "an import found that the service does not have it";
+
+/// A PNG of one pixel.
+const PICTURE: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 144, 11, 232, 1, 0, 1, 138,
+    0, 251, 147, 186, 122, 255, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 // The source runs two hours before the restore, including its last folder scan.
 #[derive(Debug)]
@@ -140,6 +148,51 @@ fn decide(data_dir: &Path) {
     };
     let source = "invented".to_owned();
     library.store_credit_choice(to, source, choice).unwrap();
+}
+
+/// Has a downloaded cover show for the only release of the stopped hub in
+/// `data_dir`, whose files have none.
+fn cover(data_dir: &Path) {
+    use ritornel_engine::artwork::{AskedBy, CoverAnswer, CoverOffer, KeyKind, OfferId};
+    use ritornel_engine::covers::{Covers, FetchedPicture};
+
+    let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
+    let path = data_dir.join("server.db");
+    let server = ServerStore::open(&path, clock.clone(), entropy.clone()).unwrap();
+    let hub = server.identity().unwrap().unwrap().server_id;
+    let library = LibraryStore::open(&data_dir.join("library.db"), hub, clock, entropy).unwrap();
+    let release = library.identifiable().unwrap().unwrap().releases[0].0;
+    let by = AskedBy {
+        source: "invented".to_owned(),
+        kind: KeyKind::Names,
+        value: "names".to_owned(),
+    };
+    let offer = CoverOffer {
+        reference: "front".to_owned(),
+        address: "https://pictures.invalid/front".to_owned(),
+        size: None,
+        credit: None,
+    };
+    let answer = CoverAnswer {
+        release,
+        by: by.clone(),
+        matched: None,
+        cassette_only: false,
+        offers: vec![offer],
+    };
+    library.store_cover_answer(answer).unwrap();
+    let front = OfferId {
+        release,
+        by,
+        reference: "front".to_owned(),
+    };
+    let covers = Covers::new(&data_dir.join("cache")).unwrap();
+    let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
+    let wanted = std::collections::HashSet::new();
+    let stored = covers.store_fetched_picture(&library, &server, front.clone(), &picture, &wanted);
+    assert!(stored.unwrap().is_some());
+    let shown = covers.show_fetched_cover(&library, &server, front);
+    assert!(shown.unwrap());
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
@@ -411,6 +464,7 @@ async fn on_demand_restore_matches_documented_allowances() {
             )
             .unwrap();
         drop(library);
+        cover(&source_dir);
         decide(&source_dir);
 
         // The idle hub, with no Last.fm credentials, backed up and stopped.
@@ -472,6 +526,8 @@ async fn on_demand_restore_matches_documented_allowances() {
             .await
             .unwrap();
         hello(&client).await;
+        let albums = client.call::<AlbumsList>(&ListParams::default()).await;
+        assert_eq!(albums.unwrap().items[0].image_id, None);
         let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
         let watch = status.watch.unwrap();
         assert!(watch.enabled);
@@ -485,8 +541,11 @@ async fn on_demand_restore_matches_documented_allowances() {
         let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
         let expected = [
+            ("library.artwork_display", 1),
+            ("library.artwork_offer", 1),
+            ("library.image", 1),
             ("library.library_meta", 1),
-            ("library.library_revision", 1),
+            ("library.library_revision", 2),
             ("library.library_setting", 3),
             ("server.command_receipt", 1),
             ("server.server_setting", 2),

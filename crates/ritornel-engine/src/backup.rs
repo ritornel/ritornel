@@ -1354,6 +1354,14 @@ mod tests {
             [],
         )
         .unwrap();
+        raw.execute(
+            "INSERT INTO picture_cache
+               (content_hash, pixel_hash, mime_type, width, height, size_bytes, created_at_ms,
+                last_used_at_ms)
+             VALUES (zeroblob(32), zeroblob(32), 'image/png', 1, 1, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
         drop(raw);
 
         assert!(copy_durable_server(&src, &dst).unwrap());
@@ -1362,6 +1370,10 @@ mod tests {
             .query_row("SELECT count(*) FROM transcode_entry", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tx_count, 0);
+        let pictures: i64 = copy_conn
+            .query_row("SELECT count(*) FROM picture_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pictures, 0);
         drop(copy_conn);
         let reopened = open(&dst);
         assert_eq!(

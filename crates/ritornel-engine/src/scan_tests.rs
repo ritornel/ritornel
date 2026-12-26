@@ -30,8 +30,8 @@ fn id(byte: u8) -> Id {
 
 /// A server with a library in memory, and one root in a temporary folder.
 pub(crate) struct Rig {
-    scratch: Scratch,
-    clock: Arc<FixedClock>,
+    pub(crate) scratch: Scratch,
+    pub(crate) clock: Arc<FixedClock>,
     pub(crate) server: ServerStore,
     pub(crate) library: LibraryStore,
     pub(crate) main: Source,

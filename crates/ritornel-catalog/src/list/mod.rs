@@ -480,7 +480,7 @@ where
 #[cfg(test)]
 mod tests {
     use ritornel_contract::{ListKind, Query, Sort, SortKey};
-    use ritornel_store::REPLICA_SCHEMA;
+    use ritornel_store::{REPLICA_SCHEMA, SystemClock, migrate};
     use rusqlite::Connection;
 
     use super::{open, rows};
@@ -636,8 +636,8 @@ mod tests {
     /// of them listed.
     #[test]
     fn own_records_queries_search_the_discography_index() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(ritornel_store::REPLICA_SCHEMA).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate::run(&mut conn, migrate::LIBRARY, &SystemClock).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
         let shelve = "INSERT INTO artist_tile_shelf (artist_id, shelf, filed_title, tile_key, rev)
                       VALUES (?1, ?2, 'a', ?3, 1)";
@@ -674,7 +674,7 @@ mod tests {
                 conn.execute_batch("ANALYZE;").unwrap();
             }
             let own = [
-                rows::own_records_sql(),
+                rows::own_records_sql(rows::COVER_JOIN),
                 super::narrow::OWN_RECORDS.to_owned(),
             ];
             for sql in own.iter().chain([&discography, &count]) {
