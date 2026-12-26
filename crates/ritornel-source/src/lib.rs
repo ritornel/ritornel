@@ -1,7 +1,7 @@
 //! The traits a plugin implements, and what it hands the core through them.
 //! See "Traits and storage boundary" in docs/internals/plugins.md.
 //!
-//! There are four. [`HistorySource`] brings plays in from elsewhere, under
+//! There are five. [`HistorySource`] brings plays in from elsewhere, under
 //! its own history endpoint, through the one ingest call; Last.fm
 //! (`ritornel-lastfm`) is the first. [`Catalogue`] answers questions about
 //! what the files are, such as which releases a CD's disc ID belongs to;
@@ -10,7 +10,8 @@
 //! another. One that can list an album's editions gives an
 //! [`EditionSource`] too. [`DiscSource`] says which releases have a CD, as
 //! observations to identify an album by, where a catalogue's reply is kept
-//! to correct the library by; MusicBrainz is the first.
+//! to correct the library by; MusicBrainz is the first. [`AlbumSource`] finds
+//! albums by their names, and gives the editions of one, for the same use.
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
@@ -26,6 +27,7 @@
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
 //! Two implement [`CreditSource`], and the server asks both.
 
+mod albums;
 #[cfg(feature = "client")]
 pub mod client;
 mod credits;
@@ -38,6 +40,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+pub use albums::{AlbumReleases, AlbumSource, FoundRelease};
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Role, Scope, Track,
@@ -213,8 +216,8 @@ pub trait HistorySource: Send + Sync {
     ) -> BoxFuture<'a, Result<Synced, Error>>;
 }
 
-/// What a [`Catalogue`], [`CreditSource`] or [`DiscSource`] is, and the limits its service
-/// sets a client.
+/// What a [`Catalogue`], [`CreditSource`], [`DiscSource`] or [`AlbumSource`] is,
+/// and the limits its service sets a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
     /// Its stable key, which the core stores its replies under, such as
@@ -295,6 +298,8 @@ pub trait Catalogue: fmt::Debug + Send + Sync {
 pub struct Error {
     kind: ErrorKind,
     message: String,
+    /// Whether it may only be the moment that is wrong.
+    busy: bool,
     retry_after: Option<Duration>,
     lasting: Option<Lasting>,
 }
@@ -321,6 +326,7 @@ impl Error {
         Self {
             kind: ErrorKind::Source,
             message: message.into(),
+            busy: false,
             retry_after: None,
             lasting: None,
         }
@@ -330,6 +336,7 @@ impl Error {
     /// be asked again, if that is known.
     pub fn busy(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
         Self {
+            busy: true,
             retry_after,
             ..Self::source(message)
         }
@@ -358,6 +365,7 @@ impl Error {
         Self {
             kind: ErrorKind::Sink,
             message: message.into(),
+            busy: false,
             retry_after: None,
             lasting: None,
         }
@@ -366,6 +374,12 @@ impl Error {
     /// What failed.
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// Whether the source was busy, failed for the moment or did not answer in
+    /// time, so that asking again later may do.
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 
     /// How long it is until a busy source can be asked again, counted from

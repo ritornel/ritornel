@@ -15,14 +15,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ritornel_contract::ReleaseId;
+use ritornel_contract::{AlbumCandidates, MatchComparisons, ReleaseId};
 use ritornel_engine::credit_sources::{Document, store};
 use ritornel_engine::identification::{
     Candidate, Evidence, EvidenceHashes, Failed, Identifier, Mark, Misfit, PendingEvidence, Policy,
     Services, StoredDecision, Versions, check, identify, named,
 };
+use ritornel_engine::match_candidates;
 use ritornel_engine::{Error, Id, Job, JobCancel, LibraryStore, Progress};
-use ritornel_source::{CreditSource, DiscSource, ExternalId};
+use ritornel_source::{AlbumSource, CreditSource, DiscSource, ExternalId};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -52,6 +53,7 @@ const STORE_AT: usize = 200;
 pub(crate) struct Online {
     releases: Arc<dyn CreditSource>,
     discs: Arc<dyn DiscSource>,
+    albums: Arc<dyn AlbumSource>,
     policy: Arc<Policy>,
     /// What each decision is made with.
     versions: Versions,
@@ -62,16 +64,19 @@ impl Online {
     pub(crate) fn new(
         releases: Arc<dyn CreditSource>,
         discs: Arc<dyn DiscSource>,
+        albums: Arc<dyn AlbumSource>,
         policy: Arc<Policy>,
     ) -> Self {
         let services = Services {
             releases: &[&*releases],
             discs: &*discs,
+            albums: &*albums,
         };
         let versions = services.versions(&policy);
         Self {
             releases,
             discs,
+            albums,
             policy,
             versions,
         }
@@ -90,6 +95,7 @@ impl Online {
         let services = Services {
             releases: &[&*self.releases],
             discs: &*self.discs,
+            albums: &*self.albums,
         };
         match identify(evidence, &self.policy, services, unanswered, said).await {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
@@ -135,6 +141,32 @@ impl Online {
         evidence: &Evidence,
     ) -> Result<(Vec<Document>, Option<(Candidate, Option<Misfit>)>), ritornel_source::Error> {
         named(release, evidence, &self.policy, &*self.releases).await
+    }
+
+    /// Whether a listener can ask for the editions of the album that this names.
+    pub(crate) fn takes_album(&self, album: &ExternalId) -> bool {
+        self.albums.takes_album(album)
+    }
+
+    /// Searches for the album of files with this evidence, by these names where
+    /// a listener gives any. `None` is that there is no name to search for.
+    pub(crate) async fn search(
+        &self,
+        evidence: &Evidence,
+        names: (Option<String>, Option<String>),
+    ) -> Result<Option<AlbumCandidates>, ritornel_source::Error> {
+        match_candidates::search(evidence, &self.policy, &*self.albums, names).await
+    }
+
+    /// Compares files with the editions of an album, or finds that there is none.
+    /// Their evidence was read at a library revision.
+    pub(crate) async fn editions(
+        &self,
+        (evidence, library_revision): (&Evidence, u64),
+        album: &Identifier,
+    ) -> Result<Option<MatchComparisons>, ritornel_source::Error> {
+        let files = (evidence, library_revision);
+        match_candidates::editions(files, &self.policy, &*self.albums, album).await
     }
 }
 

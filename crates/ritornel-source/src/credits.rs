@@ -218,6 +218,10 @@ pub struct ReleaseCredits {
     pub pressing: Pressing,
     /// Its tracks, in order across all its discs.
     pub tracks: Vec<Track>,
+    /// How many of those are on each of its discs, in order. Empty where the
+    /// source does not say, and in credits that were stored, which do not keep
+    /// it.
+    pub disc_tracks: Vec<usize>,
     /// Its credits, one for each the source has.
     pub credits: Vec<Credit>,
     /// The same album at other services.

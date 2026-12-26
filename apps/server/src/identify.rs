@@ -14,7 +14,8 @@
 //! beside it is the lock file, and the `-shm` index that SQLite needs to read
 //! a database left with a pending log. Each run asks MusicBrainz again, at the
 //! pace of work nobody waits for. What it sends is disc IDs, tables of
-//! contents and the release IDs that files are tagged with.
+//! contents, the release IDs that files are tagged with, and the names of albums
+//! and their artists.
 //!
 //! Each release with files gives one line of JSON:
 //!
@@ -239,7 +240,7 @@ mod tests {
         };
         let none = json!({"release-count": 0, "release-offset": 0, "releases": []});
         fake.reply("-", 200, &none.to_string());
-        let unknown = said("toc", "nothing", json!("no_candidate"));
+        let unknown = said("search", "nothing", json!("no_candidate"));
         assert_eq!(only(identified(&data, &fake)), unknown);
 
         let mut tie = reply();
@@ -287,9 +288,14 @@ mod tests {
         let line = only(identified(&scratch.path().join("data"), &fake));
         assert_eq!(
             (&line["step"], &line["reason"]),
-            (&Value::Null, &json!("no_evidence"))
+            (&json!("search"), &json!("no_candidate"))
         );
-        assert!(fake.seen().is_empty());
+        // Its names are all there is to ask by.
+        let [seen] = &fake.seen()[..] else {
+            panic!("not one request");
+        };
+        let query = "query=release%3A%22Tin+Weather%22+AND+artist%3A%22Moss+Arcade%22";
+        assert!(seen.path.contains(query), "{seen:?}");
     }
 
     #[test]
@@ -336,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn release_without_a_log_has_no_evidence() {
+    fn release_without_a_log_is_searched_for_by_name() {
         let scratch = Scratch::new();
         let folder = scratch.path().join("music/Tin Weather");
         write_disc_as(&folder, "Tin Weather");
@@ -347,9 +353,14 @@ mod tests {
         let line = only(identified(&scratch.path().join("data"), &fake));
         assert_eq!(
             (&line["step"], &line["reason"]),
-            (&Value::Null, &json!("no_evidence"))
+            (&json!("search"), &json!("no_candidate"))
         );
-        assert!(fake.seen().is_empty());
+        // Its names are all there is to ask by.
+        let [seen] = &fake.seen()[..] else {
+            panic!("not one request");
+        };
+        let query = "query=release%3A%22Tin+Weather%22+AND+artist%3A%22Moss+Arcade%22";
+        assert!(seen.path.contains(query), "{seen:?}");
     }
 
     #[test]

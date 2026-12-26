@@ -72,6 +72,77 @@
             }
           ]
         },
+        "AlbumCandidate": {
+          "description": "An album at an online service, by those of its editions that a search found.",
+          "properties": {
+            "album": {
+              "$ref": "#/$defs/fromServer/$defs/ExternalId",
+              "description": "Its ID there, which `identification.editions` takes."
+            },
+            "artist": {
+              "description": "Who it is by.",
+              "type": "string"
+            },
+            "editions": {
+              "description": "How many editions were found. The album may have more.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kinds": {
+              "description": "What kinds of album it is, in the service's words, such as `Album` and `Live`. Empty when the service does not say.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": "string"
+            },
+            "trackCounts": {
+              "description": "The numbers of tracks that they have, each once and the least first.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "year": {
+              "description": "The earliest year that any of them came out, where the service knows.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "album",
+            "title",
+            "artist",
+            "kinds",
+            "trackCounts",
+            "editions"
+          ],
+          "type": "object"
+        },
+        "AlbumCandidates": {
+          "description": "The result of `identification.search`.",
+          "properties": {
+            "albums": {
+              "description": "The albums that were found, the likeliest first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AlbumCandidate"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "albums"
+          ],
+          "type": "object"
+        },
         "AlbumCredits": {
           "description": "The result of `albums.credits`.",
           "properties": {
@@ -1379,6 +1450,102 @@
             "colType",
             "notNull",
             "pk"
+          ],
+          "type": "object"
+        },
+        "ComparedRow": {
+          "description": "A file beside its track, or either alone.",
+          "properties": {
+            "candidate": {
+              "$ref": "#/$defs/fromServer/$defs/ComparedTrack",
+              "description": "The candidate's track. Left out for a file that it has no place for."
+            },
+            "lengthDeltaMs": {
+              "description": "How much longer the file is than the track, in milliseconds, and below 0 when it is shorter. Left out when either length is not known.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "lengthDiffers": {
+              "description": "Whether that is more than a release that fits may differ by. Never so when either length is not known.",
+              "type": "boolean"
+            },
+            "local": {
+              "$ref": "#/$defs/fromServer/$defs/ComparedTrack",
+              "description": "The file. Left out for a track that no file holds."
+            },
+            "titleDiffers": {
+              "description": "Whether the two titles are not taken for the same. Never so of a file or a track alone.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "titleDiffers",
+            "lengthDiffers"
+          ],
+          "type": "object"
+        },
+        "ComparedTrack": {
+          "description": "One side of a [`ComparedRow`].",
+          "properties": {
+            "disc": {
+              "description": "Its disc, from 1. It is 1 where nothing says which.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "lengthMs": {
+              "description": "How long it is, where that is known.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "number": {
+              "description": "Its number on that disc, or 0 for one hidden before the first track.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "title": {
+              "description": "Its title, empty where there is none.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "disc",
+            "number",
+            "title"
+          ],
+          "type": "object"
+        },
+        "Comparison": {
+          "description": "The files of a release beside the track list of one candidate.",
+          "properties": {
+            "candidate": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The candidate. `identification.choose` takes its `edition`."
+            },
+            "misfit": {
+              "description": "Why it does not fit the files: a word, as `reason` of `identification.list` has. Left out when it fits.",
+              "type": "string"
+            },
+            "pressings": {
+              "description": "How many editions have this track list, this one among them.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rows": {
+              "description": "The files and the tracks, in playing order. Empty when the hub has no track list of the candidate.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ComparedRow"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "candidate",
+            "pressings",
+            "rows"
           ],
           "type": "object"
         },
@@ -5470,7 +5637,7 @@
                 },
                 {
                   "const": "busy",
-                  "description": "The device, or another on its disk, is busy.",
+                  "description": "The device, or another on its disk, is busy. Or an online service is, and then `retryAfterMs` says for how long, where that is known.",
                   "type": "string"
                 },
                 {
@@ -7773,8 +7940,12 @@
               "description": "Stands for all that this row shows and that a decision about the release would rest on. `identification.choose` and `identification.refuse` take it, and refuse one that is of the past. A client reads nothing into it.",
               "type": "string"
             },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/MatchState",
+              "description": "How it stands with its match. Since contract 23: an older server leaves it out."
+            },
             "step": {
-              "description": "How the album was looked up, or what was tried last: a word, such as `file_identifier`, `disc_id` or `toc`. Left out when there was nothing to look it up by.",
+              "description": "How the album was looked up, or what was tried last: a word, such as `file_identifier`, `disc_id`, `toc` or `search`. Left out when there was nothing to look it up by.",
               "type": "string"
             },
             "tied": {
@@ -11334,6 +11505,36 @@
           ],
           "type": "object"
         },
+        "MatchComparisons": {
+          "description": "The result of `identification.compare` and of `identification.editions`: the files of one release beside the track list of each candidate, the best first.",
+          "properties": {
+            "comparisons": {
+              "description": "The candidates.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/Comparison"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "The library revision that the files were read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "more": {
+              "description": "How many more there are that are not listed.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "libraryRevision",
+            "comparisons",
+            "more"
+          ],
+          "type": "object"
+        },
         "MatchDecision": {
           "description": "A decision of the listener's about an album at an online service.",
           "properties": {
@@ -11401,6 +11602,39 @@
             "release"
           ],
           "type": "object"
+        },
+        "MatchState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "matched",
+                  "description": "It has an album: `attached` or `chosen`.",
+                  "type": "string"
+                },
+                {
+                  "const": "review",
+                  "description": "A listener is to say which album it is: `suggested` or `tie`.",
+                  "type": "string"
+                },
+                {
+                  "const": "looking",
+                  "description": "Nothing is decided, and the hub is yet to look it up by itself.",
+                  "type": "string"
+                },
+                {
+                  "const": "unmatched",
+                  "description": "It has none: `nothing`, or undecided with nothing under way, as with automatic lookups off or while it misses a file.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How a release of the library stands with its match, for a client to group and filter by. The hub decides it from the outcome and from whether it has anything left to look up, and each release is in one.\n\nThe set is open where a server writes it: a client shows a word a newer server adds as it came. A server refuses one it does not know in params.",
+          "x-ritornel-enum-class": "open"
         },
         "MatchUndone": {
           "description": "The result of `identification.undo`.",
@@ -13380,6 +13614,25 @@
               "type": "object"
             },
             {
+              "description": "Records of which a release stands so with its match, whichever of the editions that a tile stands for it is. Records only.",
+              "properties": {
+                "state": {
+                  "$ref": "#/$defs/fromServer/$defs/MatchState",
+                  "description": "How."
+                },
+                "type": {
+                  "const": "match",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "state"
+              ],
+              "type": "object",
+              "x-ritornel-since": 23
+            },
+            {
               "description": "Every one of these holds. At most one of them may name an artist.",
               "properties": {
                 "of": {
@@ -13469,6 +13722,11 @@
                 {
                   "const": "tracks",
                   "description": "[`Predicate::Tracks`].",
+                  "type": "string"
+                },
+                {
+                  "const": "match",
+                  "description": "[`Predicate::Match`].",
                   "type": "string"
                 },
                 {
@@ -20503,6 +20761,43 @@
           ],
           "type": "object"
         },
+        "IdentificationCompareParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.compare`.",
+          "properties": {
+            "releaseId": {
+              "description": "The release of the library.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            }
+          },
+          "required": [
+            "releaseId"
+          ],
+          "type": "object"
+        },
+        "IdentificationEditionsParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.editions`.",
+          "properties": {
+            "album": {
+              "$ref": "#/$defs/toServer/$defs/NamedId",
+              "description": "The album at MusicBrainz, as `identification.search` gives it: a `musicbrainz:release-group`."
+            },
+            "releaseId": {
+              "description": "The release of the library.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            }
+          },
+          "required": [
+            "releaseId",
+            "album"
+          ],
+          "type": "object"
+        },
         "IdentificationListParams": {
           "additionalProperties": false,
           "description": "The params of `identification.list`.",
@@ -20613,6 +20908,36 @@
             "releaseId",
             "seen",
             "named"
+          ],
+          "type": "object"
+        },
+        "IdentificationSearchParams": {
+          "additionalProperties": false,
+          "description": "The params of `identification.search`.",
+          "properties": {
+            "artist": {
+              "description": "The artist to search for: the one that the release's files name when left out. An empty one searches by the title alone.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "releaseId": {
+              "description": "The release of the library.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "title": {
+              "description": "The album's title, in the same way.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "releaseId"
           ],
           "type": "object"
         },
@@ -21569,6 +21894,31 @@
             "commandId"
           ],
           "type": "object"
+        },
+        "MatchState": {
+          "description": "How a release of the library stands with its match, for a client to group and filter by. The hub decides it from the outcome and from whether it has anything left to look up, and each release is in one.\n\nThe set is open where a server writes it: a client shows a word a newer server adds as it came. A server refuses one it does not know in params.",
+          "oneOf": [
+            {
+              "const": "matched",
+              "description": "It has an album: `attached` or `chosen`.",
+              "type": "string"
+            },
+            {
+              "const": "review",
+              "description": "A listener is to say which album it is: `suggested` or `tie`.",
+              "type": "string"
+            },
+            {
+              "const": "looking",
+              "description": "Nothing is decided, and the hub is yet to look it up by itself.",
+              "type": "string"
+            },
+            {
+              "const": "unmatched",
+              "description": "It has none: `nothing`, or undecided with nothing under way, as with automatic lookups off or while it misses a file.",
+              "type": "string"
+            }
+          ]
         },
         "MetadataField": {
           "description": "A field `library.editMetadata` edits.",
@@ -23492,6 +23842,26 @@
                 "trackIds"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Records of which a release stands so with its match, whichever of the editions that a tile stands for it is. Records only.",
+              "properties": {
+                "state": {
+                  "$ref": "#/$defs/toServer/$defs/MatchState",
+                  "description": "How."
+                },
+                "type": {
+                  "const": "match",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "state"
+              ],
+              "type": "object",
+              "x-ritornel-since": 23
             },
             {
               "additionalProperties": false,
@@ -25676,7 +26046,7 @@
       "since": 18
     }
   },
-  "contractVersion": 22,
+  "contractVersion": 23,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -26666,6 +27036,44 @@
       },
       "since": 21
     },
+    "identification.compare": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationCompareParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/MatchComparisons"
+      },
+      "since": 23
+    },
+    "identification.editions": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationEditionsParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/MatchComparisons"
+      },
+      "since": 23
+    },
     "identification.list": {
       "kind": "query",
       "linkAccess": "satellite_to_hub",
@@ -26703,6 +27111,25 @@
         "$ref": "#/$defs/fromServer/$defs/MatchRefused"
       },
       "since": 21
+    },
+    "identification.search": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/IdentificationSearchParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/AlbumCandidates"
+      },
+      "since": 23
     },
     "identification.undo": {
       "kind": "command",

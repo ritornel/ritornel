@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 22,
+  "contractVersion": 23,
   "name": "server_and_playback_events",
   "description": "Real ritornel-server Servers, Queue, and Playback event stream updating descriptor state and monotonic playback revisions.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 22,
+              "contractVersion": 23,
               "kind": "cli",
               "minContractVersion": 18,
               "name": "conformance-client",
@@ -32,7 +32,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 22,
+              "contractVersion": 23,
               "imageSizes": [
                 64,
                 96,
@@ -75,6 +75,7 @@
                     "of_kind",
                     "artists",
                     "albums",
+                    "match",
                     "all"
                   ],
                   "sorts": [

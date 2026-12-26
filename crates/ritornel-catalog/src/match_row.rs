@@ -14,8 +14,9 @@ use serde::Serialize;
 
 use crate::curation_store::corrected_files;
 use crate::identification::public_id;
-use crate::identification_store::{StoredDecision, decision_about, matched};
+use crate::identification_store::{DecisionOutcome, StoredDecision, decision_about, matched};
 use crate::match_decisions::{ByHand, Standing};
+use crate::match_state::state;
 use crate::resolver_task::unsigned;
 use crate::{Error, Id};
 
@@ -144,10 +145,12 @@ impl MatchRow {
         shown.into_iter().find(|of| of.id() == Some(id))
     }
 
-    /// It, as a client is given it, `alone` or among others.
+    /// It, as a client is given it, `alone` or among others. `lookups` says
+    /// whether the hub looks albums up by itself.
     pub(crate) fn listed(
         &self,
         connection: &Connection,
+        lookups: bool,
         alone: bool,
     ) -> Result<Identification, Error> {
         let on = &self.on;
@@ -155,6 +158,8 @@ impl MatchRow {
         let (dormant_choices, more_dormant_choices) = decisions(&on.dormant, alone)?;
         let (refusals, more_refusals) = decisions(&on.refusals, alone)?;
         let (tracks, missing) = self.tracks();
+        let outcome = outcome(self.found.as_ref().map(|(found, _)| found), on);
+        let is_looked_up = || lookups && tracks > 0 && missing == 0;
         let mut row = Identification {
             release_id: public_id(connection, self.release)?.into(),
             seen: self.seen()?,
@@ -165,7 +170,8 @@ impl MatchRow {
                 missing_track_count: count(missing),
                 ..shown
             }),
-            outcome: outcome(self.found.as_ref().map(|(found, _)| found), on),
+            state: Some(state(&outcome, is_looked_up)),
+            outcome,
             step: None,
             reason: None,
             matched: None,
@@ -415,9 +421,15 @@ fn within(folder: &str) -> (String, String) {
 
 /// The outcome that a row shows, which takes nothing else of it.
 pub(crate) fn outcome(found: Option<&StoredDecision>, on: &ByHand) -> IdentificationOutcome {
+    outcome_of(found.map(|found| found.outcome), on.chosen.is_some())
+}
+
+/// The outcome of a release about which this was found, or for which an album was
+/// chosen.
+pub(crate) fn outcome_of(found: Option<DecisionOutcome>, is_chosen: bool) -> IdentificationOutcome {
     match found {
-        _ if on.chosen.is_some() => IdentificationOutcome::Chosen,
-        Some(found) => IdentificationOutcome::parse(found.outcome.as_str()),
+        _ if is_chosen => IdentificationOutcome::Chosen,
+        Some(found) => IdentificationOutcome::parse(found.as_str()),
         None => IdentificationOutcome::Pending,
     }
 }

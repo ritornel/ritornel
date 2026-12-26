@@ -353,6 +353,7 @@ impl From<Release> for ReleaseCredits {
             album_artists: of.album_artists.into_iter().map(Into::into).collect(),
             pressing: source::Pressing::new(of.formats, of.country, of.year),
             tracks: of.tracks.into_iter().map(Into::into).collect(),
+            disc_tracks: Vec::new(),
             credits: of.credits.into_iter().map(Into::into).collect(),
             links: of.links.into_iter().map(Into::into).collect(),
             details: source::Details {
@@ -430,6 +431,7 @@ mod tests {
                 track("Hidden", None, TrackKind::Pregap),
                 track("Film", None, TrackKind::Data),
             ],
+            disc_tracks: Vec::new(),
             credits: vec![
                 credit(
                     person("A. Quill", Some("Ada Quill"), &["5"]),

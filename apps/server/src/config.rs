@@ -1613,14 +1613,21 @@ mod tests {
         assert!(refused("[identification]\nlookups = true").contains("unknown field `lookups`"));
     }
 
-    /// The order the steps are tried in is a setting as any other.
+    /// The order the steps are tried in is a setting as any other. One from before
+    /// there was a search by name still holds.
     #[test]
     fn steps_are_tried_in_the_order_that_the_file_gives() {
         let file = "[identification.policy]\norder = [\"toc\", \"disc_id\", \"file_identifier\"]";
         let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
         let policy = resolved.unwrap().identification.policy().unwrap();
         let names: Vec<_> = policy.steps().map(|step| step.name()).collect();
-        assert_eq!(names, ["toc", "disc_id", "file_identifier"]);
+        assert_eq!(names, ["toc", "disc_id", "file_identifier", "search"]);
+        // No setting has what is found by name attached.
+        let file = "[identification.policy]\nsearch.outcome = \"attach\"";
+        let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
+        let refused = resolved.and_then(|of| of.identification.policy().map(drop));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("unknown field `outcome`"), "{refused}");
     }
 
     #[test]

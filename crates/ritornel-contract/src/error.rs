@@ -155,7 +155,8 @@ open_enum! {
         NoDiscs = "no_discs",
         /// The server syncs no devices.
         NoDevices = "no_devices",
-        /// The device, or another on its disk, is busy.
+        /// The device, or another on its disk, is busy. Or an online service is, and
+        /// then `retryAfterMs` says for how long, where that is known.
         Busy = "busy",
         /// The device is not attached.
         NotAttached = "not_attached",

@@ -1,0 +1,116 @@
+//! What a release of the library can be compared with, as the library holds it.
+//! It only reads. See "The comparison" in docs/internals/identification.md.
+
+use ritornel_domain::identify::{Candidate, Identifier, Summary};
+use ritornel_store::list_catalog_revisions;
+use rusqlite::Connection;
+
+use crate::credit_store::{Document, Said, Subject, document};
+use crate::curation_store::release_row;
+use crate::identification::{Evidence, Releases, public_id};
+use crate::match_decisions::by_hand_about;
+use crate::match_row::found;
+use crate::{Catalog, Error, Id};
+
+/// A release of the library, and the releases at a service that it may be.
+#[derive(Debug)]
+pub struct Held {
+    /// What its files say that are there.
+    pub evidence: Evidence,
+    /// The step that found them, where one did.
+    pub step: Option<String>,
+    /// The releases.
+    pub found: Vec<HeldRelease>,
+    /// The library revision that this was read at.
+    pub library_revision: u64,
+}
+
+/// What is held of one release at a service.
+#[derive(Debug)]
+pub enum HeldRelease {
+    /// The match, as it was compared.
+    Match(Candidate),
+    /// One that was chosen or is one of a tie. What the service said of it, which
+    /// has its track list, was kept only where it was asked who made it.
+    Shown(Summary, Option<Document>),
+    /// One that the files name, and that is no match.
+    Rejected(Document),
+}
+
+/// What a service said of this release, if it was kept. Its scheme begins with the
+/// key of the service.
+fn said_of(connection: &Connection, id: &Identifier) -> Result<Option<Document>, Error> {
+    let source = id.scheme.split(':').next().unwrap_or_default().to_owned();
+    let of = Subject {
+        source,
+        id: id.clone(),
+    };
+    let said = document(connection, &of)?.map(|(document, _)| document);
+    Ok(said.filter(|of| matches!(of.said, Said::Found(_))))
+}
+
+/// What the files of the release of this row say that are there.
+pub(crate) fn evidence_there(connection: &Connection, release: i64) -> Result<Evidence, Error> {
+    let release = public_id(connection, release)?;
+    let evidence = Releases::read(connection)?.evidence_there(release);
+    Ok(evidence.unwrap_or_default())
+}
+
+impl Catalog {
+    /// What the files of this release say that are there, and the library
+    /// revision that they were read at.
+    pub fn evidence_about(&self, release: Id) -> Result<(Evidence, u64), Error> {
+        let _ = self.catch_up_catalog()?;
+        self.read_snapshot(|connection| {
+            let row = release_row(connection, release)?;
+            let (library_revision, _) = list_catalog_revisions(connection)?;
+            Ok((evidence_there(connection, row)?, library_revision))
+        })
+    }
+
+    /// What this release can be compared with: its match or its choice, those of
+    /// a tie, or else those that its files name and that do not fit. One that was
+    /// refused is none.
+    pub fn held_matches(&self, release: Id) -> Result<Held, Error> {
+        let _ = self.catch_up_catalog()?;
+        self.read_snapshot(|connection| {
+            let row = release_row(connection, release)?;
+            let evidence = evidence_there(connection, row)?;
+            let on = by_hand_about(connection, row)?;
+            let decided = found(connection, row, &on)?.map(|(decision, _)| decision);
+            let decided = decided.filter(|_| on.chosen.is_none());
+            let step = decided.as_ref().and_then(|of| of.step.clone());
+            let shown = |of: Summary| {
+                let said = of.id().map(|id| said_of(connection, id)).transpose()?;
+                Ok::<_, Error>(HeldRelease::Shown(of, said.flatten()))
+            };
+            let mut held = Vec::new();
+            if let Some(choice) = &on.chosen {
+                held.push(shown(choice.record.summary())?);
+            } else if let Some(decision) = decided {
+                held.extend(decision.matched.map(HeldRelease::Match));
+                for tied in decision.tied {
+                    held.push(shown(tied)?);
+                }
+            }
+            if held.is_empty() {
+                let mut named: Vec<&Identifier> = evidence.identifiers.iter().flatten().collect();
+                named.sort_unstable();
+                named.dedup();
+                for id in named
+                    .into_iter()
+                    .filter(|id| !evidence.refused.contains(id))
+                {
+                    held.extend(said_of(connection, id)?.map(HeldRelease::Rejected));
+                }
+            }
+            let (library_revision, _) = list_catalog_revisions(connection)?;
+            Ok(Held {
+                evidence,
+                step,
+                found: held,
+                library_revision,
+            })
+        })
+    }
+}

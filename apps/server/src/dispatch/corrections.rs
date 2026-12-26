@@ -68,7 +68,12 @@ pub(crate) fn services_over(
     policy: Arc<Policy>,
 ) -> (Arc<dyn Catalogue>, Online) {
     let musicbrainz = Arc::new(musicbrainz);
-    let online = Online::new(musicbrainz.clone(), musicbrainz.clone(), policy);
+    let online = Online::new(
+        musicbrainz.clone(),
+        musicbrainz.clone(),
+        musicbrainz.clone(),
+        policy,
+    );
     (musicbrainz, online)
 }
 

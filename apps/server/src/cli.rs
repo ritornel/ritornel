@@ -157,8 +157,9 @@ config.toml in the data directory, then its default. The isolation switches
 this run.
 
 A hub looks its albums up at MusicBrainz in the background to find out which
-each is. It sends the release IDs in your files' tags, disc IDs, and the track
-lengths of discs, and no file name or path. It then asks who made each album,
+each is. It sends the release IDs in your files' tags, disc IDs, the track
+lengths of discs, and, for an album that those do not settle, its title and its
+artist's name, and no file name or path. It then asks who made each album,
 there and, with a token of yours, at Discogs. To stop all of it, put this in
 config.toml and start the server again:
 

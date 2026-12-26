@@ -9,9 +9,12 @@
 //! client and limits: it asks about a release by its MusicBrainz ID, reads
 //! the reply here ([`read_release`]), and hands over its credits. And it is a
 //! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
-//! same disc lookup here ([`read_disc`]), for what tells an album by it.
+//! same disc lookup here ([`read_disc`]), for what tells an album by it. As an
+//! [`AlbumSource`](ritornel_source::AlbumSource) it searches for an album by name
+//! and lists the editions of one.
 //!
-//! What leaves the machine is the disc ID or release ID and the fixed
+//! What leaves the machine is the disc ID, table of contents, release ID or
+//! release group ID, or the names of an album and its artist, and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
 //! nothing about who runs it.
 
@@ -27,6 +30,7 @@
     )
 )]
 
+mod album;
 mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -41,6 +45,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
+pub use crate::album::{read_album, read_search};
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};
 pub use crate::server::{Server, ServerError};

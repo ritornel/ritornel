@@ -11,10 +11,13 @@ use toml::{Table, Value};
 /// The policy as shipped.
 const SHIPPED: &str = include_str!("policy.toml");
 
-/// The recorded version of the policy shipped before, whose matches the shipped
+/// The recorded versions of the policies shipped before whose matches the shipped
 /// one [keeps](Policy::keeps_matches_of). Whoever raises `version` decides
 /// whether that still holds.
-const SHIPPED_BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
+const SHIPPED_BEFORE: [&str; 2] = [
+    "6-539dd2bb2d3c9af63699866a28a262b1c55825e6",
+    "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf",
+];
 
 /// The policy as shipped, read once. `None` only if it cannot be used, which the
 /// tests would show.
@@ -40,6 +43,13 @@ pub enum Step<'a> {
         /// Whether to try it only when no step before it found a release to
         /// test.
         only_without_candidate: bool,
+    },
+    /// Searches for the names of an album and its artist. It never attaches.
+    Search {
+        /// How what it finds is tested.
+        discs: Discs<'a>,
+        /// The most albums whose editions it looks at.
+        max_albums: usize,
     },
 }
 
@@ -92,6 +102,7 @@ impl Step<'_> {
             Self::FileIdentifier(_) => "file_identifier",
             Self::DiscId(_) => "disc_id",
             Self::Toc { .. } => "toc",
+            Self::Search { .. } => "search",
         }
     }
 
@@ -99,7 +110,7 @@ impl Step<'_> {
     pub fn may_find(self, scheme: &str) -> bool {
         match self {
             Self::FileIdentifier(step) => step.settings.schemes.iter().any(|of| of == scheme),
-            Self::DiscId(_) | Self::Toc { .. } => true,
+            Self::DiscId(_) | Self::Toc { .. } | Self::Search { .. } => true,
         }
     }
 
@@ -107,7 +118,9 @@ impl Step<'_> {
     pub fn min_files(self) -> usize {
         match self {
             Self::FileIdentifier(step) => step.min_files(),
-            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.min_files(),
+            Self::DiscId(step)
+            | Self::Toc { discs: step, .. }
+            | Self::Search { discs: step, .. } => step.min_files(),
         }
     }
 
@@ -115,7 +128,9 @@ impl Step<'_> {
     pub fn limits(&self) -> Limits<'_> {
         match self {
             Self::FileIdentifier(step) => step.limits(),
-            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.limits(),
+            Self::DiscId(step)
+            | Self::Toc { discs: step, .. }
+            | Self::Search { discs: step, .. } => step.limits(),
         }
     }
 
@@ -123,7 +138,9 @@ impl Step<'_> {
     pub fn outcome(self) -> Outcome {
         match self {
             Self::FileIdentifier(step) => step.settings.outcome,
-            Self::DiscId(step) | Self::Toc { discs: step, .. } => step.outcome,
+            Self::DiscId(step)
+            | Self::Toc { discs: step, .. }
+            | Self::Search { discs: step, .. } => step.outcome,
         }
     }
 }
@@ -175,6 +192,7 @@ enum StepSettings {
     FileIdentifier(FileIdentifierSettings),
     DiscId(DiscIdSettings),
     Toc(TocSettings),
+    Search(SearchSettings),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +224,17 @@ struct TocSettings {
     min_files: usize,
     outcome: Outcome,
     only_without_candidate: bool,
+    representative: Representative,
+}
+
+/// There is no `outcome`: what is found by names alone is always asked about.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchSettings {
+    on: bool,
+    /// The fewest files an album is looked up by.
+    min_files: usize,
+    max_albums: usize,
     representative: Representative,
 }
 
@@ -290,11 +319,11 @@ impl Policy {
     /// The policy in force: the shipped one with `overrides` laid over it.
     /// Those are the limits of the fit test, a table for each step to change,
     /// by its kind, with only the settings that differ, and the order to try
-    /// the steps in, which names each:
+    /// the steps in, which names each, but for `search` where that is the last:
     ///
     /// ```toml
     /// fit.titles = 0.95
-    /// order = ["disc_id", "file_identifier", "toc"]
+    /// order = ["disc_id", "file_identifier", "toc", "search"]
     ///
     /// [file_identifier]
     /// max_identifiers = 2
@@ -368,6 +397,15 @@ impl Policy {
                 },
                 only_without_candidate: step.only_without_candidate,
             }),
+            StepSettings::Search(step) => step.on.then_some(Step::Search {
+                discs: Discs {
+                    min_files: step.min_files,
+                    outcome: Outcome::Ask,
+                    representative: step.representative,
+                    limits: self.limits(),
+                },
+                max_albums: step.max_albums,
+            }),
         })
     }
 
@@ -393,13 +431,14 @@ impl Policy {
         format!("{}-{}", self.0.version, digits.collect::<String>())
     }
 
-    /// Whether a match or a tie that was decided under the policy of this
-    /// recorded version stands as if this one had decided it. That is so of the
-    /// policy as shipped and the version before it: what fitted then fits
-    /// exactly now, but for kinds of version that were not read then or that two
-    /// titles differ by, and only a release that fitted nothing may fare better.
+    /// Whether a match that was attached or a tie that was found under the policy
+    /// of this recorded version stands as if this one had decided it. That is so
+    /// of the policy as shipped and the two before it: what fitted then fits
+    /// exactly now, but for kinds of version that version 6 did not read or that
+    /// two titles differ by, and nothing is searched for once there is either.
+    /// Only what is yet to be settled may fare better.
     pub fn keeps_matches_of(&self, recorded: &str) -> bool {
-        recorded == SHIPPED_BEFORE && SHIPPED_POLICY.as_ref() == Some(self)
+        SHIPPED_BEFORE.contains(&recorded) && SHIPPED_POLICY.as_ref() == Some(self)
     }
 }
 
@@ -432,6 +471,10 @@ impl Settings {
                 StepSettings::DiscId(DiscIdSettings { min_files, .. })
                 | StepSettings::Toc(TocSettings { min_files, .. }) => {
                     counts("min_files", *min_files, 1_000)?;
+                }
+                StepSettings::Search(step) => {
+                    counts("min_files", step.min_files, 1_000)?;
+                    counts("max_albums", step.max_albums, 10)?;
                 }
             }
         }
@@ -480,6 +523,10 @@ fn counts(setting: &str, value: usize, most: usize) -> Result<(), PolicyError> {
     Err(PolicyError(format!("`{setting}` is from 1 to {most}")))
 }
 
+/// The step that an order need not name, and that is then the last: orders were
+/// written before there was one, and a server has to start with those.
+const LAST_UNLESS_NAMED: &str = "search";
+
 /// Puts the steps in the order that names them.
 fn put_in_order(policy: &mut Table, order: &Value) -> Result<(), PolicyError> {
     let Some(steps) = policy.get_mut("step").and_then(Value::as_array_mut) else {
@@ -496,7 +543,12 @@ fn put_in_order(policy: &mut Table, order: &Value) -> Result<(), PolicyError> {
     let as_many = order
         .as_array()
         .is_some_and(|order| order.len() == steps.len());
-    if left.is_empty() && as_many {
+    let may_be_left = |step: &Value| {
+        let kind = kind_of(step);
+        kind.as_ref().and_then(Value::as_str) == Some(LAST_UNLESS_NAMED)
+    };
+    if as_many && left.iter().all(may_be_left) {
+        steps.append(&mut left);
         return Ok(());
     }
     Err(PolicyError("`order` names each step once".to_owned()))
@@ -557,7 +609,7 @@ mod tests {
         let policy = effective(overrides).unwrap();
         let found = policy.steps().find_map(|step| match step {
             Step::FileIdentifier(step) => Some(step.settings().clone()),
-            Step::DiscId(_) | Step::Toc { .. } => None,
+            _ => None,
         });
         found.unwrap()
     }
@@ -601,13 +653,14 @@ mod tests {
 
     #[test]
     fn discs_come_after_identifiers_in_the_files() {
-        assert_eq!(names(""), ["file_identifier", "disc_id", "toc"]);
+        assert_eq!(names(""), ["file_identifier", "disc_id", "toc", "search"]);
         let shipped = shipped();
         let outcomes: Vec<_> = shipped.steps().map(Step::outcome).collect();
-        assert_eq!(outcomes, [Outcome::Attach, Outcome::Attach, Outcome::Ask]);
+        let (attach, ask) = (Outcome::Attach, Outcome::Ask);
+        assert_eq!(outcomes, [attach, attach, ask, ask]);
         let least: Vec<_> = shipped.steps().map(Step::min_files).collect();
-        assert_eq!(least, [1, 3, 3]);
-        let last = shipped.steps().last();
+        assert_eq!(least, [1, 3, 3, 3]);
+        let toc = shipped.steps().nth(2);
         let waits = |step| {
             matches!(
                 step,
@@ -617,14 +670,19 @@ mod tests {
                 }
             )
         };
-        assert!(last.is_some_and(waits));
+        assert!(toc.is_some_and(waits));
+        let last = shipped.steps().last();
+        assert!(matches!(last, Some(Step::Search { max_albums: 3, .. })));
     }
 
     #[test]
     fn step_that_is_off_is_not_given() {
-        assert_eq!(names("[file_identifier]\non = false"), ["disc_id", "toc"]);
-        assert_eq!(names("[disc_id]\non = false"), ["file_identifier", "toc"]);
-        assert_eq!(names("[toc]\non = false"), ["file_identifier", "disc_id"]);
+        let all = ["file_identifier", "disc_id", "toc", "search"];
+        for off in all {
+            let mut left = all.to_vec();
+            left.retain(|step| *step != off);
+            assert_eq!(names(&format!("[{off}]\non = false")), left);
+        }
     }
 
     #[test]
@@ -632,33 +690,38 @@ mod tests {
         let order = |order: &str| format!("order = {order}\ntoc.on = true");
         for (given, expected) in [
             (
+                r#"["disc_id", "toc", "search", "file_identifier"]"#,
+                ["disc_id", "toc", "search", "file_identifier"],
+            ),
+            // As a hub's file has it from before there was a search.
+            (
                 r#"["disc_id", "toc", "file_identifier"]"#,
-                ["disc_id", "toc", "file_identifier"],
+                ["disc_id", "toc", "file_identifier", "search"],
             ),
             (
-                r#"["file_identifier", "disc_id", "toc"]"#,
-                ["file_identifier", "disc_id", "toc"],
+                r#"["file_identifier", "disc_id", "toc", "search"]"#,
+                ["file_identifier", "disc_id", "toc", "search"],
             ),
         ] {
             assert_eq!(names(&order(given)), expected);
         }
         // Each keeps its own settings, wherever it is.
         let turned = r#"
-            order = ["toc", "disc_id", "file_identifier"]
+            order = ["toc", "disc_id", "file_identifier", "search"]
             toc.outcome = "attach"
             disc_id.outcome = "ask"
             "#;
         let turned = effective(turned).unwrap();
         let outcomes: Vec<_> = turned.steps().map(Step::outcome).collect();
-        assert_eq!(outcomes, [Outcome::Attach, Outcome::Ask, Outcome::Attach]);
+        let (attach, ask) = (Outcome::Attach, Outcome::Ask);
+        assert_eq!(outcomes, [attach, ask, attach, ask]);
         for wrong in [
             "\"toc\"",
             "[]",
-            r#"["toc", "disc_id"]"#,
-            r#"["toc", "disc_id", "disc_id"]"#,
-            r#"["toc", "disc_id", "file_identifier", "toc"]"#,
-            r#"["toc", "disc_id", "name_search"]"#,
-            r#"["toc", "disc_id", "file_identifier", 1]"#,
+            r#"["toc", "disc_id", "search", "search"]"#,
+            r#"["toc", "disc_id", "file_identifier", "search", "toc"]"#,
+            r#"["toc", "disc_id", "file_identifier", "name_search"]"#,
+            r#"["toc", "disc_id", "file_identifier", "search", 1]"#,
         ] {
             let error = effective(&order(wrong)).unwrap_err().to_string();
             assert_eq!(error, "`order` names each step once", "{wrong}");
@@ -751,6 +814,11 @@ mod tests {
                 "[disc_id]\nonly_without_candidate = true",
                 "unknown field `only_without_candidate`",
             ),
+            // What is found by names alone is never attached.
+            ("[search]\noutcome = \"attach\"", "unknown field `outcome`"),
+            ("[search]\noutcome = \"ask\"", "unknown field `outcome`"),
+            ("[search]\nmin_files = 0", "`min_files` is from 1 to 1000"),
+            ("[search]\nmax_albums = 11", "`max_albums` is from 1 to 10"),
             ("[file_identifier]\nschemes = []", "one word"),
             ("[file_identifier]\nschemes = [\"\"]", "one word"),
             ("[file_identifier]\nschemes = [\"  \"]", "one word"),
@@ -790,11 +858,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 7", "version = 0", "counts from 1"),
-            ("version = 7", "", "missing field `version`"),
+            ("version = 8", "version = 0", "counts from 1"),
+            ("version = 8", "", "missing field `version`"),
             (
-                "version = 7",
-                "version = 7\nname = \"x\"",
+                "version = 8",
+                "version = 8\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -839,13 +907,13 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("7", 40));
+        assert_eq!((version, digest.len()), ("8", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
             "fit.titles = 0.90\nfile_identifier.on = true",
             "fit = { titles = 0.9 }",
-            "order = [\"file_identifier\", \"disc_id\", \"toc\"]",
+            "order = [\"file_identifier\", \"disc_id\", \"toc\", \"search\"]",
         ] {
             assert_eq!(recorded(same), shipped, "{same}");
         }
@@ -884,12 +952,12 @@ mod tests {
                 assert!(seen.insert(changed), "{step}: {change}");
             }
         }
-        let turned = recorded("order = [\"disc_id\", \"file_identifier\", \"toc\"]");
+        let turned = recorded("order = [\"disc_id\", \"file_identifier\", \"toc\", \"search\"]");
         assert!(seen.insert(turned));
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 7", "version = 8", 1);
+        let next = SHIPPED.replacen("version = 8", "version = 9", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("8-"));
+        assert!(next.recorded_version().starts_with("9-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
@@ -899,15 +967,17 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf"
+            "8-dbab30e9658f42c2d3643cfdd666cef6749bf4e5"
         );
     }
 
     /// Whoever changes the policy decides anew what it keeps.
     #[test]
     fn matches_of_the_policy_before_are_kept_as_shipped_alone() {
-        let before = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
-        assert!(shipped().keeps_matches_of(before));
+        let before = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
+        for kept in ["6-539dd2bb2d3c9af63699866a28a262b1c55825e6", before] {
+            assert!(shipped().keeps_matches_of(kept), "{kept}");
+        }
         for other in [
             "6-539dd2bb",
             "5-539dd2bb2d3c9af63699866a28a262b1c55825e6",

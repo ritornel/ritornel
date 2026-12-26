@@ -85,8 +85,9 @@ pub struct Releases {
     /// others say is not what the album is, so nothing is looked up by it.
     incomplete: BTreeSet<Id>,
     facts: HashMap<i64, Facts>,
-    /// The files that are numbered 0, before their disc's first track.
-    hidden: HashSet<i64>,
+    /// The disc and the track number of each. One numbered 0 is before its
+    /// disc's first track.
+    numbers: Numbers,
     discs: HashMap<Id, Vec<Disc>>,
     /// What a listener decided about each.
     by_hand: BTreeMap<Id, ByHand>,
@@ -158,9 +159,8 @@ impl Releases {
         let files = files
             .map(|(release, tracks)| (release, copies(tracks, &facts, &numbers)))
             .collect();
-        let hidden = numbers.iter().filter(|(_, (_, track))| *track == Some(0));
         Ok(Self {
-            hidden: hidden.map(|(file, _)| file.raw()).collect(),
+            numbers,
             facts,
             discs: discs(&files, &read_discs(connection)?),
             files,
@@ -188,6 +188,19 @@ impl Releases {
         is_whole.then(|| self.evidence_there(release)).flatten()
     }
 
+    /// What this file says, with its numbers.
+    fn numbered(&self, id: i64) -> File {
+        let numbers = self.numbers.get(&SourceItemKey::from_raw(id));
+        let (disc, track) = numbers.copied().unwrap_or_default();
+        let number = |of: Option<i64>| of.and_then(|of| of.try_into().ok());
+        File {
+            hidden: track == Some(0),
+            disc: number(disc),
+            number: number(track),
+            ..file(id, &self.facts)
+        }
+    }
+
     /// What the files of a release say that are there, also when it misses
     /// others.
     pub(crate) fn evidence_there(&self, release: Id) -> Option<Evidence> {
@@ -197,12 +210,7 @@ impl Releases {
         let album = Album {
             names: most_first(all().filter_map(|of| of.album.clone())),
             artists: most_first(all().map(|of| together(&of.album_artist))),
-            files: first
-                .map(|id| File {
-                    hidden: self.hidden.contains(id),
-                    ..file(*id, &self.facts)
-                })
-                .collect(),
+            files: first.map(|id| self.numbered(*id)).collect(),
         };
         let identifiers = files.iter().map(|copies| {
             let facts = copies.iter().filter_map(|id| self.facts.get(id));
@@ -268,7 +276,7 @@ fn copies(tracks: Vec<Track>, facts: &HashMap<i64, Facts>, numbers: &Numbers) ->
     files.flatten().map(|file| vec![file]).collect()
 }
 
-/// What this file says, but for its number.
+/// What this file says, but for its numbers.
 fn file(id: i64, facts: &HashMap<i64, Facts>) -> File {
     let Some(facts) = facts.get(&id) else {
         return File::default();
@@ -278,7 +286,7 @@ fn file(id: i64, facts: &HashMap<i64, Facts>) -> File {
         title: title.cloned().unwrap_or_default(),
         artist: together(&facts.artist),
         length_ms: facts.duration_ms.and_then(|length| length.try_into().ok()),
-        hidden: false,
+        ..File::default()
     }
 }
 

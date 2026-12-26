@@ -25,6 +25,7 @@ fn method_shape(method: &str) -> &'static Shape {
         "history.songs" => &HEARD_LIST_PARAMS,
         "history.span" => &HISTORY_SPAN_PARAMS,
         "identification.choose" => &IDENTIFICATION_CHOOSE_PARAMS,
+        "identification.editions" => &IDENTIFICATION_EDITIONS_PARAMS,
         "identification.refuse" => &IDENTIFICATION_REFUSE_PARAMS,
         "imports.stage" => &IMPORTS_STAGE_PARAMS,
         "library.editMetadata" => &EDIT_METADATA_PARAMS,
@@ -167,6 +168,10 @@ static HISTORY_SUBJECT: Shape = Tagged("type", &[
 
 static IDENTIFICATION_CHOOSE_PARAMS: Shape = Object(&[
     ("named", &OBJECT),
+]);
+
+static IDENTIFICATION_EDITIONS_PARAMS: Shape = Object(&[
+    ("album", &OBJECT),
 ]);
 
 static IDENTIFICATION_REFUSE_PARAMS: Shape = Object(&[

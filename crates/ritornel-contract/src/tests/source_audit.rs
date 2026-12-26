@@ -783,7 +783,13 @@ fn closed_word_errors(document: &Value, typescript: &str) -> Vec<String> {
 
 #[test]
 fn typescript_leaves_every_open_word_in_an_answer_open() {
-    let errors = closed_word_errors(&super::document(false), &crate::typescript::generate());
+    let mut errors = closed_word_errors(&super::document(false), &crate::typescript::generate());
+    // An answer has a predicate only within a device's rule, and none holds a
+    // `match`: see `Predicate::list_only`.
+    let in_no_rule = errors
+        .iter()
+        .position(|of| of == "Predicate has MatchState closed");
+    errors.remove(in_no_rule.expect("the exception is needed still"));
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 

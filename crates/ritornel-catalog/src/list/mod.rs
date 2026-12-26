@@ -96,6 +96,7 @@ impl Catalog {
         &self,
         kind: ListKind,
         params: &ListParams,
+        automatic_lookups: bool,
         read_rows: impl FnOnce(&Connection, &[i64]) -> Result<Vec<Option<T>>, Error> + Send,
         set_count: impl Fn(&mut T, u64) + Send,
     ) -> Result<Page<T>, ListError> {
@@ -107,12 +108,13 @@ impl Catalog {
             usize::try_from(params.offset).unwrap_or(usize::MAX),
             usize::try_from(limit).unwrap_or(usize::MAX),
         );
-        let plan = open::Plan::from_parts(
+        let mut plan = open::Plan::from_parts(
             kind,
             params.text.as_deref(),
             params.filter.as_ref(),
             params.sort.clone(),
         )?;
+        plan.automatic_lookups = automatic_lookups;
         let include_sections = params.include_sections.unwrap_or(false);
         let now_ms = params.as_of_at_ms.unwrap_or_else(|| self.now_ms());
         self.read_snapshot(move |connection| {
@@ -153,28 +155,42 @@ impl Catalog {
 
     /// Reads one stateless page of artists matching `params`.
     pub fn list_artists(&self, params: &ListParams) -> Result<Page<ArtistRow>, ListError> {
-        self.list_page(ListKind::Artists, params, rows::artists, |artist, n| {
-            artist.play_count = Some(n)
-        })
+        self.list_page(
+            ListKind::Artists,
+            params,
+            false,
+            rows::artists,
+            |artist, n| artist.play_count = Some(n),
+        )
     }
 
-    /// Reads one stateless page of albums matching `params`.
-    pub fn list_albums(&self, params: &ListParams) -> Result<Page<AlbumTile>, ListError> {
-        self.list_page(ListKind::Albums, params, rows::albums, |tile, n| {
-            tile.play_count = Some(n)
-        })
+    /// Reads one stateless page of albums matching `params`. `automatic_lookups`
+    /// says whether the hub looks albums up by itself, which a `match` filter goes
+    /// by.
+    pub fn list_albums(
+        &self,
+        params: &ListParams,
+        automatic_lookups: bool,
+    ) -> Result<Page<AlbumTile>, ListError> {
+        self.list_page(
+            ListKind::Albums,
+            params,
+            automatic_lookups,
+            rows::albums,
+            |tile, n| tile.play_count = Some(n),
+        )
     }
 
     /// Reads one stateless page of track appearances matching `params`.
     pub fn list_tracks(&self, params: &ListParams) -> Result<Page<TrackRow>, ListError> {
-        self.list_page(ListKind::Tracks, params, rows::songs, |track, n| {
+        self.list_page(ListKind::Tracks, params, false, rows::songs, |track, n| {
             track.play_count = n
         })
     }
 
     fn locate_in(
         &self,
-        kind: ListKind,
+        (kind, automatic_lookups): (ListKind, bool),
         (text, filter, sort, as_of_ms): (
             &Option<String>,
             &Option<Filter>,
@@ -183,7 +199,8 @@ impl Catalog {
         ),
         target: open::LocateTarget,
     ) -> Result<Located, ListError> {
-        let plan = open::Plan::from_parts(kind, text.as_deref(), filter.as_ref(), sort)?;
+        let mut plan = open::Plan::from_parts(kind, text.as_deref(), filter.as_ref(), sort)?;
+        plan.automatic_lookups = automatic_lookups;
         let now_ms = as_of_ms.unwrap_or_else(|| self.now_ms());
         self.read_snapshot(move |connection| open::locate(connection, &plan, now_ms, target))
             .map_err(ListError::Engine)
@@ -199,14 +216,19 @@ impl Catalog {
             ArtistLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
         };
         self.locate_in(
-            ListKind::Artists,
+            (ListKind::Artists, false),
             (&p.text, &p.filter, p.sort.clone(), p.as_of_at_ms),
             target,
         )
     }
 
-    /// Locates an album by `AlbumRef` or prefix within the resolved `albums.list` order.
-    pub fn locate_album(&self, p: &AlbumsLocateParams) -> Result<Located, ListError> {
+    /// Locates an album by `AlbumRef` or prefix within the resolved `albums.list` order,
+    /// with `automatic_lookups` as for [`list_albums`](Self::list_albums).
+    pub fn locate_album(
+        &self,
+        p: &AlbumsLocateParams,
+        automatic_lookups: bool,
+    ) -> Result<Located, ListError> {
         let target = match &p.target {
             AlbumLocateTarget::Album { album } => open::LocateTarget::Key {
                 id: album.id(),
@@ -215,7 +237,7 @@ impl Catalog {
             AlbumLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
         };
         self.locate_in(
-            ListKind::Albums,
+            (ListKind::Albums, automatic_lookups),
             (&p.text, &p.filter, p.sort.clone(), p.as_of_at_ms),
             target,
         )
@@ -231,7 +253,7 @@ impl Catalog {
             TrackLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
         };
         self.locate_in(
-            ListKind::Tracks,
+            (ListKind::Tracks, false),
             (&p.text, &p.filter, p.sort.clone(), p.as_of_at_ms),
             target,
         )

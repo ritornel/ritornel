@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 22
+public let CONTRACT_VERSION = 23
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -319,8 +319,11 @@ public enum MethodName: String, CaseIterable, Sendable {
     case historyStream = "history.stream"
     case historyTimeZones = "history.timeZones"
     case identificationChoose = "identification.choose"
+    case identificationCompare = "identification.compare"
+    case identificationEditions = "identification.editions"
     case identificationList = "identification.list"
     case identificationRefuse = "identification.refuse"
+    case identificationSearch = "identification.search"
     case identificationUndo = "identification.undo"
     case imagesFolders = "images.folders"
     case imagesImport = "images.import"
@@ -499,8 +502,11 @@ public let METHODS: [MethodName: MethodInfo] = [
     .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .identificationChoose: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
+    .identificationCompare: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
+    .identificationEditions: .init(kind: .query, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
     .identificationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .identificationRefuse: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
+    .identificationSearch: .init(kind: .query, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
     .identificationUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
     .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
@@ -1637,6 +1643,22 @@ public struct IdentificationChooseParams: Codable, Hashable, Sendable {
     }
 }
 
+public struct IdentificationCompareParams: Codable, Hashable, Sendable {
+    public var releaseId: RitornelID<IDKinds.release>
+    public init(releaseId: RitornelID<IDKinds.release>) {
+        self.releaseId = releaseId
+    }
+}
+
+public struct IdentificationEditionsParams: Codable, Hashable, Sendable {
+    public var album: NamedId
+    public var releaseId: RitornelID<IDKinds.release>
+    public init(album: NamedId, releaseId: RitornelID<IDKinds.release>) {
+        self.album = album
+        self.releaseId = releaseId
+    }
+}
+
 public struct IdentificationListParams: Codable, Hashable, Sendable {
     public var beforeReleaseId: RitornelID<IDKinds.release>?
     public var limit: Int64?
@@ -1692,6 +1714,17 @@ public struct IdentificationRefuseParams: Codable, Hashable, Sendable {
         self.named = named
         self.releaseId = releaseId
         self.seen = seen
+    }
+}
+
+public struct IdentificationSearchParams: Codable, Hashable, Sendable {
+    public var artist: String?
+    public var releaseId: RitornelID<IDKinds.release>
+    public var title: String?
+    public init(artist: String? = nil, releaseId: RitornelID<IDKinds.release>, title: String? = nil) {
+        self.artist = artist
+        self.releaseId = releaseId
+        self.title = title
     }
 }
 
@@ -2191,6 +2224,32 @@ public struct LookupParams: Codable, Hashable, Sendable {
         try c.encodeIfPresent(self.folder, forKey: .folder)
         try c.encodeIfPresent(self.releaseId, forKey: .releaseId)
         try c.encodeIfPresent(self.root, forKey: .root)
+    }
+}
+
+public enum MatchState: RawRepresentable, Codable, Hashable, Sendable {
+    case matched
+    case review
+    case looking
+    case unmatched
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "matched": self = .matched
+        case "review": self = .review
+        case "looking": self = .looking
+        case "unmatched": self = .unmatched
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .matched: return "matched"
+        case .review: return "review"
+        case .looking: return "looking"
+        case .unmatched: return "unmatched"
+        case let .unrecognized(s): return s
+        }
     }
 }
 
@@ -2838,6 +2897,13 @@ public enum Predicate: Codable, Hashable, Sendable {
         }
     }
     case tracks(Tracks)
+    public struct Match: Codable, Hashable, Sendable {
+        public var state: MatchState
+        public init(state: MatchState) {
+            self.state = state
+        }
+    }
+    case match(Match)
     public struct All: Codable, Hashable, Sendable {
         public var of: [Predicate]
         public init(of: [Predicate]) {
@@ -2862,6 +2928,7 @@ public enum Predicate: Codable, Hashable, Sendable {
         case "artists": self = .artists(try Artists(from: decoder))
         case "albums": self = .albums(try Albums(from: decoder))
         case "tracks": self = .tracks(try Tracks(from: decoder))
+        case "match": self = .match(try Match(from: decoder))
         case "all": self = .all(try All(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
@@ -2919,6 +2986,10 @@ public enum Predicate: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("tracks", forKey: .tag)
+        case let .match(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("match", forKey: .tag)
         case let .all(payload):
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
@@ -3842,6 +3913,32 @@ public struct Acknowledged: Codable, Hashable, Sendable {
     }
 }
 
+public struct AlbumCandidate: Codable, Hashable, Sendable {
+    public var album: ExternalId
+    public var artist: String
+    public var editions: Int64
+    public var kinds: [String]
+    public var title: String
+    public var trackCounts: [Int64]
+    public var year: Int64?
+    public init(album: ExternalId, artist: String, editions: Int64, kinds: [String], title: String, trackCounts: [Int64], year: Int64? = nil) {
+        self.album = album
+        self.artist = artist
+        self.editions = editions
+        self.kinds = kinds
+        self.title = title
+        self.trackCounts = trackCounts
+        self.year = year
+    }
+}
+
+public struct AlbumCandidates: Codable, Hashable, Sendable {
+    public var albums: [AlbumCandidate]
+    public init(albums: [AlbumCandidate]) {
+        self.albums = albums
+    }
+}
+
 public struct AlbumCredits: Codable, Hashable, Sendable {
     public var identification: Identification
     public var libraryRevision: Int64
@@ -4324,6 +4421,47 @@ public struct CatalogAlbum: Codable, Hashable, Sendable {
         self.mbReleaseGroupId = mbReleaseGroupId
         self.releases = releases
         self.title = title
+    }
+}
+
+public struct ComparedRow: Codable, Hashable, Sendable {
+    public var candidate: ComparedTrack?
+    public var lengthDeltaMs: Int64?
+    public var lengthDiffers: Bool
+    public var local: ComparedTrack?
+    public var titleDiffers: Bool
+    public init(candidate: ComparedTrack? = nil, lengthDeltaMs: Int64? = nil, lengthDiffers: Bool, local: ComparedTrack? = nil, titleDiffers: Bool) {
+        self.candidate = candidate
+        self.lengthDeltaMs = lengthDeltaMs
+        self.lengthDiffers = lengthDiffers
+        self.local = local
+        self.titleDiffers = titleDiffers
+    }
+}
+
+public struct ComparedTrack: Codable, Hashable, Sendable {
+    public var disc: Int64
+    public var lengthMs: Int64?
+    public var number: Int64
+    public var title: String
+    public init(disc: Int64, lengthMs: Int64? = nil, number: Int64, title: String) {
+        self.disc = disc
+        self.lengthMs = lengthMs
+        self.number = number
+        self.title = title
+    }
+}
+
+public struct Comparison: Codable, Hashable, Sendable {
+    public var candidate: MatchedRelease
+    public var misfit: String?
+    public var pressings: Int64
+    public var rows: [ComparedRow]
+    public init(candidate: MatchedRelease, misfit: String? = nil, pressings: Int64, rows: [ComparedRow]) {
+        self.candidate = candidate
+        self.misfit = misfit
+        self.pressings = pressings
+        self.rows = rows
     }
 }
 
@@ -7075,9 +7213,10 @@ public struct Identification: Codable, Hashable, Sendable {
     public var release: LibraryRelease?
     public var releaseId: RitornelID<IDKinds.release>
     public var seen: String
+    public var state: MatchState?
     public var step: String?
     public var tied: [MatchedRelease]
-    public init(choiceDecisionId: RitornelID<IDKinds.decision>? = nil, decidedAtMs: Int64, dormantChoices: [MatchDecision], matched: MatchedRelease? = nil, moreDormantChoices: Int64, moreRefusals: Int64, outcome: IdentificationOutcome, reason: String? = nil, refusals: [MatchDecision], release: LibraryRelease? = nil, releaseId: RitornelID<IDKinds.release>, seen: String, step: String? = nil, tied: [MatchedRelease]) {
+    public init(choiceDecisionId: RitornelID<IDKinds.decision>? = nil, decidedAtMs: Int64, dormantChoices: [MatchDecision], matched: MatchedRelease? = nil, moreDormantChoices: Int64, moreRefusals: Int64, outcome: IdentificationOutcome, reason: String? = nil, refusals: [MatchDecision], release: LibraryRelease? = nil, releaseId: RitornelID<IDKinds.release>, seen: String, state: MatchState? = nil, step: String? = nil, tied: [MatchedRelease]) {
         self.choiceDecisionId = choiceDecisionId
         self.decidedAtMs = decidedAtMs
         self.dormantChoices = dormantChoices
@@ -7090,6 +7229,7 @@ public struct Identification: Codable, Hashable, Sendable {
         self.release = release
         self.releaseId = releaseId
         self.seen = seen
+        self.state = state
         self.step = step
         self.tied = tied
     }
@@ -8141,6 +8281,17 @@ public struct MatchChosen: Codable, Hashable, Sendable {
     }
 }
 
+public struct MatchComparisons: Codable, Hashable, Sendable {
+    public var comparisons: [Comparison]
+    public var libraryRevision: Int64
+    public var more: Int64
+    public init(comparisons: [Comparison], libraryRevision: Int64, more: Int64) {
+        self.comparisons = comparisons
+        self.libraryRevision = libraryRevision
+        self.more = more
+    }
+}
+
 public struct MatchDecision: Codable, Hashable, Sendable {
     public var decisionId: RitornelID<IDKinds.decision>
     public var release: MatchedRelease
@@ -8569,6 +8720,7 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
     case artists
     case albums
     case tracks
+    case match
     case all
     case unrecognized(String)
     public init(rawValue: String) {
@@ -8586,6 +8738,7 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
         case "artists": self = .artists
         case "albums": self = .albums
         case "tracks": self = .tracks
+        case "match": self = .match
         case "all": self = .all
         default: self = .unrecognized(rawValue)
         }
@@ -8605,6 +8758,7 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
         case .artists: return "artists"
         case .albums: return "albums"
         case .tracks: return "tracks"
+        case .match: return "match"
         case .all: return "all"
         case let .unrecognized(s): return s
         }

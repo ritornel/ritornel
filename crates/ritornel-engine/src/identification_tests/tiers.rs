@@ -5,8 +5,9 @@ use super::*;
 
 const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
 
-/// The policy as shipped before this one.
+/// The policies as shipped before this one, the oldest first.
 const BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
+const LAST: &str = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
 
 /// A track of the source so much longer that it is no exact fit, and is one
 /// that an ID allows.
@@ -235,8 +236,8 @@ async fn retag_leaves_a_loose_match_that_the_files_name_without_a_disc() {
     }
 }
 
-/// One decision of each kind, as the policy before made it.
-async fn before() -> Vec<(DecisionOutcome, Rig, StoredDecision)> {
+/// One decision of each kind, as the policy of this version made it.
+async fn decided_under(version: &str) -> Vec<(DecisionOutcome, Rig, StoredDecision)> {
     let shipped = Policy::shipped().unwrap();
     let one = [pressing("1", "g", 1987, &[&FIRST])];
     let two = [one[0].clone(), pressing("2", "h", 1987, &[&FIRST])];
@@ -252,7 +253,7 @@ async fn before() -> Vec<(DecisionOutcome, Rig, StoredDecision)> {
     ] {
         let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
         assert_eq!(decision.outcome, outcome);
-        decision.versions.policy = BEFORE.to_owned();
+        decision.versions.policy = version.to_owned();
         store(&rig, decision.clone());
         all.push((outcome, rig, decision));
     }
@@ -261,11 +262,16 @@ async fn before() -> Vec<(DecisionOutcome, Rig, StoredDecision)> {
 
 /// Also with lookups off, which `fate_by` checks as well.
 #[tokio::test]
-async fn upgraded_policy_looks_up_only_what_found_nothing() {
+async fn upgraded_policy_looks_up_only_what_is_not_settled() {
     let shipped = Policy::shipped().unwrap();
-    for (outcome, rig, decision) in before().await {
-        let nothing = outcome == DecisionOutcome::Nothing;
-        let expected = if nothing { DUE } else { SETTLED };
+    let mut all = decided_under(BEFORE).await;
+    all.extend(decided_under(LAST).await);
+    for (outcome, rig, decision) in all {
+        // What is only suggested may be of another album by its names.
+        let expected = match outcome {
+            DecisionOutcome::Attached | DecisionOutcome::Tie => SETTLED,
+            DecisionOutcome::Suggested | DecisionOutcome::Nothing => DUE,
+        };
         assert_eq!(fate_by(&rig, &shipped, READER), expected, "{outcome:?}");
         assert_eq!(settle(&rig, &shipped), Some(decision), "{outcome:?}");
         // Another reader has each made again, as ever.
@@ -283,7 +289,7 @@ async fn upgraded_policy_looks_up_only_what_found_nothing() {
 #[tokio::test]
 async fn upgraded_policy_excuses_no_other_change() {
     let shipped = Policy::shipped().unwrap();
-    for (outcome, mut rig, decision) in before().await {
+    for (outcome, mut rig, decision) in decided_under(LAST).await {
         if decision.step.as_deref() == Some("file_identifier") {
             named_by(&mut rig, &[TAG; 3], "Tin Weather!");
         } else {
@@ -338,7 +344,7 @@ async fn retag_does_not_leave_a_match_whose_note_may_be_the_releases_own() {
 async fn upgrade_of_a_changed_policy_counts_as_any_other() {
     let own = "fit.names = 4\ntoc.min_files = 2";
     let own = Policy::effective(&own.parse().unwrap()).unwrap();
-    for (outcome, rig, decision) in before().await {
+    for (outcome, rig, decision) in decided_under(LAST).await {
         let expected = match (outcome, decision.step.as_deref()) {
             (_, Some("file_identifier")) => SETTLED,
             (DecisionOutcome::Attached, _) => DEMOTED,
@@ -353,9 +359,50 @@ async fn upgrade_of_a_changed_policy_counts_as_any_other() {
 #[tokio::test]
 async fn upgraded_policy_leaves_a_release_whose_files_are_away() {
     let shipped = Policy::shipped().unwrap();
-    for (outcome, mut rig, _) in before().await {
+    for (outcome, mut rig, _) in decided_under(LAST).await {
         std::fs::remove_file(rig.root().join(FOLDER).join("03 Relay.aiff")).unwrap();
         rig.scan();
         assert_eq!(fate_by(&rig, &shipped, READER), SETTLED, "{outcome:?}");
     }
+}
+
+/// Its media were not stored then, and say which disc each track is on. It stays
+/// attached until the lookup, also where there is none, and is then settled.
+#[tokio::test]
+async fn upgraded_policy_looks_up_a_match_of_several_discs() {
+    let shipped = Policy::shipped().unwrap();
+    let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    let mut fake = known(&[on_medium(&both, 0)]);
+    fake.discs
+        .insert(disc_id(&SECOND), vec![on_medium(&both, 1)]);
+    for version in [BEFORE, LAST] {
+        let rig = set();
+        let now = decided_by(&shipped, &only(&rig), &fake).await;
+        assert_eq!(now.outcome, DecisionOutcome::Attached);
+        assert_eq!(now.matched.as_ref().unwrap().media, [3, 3]);
+        let mut then = now.clone();
+        then.matched.as_mut().unwrap().media.clear();
+        version.clone_into(&mut then.versions.policy);
+        store(&rig, then.clone());
+        assert_eq!(fate_by(&rig, &shipped, READER), DUE, "{version}");
+        assert_eq!(settle(&rig, &shipped), Some(then), "{version}");
+        store(&rig, now);
+        assert_eq!(fate_by(&rig, &shipped, READER), SETTLED, "{version}");
+    }
+}
+
+/// One disc of a set is a part of it, and which it is was not stored either.
+#[tokio::test]
+async fn upgraded_policy_looks_up_a_part_of_a_set() {
+    let shipped = Policy::shipped().unwrap();
+    let whole = pressing("1", "g", 1987, &[&SECOND, &FIRST]);
+    let rig = ripped();
+    let fake = known(&[on_medium(&whole, 1)]);
+    let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
+    // The place of its medium says which disc of the set it is.
+    assert_eq!(decision.matched.as_ref().unwrap().media, [0, 3]);
+    decision.matched.as_mut().unwrap().media.clear();
+    LAST.clone_into(&mut decision.versions.policy);
+    store(&rig, decision);
+    assert_eq!(fate_by(&rig, &shipped, READER), DUE);
 }

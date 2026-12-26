@@ -1284,7 +1284,9 @@ fn stored_rule_with_unreadable_filter_fails_reads_of_its_rules_only() {
     assert!(matches!(claims, Err(Error::Json(_))), "{claims:?}");
     let places = at.library.sync_target_places().unwrap();
     assert!(matches!(places.as_slice(), [target] if target.id == at.target));
-    at.library.list_albums(&ListParams::default()).unwrap();
+    at.library
+        .list_albums(&ListParams::default(), false)
+        .unwrap();
     assert!(at.library.sync_run(at.target, run_id(1)).is_ok());
 }
 

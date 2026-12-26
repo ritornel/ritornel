@@ -141,7 +141,15 @@
 # which files are numbered 0 and what is stored of a match in the catalogue (19),
 # the 0 of an MP4 file in the audio reader (7), and a release's disambiguation
 # apart from its album's notes in the sources (1).
-max_shipped_loc = 242598
+# Searching MusicBrainz by name, comparing a release's files with a candidate's
+# tracks, and picking another album add 1,513: the search's place in the policy,
+# the order of what it finds and the comparison in the domain (440), the step, what
+# a suggestion gives way to and the picker's answers in the engine (361), what is
+# held to compare with, the state of a match and the filter by it in the catalogue
+# (215), the three calls in the server (143), their types (128), the search and the
+# list of an album's editions at MusicBrainz (177), the trait for both (46), and one
+# line each in ritornelctl, Discogs and the desktop.
+max_shipped_loc = 244111
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -197,7 +205,9 @@ max_replica_virtual_tables = 1
 # Contract 20 adds seven History reads.
 # Contract 21 adds four identification calls and `albums.credits`.
 # Contract 22 adds `lookups.status`.
-max_rpcs = 129
+# Contract 23 adds `identification.compare`, `identification.search` and
+# `identification.editions`.
+max_rpcs = 132
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
@@ -207,7 +217,9 @@ max_rpcs = 129
 # Contract 21 adds the sixteen types of its identification calls and the nine of
 # `albums.credits`.
 # Contract 22 adds the eleven types of `lookups.status`.
-max_wire_types = 575
+# Contract 23 adds the ten types of its three identification calls and of the state
+# of a match.
+max_wire_types = 585
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -246,7 +258,8 @@ shipped = true
 # width of the page, and the line under the header follow it adds 91.
 # Keeping an album's credits and what can be done about its match right while the
 # hub is away, the tracks are read late or the library is only read adds 22.
-max_loc = 61333
+# Naming the filter by a match among those that no device takes adds 1.
+max_loc = 61334
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -268,7 +281,8 @@ shipped = true
 # Deciding which album a release is adds 231.
 # Showing who made an album adds 176.
 # Showing how far the online lookups are adds 135.
-max_loc = 9489
+# Saying that lookups send the names of albums adds 1.
+max_loc = 9490
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -301,7 +315,9 @@ shipped = true
 # The types of the contract-21 identification calls bring it to 10,441.
 # The types of `albums.credits` add 97.
 # The types of `lookups.status` and the version that each topic came with add 128.
-max_loc = 10666
+# The types of the contract-23 identification calls and the filter by a match add
+# 128.
+max_loc = 10794
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -342,7 +358,9 @@ shipped = true
 # How well a release fits, the order of those that do, the looser test for one
 # that an ID names, the media of a set that are the files' discs, and tracks
 # numbered 0 add 233.
-max_loc = 13841
+# The search by name in the policy, what it searches for and the order of what it
+# finds, and the comparison of files with tracks add 440.
+max_loc = 14281
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -354,7 +372,9 @@ shipped = true
 # Identifying the copies of a track as one adds 42.
 # Telling the files that are numbered 0, and storing a release's disambiguation
 # and the track count of a whole set, add 19.
-max_loc = 16452
+# What a release can be compared with, the state of its match, the filter of
+# albums by that, and the media of a stored match add 215.
+max_loc = 16667
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -362,7 +382,9 @@ shipped = true
 # Keeping a looser match until a later step has a better one, and what the policy
 # before found through an upgrade, and a release's disambiguation, add 30
 # (12290 -> 12320).
-max_loc = 12320
+# The step that searches by name, a suggestion that ends no search, and what a
+# listener picks an album from add 361 (12320 -> 12681).
+max_loc = 12681
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -398,7 +420,9 @@ shipped = true
 # How it words its roles is a file, and adds 1.
 # The album that a release is of adds 4.
 # Its key and its name add 2, and which IDs are of its releases 3.
-max_loc = 1004
+# The search by name, the list of an album's editions, their readers and how a
+# query is written add 177.
+max_loc = 1181
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -418,7 +442,8 @@ shipped = true
 # Its key and its name add 2, and which IDs are of its releases 3.
 # Its pace as a constant of its own adds 1.
 # The disambiguation that it does not have adds 1.
-max_loc = 917
+# That it does not say which disc a track is on adds 1.
+max_loc = 918
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -445,7 +470,9 @@ shipped = true
 # The album that a release is of adds 1.
 # Telling the failures that last adds 32.
 # A release's disambiguation, apart from its album's notes, adds 2.
-max_loc = 946
+# Finding an album by name and listing its editions, and telling a busy service
+# from another failure, add 46.
+max_loc = 992
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

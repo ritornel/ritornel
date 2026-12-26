@@ -45,9 +45,10 @@ struct Close {
     releases: Vec<Release>,
 }
 
+/// A release as every list of releases has it. `M` is how that has a disc of it.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Release {
+pub(crate) struct Release<M = DiscMedium> {
     id: String,
     title: String,
     /// What tells it from others of its title, or empty.
@@ -57,7 +58,7 @@ struct Release {
     country: Option<String>,
     date: Option<String>,
     release_group: ReleaseGroup,
-    media: Vec<DiscMedium>,
+    media: Vec<M>,
 }
 
 #[derive(Deserialize)]
@@ -71,7 +72,7 @@ struct ReleaseGroup {
 }
 
 #[derive(Deserialize)]
-struct DiscMedium {
+pub(crate) struct DiscMedium {
     /// The discs it is known to be: pressings of one medium may differ.
     discs: Vec<DiscId>,
     #[serde(flatten)]
@@ -97,7 +98,7 @@ pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error
     let read = disc
         .releases
         .into_iter()
-        .map(|release| release.read(Some(disc_id)));
+        .map(|release| release.read(|of| (&of.medium, of.is(disc_id))));
     read.collect()
 }
 
@@ -106,12 +107,15 @@ pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error
 /// With none close there is a page of none, and no 404.
 pub fn read_close(reply: &Reply) -> Result<(usize, usize, Vec<DiscRelease>), Error> {
     let close: Close = parsed(reply)?;
-    let read = close.releases.into_iter().map(|release| release.read(None));
+    let read = close
+        .releases
+        .into_iter()
+        .map(|release| release.read(|of| (&of.medium, false)));
     let releases = read.collect::<Result<_, _>>()?;
     Ok((close.release_count, close.release_offset, releases))
 }
 
-fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
+pub(crate) fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
     if reply.status != 200 {
         return Err(unexpected(format_args!("status {}", reply.status)));
     }
@@ -124,16 +128,18 @@ fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
 
 /// A failure to read the reply. `what` never holds anything the reply says,
 /// as the message is logged.
-fn unexpected(what: impl fmt::Display) -> Error {
+pub(crate) fn unexpected(what: impl fmt::Display) -> Error {
     Error::source(format!(
-        "MusicBrainz's disc reply is not as expected: {what}"
+        "MusicBrainz's list of releases is not as expected: {what}"
     ))
 }
 
-impl Release {
-    /// The release, named by this disc ID or else by a table of contents.
-    fn read(self, disc_id: Option<&str>) -> Result<DiscRelease, Error> {
-        if !self.media.iter().all(|of| of.medium.is_whole()) {
+impl<M> Release<M> {
+    /// The release. `medium` gives the tracks of a disc of it, and whether it is
+    /// the disc that was asked about.
+    pub(crate) fn read(self, medium: impl Fn(&M) -> (&Medium, bool)) -> Result<DiscRelease, Error> {
+        let media: Vec<(&Medium, bool)> = self.media.iter().map(medium).collect();
+        if !media.iter().all(|(of, _)| of.is_whole()) {
             return Err(unexpected("a disc without all its tracks"));
         }
         // One that is not MusicBrainz's fails the whole reply, as the others
@@ -152,21 +158,24 @@ impl Release {
             artists: contributors(&self.artist_credit),
             album_artists: contributors(&group.artist_credit),
             pressing: Pressing::new(
-                self.media.iter().filter_map(|of| of.medium.format.clone()),
+                media.iter().filter_map(|(of, _)| of.format.clone()),
                 self.country,
                 self.date.as_deref().and_then(Pressing::year_of),
             ),
-            media: self.media.iter().map(|of| of.read(disc_id)).collect(),
+            media: media
+                .iter()
+                .map(|(of, is_disc)| ritornel_source::Medium {
+                    is_disc: *is_disc,
+                    tracks: of.read(),
+                })
+                .collect(),
         })
     }
 }
 
 impl DiscMedium {
-    fn read(&self, disc_id: Option<&str>) -> ritornel_source::Medium {
-        ritornel_source::Medium {
-            is_disc: disc_id.is_some_and(|id| self.discs.iter().any(|disc| disc.id == id)),
-            tracks: self.medium.read(),
-        }
+    fn is(&self, disc_id: &str) -> bool {
+        self.discs.iter().any(|disc| disc.id == disc_id)
     }
 }
 

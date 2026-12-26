@@ -72,7 +72,7 @@ fn words() -> &'static Words {
 }
 
 /// The address of the page about a release at its service.
-fn address(release: &Identifier) -> Option<String> {
+pub(super) fn address(release: &Identifier) -> Option<String> {
     let release = external(release);
     SERVICES.iter().find_map(|known| (known.page)(&release))
 }
@@ -86,8 +86,9 @@ impl Core {
         params: &AlbumGetParams,
     ) -> Result<AlbumCredits, RpcError> {
         let sources: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
+        let lookups = self.services.online.is_some();
         let evidence = self.library(stores, |library| {
-            let evidence = library.credit_evidence(params.album, &sources, links_in);
+            let evidence = library.credit_evidence(params.album, lookups, &sources, links_in);
             evidence.map_err(refused)?.ok_or_else(|| not_found("album"))
         })?;
         let mut answer = AlbumCredits {

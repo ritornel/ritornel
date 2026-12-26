@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 22,
+  "contractVersion": 23,
   "name": "held_and_lost_connection",
   "description": "Real ritornel-server targeted player subscriptions, mid-flight held calls lost on abrupt disconnect, and idempotent retry on reconnect.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 22,
+              "contractVersion": 23,
               "kind": "cli",
               "minContractVersion": 18,
               "name": "conformance-client",
@@ -32,7 +32,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 22,
+              "contractVersion": 23,
               "imageSizes": [
                 64,
                 96,
@@ -75,6 +75,7 @@
                     "of_kind",
                     "artists",
                     "albums",
+                    "match",
                     "all"
                   ],
                   "sorts": [
@@ -246,7 +247,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 22,
+              "contractVersion": 23,
               "kind": "cli",
               "minContractVersion": 18,
               "name": "conformance-client",
@@ -265,7 +266,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 22,
+              "contractVersion": 23,
               "imageSizes": [
                 64,
                 96,
@@ -308,6 +309,7 @@
                     "of_kind",
                     "artists",
                     "albums",
+                    "match",
                     "all"
                   ],
                   "sorts": [

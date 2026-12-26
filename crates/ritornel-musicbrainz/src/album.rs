@@ -1,0 +1,408 @@
+//! MusicBrainz as an [`AlbumSource`]: the search for releases by name, the list
+//! of a release group's releases, and the readers of both replies, which use no
+//! network and no clock.
+
+use ritornel_source::{
+    AlbumReleases, AlbumSource, BoxFuture, Description, DiscRelease, Error, ExternalId,
+    FoundRelease, Pressing, Priority, Reply,
+};
+use serde::Deserialize;
+use url::form_urlencoded::byte_serialize;
+
+use crate::disc::{Release, parsed, unexpected};
+use crate::release::{ArtistCredit, Medium, RELEASE, RELEASE_GROUP, contributors, identity, page};
+use crate::{MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found};
+
+/// What a list of releases asks to be included, for all that an edition is
+/// compared by.
+const ALBUM_INCLUDES: &str = "recordings+artist-credits+media+release-groups";
+
+/// The most releases a search asks for, which is the most that MusicBrainz gives
+/// at once. Many may be pressings of one album.
+const MOST_FOUND: usize = 100;
+
+/// A reply to a search. It says less of each release than a lookup does, so
+/// little is required.
+#[derive(Deserialize)]
+struct Search {
+    releases: Vec<Found>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Found {
+    id: String,
+    title: String,
+    #[serde(default)]
+    artist_credit: Vec<ArtistCredit>,
+    date: Option<String>,
+    release_group: Option<FoundGroup>,
+    #[serde(default)]
+    media: Vec<FoundMedium>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct FoundGroup {
+    id: String,
+    title: Option<String>,
+    primary_type: Option<String>,
+    #[serde(default)]
+    secondary_types: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct FoundMedium {
+    track_count: Option<usize>,
+}
+
+/// The first page of a release group's releases, and how many it has.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Album {
+    release_count: usize,
+    releases: Vec<Release<Medium>>,
+}
+
+/// Reads the reply to a search. A release without a release group is left out,
+/// as nothing could be asked about its album.
+pub fn read_search(reply: &Reply) -> Result<Vec<FoundRelease>, Error> {
+    let search: Search = parsed(reply)?;
+    let read = search.releases.into_iter().filter_map(Found::read);
+    read.collect()
+}
+
+/// Reads the reply to a request for a release group's releases, or `None` when
+/// MusicBrainz has no such group.
+pub fn read_album(reply: &Reply) -> Result<Option<AlbumReleases>, Error> {
+    if is_not_found(reply)? {
+        return Ok(None);
+    }
+    let album: Album = parsed(reply)?;
+    let releases = album.releases.into_iter();
+    let releases = releases.map(|release| release.read(|medium| (medium, false)));
+    let releases = releases.collect::<Result<Vec<DiscRelease>, _>>()?;
+    Ok(Some(AlbumReleases {
+        count: album.release_count.max(releases.len()),
+        releases,
+    }))
+}
+
+impl Found {
+    fn read(self) -> Option<Result<FoundRelease, Error>> {
+        let group = self.release_group?;
+        let known = |scheme, id: &str| {
+            identity(scheme, id).ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))
+        };
+        let ids =
+            known(RELEASE, &self.id).and_then(|id| Ok((id, known(RELEASE_GROUP, &group.id)?)));
+        let counts = self.media.iter().map(|of| of.track_count);
+        let track_count = counts.sum::<Option<usize>>().filter(|count| *count > 0);
+        Some(ids.map(|(edition, album)| {
+            FoundRelease {
+                edition,
+                album,
+                album_title: group.title.filter(|title| *title != self.title),
+                title: self.title,
+                artists: contributors(&self.artist_credit),
+                year: Pressing::new([], None, self.date.as_deref().and_then(Pressing::year_of))
+                    .year,
+                kinds: group
+                    .primary_type
+                    .into_iter()
+                    .chain(group.secondary_types)
+                    .collect(),
+                track_count,
+            }
+        }))
+    }
+}
+
+/// A name as a phrase of MusicBrainz's query language, which is Lucene's: with
+/// every character that means something there escaped.
+fn phrase(name: &str) -> String {
+    let mut phrase = String::from('"');
+    for c in name.trim().chars() {
+        if r#"\+-!(){}[]^"~*?:/&|"#.contains(c) {
+            phrase.push('\\');
+        }
+        phrase.push(c);
+    }
+    phrase.push('"');
+    phrase
+}
+
+/// The path of a search for these names, those that are not blank, or `None`
+/// without any (<https://musicbrainz.org/doc/MusicBrainz_API/Search>).
+fn search_path(artist: &str, title: &str) -> Option<String> {
+    let fields = [("release", title), ("artist", artist)].into_iter();
+    let named = fields.filter(|(_, name)| !name.trim().is_empty());
+    let terms: Vec<_> = named
+        .map(|(field, name)| format!("{field}:{}", phrase(name)))
+        .collect();
+    let query: String = byte_serialize(terms.join(" AND ").as_bytes()).collect();
+    (!terms.is_empty()).then(|| format!("release?query={query}&limit={MOST_FOUND}&fmt=json"))
+}
+
+impl AlbumSource for MusicBrainz {
+    fn description(&self) -> &Description {
+        &self.description
+    }
+
+    fn takes_album(&self, album: &ExternalId) -> bool {
+        identity(RELEASE_GROUP, &album.value).is_some_and(|_| album.scheme == RELEASE_GROUP)
+    }
+
+    fn page(&self, release: &ExternalId) -> Option<String> {
+        page(release)
+    }
+
+    fn search_releases<'a>(
+        &'a self,
+        artist: &'a str,
+        title: &'a str,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>> {
+        Box::pin(async move {
+            let path = search_path(artist, title)
+                .ok_or_else(|| Error::source("MusicBrainz is searched only for a name"))?;
+            self.read_with(path, priority, read_search).await
+        })
+    }
+
+    fn album_releases<'a>(
+        &'a self,
+        album: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<AlbumReleases>, Error>> {
+        Box::pin(async move {
+            if !self.takes_album(album) {
+                let why = "MusicBrainz is asked for an album only by its release group's ID";
+                return Err(Error::source(why));
+            }
+            let path = format!(
+                "release?release-group={}&inc={ALBUM_INCLUDES}&limit={PAGE_LIMIT}&fmt=json",
+                album.value
+            );
+            self.read_with(path, priority, read_album).await
+        })
+    }
+}
+
+impl MusicBrainz {
+    /// Sends one request, and reads the reply off the async workers.
+    async fn read_with<T: Send + 'static>(
+        &self,
+        path: String,
+        priority: Priority,
+        read: fn(&Reply) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut lookup = self.client.join(priority);
+        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+        drop(lookup);
+        tokio::task::spawn_blocking(move || read(&reply))
+            .await
+            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::fake::FakeMusicBrainz;
+
+    const EDITION: &str = "00000000-0000-4000-8000-0000000000c1";
+    const ALBUM: &str = "00000000-0000-4000-8000-0000000000b1";
+
+    fn reply(body: &Value) -> Reply {
+        Reply {
+            status: 200,
+            body: body.to_string(),
+        }
+    }
+
+    fn credit() -> Value {
+        json!([{"name": "Moss Arcade", "artist": {"id": "a", "name": "The Moss Arcade"}}])
+    }
+
+    /// A search's reply, with what it has beside what is read.
+    fn found() -> Value {
+        json!({
+            "created": "2026-01-01T00:00:00.000Z", "count": 1, "offset": 0,
+            "releases": [{
+                "id": EDITION, "score": 100, "title": "Tin Weather (Deluxe)",
+                "artist-credit": credit(), "date": "1987-10", "country": "XW",
+                "release-group": {
+                    "id": ALBUM, "title": "Tin Weather", "primary-type": "Album",
+                },
+                "media": [
+                    {"id": "m", "disc-count": 2, "format": "CD", "track-count": 9},
+                    {"id": "n", "disc-count": 0, "format": "CD", "track-count": 3},
+                ],
+            }],
+        })
+    }
+
+    #[test]
+    fn search_tells_each_release_and_its_album() {
+        let [of] = &read_search(&reply(&found())).unwrap()[..] else {
+            panic!("not one release");
+        };
+        assert_eq!(of.edition, ExternalId::new(RELEASE, EDITION));
+        assert_eq!(of.album, ExternalId::new(RELEASE_GROUP, ALBUM));
+        assert_eq!(of.title, "Tin Weather (Deluxe)");
+        assert_eq!(of.album_title.as_deref(), Some("Tin Weather"));
+        assert_eq!(of.artists[0].name, "Moss Arcade");
+        assert_eq!(of.artists[0].own_name.as_deref(), Some("The Moss Arcade"));
+        assert_eq!((of.year, of.track_count), (Some(1987), Some(12)));
+        assert_eq!(of.kinds, ["Album"]);
+    }
+
+    #[test]
+    fn search_need_not_tell_all_of_a_release() {
+        let mut bare = found();
+        let release = &mut bare["releases"][0];
+        for field in ["artist-credit", "date", "media"] {
+            release.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        release["release-group"] = json!({"id": ALBUM, "secondary-types": ["Live"]});
+        let read = read_search(&reply(&bare)).unwrap();
+        assert_eq!((read[0].year, read[0].track_count), (None, None));
+        assert_eq!((read[0].artists.len(), &read[0].album_title), (0, &None));
+        assert_eq!(read[0].kinds, ["Live"]);
+        // Without an album there is nothing to ask about.
+        let release = bare["releases"][0].as_object_mut().unwrap();
+        release.remove("release-group").unwrap();
+        assert_eq!(read_search(&reply(&bare)), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn reply_that_is_no_search_is_a_failure() {
+        let mut wrong = found();
+        wrong["releases"][0]["id"] = json!("not an ID");
+        for body in [json!({}), wrong] {
+            let failed = read_search(&reply(&body)).unwrap_err().to_string();
+            assert!(failed.contains("not as expected"), "{failed}");
+        }
+    }
+
+    /// The editions of an album as MusicBrainz lists them, which leaves out the
+    /// discs that each medium is.
+    fn listed() -> Value {
+        let track = |title: &str| {
+            let recording = json!({"id": "r", "title": title});
+            json!({"title": title, "length": 181_000, "recording": recording})
+        };
+        json!({
+            "release-count": 31, "release-offset": 0,
+            "releases": [{
+                "id": EDITION, "title": "Tin Weather", "disambiguation": "",
+                "country": "XW", "date": "1987", "artist-credit": credit(),
+                "release-group": {
+                    "id": ALBUM, "title": "Tin Weather", "primary-type": "Album",
+                    "secondary-types": ["Live"], "artist-credit": credit(),
+                },
+                "media": [
+                    {"position": 1, "format": "CD", "track-count": 1,
+                     "pregap": track("Static"), "tracks": [track("Low Sun")]},
+                    {"position": 2, "format": "CD", "track-count": 1,
+                     "tracks": [track("Relay")]},
+                ],
+            }],
+        })
+    }
+
+    #[test]
+    fn album_tells_its_editions_with_their_media() {
+        let read = read_album(&reply(&listed())).unwrap().unwrap();
+        assert_eq!((read.count, read.releases.len()), (31, 1));
+        let of = &read.releases[0];
+        assert_eq!(of.version_notes, ["Live"]);
+        let media: Vec<_> = of.media.iter().map(|of| of.tracks.len()).collect();
+        assert_eq!(media, [2, 1]);
+        assert!(of.media.iter().all(|medium| !medium.is_disc));
+    }
+
+    #[test]
+    fn unknown_album_has_no_editions() {
+        let unknown = Reply {
+            status: 404,
+            body: r#"{"error":"Not Found"}"#.to_owned(),
+        };
+        assert_eq!(read_album(&unknown), Ok(None));
+        let mut short = listed();
+        short["releases"][0]["media"][0]["track-count"] = json!(2);
+        read_album(&reply(&short)).unwrap_err();
+    }
+
+    fn query(artist: &str, title: &str) -> Option<String> {
+        let path = search_path(artist, title)?;
+        let (_, query) = path.split_once('?').unwrap();
+        let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+        pairs.find_map(|(key, value)| (key == "query").then(|| value.into_owned()))
+    }
+
+    #[test]
+    fn names_are_searched_for_as_they_are_written() {
+        for (artist, title, expected) in [
+            (
+                "Moss Arcade",
+                "Tin Weather",
+                r#"release:"Tin Weather" AND artist:"Moss Arcade""#,
+            ),
+            ("", " Tin Weather ", r#"release:"Tin Weather""#),
+            ("Moss Arcade", " \t", r#"artist:"Moss Arcade""#),
+            (
+                r#"A/B "OR" C\"#,
+                "What? (Part 1): *&|~^ [x] {y} +-!",
+                concat!(
+                    r#"release:"What\? \(Part 1\)\: \*\&\|\~\^ \[x\] \{y\} \+\-\!""#,
+                    r#" AND artist:"A\/B \"OR\" C\\""#
+                ),
+            ),
+            ("Élan", "雨 & #1", r#"release:"雨 \& #1" AND artist:"Élan""#),
+        ] {
+            assert_eq!(query(artist, title).as_deref(), Some(expected));
+        }
+        assert_eq!(search_path(" ", ""), None);
+    }
+
+    #[tokio::test]
+    async fn each_question_is_one_request() {
+        let fake = FakeMusicBrainz::start();
+        fake.search(&found());
+        fake.album(ALBUM, &listed());
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+        let ask = Priority::Interactive;
+        let found = musicbrainz.search_releases("Moss Arcade", "Tin", ask);
+        assert_eq!(found.await.unwrap().len(), 1);
+        let album = ExternalId::new(RELEASE_GROUP, ALBUM);
+        let listed = musicbrainz.album_releases(&album, ask).await.unwrap();
+        assert_eq!(listed.unwrap().count, 31);
+        let seen: Vec<_> = fake.seen().into_iter().map(|seen| seen.path).collect();
+        let browse = format!(
+            "/ws/2/release?release-group={ALBUM}\
+             &inc=recordings+artist-credits+media+release-groups&limit=25&fmt=json"
+        );
+        let search = "/ws/2/release?query=release%3A%22Tin%22+AND+artist%3A%22Moss+Arcade%22\
+                      &limit=100&fmt=json";
+        assert_eq!(seen, [search, &browse]);
+    }
+
+    #[tokio::test]
+    async fn nothing_else_is_sent() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+        let ask = Priority::Interactive;
+        musicbrainz.search_releases("", " ", ask).await.unwrap_err();
+        for (scheme, value) in [(RELEASE, ALBUM), (RELEASE_GROUP, "../x?y=1")] {
+            let album = ExternalId::new(scheme, value);
+            assert!(!musicbrainz.takes_album(&album));
+            musicbrainz.album_releases(&album, ask).await.unwrap_err();
+        }
+        assert!(fake.seen().is_empty());
+    }
+}

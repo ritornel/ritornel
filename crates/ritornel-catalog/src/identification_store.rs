@@ -17,7 +17,8 @@ use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::identification::{Evidence, EvidenceHashes, Releases, public_id};
+use crate::identification::{Evidence, EvidenceHashes, Releases};
+use crate::match_comparison::evidence_there;
 use crate::match_decisions::{as_seen, by_hand};
 use crate::match_row::{RowReader, found, is_refused, outcome};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
@@ -85,7 +86,7 @@ impl DecisionOutcome {
         }
     }
 
-    fn parse(word: &str) -> Option<Self> {
+    pub(crate) fn parse(word: &str) -> Option<Self> {
         let mut all = [Self::Attached, Self::Suggested, Self::Tie, Self::Nothing].into_iter();
         all.find(|outcome| outcome.as_str() == word)
     }
@@ -337,9 +338,11 @@ impl Catalog {
                 if !is_wanted || (!is_decided && only.is_none()) {
                     continue;
                 }
-                let listed = reader
-                    .read(row, found, on)?
-                    .listed(connection, only.is_some())?;
+                let listed = reader.read(row, found, on)?.listed(
+                    connection,
+                    automatic_lookups,
+                    only.is_some(),
+                )?;
                 bytes += serde_json::to_vec(&listed)?.len();
                 let is_full = identifications.len() == limit as usize || bytes > MOST_IN_A_PAGE;
                 if let Some(last) = identifications.last().filter(|_| is_full) {
@@ -421,9 +424,7 @@ impl Catalog {
         let _ = self.catch_up_catalog()?;
         self.read_snapshot(|connection| {
             let row = as_seen(connection, release, seen)?;
-            let release = public_id(connection, row.release)?;
-            let evidence = Releases::read(connection)?.evidence_there(release);
-            Ok(evidence.unwrap_or_default())
+            evidence_there(connection, row.release)
         })
     }
 

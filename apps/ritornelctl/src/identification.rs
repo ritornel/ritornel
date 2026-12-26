@@ -280,7 +280,8 @@ fn render_lookups(of: &Lookups) -> String {
     let (state, what) = if of.automatic_lookups {
         (
             "on",
-            "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs.",
+            "MusicBrainz is sent release IDs from tags, disc IDs, the track lengths of discs, and \
+             the titles and artists of albums that those do not settle.",
         )
     } else {
         (
@@ -438,6 +439,7 @@ mod tests {
                 missing_track_count: 0,
             }),
             outcome,
+            state: None,
             step: None,
             reason: None,
             matched: None,

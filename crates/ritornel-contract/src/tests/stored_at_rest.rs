@@ -50,7 +50,9 @@ use crate::{
 /// deserialize as `PreparingPhase::Unrecognized`.
 /// The answers of the contract-21 decisions about a match are new, so none was
 /// kept before in another shape.
-const EXPECTED_DIGEST: &str = "6364c3fc8e0cd62f1e071d0e617165af01d471a2a14c7b1128bf93743015afb3";
+/// The `match` predicate of contract 23 is another that only a list takes, so
+/// no stored rule holds one.
+const EXPECTED_DIGEST: &str = "adc47b8b68326f638f8b4e880558649e3623576205586605adaa59c434bc9912";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
