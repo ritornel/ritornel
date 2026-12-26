@@ -2551,6 +2551,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-fanarttv"
+version = "0.3.0"
+dependencies = [
+ "ritornel-source",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ritornel-history"
 version = "0.3.0"
 dependencies = [
@@ -2699,6 +2710,7 @@ dependencies = [
  "httpdate",
  "image",
  "reqwest",
+ "tempfile",
  "tokio",
  "url",
 ]
@@ -2731,6 +2743,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-theaudiodb"
+version = "0.3.0"
+dependencies = [
+ "ritornel-source",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ritornel-transcode"
 version = "0.3.0"
 dependencies = [
@@ -2750,6 +2773,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ritornel-wikimedia"
+version = "0.3.0"
+dependencies = [
+ "ritornel-source",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

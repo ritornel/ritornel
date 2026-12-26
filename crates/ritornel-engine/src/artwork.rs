@@ -116,7 +116,10 @@ impl CoverKey {
             reference: offer.reference.clone(),
             address: offer.address.clone(),
             size: offer.size,
-            credit: credit.map(|(line, link)| PictureCredit { line, link }),
+            credit: credit.map(|(line, link)| PictureCredit {
+                line,
+                link: Some(link),
+            }),
         }
     }
 
@@ -153,12 +156,13 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
             .size
             .filter(|(width, height)| *width > 0 && *height > 0);
         let credit = offer.credit.as_ref();
-        let credit = credit.filter(|of| !of.line.is_empty() && !of.link.is_empty());
+        // A cover's credit is stored with its link.
+        let credit = credit.and_then(|of| Some((of.line.clone(), of.link.clone()?)));
         stored.push(CoverOffer {
             reference: offer.reference.clone(),
             address: offer.address.clone(),
             size,
-            credit: credit.map(|of| (of.line.clone(), of.link.clone())),
+            credit: credit.filter(|(line, link)| !line.is_empty() && !link.is_empty()),
         });
     }
     stored

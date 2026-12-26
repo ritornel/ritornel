@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// One request the fake answered. `Debug` does not show its Authorization.
+/// One request the fake answered. `Debug` does not show what may be a credential.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Seen {
     /// The path and query.
@@ -30,6 +30,16 @@ pub struct Seen {
     pub authorization: String,
     /// The Accept-Encoding it came with, or empty.
     pub accept_encoding: String,
+    /// Every header it came with, by its name in lower case.
+    headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    /// What it came with in the header of this name, in lower case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut headers = self.headers.iter();
+        headers.find_map(|(of, value)| (of == name).then_some(value.as_str()))
+    }
 }
 
 impl fmt::Debug for Seen {
@@ -167,17 +177,20 @@ fn answer(stream: TcpStream, root: &str, keys: fn(&str) -> Vec<String>, state: &
         user_agent: String::new(),
         authorization: String::new(),
         accept_encoding: String::new(),
+        headers: Vec::new(),
     };
     for line in lines.map_while(Result::ok) {
         let Some((name, value)) = line.split_once(':') else {
             break;
         };
-        match name.to_ascii_lowercase().as_str() {
-            "user-agent" => seen.user_agent = value.trim().to_owned(),
-            "authorization" => seen.authorization = value.trim().to_owned(),
-            "accept-encoding" => seen.accept_encoding = value.trim().to_owned(),
+        let (name, value) = (name.to_ascii_lowercase(), value.trim().to_owned());
+        match name.as_str() {
+            "user-agent" => seen.user_agent.clone_from(&value),
+            "authorization" => seen.authorization.clone_from(&value),
+            "accept-encoding" => seen.accept_encoding.clone_from(&value),
             _ => {}
         }
+        seen.headers.push((name, value));
     }
     let keys = path.strip_prefix(root).map(keys).unwrap_or_default();
     let (reply, held, cut) = {

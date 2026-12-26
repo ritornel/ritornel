@@ -1,0 +1,27 @@
+[package]
+name = "ritornel-theaudiodb"
+description = "TheAudioDB as a picture source: asks it for an artist's portrait and headers by their MusicBrainz ID."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A client that asks nothing beyond loopback, for tests. Nothing else turns it
+# on.
+fake = ["ritornel-source/fake"]
+
+[dependencies]
+ritornel-source = { workspace = true, features = ["client"] }
+# A reply is read into types. The workspace already builds these versions.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+ritornel-source = { workspace = true, features = ["fake"] }
+# A folder of its own for each test that reads a key from one.
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

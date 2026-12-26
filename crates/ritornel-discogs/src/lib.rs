@@ -2,9 +2,10 @@
 //! its Discogs ID, or about the editions of a master, and hands over what
 //! the editions print. See "Credits" in docs/internals/plugins.md.
 //!
-//! It is a [`PictureSource`] too, for the pictures that a release it was asked
-//! about came with. It is not asked again for them, and they are downloaded
-//! within the same limits and without the token.
+//! It is a [`PictureSource`] too: for the pictures that a release it was asked
+//! about came with, which it is not asked for again, and for those of an artist,
+//! which it is asked for by their Discogs ID. They are downloaded within the same
+//! limits and without the token.
 //!
 //! Discogs answers no request without a credential, so a [`Discogs`] is
 //! made from the listener's own [`Token`]. Without one there is no source to
@@ -28,7 +29,6 @@
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
-mod platform;
 mod positions;
 mod reply;
 mod roles;
@@ -40,12 +40,12 @@ use std::time::Duration;
 use ritornel_source::client::{Client, Habits, Lookup};
 use ritornel_source::{
     BoxFuture, CreditDescription, CreditSource, Description, Download, Edition, EditionSource,
-    Error, Evidence, ExternalId, PictureCredit, PictureKey, PictureKind, PictureOffer,
+    Error, Evidence, ExternalId, Picture, PictureCredit, PictureKey, PictureKind, PictureOffer,
     PictureSource, Priority, ReleaseCredits,
 };
 
 pub use crate::reply::read_release;
-use crate::reply::{Pagination, read_editions, unexpected};
+use crate::reply::{Pagination, read_artist_pictures, read_editions, unexpected};
 pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};
 
 /// Where Discogs's web service is.
@@ -107,6 +107,10 @@ const CREDITS: CreditDescription = CreditDescription {
 /// small enough to read where the request was made.
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most an artist may hold: their text, their releases' names and their
+/// pictures take far less.
+const MAX_ARTIST_BYTES: usize = 1024 * 1024;
+
 /// The most editions on a page.
 const PER_PAGE: usize = 100;
 
@@ -155,6 +159,30 @@ impl Discogs {
             return Ok(None);
         }
         read_release(&reply.body).map(Some)
+    }
+
+    async fn ask_artist(
+        &self,
+        key: &PictureKey,
+        priority: Priority,
+    ) -> Result<Vec<PictureOffer>, Error> {
+        let PictureKey::Id(artist) = key else {
+            return Err(Error::source(
+                "Discogs is asked for pictures only by an artist's ID",
+            ));
+        };
+        let path = format!("artists/{}", id_in(ARTIST, artist)?);
+        let reply = self
+            .client
+            .join(priority)
+            .get(&path, MAX_ARTIST_BYTES)
+            .await?;
+        if reply.status == 404 {
+            return Ok(Vec::new());
+        }
+        let pictures = read_artist_pictures(&reply.body)?;
+        let offers = pictures.iter().map(|picture| offer_of(artist, picture));
+        Ok(offers.collect())
     }
 
     async fn ask_editions(
@@ -255,11 +283,33 @@ pub fn takes(release: &ExternalId) -> bool {
     id_in(RELEASE, release).is_ok()
 }
 
-/// The page about a release or a master at Discogs, for a person to open.
+/// The page about a release, a master or an artist at Discogs, for a person to
+/// open.
 pub fn page(id: &ExternalId) -> Option<String> {
-    let kind = [(RELEASE, "release"), (MASTER, "master")];
+    let kind = [(RELEASE, "release"), (MASTER, "master"), (ARTIST, "artist")];
     let (_, kind) = kind.into_iter().find(|(scheme, _)| *scheme == id.scheme)?;
     Some(format!("https://www.discogs.com/{kind}/{}", id.value))
+}
+
+/// A picture that Discogs has of the release or the artist with this ID.
+fn offer_of(id: &ExternalId, picture: &Picture) -> PictureOffer {
+    let is_artist = id.scheme == ARTIST;
+    PictureOffer {
+        kind: if is_artist {
+            PictureKind::ArtistPortrait
+        } else {
+            PictureKind::AlbumCover
+        },
+        found_by: PictureKey::Id(id.clone()),
+        // It has no other name for one.
+        reference: picture.address.clone(),
+        address: picture.address.clone(),
+        size: (picture.width > 0 && picture.height > 0).then_some((picture.width, picture.height)),
+        credit: Some(PictureCredit {
+            line: CREDIT_LINE.to_owned(),
+            link: page(id),
+        }),
+    }
 }
 
 impl CreditSource for Discogs {
@@ -315,18 +365,18 @@ impl PictureSource for Discogs {
         &DESCRIPTION
     }
 
-    /// It is asked for no picture: it tells of them with a release's credits.
-    fn takes(&self, _key: &PictureKey) -> bool {
-        false
+    /// It is asked for an artist's pictures alone: it tells of a release's with
+    /// its credits.
+    fn takes(&self, key: &PictureKey) -> bool {
+        matches!(key, PictureKey::Id(id) if id_in(ARTIST, id).is_ok())
     }
 
     fn offers<'a>(
         &'a self,
-        _key: &'a PictureKey,
-        _priority: Priority,
+        key: &'a PictureKey,
+        priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        let refused = Error::source("Discogs is not asked for pictures");
-        Box::pin(std::future::ready(Err(refused)))
+        Box::pin(self.ask_artist(key, priority))
     }
 
     /// The picture that Discogs shows for the release: the main one, or the first
@@ -336,20 +386,7 @@ impl PictureSource for Discogs {
         let pictures = &release.details.pictures;
         let main = pictures.iter().find(|of| of.is_primary);
         let shown = main.or(pictures.first()).filter(|_| takes(id));
-        let offer = shown.map(|picture| PictureOffer {
-            kind: PictureKind::AlbumCover,
-            found_by: PictureKey::Id(id.clone()),
-            // It has no other name for one.
-            reference: picture.address.clone(),
-            address: picture.address.clone(),
-            size: (picture.width > 0 && picture.height > 0)
-                .then_some((picture.width, picture.height)),
-            credit: page(id).map(|link| PictureCredit {
-                line: CREDIT_LINE.to_owned(),
-                link,
-            }),
-        });
-        offer.into_iter().collect()
+        shown.map(|of| offer_of(id, of)).into_iter().collect()
     }
 
     fn download<'a>(
