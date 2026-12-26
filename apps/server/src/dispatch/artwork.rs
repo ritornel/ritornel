@@ -3,15 +3,17 @@
 
 use ritornel_contract::methods::{ArtworkChoose, ArtworkLook, ArtworkUndo, Method};
 use ritornel_contract::{
-    AlbumGetParams, AlbumRef, ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce,
-    ArtworkKeyProgress, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkTile,
-    ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ArtworkUndone, ErrorCode, ErrorReason,
-    Event, Id, LibraryChange, LibraryEvent, Receipt, RpcError,
+    AlbumRef, ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce,
+    ArtworkKeyProgress, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkOffersParams,
+    ArtworkSubject, ArtworkTarget, ArtworkTile, ArtworkTileKind, ArtworkTileSource,
+    ArtworkUndoParams, ErrorCode, ErrorReason, Event, Id, LibraryChange, LibraryEvent, Receipt,
+    RpcError,
 };
-use ritornel_engine::artwork::CoverChoice;
+use ritornel_engine::artwork::{CoverChoice, OfferId};
 use ritornel_engine::cover_tiles::{Tile, TileSource};
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::{LibraryStore, WriteRequest, Written};
+use tracing::warn;
 
 use super::corrections::stored;
 use super::pages::not_found;
@@ -19,6 +21,9 @@ use super::playback::refused;
 use super::{Core, Stores, command_write, revision};
 use crate::artwork::{Chooser, chooser, start_look};
 use crate::session::Session;
+
+/// The cover that shows without a choice, after the `seen` that it goes by.
+type Automatic = (String, OfferId);
 
 fn cover_refused(error: ritornel_engine::Error) -> RpcError {
     match error {
@@ -47,10 +52,11 @@ impl Core {
     pub(super) fn artwork_offers(
         &self,
         stores: &Stores,
-        params: &AlbumGetParams,
+        params: &ArtworkOffersParams,
     ) -> Result<ArtworkOffers, RpcError> {
+        let ArtworkSubject::AlbumCover { album } = params.subject;
         let found = self.library(stores, |library| {
-            chooser(self, stores.server(), library, params.album).map_err(unreadable)
+            chooser(self, stores.server(), library, album).map_err(unreadable)
         })?;
         let Chooser {
             choices,
@@ -89,7 +95,9 @@ impl Core {
                 state,
             });
         Ok(ArtworkOffers {
-            release_id: choices.record.of.release.into(),
+            target: ArtworkTarget::AlbumCover {
+                release_id: choices.record.of.release.into(),
+            },
             seen: tiles.seen,
             tiles: tiles.tiles.into_iter().map(tile).collect(),
             keys: keys.collect(),
@@ -115,15 +123,12 @@ impl Core {
     ) -> Result<ArtworkLookResult, RpcError> {
         // It keeps nothing for the command: sent again, it joins the look under way.
         let _ = command_write::<ArtworkLook>(params.command_id, params, session)?;
-        let release = AlbumRef::Release {
-            id: params.release_id,
-        };
+        let ArtworkTarget::AlbumCover { release_id } = params.target;
         self.library(stores, |library| {
-            let choices = library.cover_choices(release).map_err(refused)?;
-            let of = choices.ok_or_else(|| not_found("album"))?.record.of.release;
+            let record = library.cover_record(release_id.into()).map_err(refused)?;
+            let of = record.ok_or_else(|| not_found("album"))?.of.release;
             Ok(ArtworkLookResult {
                 receipt: Receipt::done(params.command_id, None),
-                release_id: of.into(),
                 looking: start_look(self, library, of).map_err(refused)?,
             })
         })
@@ -137,6 +142,7 @@ impl Core {
         params: &ArtworkChooseParams,
     ) -> Result<ArtworkChosen, RpcError> {
         let key = params.command_id;
+        let ArtworkTarget::AlbumCover { release_id } = params.target;
         let request = command_write::<ArtworkChoose>(key, params, session)?;
         let finish = move |rev, decision: Id| {
             let done = ArtworkChosen {
@@ -149,8 +155,12 @@ impl Core {
             if let Some(done) = done_before(library, &request)? {
                 return Ok(done);
             }
-            let release = params.release_id.into();
-            let shown = self.as_shown(stores, library, &[release], &params.seen)?;
+            let album = AlbumRef::Release { id: release_id };
+            let shown = chooser(self, stores.server(), library, album).map_err(unreadable)?;
+            let shown = shown.ok_or_else(|| not_found("album"))?;
+            if shown.tiles.seen != params.seen {
+                return Err(cover_refused(ritornel_engine::Error::PlanStale));
+            }
             let choice = match &params.choice {
                 ArtworkChoice::None {} => CoverChoice::Nothing,
                 ArtworkChoice::Automatic {} => CoverChoice::Automatic,
@@ -166,11 +176,16 @@ impl Core {
                     }
                 }
             };
-            self.while_shown(stores, library, &shown, || {
-                let seen = (release, shown.choices.seen.clone());
-                let automatic = shown.tiles.automatic.clone();
-                library.choose_cover(request, seen, choice, automatic, finish)
-            })
+            // It may have any of the pictures show that the listener saw. One that the
+            // cache lost meanwhile makes what they saw stale.
+            let pictures: Vec<_> = shown.choices.pictures.values().map(|of| of.hash).collect();
+            let covers = self.covers();
+            let written = covers.while_held(library, stores.server(), &pictures, || {
+                let seen = (release_id.into(), shown.choices.seen);
+                library.choose_cover(request, seen, choice, shown.tiles.automatic, finish)
+            });
+            let written = written.map_err(unreadable)?;
+            written.ok_or_else(|| cover_refused(ritornel_engine::Error::PlanStale))
         })?;
         stored(ArtworkChoose::NAME, &written.result_json)
     }
@@ -181,13 +196,11 @@ impl Core {
         stores: &Stores,
         session: &Session,
         params: &ArtworkUndoParams,
-    ) -> Result<ArtworkUndone, RpcError> {
+    ) -> Result<Receipt, RpcError> {
         let key = params.command_id;
         let request = command_write::<ArtworkUndo>(key, params, session)?;
         let finish = move |rev| {
-            let done = ArtworkUndone {
-                receipt: Receipt::done(key, Some(revision(rev))),
-            };
+            let done = Receipt::done(key, Some(revision(rev)));
             serde_json::to_string(&done).unwrap_or_default()
         };
         let written = self.library(stores, |library| {
@@ -195,60 +208,49 @@ impl Core {
                 return Ok(done);
             }
             let decision = params.decision_id.into();
-            let releases = library.releases_of_cover_choice(decision);
-            let releases = releases.map_err(cover_refused)?;
-            let shown = self.as_shown(stores, library, &releases, &params.seen)?;
-            self.while_shown(stores, library, &shown, || {
-                let release = shown.choices.record.of.release;
-                let seen = (release, shown.choices.seen.clone());
-                let automatic = shown.tiles.automatic.clone();
-                library.undo_cover_choice(request, decision, seen, automatic, finish)
-            })
+            let covers = self.covers();
+            let undone = loop {
+                let (automatic, pictures) = self.automatic_after(stores, library, decision)?;
+                let undone = covers.while_held(library, stores.server(), &pictures, || {
+                    library.undo_cover_choice(request, decision, automatic, finish)
+                });
+                // The cache had lost one, which the library does not name any more.
+                if let Some(undone) = undone.map_err(unreadable)? {
+                    break undone;
+                }
+            };
+            if let Err(error) = covers.show_held_picks(library, stores.server()) {
+                warn!(%error, "a cover that was put back is to be downloaded again");
+            }
+            Ok(undone)
         })?;
         stored(ArtworkUndo::NAME, &written.result_json)
     }
 
-    /// What the listener was shown of one of these releases, if it still is that. A
-    /// choice may be about files that are on several by now, or on none.
-    fn as_shown(
+    /// The automatic cover of each release that this decision is about, with the `seen`
+    /// that it goes by, and the hashes of those pictures. The files of a choice may be on
+    /// several releases by now, or on none.
+    fn automatic_after(
         &self,
         stores: &Stores,
         library: &LibraryStore,
-        releases: &[Id],
-        seen: &str,
-    ) -> Result<Chooser, RpcError> {
-        let mut is_there = releases.is_empty();
-        for release in releases {
-            let album = AlbumRef::Release {
-                id: (*release).into(),
+        decision: Id,
+    ) -> Result<(Vec<Automatic>, Vec<[u8; 32]>), RpcError> {
+        let releases = library.releases_of_cover_choice(decision);
+        let (mut automatic, mut pictures) = (Vec::new(), Vec::new());
+        for release in releases.map_err(cover_refused)? {
+            let album = AlbumRef::Release { id: release.into() };
+            let found = chooser(self, stores.server(), library, album).map_err(unreadable)?;
+            let Some(Chooser { choices, tiles, .. }) = found else {
+                continue;
             };
-            let shown = chooser(self, stores.server(), library, album).map_err(unreadable)?;
-            is_there |= shown.is_some();
-            if let Some(shown) = shown.filter(|shown| shown.tiles.seen == seen) {
-                return Ok(shown);
+            if let Some(offer) = tiles.automatic {
+                let of = (offer.by.clone(), offer.reference.clone());
+                pictures.extend(choices.pictures.get(&of).map(|of| of.hash));
+                automatic.push((choices.seen, offer));
             }
         }
-        if !is_there {
-            return Err(not_found("album"));
-        }
-        Err(cover_refused(ritornel_engine::Error::PlanStale))
-    }
-
-    /// Runs a write that may have any of the pictures show that the listener saw. One
-    /// that the cache lost meanwhile makes what they saw stale.
-    fn while_shown(
-        &self,
-        stores: &Stores,
-        library: &LibraryStore,
-        shown: &Chooser,
-        write: impl FnOnce() -> Result<Written, ritornel_engine::Error>,
-    ) -> Result<Written, RpcError> {
-        let pictures = shown.choices.pictures.values().map(|of| of.hash);
-        let pictures: Vec<_> = pictures.collect();
-        let covers = self.covers();
-        let written = covers.while_held(library, stores.server(), &pictures, write);
-        let written = written.map_err(unreadable)?;
-        written.ok_or_else(|| cover_refused(ritornel_engine::Error::PlanStale))
+        Ok((automatic, pictures))
     }
 
     /// Tells every subscribed session that what `artwork.offers` gives is another for

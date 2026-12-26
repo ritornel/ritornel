@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CommandId, DecisionId, ImageId, Receipt, ReleaseId};
+use crate::{AlbumRef, CommandId, DecisionId, ImageId, Receipt, ReleaseId};
 
 open_enum! {
     /// Which cover an album shows, and why.
@@ -43,7 +43,7 @@ open_enum! {
         /// It was not asked. `artwork.look` has it asked.
         NotAsked = "not_asked",
         /// It is being asked, or its pictures downloaded, or either is next.
-        /// Looking is over once nothing is in this state.
+        /// Looking is over once neither a key nor `pickState` is in this state.
         Asking = "asking",
         /// It has pictures.
         There = "there",
@@ -129,16 +129,59 @@ pub struct ArtworkKeyProgress {
     pub state: ArtworkKeyState,
 }
 
-/// The result of `artwork.offers`: the covers that one album can show.
+/// What `artwork.offers` is asked about: a kind of picture, and whose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ArtworkSubject {
+    /// The cover of an album.
+    AlbumCover {
+        /// The release, or the group whose release it is.
+        #[serde(deserialize_with = "crate::list::strict_album_ref")]
+        album: AlbumRef,
+    },
+}
+
+/// The one thing that a choice is made for: a kind of picture, and whose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ArtworkTarget {
+    /// The cover of a release.
+    AlbumCover {
+        /// The release of the library.
+        release_id: ReleaseId,
+    },
+}
+
+/// The params of `artwork.offers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtworkOffersParams {
+    /// What to give the pictures of.
+    pub subject: ArtworkSubject,
+}
+
+/// The result of `artwork.offers`: the pictures that its subject can show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct ArtworkOffers {
-    /// The release that this is about, which the other calls name.
-    pub release_id: ReleaseId,
-    /// Stands for all that a choice would rest on. `artwork.choose` and
-    /// `artwork.undo` take it.
+    /// What this is about, which `artwork.look` and `artwork.choose` take.
+    pub target: ArtworkTarget,
+    /// Stands for all that a choice would rest on. `artwork.choose` takes it.
     pub seen: String,
     /// The pictures in order, that of the files first.
     pub tiles: Vec<ArtworkTile>,
@@ -166,8 +209,8 @@ pub struct ArtworkOffers {
 pub struct ArtworkLookParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
-    /// The release of the library.
-    pub release_id: ReleaseId,
+    /// What to look for, as `artwork.offers` gave it.
+    pub target: ArtworkTarget,
 }
 
 /// The result of `artwork.look`.
@@ -178,8 +221,6 @@ pub struct ArtworkLookResult {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
-    /// The release.
-    pub release_id: ReleaseId,
     /// Whether anybody is asked now. `artwork.offers` says how far each is, and a
     /// `library` event with `artwork_offers` when to read it again.
     pub looking: bool,
@@ -213,8 +254,8 @@ pub enum ArtworkChoice {
 pub struct ArtworkChooseParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
-    /// The release of the library.
-    pub release_id: ReleaseId,
+    /// What it is for, as `artwork.offers` gave it.
+    pub target: ArtworkTarget,
     /// The `seen` of its offers, as the listener was shown them. When that is
     /// another by now, nothing is chosen, and the answer is `plan_stale`.
     pub seen: String,
@@ -235,26 +276,14 @@ pub struct ArtworkChosen {
 }
 
 /// The params of `artwork.undo`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtworkUndoParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
-    /// What to take back, as `artwork.choose` gave it.
+    /// What to take back, as `artwork.choose` gave it. When another choice was made
+    /// for any of the same files since, nothing is undone, and the answer is
+    /// `plan_stale`.
     pub decision_id: DecisionId,
-    /// The `seen` of the release's offers, read after that choice. When that is
-    /// another by now, or another choice was made for its files since, nothing is
-    /// undone, and the answer is `plan_stale`.
-    pub seen: String,
-}
-
-/// The result of `artwork.undo`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ArtworkUndone {
-    /// The receipt.
-    #[serde(flatten)]
-    pub receipt: Receipt,
 }

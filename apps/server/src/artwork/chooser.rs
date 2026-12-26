@@ -4,7 +4,8 @@
 
 use ritornel_contract::{AlbumRef, ArtworkKeyState};
 use ritornel_engine::artwork::{
-    CoverChoices, CoverKey, CoverPolicy, KeyKind, MissingPick, Rule, cover_keys,
+    CoverChoices, CoverKey, CoverPolicy, KeyKind, MissingPick, Picture, Rule, StoredAnswer,
+    cover_keys,
 };
 use ritornel_engine::cover_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
@@ -34,9 +35,11 @@ pub(crate) fn chooser(
     library: &LibraryStore,
     album: AlbumRef,
 ) -> Result<Option<Chooser>, CoverError> {
-    let (choices, album) = match (library.cover_choices(album)?, one(core, library, album)?) {
-        (Some(choices), Some(album)) => (choices, album),
-        _ => return Ok(None),
+    let Some(choices) = library.cover_choices(album)? else {
+        return Ok(None);
+    };
+    let Some(album) = one(core, library, choices.record.clone())? else {
+        return Ok(None);
     };
     let policy = match &core.services.cover_policy {
         Some(policy) => policy.clone(),
@@ -109,12 +112,18 @@ fn state_of(
     let now_ms = core.clock_ms();
     let artwork = core.artwork();
     let tried = artwork.looks.tried(album.record.of.release, source);
+    // Another key of the source may be what it is asked by.
+    let tried = tried.filter(|_| is_taken);
     if tried.is_some_and(|tried| look::left(album, key, policy, &tried, now_ms).is_some()) {
         return State::Asking;
     }
+    let has_any = |answer: &StoredAnswer| {
+        let mut pictures = answer.offers.iter().map(|(_, picture)| *picture);
+        pictures.any(|picture| picture != Picture::Dropped)
+    };
     // What was said before counts, whoever may be asked now.
     match (album.stored(&by), key.told.as_deref()) {
-        (Some(answer), _) if !answer.offers.is_empty() => return State::There,
+        (Some(answer), _) if has_any(answer) => return State::There,
         (_, Some([])) => return State::NotThere,
         (Some(_), _) if look::left(album, key, policy, &Default::default(), now_ms).is_none() => {
             return State::NotThere;
@@ -156,6 +165,10 @@ fn in_the_way(core: &Core, source: &str, is_taken: bool) -> Option<ArtworkKeySta
 /// Why a picked cover does not show.
 fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     let source = &pick.picked.source;
+    let looked_for = core.artwork().looks.tried(pick.release, source);
+    if looked_for.is_some_and(|tried| !tried.contains(&look::Tried::pick(pick))) {
+        return ArtworkKeyState::Asking;
+    }
     let tried = lock(&core.artwork().picks).get(&pick.decision).copied();
     if tried.is_some_and(|tried| tried.is_gone) {
         return ArtworkKeyState::NotThere;

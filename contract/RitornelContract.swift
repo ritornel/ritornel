@@ -860,33 +860,90 @@ public enum ArtworkChoice: Codable, Hashable, Sendable {
 public struct ArtworkChooseParams: Codable, Hashable, Sendable {
     public var choice: ArtworkChoice
     public var commandId: RitornelID<IDKinds.command>
-    public var releaseId: RitornelID<IDKinds.release>
     public var seen: String
-    public init(choice: ArtworkChoice, commandId: RitornelID<IDKinds.command>, releaseId: RitornelID<IDKinds.release>, seen: String) {
+    public var target: ArtworkTarget
+    public init(choice: ArtworkChoice, commandId: RitornelID<IDKinds.command>, seen: String, target: ArtworkTarget) {
         self.choice = choice
         self.commandId = commandId
-        self.releaseId = releaseId
         self.seen = seen
+        self.target = target
     }
 }
 
 public struct ArtworkLookParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
-    public var releaseId: RitornelID<IDKinds.release>
-    public init(commandId: RitornelID<IDKinds.command>, releaseId: RitornelID<IDKinds.release>) {
+    public var target: ArtworkTarget
+    public init(commandId: RitornelID<IDKinds.command>, target: ArtworkTarget) {
         self.commandId = commandId
-        self.releaseId = releaseId
+        self.target = target
+    }
+}
+
+public struct ArtworkOffersParams: Codable, Hashable, Sendable {
+    public var subject: ArtworkSubject
+    public init(subject: ArtworkSubject) {
+        self.subject = subject
+    }
+}
+
+public enum ArtworkSubject: Codable, Hashable, Sendable {
+    public struct AlbumCover: Codable, Hashable, Sendable {
+        public var album: AlbumRef
+        public init(album: AlbumRef) {
+            self.album = album
+        }
+    }
+    case albumCover(AlbumCover)
+    private enum Keys: String, CodingKey { case tag = "kind" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "album_cover": self = .albumCover(try AlbumCover(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .albumCover(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("album_cover", forKey: .tag)
+        }
+    }
+}
+
+public enum ArtworkTarget: Codable, Hashable, Sendable {
+    public struct AlbumCover: Codable, Hashable, Sendable {
+        public var releaseId: RitornelID<IDKinds.release>
+        public init(releaseId: RitornelID<IDKinds.release>) {
+            self.releaseId = releaseId
+        }
+    }
+    case albumCover(AlbumCover)
+    private enum Keys: String, CodingKey { case tag = "kind" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "album_cover": self = .albumCover(try AlbumCover(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .albumCover(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("album_cover", forKey: .tag)
+        }
     }
 }
 
 public struct ArtworkUndoParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public var decisionId: RitornelID<IDKinds.decision>
-    public var seen: String
-    public init(commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>, seen: String) {
+    public init(commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>) {
         self.commandId = commandId
         self.decisionId = decisionId
-        self.seen = seen
     }
 }
 
@@ -4407,15 +4464,13 @@ public struct ArtworkLookResult: Codable, Hashable, Sendable {
     public var libraryRevision: Int64?
     public var looking: Bool
     public var projected: Bool?
-    public var releaseId: RitornelID<IDKinds.release>
     public var status: ReceiptStatus
-    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, looking: Bool, projected: Bool? = nil, releaseId: RitornelID<IDKinds.release>, status: ReceiptStatus) {
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, looking: Bool, projected: Bool? = nil, status: ReceiptStatus) {
         self.catalogRevision = catalogRevision
         self.commandId = commandId
         self.libraryRevision = libraryRevision
         self.looking = looking
         self.projected = projected
-        self.releaseId = releaseId
         self.status = status
     }
 }
@@ -4426,17 +4481,17 @@ public struct ArtworkOffers: Codable, Hashable, Sendable {
     public var keys: [ArtworkKeyProgress]
     public var libraryRevision: Int64
     public var pickState: ArtworkKeyState?
-    public var releaseId: RitornelID<IDKinds.release>
     public var seen: String
+    public var target: ArtworkTarget
     public var tiles: [ArtworkTile]
-    public init(decisionId: RitornelID<IDKinds.decision>? = nil, inForce: ArtworkInForce, keys: [ArtworkKeyProgress], libraryRevision: Int64, pickState: ArtworkKeyState? = nil, releaseId: RitornelID<IDKinds.release>, seen: String, tiles: [ArtworkTile]) {
+    public init(decisionId: RitornelID<IDKinds.decision>? = nil, inForce: ArtworkInForce, keys: [ArtworkKeyProgress], libraryRevision: Int64, pickState: ArtworkKeyState? = nil, seen: String, target: ArtworkTarget, tiles: [ArtworkTile]) {
         self.decisionId = decisionId
         self.inForce = inForce
         self.keys = keys
         self.libraryRevision = libraryRevision
         self.pickState = pickState
-        self.releaseId = releaseId
         self.seen = seen
+        self.target = target
         self.tiles = tiles
     }
 }
@@ -4545,21 +4600,6 @@ public struct ArtworkTileSource: Codable, Hashable, Sendable {
         self.editionUnsure = editionUnsure
         self.key = key
         self.name = name
-    }
-}
-
-public struct ArtworkUndone: Codable, Hashable, Sendable {
-    public var catalogRevision: Int64?
-    public var commandId: RitornelID<IDKinds.command>
-    public var libraryRevision: Int64?
-    public var projected: Bool?
-    public var status: ReceiptStatus
-    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, projected: Bool? = nil, status: ReceiptStatus) {
-        self.catalogRevision = catalogRevision
-        self.commandId = commandId
-        self.libraryRevision = libraryRevision
-        self.projected = projected
-        self.status = status
     }
 }
 

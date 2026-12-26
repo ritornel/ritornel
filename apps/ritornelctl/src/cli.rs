@@ -1007,9 +1007,6 @@ pub(crate) struct CoverChooseArgs {
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct CoverUndoArgs {
-    /// The release or its release group, by its ID.
-    #[arg(value_name = "album")]
-    pub(crate) album: String,
     /// The choice, by the ID that `album cover choose` gave.
     #[arg(value_name = "choice")]
     pub(crate) decision: String,

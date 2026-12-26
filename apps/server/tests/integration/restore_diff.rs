@@ -593,9 +593,11 @@ async fn restore_matches(is_picked: bool) {
         let kept = "SELECT count(*) FROM artwork_display WHERE override_own = 1";
         let kept = count(&read_only(&restored_dir.join("library.db")), kept);
         assert_eq!(kept, i64::from(is_picked));
-        let expected = [
+        // What says that the cache has the picked cover is an offer of its own.
+        let picks = usize::from(is_picked);
+        let mut expected = BTreeMap::from([
             ("library.artwork_display", 1),
-            ("library.artwork_offer", 1),
+            ("library.artwork_offer", 1 + picks),
             ("library.image", 1),
             ("library.library_meta", 1),
             ("library.library_revision", 2),
@@ -604,13 +606,14 @@ async fn restore_matches(is_picked: bool) {
             ("server.server_setting", 2),
             ("server.service_session", 1),
             ("server.session", 2),
-        ];
+        ]);
+        expected.extend((picks > 0).then_some(("library.artwork_lookup", picks)));
         let observed: BTreeMap<_, _> = report
             .allowed()
             .iter()
             .map(|(k, &v)| (k.as_str(), v))
             .collect();
-        assert_eq!(observed, BTreeMap::from(expected));
+        assert_eq!(observed, expected);
 
         // Both history and catalog projections have rows to compare.
         let source = read_only(&library_db);

@@ -29,7 +29,7 @@ async fn album_with_its_own_art_is_asked_about() {
     until("scanned", || rig.page(1).tile.image_id.is_some()).await;
     rig.start_covers();
     rig.settled().await;
-    let offers = rig.call("artwork.offers", json!({"ref": rig.tile(1)["ref"]}));
+    let offers = rig.chooser(1);
     let not_asked = [
         "release",
         "release_group",
@@ -154,7 +154,7 @@ async fn services_that_are_not_asked_say_why() {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     let mut rig = matched(1, fakes).await;
-    let offers = |rig: &Rig| rig.call("artwork.offers", json!({"ref": rig.tile(1)["ref"]}));
+    let offers = |rig: &Rig| rig.chooser(1);
     rig.reopen(OFF, "").await;
     rig.start();
     assert!(!rig.look(1));
@@ -189,6 +189,74 @@ async fn refused_token_is_told() {
     let rig = matched(1, fakes).await;
     let refused: Result<(), _> = Err(SourceError::source("the token is refused"));
     note_answer(&rig.core, "discogs", true, &refused);
-    let offers = rig.call("artwork.offers", json!({"ref": rig.tile(1)["ref"]}));
+    let offers = rig.chooser(1);
     assert_eq!(states(&offers)[4], "linked_release token_refused");
+}
+
+/// The listener picks what is there while iTunes is still asked. Its answer counts.
+#[tokio::test]
+async fn choice_that_is_made_meanwhile_loses_no_answer() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    fakes.has_fronts(&format!("release/{}", release_id(1)), &[("1", RED)]);
+    fakes.has_albums("search", &[("Album 1", GREEN)]);
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    rig.settled().await;
+    let held = rig.fakes.itunes.hold("search");
+    assert!(rig.look(1));
+    until("asked by names", || {
+        rig.fakes.asked_itunes().contains(&"/search".to_owned())
+    })
+    .await;
+    rig.picks("coverartarchive", 0);
+    drop(held);
+    rig.look_is_over(1).await;
+    let offers = rig.chooser(1);
+    assert_eq!(states(&offers)[3], "names there");
+    let tiles = offers["tiles"].as_array().unwrap();
+    assert_eq!((tiles.len(), &tiles[1]["width"]), (2, &json!(80)));
+    assert!(is_near(rig.colour(1).await, RED));
+    rig.stop().await;
+}
+
+/// It is asked by the barcode at that time.
+#[tokio::test]
+async fn names_that_are_off_are_not_asked_by() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let mut rig = matched(1, fakes).await;
+    let without_names = Lookups {
+        coverartarchive: false,
+        itunes_names: false,
+        ..ON
+    };
+    rig.reopen(without_names, "").await;
+    let held = rig.fakes.itunes.hold("lookup");
+    assert!(rig.look(1));
+    rig.start();
+    until("asked", || !rig.fakes.asked_itunes().is_empty()).await;
+    let found = states(&rig.chooser(1));
+    drop(held);
+    rig.look_is_over(1).await;
+    rig.stop().await;
+    assert_eq!(found[2..4], ["barcode asking", "names off"]);
+    assert_eq!(rig.fakes.asked_itunes(), ["/lookup"]);
+}
+
+#[tokio::test]
+async fn service_whose_pictures_are_none_has_none() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let release = format!("release/{}", release_id(1));
+    fakes.has_fronts(&release, &[("1", RED), ("2", RED)]);
+    for picture in ["1.png", "2.png"] {
+        fakes.archive.reply(picture.to_owned(), 404, &[], "gone");
+    }
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    let offers = rig.looked(1).await;
+    assert_eq!(states(&offers)[0], "release not_there");
+    assert_eq!(offers["tiles"], json!([]));
+    rig.stop().await;
 }

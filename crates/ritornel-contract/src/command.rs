@@ -105,7 +105,6 @@ impl_command_result!(
     Answered,
     ArtworkChosen,
     ArtworkLookResult,
-    ArtworkUndone,
     BackedUp,
     Dismissed,
     HistoryExported,

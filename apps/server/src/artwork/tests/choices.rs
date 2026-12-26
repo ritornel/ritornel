@@ -5,8 +5,9 @@ use ritornel_contract::{ErrorCode, RpcError};
 use super::*;
 
 impl Rig {
-    fn chooser(&self, n: u32) -> Value {
-        self.call("artwork.offers", json!({"ref": self.tile(n)["ref"]}))
+    pub(super) fn chooser(&self, n: u32) -> Value {
+        let subject = json!({"kind": "album_cover", "album": self.tile(n)["ref"]});
+        self.call("artwork.offers", json!({ "subject": subject }))
     }
 
     /// Has every service asked about the album number `n`, and waits for them.
@@ -17,19 +18,17 @@ impl Rig {
     }
 
     pub(super) fn look(&self, n: u32) -> bool {
-        let params = json!({"commandId": self.command(),
-            "releaseId": ritornel_contract::ReleaseId::from(self.page(n).release_id)});
+        let release = ritornel_contract::ReleaseId::from(self.page(n).release_id);
+        let target = json!({"kind": "album_cover", "releaseId": release});
+        let params = json!({"commandId": self.command(), "target": target});
         self.call("artwork.look", params)["looking"] == true
     }
 
     pub(super) async fn look_is_over(&self, n: u32) {
         until("looked", || {
-            let is_asking = |key: &Value| key["state"] == "asking";
-            !self.chooser(n)["keys"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(is_asking)
+            let offers = self.chooser(n);
+            let mut keys = offers["keys"].as_array().unwrap().iter();
+            offers["pickState"] != "asking" && !keys.any(|key| key["state"] == "asking")
         })
         .await;
     }
@@ -40,7 +39,7 @@ impl Rig {
 
     /// Chooses for an album whose covers were seen like this.
     fn choose_cover(&self, seen: &Value, choice: Value) -> Result<Value, RpcError> {
-        let params = json!({"commandId": self.command(), "releaseId": seen["releaseId"],
+        let params = json!({"commandId": self.command(), "target": seen["target"],
             "seen": seen["seen"], "choice": choice});
         let chosen = self.answer("artwork.choose", params)?;
         assert!(chosen["libraryRevision"].is_u64(), "{chosen}");
@@ -53,7 +52,7 @@ impl Rig {
     }
 
     /// Picks the cover of the album number 1 that this service has, as nth.
-    fn picks(&self, source: &str, nth: usize) -> Value {
+    pub(super) fn picks(&self, source: &str, nth: usize) -> Value {
         let offers = self.chooser(1);
         let tiles = offers["tiles"].as_array().unwrap().iter();
         let mut of_source = tiles.filter(|tile| tile["sources"][0]["key"] == source);
@@ -62,8 +61,7 @@ impl Rig {
     }
 
     fn undoes(&self, decision: &Value) -> Result<Value, RpcError> {
-        let params = json!({"commandId": self.command(), "decisionId": decision,
-            "seen": self.chooser(1)["seen"]});
+        let params = json!({"commandId": self.command(), "decisionId": decision});
         self.answer("artwork.undo", params)
     }
 
@@ -192,12 +190,11 @@ async fn what_is_chosen_already_is_refused() {
 async fn command_sent_again_is_answered_as_before() {
     let mut rig = choosing().await;
     let seen = rig.chooser(1);
-    let params = json!({"commandId": rig.command(), "releaseId": seen["releaseId"],
+    let params = json!({"commandId": rig.command(), "target": seen["target"],
         "seen": seen["seen"], "choice": {"type": "none"}});
     let first = rig.call("artwork.choose", params.clone());
     assert_eq!(rig.call("artwork.choose", params), first);
-    let undo = json!({"commandId": rig.command(), "decisionId": first["decisionId"],
-        "seen": rig.chooser(1)["seen"]});
+    let undo = json!({"commandId": rig.command(), "decisionId": first["decisionId"]});
     let undone = rig.call("artwork.undo", undo.clone());
     assert_eq!(rig.call("artwork.undo", undo), undone);
     let choices = "SELECT kind FROM curation_decision ORDER BY id";
@@ -410,5 +407,135 @@ async fn pick_waits_for_a_service_that_is_down() {
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("fetched", || rig.page(1).tile.image_id.is_some()).await;
     assert!(is_near(rig.colour(1).await, GREEN));
+    rig.stop().await;
+}
+
+/// An undo is offered right after a choice, while more is still being found.
+#[tokio::test]
+async fn undo_is_not_refused_for_what_was_found_since() {
+    let mut rig = choosing().await;
+    let none = rig.chooses(json!({"type": "none"}));
+    let before = rig.chooser(1);
+    rig.fakes.has_albums("lookup", &[("Album 1", [90, 90, 10])]);
+    let old = "UPDATE artwork_lookup SET asked_at_ms = 0 WHERE key_kind = 'barcode'";
+    let library = rig.scratch.path().join("data/library.db");
+    let db = rusqlite::Connection::open(library).unwrap();
+    assert_eq!(db.execute(old, []).unwrap(), 1);
+    let after = rig.looked(1).await;
+    assert_ne!(before["seen"], after["seen"]);
+    let undone = rig.undoes(&none).unwrap();
+    assert_eq!(
+        (&undone["status"], undone.get("decisionId")),
+        (&json!("done"), None)
+    );
+    assert!(is_near(rig.colour(1).await, RED));
+    rig.stop().await;
+}
+
+/// The other choice was made in place of this one.
+#[tokio::test]
+async fn undo_of_a_replaced_choice_is_stale() {
+    let mut rig = choosing().await;
+    let first = rig.picks("coverartarchive", 0);
+    rig.picks("itunes", 0);
+    assert!(is_stale(rig.undoes(&first)));
+    assert!(is_near(rig.colour(1).await, BLUE));
+    rig.stop().await;
+}
+
+/// Its match was refused, so nothing but the choice had its picture.
+#[tokio::test]
+async fn pick_without_an_offer_is_put_back_while_lookups_are_off() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.refuse();
+    rig.settled().await;
+    rig.reopen(OFF, "").await;
+    rig.start();
+    let none = rig.chooses(json!({"type": "none"}));
+    rig.undoes(&none).unwrap();
+    assert!(is_near(rig.colour(1).await, GREEN));
+    assert_eq!(rig.chooser(1)["pickState"], Value::Null);
+    rig.stop().await;
+}
+
+/// The chooser was open when the cache lost the picture, and no offer has it.
+#[tokio::test]
+async fn choice_is_stale_once_the_picked_picture_is_gone() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.refuse();
+    rig.settled().await;
+    rig.reopen(OFF, "").await;
+    let open = rig.chooser(1);
+    let shown = "SELECT lower(hex(p.content_hash)) FROM image p
+                 JOIN artwork_display d ON d.image_id = p.id WHERE d.override_own = 1";
+    let picture = rig.scratch.path().join("data/cache/pictures");
+    std::fs::remove_file(picture.join(&rig.rows(shown)[0])).unwrap();
+    rig.reopen(OFF, "").await;
+    assert_ne!(open["tiles"], rig.chooser(1)["tiles"]);
+    assert!(is_stale(rig.choose_cover(&open, json!({"type": "none"}))));
+}
+
+/// The archive offers it for the release and for the album, and neither is downloaded.
+#[tokio::test]
+async fn picked_picture_that_is_offered_twice_is_chosen_once() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 0);
+    rig.stop().await;
+    std::fs::remove_dir_all(rig.scratch.path().join("data/cache/pictures")).unwrap();
+    rig.reopen(OFF, "").await;
+    assert_eq!(rig.in_force().1, [true, false, false, false]);
+}
+
+impl Rig {
+    /// Has the archive say that it has the second picture no more, which is picked, once
+    /// the cache has lost it, and waits until it was asked for.
+    async fn lose_second(&mut self) {
+        self.stop().await;
+        std::fs::remove_dir_all(self.scratch.path().join("data/cache/pictures")).unwrap();
+        let gone = "2.png".to_owned();
+        self.fakes.archive.reply(gone, 404, &[], "gone");
+        self.reopen(ON, "").await;
+        self.start();
+        until("asked", || self.chooser(1)["pickState"] == "not_there").await;
+        self.settled().await;
+    }
+
+    fn asked_for_second(&self) -> usize {
+        let asked = self.fakes.asked_archive().into_iter();
+        asked.filter(|path| path == "/2.png").count()
+    }
+}
+
+/// It is what was picked, and is offered as well.
+#[tokio::test]
+async fn picture_that_is_gone_is_asked_for_once_in_a_look() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.lose_second().await;
+    let before = rig.asked_for_second();
+    rig.looked(1).await;
+    until("over", || *rig.core.artwork().looks.count().borrow() == 0).await;
+    rig.stop().await;
+    assert_eq!(rig.asked_for_second(), before + 1);
+}
+
+/// Only the pick is left to ask for, as its match was refused, and no key says so.
+#[tokio::test]
+async fn pick_that_is_tried_again_is_asked_for() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.refuse();
+    rig.settled().await;
+    rig.lose_second().await;
+    let before = rig.asked_for_second();
+    let held = rig.fakes.archive.hold("2.png");
+    assert!(rig.look(1));
+    until("asked again", || rig.asked_for_second() > before).await;
+    assert_eq!(rig.chooser(1)["pickState"], "asking");
+    drop(held);
+    rig.look_is_over(1).await;
+    assert_eq!(rig.chooser(1)["pickState"], "not_there");
     rig.stop().await;
 }

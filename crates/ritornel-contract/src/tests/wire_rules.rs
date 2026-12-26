@@ -118,7 +118,12 @@ const MUSICBRAINZ_DISC_ID: &str = "MusicBrainz DiscID";
 const TILE: &str = "a word that names one tile among those of its album";
 
 /// Enums tagged by something other than `type` that are no event.
-const TAG_EXCEPTIONS: &[Exception] = &[];
+const TAG_EXCEPTIONS: &[Exception] = &[
+    misread("ArtworkSubject.kind", PICTURE_KIND),
+    misread("ArtworkTarget.kind", PICTURE_KIND),
+];
+
+const PICTURE_KIND: &str = "the kind of picture, as `subject_kind` has it in library.db";
 
 /// Variants of a call's params that take fields they do not know and relay
 /// no event, as `Type.variant`.
@@ -1086,6 +1091,8 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         ArtworkKeyState,
         ArtworkKind,
         ArtworkState,
+        ArtworkSubject,
+        ArtworkTarget,
         ArtworkTileKind,
         AutoTrigger,
         Awake,

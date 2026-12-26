@@ -166,11 +166,15 @@ pub fn tiles(
         (None, own)
     }));
     let picked = choices.chosen.as_ref().and_then(|of| of.picked.as_ref());
+    let mut has_chosen = false;
     for at in policy.in_order(&asked) {
         let Some(of) = offered(at) else { continue };
-        let is_chosen = picked.is_some_and(|picked| {
-            (&picked.source, &picked.asset) == (&of.by.source, &of.offer.reference)
-        });
+        // One tile stands for it, also while two offers of it are to be downloaded.
+        let is_chosen = !has_chosen
+            && picked.is_some_and(|picked| {
+                (&picked.source, &picked.asset) == (&of.by.source, &of.offer.reference)
+            });
+        has_chosen |= is_chosen;
         let is_automatic = automatic == Some(at);
         let hash = of.picture.map(|of| of.hash);
         let seen_as = hash.map(|hash| *pixels.get(&hash).unwrap_or(&hash));
@@ -200,7 +204,7 @@ pub fn tiles(
     }
     let mut tiles: Vec<Tile> = tiles.into_iter().map(|(_, tile)| tile).collect();
     if let Some(picked) = picked
-        && !tiles.iter().any(|tile| tile.is_chosen)
+        && !has_chosen
     {
         let shown = choices.chosen.as_ref().and_then(|of| of.shown.clone());
         tiles.push(Tile {
@@ -237,5 +241,209 @@ pub fn tiles(
         tiles,
         automatic,
         seen: seen.finalize().to_hex().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ritornel_domain::identify::Identifier;
+    use ritornel_source::{Details, ExternalId, Pressing, ReleaseCredits};
+
+    use super::*;
+    use crate::Id;
+    use crate::artwork::{
+        ChosenCover, CoverRecord, CoverSubject, KeyKind, MatchedAlbum, StoredAnswer,
+    };
+
+    /// What names an offer: who has it, by which key, and its own name for it.
+    type Of = (KeyKind, &'static str);
+
+    fn by(kind: KeyKind) -> AskedBy {
+        let (source, value) = match kind {
+            KeyKind::Release => ("coverartarchive", "1"),
+            KeyKind::ReleaseGroup => ("coverartarchive", "2"),
+            _ => ("itunes", "Moss Arcade\nTin Weather"),
+        };
+        AskedBy {
+            source: source.to_owned(),
+            kind,
+            value: value.to_owned(),
+        }
+    }
+
+    fn picture(byte: u8) -> StoredPicture {
+        StoredPicture {
+            art: Id::from_bytes([byte; 16]),
+            hash: [byte; 32],
+            width: Some(600),
+            height: Some(600),
+        }
+    }
+
+    /// The tiles of a matched album, on this medium, with these offers: each with the
+    /// bytes and the pixels of its picture, or to be downloaded.
+    fn of(medium: &str, offers: &[(Of, Option<(u8, u8)>)], picked: Option<Of>) -> Vec<Tile> {
+        let id = |scheme: &str, value: &str| Identifier {
+            scheme: scheme.to_owned(),
+            value: value.to_owned(),
+        };
+        let edition = id("musicbrainz:release", "1");
+        let group = id("musicbrainz:release-group", "2");
+        let release = ReleaseCredits {
+            edition: ExternalId::new("musicbrainz:release", "1"),
+            album: None,
+            title: "Tin Weather".to_owned(),
+            album_title: None,
+            version_notes: Vec::new(),
+            artists: Vec::new(),
+            album_artists: Vec::new(),
+            pressing: Pressing::default(),
+            tracks: Vec::new(),
+            credits: Vec::new(),
+            links: Vec::new(),
+            details: Details {
+                media: vec![Some(medium.to_owned())],
+                ..Details::default()
+            },
+        };
+        let album = AlbumCoverInput {
+            artist: "Moss Arcade",
+            title: "Tin Weather",
+            matched: Some(MatchedAlbum {
+                edition: Some(&edition),
+                album: Some(&group),
+                release: Some(&release),
+                linked: &[],
+            }),
+        };
+        let mut answers: Vec<StoredAnswer> = Vec::new();
+        let (mut pictures, mut pixels) = (HashMap::new(), HashMap::new());
+        for ((kind, reference), stored) in offers {
+            let offer = CoverOffer {
+                reference: (*reference).to_owned(),
+                address: format!("https://pictures.invalid/{reference}"),
+                size: None,
+                credit: None,
+            };
+            let state = stored.map_or(Picture::Pending, |_| Picture::Stored);
+            if let Some((bytes, seen_as)) = *stored {
+                pictures.insert((by(*kind), offer.reference.clone()), picture(bytes));
+                pixels.insert([bytes; 32], [seen_as; 32]);
+            }
+            match answers.iter_mut().find(|answer| answer.by == by(*kind)) {
+                Some(answer) => answer.offers.push((offer, state)),
+                None => answers.push(StoredAnswer {
+                    by: by(*kind),
+                    asked_at_ms: 0,
+                    offers: vec![(offer, state)],
+                }),
+            }
+        }
+        let picked = picked.map(|(kind, reference)| PickedCover {
+            source: by(kind).source,
+            asset: reference.to_owned(),
+            address: format!("https://pictures.invalid/{reference}"),
+            credit: None,
+            link: None,
+            hash: None,
+            width: None,
+            height: None,
+            found_by: None,
+            edition_unsure: false,
+        });
+        let choices = CoverChoices {
+            record: CoverRecord {
+                of: CoverSubject {
+                    release: Id::from_bytes([1; 16]),
+                    artist: album.artist.to_owned(),
+                    title: album.title.to_owned(),
+                    matched: Default::default(),
+                    has_own_art: false,
+                },
+                answers,
+                shown: None,
+                is_chosen: picked.is_some(),
+            },
+            pictures,
+            own: None,
+            chosen: picked.map(|picked| ChosenCover {
+                id: Id::from_bytes([2; 16]),
+                picked: Some(picked),
+                shown: None,
+            }),
+            library_revision: 1,
+            seen: String::new(),
+        };
+        tiles(&album, &CoverPolicy::shipped().unwrap(), &choices, &pixels).tiles
+    }
+
+    fn sources(tile: &Tile) -> Vec<(&str, bool)> {
+        let sources = tile.sources.iter();
+        sources.map(|of| (&*of.key, of.edition_unsure)).collect()
+    }
+
+    fn assets(tiles: &[Tile]) -> Vec<&str> {
+        let picks = tiles.iter().filter_map(|tile| tile.pick.as_ref());
+        picks.map(|pick| &*pick.asset).collect()
+    }
+
+    fn chosen(tiles: &[Tile]) -> Vec<bool> {
+        tiles.iter().map(|tile| tile.is_chosen).collect()
+    }
+
+    /// The release is a cassette, and its cover is the one that iTunes has in another
+    /// file. That one comes first, and is no cassette's.
+    #[test]
+    fn same_pixels_of_a_cassette_join_what_comes_first() {
+        let offers = [
+            ((KeyKind::Release, "tape"), Some((1, 9))),
+            ((KeyKind::Release, "back"), Some((2, 8))),
+            ((KeyKind::Names, "disc"), Some((3, 9))),
+        ];
+        let tiles = of("Cassette", &offers, None);
+        assert_eq!(assets(&tiles), ["disc", "back"]);
+        let expected = [("itunes", true), ("coverartarchive", false)];
+        assert_eq!(sources(&tiles[0]), expected);
+        let is = |tile: &Tile| (tile.cassette_only, tile.is_automatic);
+        assert_eq!(
+            (is(&tiles[0]), is(&tiles[1])),
+            ((false, true), (true, false))
+        );
+    }
+
+    /// The archive has it for the very release as well as for the album.
+    #[test]
+    fn source_is_named_once_with_its_surest_word() {
+        let group = ((KeyKind::ReleaseGroup, "front"), Some((1, 9)));
+        let release = ((KeyKind::Release, "front"), Some((1, 9)));
+        for (offers, is_unsure) in [(&[group, release][..], false), (&[group][..], true)] {
+            let tiles = of("CD", offers, None);
+            assert_eq!(tiles.len(), 1);
+            assert_eq!(sources(&tiles[0]), [("coverartarchive", is_unsure)]);
+        }
+    }
+
+    /// Nobody knows yet that they are the same.
+    #[test]
+    fn one_tile_is_chosen_of_two_that_wait_for_the_same_picture() {
+        let offers = [
+            ((KeyKind::Release, "front"), None),
+            ((KeyKind::ReleaseGroup, "front"), None),
+        ];
+        let tiles = of("CD", &offers, Some((KeyKind::Release, "front")));
+        assert_eq!(chosen(&tiles), [true, false]);
+    }
+
+    /// Another source stands for the tile, and what was picked is no tile of its own.
+    #[test]
+    fn tile_is_chosen_by_an_offer_that_does_not_stand_for_it() {
+        let offers = [
+            ((KeyKind::Release, "front"), Some((1, 9))),
+            ((KeyKind::Release, "back"), Some((2, 8))),
+            ((KeyKind::Names, "same"), Some((3, 9))),
+        ];
+        let tiles = of("CD", &offers, Some((KeyKind::Names, "same")));
+        assert_eq!(assets(&tiles), ["front", "back"]);
+        assert_eq!(chosen(&tiles), [true, false]);
     }
 }

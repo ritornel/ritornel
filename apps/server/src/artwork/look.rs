@@ -5,9 +5,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use ritornel_contract::AlbumRef;
 use ritornel_engine::artwork::{
-    Asked, AskedBy, CoverKey, CoverPolicy, MissingPick, NextStep, Picture, cover_keys,
+    Asked, AskedBy, CoverKey, CoverOffer, CoverPolicy, MissingPick, NextStep, Picture, cover_keys,
     stored_offers,
 };
 use ritornel_engine::{Error, Id, LibraryStore};
@@ -23,9 +22,35 @@ use crate::dispatch::{Core, lock, stopped};
 /// The key of a source.
 type Source = &'static str;
 
-/// What was asked for in a look: by this key, and then this picture of its answer. A
-/// picked cover has no key.
-pub(super) type Tried = (Option<AskedBy>, Option<String>);
+/// What a source was asked for in a look.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Tried {
+    /// What it has by this key.
+    Key(AskedBy),
+    /// This picture, whether it was picked, or by which key it was offered.
+    Picture {
+        /// The source's own name for it.
+        reference: String,
+        /// Where it is downloaded from.
+        address: String,
+    },
+}
+
+impl Tried {
+    pub(super) fn pick(pick: &MissingPick) -> Self {
+        Self::Picture {
+            reference: pick.picked.asset.clone(),
+            address: pick.picked.address.clone(),
+        }
+    }
+
+    fn offer(offer: &CoverOffer) -> Self {
+        Self::Picture {
+            reference: offer.reference.clone(),
+            address: offer.address.clone(),
+        }
+    }
+}
 
 /// The albums that a listener looks at the covers of.
 #[derive(Debug, Default)]
@@ -134,10 +159,9 @@ pub(super) fn left(
     now_ms: i64,
 ) -> Option<Step> {
     let by = key.asked_by();
-    let is_tried = |of: Option<&String>| tried.contains(&(Some(by.clone()), of.cloned()));
     let stored = album.stored(&by);
     let offers = stored.map(|answer| &answer.offers[..]).unwrap_or_default();
-    if !is_tried(None) {
+    if !tried.contains(&Tried::Key(by)) {
         if let Some(told) = &key.told {
             let told = stored_offers(told);
             if !told.iter().eq(offers.iter().map(|(offer, _)| offer)) {
@@ -153,7 +177,7 @@ pub(super) fn left(
         }
     }
     let mut waiting = offers.iter().filter(|(offer, picture)| {
-        *picture == Picture::Pending && !is_tried(Some(&offer.reference))
+        *picture == Picture::Pending && !tried.contains(&Tried::offer(offer))
     });
     let (offer, _) = waiting.next()?;
     Some(Step::Download(key.clone(), offer.clone()))
@@ -174,15 +198,14 @@ fn ahead(
     (release, source): (Id, &str),
     tried: &HashSet<Tried>,
 ) -> Result<Option<Ahead>, Error> {
-    if !tried.contains(&(None, None)) {
-        let mut picks = library.missing_picks()?.into_iter();
-        let pick = picks.find(|pick| pick.release == release && pick.picked.source == source);
-        if let Some(pick) = pick {
-            return Ok(Some(Ahead::Pick(Box::new(pick))));
-        }
+    let mut picks = library.missing_picks()?.into_iter();
+    let pick = picks.find(|pick| pick.release == release && pick.picked.source == source);
+    if let Some(pick) = pick.filter(|pick| !tried.contains(&Tried::pick(pick))) {
+        return Ok(Some(Ahead::Pick(Box::new(pick))));
     }
-    let release = AlbumRef::Release { id: release.into() };
-    let Some(album) = one(core, library, release)? else {
+    let record = library.cover_record(release)?;
+    let album = record.map(|record| one(core, library, record));
+    let Some(album) = album.transpose()?.flatten() else {
         return Ok(None);
     };
     let of_source = services.by_key(source).cloned();
@@ -285,16 +308,15 @@ async fn ask_all(core: &Arc<Core>, (release, source): (Id, Source)) -> Result<bo
             // The listener has looked again since.
             None => continue,
             Some(Ahead::Pick(pick)) => {
+                let tried = Tried::pick(&pick);
                 asking.fetch_pick(*pick).await?;
-                (None, None)
+                tried
             }
             Some(Ahead::Step(step)) => {
                 let (album, step) = *step;
                 let tried = match &step {
-                    Step::Download(key, offer) => {
-                        (Some(key.asked_by()), Some(offer.reference.clone()))
-                    }
-                    Step::Ask(key) | Step::Keep(key) => (Some(key.asked_by()), None),
+                    Step::Download(_, offer) => Tried::offer(offer),
+                    Step::Ask(key) | Step::Keep(key) => Tried::Key(key.asked_by()),
                     Step::Show(_) | Step::Hide(_) => return Ok(false),
                 };
                 asking.take(&album, step).await?;
@@ -330,7 +352,8 @@ mod tests {
         let (lane, count) = ((release, "tin"), looks.count());
         looks.begin(release, vec!["tin"]);
         assert_eq!(looks.new_lanes(), [lane]);
-        looks.note(lane, (None, None));
+        let (reference, address) = ("7".to_owned(), "https://tin.example/7".to_owned());
+        looks.note(lane, Tried::Picture { reference, address });
         let had_tried = looks.tried(release, "tin").unwrap();
         looks.begin(release, vec!["tin"]);
         // It is the same lane.
