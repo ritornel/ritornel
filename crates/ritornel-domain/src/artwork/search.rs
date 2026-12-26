@@ -148,7 +148,7 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
                 // One that cannot be had now is not waited for, as there is one to show.
                 let others = offers.iter().enumerate().take(end).skip(offer + 1);
                 for (offer, is) in others {
-                    if is.picture == Picture::NotNow && is.size.is_none() {
+                    if is.picture == Picture::NotNow {
                         continue;
                     }
                     let other = self.judged(At { key, offer }, *is)?;

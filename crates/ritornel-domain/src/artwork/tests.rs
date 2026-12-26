@@ -630,6 +630,19 @@ mod covers {
         assert_done(&fronts(&[sized(1000, 900), PENDING]), Some(at(0, 0)));
     }
 
+    /// Its size is known where the cache has lost it.
+    #[test]
+    fn front_that_cannot_be_had_now_does_not_hold_up_the_next() {
+        let spine = sized(1200, 1020);
+        let failed = Offered {
+            picture: Picture::NotNow,
+            ..square(1200)
+        };
+        assert_eq!(next(&fronts(&[spine, failed, PENDING])), download(0, 2));
+        assert_done(&fronts(&[spine, failed, square(900)]), Some(at(0, 2)));
+        assert_done(&fronts(&[spine, failed]), Some(at(0, 0)));
+    }
+
     #[test]
     fn front_that_is_no_large_one_gives_way_to_its_like() {
         let spine = sized(400, 340);
