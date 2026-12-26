@@ -15,6 +15,12 @@ The desktop app also bundles Inter Tight (Copyright 2022 The Inter Project Autho
 | `apps/desktop/fonts/InterTight-Medium.ttf` | Inter Tight (The Inter Project Authors) | SIL Open Font License 1.1, `../apps/desktop/fonts/OFL.txt` |
 | `apps/desktop/fonts/InterTight-SemiBold.ttf` | Inter Tight (The Inter Project Authors) | SIL Open Font License 1.1, `../apps/desktop/fonts/OFL.txt` |
 
+The crate `ritornel-crop` bundles the YuNet face detection model (Copyright 2020 Shiqi Yu). [`../crates/ritornel-crop/models/README.md`](../crates/ritornel-crop/models/README.md) says where it comes from and what it was trained on:
+
+| File | Model | Licence |
+|---|---|---|
+| `crates/ritornel-crop/models/face_detection_yunet_2026may.onnx` | YuNet, from the OpenCV Model Zoo | MIT, [`../crates/ritornel-crop/models/LICENSE`](../crates/ritornel-crop/models/LICENSE) |
+
 The desktop app's GPUI Linux backend, `gpui-pre-linux`, comes from [ritornel/gpui](https://github.com/ritornel/gpui), Ritornel's patched copy of the published crate, under Apache 2.0 like the rest of GPUI. It is a dependency, not code in this repository, and `deny.toml` checks its licence as any other's.
 
 A file that takes code from elsewhere joins the adapted-code table above, and only code under MIT, Apache 2.0 or BSD may be taken. Fonts may be bundled under the SIL Open Font License 1.1.

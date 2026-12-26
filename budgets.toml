@@ -168,7 +168,9 @@
 # MusicBrainz's crate (85), Discogs's pictures of an artist (7, as the file of its
 # token is now read in one place for every source), and credentials and the types in
 # the plugin boundary (121). A credit without a link takes 1 from the engine.
-max_shipped_loc = 249371
+# Finding the faces in a picture, and where its portrait and header are cut, adds
+# 303 in a crate of its own.
+max_shipped_loc = 249674
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -192,7 +194,11 @@ max_poison_into_inner = 117
 # 2026-12-18: +1 for `unicode-width` 0.2.3 in `ritornelctl` (#767); zero transitive deps.
 # 2026-12-20: +2 for `windows-sys` 0.101.0 (`zbus` 6.8.0 in #956 and `zip` 9.10.0
 # in #957, alongside 0.52.0 and 0.61.2) and `zocket` 0.2.1 (`zbus` 6.8.0 in #956).
-max_workspace_deps = 381
+# 2026-12-26: +19 for `rten` 0.28.0, which runs the face detector in Rust alone, in
+# `ritornel-crop`: nine crates of its own, `rayon` and what it needs (`rayon-core`,
+# `crossbeam-deque`, `crossbeam-epoch`, `crossbeam-utils` and `either`), `num_cpus`
+# and `hermit-abi`, `typeid`, and `rustc-hash`, which only builds used before.
+max_workspace_deps = 400
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
 # 2026-12-16: +1 for `jni` 0.22.5 (Android only, under
 # `rustls-platform-verifier`), which adds `android_system_properties` and
@@ -340,6 +346,13 @@ shipped = true
 # The artwork stage, where a cover comes from, and the word for its change add 63.
 # The types of the calls that choose a cover add 213.
 max_loc = 10942
+
+[crates."crates/ritornel-crop"]
+baseline_loc = 0
+shipped = true
+# Set to the count: the face detector (182), the rules for a crop (117) and what
+# the crate gives (4).
+max_loc = 303
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811

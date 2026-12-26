@@ -62,14 +62,14 @@ def only(package: str, *allowed: str, direct: bool = False) -> None:
     forbid(package, *(member for member in members if member != package and member not in allowed), direct=direct)
 
 
-# Clients do not link the engine, playback, history layer, transcode layer, storage layer, audio reader, or SQLite.
-forbid("ritornelctl", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-client", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite")
-forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite", manifest="apps/desktop/Cargo.toml")
+# Clients do not link the engine, playback, history layer, transcode layer, storage layer, audio reader, face detector, or SQLite.
+forbid("ritornelctl", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite")
+forbid("ritornel-client", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite")
+forbid("ritornel-desktop-gpui", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite", manifest="apps/desktop/Cargo.toml")
 # Neither shared controls nor their gallery may pull in application crates.
 forbid("ritornel-ui-gallery", *members, "ritornel-desktop-gpui", manifest="apps/desktop/Cargo.toml")
 forbid("ritornel-desktop-gpui", "ritornel-ui-gallery", manifest="apps/desktop/Cargo.toml")
-forbid("ritornel-ui", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "rusqlite", "ritornel-client", "ritornel-contract", "ritornel-domain", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-crop", "rusqlite", "ritornel-client", "ritornel-contract", "ritornel-domain", manifest="apps/desktop/Cargo.toml")
 
 # Domain itself reaches contract. Audio must only reach contract through domain.
 # Store is pure SQLite over domain and contract; history sits on store with no
@@ -87,6 +87,7 @@ forbid("ritornel-transcode", "ritornel-engine", "ritornel-playback", "ritornel-c
 only("ritornel-playback", "ritornel-audio", "ritornel-contract", "ritornel-domain", "ritornel-store", "ritornel-windows")
 forbid("ritornel-playback", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-source", "ritornel-transcode", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-sync", "hyper", "axum", "reqwest", "scrobl", "souvlaki", "zbus", "mdns-sd")
 only("ritornel-build")
+only("ritornel-crop")
 only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")
 forbid("ritornel-domain", "rusqlite")
@@ -197,12 +198,12 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ri
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # plugins that ask a web service bring.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True
 
-# iOS builds (aarch64-apple-ios with audio-output only) never link transcode, portable sync or a source of pictures.
+# iOS builds (aarch64-apple-ios with audio-output only) never link transcode, portable sync, a source of pictures or the face detector.
 ios = names(
     cargo(
         "tree", "--manifest-path", "Cargo.toml", "--package", "ritornel-server",
@@ -210,7 +211,7 @@ ios = names(
         "--edges", "normal", "--prefix", "none", "--format", "{p}",
     )
 )
-for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "mdns-sd", *PICTURE_SOURCES):
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-crop", "mdns-sd", *PICTURE_SOURCES):
     if crate in ios:
         print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True
