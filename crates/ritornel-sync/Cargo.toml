@@ -18,3 +18,6 @@ ritornel-device-zune = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true

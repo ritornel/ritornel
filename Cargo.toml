@@ -29,6 +29,7 @@ members = [
     "crates/ritornel-windows",
     "crates/ritornel-conformance-server",
     "crates/ritornel-diff",
+    "crates/workspace-hack",
     "apps/server",
     "apps/ritornelctl",
 ]
@@ -50,6 +51,9 @@ publish = false
 # the server reaches the families through sync alone. `scripts/check-deps.py` enforces it.
 # See "Workspace and tooling" in docs/internals/server.md.
 [workspace.dependencies]
+# Add this only under [dev-dependencies] in each member. After dependency
+# changes, run `cargo hakari generate`. `manage-deps` would make it ship.
+workspace-hack = { path = "crates/workspace-hack" }
 # Scheme 1 hashes the packets and codec headers delivered by these demuxers.
 symphonia = { version = "=0.6.1", default-features = false }
 blake3 = "=1.8.9"

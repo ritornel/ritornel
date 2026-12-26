@@ -31,3 +31,6 @@ sha1 = "0.10.7"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true

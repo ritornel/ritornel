@@ -19,6 +19,7 @@ toml = { version = "1.2.1", default-features = false, features = ["std", "parse"
 url = "2.5.9"
 
 [dev-dependencies]
+workspace-hack.workspace = true
 ritornel-history.workspace = true
 sha2 = "0.11.1"
 

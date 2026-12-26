@@ -62,6 +62,7 @@ panic = "warn"
 indexing_slicing = "warn"
 
 [dev-dependencies]
+workspace-hack.workspace = true
 # A folder of its own for each test, named at random and created only if
 # it is new, so no test finds another's.
 tempfile = "3.27.0"

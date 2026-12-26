@@ -1,0 +1,4 @@
+hakari-package = "workspace-hack"
+dep-format-version = "4"
+# Cargo resolvers 2 and 3 use the same feature resolution.
+resolver = "2"

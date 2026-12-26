@@ -23,6 +23,7 @@ unicode-normalization = "=0.1.25"
 url = "2.5.8"
 
 [dev-dependencies]
+workspace-hack.workspace = true
 ritornel-source = { workspace = true, features = ["fake"] }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 
