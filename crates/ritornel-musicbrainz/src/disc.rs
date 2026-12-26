@@ -19,7 +19,7 @@ use crate::{DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, 
 /// The sectors before a disc's audio, which a table of contents counts.
 const LEAD_IN: u64 = 150;
 
-/// At this many releases the reported count may still be a lower bound.
+/// MusicBrainz counts at most this many releases ahead of the requested offset.
 const CLOSEST: usize = 25;
 
 /// Raised when [`read_disc`] or [`read_close`] would read the same reply
@@ -224,8 +224,8 @@ impl MusicBrainz {
     }
 
     /// A page can end early when its releases have many tracks. The count can
-    /// grow with the offset, so follow it even across short pages. A full
-    /// window of results cannot establish that no other release fits.
+    /// grow with the offset. After a full window, even reaching the reported
+    /// count calls for another page, possibly an empty one.
     async fn ask_close(&self, toc: &Toc, priority: Priority) -> Result<CloseReleases, Error> {
         if !can_be_a_disc(toc) {
             return Err(Error::source(
@@ -258,10 +258,10 @@ impl MusicBrainz {
             }
             seen_count = count;
             releases.extend(page);
-            if releases.len() == count {
+            if releases.len() == count && count - offset < CLOSEST {
                 return Ok(CloseReleases {
                     releases,
-                    complete: count < CLOSEST,
+                    complete: true,
                 });
             }
             if budget == 0 {
@@ -654,7 +654,7 @@ mod tests {
         let close = close.unwrap();
         let ids: HashSet<_> = close.releases.iter().map(|of| &of.edition).collect();
         assert_eq!((asked, close.releases.len(), ids.len()), (8, 59, 59));
-        assert!(!close.complete);
+        assert!(close.complete);
     }
 
     #[tokio::test]
@@ -701,13 +701,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn as_many_as_are_looked_for_may_not_be_all() {
-        for (count, complete) in [(24, true), (25, false), (26, false), (30, false)] {
+    async fn full_window_needs_another_page() {
+        let first = [(0, page(25, 0, 0..25)), (25, page(40, 25, 25..40))];
+        let later = [
+            (0, page(25, 0, 0..5)),
+            (5, page(30, 5, 5..30)),
+            (30, page(40, 30, 30..40)),
+        ];
+        for pages in [&first[..], &later[..]] {
+            let (close, asked) = close_in(pages).await;
+            let close = close.unwrap();
+            assert_eq!((close.releases.len(), asked), (40, pages.len()));
+            assert!(close.complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_page_confirms_the_end_only_at_the_count() {
+        let pages = |count| [(0, page(25, 0, 0..25)), (25, page(count, 25, 25..25))];
+        let (close, asked) = close_in(&pages(25)).await;
+        let close = close.unwrap();
+        assert_eq!((close.releases.len(), asked), (25, 2));
+        assert!(close.complete);
+
+        let (close, asked) = close_in(&pages(26)).await;
+        assert_eq!(asked, 2);
+        let why = close.unwrap_err().to_string();
+        assert!(why.contains("pages that do not add up"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn short_final_window_completes_even_a_long_answer() {
+        for count in [24, 25, 26, 30] {
             let pages = (0..count).step_by(20);
             let pages = pages.map(|at| (at, page(count, at, at..count.min(at + 20))));
             let (close, _) = close_in(&pages.collect::<Vec<_>>()).await;
             let close = close.unwrap();
-            assert_eq!((close.releases.len(), close.complete), (count, complete));
+            assert_eq!(close.releases.len(), count);
+            assert!(close.complete);
         }
     }
 

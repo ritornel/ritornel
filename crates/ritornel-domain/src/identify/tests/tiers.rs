@@ -545,6 +545,20 @@ fn medium_that_is_not_the_files_is_no_part() {
 }
 
 #[test]
+fn missing_disc_keeps_track_count_when_any_named_medium_fits() {
+    for media in [[0, 1], [1, 0]] {
+        let named = |places: &[usize]| set(("1", "a"), &[2, 2, 3], 0, places);
+        // One ID can name both media, or two layouts can name one each.
+        let together = [named(&media)];
+        let apart = media.map(|place| named(&[place]));
+        for releases in [&together[..], &apart[..]] {
+            let found = part_by(&[(&[0, 1], releases), (&[2, 3], &[])]);
+            assert_eq!(found, Err(Misfit::TrackCount.into()), "{media:?}");
+        }
+    }
+}
+
+#[test]
 fn discs_of_a_part_hold_every_file_in_order() {
     let (first, second): (&[usize], &[usize]) = (&[0, 1], &[2, 3]);
     let on = |media: &[usize], ours, disc| [set(("1", "a"), media, ours, &[disc])];

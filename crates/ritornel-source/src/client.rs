@@ -562,6 +562,7 @@ mod tests {
         }
         assert_eq!(get(&client, "most").await.unwrap().body.len(), 1024);
         let failed = get(&client, "over").await.unwrap_err();
+        assert!(failed.is_too_large() && failed.is_unreadable());
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
     }
 
@@ -836,6 +837,7 @@ mod tests {
         assert_eq!(get(&client, "most").await.unwrap().body, "1".repeat(1024));
         assert_eq!(fake.seen()[0].accept_encoding, "gzip");
         let failed = get(&client, "over").await.unwrap_err();
+        assert!(failed.is_too_large() && failed.is_unreadable());
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
     }
 

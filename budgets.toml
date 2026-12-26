@@ -157,9 +157,9 @@
 # suggesting albums by the logs of discs ripped without their gaps add 284: 142
 # in the domain, 71 in the audio reader, 68 in the catalogue and 3 in the engine.
 # Search cooldowns and reply limits (76), MusicBrainz paging and search (6),
-# fit and upgrade rules (19), identification decisions (11) and job warnings
-# (10) add 122 lines.
-max_shipped_loc = 245893
+# fit and upgrade rules (25), identification decisions (11) and job warnings
+# (10) add 128 lines.
+max_shipped_loc = 245899
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -375,8 +375,8 @@ shipped = true
 # An album artist taken from the rest of the album adds 82, layouts of files
 # without their gaps and with one before the first track 54, and one artist
 # written in several ways 10.
-# Medium rejections, direct link lengths and version 7 suggestions add 19.
-max_loc = 14455
+# Per-disc rejections, direct link lengths and version 7 suggestions add 25.
+max_loc = 14461
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0

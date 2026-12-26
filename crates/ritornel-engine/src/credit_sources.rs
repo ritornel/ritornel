@@ -421,6 +421,20 @@ mod tests {
             linked.title = format!("Tin Weather ({note})");
             assert_eq!(test(&linked), Err(Misfit::Version), "{note}");
         }
+        for note in ["Live", "Acoustic", "Remix", "Instrumental", "A Cappella"] {
+            let mark = |track: &mut Track, seconds| {
+                track.title.push_str(&format!(" ({note})"));
+                *track.length.as_mut().unwrap() += Duration::from_secs(seconds);
+            };
+            let mut all = release("2", "Tin Weather", &LENGTHS);
+            for track in &mut all.tracks {
+                mark(track, 7);
+            }
+            assert_eq!(test(&all), Err(Misfit::Titles), "{note}");
+            let mut last = release("2", "Tin Weather", &LENGTHS);
+            mark(last.tracks.last_mut().unwrap(), 900);
+            assert_eq!(test(&last), Err(Misfit::Titles), "{note}");
+        }
         linked.title = "Copper Hours".to_owned();
         assert_eq!(test(&linked), Err(Misfit::Album));
     }

@@ -439,8 +439,8 @@ struct Edition {
     told: Candidate,
     /// Whether all of it fits.
     whole: Result<Fitted, Misfit>,
-    /// Why the closest medium named by a disc ID failed to fit on its own.
-    medium_misfit: Misfit,
+    /// The closest failed fit among the media named for each disc.
+    medium_misfits: BTreeMap<usize, Misfit>,
     /// The discs it has, by their order.
     discs: BTreeSet<usize>,
     /// The discs whose files fit a medium of it alone, each with that medium.
@@ -499,7 +499,10 @@ impl<'a> DiscSearch<'a> {
                     Ok(_) => {
                         edition.alone.insert((place, medium));
                     }
-                    Err(why) => edition.medium_misfit = edition.medium_misfit.max(why),
+                    Err(why) => {
+                        let nearest = edition.medium_misfits.entry(place).or_insert(why);
+                        *nearest = (*nearest).max(why);
+                    }
                 }
             }
             let may_be = is_disc.unwrap_or_else(|| (0..told.media.len()).collect());
@@ -536,7 +539,7 @@ impl<'a> DiscSearch<'a> {
             Entry::Occupied(had) => Ok(had.into_mut()),
             Entry::Vacant(new) => Ok(new.insert(Edition {
                 whole: fitted(self.album, &told, self.step.limits()),
-                medium_misfit: Misfit::NoCandidate,
+                medium_misfits: BTreeMap::new(),
                 told,
                 discs: BTreeSet::new(),
                 alone: BTreeSet::new(),
@@ -596,7 +599,12 @@ impl<'a> DiscSearch<'a> {
             }
             Ok(_) => Misfit::Discs,
             Err(Misfit::TrackCount) if edition.told.media.len() > 1 => {
-                Misfit::TrackCount.max(edition.medium_misfit)
+                // A disc may name several media. If any fits, another's
+                // failure says nothing about why the set is incomplete.
+                let failed = edition.medium_misfits.iter();
+                failed
+                    .filter(|(disc, _)| edition.alone_from(**disc, 0).next().is_none())
+                    .fold(Misfit::TrackCount, |nearest, (_, why)| nearest.max(*why))
             }
             Err(misfit) => *misfit,
         };
@@ -947,7 +955,7 @@ impl<'a> Titles<'a> {
         let apart = file.length_ms.zip(track.length_ms);
         let apart = apart.map(|(a, b)| a.abs_diff(b));
         let is_far = apart.is_none_or(|apart| apart > self.limits.fit.length_tolerance_ms);
-        ours && theirs || self.limits.named && is_far && (ours || theirs)
+        ours && theirs || (self.limits.named || self.limits.linked) && is_far && (ours || theirs)
     }
 }
 
