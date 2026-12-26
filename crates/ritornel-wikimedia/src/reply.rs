@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::COPY_WIDTH;
 use crate::credit::{credit_line, plain_text};
+use crate::{COPY_WIDTH, is_file_name};
 
 /// A picture on Wikimedia Commons, and which of its copies to download.
 pub(crate) struct CommonsFile {
@@ -31,7 +31,7 @@ struct Failure {
 #[derive(Deserialize)]
 struct Claims {
     error: Option<Failure>,
-    /// By property, and a list instead when there are none.
+    /// By property, and an empty list instead when there are none.
     claims: Option<Value>,
 }
 
@@ -54,7 +54,8 @@ struct DataValue {
 }
 
 /// Reads the names of an item's pictures (P18): those that Wikidata prefers, or
-/// else those of the normal rank, and never one that it has as wrong.
+/// else those of the normal rank, and never one that it has as wrong. What can be
+/// the name of no file is passed over before that.
 pub(crate) fn read_file_names(reply: &Reply) -> Result<Vec<String>, Error> {
     const NAME: &str = "Wikidata";
     let answer: Claims = parse(NAME, reply)?;
@@ -64,8 +65,12 @@ pub(crate) fn read_file_names(reply: &Reply) -> Result<Vec<String>, Error> {
             _ => Err(failed(NAME)),
         };
     }
-    let claims = answer.claims.ok_or_else(|| unexpected(NAME, "no claims"))?;
-    let Some(pictures) = claims.get("P18") else {
+    let pictures = match answer.claims {
+        Some(Value::Object(mut claims)) => claims.remove("P18"),
+        Some(Value::Array(none)) if none.is_empty() => None,
+        _ => return Err(unexpected(NAME, "no claims")),
+    };
+    let Some(pictures) = pictures else {
         return Ok(Vec::new());
     };
     let statements = Vec::<Statement>::deserialize(pictures)
@@ -73,6 +78,7 @@ pub(crate) fn read_file_names(reply: &Reply) -> Result<Vec<String>, Error> {
     let of_rank = |rank: &str| -> Vec<String> {
         let statements = statements.iter().filter(|of| of.rank == rank);
         let names = statements.filter_map(|of| of.mainsnak.text());
+        let names = names.filter(|name| is_file_name(name));
         names.map(str::to_owned).collect()
     };
     let preferred = of_rank("preferred");
@@ -151,7 +157,7 @@ impl ImageInfo {
         };
         let credit = PictureCredit {
             line: credit_line(&said("Artist"), &said("LicenseShortName")),
-            link: Some(self.descriptionurl),
+            link: Some(self.descriptionurl).filter(|url| !url.is_empty()),
         };
         let copy = self.thumburl.zip(self.thumbwidth.zip(self.thumbheight));
         let (address, size) = copy

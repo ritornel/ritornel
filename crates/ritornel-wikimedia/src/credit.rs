@@ -34,7 +34,11 @@ pub(crate) fn plain_text(html: &str) -> String {
         let name = name.unwrap_or_default().to_ascii_lowercase();
         match &mut hidden {
             Some((of, open)) if *of == name => {
-                *open = if is_end { *open - 1 } else { *open + 1 };
+                if is_end {
+                    *open -= 1;
+                } else if !tag.ends_with("/>") {
+                    *open += 1;
+                }
                 if *open == 0 {
                     hidden = None;
                 }
@@ -52,8 +56,12 @@ pub(crate) fn plain_text(html: &str) -> String {
     shown.join(" ")
 }
 
-/// How long the tag is that text starts with. A `>` in quotes does not end it.
+/// How long the tag or the comment is that text starts with. A `>` in quotes does
+/// not end a tag, and nothing but `-->` ends a comment.
 fn tag_len(text: &str) -> usize {
+    if text.starts_with("<!--") {
+        return text.find("-->").map_or(text.len(), |at| at + 3);
+    }
     let mut quote = None;
     for (at, char) in text.char_indices() {
         match (quote, char) {
@@ -67,9 +75,9 @@ fn tag_len(text: &str) -> usize {
 }
 
 /// Whether a tag opens an element that is not shown. Commons writes "Unknown
-/// author" twice, once hidden.
+/// author" twice, once hidden. A comment has no name and opens nothing.
 fn is_hidden(name: &str, tag: &str) -> bool {
-    let has_content = !matches!(name, "br" | "hr" | "img" | "wbr") && !tag.ends_with("/>");
+    let has_content = !matches!(name, "" | "br" | "hr" | "img" | "wbr") && !tag.ends_with("/>");
     let style: String = tag.split_whitespace().collect();
     let is_hidden = style.to_ascii_lowercase().contains("display:none");
     matches!(name, "style" | "script") || has_content && is_hidden
@@ -168,6 +176,11 @@ mod tests {
             ),
             (r#"<img style="display:none" src="x">Wren"#, "Wren"),
             ("<style>.a > .b { color: red }</style>Wren", "Wren"),
+            (r#"<span style="display:none"><span/>x</span>Wren"#, "Wren"),
+            ("Wren<!-- photographer's note --> Calloway", "Wren Calloway"),
+            ("<!-- a > b -->Wren", "Wren"),
+            (r#"<!-- style="display:none" -->Wren"#, "Wren"),
+            ("Wren<!-- photographer", "Wren"),
             ("Wren</span></div>", "Wren"),
             ("Wren <a href=\"x", "Wren"),
             ("", ""),

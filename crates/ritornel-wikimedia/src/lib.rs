@@ -71,9 +71,6 @@ const FILE: &str = "wikimedia:file";
 /// (<https://www.mediawiki.org/wiki/Common_thumbnail_sizes>).
 const COPY_WIDTH: u32 = 1280;
 
-/// The least width of a picture that is offered as a header.
-const LEAST_HEADER_WIDTH: u32 = 1200;
-
 /// The most files of one item that are asked about. Nearly every item has one.
 const MOST_FILES: usize = 5;
 
@@ -162,9 +159,7 @@ impl Wikimedia {
             .join(priority)
             .get(&format!("w/api.php?{query}"), MAX_REPLY_BYTES)
             .await?;
-        let mut names = read_file_names(&reply)?;
-        names.retain(|name| is_file_name(name));
-        Ok(names)
+        read_file_names(&reply)
     }
 }
 
@@ -192,9 +187,11 @@ fn is_file_name(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= MOST_NAME_BYTES && text.chars().all(is_allowed)
 }
 
-/// A file as a portrait, and as a header too where it is wide enough.
+/// A file as a portrait, and as a header too where it is no narrower than the copy
+/// that is asked for, and wide enough for its height: 13 to 10 at least.
 fn offers_of(file: &CommonsFile, key: &PictureKey) -> impl Iterator<Item = PictureOffer> {
-    let is_header = file.width >= LEAST_HEADER_WIDTH && file.width > file.height;
+    let is_wide = u64::from(file.width) * 10 >= u64::from(file.height) * 13;
+    let is_header = file.width >= COPY_WIDTH && is_wide;
     let kinds = [
         Some((PictureKind::ArtistPortrait, "portrait")),
         is_header.then_some((PictureKind::ArtistHeader, "header")),

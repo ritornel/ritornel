@@ -2,7 +2,7 @@
 
 Optional integrations in Ritornel are compiled-in Rust crates behind narrow traits, toggled by Cargo features on `ritornel-server`. The core server owns the library, identity resolution, listening history, audio playback, and the wire contract (`ARCHITECTURE.md`); plugins extend that core without forcing every build to carry every dependency.
 
-This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), the Discogs plugin (`crates/ritornel-discogs`), the iTunes plugin (`crates/ritornel-itunes`), the Rockbox and Zune device families (`crates/ritornel-device-rockbox`, `crates/ritornel-device-zune`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
+This guide covers the plugin crate boundaries (`crates/ritornel-source`, `crates/ritornel-device`), the shipped Last.fm and MusicBrainz plugins (`crates/ritornel-lastfm`, `crates/ritornel-musicbrainz`), the Discogs plugin (`crates/ritornel-discogs`), the iTunes plugin (`crates/ritornel-itunes`), the sources of artists' pictures (`crates/ritornel-fanarttv`, `crates/ritornel-theaudiodb`, `crates/ritornel-wikimedia`), the Rockbox and Zune device families (`crates/ritornel-device-rockbox`, `crates/ritornel-device-zune`), and how Cargo features keep the headless hub minimal. See [`docs/internals/server.md`](server.md) for server lifecycle and [`docs/internals/platforms.md`](platforms.md) for headless Linux builds.
 
 ## Plugin model
 
@@ -14,6 +14,7 @@ ritornel-source ◄── ritornel-lastfm ◄── ritornel-server (feature = "
 ritornel-source ◄── ritornel-musicbrainz ◄── ritornel-server (feature = "musicbrainz")
 ritornel-source ◄── ritornel-discogs ◄── ritornel-server (feature = "discogs")
 ritornel-source ◄── ritornel-itunes ◄── ritornel-server (feature = "itunes")
+ritornel-source ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wikimedia   (not linked by the server yet)
 ```
 
 This boundary is checked in CI by `scripts/check-deps.py`:
@@ -24,7 +25,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-lastfm` depends only on `ritornel-source` among workspace crates and never links `rusqlite`.
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
-- `ritornel-discogs` and `ritornel-itunes` each depend only on `ritornel-source` among workspace crates and never link `rusqlite`, and `ritornel-engine` never depends on either.
+- `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb` and `ritornel-wikimedia` each depend only on `ritornel-source` among workspace crates and never link `rusqlite`, and `ritornel-engine` never depends on any of them. `ritornelctl`, `ritornel-client` and the desktop app link none of the last four, and neither does the server built for iOS.
 - `ritornel-server --no-default-features --features musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
 ## Traits and storage boundary
@@ -35,7 +36,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - **`Catalogue`** (`description() -> &Description`, `disc(disc_id) -> Question`, `ask<'a>(&'a self, question: &'a Question, priority: Priority) -> BoxFuture<'a, Result<Reply, Error>>`) — Its `Description` gives the stable key its replies are stored under, its display name, and the pace and concurrency in force. `ask` asks a catalogue one question and returns its `Reply`: the HTTP status (200, or 404 for a thing it does not know) and the JSON body (verbatim for a single-page reply, or with paged `releases` merged). `Priority` says whether a listener waits for the answer (`Interactive`) or nobody does (`Background`), and the catalogue sends the first kind first. It only fetches: the core keeps the reply and reads it itself (see [`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
 - **`CreditSource`** (`description() -> &Description`, `credit_description() -> &'static CreditDescription`, `takes(&self, release: &ExternalId) -> bool`, `page(&self, release: &ExternalId) -> Option<String>`, `release_credits<'a>(&'a self, release: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>`) — Says who made one release. It stands apart from `Catalogue`, and a plugin implements either or both. See "Credits" below.
 - **`DiscSource`** (`description() -> &Description`, `reader_version() -> u32`, `page(&self, release: &ExternalId) -> Option<String>`, `disc_releases<'a>(&'a self, disc_id: &'a str, priority: Priority) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>`, `close_releases<'a>(&'a self, toc: &'a Toc, priority: Priority) -> BoxFuture<'a, Result<CloseReleases, Error>>`) — Says which releases have a CD, to identify an album by. See "Discs" below.
-- **`PictureSource`** (`description() -> &Description`, `takes(&self, key: &PictureKey) -> bool`, `offers<'a>(&'a self, key: &'a PictureKey, priority: Priority) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>>`, `offers_in(&self, release: &ReleaseCredits) -> Vec<PictureOffer>`, `download<'a>(&'a self, offer: &'a PictureOffer, priority: Priority) -> BoxFuture<'a, Result<Option<Download>, Error>>`) — Says which pictures there are of an album, and downloads one. See "Pictures" below.
+- **`PictureSource`** (`description() -> &Description`, `takes(&self, key: &PictureKey) -> bool`, `offers<'a>(&'a self, key: &'a PictureKey, priority: Priority) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>>`, `offers_in(&self, release: &ReleaseCredits) -> Vec<PictureOffer>`, `download<'a>(&'a self, offer: &'a PictureOffer, priority: Priority) -> BoxFuture<'a, Result<Option<Download>, Error>>`) — Says which pictures there are of an album or an artist, and downloads one. See "Pictures" below.
 - **`Sink`** — The handle the core passes into `HistorySource::sync`. It reads the source's last stored cursor (`cursor`), commits a `Batch` of `ImportRecord` values together with a `Span` and new opaque `cursor` in a single transaction (`commit`), reconciles the current `Love` list (`loves`), reports `Progress`, and exposes cancellation (`stopping`).
 
 Plugins do no database storage of their own. A history source parses its external format and passes both the verbatim raw payload (`ImportRecord::payload_json`) and the parsed facts (`external_key`, `played_at_ms`, `TrackText`, `Identifiers`) into `Sink`. The core stores the facts as the observation's record and the raw payload beside it, compressed, in `library.db` under the plugin's `history_endpoint` and `source`. Because both live in `library.db`, history derivation and identity rebuilds never require the plugin to be present or reachable. A catalogue hands each complete JSON reply over without interpreting its fields, and the core keeps and reads it. A credit source, a disc source and a picture source read their service's replies themselves, because the format is the service's own.
@@ -44,19 +45,32 @@ Errors returned across the trait (`ritornel_source::Error`) carry an `ErrorKind`
 
 ### The shared client
 
-The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz, the Cover Art Archive, Discogs and iTunes use one implementation. Without the feature the crate has no dependencies. `ritornel-history` and `ritornel-engine` never ask for it, but Cargo builds one `ritornel-source` for all of a server, so in a build with `musicbrainz` they link the one that has it.
+The `client` feature of `ritornel-source` holds what the clients of web services do alike, so MusicBrainz, the Cover Art Archive, Discogs, iTunes, Fanart.tv, TheAudioDB and Wikimedia use one implementation. Without the feature the crate has no dependencies. `ritornel-history` and `ritornel-engine` never ask for it, but Cargo builds one `ritornel-source` for all of a server, so in a build with `musicbrainz` they link the one that has it.
 
 - **One limiter for each `Client`.** It keeps to the pace and concurrency in the `Description`, and gives a listener's request its turn before a background one. A `Lookup` of several pages keeps its place in the queue.
 - **A service that refuses is left alone.** A 429 or 503 holds every request back for as long as the reply advises: `Retry-After`, or else MusicBrainz's `X-RateLimit-Reset-In` or `X-RateLimit-Reset`. A header that gives a wait of 0 is passed over, so a `Retry-After` of 0 beside a positive `X-RateLimit-Reset-In` means the latter. Without a positive wait in any of them, the rest grows with each refusal in a row by the `backoff` in the `Description`: 2, 4, 8, 16 and 30 seconds for MusicBrainz and the Cover Art Archive, 15, 30 and 60 for Discogs, and 30, 60 and 120 for iTunes. A refusal with advice counts as one of the row, and an answer ends the row. A reply that is refused for its type, encoding or size is no answer, and leaves the row as it is. A rest is never over 300 seconds (`LONGEST_REST`), never shortens one in force, and is up to half a second longer by chance. A reply that says no requests remain (`X-RateLimit-Remaining`, `X-Discogs-Ratelimit-Remaining`) starts a rest too, as soon as its headers are in and whatever becomes of its body.
 - **A refused request is sent again, in its turn.** It keeps its priority and goes behind those of the same priority that wait already. It is sent 5 times at most to one address. A listener's never starts later than 20 seconds after it was asked for, whether it was refused, waits for its first turn or is behind a slow request, and it gives up sooner once it is clear that it could not. A 500, 502 or 504, or no reply in 30 seconds, is tried twice, after the same rest as a refusal: what a 500, 502 or 504 advises, or else one that grows. Any other failure is final at once. So one refusal of a later page does not lose the pages before it.
 - **An error says what was refused.** One for a 401 or 403 from the service's own address is marked (`Error::is_denied`), as nothing else is worth asking with that credential either. So is a reply that came and cannot be read (`Error::is_unreadable`), as the same reader will not read it later either. It has the status and, where MusicBrainz names the limit that was reached, whose it was, in the client's own words. Nothing from the reply is repeated. A picture that is refused is not marked, as its address may have run out.
-- **Every request goes to one origin,** unless the service is known to use other hosts (`Habits::hosts`, see "Downloading a picture"). A redirect (301, 302, 307 or 308) is followed only to the same scheme, host and port, or to such a host, four times at most, each time by a request that waits its turn like any other. Each address has its attempts to itself, so a lookup that is redirected four times, and refused four times at each of the five addresses, is 25 requests. A listener's 20 seconds are for all of them. MusicBrainz answers so for a release that was merged into another. A redirect to anywhere else is a failure, so none leads past the pace of the service it goes to. A credential goes in the `Authorization` header, is marked sensitive, and appears in no error or `Debug`.
+- **Every request goes to one origin,** unless the service is known to use other hosts (`Habits::hosts`, see "Downloading a picture"). A redirect (301, 302, 307 or 308) is followed only to the same scheme, host and port, or to such a host, four times at most, each time by a request that waits its turn like any other. Each address has its attempts to itself, so a lookup that is redirected four times, and refused four times at each of the five addresses, is 25 requests. A listener's 20 seconds are for all of them. MusicBrainz answers so for a release that was merged into another. A redirect to anywhere else is a failure, so none leads past the pace of the service it goes to. A credential goes in the `Authorization` header, or in one that the service names (`Client::with_credential`), is marked sensitive, and appears in no error or `Debug`. As TheAudioDB takes its key as a part of the address, no error and no `Debug` shows an address either.
 - **A service's habits** (`Habits`) are what it does that others do not: the hosts that hold its pictures, a 403 that means it is busy, a 404 that is a page and not JSON, and JSON that is called `text/javascript`, as Apple's is. MusicBrainz has none of them.
 - **A reply is JSON of a limited size,** with status 200 or 404. It is called `application/json`, or `text/javascript` from a service with that habit. From any other service a script is a failure that may pass, with status 404 too, and never word that there is nothing. It may be sent compressed with gzip (`x-gzip` is the same), and the limit is both on what is sent and on what all of it decompresses to. Where `Content-Length` is over the limit, the reply is refused before any of its body is read. Without that header it is refused as soon as more than the limit has come. Anything else is a failure, a reply in another encoding or in more than one included.
 
 Its `fake` feature adds the loopback service that the plugins' tests ask. A client in a build with it fails every request whose host is not a loopback address, before a name is resolved or anything is sent. The server's `test-hooks` feature turns it on (`scripts/check-deps.py`), and no shipped build has it (`scripts/check-shipped-server.py`).
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource` and three `PictureSource`. The server asks MusicBrainz to identify albums (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job)), and both who made them (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). `ritornel-device` now serves both mounted-volume families and USB MTP families.
+Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource` and six `PictureSource`. The server asks MusicBrainz to identify albums (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job)), and both who made them (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). `ritornel-device` now serves both mounted-volume families and USB MTP families.
+
+### Credentials
+
+`secret::Secret` in `ritornel-source` finds a credential that a listener gives and keeps it out of sight: it has no `Display`, and its `Debug` does not show it. `Secret::find` looks in the environment, then in a file in the data directory, and never on the command line, where other users of the machine could see it. The file must be a regular one, of 1,024 bytes at most. On Unix it is refused if its mode gives anybody but its owner any access. On Windows its access rules are not checked: it is as private as the data directory. The default one, in `%LOCALAPPDATA%`, is private to the user. A custom `--data-dir` keeps whatever access it was given, so a credential belongs there only if that folder is private. A file that cannot be used is an error that names it and never says what is in it.
+
+| Service | Variable | File | Without either |
+|---|---|---|---|
+| Discogs, the listener's token | `RITORNEL_DISCOGS_TOKEN` | `discogs.token` | There is no source to ask |
+| Fanart.tv, the program's key | `RITORNEL_FANARTTV_KEY` | `fanarttv.key` | The key that the build was given, else there is no source to ask |
+| Fanart.tv, the listener's personal key | `RITORNEL_FANARTTV_CLIENT_KEY` | `fanarttv.client-key` | Only the program's key is sent |
+| TheAudioDB | `RITORNEL_THEAUDIODB_KEY` | `theaudiodb.key` | The key that the build was given, else the free one |
+
+A build is given a key by the same variable when it is compiled. What the listener gives always goes before it.
 
 ### Credits
 
@@ -95,9 +109,11 @@ The server stores each reply as it is read (["What is stored" in `docs/internals
 - **Album artists and album title:** those of the release group.
 - **Version notes:** the group's secondary types, such as `Live`, and the release's disambiguation.
 
+`MusicBrainz::subject_links` asks about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
+
 #### Discogs
 
-The server's `discogs` feature builds it in. The pages to ask about are found by MusicBrainz's links, so a server without `musicbrainz` does not ask it. Discogs answers no request without a credential. `Token::find` takes the listener's personal access token from `RITORNEL_DISCOGS_TOKEN`, or from the file `discogs.token` in the data directory. On Unix the file is refused if its mode gives anybody but its owner any access. On Windows its access rules are not checked: it is as private as the data directory. The default one, in `%LOCALAPPDATA%`, is private to the user. A custom `--data-dir` keeps whatever access it was given, so a token belongs there only if that folder is private. The file must be a regular one, of 1,024 bytes at most. A `Discogs` is made from a `Token`, so without one there is no source to ask, and `NoToken` says why.
+The server's `discogs` feature builds it in. The pages to ask about are found by MusicBrainz's links, so a server without `musicbrainz` does not ask it. Discogs answers no request without a credential. `Token::find` takes the listener's personal access token (see "Credentials"). A `Discogs` is made from a `Token`, so without one there is no source to ask, and `NoToken` says why.
 
 Every request goes through one limiter, 1.1 seconds apart, which stays within the 60 a minute that Discogs allows one credential.
 
@@ -111,21 +127,25 @@ Every request goes through one limiter, 1.1 seconds apart, which stays within th
 
 ### Pictures
 
-A `PictureSource` tells which pictures of an album its service has. `cover_sources` (`apps/server/src/covers.rs`) says which sources the settings allow, and a background task asks them (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)).
+A `PictureSource` tells which pictures of an album or an artist its service has. `cover_sources` (`apps/server/src/covers.rs`) says which sources of covers the settings allow, and a background task asks them (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)). The server asks nobody for pictures of artists yet.
 
 A source is asked by a `PictureKey`: an ID, a barcode with the artist and title of its release, or an artist and title alone. `takes` says whether it can be asked by one, and a key that it does not take is refused before anything is sent. What it finds are offers, in the service's own order. None is an answer, and a failure is an `Error`. A source chooses nothing and writes nothing. Each `PictureOffer` has:
 
-- **Its kind,** which is an album's cover so far (`PictureKind`).
+- **Its kind** (`PictureKind`): an album's cover (`AlbumCover`), or a portrait (`ArtistPortrait`) or a wide picture (`ArtistHeader`) of an artist. A portrait of somebody credited is an `ArtistPortrait` too, as a source does not know what its picture is for.
 - **The key it was found by.** An offer found by a release group or by names may be another edition's cover, and this says so.
-- **A reference,** the source's own name for that one picture.
+- **A reference,** the source's own name for that one picture. A picture that takes the place of another has another reference, so the old one's bytes are never taken for it.
 - **An address,** which `download` takes, and the size in pixels where the source states it.
-- **A credit,** a line and the page it links to, where the source asks for one.
+- **A credit,** where the source asks for one: a line, and the page it links to if it has one (`PictureCredit::link`). A cover's credit is stored with or without a link.
 
 | Source | Asked by | Offers | Reference | Size | Credit |
 |---|---|---|---|---|---|
 | Cover Art Archive (`CoverArtArchive` in `ritornel-musicbrainz`) | The MusicBrainz ID of a release, or of a release group | Every front | The archive's number for it | Not stated | None |
 | iTunes (`ITunes` in `ritornel-itunes`) | A barcode, or an artist and title | The cover of each album that agrees | The album's ID and the path of the artwork | Not stated | None |
-| Discogs (`Discogs` in `ritornel-discogs`) | Nothing: `offers_in` reads a release that it told of before | The one that Discogs shows | Its address | Where it is stated | "Data provided by Discogs", linked to the release |
+| Discogs (`Discogs` in `ritornel-discogs`), for a cover | Nothing: `offers_in` reads a release that it told of before | The one that Discogs shows | Its address | Where it is stated | "Data provided by Discogs", linked to the release |
+| Discogs, for an artist | The artist's Discogs ID | Every picture as a portrait, the main one first | Its address | Where it is stated | "Data provided by Discogs", linked to the artist |
+| Fanart.tv (`FanartTv` in `ritornel-fanarttv`) | The artist's MusicBrainz ID | Portraits and headers, the most liked of each first | The kind and Fanart.tv's number for it | Not stated | "Fanart.tv", without a link |
+| TheAudioDB (`TheAudioDb` in `ritornel-theaudiodb`) | The artist's MusicBrainz ID | One portrait and up to four headers | The path of its address | Not stated | "TheAudioDB", without a link |
+| Wikimedia Commons (`Wikimedia` in `ritornel-wikimedia`) | A Wikidata item, or a file's name | Each file as a portrait, and as a header too where it is wide enough | What it is offered as, and the file's title | That of the copy | The author and the licence, linked to the file's page |
 
 #### Cover Art Archive
 
@@ -143,6 +163,25 @@ Requests are 3.2 seconds apart, as Apple takes about 20 a minute. It refuses wit
 #### Discogs
 
 The pictures are those of the release's stored credits (`ReleaseCredits::details`), so no request is made. The offer is the picture that Discogs marks as the main one, or the first where it marks none. Discogs does not say which picture is of the front. The release to read is the one that MusicBrainz links to and that credits found to be the same album (`Choice::linked`, see ["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). An album that is linked to a master alone has no such release.
+
+An artist's pictures are asked for by their Discogs ID, which is the only key that `takes` accepts. The credit links to the artist that the reply names, which is another than was asked for where Discogs merged the two, and to the one asked for where the reply names none.
+
+#### Fanart.tv
+
+Requests are a second apart. The program's key goes in the header `api-key`, and the listener's personal one, which gives them new pictures sooner, in `client-key`. A 404 means that it has nothing of the artist. A reply that says that it failed (`status` or `error`) is a failure whatever its HTTP status, and one that is no JSON object cannot be read.
+
+#### TheAudioDB
+
+Requests are 2.1 seconds apart, a little under the 30 a minute that the free key allows. An artist that it does not know is a 200 with `"artists": null`, and a wrong key is a 404 in JSON, which is read as a refused credential. A 404 that is a page, as from a proxy, is a failure that may pass. The key is a part of the address, so it may have only letters, digits, hyphens and underscores.
+
+#### Wikimedia Commons
+
+`Wikimedia` asks Wikidata for the pictures of an item (`P18`) and Commons about each file, five at most. It has a client for each, both at half a second between requests, and takes no key.
+
+- **Which files:** those of the preferred rank, or else those of the normal one, and never a deprecated one. A value that cannot be a file's name is passed over before the ranks are compared.
+- **Only JPEG and PNG files** are offered, as nothing else decodes. The address is that of a copy 1,280 pixels wide, or of the file itself where it is no wider.
+- **A header** is a file at least 1,280 pixels wide and at least 1.3 times as wide as it is high.
+- **The credit** is read from the HTML that Commons gives (`credit.rs`), without comments, tags and elements that a page would not show.
 
 #### Which cover comes first
 
@@ -172,7 +211,7 @@ What is stored of the answers, and where the pictures are kept, is in [`docs/int
 
 `Lookup::picture` in the shared client is the one way that a picture is downloaded.
 
-- **From the source's own hosts.** The address, and each redirect from it, has to be over HTTPS at one of the hosts in the source's `Habits`, or below it: `coverartarchive.org` and `archive.org`, `mzstatic.com`, and `i.discogs.com`. Anything else is refused before it is asked.
+- **From the source's own hosts.** The address, and each redirect from it, has to be over HTTPS at one of the hosts in the source's `Habits`, or below it: `coverartarchive.org` and `archive.org`, `mzstatic.com`, `i.discogs.com`, `assets.fanart.tv`, `theaudiodb.com`, and `upload.wikimedia.org` and `thumb.wikimedia.org`. Anything else is refused before it is asked.
 - **Without a credential.** No picture request carries one, wherever it goes. Nor does any other request that is redirected to one of these hosts.
 - **At the source's pace.** It takes its turns from the same limiter as the source's other requests, rests when they do, and is sent again as they are. Discogs has one limiter for credits and pictures.
 - **Of 20 MiB at most.** One whose `Content-Length` is larger is refused before any of it is read, and one without that header as soon as more has come.
@@ -243,7 +282,7 @@ Each `DiscRelease` has the release's ID and its album's, by which its other pres
 
 | Crate or feature | Role |
 |---|---|
-| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, `DiscSource`, `PictureSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `Edition`, `DiscRelease`, `CloseReleases`, `Toc`, `Medium`, `ExternalId`, `PictureKey`, `PictureOffer`, `Download`, `Error`). Its `client` feature adds the HTTP client and limiter of the web-service plugins, and `fake` a loopback service for their tests. Zero workspace dependencies. |
+| `crates/ritornel-source` | `HistorySource`, `Sink`, `Catalogue`, `CreditSource`, `EditionSource`, `DiscSource`, `PictureSource`, and data types (`ImportRecord`, `Batch`, `Span`, `Love`, `TrackText`, `Identifiers`, `Progress`, `Synced`, `Description`, `Priority`, `Question`, `Reply`, `CreditDescription`, `ReleaseCredits`, `Edition`, `DiscRelease`, `CloseReleases`, `Toc`, `Medium`, `ExternalId`, `SubjectLinks`, `SubjectKind`, `PictureKey`, `PictureKind`, `PictureOffer`, `PictureCredit`, `Download`, `Secret`, `Error`). Its `client` feature adds the HTTP client and limiter of the web-service plugins, and `fake` a loopback service for their tests. Zero workspace dependencies. |
 | `crates/ritornel-device` | `DeviceDriver`, `DeviceSession`, its capabilities (`MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`), and data types (`Description`, `ObjectKeyKind`, `MetadataMode`, `PlaySource`, `Attachment`, `MtpEndpoint`, `TrackMetadata`, `CarryUsage`, `ObjectUsage`, `Probe`, `Volume`, `Storage`, `Object`, `ObjectKey`, `ObjectPath`, `Signature`, `Expected`, `Authority`, `Put`, `PlayLine`, `RootMarker`, `DeviceError`), and the session every mounted volume shares (`mounted`). No workspace dependency but `ritornel-windows`, on Windows. |
 | `crates/ritornel-device-rockbox` | Rockbox as a device family: `RockboxDriver`, its probe and its `playback.log`. Enabled with `portable-sync` (included in default and headless hub builds), since a mounted volume needs no system library. |
 | `crates/ritornel-device-zune` | Microsoft Zune as an MTPZ device family: `ZuneDriver`, `ZuneSession` (`ObjectDbStorage` and `PlayCounterSource`), bundled MTPZ session handshake, out-of-band `0xBA03` album/cover management, and `UseCount`/`Rating` counter reads on `mtp-rs`. |
@@ -252,12 +291,15 @@ Each `DiscRelease` has the release's ID and its album's, by which its other pres
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue`, a `CreditSource` and a `DiscSource`, on `reqwest` with rustls running asynchronously on the caller's Tokio runtime: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) and a release's credits (`RELEASE_INCLUDES`) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, requests at least 1.1 seconds apart unless the server's settings give another pace. Has the Cover Art Archive too, as a `PictureSource` with a client of its own. Exposes a `fake` feature providing a loopback mock server for tests. |
 | `crates/ritornel-discogs` | Discogs as a `CreditSource`, `EditionSource` and `PictureSource`, over the shared client, with the listener's own token. Exposes a `fake` feature providing a loopback mock server for tests. `discogs` in `ritornel-server`, `ritornel-discogs/fake` in its test harness, for the credits of editions. |
 | `crates/ritornel-itunes` | Apple's search service as a `PictureSource`, over the shared client. Its `fake` feature keeps a test build's requests on loopback. |
+| `crates/ritornel-fanarttv` | Fanart.tv as a `PictureSource` of artists, over the shared client. Its `fake` feature does the same. No server feature adds it yet. |
+| `crates/ritornel-theaudiodb` | TheAudioDB as a `PictureSource` of artists, over the shared client. Its `fake` feature does the same. No server feature adds it yet. |
+| `crates/ritornel-wikimedia` | Wikidata and Wikimedia Commons as one `PictureSource` of artists and credited people, over the shared client. Its `fake` feature does the same. No server feature adds it yet. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `curation.lookup`. The hub is built with it. Without it, `curation.lookup` answers `unsupported` with the reason `not_built`. |
 | `ritornel-server` feature `lastfm` | Default-on feature (`dep:ritornel-lastfm`) that wires Last.fm sign-in, sync jobs, Now Playing, and scrobbling into `apps/server`. Disabling it removes all Last.fm and `scrobl` code from the binary. |
 | `ritornel-server` feature `itunes` | Default-on feature (`dep:ritornel-itunes`) that adds iTunes to the sources of covers. The hub is built with it. |
 | `ritornel-server` feature `mtp` | Default-on feature (`portable-sync`, `ritornel-sync/mtp`) that wires USB MTP discovery (`SystemMtp`), hotplug watching, and `ZuneDriver` into `apps/server`. Disabling it removes all `ritornel-device-zune` and `mtp-rs` code from the binary. |
 
-`Lastfm` inside `ritornel-lastfm`, `MusicBrainz` and `CoverArtArchive` inside `ritornel-musicbrainz`, `Discogs` inside `ritornel-discogs` and `ITunes` inside `ritornel-itunes` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
+`Lastfm` inside `ritornel-lastfm`, `MusicBrainz` and `CoverArtArchive` inside `ritornel-musicbrainz`, `Discogs` inside `ritornel-discogs`, `ITunes` inside `ritornel-itunes`, `FanartTv` inside `ritornel-fanarttv`, `TheAudioDb` inside `ritornel-theaudiodb` and `Wikimedia` inside `ritornel-wikimedia` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
 Alongside `lastfm`, `mtp`, `musicbrainz`, `discogs`, and `itunes`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, `extra-image-formats`, and `upnp` as default features so a headless hub (`--no-default-features --features musicbrainz,discogs,itunes,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, UPnP/mDNS, or Last.fm dependencies (adding `upnp` restores external network renderers without any system library). `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 

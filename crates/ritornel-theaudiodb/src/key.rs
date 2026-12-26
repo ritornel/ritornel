@@ -27,23 +27,21 @@ const FREE: &str = "123";
 pub struct Key(Option<Secret>);
 
 impl Key {
-    /// Finds the key: the one that this build was given, else in the environment,
-    /// else in [`KEY_FILE`] in `data_dir`, else the free one. An error is about a
-    /// file or a key that cannot be used, and never says what the key is.
+    /// Finds the key: in the environment, else in [`KEY_FILE`] in `data_dir`, else
+    /// the one that this build was given, else the free one. So a listener's own
+    /// goes before what is built in. An error is about a file or a key that cannot
+    /// be used, and never says what the key is.
     pub fn find(env: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self, Error> {
-        Self::find_after(BUILT_IN, env, data_dir)
+        Self::find_or(BUILT_IN, env, data_dir)
     }
 
-    pub(crate) fn find_after(
+    pub(crate) fn find_or(
         built_in: &str,
         env: impl Fn(&str) -> Option<String>,
         data_dir: &Path,
     ) -> Result<Self, Error> {
-        let key = match Secret::new(built_in) {
-            Some(key) => Some(key),
-            None => Secret::find(KEY_VARIABLE, KEY_FILE, env, data_dir)?,
-        };
-        Self(key).checked()
+        let given = Secret::find(KEY_VARIABLE, KEY_FILE, env, data_dir)?;
+        Self(given.or_else(|| Secret::new(built_in))).checked()
     }
 
     /// It becomes a part of an address, so it may hold nothing that would lead to
@@ -68,30 +66,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_of_the_build_comes_first_and_the_free_one_last() {
+    fn listeners_key_comes_first_and_the_free_one_last() {
         let dir = tempfile::tempdir().unwrap();
         let env = |name: &str| (name == KEY_VARIABLE).then(|| "env".to_owned());
         let found = |built_in: &str, is_set: bool| {
             let env = |name: &str| env(name).filter(|_| is_set);
-            let key = Key::find_after(built_in, env, dir.path()).unwrap();
+            let key = Key::find_or(built_in, env, dir.path()).unwrap();
             key.expose().to_owned()
         };
         assert_eq!(found("", false), "123");
+        assert_eq!(found("built-in", false), "built-in");
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         file.write_all(b"file\n").unwrap();
         file.persist(dir.path().join(KEY_FILE)).unwrap();
-        assert_eq!(found("", false), "file");
-        assert_eq!(found("", true), "env");
-        assert_eq!(found("built-in", true), "built-in");
+        assert_eq!(found("built-in", false), "file");
+        assert_eq!(found("built-in", true), "env");
     }
 
     #[test]
     fn unusable_file_is_said() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(KEY_FILE)).unwrap();
-        let refused = Key::find_after("", |_| None, dir.path()).unwrap_err();
-        assert!(refused.to_string().contains(KEY_FILE), "{refused}");
+        for built_in in ["", "built-in"] {
+            let refused = Key::find_or(built_in, |_| None, dir.path()).unwrap_err();
+            assert!(refused.to_string().contains(KEY_FILE), "{refused}");
+        }
     }
 
     #[test]
@@ -103,7 +103,7 @@ mod tests {
             "SENT INEL",
             "SENTINEL%2F",
         ] {
-            let refused = Key::find_after(key, |_| None, Path::new("")).unwrap_err();
+            let refused = Key::find_or(key, |_| None, Path::new("")).unwrap_err();
             let shown = format!("{refused} {refused:?}");
             assert!(!shown.contains("SENT"), "{shown}");
         }
@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn debug_does_not_show_it() {
-        let key = Key::find_after("SENTINEL", |_| None, Path::new("")).unwrap();
+        let key = Key::find_or("SENTINEL", |_| None, Path::new("")).unwrap();
         assert!(!format!("{key:?}").contains("SENTINEL"));
     }
 }

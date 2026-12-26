@@ -129,9 +129,11 @@ async fn wide_picture_of_an_item_is_a_portrait_and_a_header() {
 async fn header_has_to_be_wide() {
     let fake = fake();
     for (size, is_header) in [
-        ((1200, 1199), true),
-        ((1199, 600), false),
-        ((1200, 1200), false),
+        ((1280, 640), true),
+        ((1279, 640), false),
+        ((1300, 1000), true),
+        ((1300, 1001), false),
+        ((1200, 1199), false),
         ((2000, 3000), false),
     ] {
         has(&fake, "Moss.png", size, "image/png");
@@ -168,15 +170,17 @@ async fn best_rank_is_read_and_a_deprecated_one_never() {
         has(&fake, name, (600, 800), "image/jpeg");
     }
     let unknown = json!({"rank": "preferred", "mainsnak": {"snaktype": "somevalue"}});
-    let [worst, normal, best] = [
+    let [worst, normal, best, blank] = [
         claim("deprecated", "A.jpg"),
         claim("normal", "B.jpg"),
         claim("preferred", "C.jpg"),
+        claim("preferred", " "),
     ];
     for (given, expected) in [
         (vec![&worst, &normal, &best], vec!["portrait/File:C.jpg"]),
         (vec![&worst, &normal], vec!["portrait/File:B.jpg"]),
         (vec![&unknown, &normal], vec!["portrait/File:B.jpg"]),
+        (vec![&blank, &normal], vec!["portrait/File:B.jpg"]),
         (vec![&worst], vec![]),
     ] {
         let given: Vec<_> = given.into_iter().cloned().collect();
@@ -275,6 +279,20 @@ async fn file_that_says_nothing_of_itself_is_credited_to_commons() {
 }
 
 #[tokio::test]
+async fn file_without_a_page_is_credited_without_a_link() {
+    let fake = fake();
+    let mut info = info("Moss.jpg", (600, 800), "image/jpeg");
+    info["descriptionurl"] = json!("");
+    let page = page("Moss.jpg", &info);
+    fake.reply("File%3AMoss.jpg".to_owned(), 200, &JSON, page);
+    let offers = wikimedia(&fake)
+        .offers(&file("Moss.jpg"), Interactive)
+        .await;
+    let credit = offers.unwrap().remove(0).credit.unwrap();
+    assert_eq!(credit.link, None);
+}
+
+#[tokio::test]
 async fn service_that_could_not_answer_may_later() {
     let fake = fake();
     let wikimedia = wikimedia(&fake);
@@ -303,6 +321,8 @@ async fn reply_that_is_not_as_expected_is_a_failure() {
     for body in [
         "SENTINEL",
         "{}",
+        r#"{"claims":false}"#,
+        r#"{"claims":["SENTINEL"]}"#,
         r#"{"claims":{"P18":["SENTINEL"]}}"#,
         r#"{"query":{"pages":[{"title":"SENTINEL","imageinfo":[{}]}]}}"#,
     ] {

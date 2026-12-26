@@ -90,7 +90,7 @@ impl Offered<'_> {
             key: self.by.source.clone(),
             edition_unsure: self.by.kind.is_edition_unsure(),
             credit: credit.0,
-            credit_url: credit.1,
+            credit_url: credit.1.flatten(),
         }
     }
 
