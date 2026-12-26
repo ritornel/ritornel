@@ -1,5 +1,5 @@
 //! Which cover is shown for an album that has no art of its own, and what is to
-//! be asked or downloaded next to find it. The order is in a [`CoverPolicy`].
+//! be asked or downloaded next to find it. The order is in a [`ArtworkPolicy`].
 //! See "Which cover comes first" in docs/internals/plugins.md.
 
 mod policy;
@@ -8,7 +8,7 @@ mod tests;
 
 use serde::Deserialize;
 
-pub use self::policy::{CoverPolicy, Rule};
+pub use self::policy::{ArtworkPolicy, Rule};
 
 /// What a source is asked by for the covers of an album.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -143,7 +143,7 @@ pub enum NextStep {
 /// The cover that is shown is the first in the order of those that are stored.
 /// The methods here take an album's keys in any order, and pass over one that no
 /// rule that is on asks for.
-impl CoverPolicy {
+impl ArtworkPolicy {
     /// Every offered picture in order: those of releases that are all cassettes
     /// last, then by the rule that found each, then as its source has them.
     pub fn in_order(&self, keys: &[Asked]) -> Vec<At> {
@@ -173,7 +173,7 @@ impl CoverPolicy {
     ///
     /// The key of a linked release is never to be [`Unasked`](Answer::Unasked):
     /// nobody can be asked by it. Its answer starts as what `ritornel-engine`'s
-    /// `CoverKey::first_answer` says.
+    /// `ArtworkKey::first_answer` says.
     pub fn next_step(&self, keys: &[Asked], now_ms: i64) -> NextStep {
         for (key, asked) in self.ordered(keys) {
             match &asked.answer {

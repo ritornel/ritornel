@@ -38,7 +38,7 @@ impl Rig {
     }
 
     /// Chooses for an album whose covers were seen like this.
-    fn choose_cover(&self, seen: &Value, choice: Value) -> Result<Value, RpcError> {
+    fn choose_artwork(&self, seen: &Value, choice: Value) -> Result<Value, RpcError> {
         let params = json!({"commandId": self.command(), "target": seen["target"],
             "seen": seen["seen"], "choice": choice});
         let chosen = self.answer("artwork.choose", params)?;
@@ -48,7 +48,7 @@ impl Rig {
 
     /// The same as the covers of the album number 1 are now.
     fn chooses(&self, choice: Value) -> Value {
-        self.choose_cover(&self.chooser(1), choice).unwrap()
+        self.choose_artwork(&self.chooser(1), choice).unwrap()
     }
 
     /// Picks the cover of the album number 1 that this service has, as nth.
@@ -136,7 +136,7 @@ async fn each_act_is_undone() {
     assert_eq!(rig.in_force(), ("picked".into(), vec![false, true, false]));
     // It was another state that this one was shown.
     let none = json!({"type": "none"});
-    assert!(is_stale(rig.choose_cover(&before, none.clone())));
+    assert!(is_stale(rig.choose_artwork(&before, none.clone())));
     rig.undoes(&second).unwrap();
     assert!(shows(RED).await);
     assert_eq!(rig.in_force().0, "automatic");
@@ -170,7 +170,7 @@ async fn each_act_is_undone() {
 async fn what_is_chosen_already_is_refused() {
     let mut rig = choosing().await;
     let refused = |choice: Value| {
-        let answer = rig.choose_cover(&rig.chooser(1), choice).unwrap_err();
+        let answer = rig.choose_artwork(&rig.chooser(1), choice).unwrap_err();
         assert_eq!(answer.known_kind(), ErrorCode::Conflict);
     };
     refused(json!({"type": "automatic"}));
@@ -180,7 +180,7 @@ async fn what_is_chosen_already_is_refused() {
     let tile = rig.chooser(1)["tiles"][2]["tileId"].clone();
     refused(json!({"type": "tile", "tileId": tile}));
     let unknown = json!({"type": "tile", "tileId": "0"});
-    let unknown = rig.choose_cover(&rig.chooser(1), unknown).unwrap_err();
+    let unknown = rig.choose_artwork(&rig.chooser(1), unknown).unwrap_err();
     assert_eq!(unknown.known_kind(), ErrorCode::Invalid);
     rig.stop().await;
 }
@@ -474,7 +474,7 @@ async fn choice_is_stale_once_the_picked_picture_is_gone() {
     std::fs::remove_file(picture.join(&rig.rows(shown)[0])).unwrap();
     rig.reopen(OFF, "").await;
     assert_ne!(open["tiles"], rig.chooser(1)["tiles"]);
-    assert!(is_stale(rig.choose_cover(&open, json!({"type": "none"}))));
+    assert!(is_stale(rig.choose_artwork(&open, json!({"type": "none"}))));
 }
 
 /// The archive offers it for the release and for the album, and neither is downloaded.

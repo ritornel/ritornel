@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use ritornel_contract::hex;
 
 use crate::artwork::{
-    AlbumCoverInput, Answer, Asked, AskedBy, At, CoverChoices, CoverKey, CoverOffer, CoverPolicy,
-    OfferId, PickedCover, Picture, StoredPicture,
+    AlbumCoverInput, Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked,
+    AskedBy, At, OfferId, PickedPicture, Picture, StoredPicture,
 };
 
 /// The ID of the tile that is the files' own art.
@@ -25,7 +25,7 @@ pub struct Tile {
     /// The picture, unless it is still to be downloaded.
     pub picture: Option<StoredPicture>,
     /// What picking it keeps, or `None` for the files' own art.
-    pub pick: Option<PickedCover>,
+    pub pick: Option<PickedPicture>,
     /// Who has it, each source once.
     pub sources: Vec<TileSource>,
     /// Whether it was found by a release that is all cassettes.
@@ -63,9 +63,9 @@ pub struct Tiles {
 
 /// An offer, with its key.
 struct Offered<'a> {
-    key: &'a CoverKey,
+    key: &'a ArtworkKey,
     by: AskedBy,
-    offer: &'a CoverOffer,
+    offer: &'a ArtworkOffer,
     picture: Option<&'a StoredPicture>,
 }
 
@@ -94,9 +94,9 @@ impl Offered<'_> {
         }
     }
 
-    fn pick(&self) -> PickedCover {
+    fn pick(&self) -> PickedPicture {
         let source = self.source();
-        PickedCover {
+        PickedPicture {
             source: source.key,
             asset: self.offer.reference.clone(),
             address: self.offer.address.clone(),
@@ -117,12 +117,12 @@ impl Offered<'_> {
 /// anything that the album is no more is left out, as are offers without a picture.
 pub fn tiles(
     album: &AlbumCoverInput<'_>,
-    policy: &CoverPolicy,
-    choices: &CoverChoices,
+    policy: &ArtworkPolicy,
+    choices: &ArtworkChoices,
     pixels: &HashMap<[u8; 32], [u8; 32]>,
 ) -> Tiles {
     let release = choices.record.of.release;
-    let keys: Vec<CoverKey> = policy.rules().filter_map(|of| album.key_of(of)).collect();
+    let keys: Vec<ArtworkKey> = policy.rules().filter_map(|of| album.key_of(of)).collect();
     let stored = |by: &AskedBy| {
         let mut answers = choices.record.answers.iter();
         answers.find(|answer| answer.by == *by)
@@ -256,7 +256,7 @@ mod tests {
     use super::*;
     use crate::Id;
     use crate::artwork::{
-        ChosenCover, CoverRecord, CoverSubject, KeyKind, MatchedAlbum, StoredAnswer,
+        ArtworkRecord, ChosenPicture, KeyKind, MatchedAlbum, StoredAnswer, SubjectState,
     };
 
     /// What names an offer: who has it, by which key, and its own name for it.
@@ -333,7 +333,7 @@ mod tests {
         let mut answers: Vec<StoredAnswer> = Vec::new();
         let (mut pictures, mut pixels) = (HashMap::new(), HashMap::new());
         for ((kind, reference), stored) in offers {
-            let offer = CoverOffer {
+            let offer = ArtworkOffer {
                 reference: (*reference).to_owned(),
                 address: format!("https://pictures.invalid/{reference}"),
                 size: None,
@@ -353,7 +353,7 @@ mod tests {
                 }),
             }
         }
-        let picked = picked.map(|(kind, reference)| PickedCover {
+        let picked = picked.map(|(kind, reference)| PickedPicture {
             source: by(kind).source,
             asset: reference.to_owned(),
             address: format!("https://pictures.invalid/{reference}"),
@@ -365,9 +365,9 @@ mod tests {
             found_by: None,
             edition_unsure: false,
         });
-        let choices = CoverChoices {
-            record: CoverRecord {
-                of: CoverSubject {
+        let choices = ArtworkChoices {
+            record: ArtworkRecord {
+                of: SubjectState {
                     release: Id::from_bytes([1; 16]),
                     artist: album.artist.to_owned(),
                     title: album.title.to_owned(),
@@ -380,7 +380,7 @@ mod tests {
             },
             pictures,
             own: None,
-            chosen: picked.map(|picked| ChosenCover {
+            chosen: picked.map(|picked| ChosenPicture {
                 id: Id::from_bytes([2; 16]),
                 picked: Some(picked),
                 shown: shown.map(picture),
@@ -388,7 +388,13 @@ mod tests {
             library_revision: 1,
             seen: String::new(),
         };
-        tiles(&album, &CoverPolicy::shipped().unwrap(), &choices, &pixels).tiles
+        tiles(
+            &album,
+            &ArtworkPolicy::shipped().unwrap(),
+            &choices,
+            &pixels,
+        )
+        .tiles
     }
 
     fn sources(tile: &Tile) -> Vec<(&str, bool)> {

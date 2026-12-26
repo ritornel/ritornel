@@ -144,7 +144,7 @@ pub(crate) enum DecisionKind {
     MatchChoice,
     /// This release is not that album.
     MatchRefusal,
-    /// This cover is shown for these files, or none is. See `cover_decisions.rs`.
+    /// This cover is shown for these files, or none is. See `artwork_decisions.rs`.
     CoverChoice,
     Withdraw,
 }

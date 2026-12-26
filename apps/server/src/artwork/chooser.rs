@@ -4,10 +4,10 @@
 
 use ritornel_contract::{AlbumRef, ArtworkKeyState};
 use ritornel_engine::artwork::{
-    CoverChoices, CoverKey, CoverPolicy, KeyKind, MissingPick, Picture, Rule, StoredAnswer,
+    ArtworkChoices, ArtworkKey, ArtworkPolicy, KeyKind, MissingPick, Picture, Rule, StoredAnswer,
     cover_keys,
 };
-use ritornel_engine::cover_tiles::{Tiles, tiles};
+use ritornel_engine::artwork_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::{Error, LibraryStore, ServerStore};
 use tokio::time::Instant;
@@ -19,7 +19,7 @@ use crate::dispatch::{Core, lock};
 #[derive(Debug)]
 pub(crate) struct Chooser {
     /// What is stored of it, and the choice in force.
-    pub(crate) choices: CoverChoices,
+    pub(crate) choices: ArtworkChoices,
     pub(crate) tiles: Tiles,
     /// Each source, what it is asked by, and how far it is.
     pub(crate) keys: Vec<(String, KeyKind, ArtworkKeyState)>,
@@ -35,7 +35,7 @@ pub(crate) fn chooser(
     library: &LibraryStore,
     album: AlbumRef,
 ) -> Result<Option<Chooser>, CoverError> {
-    let Some(choices) = library.cover_choices(album)? else {
+    let Some(choices) = library.artwork_choices(album)? else {
         return Ok(None);
     };
     let Some(album) = one(core, library, choices.record.clone())? else {
@@ -43,7 +43,7 @@ pub(crate) fn chooser(
     };
     let policy = match &core.services.cover_policy {
         Some(policy) => policy.clone(),
-        None => CoverPolicy::shipped()
+        None => ArtworkPolicy::shipped()
             .map_err(|_| Error::Corrupt("the shipped policy of covers cannot be read"))?,
     };
     let downloaded = choices.pictures.values().map(|picture| picture.hash);
@@ -72,7 +72,7 @@ pub(crate) fn chooser(
 fn keys(
     core: &Core,
     album: &Album,
-    policy: &CoverPolicy,
+    policy: &ArtworkPolicy,
 ) -> Vec<(String, KeyKind, ArtworkKeyState)> {
     let input = album.input();
     let services = core.services.covers.as_ref();
@@ -80,7 +80,7 @@ fn keys(
     let open = cover_keys(&input, policy, sources);
     let state = |rule: Rule<'_>| {
         let is_of =
-            |key: &&CoverKey| (key.key.source.as_str(), key.key.kind) == (rule.source, rule.kind);
+            |key: &&ArtworkKey| (key.key.source.as_str(), key.key.kind) == (rule.source, rule.kind);
         let asked = open.iter().find(is_of);
         if let Some(key) = asked {
             return Some(state_of(core, album, key, policy, true));
@@ -101,8 +101,8 @@ fn keys(
 fn state_of(
     core: &Core,
     album: &Album,
-    key: &CoverKey,
-    policy: &CoverPolicy,
+    key: &ArtworkKey,
+    policy: &ArtworkPolicy,
     is_taken: bool,
 ) -> ArtworkKeyState {
     use ArtworkKeyState as State;

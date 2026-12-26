@@ -185,7 +185,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Which cover comes first
 
-`CoverPolicy` (`ritornel-domain`, `artwork/policy.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `CoverPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
+`ArtworkPolicy` (`ritornel-domain`, `artwork/policy.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
 
 | Rule | Asked by | Needs a match | May be another edition's |
 |---|---|---|---|
@@ -195,7 +195,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 | `itunes.names` | The album's artist and title in the library | No | Yes |
 | `discogs.linked_release` | Nothing: its pictures came with its credits | Yes | No |
 
-`cover_keys` (`ritornel-engine`, `artwork.rs`) gives the keys that an album has for the sources that the settings allow. A key that lacks something, such as a title, or that its source does not take is left out. `CoverPolicy::next_step` goes down them and says what to do next: ask, download, wait, or nothing more.
+`cover_keys` (`ritornel-engine`, `artwork.rs`) gives the keys that an album has for the sources that the settings allow. A key that lacks something, such as a title, or that its source does not take is left out. `ArtworkPolicy::next_step` goes down them and says what to do next: ask, download, wait, or nothing more.
 
 - **The first cover that can be had ends the search.** A key that comes before it and was not asked yet, as when an album is matched later, is still tried, and its cover takes the other's place.
 - **A failure is waited for.** A source or a download that fails for now stops the search there. So an archive that is down never sends an album's name to Apple.

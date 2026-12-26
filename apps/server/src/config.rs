@@ -1654,13 +1654,13 @@ mod tests {
 
     #[test]
     fn cover_policy_is_read_from_the_file() {
-        use ritornel_engine::artwork::CoverPolicy;
+        use ritornel_engine::artwork::ArtworkPolicy;
 
         let read = |file: &str| {
             let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
             resolved.map(|settings| settings.artwork.policy().unwrap())
         };
-        let shipped = CoverPolicy::shipped().unwrap();
+        let shipped = ArtworkPolicy::shipped().unwrap();
         for file in ["", "[artwork]", "[artwork.policy]"] {
             assert_eq!(read(file).unwrap(), shipped);
         }

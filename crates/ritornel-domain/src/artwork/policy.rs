@@ -14,12 +14,12 @@ const SHIPPED: &str = include_str!("policy.toml");
 const DAY_MS: i64 = 86_400_000;
 
 /// Where covers are looked for, in order. `policy.toml` beside this file says
-/// what each setting is for. There is none that [`CoverPolicy::effective`] did
+/// what each setting is for. There is none that [`ArtworkPolicy::effective`] did
 /// not check.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverPolicy(Settings);
+pub struct ArtworkPolicy(Settings);
 
-/// One rule of a [`CoverPolicy`].
+/// One rule of a [`ArtworkPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule<'a> {
     /// The key of the source.
@@ -51,7 +51,7 @@ impl RuleSettings {
     }
 }
 
-impl CoverPolicy {
+impl ArtworkPolicy {
     /// The policy as shipped.
     pub fn shipped() -> Result<Self, PolicyError> {
         Self::effective(&Table::new())
@@ -175,11 +175,11 @@ mod tests {
         "discogs.linked_release",
     ];
 
-    fn effective(overrides: &str) -> Result<CoverPolicy, PolicyError> {
-        CoverPolicy::effective(&overrides.parse().unwrap())
+    fn effective(overrides: &str) -> Result<ArtworkPolicy, PolicyError> {
+        ArtworkPolicy::effective(&overrides.parse().unwrap())
     }
 
-    fn names(policy: &CoverPolicy) -> Vec<String> {
+    fn names(policy: &ArtworkPolicy) -> Vec<String> {
         let rules = policy.rules();
         rules
             .map(|rule| format!("{}.{}", rule.source, rule.kind.name()))
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn shipped_policy_goes_from_the_release_to_its_link() {
-        let shipped = CoverPolicy::shipped().unwrap();
+        let shipped = ArtworkPolicy::shipped().unwrap();
         assert_eq!(names(&shipped), ORDER);
         assert_eq!(shipped.0.not_there_days, 30);
     }
@@ -203,7 +203,7 @@ mod tests {
         }
         assert_eq!(
             effective("itunes.names.on = true"),
-            Ok(CoverPolicy::shipped().unwrap())
+            Ok(ArtworkPolicy::shipped().unwrap())
         );
     }
 
@@ -275,7 +275,7 @@ mod tests {
         ] {
             assert!(SHIPPED.contains(from));
             let changed = SHIPPED.replacen(from, to, 1);
-            let error = CoverPolicy::read(&changed, &Table::new()).unwrap_err();
+            let error = ArtworkPolicy::read(&changed, &Table::new()).unwrap_err();
             assert!(error.to_string().contains(why), "{to}: {error}");
         }
     }

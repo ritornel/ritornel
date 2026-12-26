@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ritornel_engine::artwork::CoverPolicy;
+use ritornel_engine::artwork::ArtworkPolicy;
 use ritornel_source::{Error, PictureSource};
 
 use crate::{ConfigError, Lookups};
@@ -36,8 +36,8 @@ impl ArtworkRun {
     }
 
     /// The policy in force.
-    pub(crate) fn policy(&self) -> Result<CoverPolicy, ConfigError> {
-        CoverPolicy::effective(&self.policy)
+    pub(crate) fn policy(&self) -> Result<ArtworkPolicy, ConfigError> {
+        ArtworkPolicy::effective(&self.policy)
             .map_err(|error| ConfigError::Policy("artwork.policy", error))
     }
 

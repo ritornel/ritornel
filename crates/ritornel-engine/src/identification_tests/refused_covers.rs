@@ -6,7 +6,7 @@ use ritornel_store::InvalidationSet;
 
 use super::by_hand::{attached_match, seen};
 use super::*;
-use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, OfferId};
+use crate::artwork::{ArtworkAnswer, ArtworkOffer, AskedBy, OfferId};
 use crate::artwork_tests::{answer, by, covers, id, offer, png, show, store as fetch, subject};
 use crate::{WriteRequest, Written};
 
@@ -150,11 +150,11 @@ async fn cover_of_an_undone_match_does_not_come_back() {
             ..by(KeyKind::Barcode)
         };
         rig.library
-            .store_cover_answer(CoverAnswer {
+            .store_artwork_answer(ArtworkAnswer {
                 of: subject(&rig.library, release),
                 by: now.clone(),
                 cassette_only: false,
-                offers: vec![CoverOffer {
+                offers: vec![ArtworkOffer {
                     reference: "a".to_owned(),
                     address: "https://pictures.invalid/a".to_owned(),
                     size: None,
@@ -187,11 +187,11 @@ async fn undone_match_does_not_keep_a_cover() {
             value: format!("the key of {credit}"),
             ..by(kind)
         };
-        let answer = CoverAnswer {
+        let answer = ArtworkAnswer {
             of: subject(&rig.library, release),
             by: key.clone(),
             cassette_only: false,
-            offers: vec![CoverOffer {
+            offers: vec![ArtworkOffer {
                 reference: "a".to_owned(),
                 address: "https://pictures.invalid/a".to_owned(),
                 size: None,
@@ -201,7 +201,7 @@ async fn undone_match_does_not_keep_a_cover() {
                 )),
             }],
         };
-        rig.library.store_cover_answer(answer.clone()).unwrap();
+        rig.library.store_artwork_answer(answer.clone()).unwrap();
         let of = OfferId {
             release,
             by: key,
@@ -226,13 +226,13 @@ async fn undone_match_does_not_keep_a_cover() {
 }
 
 /// The source has nothing any more by the key of this answer.
-fn answer_none(rig: &Rig, release: Id, before: CoverAnswer) {
-    let empty = CoverAnswer {
+fn answer_none(rig: &Rig, release: Id, before: ArtworkAnswer) {
+    let empty = ArtworkAnswer {
         of: subject(&rig.library, release),
         offers: Vec::new(),
         ..before
     };
-    assert!(rig.library.store_cover_answer(empty).unwrap());
+    assert!(rig.library.store_artwork_answer(empty).unwrap());
 }
 
 /// Nothing found or refused says anything of a cover that the listener picked.

@@ -166,7 +166,7 @@ enum Cover {
 fn cover(data_dir: &Path, cover: Cover) {
     use ritornel_contract::AlbumRef;
     use ritornel_engine::artwork::{
-        AskedBy, CoverAnswer, CoverChoice, CoverOffer, KeyKind, OfferId, PickedCover,
+        ArtworkAnswer, ArtworkOffer, AskedBy, KeyKind, NewChoice, OfferId, PickedPicture,
     };
     use ritornel_engine::covers::{Covers, FetchedPicture};
 
@@ -181,24 +181,24 @@ fn cover(data_dir: &Path, cover: Cover) {
         kind: KeyKind::Names,
         value: "names".to_owned(),
     };
-    let offer = CoverOffer {
+    let offer = ArtworkOffer {
         reference: "front".to_owned(),
         address: "https://pictures.invalid/front".to_owned(),
         size: None,
         credit: None,
     };
-    let answer = CoverAnswer {
-        of: library.cover_record(release).unwrap().unwrap().of,
+    let answer = ArtworkAnswer {
+        of: library.artwork_record(release).unwrap().unwrap().of,
         by: by.clone(),
         cassette_only: false,
         offers: vec![offer],
     };
-    library.store_cover_answer(answer).unwrap();
+    library.store_artwork_answer(answer).unwrap();
     let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
     let pick = |hash: Option<String>| {
         let of = AlbumRef::Release { id: release.into() };
-        let seen = library.cover_choices(of).unwrap().unwrap().seen;
-        let picked = PickedCover {
+        let seen = library.artwork_choices(of).unwrap().unwrap().seen;
+        let picked = PickedPicture {
             source: "invented".to_owned(),
             asset: "front".to_owned(),
             address: "https://pictures.invalid/front".to_owned(),
@@ -215,8 +215,8 @@ fn cover(data_dir: &Path, cover: Cover) {
             command: None,
             client: None,
         };
-        let (seen, choice) = ((release, seen), CoverChoice::Picture(picked));
-        let chosen = library.choose_cover(request, seen, choice, None, |_, _| String::new());
+        let (seen, choice) = ((release, seen), NewChoice::Picture(picked));
+        let chosen = library.choose_artwork(request, seen, choice, None, |_, _| String::new());
         chosen.unwrap();
     };
     if cover == Cover::PickedFromFolder {
@@ -228,12 +228,12 @@ fn cover(data_dir: &Path, cover: Cover) {
         reference: "front".to_owned(),
     };
     let covers = Covers::new(&data_dir.join("cache")).unwrap();
-    let album = library.cover_record(release).unwrap().unwrap().of;
+    let album = library.artwork_record(release).unwrap().unwrap().of;
     let of = front.clone();
     let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture);
     assert!(stored.unwrap().is_some());
     if cover != Cover::PickedFromFolder {
-        let shown = covers.show_fetched_cover(&library, &server, front);
+        let shown = covers.show_fetched_picture(&library, &server, front);
         assert!(shown.unwrap());
     }
     if cover == Cover::Picked {

@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{
-    AskedBy, ContentHash, CoverRecord, OfferId, PICKED, StoredAnswer, offer_row, prune, record,
+    ArtworkRecord, AskedBy, ContentHash, OfferId, PICKED, StoredAnswer, offer_row, prune, record,
     show, subject_now,
 };
 use crate::covers::{HAS_A_FILE, NewImage, image_id, image_row};
@@ -28,7 +28,7 @@ use crate::{Catalog, Error, Id, WriteRequest, Written};
 /// once no source offers it any more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PickedCover {
+pub struct PickedPicture {
     /// The key of the source that has it.
     pub source: String,
     /// The source's own name for this one picture.
@@ -62,7 +62,7 @@ pub struct PickedCover {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "choice", rename_all = "camelCase")]
 enum Shows {
-    Picture(PickedCover),
+    Picture(PickedPicture),
     None,
 }
 
@@ -176,7 +176,7 @@ fn held(connection: &Connection) -> Result<BTreeMap<Id, i64>, Error> {
 fn hold(
     write: &Write<'_>,
     release: i64,
-    (choice, picked): (Id, &PickedCover),
+    (choice, picked): (Id, &PickedPicture),
     image: i64,
 ) -> Result<(), Error> {
     let connection = write.connection();
@@ -222,7 +222,7 @@ fn hold(
 /// offer of it, which is held from now on, or else the same one in a file.
 fn picture_of(
     write: &Write<'_>,
-    (choice, picked): (Id, &PickedCover),
+    (choice, picked): (Id, &PickedPicture),
 ) -> Result<Option<i64>, Error> {
     let connection = write.connection();
     let offered = connection
@@ -351,7 +351,7 @@ pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
 fn keep(
     write: &Write<'_>,
     release: i64,
-    (choice, picked): (Id, &PickedCover),
+    (choice, picked): (Id, &PickedPicture),
     picture: &NewImage,
 ) -> Result<i64, Error> {
     let image = image_row(write, picture)?;
@@ -400,27 +400,27 @@ impl StoredPicture {
 
 /// A choice in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChosenCover {
+pub struct ChosenPicture {
     /// The ID of the decision.
     pub id: Id,
     /// The cover that was picked, or none is to show.
-    pub picked: Option<PickedCover>,
+    pub picked: Option<PickedPicture>,
     /// The picture, while the cache has it.
     pub shown: Option<StoredPicture>,
 }
 
 /// All that a listener's choice of a cover rests on, for one release.
 #[derive(Debug, Clone)]
-pub struct CoverChoices {
+pub struct ArtworkChoices {
     /// The release, and what sources said about it.
-    pub record: CoverRecord,
+    pub record: ArtworkRecord,
     /// The downloaded pictures among the offers, by what found each and the source's
     /// name for it.
     pub pictures: HashMap<(AskedBy, String), StoredPicture>,
     /// The art that its files have of their own.
     pub own: Option<StoredPicture>,
     /// The choice in force.
-    pub chosen: Option<ChosenCover>,
+    pub chosen: Option<ChosenPicture>,
     /// The library revision that it was read at.
     pub library_revision: u64,
     /// Stands for all of it. A choice that is made by an older one is refused.
@@ -428,7 +428,7 @@ pub struct CoverChoices {
 }
 
 /// The same for the release of this row, read in one transaction.
-fn choices(connection: &Connection, release: i64) -> Result<CoverChoices, Error> {
+fn choices(connection: &Connection, release: i64) -> Result<ArtworkChoices, Error> {
     let record = record(connection, release, subject_now(connection, release)?)?;
     let mut pictures = HashMap::new();
     let mut stored = connection.prepare_cached(
@@ -501,10 +501,10 @@ fn choices(connection: &Connection, release: i64) -> Result<CoverChoices, Error>
     ))?;
     let seen = blake3::hash(&rests_on).to_hex().to_string();
     let (library_revision, _) = list_catalog_revisions(connection)?;
-    Ok(CoverChoices {
+    Ok(ArtworkChoices {
         pictures,
         own,
-        chosen: chosen.map(|choice| ChosenCover {
+        chosen: chosen.map(|choice| ChosenPicture {
             id: choice.id,
             picked: match choice.record.shows {
                 Shows::Picture(picked) => Some(picked),
@@ -520,9 +520,9 @@ fn choices(connection: &Connection, release: i64) -> Result<CoverChoices, Error>
 
 /// What a listener has a release show.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoverChoice {
+pub enum NewChoice {
     /// This picture, before the files' own art.
-    Picture(PickedCover),
+    Picture(PickedPicture),
     /// None, not even the files' own.
     Nothing,
     /// The files' own art, or else what is found: what shows without a choice.
@@ -537,7 +537,7 @@ pub struct MissingPick {
     /// The ID of the choice.
     pub decision: Id,
     /// The cover.
-    pub picked: PickedCover,
+    pub picked: PickedPicture,
 }
 
 /// The row of the release, if all that a choice rests on is what the listener was
@@ -567,7 +567,7 @@ fn project(write: &Write<'_>, automatic: &[OfferId]) -> Result<(), Error> {
 impl Catalog {
     /// All that a choice of an album's cover rests on: of this release, or of the
     /// one that its group is set to show. `None` when the library has no such album.
-    pub fn cover_choices(&self, album: AlbumRef) -> Result<Option<CoverChoices>, Error> {
+    pub fn artwork_choices(&self, album: AlbumRef) -> Result<Option<ArtworkChoices>, Error> {
         self.read_snapshot(|connection| {
             let found = group_and_release(connection, album)?;
             found
@@ -584,11 +584,11 @@ impl Catalog {
     /// Keeps what a listener has the release show, in place of every choice that
     /// shares a file with it, and gives the ID of that decision. `automatic` is the
     /// cover to show where the files have none and no choice is left.
-    pub fn choose_cover(
+    pub fn choose_artwork(
         &self,
         request: WriteRequest,
         (release, seen): (Id, String),
-        choice: CoverChoice,
+        choice: NewChoice,
         automatic: Option<OfferId>,
         finish: impl FnOnce(i64, Id) -> String + Send + 'static,
     ) -> Result<Written, Error> {
@@ -597,9 +597,9 @@ impl Catalog {
             let release = as_seen(connection, (release, &seen))?;
             let chosen = in_force(connection, release)?;
             let shows = match choice {
-                CoverChoice::Picture(picked) => Shows::Picture(picked),
-                CoverChoice::Nothing => Shows::None,
-                CoverChoice::Automatic => {
+                NewChoice::Picture(picked) => Shows::Picture(picked),
+                NewChoice::Nothing => Shows::None,
+                NewChoice::Automatic => {
                     let chosen = chosen.ok_or(Error::AlreadyChosen)?;
                     let id = withdraw(write, request, chosen.row)?;
                     project(write, automatic.as_slice())?;
@@ -633,7 +633,7 @@ impl Catalog {
 
     /// The releases that have files a decision about covers was made for, which may
     /// be a withdrawal.
-    pub fn releases_of_cover_choice(&self, decision: Id) -> Result<Vec<Id>, Error> {
+    pub fn subjects_of_choice(&self, decision: Id) -> Result<Vec<Id>, Error> {
         self.read_snapshot(|connection| {
             let (_, about) = decided(connection, decision)?;
             let releases = releases_of(connection, &about.record.items)?.into_iter();
@@ -643,13 +643,13 @@ impl Catalog {
         })
     }
 
-    /// Takes back what [`choose_cover`](Self::choose_cover) did: the choices that it
+    /// Takes back what [`choose_artwork`](Self::choose_artwork) did: the choices that it
     /// withdrew are written again, as the ledger takes nothing back. It is refused as
     /// stale once another choice was made for any file of these. `automatic` has the
-    /// cover to show for each of its [releases](Self::releases_of_cover_choice) where
+    /// cover to show for each of its [releases](Self::subjects_of_choice) where
     /// the files have none and no choice is left, with the `seen` that it goes by. One
     /// that is another by now is left for whoever looks for covers.
-    pub fn undo_cover_choice(
+    pub fn undo_artwork_choice(
         &self,
         request: WriteRequest,
         decision: Id,
@@ -713,7 +713,7 @@ impl Catalog {
     /// Has what shows follow the choices, where it does not, once `found` is kept: the
     /// pictures that the cache has for [some of them](Self::unheld_picks). Nothing is
     /// written where all is as it should be.
-    pub(crate) fn project_cover_choices(&self, found: HashMap<Id, NewImage>) -> Result<(), Error> {
+    pub(crate) fn project_held_picks(&self, found: HashMap<Id, NewImage>) -> Result<(), Error> {
         let projected = self.write_artwork(move |write| {
             let connection = write.connection();
             let before = connection.total_changes();
@@ -859,7 +859,7 @@ mod tests {
     /// Rows with these very words are in the ledgers of listeners for good.
     #[test]
     fn record_is_kept_as_this_json() {
-        let bare = PickedCover {
+        let bare = PickedPicture {
             source: "tin".to_owned(),
             asset: "7".to_owned(),
             address: "https://tin.example/7".to_owned(),
@@ -871,7 +871,7 @@ mod tests {
             found_by: None,
             edition_unsure: false,
         };
-        let whole = PickedCover {
+        let whole = PickedPicture {
             credit: Some("Data by Tin".to_owned()),
             link: Some("https://tin.example/about/7".to_owned()),
             hash: Some("0a".repeat(32)),

@@ -13,8 +13,8 @@ use rusqlite::OptionalExtension;
 use tracing::warn;
 
 use super::{CoverError, Covers, NewImage, color_of, decode, pack_color};
-use crate::artwork_store::{ContentHash, CoverSubject, OfferId};
-use crate::cover_decisions::MissingPick;
+use crate::artwork_decisions::MissingPick;
+use crate::artwork_store::{ContentHash, OfferId, SubjectState};
 use crate::{Catalog, Error, ServerStore};
 
 /// How many bytes of pictures that no release shows are kept, unless
@@ -136,7 +136,7 @@ impl Covers {
         &self,
         library: &Catalog,
         servers: &ServerStore,
-        album: &CoverSubject,
+        album: &SubjectState,
         offer: OfferId,
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, CoverError> {
@@ -198,7 +198,7 @@ impl Covers {
             })?;
             found.insert(choice, facts);
         }
-        Ok(library.project_cover_choices(found)?)
+        Ok(library.project_held_picks(found)?)
     }
 
     /// Keeps a picture, which the library is told of by `name`.
@@ -250,7 +250,7 @@ impl Covers {
     /// Has the picture of a stored offer show for its release, where that has none
     /// of its own. Says whether it does. When the cache has lost it, or a part of
     /// it, it does not, and the offer waits for a download again.
-    pub fn show_fetched_cover(
+    pub fn show_fetched_picture(
         &self,
         library: &Catalog,
         servers: &ServerStore,

@@ -10,7 +10,7 @@ use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
-use crate::cover_decisions::project_choices;
+use crate::artwork_decisions::project_choices;
 use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
 use crate::credit_store::{MatchIds, matches};
 use crate::curation_store::release_row;
@@ -36,22 +36,22 @@ pub struct AskedBy {
 
 /// What a source said when it was asked for a release's covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverAnswer {
+pub struct ArtworkAnswer {
     /// The release of the library, as it was when the source was asked. Where the
     /// key [comes from its match](KeyKind::depends_on_match), the answer goes when
     /// that match is refused.
-    pub of: CoverSubject,
+    pub of: SubjectState,
     /// What the source was asked by.
     pub by: AskedBy,
     /// Whether the key names a release that is all cassettes.
     pub cassette_only: bool,
     /// The covers that it has, in its own order. None is an answer.
-    pub offers: Vec<CoverOffer>,
+    pub offers: Vec<ArtworkOffer>,
 }
 
 /// A cover that a source has.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverOffer {
+pub struct ArtworkOffer {
     /// The source's own name for this one picture.
     pub reference: String,
     /// Where it is downloaded from.
@@ -76,7 +76,7 @@ pub struct OfferId {
 
 /// A release of the library, as far as its covers are looked for by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverSubject {
+pub struct SubjectState {
     /// The release.
     pub release: Id,
     /// Its artist, as the library shows it. May be empty.
@@ -98,14 +98,14 @@ pub struct StoredAnswer {
     pub asked_at_ms: i64,
     /// The covers that it has, in its own order, and how far the download of each
     /// is.
-    pub offers: Vec<(CoverOffer, Picture)>,
+    pub offers: Vec<(ArtworkOffer, Picture)>,
 }
 
 /// A release, and all that is stored of its covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverRecord {
+pub struct ArtworkRecord {
     /// The release.
-    pub of: CoverSubject,
+    pub of: SubjectState,
     /// What sources said about it.
     pub answers: Vec<StoredAnswer>,
     /// The downloaded cover that shows: its source, and the source's name for it.
@@ -139,7 +139,7 @@ fn subject(
     connection: &Connection,
     release: i64,
     matched: MatchIds,
-) -> Result<CoverSubject, Error> {
+) -> Result<SubjectState, Error> {
     let subject = connection
         .prepare_cached(
             "SELECT r.public_uuid, coalesce(c.display_text, '') AS artist,
@@ -149,7 +149,7 @@ fn subject(
              WHERE r.id = ?1",
         )?
         .query_row([release], |row| {
-            Ok(CoverSubject {
+            Ok(SubjectState {
                 release: Id::from_bytes(row.get("public_uuid")?),
                 artist: row.get("artist")?,
                 title: row.get("title")?,
@@ -161,7 +161,7 @@ fn subject(
 }
 
 /// The same, whatever its match is now.
-pub(crate) fn subject_now(connection: &Connection, release: i64) -> Result<CoverSubject, Error> {
+pub(crate) fn subject_now(connection: &Connection, release: i64) -> Result<SubjectState, Error> {
     let matched = match_in_force(connection, release)?.map(MatchIds::from);
     subject(connection, release, matched.unwrap_or_default())
 }
@@ -169,7 +169,7 @@ pub(crate) fn subject_now(connection: &Connection, release: i64) -> Result<Cover
 /// Whether the release still is all that it was when a source was asked for its
 /// covers, or a picture was asked for: its files have got no art since, and it has the
 /// same names and match. What a listener chose meanwhile changes none of that.
-fn is_still(connection: &Connection, album: &CoverSubject) -> Result<bool, Error> {
+fn is_still(connection: &Connection, album: &SubjectState) -> Result<bool, Error> {
     match release_row(connection, album.release) {
         Ok(row) => Ok(subject_now(connection, row)? == *album),
         Err(Error::NotFound(_)) => Ok(false),
@@ -181,8 +181,8 @@ fn is_still(connection: &Connection, album: &CoverSubject) -> Result<bool, Error
 pub(crate) fn record(
     connection: &Connection,
     row: i64,
-    of: CoverSubject,
-) -> Result<CoverRecord, Error> {
+    of: SubjectState,
+) -> Result<ArtworkRecord, Error> {
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
@@ -217,7 +217,7 @@ pub(crate) fn record(
         let size: (Option<u32>, Option<u32>) = (row.get("width")?, row.get("height")?);
         let line: Option<String> = row.get("credit_line")?;
         let url = row.get("credit_url")?;
-        let offer = CoverOffer {
+        let offer = ArtworkOffer {
             reference,
             address: row.get("address")?,
             size: size.0.zip(size.1),
@@ -241,7 +241,7 @@ pub(crate) fn record(
         })
         .optional()?;
     let (is_chosen, shown) = display.unwrap_or_default();
-    Ok(CoverRecord {
+    Ok(ArtworkRecord {
         of,
         answers,
         shown,
@@ -253,7 +253,7 @@ pub(crate) fn record(
 /// else says of it what those that do say. An offer that was found by a match
 /// counts only while that match is in force, and what a listener picked is left as
 /// it is. Nothing takes the place of a cover here:
-/// [`CoverPolicy`](ritornel_domain::artwork::CoverPolicy) picks the next cover,
+/// [`ArtworkPolicy`](ritornel_domain::artwork::ArtworkPolicy) picks the next cover,
 /// and [`Covers`](crate::covers::Covers) knows whether its bytes are held.
 pub(crate) fn settle(write: &Write<'_>, release: i64) -> Result<(), Error> {
     let connection = write.connection();
@@ -383,7 +383,7 @@ pub(crate) fn offer_row(
 /// when the picture was asked for.
 fn waiting_row(
     connection: &Connection,
-    album: &CoverSubject,
+    album: &SubjectState,
     of: &OfferId,
 ) -> Result<Option<i64>, Error> {
     if !is_still(connection, album)? {
@@ -421,7 +421,7 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
 
 /// Writes an answer in place of the one that this key had. An offer that is in
 /// both keeps its picture.
-fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
+fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> {
     let (connection, rev, now) = (write.connection(), write.rev(), write.now_ms());
     let release = release_row(connection, answer.of.release)?;
     let subject = public_id(connection, release)?.to_string();
@@ -534,7 +534,7 @@ impl Catalog {
     /// most played first, and of those played alike the one that came into the
     /// library last. Those that have art of their own, or that a listener said what
     /// shows for, are left out.
-    pub fn covers_wanted(&self) -> Result<Vec<CoverRecord>, Error> {
+    pub fn artwork_wanted(&self) -> Result<Vec<ArtworkRecord>, Error> {
         self.read_snapshot(|connection| {
             let mut matches = matches(connection)?;
             let wanted: Vec<i64> = rows(
@@ -559,7 +559,7 @@ impl Catalog {
 
     /// One release, with what is stored of its covers. `None` when there is no such
     /// release.
-    pub fn cover_record(&self, release: Id) -> Result<Option<CoverRecord>, Error> {
+    pub fn artwork_record(&self, release: Id) -> Result<Option<ArtworkRecord>, Error> {
         self.read_snapshot(|connection| {
             let row = match release_row(connection, release) {
                 Ok(row) => row,
@@ -574,7 +574,7 @@ impl Catalog {
     /// Stores what a source said about a release's covers, in place of what it
     /// said by the same key before. Says whether it does: not when the release is
     /// anything else by now than when the source was asked.
-    pub fn store_cover_answer(&self, answer: CoverAnswer) -> Result<bool, Error> {
+    pub fn store_artwork_answer(&self, answer: ArtworkAnswer) -> Result<bool, Error> {
         if answer.by.kind.depends_on_match() && answer.of.matched.to().is_none() {
             return Err(Error::Invalid(
                 "a cover's key comes from a match, and there is none",
@@ -593,7 +593,7 @@ impl Catalog {
     /// Marks an offer that waits for its picture as one that can never be used, with
     /// every other of the same picture, unless the `album` is anything else by now
     /// than when the picture was asked for.
-    pub fn drop_cover_offer(&self, album: CoverSubject, of: OfferId) -> Result<(), Error> {
+    pub fn drop_offer(&self, album: SubjectState, of: OfferId) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
             let Some(offer) = waiting_row(connection, &album, &of)? else {
@@ -613,7 +613,7 @@ impl Catalog {
 
     /// Has the downloaded cover of a release show no longer, if it still is this
     /// one of this source, and no listener picked it.
-    pub fn hide_cover(
+    pub fn hide_artwork(
         &self,
         release: Id,
         (source, reference): (String, String),
@@ -643,7 +643,7 @@ impl Catalog {
     /// files got one.
     pub(crate) fn store_offered_picture(
         &self,
-        album: CoverSubject,
+        album: SubjectState,
         of: OfferId,
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, Error> {

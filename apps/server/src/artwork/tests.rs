@@ -154,7 +154,7 @@ impl Fakes {
     fn services_without_token(&self) -> CoreServices {
         let (musicbrainz, discogs) = (MusicBrainzServer::default(), DiscogsRun::default());
         CoreServices {
-            covers: CoverServices::new(ON, &self.artwork(""), None).unwrap(),
+            covers: ArtworkServices::new(ON, &self.artwork(""), None).unwrap(),
             lookups: LookupRun::new(ON, &musicbrainz, &discogs, &Origins::default()),
             ..self.services(ON, "")
         }
@@ -176,7 +176,7 @@ impl Fakes {
             catalogue: Some(catalogue),
             online: (lookups.enabled && lookups.musicbrainz).then_some(online),
             credits: lookups.enabled.then_some(credits),
-            covers: CoverServices::new(lookups, &run, Some(pictures)).unwrap(),
+            covers: ArtworkServices::new(lookups, &run, Some(pictures)).unwrap(),
             cover_policy: Some(run.policy().unwrap()),
             lookups: LookupRun::new(
                 lookups,

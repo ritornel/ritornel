@@ -4,14 +4,14 @@
 
 use std::sync::Arc;
 
-pub use ritornel_catalog::artwork_store::{
-    AskedBy, CoverAnswer, CoverOffer, CoverRecord, CoverSubject, OfferId, StoredAnswer,
+pub use ritornel_catalog::artwork_decisions::{
+    ArtworkChoices, ChosenPicture, MissingPick, NewChoice, PickedPicture, StoredPicture,
 };
-pub use ritornel_catalog::cover_decisions::{
-    ChosenCover, CoverChoice, CoverChoices, MissingPick, PickedCover, StoredPicture,
+pub use ritornel_catalog::artwork_store::{
+    ArtworkAnswer, ArtworkOffer, ArtworkRecord, AskedBy, OfferId, StoredAnswer, SubjectState,
 };
 pub use ritornel_domain::artwork::{
-    Answer, Asked, At, CoverPolicy, Key, KeyKind, NextStep, Picture, Rule,
+    Answer, ArtworkPolicy, Asked, At, Key, KeyKind, NextStep, Picture, Rule,
 };
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{
@@ -69,7 +69,7 @@ impl LinkedRelease {
 
 /// One way to look for an album's covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverKey {
+pub struct ArtworkKey {
     /// It, as the policy sees it.
     pub key: Key,
     /// What the source is asked by, or found its pictures by.
@@ -79,7 +79,7 @@ pub struct CoverKey {
     pub told: Option<Vec<PictureOffer>>,
 }
 
-impl CoverKey {
+impl ArtworkKey {
     /// The key of a rule. `names` is what is stored of the release that it names.
     fn new(
         rule: Rule<'_>,
@@ -108,7 +108,7 @@ impl CoverKey {
     }
 
     /// One of its pictures again, by what is stored of it, to download.
-    pub fn picture(&self, offer: &CoverOffer) -> PictureOffer {
+    pub fn picture(&self, offer: &ArtworkOffer) -> PictureOffer {
         let credit = offer.credit.clone();
         PictureOffer {
             kind: PictureKind::AlbumCover,
@@ -142,8 +142,8 @@ fn stored_value(by: &PictureKey) -> String {
 
 /// What a source has, to store: each picture once, and none that has no name or
 /// no address.
-pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
-    let mut stored: Vec<CoverOffer> = Vec::new();
+pub fn stored_offers(offers: &[PictureOffer]) -> Vec<ArtworkOffer> {
+    let mut stored: Vec<ArtworkOffer> = Vec::new();
     for offer in offers {
         let is_usable = !offer.reference.is_empty() && !offer.address.is_empty();
         if !is_usable || stored.iter().any(|of| of.reference == offer.reference) {
@@ -153,7 +153,7 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
             .size
             .filter(|(width, height)| *width > 0 && *height > 0);
         let credit = offer.credit.clone().filter(|of| !of.line.is_empty());
-        stored.push(CoverOffer {
+        stored.push(ArtworkOffer {
             reference: offer.reference.clone(),
             address: offer.address.clone(),
             size,
@@ -167,9 +167,9 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
 /// that its source would refuse is not among them.
 pub fn cover_keys(
     album: &AlbumCoverInput<'_>,
-    policy: &CoverPolicy,
+    policy: &ArtworkPolicy,
     sources: &[Arc<dyn PictureSource>],
-) -> Vec<CoverKey> {
+) -> Vec<ArtworkKey> {
     let keys = policy.rules().filter_map(|rule| {
         let mut sources = sources.iter();
         let source = sources.find(|of| of.description().key == rule.source)?;
@@ -183,10 +183,10 @@ pub fn cover_keys(
 /// listener's credential. What it said before still counts.
 pub fn kept_keys(
     album: &AlbumCoverInput<'_>,
-    policy: &CoverPolicy,
-    asked: &[CoverKey],
+    policy: &ArtworkPolicy,
+    asked: &[ArtworkKey],
     answers: &[StoredAnswer],
-) -> Vec<CoverKey> {
+) -> Vec<ArtworkKey> {
     let is_asked = |rule: &Rule<'_>| {
         let mut asked = asked.iter().map(|of| &of.key);
         asked.any(|of| of.source == rule.source && of.kind == rule.kind)
@@ -211,9 +211,9 @@ impl AlbumCoverInput<'_> {
     }
 
     /// The key of a rule, whether its source may be asked or not.
-    pub fn key_of(&self, rule: Rule<'_>) -> Option<CoverKey> {
+    pub fn key_of(&self, rule: Rule<'_>) -> Option<ArtworkKey> {
         let (by, names) = self.by(rule.kind, rule.source)?;
-        Some(CoverKey::new(rule, by, names, None))
+        Some(ArtworkKey::new(rule, by, names, None))
     }
 
     /// What a source is asked by, and the release that this names, where it names
@@ -258,7 +258,7 @@ impl AlbumCoverInput<'_> {
         })
     }
 
-    fn key(&self, kind: KeyKind, source: &dyn PictureSource) -> Option<CoverKey> {
+    fn key(&self, kind: KeyKind, source: &dyn PictureSource) -> Option<ArtworkKey> {
         let name = source.description().key;
         let (by, names) = self.by(kind, name)?;
         // Its pictures came with its credits.
@@ -266,7 +266,7 @@ impl AlbumCoverInput<'_> {
         let told = told.map(|release| source.offers_in(release));
         let is_usable = told.is_some() || source.takes(&by);
         let rule = Rule { source: name, kind };
-        is_usable.then(|| CoverKey::new(rule, by, names, told))
+        is_usable.then(|| ArtworkKey::new(rule, by, names, told))
     }
 }
 
@@ -443,7 +443,7 @@ mod tests {
         formats: &[Option<String>],
         linked: &[LinkedRelease],
         change: impl FnOnce(&mut AlbumCoverInput<'_>),
-    ) -> Vec<CoverKey> {
+    ) -> Vec<ArtworkKey> {
         let (edition, album) = (
             id("musicbrainz:release", "1"),
             id("musicbrainz:release-group", "2"),
@@ -460,14 +460,14 @@ mod tests {
             }),
         };
         change(&mut input);
-        cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources())
+        cover_keys(&input, &ArtworkPolicy::shipped().unwrap(), &sources())
     }
 
-    fn names(keys: &[CoverKey]) -> Vec<&'static str> {
+    fn names(keys: &[ArtworkKey]) -> Vec<&'static str> {
         keys.iter().map(|of| of.key.kind.name()).collect()
     }
 
-    fn cassettes(keys: &[CoverKey]) -> Vec<&'static str> {
+    fn cassettes(keys: &[ArtworkKey]) -> Vec<&'static str> {
         let cassettes = keys.iter().filter(|of| of.key.cassette_only);
         cassettes.map(|of| of.key.kind.name()).collect()
     }
@@ -556,7 +556,7 @@ mod tests {
                 }),
                 ..AlbumCoverInput::default()
             };
-            let keys = cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources());
+            let keys = cover_keys(&input, &ArtworkPolicy::shipped().unwrap(), &sources());
             assert_eq!(names(&keys), ["release_group", "barcode"]);
             let by = ExternalId::new("musicbrainz:release-group", value);
             assert_eq!(keys[0].by, PictureKey::Id(by));
@@ -575,7 +575,7 @@ mod tests {
                 }),
                 ..AlbumCoverInput::default()
             };
-            let keys = cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources());
+            let keys = cover_keys(&input, &ArtworkPolicy::shipped().unwrap(), &sources());
             names(&keys) == ["barcode"]
         };
         assert!(has_one(|_| ()));
@@ -600,7 +600,7 @@ mod tests {
             artist: "Moss Arcade",
             title: "Tin Weather",
         };
-        let policy = CoverPolicy::shipped().unwrap();
+        let policy = ArtworkPolicy::shipped().unwrap();
         let of = |sources: &[_]| names(&cover_keys(&input, &policy, sources));
         assert_eq!(of(&sources()), ["names", "linked_release"]);
         // One that the settings turn off is not given.
@@ -626,7 +626,7 @@ mod tests {
         let linked = [linked(&cd(), 1).unwrap()];
         let asked: Vec<_> = keys_of(&cd(), &linked, |_| ())
             .iter()
-            .map(CoverKey::asked_by)
+            .map(ArtworkKey::asked_by)
             .collect();
         let held = |change: fn(&mut AlbumCoverInput<'_>)| {
             let mut held = Vec::new();
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn linked_release_is_never_asked_about() {
-        let policy = CoverPolicy::shipped().unwrap();
+        let policy = ArtworkPolicy::shipped().unwrap();
         for (pictures, answer, step) in [
             (0, Answer::NotThere { at_ms: NOW }, NextStep::Done(None)),
             (

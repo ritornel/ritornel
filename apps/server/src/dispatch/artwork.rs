@@ -9,8 +9,8 @@ use ritornel_contract::{
     ArtworkUndoParams, ErrorCode, ErrorReason, Event, Id, LibraryChange, LibraryEvent, Receipt,
     RpcError,
 };
-use ritornel_engine::artwork::{CoverChoice, OfferId};
-use ritornel_engine::cover_tiles::{Tile, TileSource};
+use ritornel_engine::artwork::{NewChoice, OfferId};
+use ritornel_engine::artwork_tiles::{Tile, TileSource};
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::{LibraryStore, WriteRequest, Written};
 use tracing::warn;
@@ -126,7 +126,7 @@ impl Core {
         let _ = command_write::<ArtworkLook>(params.command_id, params, session)?;
         let ArtworkTarget::AlbumCover { release_id } = params.target;
         self.library(stores, |library| {
-            let record = library.cover_record(release_id.into()).map_err(refused)?;
+            let record = library.artwork_record(release_id.into()).map_err(refused)?;
             let of = record.ok_or_else(|| not_found("album"))?.of.release;
             Ok(ArtworkLookResult {
                 receipt: Receipt::done(params.command_id, None),
@@ -163,17 +163,17 @@ impl Core {
                 return Err(cover_refused(ritornel_engine::Error::PlanStale));
             }
             let choice = match &params.choice {
-                ArtworkChoice::None {} => CoverChoice::Nothing,
-                ArtworkChoice::Automatic {} => CoverChoice::Automatic,
+                ArtworkChoice::None {} => NewChoice::Nothing,
+                ArtworkChoice::Automatic {} => NewChoice::Automatic,
                 ArtworkChoice::Tile { tile_id } => {
                     let mut tiles = shown.tiles.tiles.iter();
                     let tile = tiles.find(|tile| tile.id == *tile_id).ok_or_else(|| {
                         RpcError::new(ErrorCode::Invalid, "the album has no such tile")
                     })?;
                     match &tile.pick {
-                        Some(pick) => CoverChoice::Picture(pick.clone()),
+                        Some(pick) => NewChoice::Picture(pick.clone()),
                         // The files' own art shows once nothing is chosen.
-                        None => CoverChoice::Automatic,
+                        None => NewChoice::Automatic,
                     }
                 }
             };
@@ -183,7 +183,7 @@ impl Core {
             let covers = self.covers();
             let written = covers.while_held(library, stores.server(), &pictures, || {
                 let seen = (release_id.into(), shown.choices.seen);
-                library.choose_cover(request, seen, choice, shown.tiles.automatic, finish)
+                library.choose_artwork(request, seen, choice, shown.tiles.automatic, finish)
             });
             let written = written.map_err(unreadable)?;
             written.ok_or_else(|| cover_refused(ritornel_engine::Error::PlanStale))
@@ -213,7 +213,7 @@ impl Core {
             let undone = loop {
                 let (automatic, pictures) = self.automatic_after(stores, library, decision)?;
                 let undone = covers.while_held(library, stores.server(), &pictures, || {
-                    library.undo_cover_choice(request, decision, automatic, finish)
+                    library.undo_artwork_choice(request, decision, automatic, finish)
                 });
                 // The cache had lost one, which the library does not name any more.
                 if let Some(undone) = undone.map_err(unreadable)? {
@@ -237,7 +237,7 @@ impl Core {
         library: &LibraryStore,
         decision: Id,
     ) -> Result<(Vec<Automatic>, Vec<[u8; 32]>), RpcError> {
-        let releases = library.releases_of_cover_choice(decision);
+        let releases = library.subjects_of_choice(decision);
         let (mut automatic, mut pictures) = (Vec::new(), Vec::new());
         for release in releases.map_err(cover_refused)? {
             let album = AlbumRef::Release { id: release.into() };

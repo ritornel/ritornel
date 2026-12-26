@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ritornel_engine::artwork::{
-    Asked, AskedBy, CoverKey, CoverOffer, CoverPolicy, MissingPick, NextStep, Picture, cover_keys,
-    stored_offers,
+    ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, MissingPick, NextStep, Picture,
+    cover_keys, stored_offers,
 };
 use ritornel_engine::{Error, Id, LibraryStore};
 use ritornel_source::Priority;
@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::warn;
 
-use super::{Album, Asking, CoverServices, Step, one};
+use super::{Album, ArtworkServices, Asking, Step, one};
 use crate::dispatch::{Core, lock, stopped};
 
 /// The key of a source.
@@ -44,7 +44,7 @@ impl Tried {
         }
     }
 
-    fn offer(offer: &CoverOffer) -> Self {
+    fn offer(offer: &ArtworkOffer) -> Self {
         Self::Picture {
             reference: offer.reference.clone(),
             address: offer.address.clone(),
@@ -153,8 +153,8 @@ impl Drop for Ends<'_> {
 /// What is left to do by one key, but for what was `tried`.
 pub(super) fn left(
     album: &Album,
-    key: &CoverKey,
-    policy: &CoverPolicy,
+    key: &ArtworkKey,
+    policy: &ArtworkPolicy,
     tried: &HashSet<Tried>,
     now_ms: i64,
 ) -> Option<Step> {
@@ -194,7 +194,7 @@ enum Ahead {
 fn ahead(
     core: &Core,
     library: &LibraryStore,
-    services: &CoverServices,
+    services: &ArtworkServices,
     (release, source): (Id, &str),
     tried: &HashSet<Tried>,
 ) -> Result<Option<Ahead>, Error> {
@@ -203,7 +203,7 @@ fn ahead(
     if let Some(pick) = pick.filter(|pick| !tried.contains(&Tried::pick(pick))) {
         return Ok(Some(Ahead::Pick(Box::new(pick))));
     }
-    let record = library.cover_record(release)?;
+    let record = library.artwork_record(release)?;
     let album = record.map(|record| one(core, library, record));
     let Some(album) = album.transpose()?.flatten() else {
         return Ok(None);

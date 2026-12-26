@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-use crate::artwork::CoverServices;
+use crate::artwork::ArtworkServices;
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
 #[cfg(feature = "transcode")]
@@ -397,7 +397,7 @@ impl Server {
             .map(|online| online.credits(discogs, lookups));
         #[cfg(not(feature = "musicbrainz"))]
         let credits = None;
-        let covers = CoverServices::new(lookups, &run.artwork, of_pictures)?;
+        let covers = ArtworkServices::new(lookups, &run.artwork, of_pictures)?;
         let lookups = LookupRun::new(lookups, &run.musicbrainz, &run.discogs, &run.origins);
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
