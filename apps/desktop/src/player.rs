@@ -2048,18 +2048,23 @@ mod tests {
             shown(&rig, cx) == Some(vec![1])
         });
 
-        next_is(&answers, 3);
-        let titles = ritornel_contract::LibraryEvent {
-            library_revision: 5,
-            catalog_revision: 5,
-            changed: vec![ritornel_contract::LibraryChange::Metadata],
-        };
-        rig.link.update(cx, |_, cx| {
-            cx.emit(LinkEvent::Server(ritornel_contract::Event::Library(titles)))
-        });
-        until(cx, "read what is next again", |cx| {
-            shown(&rig, cx) == Some(vec![3])
-        });
+        use ritornel_contract::LibraryChange::{Artwork, Metadata};
+        for (next, change) in [(3, Metadata), (4, Artwork)] {
+            next_is(&answers, next);
+            let changed = ritornel_contract::LibraryEvent {
+                library_revision: 5,
+                catalog_revision: 5,
+                changed: vec![change],
+            };
+            rig.link.update(cx, |_, cx| {
+                cx.emit(LinkEvent::Server(ritornel_contract::Event::Library(
+                    changed,
+                )))
+            });
+            until(cx, "read what is next again", |cx| {
+                shown(&rig, cx) == Some(vec![next])
+            });
+        }
     }
 
     #[gpui::test]

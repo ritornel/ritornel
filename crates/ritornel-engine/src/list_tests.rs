@@ -2609,52 +2609,46 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     assert_eq!(pine_names, ["Pine", "Pinegrove", "The Pines"]);
 }
 
-/// A replica has no `artwork_display`. Its artists, albums and songs, which are read
-/// as those of the lists are, have the covers of the library's own files.
+/// Its artists, albums and songs have the covers that the hub shows, also the
+/// downloaded ones.
 #[test]
-fn catalog_replica_shows_own_art_alone() {
+fn catalog_replica_shows_the_covers_of_the_hub() {
     let library = crate::invent::testing::library_drawing(4);
-    let title = "SELECT display_title FROM release WHERE display_image_id IS NOT NULL ORDER BY id";
-    let of_song = "SELECT t.display_title FROM track t JOIN release r ON r.id = t.release_id
-                   WHERE r.display_image_id IS NOT NULL ORDER BY t.id";
-    let of_artist = "SELECT ac.display_text FROM release r
-                     JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
-                     WHERE r.display_image_id IS NOT NULL ORDER BY r.id";
     let first = |sql: &str| -> String {
         let name = library
             .store
             .read(|db| Ok(db.query_row(sql, [], |row| row.get(0))?));
         name.unwrap()
     };
-    let names = [title, of_song, of_artist].map(first);
-    let own = names.each_ref().map(|name| {
-        let mut found = library.store.search(name, 10).unwrap();
-        found.albums.iter_mut().for_each(|of| of.quality = None);
-        found
-            .tracks
-            .iter_mut()
-            .for_each(|of| of.track.copies.clear());
-        found
-    });
-    assert!(own[0].albums[0].image_id.is_some());
-    assert!(own[1].tracks[0].image_id.is_some());
-    assert!(own[2].artists[0].image_id.is_some());
-    // What a listener picked is not the replica's to know.
+    let names = [
+        "SELECT display_title FROM release ORDER BY id",
+        "SELECT display_title FROM track ORDER BY id",
+        "SELECT ac.display_text FROM release r
+         JOIN artist_credit ac ON ac.id = r.display_artist_credit_id ORDER BY r.id",
+    ];
+    let names = names.map(first);
+    // A picture of no file shows for all of them.
     crate::invent::testing::tamper(
         &library.store,
-        "INSERT INTO artwork_display
-           (subject_kind, subject_key, entity_id, override_own, edition_unsure, shown_at_ms, rev)
-         SELECT 'album_cover', id, id, 1, 0, 1, 1 FROM release",
+        "INSERT INTO image (public_uuid, content_hash, mime_type, size_bytes, rev)
+         VALUES (zeroblob(16), zeroblob(32), 'image/png', 1, 1);
+         DELETE FROM artist_image;
+         INSERT INTO artwork_display
+           (subject_kind, subject_key, entity_id, override_own, image_id, source, reference,
+            edition_unsure, shown_at_ms, rev)
+         SELECT 'album_cover', r.id, r.id, 1, p.id, 'tin', 'front', 0, 1, 1
+         FROM release r JOIN image p ON p.content_hash = zeroblob(32)",
     );
     let path = library.scratch.path().join("covers-catalog.db");
     library.store.export_catalog_replica(&path).unwrap();
     let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let replica = rusqlite::Connection::open_with_flags(&path, read_only).unwrap();
-    for (name, own) in names.iter().zip(own) {
-        let mut found = ritornel_catalog::Catalog::search_connection(&replica, name, 10).unwrap();
-        found.library_revision = own.library_revision;
-        assert_eq!(found, own, "{name}");
-    }
+    let downloaded = Some(Id::from_bytes([0; 16]).into());
+    let found = names
+        .map(|name| ritornel_catalog::Catalog::search_connection(&replica, &name, 10).unwrap());
+    assert_eq!(found[0].albums[0].image_id, downloaded);
+    assert_eq!(found[1].tracks[0].image_id, downloaded);
+    assert_eq!(found[2].artists[0].image_id, downloaded);
 }
 
 #[test]

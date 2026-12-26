@@ -4,13 +4,18 @@
 
 use std::sync::Arc;
 
-pub use ritornel_catalog::artwork_store::{AskedBy, CoverAnswer, CoverOffer, OfferId};
-pub use ritornel_domain::artwork::KeyKind;
-use ritornel_domain::artwork::{Answer, CoverPolicy, Key, Picture};
+pub use ritornel_catalog::artwork_store::{
+    AskedBy, CoverAnswer, CoverOffer, CoverRecord, CoverSubject, OfferId, StoredAnswer,
+};
+pub use ritornel_domain::artwork::{
+    Answer, Asked, At, CoverPolicy, Key, KeyKind, NextStep, Picture, Rule,
+};
 use ritornel_domain::identify::Identifier;
-use ritornel_source::{PictureKey, PictureOffer, PictureSource, ReleaseCredits};
+use ritornel_source::{
+    PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource, ReleaseCredits,
+};
 
-use crate::credit_sources::{CASSETTE, Choice, Document, credits_in, external, medium};
+use crate::credit_sources::{CASSETTE, Choice, Subject, external, medium};
 use crate::identification::together;
 
 /// An album, as far as its covers are looked for by it.
@@ -43,22 +48,17 @@ pub struct MatchedAlbum<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedRelease {
     source: String,
-    release: ReleaseCredits,
+    release: Arc<ReleaseCredits>,
 }
 
 impl LinkedRelease {
-    /// The one in this document, if it can be read and the choice, which has to be
+    /// This one, by what is stored `of` it, if the choice, which has to be
     /// [usable](crate::credit_sources::Stored::usable), names it as linked. An
     /// edition that is chosen from a list of the album's is not: nothing says
     /// that it is the release that the album is matched to.
-    pub fn of(choice: &Choice, document: &Document) -> Option<Self> {
-        // Reading a document is work, so this comes first.
-        if choice.linked.as_ref() != Some(&document.of.id) {
-            return None;
-        }
-        let release = credits_in(document)?;
-        Some(Self {
-            source: document.of.source.clone(),
+    pub fn of(choice: &Choice, of: Subject, release: Arc<ReleaseCredits>) -> Option<Self> {
+        (choice.linked.as_ref() == Some(&of.id)).then_some(Self {
+            source: of.source,
             release,
         })
     }
@@ -77,6 +77,46 @@ pub struct CoverKey {
 }
 
 impl CoverKey {
+    /// The key of a rule. `names` is what is stored of the release that it names.
+    fn new(
+        rule: Rule<'_>,
+        by: PictureKey,
+        names: Option<&ReleaseCredits>,
+        told: Option<Vec<PictureOffer>>,
+    ) -> Self {
+        Self {
+            key: Key {
+                source: rule.source.to_owned(),
+                kind: rule.kind,
+                cassette_only: names.is_some_and(|of| is_all_cassette(&of.details.media)),
+            },
+            by,
+            told,
+        }
+    }
+
+    /// What it is stored by.
+    pub fn asked_by(&self) -> AskedBy {
+        AskedBy {
+            source: self.key.source.clone(),
+            kind: self.key.kind,
+            value: stored_value(&self.by),
+        }
+    }
+
+    /// One of its pictures again, by what is stored of it, to download.
+    pub fn picture(&self, offer: &CoverOffer) -> PictureOffer {
+        let credit = offer.credit.clone();
+        PictureOffer {
+            kind: PictureKind::AlbumCover,
+            found_by: self.by.clone(),
+            reference: offer.reference.clone(),
+            address: offer.address.clone(),
+            size: offer.size,
+            credit: credit.map(|(line, link)| PictureCredit { line, link }),
+        }
+    }
+
     /// What is known by it as long as nothing is stored of it. A source that told
     /// of no pictures has none as of now, and is not to be asked.
     pub fn first_answer(&self, now_ms: i64) -> Answer {
@@ -86,6 +126,39 @@ impl CoverKey {
             Some(offers) => Answer::There(vec![Picture::Pending; offers.len()]),
         }
     }
+}
+
+/// The text that a key is stored by.
+fn stored_value(by: &PictureKey) -> String {
+    match by {
+        PictureKey::Id(id) => id.value.clone(),
+        PictureKey::Barcode { barcode, .. } => barcode.clone(),
+        PictureKey::Names { artist, title } => format!("{artist}\n{title}"),
+    }
+}
+
+/// What a source has, to store: each picture once, and none that has no name or
+/// no address.
+pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
+    let mut stored: Vec<CoverOffer> = Vec::new();
+    for offer in offers {
+        let is_usable = !offer.reference.is_empty() && !offer.address.is_empty();
+        if !is_usable || stored.iter().any(|of| of.reference == offer.reference) {
+            continue;
+        }
+        let size = offer
+            .size
+            .filter(|(width, height)| *width > 0 && *height > 0);
+        let credit = offer.credit.as_ref();
+        let credit = credit.filter(|of| !of.line.is_empty() && !of.link.is_empty());
+        stored.push(CoverOffer {
+            reference: offer.reference.clone(),
+            address: offer.address.clone(),
+            size,
+            credit: credit.map(|of| (of.line.clone(), of.link.clone())),
+        });
+    }
+    stored
 }
 
 /// The keys that an album has for these sources, in the order of the policy. One
@@ -103,22 +176,54 @@ pub fn cover_keys(
     keys.collect()
 }
 
+/// The keys of the rules that nobody is `asked` by, where a cover of the album is
+/// stored by them: their source is switched off, takes no such key or refused the
+/// listener's credential. What it said before still counts.
+pub fn kept_keys(
+    album: &AlbumCoverInput<'_>,
+    policy: &CoverPolicy,
+    asked: &[CoverKey],
+    answers: &[StoredAnswer],
+) -> Vec<CoverKey> {
+    let is_asked = |rule: &Rule<'_>| {
+        let mut asked = asked.iter().map(|of| &of.key);
+        asked.any(|of| of.source == rule.source && of.kind == rule.kind)
+    };
+    let left = policy.rules().filter(|rule| !is_asked(rule));
+    let keys = left.filter_map(|rule| {
+        let (by, names) = album.by(rule.kind, rule.source)?;
+        let key = CoverKey::new(rule, by, names, None);
+        let stored = answers.iter().find(|of| of.by == key.asked_by())?;
+        let mut pictures = stored.offers.iter().map(|(_, picture)| *picture);
+        pictures.any(|of| of == Picture::Stored).then_some(key)
+    });
+    keys.collect()
+}
+
 impl AlbumCoverInput<'_> {
-    fn key(&self, kind: KeyKind, source: &dyn PictureSource) -> Option<CoverKey> {
-        let name = source.description().key;
+    /// Whether the album still is what a source was asked by here. A cover that was
+    /// found by anything else is another album's by now. It says nothing of who may
+    /// be asked: what one said that is switched off counts.
+    pub fn still_has(&self, by: &AskedBy) -> bool {
+        let key = self.by(by.kind, &by.source);
+        key.is_some_and(|(key, _)| stored_value(&key) == by.value)
+    }
+
+    /// What a source is asked by, and the release that this names, where it names
+    /// one.
+    fn by(&self, kind: KeyKind, source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)> {
         let matched = self.matched.as_ref();
-        // The release that the key names, where it names one.
-        let (by, names, told) = match kind {
+        Some(match kind {
             KeyKind::Release => {
                 let id = matched?.edition?;
-                (PictureKey::Id(external(id)), matched?.release, None)
+                (PictureKey::Id(external(id)), matched?.release)
             }
             // Its covers may be of any edition.
             KeyKind::ReleaseGroup => {
                 let matched = matched?;
                 let stored = || matched.release?.album.clone();
                 let id = matched.album.map(external).or_else(stored)?;
-                (PictureKey::Id(id), None, None)
+                (PictureKey::Id(id), None)
             }
             // It is the barcode of that one release, so a cassette's finds the
             // cover of a cassette.
@@ -132,30 +237,29 @@ impl AlbumCoverInput<'_> {
                     artist,
                     title,
                 };
-                (by, Some(release), None)
+                (by, Some(release))
             }
             KeyKind::Names => {
                 let (artist, title) = (stated(self.artist)?, stated(self.title)?);
-                (PictureKey::Names { artist, title }, None, None)
+                (PictureKey::Names { artist, title }, None)
             }
             KeyKind::LinkedRelease => {
                 let mut linked = matched?.linked.iter();
-                let release = &linked.find(|of| of.source == name)?.release;
-                let told = source.offers_in(release);
-                let by = PictureKey::Id(release.edition.clone());
-                (by, Some(release), Some(told))
+                let release = &*linked.find(|of| of.source == source)?.release;
+                (PictureKey::Id(release.edition.clone()), Some(release))
             }
-        };
-        let is_usable = told.is_some() || source.takes(&by);
-        is_usable.then(|| CoverKey {
-            key: Key {
-                source: name.to_owned(),
-                kind,
-                cassette_only: names.is_some_and(|of| is_all_cassette(&of.details.media)),
-            },
-            by,
-            told,
         })
+    }
+
+    fn key(&self, kind: KeyKind, source: &dyn PictureSource) -> Option<CoverKey> {
+        let name = source.description().key;
+        let (by, names) = self.by(kind, name)?;
+        // Its pictures came with its credits.
+        let told = names.filter(|_| kind == KeyKind::LinkedRelease);
+        let told = told.map(|release| source.offers_in(release));
+        let is_usable = told.is_some() || source.takes(&by);
+        let rule = Rule { source: name, kind };
+        is_usable.then(|| CoverKey::new(rule, by, names, told))
     }
 }
 
@@ -176,14 +280,12 @@ pub fn is_all_cassette(media: &[Option<String>]) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use ritornel_domain::artwork::{Asked, NextStep};
     use ritornel_source::{
-        BoxFuture, Contributor, CreditDescription, Description, Details, Download, Error, Evidence,
-        ExternalId, PictureKind, Pressing, Priority,
+        BoxFuture, Contributor, Description, Details, Download, Error, ExternalId, Pressing,
+        Priority,
     };
 
     use super::*;
-    use crate::credit_sources::documents;
 
     const NOW: i64 = 1_900_000_000_000;
 
@@ -311,7 +413,7 @@ mod tests {
         };
         let release = release("discogs:release", details);
         let of = id("discogs:release", "1");
-        LinkedRelease::of(&choice(Some(&of)), &document(&of, Some(&release)))
+        LinkedRelease::of(&choice(Some(&of)), subject(&of), Arc::new(release))
     }
 
     fn choice(linked: Option<&Identifier>) -> Choice {
@@ -322,20 +424,18 @@ mod tests {
         }
     }
 
-    fn document(of: &Identifier, said: Option<&ReleaseCredits>) -> Document {
-        let description = CreditDescription {
-            evidence: Evidence::Editions,
-            supplies: &[],
-            reader_version: 1,
-        };
-        documents("discogs", &description, of, said).swap_remove(0)
+    fn subject(of: &Identifier) -> Subject {
+        Subject {
+            source: "discogs".to_owned(),
+            id: of.clone(),
+        }
     }
 
     /// The keys of an album with a full match, changed by `change`.
     fn keys_of(
         formats: &[Option<String>],
         linked: &[LinkedRelease],
-        change: impl Fn(&mut AlbumCoverInput<'_>),
+        change: impl FnOnce(&mut AlbumCoverInput<'_>),
     ) -> Vec<CoverKey> {
         let (edition, album) = (
             id("musicbrainz:release", "1"),
@@ -505,14 +605,65 @@ mod tests {
     #[test]
     fn linked_release_is_the_one_that_the_choice_says() {
         let of = id("discogs:release", "1");
-        let found = document(&of, Some(&release("discogs:release", Details::default())));
-        assert!(LinkedRelease::of(&choice(Some(&of)), &found).is_some());
+        let release = Arc::new(release("discogs:release", Details::default()));
+        let linked = |to| LinkedRelease::of(&choice(to), subject(&of), Arc::clone(&release));
+        assert!(linked(Some(&of)).is_some());
         // The album is linked to a master alone: its editions come from a list.
-        assert_eq!(LinkedRelease::of(&choice(None), &found), None);
-        let other = id("discogs:release", "2");
-        assert_eq!(LinkedRelease::of(&choice(Some(&other)), &found), None);
-        let absent = document(&of, None);
-        assert_eq!(LinkedRelease::of(&choice(Some(&of)), &absent), None);
+        assert_eq!(linked(None), None);
+        assert_eq!(linked(Some(&id("discogs:release", "2"))), None);
+    }
+
+    /// Of what is not the album's any more, no cover is shown.
+    #[test]
+    fn album_still_has_what_it_is_asked_by_now() {
+        let linked = [linked(&cd(), 1).unwrap()];
+        let asked: Vec<_> = keys_of(&cd(), &linked, |_| ())
+            .iter()
+            .map(CoverKey::asked_by)
+            .collect();
+        let held = |change: fn(&mut AlbumCoverInput<'_>)| {
+            let mut held = Vec::new();
+            keys_of(&cd(), &linked, |album| {
+                change(album);
+                let still = asked.iter().filter(|by| album.still_has(by));
+                held.extend(still.map(|by| by.kind.name()));
+            });
+            held
+        };
+        let all = [
+            "release",
+            "release_group",
+            "barcode",
+            "names",
+            "linked_release",
+        ];
+        assert_eq!(held(|_| ()), all);
+        assert_eq!(held(|of| of.matched = None), ["names"]);
+        assert_eq!(held(|of| of.title = "Copper Hours").len(), 4);
+        let without_link = held(|of| of.matched.as_mut().unwrap().linked = &[]);
+        assert_eq!(without_link, all[..4]);
+    }
+
+    #[test]
+    fn offers_are_stored_once_and_with_a_name() {
+        let offer = |reference: &str, address: &str| PictureOffer {
+            kind: PictureKind::AlbumCover,
+            found_by: PictureKey::Id(ExternalId::new("discogs:release", "1")),
+            reference: reference.to_owned(),
+            address: address.to_owned(),
+            size: Some((600, 0)),
+            credit: None,
+        };
+        let offers = [
+            offer("a", "x"),
+            offer("a", "y"),
+            offer("", "z"),
+            offer("b", ""),
+        ];
+        let [stored] = &stored_offers(&offers)[..] else {
+            panic!("not one");
+        };
+        assert_eq!((stored.address.as_str(), stored.size), ("x", None));
     }
 
     #[test]
@@ -523,7 +674,7 @@ mod tests {
             (
                 2,
                 Answer::There(vec![Picture::Pending; 2]),
-                NextStep::Download(ritornel_domain::artwork::At { key: 0, offer: 0 }),
+                NextStep::Download(At { key: 0, offer: 0 }),
             ),
         ] {
             let linked = [linked(&cd(), pictures).unwrap()];

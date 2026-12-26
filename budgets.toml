@@ -145,7 +145,18 @@
 # place), the migrations and the bit for a change in the store (11), the joins of
 # the history (23) and of playback (8), the check in the server (5), and the types
 # handed on by the engine (2).
-max_shipped_loc = 243295
+# Fetching covers, telling clients of them and saying how far that is adds 1,466:
+# the task, the settings, who may be asked, whose turn it is, and the stage in
+# `lookups.status` in the server (905), the read of what is wanted, the check of a
+# late answer or picture, the cover of a match that is undone or replaced and which
+# releases are still to be identified in the catalogue (286), the types of
+# contract 23 (63), what an album still is that a cover was found by, also at
+# a service that is off, and what is stored of an offer in the engine (83), the
+# views that read covers again in the desktop (69), the stage in ritornelctl (28),
+# when a source is asked again in the domain (24), the replica's table and the word
+# for the change in the store (8), and the two services' own descriptions (4).
+# Reading the playing song again in one place takes 4 from playback.
+max_shipped_loc = 244761
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -197,7 +208,9 @@ max_library_views = 0
 # `picture_cache`, the index of the downloaded pictures, adds one server table.
 max_server_tables = 15
 replica_schema_required = true
-max_replica_tables = 16
+# `artwork_display` adds one replica table, so that a replica shows the covers that
+# its hub does.
+max_replica_tables = 17
 max_replica_virtual_tables = 1
 
 [contract]
@@ -215,7 +228,9 @@ max_rpcs = 129
 # Contract 21 adds the sixteen types of its identification calls and the nine of
 # `albums.credits`.
 # Contract 22 adds the eleven types of `lookups.status`.
-max_wire_types = 575
+# Contract 23 adds the five types of the artwork stage of `lookups.status` and
+# `CoverSource`.
+max_wire_types = 581
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -247,7 +262,8 @@ shipped = true
 # Passing over what only identification changed adds 6.
 # Passing over changed credits adds 5.
 # Marking the app when it runs on a development sandbox adds 63.
-max_loc = 60422
+# Reading covers again once others were downloaded adds 69.
+max_loc = 60491
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -269,12 +285,14 @@ shipped = true
 # Deciding which album a release is adds 231.
 # Showing who made an album adds 176.
 # Showing how far the online lookups are adds 135.
-max_loc = 9489
+# Showing how far the covers are adds 28.
+max_loc = 9517
 
 [crates."apps/server"]
 baseline_loc = 37911
 shipped = true
-max_loc = 46400
+# Fetching covers adds 905 (46281 -> 47186), which takes the rest of the allowance.
+max_loc = 47186
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -302,7 +320,8 @@ shipped = true
 # The types of the contract-21 identification calls bring it to 10,441.
 # The types of `albums.credits` add 97.
 # The types of `lookups.status` and the version that each topic came with add 128.
-max_loc = 10666
+# The artwork stage, where a cover comes from, and the word for its change add 63.
+max_loc = 10729
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -342,7 +361,8 @@ shipped = true
 # 47.
 # The order that covers are looked for in, as a policy, and what to ask or
 # download next add 246.
-max_loc = 13854
+# When a source that had nothing is asked again adds 24.
+max_loc = 13878
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -353,14 +373,19 @@ shipped = true
 # Counting the releases by what is decided about them adds 65.
 # Identifying the copies of a track as one adds 42.
 # Storing covers from online services and caching their pictures adds 794.
-max_loc = 17227
+# Which albums a cover is wanted for, the check of a late answer or picture,
+# hiding a cover, also when its match is undone or replaced, where one comes from,
+# and which releases are still to be identified add 286.
+max_loc = 17513
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
 # What an album's covers are looked for by adds 124 (12290 -> 12414).
 # Handing on the types that covers are stored by adds 2.
-max_loc = 12416
+# What an album still is that a cover was found by, and what is stored of an offer,
+# add 54, and the covers of a service that is not asked any more 29.
+max_loc = 12499
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -398,7 +423,8 @@ shipped = true
 # The album that a release is of adds 4.
 # Its key and its name add 2, and which IDs are of its releases 3.
 # The Cover Art Archive, with a client of its own, adds 151.
-max_loc = 1155
+# The archive's description and address, which `lookups.status` gives, add 2.
+max_loc = 1157
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -424,12 +450,14 @@ max_loc = 971
 baseline_loc = 0
 shipped = true
 # Two requests, the reader of their reply, and which names agree.
-max_loc = 237
+# Its description and address, which `lookups.status` gives, add 2.
+max_loc = 239
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
 shipped = true
-max_loc = 11350
+# Set to the count, 4 fewer now that one place reads the playing song again.
+max_loc = 11242
 
 [crates."crates/ritornel-playback-alloc-test"]
 baseline_loc = 0
@@ -457,7 +485,8 @@ max_loc = 1161
 [crates."crates/ritornel-store"]
 baseline_loc = 0
 shipped = true
-max_loc = 7450
+# Set to the count: the replica's covers and the word for their change add 8.
+max_loc = 7252
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0

@@ -39,6 +39,9 @@ use tokio::sync::Notify;
 
 use super::support::{Scratch, bounded, key};
 
+/// Downloaded covers show everywhere but on a device.
+#[cfg(all(feature = "musicbrainz", feature = "itunes"))]
+mod covers;
 /// The music root is the same after a scan, corrections, a backup, an export
 /// and a sync.
 mod hands_off;

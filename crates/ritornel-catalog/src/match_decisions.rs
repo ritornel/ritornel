@@ -11,7 +11,7 @@ use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::artwork_store::forget_found_by;
+use crate::artwork_store::{forget_found_by, settle};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, release_row, withdraw};
 use crate::identification_store::{forget, mark};
 use crate::library_store::Write;
@@ -312,7 +312,10 @@ impl MatchRow {
             return Err(Error::AlreadyChosen);
         }
         let others = chosen.into_iter().chain(&self.on.dormant);
-        self.keep(write, request, DecisionKind::MatchChoice, of, others)
+        let decided = self.keep(write, request, DecisionKind::MatchChoice, of, others)?;
+        // A cover that only the match before this one found shows no longer.
+        settle(write, self.release)?;
+        Ok(decided)
     }
 }
 
@@ -372,7 +375,8 @@ impl Catalog {
     }
 
     /// Undoes a choice or a refusal, by its ID, and has the releases that its
-    /// files are on looked up again.
+    /// files are on looked up again. A cover that only an undone choice found shows no
+    /// longer, whether anybody is asked for another or not.
     pub fn undo_match_decision(
         &self,
         request: WriteRequest,
@@ -405,6 +409,7 @@ impl Catalog {
             // One that was found before the decision may be of other files.
             for release in releases_of(connection, &record.items)? {
                 forget(connection, release)?;
+                settle(write, release)?;
             }
             let undone = Undone {
                 id,

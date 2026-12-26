@@ -1,11 +1,11 @@
 //! `lookups.status`: how far the online lookups are, and what is in their way.
-//! It reads what is stored and what the two tasks hold in memory, and starts,
+//! It reads what is stored and what the three tasks hold in memory, and starts,
 //! wakes and changes nothing. See "Lookups status" in
 //! docs/internals/contract.md.
 
 use ritornel_contract::{
-    CreditsStage, IdentificationStage, LookupActivity, LookupRest, LookupService, LookupState,
-    LookupToken, LookupsStatus, RpcError, Setting,
+    ArtworkStage, CreditsStage, IdentificationStage, LookupActivity, LookupRest, LookupService,
+    LookupState, LookupToken, LookupsStatus, RpcError, Setting,
 };
 use ritornel_engine::LibraryStore;
 use tokio::time::Instant;
@@ -26,6 +26,8 @@ pub(crate) struct LookupRun {
     enabled: Setting<bool>,
     /// Each with its address, which is not for every caller.
     services: Vec<LookupService>,
+    /// Whether iTunes is asked by names, in a build that has it.
+    search_by_names: Option<Setting<bool>>,
 }
 
 impl Default for LookupRun {
@@ -52,59 +54,103 @@ impl LookupRun {
                 set_by: set_by(origins.lookups_enabled),
             },
             services: services(lookups, musicbrainz, discogs, origins),
+            search_by_names: cfg!(feature = "itunes").then(|| Setting {
+                value: lookups.itunes_names,
+                set_by: set_by(origins.lookups_itunes_names),
+            }),
         }
     }
 }
 
+/// A service that nobody has set the address of, and that takes no token.
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+fn service(
+    (key, name, pace): (&str, &str, std::time::Duration),
+    url: &str,
+    on: Setting<bool>,
+) -> LookupService {
+    LookupService {
+        key: key.to_owned(),
+        name: name.to_owned(),
+        on,
+        token: None,
+        pace_ms: u64::try_from(pace.as_millis()).unwrap_or(u64::MAX),
+        url: ritornel_contract::OptionalSetting {
+            value: Some(url.to_owned()),
+            set_by: set_by(None),
+        },
+        resting: None,
+    }
+}
+
 /// The services of this build, in the order they are asked.
-#[cfg(feature = "musicbrainz")]
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
 fn services(
     lookups: Lookups,
     musicbrainz: &MusicBrainzServer,
     discogs: &DiscogsRun,
     origins: &Origins,
 ) -> Vec<LookupService> {
-    use ritornel_contract::OptionalSetting;
+    #[cfg(feature = "itunes")]
+    use ritornel_itunes::ITunes;
+    #[cfg(feature = "musicbrainz")]
+    use ritornel_musicbrainz::CoverArtArchive;
 
-    #[cfg(not(feature = "discogs"))]
+    #[cfg(not(feature = "musicbrainz"))]
+    let _ = musicbrainz;
+    #[cfg(not(all(feature = "musicbrainz", feature = "discogs")))]
     let _ = discogs;
-    let millis = |pace: std::time::Duration| u64::try_from(pace.as_millis()).unwrap_or(u64::MAX);
+    let on = |value, origin| Setting {
+        value,
+        set_by: set_by(origin),
+    };
+    let described = |of: &ritornel_source::Description| (of.key, of.name, of.pace);
     vec![
+        #[cfg(feature = "musicbrainz")]
         LookupService {
-            key: ritornel_musicbrainz::KEY.to_owned(),
-            name: ritornel_musicbrainz::NAME.to_owned(),
-            on: Setting {
-                value: lookups.musicbrainz,
-                set_by: set_by(origins.lookups_musicbrainz),
-            },
-            token: None,
-            pace_ms: millis(musicbrainz.pace()),
-            url: OptionalSetting {
+            url: ritornel_contract::OptionalSetting {
                 value: Some(musicbrainz.url().to_owned()),
                 set_by: set_by(origins.musicbrainz_url),
             },
-            resting: None,
+            ..service(
+                (
+                    ritornel_musicbrainz::KEY,
+                    ritornel_musicbrainz::NAME,
+                    musicbrainz.pace(),
+                ),
+                "",
+                on(lookups.musicbrainz, origins.lookups_musicbrainz),
+            )
         },
-        #[cfg(feature = "discogs")]
+        #[cfg(feature = "musicbrainz")]
+        service(
+            described(CoverArtArchive::DESCRIPTION),
+            CoverArtArchive::BASE_URL,
+            on(lookups.coverartarchive, origins.lookups_coverartarchive),
+        ),
+        #[cfg(feature = "itunes")]
+        service(
+            described(ITunes::DESCRIPTION),
+            ITunes::BASE_URL,
+            on(lookups.itunes, origins.lookups_itunes),
+        ),
+        #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
         LookupService {
-            key: ritornel_discogs::KEY.to_owned(),
-            name: ritornel_discogs::NAME.to_owned(),
-            on: Setting {
-                value: lookups.discogs,
-                set_by: set_by(origins.lookups_discogs),
-            },
             token: Some(discogs.token_state()),
-            pace_ms: millis(ritornel_discogs::PACE),
-            url: OptionalSetting {
-                value: Some(ritornel_discogs::BASE_URL.to_owned()),
-                set_by: set_by(None),
-            },
-            resting: None,
+            ..service(
+                (
+                    ritornel_discogs::KEY,
+                    ritornel_discogs::NAME,
+                    ritornel_discogs::PACE,
+                ),
+                ritornel_discogs::BASE_URL,
+                on(lookups.discogs, origins.lookups_discogs),
+            )
         },
     ]
 }
 
-#[cfg(not(feature = "musicbrainz"))]
+#[cfg(not(any(feature = "musicbrainz", feature = "itunes")))]
 fn services(_: Lookups, _: &MusicBrainzServer, _: &DiscogsRun, _: &Origins) -> Vec<LookupService> {
     Vec::new()
 }
@@ -119,11 +165,12 @@ impl Core {
         show_addresses: bool,
     ) -> Result<LookupsStatus, RpcError> {
         let keys: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
-        let (identification, tally) = self.library(stores, |library| {
+        let (identification, tally, covers) = self.library(stores, |library| {
             let identification = self.identification_stage(stores, library)?;
             Ok((
                 identification,
                 tally(self, library, &keys).map_err(refused)?,
+                crate::artwork::tally(self, library).map_err(refused)?,
             ))
         })?;
         let services = self.services.lookups.services.iter().cloned();
@@ -148,8 +195,18 @@ impl Core {
             credits: CreditsStage {
                 albums: tally.albums,
                 services: tally.services,
-                activity: self.activity(stores, crate::crediting::JOB, is_on, handover)?,
+                activity: self.activity(stores, Some(crate::crediting::JOB), is_on, handover)?,
             },
+            artwork: Some(ArtworkStage {
+                kinds: vec![covers],
+                activity: self.activity(
+                    stores,
+                    None,
+                    self.services.covers.is_some(),
+                    &self.artwork().handover,
+                )?,
+                search_by_names: self.services.lookups.search_by_names.clone(),
+            }),
         })
     }
 
@@ -160,7 +217,8 @@ impl Core {
     ) -> Result<IdentificationStage, RpcError> {
         let online = self.services.online.as_ref();
         let pending = self.identifying().pending();
-        let pending = pending.as_deref().zip(online.map(Online::versions));
+        let pending = pending.as_ref().map(|(_, pending)| &**pending);
+        let pending = pending.zip(online.map(Online::versions));
         let counts = library.identification_counts(pending).map_err(refused)?;
         let handover = &self.identifying().handover;
         Ok(IdentificationStage {
@@ -172,19 +230,27 @@ impl Core {
             } else {
                 Some(0)
             },
-            activity: self.activity(stores, crate::identifying::JOB, online.is_some(), handover)?,
+            activity: self.activity(
+                stores,
+                Some(crate::identifying::JOB),
+                online.is_some(),
+                handover,
+            )?,
         })
     }
 
-    /// What the stage of this job does now.
+    /// What a stage does now, which may have a job.
     fn activity(
         &self,
         stores: &Stores,
-        job: &str,
+        job: Option<&str>,
         is_on: bool,
         handover: &Handover,
     ) -> Result<LookupActivity, RpcError> {
-        let has_job = has_job(stores.server(), job).map_err(refused)?;
+        let has_job = match job {
+            Some(job) => has_job(stores.server(), job).map_err(refused)?,
+            None => false,
+        };
         let (state, next_at_ms) = match handover.doing() {
             _ if !is_on => (LookupState::Off, None),
             // Until its job begins, a task has a time to look for one again.
@@ -200,7 +266,7 @@ impl Core {
     fn unix_ms(&self, at: Instant) -> u64 {
         let now = Instant::now();
         let millis = |far: std::time::Duration| i64::try_from(far.as_millis()).unwrap_or(i64::MAX);
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock_ms();
         let at_ms = match at.checked_duration_since(now) {
             Some(ahead) => now_ms.saturating_add(millis(ahead)),
             None => now_ms.saturating_sub(millis(now.saturating_duration_since(at))),

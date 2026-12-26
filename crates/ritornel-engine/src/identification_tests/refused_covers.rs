@@ -7,10 +7,8 @@ use ritornel_store::InvalidationSet;
 use super::by_hand::{attached_match, seen};
 use super::*;
 use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, OfferId};
-use crate::artwork_tests::{answer, by, covers, id, offer, png, show, store as fetch};
+use crate::artwork_tests::{answer, by, covers, id, offer, png, show, store as fetch, subject};
 use crate::{WriteRequest, Written};
-
-const ALBUM: &str = "musicbrainz:release-group";
 
 fn refuse(rig: &Rig, release: Id) -> Written {
     let request = WriteRequest {
@@ -30,22 +28,11 @@ fn on_the_wall(rig: &Rig) -> Option<Id> {
     page.items[0].image_id.map(Into::into)
 }
 
-/// Stores one offer for each of these keys, by the match that they come from.
+/// Stores one offer for each of these keys.
 fn offered(rig: &Rig, release: Id, kinds: &[(KeyKind, &str)]) {
     for (kind, reference) in kinds {
-        let matched = match kind {
-            KeyKind::Names => None,
-            KeyKind::ReleaseGroup => Some(id(&album_scheme(rig), "g")),
-            _ => Some(id(MUSICBRAINZ, "1")),
-        };
-        answer(&rig.library, release, *kind, matched, &[reference]);
+        answer(&rig.library, release, *kind, &[reference]);
     }
-}
-
-fn album_scheme(rig: &Rig) -> String {
-    let scheme = rig.one("SELECT album_scheme FROM release_identification");
-    assert_eq!(scheme, ALBUM);
-    scheme
 }
 
 #[tokio::test]
@@ -121,6 +108,26 @@ async fn cover_that_names_found_too_stays() {
     assert_eq!(rig.one("SELECT edition_unsure FROM artwork_display"), "1");
 }
 
+/// Nobody needs to be asked for another. What the names found stays.
+#[tokio::test]
+async fn cover_goes_with_the_choice_that_found_it() {
+    let (rig, release) = attached_match().await;
+    let covers = covers(&rig);
+    let choice = by_hand::choose(&rig.library, 1, release, "2").unwrap();
+    let (match_key, names) = (KeyKind::Release, KeyKind::Names);
+    offered(&rig, release, &[(match_key, "a"), (names, "c")]);
+    let front = offer(release, match_key, "a");
+    show(&rig, &covers, &front, png(80, [200, 30, 30]));
+    // Another choice takes its place, and is undone while the names' cover shows.
+    let other = by_hand::choose(&rig.library, 2, release, "1").unwrap();
+    assert_ne!(choice, other);
+    assert_eq!(on_the_wall(&rig), None);
+    let by_names = offer(release, names, "c");
+    let art = show(&rig, &covers, &by_names, png(90, [20, 200, 30]));
+    by_hand::undo(&rig.library, 3, other).unwrap();
+    assert_eq!(on_the_wall(&rig), Some(art));
+}
+
 /// A match that was undone leaves what it found, which is of no match in force: it
 /// does not show again, even where it has the very picture that showed.
 #[tokio::test]
@@ -130,15 +137,8 @@ async fn cover_of_an_undone_match_does_not_come_back() {
         let covers = covers(&rig);
         let (red, green) = (png(80, [200, 30, 30]), png(90, [20, 200, 30]));
         let undone = by_hand::choose(&rig.library, 1, release, "2").unwrap();
-        let earlier = Some(id(MUSICBRAINZ, "2"));
         let reference = if same { "a" } else { "b" };
-        answer(
-            &rig.library,
-            release,
-            KeyKind::Barcode,
-            earlier,
-            &[reference],
-        );
+        answer(&rig.library, release, KeyKind::Barcode, &[reference]);
         let old = offer(release, KeyKind::Barcode, reference);
         let picture = if same { &red } else { &green };
         show(&rig, &covers, &old, picture.clone());
@@ -151,9 +151,8 @@ async fn cover_of_an_undone_match_does_not_come_back() {
         };
         rig.library
             .store_cover_answer(CoverAnswer {
-                release,
+                of: subject(&rig.library, release),
                 by: now.clone(),
-                matched: Some(id(MUSICBRAINZ, "1")),
                 cassette_only: false,
                 offers: vec![CoverOffer {
                     reference: "a".to_owned(),
@@ -171,7 +170,7 @@ async fn cover_of_an_undone_match_does_not_come_back() {
         offered(&rig, release, &[(KeyKind::Names, "c")]);
         refuse(&rig, release);
         assert_eq!(on_the_wall(&rig), None, "same: {same}");
-        answer(&rig.library, release, KeyKind::Names, None, &[]);
+        answer(&rig.library, release, KeyKind::Names, &[]);
         assert_eq!(on_the_wall(&rig), None, "same: {same}");
         assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
     }
@@ -183,15 +182,14 @@ async fn cover_of_an_undone_match_does_not_come_back() {
 async fn undone_match_does_not_keep_a_cover() {
     let (rig, release) = attached_match().await;
     let covers = covers(&rig);
-    let found = |kind, matched: Option<&str>, credit: &str| {
+    let found = |kind, credit: &str| {
         let key = AskedBy {
             value: format!("the key of {credit}"),
             ..by(kind)
         };
         let answer = CoverAnswer {
-            release,
+            of: subject(&rig.library, release),
             by: key.clone(),
-            matched: matched.map(|value| id(MUSICBRAINZ, value)),
             cassette_only: false,
             offers: vec![CoverOffer {
                 reference: "a".to_owned(),
@@ -211,21 +209,27 @@ async fn undone_match_does_not_keep_a_cover() {
     };
     let shown = || rig.rows("SELECT credit_line, edition_unsure FROM artwork_display");
     let undone = by_hand::choose(&rig.library, 1, release, "2").unwrap();
-    found(KeyKind::Barcode, Some("2"), "undone");
+    found(KeyKind::Barcode, "undone");
     by_hand::undo(&rig.library, 2, undone).unwrap();
     by_hand::choose(&rig.library, 3, release, "1").unwrap();
-    let names = found(KeyKind::Names, None, "names");
-    found(KeyKind::Barcode, Some("1"), "accepted");
+    let names = found(KeyKind::Names, "names");
+    found(KeyKind::Barcode, "accepted");
     assert_eq!(shown(), ["accepted|0"]);
     refuse(&rig, release);
     assert_eq!(shown(), ["names|1"]);
-    let empty = CoverAnswer {
-        offers: Vec::new(),
-        ..names
-    };
-    rig.library.store_cover_answer(empty).unwrap();
+    answer_none(&rig, release, names);
     assert_eq!(shown(), [""; 0]);
     assert_eq!(on_the_wall(&rig), None);
+}
+
+/// The source has nothing any more by the key of this answer.
+fn answer_none(rig: &Rig, release: Id, before: CoverAnswer) {
+    let empty = CoverAnswer {
+        of: subject(&rig.library, release),
+        offers: Vec::new(),
+        ..before
+    };
+    assert!(rig.library.store_cover_answer(empty).unwrap());
 }
 
 /// Nothing found or refused says anything of a cover that the listener picked.
@@ -243,8 +247,7 @@ async fn picked_cover_stays_as_it_is() {
     // Offered with another credit, not offered, and of a refused match.
     offered(&rig, release, &[(KeyKind::Barcode, "a")]);
     assert_eq!(shown(), picked);
-    let matched = Some(id(MUSICBRAINZ, "1"));
-    answer(&rig.library, release, KeyKind::Barcode, matched, &[]);
+    answer(&rig.library, release, KeyKind::Barcode, &[]);
     assert_eq!(shown(), picked);
     refuse(&rig, release);
     assert_eq!(shown(), picked);
@@ -280,4 +283,49 @@ async fn cover_does_not_make_what_was_seen_stale() {
     let listed = rig.library.identifications(&params, true).unwrap();
     let here = listed.identifications[0].release.as_ref().unwrap();
     assert_eq!(here.image_id, Some(art.into()));
+}
+
+/// What a new lookup found takes the place of the match in one write, which nobody
+/// needs to follow with another: covers may be looked for no more.
+#[tokio::test]
+async fn cover_goes_when_another_decision_is_stored() {
+    let same = decided(&only(&attached_match().await.0), &one()).await;
+    let other = known(&[pressing("2", "h", 1991, &[&FIRST])]);
+    let other = decided(&only(&attached_match().await.0), &other).await;
+    assert_eq!(other.outcome, DecisionOutcome::Attached);
+    let nothing = decided(&Evidence::default(), &Fake::default()).await;
+    assert_eq!(nothing.outcome, DecisionOutcome::Nothing);
+    let suggested = StoredDecision {
+        outcome: DecisionOutcome::Suggested,
+        ..same.clone()
+    };
+    for (decision, stays) in [
+        (same, true),
+        (other, false),
+        (nothing, false),
+        (suggested, false),
+    ] {
+        let outcome = decision.outcome;
+        let (rig, release) = attached_match().await;
+        let covers = covers(&rig);
+        offered(&rig, release, &[(KeyKind::Release, "a")]);
+        let front = offer(release, KeyKind::Release, "a");
+        let art = show(&rig, &covers, &front, png(80, [200, 30, 30]));
+        let (tell, told) = std::sync::mpsc::channel();
+        let hear = move |committed: crate::Committed| tell.send(committed.touched).unwrap();
+        rig.library.on_commit(std::sync::Arc::new(hear));
+        let before = rig.revision();
+        store(&rig, decision);
+        assert_eq!(rig.revision(), before + 1);
+        let mut touched = InvalidationSet::IDENTIFICATION;
+        if !stays {
+            touched |= InvalidationSet::ARTWORK;
+        }
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [touched],
+            "{outcome:?}"
+        );
+        assert_eq!(on_the_wall(&rig), stays.then_some(art), "{outcome:?}");
+    }
 }

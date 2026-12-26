@@ -41,6 +41,11 @@ impl FakeDiscogs {
             .reply(format!("releases/{id}"), status, &headers, body);
     }
 
+    /// Has this at a path of its own from now on, such as a picture.
+    pub fn file(&self, path: &str, status: u16, body: &[u8]) {
+        self.0.reply(path.to_owned(), status, &[], body);
+    }
+
     /// Answers a request for a page of a master's editions with this body
     /// from now on.
     pub fn versions(&self, master: u64, page: usize, body: &str) {

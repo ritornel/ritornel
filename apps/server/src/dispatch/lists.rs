@@ -52,6 +52,8 @@ pub(crate) struct Fanout {
     identifying: Arc<crate::identifying::Identifying>,
     /// What looks at whether an album's credits are to be fetched.
     crediting: Arc<crate::crediting::Crediting>,
+    /// What looks at whether a cover is to be fetched.
+    artwork: Arc<crate::artwork::Artwork>,
     /// What tells clients that the counts of the online lookups changed.
     lookup_hints: Arc<crate::lookup_hints::LookupHints>,
 }
@@ -63,6 +65,7 @@ impl Fanout {
         search_warm: Arc<crate::search_warm::SearchWarmer>,
         identifying: Arc<crate::identifying::Identifying>,
         crediting: Arc<crate::crediting::Crediting>,
+        artwork: Arc<crate::artwork::Artwork>,
         lookup_hints: Arc<crate::lookup_hints::LookupHints>,
     ) -> Self {
         Self {
@@ -71,6 +74,7 @@ impl Fanout {
             search_warm,
             identifying,
             crediting,
+            artwork,
             lookup_hints,
             ..Self::default()
         }
@@ -102,9 +106,21 @@ impl Fanout {
         if touches(InvalidationSet::IDENTIFICATION) {
             self.crediting.wake();
         }
-        // Also while lookups are off, when nothing else looks at the library.
-        if touches(InvalidationSet::IDENTIFICATION) || touches(InvalidationSet::MEMBERSHIP) {
+        // An album came, went or got its own art, its names or its match are others,
+        // or the cache has lost its cover.
+        let of_covers = [
+            InvalidationSet::MEMBERSHIP,
+            InvalidationSet::METADATA,
+            InvalidationSet::IDENTIFICATION,
+            InvalidationSet::ARTWORK,
+        ];
+        if of_covers.into_iter().any(touches) {
+            self.artwork.wake();
+            // Also while lookups are off, when nothing else looks at the library.
             self.lookup_hints.counted();
+        }
+        if touches(InvalidationSet::ARTWORK) {
+            self.artwork.shows_another();
         }
         let changed = committed.touched.library_changes();
         if changed.is_empty() {
@@ -113,9 +129,13 @@ impl Fanout {
         let library_revision = revision(committed.revision);
         let catalog_revision = revision(committed.projected_catalog_revision);
         let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
-        // No file or list that a device is synced by changes with a match.
+        // No file or list that a device is synced by changes with a match, credits or
+        // a downloaded cover.
         #[cfg(feature = "portable-sync")]
-        if changed != [ritornel_contract::LibraryChange::Identification] {
+        if changed.iter().any(|of| {
+            use ritornel_contract::LibraryChange::{Artwork, Credits, Identification};
+            !matches!(of, Identification | Credits | Artwork)
+        }) {
             self.devices.library_changed();
         }
         for session in sessions {
@@ -370,7 +390,7 @@ mod tests {
         let (_session, fanout) = watching();
         fanout.changed(commit("library.identify", InvalidationSet::IDENTIFICATION));
         assert!(!fanout.devices.heard_library());
-        // Nor of covers, which no device is sent. No client is told of them yet.
+        // Nor of downloaded covers, which no device is sent.
         fanout.changed(commit("library.artwork", InvalidationSet::ARTWORK));
         let refused = InvalidationSet::IDENTIFICATION | InvalidationSet::ARTWORK;
         fanout.changed(commit("identification.refuse", refused));
@@ -382,7 +402,7 @@ mod tests {
 
     #[test]
     fn what_is_touched_is_told_whatever_the_writer() {
-        use LibraryChange::{Identification, Membership, Metadata, Ratings, Stats};
+        use LibraryChange::{Artwork, Identification, Membership, Metadata, Ratings, Stats};
 
         let (session, fanout) = watching();
         for (touched, changed) in [
@@ -396,6 +416,7 @@ mod tests {
                 vec![Stats, Ratings],
             ),
             (InvalidationSet::IDENTIFICATION, vec![Identification]),
+            (InvalidationSet::ARTWORK, vec![Artwork]),
             (
                 InvalidationSet::ALL_VISIBLE | InvalidationSet::IDENTIFICATION,
                 vec![Membership, Metadata, Stats, Ratings, Identification],

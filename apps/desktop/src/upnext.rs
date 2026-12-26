@@ -24,7 +24,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div,
     prelude::FluentBuilder, px,
 };
-use ritornel_contract::{Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
+use ritornel_contract::{Event, Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
 use ritornel_ui::InteractiveExt as _;
 
 use crate::button::{IconShape, IconSize, IconVariant, icon_button};
@@ -222,6 +222,12 @@ impl UpNextCard {
                 }
                 LinkEvent::Restated(_) => {
                     card.covers.reset_retries();
+                    card.read(cx);
+                    cx.notify();
+                }
+                // The player reads the queue again.
+                LinkEvent::Server(Event::Library(event)) if crate::covers::have_changed(event) => {
+                    card.covers.retry_missing();
                     card.read(cx);
                     cx.notify();
                 }
