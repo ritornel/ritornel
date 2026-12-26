@@ -1481,7 +1481,8 @@ pub(crate) const ALBUM_PAGE_ART_AND_ARTIST: &str = concat!(
     "  ORDER BY acn.position LIMIT 1) ",
     "LEFT JOIN artwork_display ad ",
     "  ON ad.subject_kind = 'album_cover' AND ad.entity_id = shown.id ",
-    "LEFT JOIN image img ON img.id = coalesce(shown.display_image_id, ad.image_id) ",
+    "LEFT JOIN image img ON img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id ",
+    "  ELSE coalesce(shown.display_image_id, ad.image_id) END ",
     "WHERE rg.id IN (SELECT value FROM json_each(?1))"
 );
 
@@ -1572,8 +1573,10 @@ pub(crate) const RECORDING_FALLBACK_ALBUM_BY_ID: &str = concat!(
     "  ON ad.subject_kind = 'album_cover' AND ad.entity_id = shown.id ",
     "LEFT JOIN artwork_display rad ",
     "  ON rad.subject_kind = 'album_cover' AND rad.entity_id = r.id ",
-    "LEFT JOIN image img ON img.id = coalesce( ",
-    "  shown.display_image_id, r.display_image_id, ad.image_id, rad.image_id) ",
+    "LEFT JOIN image img ON img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id ",
+    "  ELSE coalesce(shown.display_image_id, ",
+    "    CASE WHEN rad.override_own = 1 THEN rad.image_id ELSE r.display_image_id END, ",
+    "    ad.image_id, rad.image_id) END ",
     "WHERE t.recording_id = ?1"
 );
 
@@ -1903,7 +1906,8 @@ pub(crate) const ARTIST_FALLBACK_COVERS_BY_IDS: &str = "SELECT s.artist_id AS ai
     FROM artist_tile_shelf s \
     JOIN release r ON r.tile_key = s.tile_key AND likely(r.listed = 1) \
     LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id \
-    JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id) \
+    JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id \
+      ELSE coalesce(r.display_image_id, ad.image_id) END \
     WHERE s.artist_id IN (SELECT value FROM json_each(?1)) AND s.shelf < 1000";
 
 /// Batched fallback cover lookup for bound recordings whose played albums had
@@ -1914,7 +1918,8 @@ pub(crate) const RECORDING_FALLBACK_COVERS_BY_IDS: &str = "SELECT t.recording_id
     FROM track t \
     JOIN release r ON r.id = t.release_id AND likely(r.listed = 1) \
     LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id \
-    JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id) \
+    JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id \
+      ELSE coalesce(r.display_image_id, ad.image_id) END \
     WHERE t.recording_id IN (SELECT value FROM json_each(?1))";
 
 /// Decodes the stored `image.dominant_color` packed integer (`(hue << 8) | sat`)
@@ -4634,7 +4639,8 @@ fn resolve_heard_albums_inner(
                ORDER BY acn.position LIMIT 1)
              LEFT JOIN artwork_display ad
                ON ad.subject_kind = 'album_cover' AND ad.entity_id = shown.id
-             LEFT JOIN image img ON img.id = coalesce(shown.display_image_id, ad.image_id)
+             LEFT JOIN image img ON img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
+               ELSE coalesce(shown.display_image_id, ad.image_id) END
              WHERE rg.id IN (SELECT value FROM json_each(?1))"
         } else {
             "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title,

@@ -191,7 +191,8 @@ fn cover(data_dir: &Path) {
     let wanted = std::collections::HashSet::new();
     let stored = covers.store_fetched_picture(&library, &server, front.clone(), &picture, &wanted);
     assert!(stored.unwrap().is_some());
-    assert!(covers.show_fetched_cover(&library, front).unwrap());
+    let shown = covers.show_fetched_cover(&library, &server, front);
+    assert!(shown.unwrap());
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {

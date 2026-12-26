@@ -75,17 +75,40 @@ struct ArtistTile {
     art: Option<[u8; 16]>,
 }
 
+/// Joins `p`, the picture that release `r` shows, if it shows one. A catalog
+/// replica is not given `artwork_display`, and shows the album's own art.
+pub(super) fn cover_join(connection: &Connection) -> Result<&'static str, Error> {
+    Ok(if has_table(connection, "artwork_display")? {
+        COVER_JOIN
+    } else {
+        "LEFT JOIN image p ON p.id = r.display_image_id"
+    })
+}
+
+pub(super) const COVER_JOIN: &str = "LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
+         LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
+                                          ELSE coalesce(r.display_image_id, ad.image_id) END";
+
+/// Whether the library or the replica that is read has this table.
+fn has_table(connection: &Connection, name: &str) -> Result<bool, Error> {
+    Ok(connection.query_row(
+        "SELECT count(*) > 0 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
 /// Artists' own records as the Albums list shows them, by the artists in
-/// `{}`. Most releases are listed: without statistics SQLite could otherwise
-/// scan them all rather than look up each artist's shelf.
-pub(super) fn own_records_sql() -> String {
+/// `{}`, with their [`cover_join`]. Most releases are listed: without
+/// statistics SQLite could otherwise scan them all rather than look up each
+/// artist's shelf.
+pub(super) fn own_records_sql(cover: &str) -> String {
     format!(
         "SELECT s.artist_id, r.id, r.sort_year, r.plain_title, p.public_uuid
          FROM artist_tile_shelf s
          JOIN release r ON r.tile_key = s.tile_key AND likely(r.listed = 1)
-         LEFT JOIN artwork_display ad
-           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-         LEFT JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
+         {cover}
          WHERE s.artist_id IN ({{}}) AND s.shelf < {}",
         discography::APPEARS_ON
     )
@@ -114,7 +137,8 @@ pub(super) fn artists(
         .collect();
 
     let mut records: HashMap<i64, Vec<ArtistTile>> = HashMap::new();
-    for_each_in(connection, &own_records_sql(), &live, |row| {
+    let own_records = own_records_sql(cover_join(connection)?);
+    for_each_in(connection, &own_records, &live, |row| {
         records.entry(row.get(0)?).or_default().push(ArtistTile {
             release: row.get(1)?,
             year: row.get(2)?,
@@ -287,12 +311,13 @@ pub(super) fn albums(
     let mut shown: HashMap<i64, ShownRelease> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_uuid
-         FROM release r
-         LEFT JOIN artwork_display ad
-           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-         LEFT JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
-         WHERE r.id IN ({})",
+        &format!(
+            "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id,
+                    p.public_uuid
+             FROM release r {}
+             WHERE r.id IN ({{}})",
+            cover_join(connection)?
+        ),
         &shown_keys,
         |row| {
             shown.insert(
@@ -420,12 +445,7 @@ fn for_each_formats(
     appearances: &[i64],
     mut each: impl FnMut(i64, Id, CopyRole, Format),
 ) -> Result<(), Error> {
-    let has_placement: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'placement')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_placement {
+    if !has_table(connection, "placement")? {
         return Ok(());
     }
     for_each_in(

@@ -72,73 +72,46 @@ pub struct OfferId {
     pub reference: String,
 }
 
-/// Writes that an offer shows, chosen by the rest of the statement, which `from`
-/// is. Nothing changes where it shows already.
-fn show_sql(from: &str) -> String {
-    format!(
-        "INSERT INTO artwork_display
-           (subject_kind, subject_key, entity_id, image_id, source, reference, edition_unsure,
-            credit_line, credit_url, shown_at_ms, rev)
-         SELECT o.subject_kind, o.subject_key, o.entity_id, o.image_id, o.source, o.reference,
-                o.edition_unsure, o.credit_line, o.credit_url, :now, :rev
-         {from}
-         ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
-           image_id = excluded.image_id, source = excluded.source,
-           reference = excluded.reference, edition_unsure = excluded.edition_unsure,
-           credit_line = excluded.credit_line, credit_url = excluded.credit_url,
-           shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
-         WHERE (image_id, source, reference, edition_unsure, credit_line, credit_url)
-           IS NOT (excluded.image_id, excluded.source, excluded.reference,
-                   excluded.edition_unsure, excluded.credit_line, excluded.credit_url)"
-    )
-}
-
-/// Which offers may show for a release once some of them are gone.
+/// Which offers a cover that shows may go by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Eligible {
+enum FoundBy {
     Any,
-    /// Its match was refused, so none is in force that a cover could come from.
-    WithoutMatch,
+    /// A match was refused, so none is in force that a cover could come from.
+    Names,
 }
 
-/// Has what shows for a release be one of its stored offers still, after some of
-/// them went. The picture that shows stays if another key found it too. Else the
-/// next stored one takes its place, and without one nothing shows. A release
-/// that shows no fetched cover is left so. Says whether anything changed.
-fn settle(write: &Write<'_>, release: i64, eligible: Eligible) -> Result<bool, Error> {
+/// Clears what shows for a release where no stored offer has it any more, and
+/// else says of it what those that do say. Nothing takes its place here:
+/// [`CoverPolicy`](ritornel_domain::artwork::CoverPolicy) picks the next cover,
+/// and [`Covers`](crate::covers::Covers) knows whether its bytes are held. Says
+/// whether anything changed.
+fn settle(write: &Write<'_>, release: i64, by: FoundBy) -> Result<bool, Error> {
+    let offers = "FROM artwork_offer o
+         JOIN artwork_lookup l USING (subject_kind, subject_key, source, key_kind, lookup_key)
+         WHERE o.subject_kind = d.subject_kind AND o.entity_id = d.entity_id
+           AND (o.image_id, o.source, o.reference) = (d.image_id, d.source, d.reference)
+           AND (:any OR l.match_scheme IS NULL)";
+    let said = format!("(SELECT min(o.edition_unsure), o.credit_line, o.credit_url {offers})");
+    let shows = "d.subject_kind = 'album_cover' AND d.entity_id = :release
+           AND d.image_id IS NOT NULL";
     let connection = write.connection();
-    let any = eligible == Eligible::Any;
-    let shown = connection.execute(
-        &show_sql(
-            "FROM artwork_display d
-             JOIN artwork_offer o
-               ON o.subject_kind = d.subject_kind AND o.subject_key = d.subject_key
-             JOIN artwork_lookup l
-               ON l.subject_kind = o.subject_kind AND l.subject_key = o.subject_key
-              AND l.source = o.source AND l.key_kind = o.key_kind
-              AND l.lookup_key = o.lookup_key
-             WHERE d.subject_kind = 'album_cover' AND d.entity_id = :release
-               AND o.status = 'stored' AND (:any OR o.match_scheme IS NULL)
-             ORDER BY (o.source, o.reference) = (d.source, d.reference) DESC,
-                      o.cassette_only, o.edition_unsure, l.asked_at_ms DESC, o.source_order,
-                      o.source, o.reference
-             LIMIT 1",
-        ),
-        named_params! {
-            ":release": release, ":any": any, ":now": write.now_ms(), ":rev": write.rev(),
-        },
-    )?;
+    let any = by == FoundBy::Any;
     let cleared = connection.execute(
-        "DELETE FROM artwork_display AS d
-         WHERE d.subject_kind = 'album_cover' AND d.entity_id = :release
-           AND NOT EXISTS (
-             SELECT 1 FROM artwork_offer o
-             WHERE o.entity_id = d.entity_id AND o.image_id = d.image_id
-               AND (o.source, o.reference) = (d.source, d.reference)
-               AND (:any OR o.match_scheme IS NULL))",
+        &format!(
+            "DELETE FROM artwork_display AS d
+             WHERE {shows} AND NOT EXISTS (SELECT 1 {offers})"
+        ),
         named_params! { ":release": release, ":any": any },
     )?;
-    Ok(shown + cleared > 0)
+    let updated = connection.execute(
+        &format!(
+            "UPDATE artwork_display AS d
+             SET (edition_unsure, credit_line, credit_url) = {said}, rev = :rev
+             WHERE {shows} AND (edition_unsure, credit_line, credit_url) IS NOT {said}"
+        ),
+        named_params! { ":release": release, ":any": any, ":rev": write.rev() },
+    )?;
+    Ok(cleared + updated > 0)
 }
 
 /// Deletes the pictures of these rows that nothing in the library has any more.
@@ -170,21 +143,23 @@ pub(crate) fn forget_found_by<'a>(
     let (mut images, mut gone) = (BTreeSet::new(), 0);
     for id in refused {
         let of = (release, &id.scheme, &id.value);
-        let mut offers = connection.prepare_cached(
-            "DELETE FROM artwork_offer
-             WHERE entity_id = ?1 AND match_scheme = ?2 AND match_value = ?3
-             RETURNING image_id",
+        let mut stored = connection.prepare_cached(
+            "SELECT o.image_id FROM artwork_lookup l
+             JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
+             WHERE l.entity_id = ?1 AND l.match_scheme = ?2 AND l.match_value = ?3
+               AND o.image_id IS NOT NULL",
         )?;
-        for image in offers.query_map(of, |row| row.get::<_, Option<i64>>("image_id"))? {
-            images.extend(image?);
+        for image in stored.query_map(of, |row| row.get::<_, i64>("image_id"))? {
+            images.insert(image?);
         }
+        // Its offers go with it.
         gone += connection.execute(
             "DELETE FROM artwork_lookup
              WHERE entity_id = ?1 AND match_scheme = ?2 AND match_value = ?3",
             of,
         )?;
     }
-    if settle(write, release, Eligible::WithoutMatch)? || gone > 0 {
+    if settle(write, release, FoundBy::Names)? || gone > 0 {
         write.touch(InvalidationSet::ARTWORK);
     }
     prune(connection, &images)
@@ -245,17 +220,15 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
         "INSERT INTO artwork_offer
            (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, reference,
             source_order, address, width, height, credit_line, credit_url, edition_unsure,
-            cassette_only, status, match_scheme, match_value, updated_at_ms, rev)
+            cassette_only, status, updated_at_ms, rev)
          VALUES ('album_cover', :subject, :release, :source, :kind, :key, :reference, :order,
-                 :address, :width, :height, :line, :url, :unsure, :cassette, 'pending', :scheme,
-                 :value, :now, :rev)
+                 :address, :width, :height, :line, :url, :unsure, :cassette, 'pending', :now, :rev)
          ON CONFLICT (subject_kind, subject_key, source, key_kind, lookup_key, reference)
          DO UPDATE SET
            source_order = excluded.source_order, address = excluded.address,
            width = excluded.width, height = excluded.height,
            credit_line = excluded.credit_line, credit_url = excluded.credit_url,
-           cassette_only = excluded.cassette_only, match_scheme = excluded.match_scheme,
-           match_value = excluded.match_value, updated_at_ms = excluded.updated_at_ms,
+           cassette_only = excluded.cassette_only, updated_at_ms = excluded.updated_at_ms,
            rev = excluded.rev",
     )?;
     for (order, offer) in (0_i64..).zip(&answer.offers) {
@@ -266,8 +239,7 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
             ":key": by.value, ":reference": offer.reference, ":order": order,
             ":address": offer.address, ":width": width, ":height": height, ":line": line,
             ":url": url, ":unsure": by.kind.is_edition_unsure(),
-            ":cassette": answer.cassette_only, ":scheme": scheme, ":value": value,
-            ":now": now, ":rev": rev,
+            ":cassette": answer.cassette_only, ":now": now, ":rev": rev,
         })?;
     }
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
@@ -284,7 +256,7 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
     for image in gone.query_map(of, |row| row.get::<_, Option<i64>>("image_id"))? {
         images.extend(image?);
     }
-    settle(write, release, Eligible::Any)?;
+    settle(write, release, FoundBy::Any)?;
     prune(connection, &images)
 }
 
@@ -358,20 +330,48 @@ impl Catalog {
             .transpose()
     }
 
-    /// Has a stored offer show for its release. Says whether it does.
+    /// Has a stored offer show for its release, unless a listener said what does.
+    /// Says whether it shows. Nothing is written where it did already.
     pub(crate) fn show_offer(&self, of: OfferId) -> Result<bool, Error> {
-        let shown = self.write_artwork(move |write| {
+        let offer = of.clone();
+        self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = offer_row(connection, &of, "stored")? else {
+            let Some(offer) = offer_row(connection, &offer, "stored")? else {
                 return Ok(None);
             };
-            connection.execute(
-                &show_sql("FROM artwork_offer o WHERE o.rowid = :offer"),
-                named_params! { ":offer": offer, ":now": write.now_ms(), ":rev": write.rev() },
+            let changed = connection.execute(
+                "INSERT INTO artwork_display
+                   (subject_kind, subject_key, entity_id, image_id, source, reference,
+                    edition_unsure, credit_line, credit_url, shown_at_ms, rev)
+                 SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
+                        edition_unsure, credit_line, credit_url, ?2, ?3
+                 FROM artwork_offer WHERE rowid = ?1
+                 ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
+                   image_id = excluded.image_id, source = excluded.source,
+                   reference = excluded.reference, edition_unsure = excluded.edition_unsure,
+                   credit_line = excluded.credit_line, credit_url = excluded.credit_url,
+                   shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
+                 WHERE override_own = 0
+                   AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
+                     IS NOT (excluded.image_id, excluded.source, excluded.reference,
+                             excluded.edition_unsure, excluded.credit_line, excluded.credit_url)",
+                (offer, write.now_ms(), write.rev()),
             )?;
-            Ok(Some(String::new()))
+            Ok((changed > 0).then(String::new))
         })?;
-        Ok(shown.is_some())
+        self.read(|connection| {
+            let Some(offer) = offer_row(connection, &of, "stored")? else {
+                return Ok(false);
+            };
+            Ok(connection.query_row(
+                "SELECT EXISTS (
+                   SELECT 1 FROM artwork_offer o JOIN artwork_display d
+                     USING (subject_kind, subject_key, image_id, source, reference)
+                   WHERE o.rowid = ?1) AS shows",
+                [offer],
+                |row| row.get("shows"),
+            )?)
+        })
     }
 
     /// Takes these pictures from every offer and release that has them, in one
@@ -440,7 +440,7 @@ impl Catalog {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(
                 "SELECT p.content_hash FROM image p WHERE p.id IN (
-                   SELECT image_id FROM artwork_display
+                   SELECT image_id FROM artwork_display WHERE image_id IS NOT NULL
                    UNION SELECT image_id FROM artwork_offer WHERE ?1 AND image_id IS NOT NULL)",
             )?;
             let hashes = statement.query_map([offered], |row| row.get("content_hash"))?;

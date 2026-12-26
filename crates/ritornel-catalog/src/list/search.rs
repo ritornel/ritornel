@@ -638,12 +638,12 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     let mut covers: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ta.id, p.public_uuid FROM track ta
-         JOIN release r ON r.id = ta.release_id
-         LEFT JOIN artwork_display ad
-           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-         JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
-         WHERE ta.id IN ({})",
+        &format!(
+            "SELECT ta.id, p.public_uuid FROM track ta
+             JOIN release r ON r.id = ta.release_id {}
+             WHERE ta.id IN ({{}}) AND p.id IS NOT NULL",
+            rows::cover_join(connection)?
+        ),
         &songs.keys,
         |row| {
             covers.insert(row.get(0)?, Id::from_bytes(row.get(1)?));

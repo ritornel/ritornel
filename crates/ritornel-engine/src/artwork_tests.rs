@@ -96,7 +96,7 @@ pub(crate) fn show(rig: &Rig, covers: &Covers, offer: &OfferId, picture: Vec<u8>
     let art = store(rig, covers, offer, picture).unwrap();
     assert!(
         covers
-            .show_fetched_cover(&rig.library, offer.clone())
+            .show_fetched_cover(&rig.library, &rig.server, offer.clone())
             .unwrap()
     );
     art
@@ -301,13 +301,16 @@ fn new_answer_takes_the_place_of_the_old() {
     let offers = "SELECT reference, status, source_order FROM artwork_offer ORDER BY source_order";
     assert_eq!(rig.rows(offers), ["back|pending|0", "front|stored|1"]);
     assert_eq!(on_the_wall(&rig), Some(art));
-    // It is not any more, and the other one is stored.
+    // It is not any more. The other one is stored, and is not taken for it.
     let back = offer(release, KeyKind::Names, "back");
     let other = store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
     assert_eq!(on_the_wall(&rig), Some(art));
     answer(&rig.library, release, KeyKind::Names, None, &["back"]);
-    assert_eq!(on_the_wall(&rig), Some(other));
+    assert_eq!(on_the_wall(&rig), None);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
+    let shown = covers.show_fetched_cover(&rig.library, &rig.server, back);
+    assert!(shown.unwrap());
+    assert_eq!(on_the_wall(&rig), Some(other));
     answer(&rig.library, release, KeyKind::Names, None, &[]);
     assert_eq!(on_the_wall(&rig), None);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
@@ -419,12 +422,67 @@ fn offer_without_its_picture_does_not_show() {
     let covers = covers(&rig);
     answer(&rig.library, release, KeyKind::Names, None, &["front"]);
     let front = offer(release, KeyKind::Names, "front");
-    let show = || covers.show_fetched_cover(&rig.library, front.clone());
-    assert!(!show().unwrap());
-    store(&rig, &covers, &front, png(80, [200, 30, 30])).unwrap();
-    std::fs::remove_dir_all(cache(&rig).join("pictures")).unwrap();
-    assert!(!show().unwrap());
+    let show = || {
+        let shown = covers.show_fetched_cover(&rig.library, &rig.server, front.clone());
+        shown.unwrap()
+    };
+    assert!(!show());
+    let picture = png(80, [200, 30, 30]);
+    store(&rig, &covers, &front, picture.clone()).unwrap();
+    let hash = FetchedPicture::decode(picture.clone())
+        .unwrap()
+        .content_hash();
+    let file = cache(&rig)
+        .join("pictures")
+        .join(ritornel_contract::hex::encode(&hash));
+    std::fs::write(&file, &picture[..picture.len() - 1]).unwrap();
+    assert!(!show(), "a part of it");
+    std::fs::remove_file(&file).unwrap();
+    assert!(!show(), "nothing of it");
+    std::fs::create_dir(&file).unwrap();
+    assert!(!show(), "a folder");
     assert_eq!(on_the_wall(&rig), None);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, &picture).unwrap();
+    assert!(show());
+}
+
+#[test]
+fn cover_that_shows_already_is_not_written_again() {
+    let (rig, covers, release, art) = covered();
+    let before = revisions(&rig);
+    let front = offer(release, KeyKind::Names, "front");
+    let again = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    assert!(again.unwrap());
+    assert_eq!(revisions(&rig), before);
+    assert_eq!(on_the_wall(&rig), Some(art));
+}
+
+/// What a listener said goes before the album's own art and before what is
+/// fetched later. Nothing writes it yet.
+#[test]
+fn override_goes_before_own_art() {
+    let (mut rig, covers, release, art) = covered();
+    let own = png(50, [20, 30, 220]);
+    std::fs::write(rig.root().join("Tin Weather/cover.png"), &own).unwrap();
+    rig.scan();
+    let own = on_the_wall(&rig);
+    assert_ne!(own, Some(art));
+    let set = |to: &str| {
+        let set = format!("UPDATE artwork_display SET {to}");
+        crate::invent::testing::tamper(&rig.library, &set);
+    };
+    let covered = || rig.library.stats().unwrap().releases_with_cover;
+    set("override_own = 1");
+    assert_eq!((on_the_wall(&rig), covered()), (Some(art), 1));
+    set("image_id = NULL, source = NULL, reference = NULL, edition_unsure = 0");
+    assert_eq!((on_the_wall(&rig), covered()), (None, 0));
+    let front = offer(release, KeyKind::Names, "front");
+    let shown = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    assert!(!shown.unwrap());
+    answer(&rig.library, release, KeyKind::Names, None, &[]);
+    assert_eq!((on_the_wall(&rig), covered()), (None, 0));
+    assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "1");
 }
 
 /// The picture used longest ago goes first, with its scaled copies. One that
@@ -449,7 +507,8 @@ fn eviction_spares_what_shows_and_what_is_wanted() {
     let render = |art| covers.render(&rig.library, &rig.server, art, 64);
     let shown = keep(0);
     let front = offer(release, KeyKind::Names, "shown");
-    assert!(covers.show_fetched_cover(&rig.library, front).unwrap());
+    let shows = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    assert!(shows.unwrap());
     let [_, old, used] = [1, 2, 3].map(keep);
     render(old).unwrap();
     rig.clock.set(2_000);
@@ -478,6 +537,87 @@ fn eviction_spares_what_shows_and_what_is_wanted() {
     assert!(left.contains(&"shown".to_owned()), "{left:?}");
     assert!(!left.contains(&"old".to_owned()), "{left:?}");
     render(shown).unwrap();
+}
+
+/// One that is larger than the budget takes no room from a smaller one, however
+/// much later it was used.
+#[test]
+fn oversized_picture_leaves_the_smaller_ones() {
+    let (rig, release) = album();
+    let names = ["small", "large", "last"];
+    answer(&rig.library, release, KeyKind::Names, None, &names);
+    let small = png(80, [200, 30, 30]);
+    let mut large = small.clone();
+    large.resize(small.len() * 4, 0);
+    let covers = covers(&rig).with_picture_budget(small.len() as u64 * 2);
+    for (at, (name, picture)) in (1..).zip(names.iter().zip([small, large])) {
+        rig.clock.set(at * 1_000);
+        store(
+            &rig,
+            &covers,
+            &offer(release, KeyKind::Names, name),
+            picture,
+        )
+        .unwrap();
+    }
+    rig.clock.set(3_000);
+    let last = offer(release, KeyKind::Names, "last");
+    store(&rig, &covers, &last, png(80, [9, 9, 200])).unwrap();
+    let stored = "SELECT reference FROM artwork_offer WHERE status = 'stored' ORDER BY 1";
+    assert_eq!(rig.rows(stored), ["last", "small"]);
+}
+
+/// Its offer went while it was on its way, so it is held to the budget as any
+/// other that nothing wants.
+#[test]
+fn picture_that_comes_too_late_has_no_room_of_its_own() {
+    let (rig, release) = album();
+    let covers = covers(&rig).with_picture_budget(0);
+    let late = offer(release, KeyKind::Names, "gone");
+    assert_eq!(store(&rig, &covers, &late, png(80, [9, 9, 200])), None);
+    assert_eq!(files_in(&rig, "pictures"), 0);
+}
+
+/// Another album has the same picture in a file, which cannot be read now. What
+/// was rendered of it is all that there is to serve.
+#[test]
+fn copies_of_a_files_picture_outlast_the_downloaded_one() {
+    // With the ID of a picture that the library dropped before, and without.
+    for dropped in [false, true] {
+        let (mut rig, releases) = albums(&["Tin Weather", "Copper Hours"]);
+        let same = png(80, [200, 30, 30]);
+        std::fs::write(rig.root().join("Copper Hours/cover.png"), &same).unwrap();
+        rig.scan();
+        let covers = covers(&rig);
+        let names = ["front", "dropped"];
+        answer(&rig.library, releases[0], KeyKind::Names, None, &names);
+        let front = offer(releases[0], KeyKind::Names, "front");
+        let art = store(&rig, &covers, &front, same).unwrap();
+        covers.render(&rig.library, &rig.server, art, 64).unwrap();
+        std::fs::rename(rig.root(), rig.scratch.path().join("offline")).unwrap();
+        if dropped {
+            let gone = offer(releases[0], KeyKind::Names, "dropped");
+            store(&rig, &covers, &gone, png(80, [9, 9, 200])).unwrap();
+            answer(&rig.library, releases[0], KeyKind::Names, None, &["front"]);
+        }
+        let covers = covers.with_picture_budget(0);
+        answer(
+            &rig.library,
+            releases[1],
+            KeyKind::Names,
+            None,
+            &["another"],
+        );
+        let another = offer(releases[1], KeyKind::Names, "another");
+        store(&rig, &covers, &another, png(80, [20, 200, 30])).unwrap();
+        let pending = "SELECT status FROM artwork_offer WHERE reference = 'front'";
+        assert_eq!(rig.one(pending), "pending");
+        assert_eq!(files_in(&rig, "pictures"), 1);
+        let row = "SELECT count(*) FROM image p JOIN release r ON r.display_image_id = p.id";
+        assert_eq!(rig.one(row), "1");
+        assert!(covers.cached(art, 64).is_some());
+        assert!(cache(&rig).join(format!("covers/{art}.color")).exists());
+    }
 }
 
 /// The library lets go of a picture's ID with the last offer that has it. Its

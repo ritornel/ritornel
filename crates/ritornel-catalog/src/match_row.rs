@@ -237,7 +237,8 @@ fn shown(
              LEFT JOIN artist_credit c ON c.id = r.display_artist_credit_id
              LEFT JOIN artwork_display ad
                ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-             LEFT JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
+             LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
+               ELSE coalesce(r.display_image_id, ad.image_id) END
              WHERE r.id = ?1",
         )?
         .query_row([release], |row| {

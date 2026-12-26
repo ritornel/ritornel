@@ -1097,15 +1097,61 @@ mod tests {
         offer("b", "'pending', NULL").unwrap();
         assert!(offer("c", "'stored', NULL").is_err());
         assert!(offer("c", "'dropped', 5").is_err());
-        let display = |key: &str| {
+        // A credit may have no page to link to, but a page has a line.
+        let credit = |of: &str| {
+            let set = format!("UPDATE artwork_offer SET {of} WHERE reference = 'a'");
+            conn.execute_batch(&set)
+        };
+        credit("credit_line = 'by a'").unwrap();
+        assert!(credit("credit_line = NULL, credit_url = 'b'").is_err());
+        // What was offered goes with its lookup.
+        conn.execute_batch("DELETE FROM artwork_lookup").unwrap();
+        let left = "SELECT count(*) FROM artwork_offer";
+        let left: i64 = conn.query_row(left, [], sql_row::scalar).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// A release shows one picture, or none because a listener said so.
+    #[test]
+    fn artwork_display_takes_a_picture_or_an_override() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, LIBRARY, &FixedClock::at(1)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO entity (id, kind, public_uuid, rev)
+             VALUES (1, 'release', randomblob(16), 1);
+             INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+             VALUES (5, randomblob(16), randomblob(32), 'image/png', 1, 1);",
+        )
+        .unwrap();
+        let display = |key: &str, shown: &str| {
             conn.execute_batch(&format!(
                 "INSERT INTO artwork_display
-                   (subject_kind, subject_key, entity_id, image_id, source, reference,
-                    edition_unsure, shown_at_ms, rev)
-                 VALUES ('album_cover', '{key}', 1, 5, 'shop', 'a', 0, 1, 1)"
+                   (subject_kind, subject_key, entity_id, override_own, image_id, source,
+                    reference, edition_unsure, credit_line, credit_url, shown_at_ms, rev)
+                 VALUES ('album_cover', '{key}', 1, {shown}, 1, 1)"
             ))
         };
-        display("a").unwrap();
-        assert!(display("b").is_err(), "a release shows one cover");
+        for shown in [
+            "0, 5, 'shop', 'a', 1, NULL, NULL",
+            "0, 5, 'shop', 'a', 0, 'by a', NULL",
+            "1, 5, 'shop', 'a', 0, 'by a', 'b'",
+            "1, NULL, NULL, NULL, 0, NULL, NULL",
+        ] {
+            display("a", shown).unwrap();
+            assert!(display("b", shown).is_err(), "a release shows one cover");
+            conn.execute_batch("DELETE FROM artwork_display").unwrap();
+        }
+        for refused in [
+            "0, NULL, NULL, NULL, 0, NULL, NULL",
+            "1, NULL, 'shop', NULL, 0, NULL, NULL",
+            "1, NULL, NULL, 'a', 0, NULL, NULL",
+            "1, NULL, NULL, NULL, 1, NULL, NULL",
+            "1, NULL, NULL, NULL, 0, 'by a', NULL",
+            "0, 5, NULL, 'a', 0, NULL, NULL",
+            "0, 5, 'shop', NULL, 0, NULL, NULL",
+            "0, 5, 'shop', 'a', 0, NULL, 'b'",
+        ] {
+            assert!(display("a", refused).is_err(), "{refused}");
+        }
     }
 }

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id, hex};
+use rusqlite::OptionalExtension;
 use tracing::warn;
 
 use super::{CoverError, Covers, NewImage, color_of, decode, pack_color};
@@ -169,7 +170,7 @@ impl Covers {
             // A grey picture has no colour to store in the library.
             self.store_color(art, picture.color);
         }
-        let keeps = |of: &ContentHash| *of == hash || wanted.contains(of);
+        let keeps = |of: &ContentHash| (art.is_some() && *of == hash) || wanted.contains(of);
         if let Err(error) = self.evict(library, servers, keeps) {
             warn!(%error, "no room was made in the picture cache");
         }
@@ -177,15 +178,27 @@ impl Covers {
     }
 
     /// Has the picture of a stored offer show for its release, where that has none
-    /// of its own. Says whether it does: not when the cache has lost it.
+    /// of its own. Says whether it does: not when the cache has lost it, or a
+    /// part of it.
     pub fn show_fetched_cover(
         &self,
         library: &Catalog,
+        servers: &ServerStore,
         offer: OfferId,
     ) -> Result<bool, CoverError> {
         let _using = self.pictures.using()?;
-        let held = library.offered_picture(&offer)?;
-        if !held.is_some_and(|hash| self.pictures.path(&hash).is_file()) {
+        let Some(hash) = library.offered_picture(&offer)? else {
+            return Ok(false);
+        };
+        let size: Option<i64> = servers.read(|connection| {
+            Ok(connection
+                .prepare_cached("SELECT size_bytes FROM picture_cache WHERE content_hash = ?1")?
+                .query_row([hash], |row| row.get("size_bytes"))
+                .optional()?)
+        })?;
+        let file = std::fs::metadata(self.pictures.path(&hash)).ok();
+        let held = file.filter(|file| file.is_file()).map(|file| file.len());
+        if held.is_none() || held != size.map(i64::unsigned_abs) {
             return Ok(false);
         }
         Ok(library.show_offer(offer)?)
@@ -217,9 +230,9 @@ impl Covers {
             let entry = entry.map_err(unusable)?;
             let name = entry.file_name();
             let hash: Option<ContentHash> = name.to_str().and_then(hex::decode_array);
-            let size = entry.metadata().map_err(unusable)?.len();
+            let file = entry.metadata().map_err(unusable)?;
             match hash {
-                Some(hash) if indexed.get(&hash) == Some(&size) => {
+                Some(hash) if file.is_file() && indexed.get(&hash) == Some(&file.len()) => {
                     held.insert(hash);
                 }
                 // Nothing would ever remove it later, as no row counts it. What
@@ -285,8 +298,9 @@ impl Covers {
         self.let_go(library, servers, vec![hash])
     }
 
-    /// Removes the pictures used longest ago, until those left that nothing shows
-    /// or `keeps` are within the budget.
+    /// Removes the pictures that the budget has no room for, of those that nothing
+    /// shows or `keeps`. The ones used last are given room first, and one that does
+    /// not fit takes none from those before it.
     fn evict(
         &self,
         library: &Catalog,
@@ -307,8 +321,10 @@ impl Covers {
                 if shown.contains(&hash) || keeps(&hash) {
                     continue;
                 }
-                kept = kept.saturating_add(row.get::<_, i64>("size_bytes")?.unsigned_abs());
-                if kept > budget {
+                let with = kept.saturating_add(row.get::<_, i64>("size_bytes")?.unsigned_abs());
+                if with <= budget {
+                    kept = with;
+                } else {
                     evicted.push(hash);
                 }
             }
@@ -319,8 +335,9 @@ impl Covers {
 
     /// Removes pictures, with [`Pictures::changing`] held: first from the library,
     /// so that it never names one that is gone, then their files, their rows and
-    /// the scaled copies made of them. A file that cannot be removed keeps its row,
-    /// and is tried again later.
+    /// the scaled copies made of them. The copies stay where a file of the library
+    /// has the same picture. A file that cannot be removed keeps its row, and is
+    /// tried again later.
     fn let_go(
         &self,
         library: &Catalog,
@@ -335,14 +352,15 @@ impl Covers {
         // The library may have dropped one's ID earlier, with its last offer. Its
         // copies are then those that nothing in the library has.
         if arts.len() == pictures.len() {
-            for art in arts {
+            let left = library.picture_ids(Some(&pictures))?;
+            for art in arts.difference(&left) {
                 for size in IMAGE_SIZES {
-                    let _ = std::fs::remove_file(self.path(art, *size));
+                    let _ = std::fs::remove_file(self.path(*art, *size));
                 }
-                let _ = std::fs::remove_file(self.color_path(art));
+                let _ = std::fs::remove_file(self.color_path(*art));
             }
         } else {
-            self.sweep_copies(&library.picture_ids(None)?, &arts)?;
+            self.sweep_copies(&library.picture_ids(None)?)?;
         }
         pictures.retain(
             |hash| match std::fs::remove_file(self.pictures.path(hash)) {
@@ -362,15 +380,15 @@ impl Covers {
     }
 
     /// Removes the scaled copies and colours of every picture that is not in
-    /// `known`, or is in `gone`.
-    fn sweep_copies(&self, known: &HashSet<Id>, gone: &HashSet<Id>) -> Result<(), CoverError> {
+    /// `known`.
+    fn sweep_copies(&self, known: &HashSet<Id>) -> Result<(), CoverError> {
         for entry in std::fs::read_dir(&self.covers).map_err(unusable)? {
             let entry = entry.map_err(unusable)?;
             let name = entry.file_name();
             // `{id}-{size}.jpg` or `{id}.color`.
             let id = name.to_str().and_then(|name| name.get(..36));
             let id = id.and_then(|id| id.parse::<Id>().ok());
-            if id.is_some_and(|id| !known.contains(&id) || gone.contains(&id)) {
+            if id.is_some_and(|id| !known.contains(&id)) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }

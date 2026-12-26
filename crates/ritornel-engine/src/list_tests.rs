@@ -14,15 +14,6 @@ use crate::WriteRequest;
 use crate::invent::testing::{Library, library};
 use crate::list::fold;
 
-/// A replica to read lists from. Its schema has no table of downloaded covers
-/// yet, and nothing outside the tests reads one, so it is given an empty one.
-fn without_covers(replica: rusqlite::Connection) -> rusqlite::Connection {
-    let empty = "CREATE TEMP TABLE artwork_display (subject_kind TEXT, entity_id INTEGER,
-                                                    image_id INTEGER)";
-    replica.execute_batch(empty).unwrap();
-    replica
-}
-
 fn query(sort: SortKey) -> Query {
     Query {
         sort: Some(vec![Sort { key: sort }]),
@@ -2213,7 +2204,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     // Statement counter bound for short-query search & list reads on replica.
     let replica_path = library.scratch.path().join("budget-catalog.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
-    let mut conn = without_covers(rusqlite::Connection::open(&replica_path).unwrap());
+    let mut conn = rusqlite::Connection::open(&replica_path).unwrap();
     conn.execute_batch("ANALYZE;").unwrap();
     conn.set_prepared_statement_cache_capacity(0);
     let stmts = Arc::new(AtomicUsize::new(0));
@@ -2490,13 +2481,11 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
 
     let replica_path = library.scratch.path().join("search-parity-catalog.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
-    let replica = without_covers(
-        rusqlite::Connection::open_with_flags(
-            &replica_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap(),
-    );
+    let replica = rusqlite::Connection::open_with_flags(
+        &replica_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
 
     for query_text in [
         "Q9",
@@ -2602,7 +2591,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("astory", "A Story");
     has_song("a nice", "An Ice Age");
     has_song("another", "Another Way");
-    let mut query_only = without_covers(rusqlite::Connection::open(&replica_path).unwrap());
+    let mut query_only = rusqlite::Connection::open(&replica_path).unwrap();
     query_only.execute_batch("PRAGMA query_only = ON;").unwrap();
     query_only.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     assert!(query_only.unchecked_transaction().is_err());
@@ -2620,18 +2609,64 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     assert_eq!(pine_names, ["Pine", "Pinegrove", "The Pines"]);
 }
 
+/// A replica has no `artwork_display`. Its artists, albums and songs, which are read
+/// as those of the lists are, have the covers of the library's own files.
+#[test]
+fn catalog_replica_shows_own_art_alone() {
+    let library = crate::invent::testing::library_drawing(4);
+    let title = "SELECT display_title FROM release WHERE display_image_id IS NOT NULL ORDER BY id";
+    let of_song = "SELECT t.display_title FROM track t JOIN release r ON r.id = t.release_id
+                   WHERE r.display_image_id IS NOT NULL ORDER BY t.id";
+    let of_artist = "SELECT ac.display_text FROM release r
+                     JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
+                     WHERE r.display_image_id IS NOT NULL ORDER BY r.id";
+    let first = |sql: &str| -> String {
+        let name = library
+            .store
+            .read(|db| Ok(db.query_row(sql, [], |row| row.get(0))?));
+        name.unwrap()
+    };
+    let names = [title, of_song, of_artist].map(first);
+    let own = names.each_ref().map(|name| {
+        let mut found = library.store.search(name, 10).unwrap();
+        found.albums.iter_mut().for_each(|of| of.quality = None);
+        found
+            .tracks
+            .iter_mut()
+            .for_each(|of| of.track.copies.clear());
+        found
+    });
+    assert!(own[0].albums[0].image_id.is_some());
+    assert!(own[1].tracks[0].image_id.is_some());
+    assert!(own[2].artists[0].image_id.is_some());
+    // What a listener picked is not the replica's to know.
+    crate::invent::testing::tamper(
+        &library.store,
+        "INSERT INTO artwork_display
+           (subject_kind, subject_key, entity_id, override_own, edition_unsure, shown_at_ms, rev)
+         SELECT 'album_cover', id, id, 1, 0, 1, 1 FROM release",
+    );
+    let path = library.scratch.path().join("covers-catalog.db");
+    library.store.export_catalog_replica(&path).unwrap();
+    let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let replica = rusqlite::Connection::open_with_flags(&path, read_only).unwrap();
+    for (name, own) in names.iter().zip(own) {
+        let mut found = ritornel_catalog::Catalog::search_connection(&replica, name, 10).unwrap();
+        found.library_revision = own.library_revision;
+        assert_eq!(found, own, "{name}");
+    }
+}
+
 #[test]
 fn hub_and_catalog_replica_answer_rated_at_least_identically() {
     let library = played_and_rated();
     let replica_path = library.scratch.path().join("rated-parity-catalog.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
-    let replica = without_covers(
-        rusqlite::Connection::open_with_flags(
-            &replica_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap(),
-    );
+    let replica = rusqlite::Connection::open_with_flags(
+        &replica_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let rated_query = Query {
         filter: Some(Filter {
             version: FILTER_VERSION,
@@ -4227,13 +4262,11 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
 
     let replica_path = library.scratch.path().join("expanded-songs-sort.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
-    let replica = without_covers(
-        rusqlite::Connection::open_with_flags(
-            &replica_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap(),
-    );
+    let replica = rusqlite::Connection::open_with_flags(
+        &replica_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
 
     let all_q = query(SortKey::Album);
     let artist_q = Query {
@@ -4384,13 +4417,11 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
 
     let replica_path = library.scratch.path().join("loose-album-sort.db");
     library.store.export_catalog_replica(&replica_path).unwrap();
-    let replica = without_covers(
-        rusqlite::Connection::open_with_flags(
-            &replica_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap(),
-    );
+    let replica = rusqlite::Connection::open_with_flags(
+        &replica_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
 
     let track_album_sql = ritornel_catalog::list::hot_list_queries()
         .into_iter()

@@ -221,3 +221,29 @@ fn every_read_for_display_takes_a_fetched_cover() {
         assert_ne!(*own, without, "{name}");
     }
 }
+
+/// A listener's pick shows over another picture of the album's own, and where they
+/// want none, none does.
+#[test]
+fn every_read_for_display_takes_an_override() {
+    let (library, listener) = played();
+    let own = answers(&library, listener);
+    fetch(&library, "display_image_id");
+    tamper(
+        &library.store,
+        "UPDATE artwork_display SET override_own = 1;
+         UPDATE release SET display_image_id = (SELECT max(id) FROM image)
+         WHERE display_image_id IS NOT NULL;",
+    );
+    assert_eq!(answers(&library, listener), own);
+    tamper(
+        &library.store,
+        "UPDATE artwork_display SET image_id = NULL, source = NULL, reference = NULL",
+    );
+    let suppressed = answers(&library, listener);
+    tamper(
+        &library.store,
+        "DELETE FROM artwork_display; UPDATE release SET display_image_id = NULL;",
+    );
+    assert_eq!(suppressed, answers(&library, listener));
+}

@@ -7,7 +7,7 @@
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
 --   0002_delivery_pairing  b79ff8eb7e618160a5ff23c91977596d7c87279d0439dec4a3b93966a67e040d
 --   0003_release_identification  fbbde915301f461d7676f0ca7e772b3df47c2c6de20ed44dffd054e59dbca811
---   0004_artwork  b4c5cc4a104618f90bc2feb9ba9c66731d22e0a9dd34c0a532ee6b944666d5e4
+--   0004_artwork  a664521f009e545fed8736a29948b9e91fa532c91b14a8c9cb580217745630ce
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1861,31 +1861,29 @@ CREATE TABLE artwork_offer (
   cassette_only   INTEGER NOT NULL CHECK (cassette_only IN (0, 1)),   -- it is of a release that is all cassettes, and comes last
   status          TEXT NOT NULL CHECK (status IN ('pending', 'stored', 'dropped')),   -- dropped: it can never be used
   image_id        INTEGER REFERENCES image(id),   -- once it was downloaded, for as long as the cache has it
-  match_scheme    TEXT CHECK (length(match_scheme) > 0),   -- as in the row of its lookup
-  match_value     TEXT CHECK (length(match_value) > 0),
   updated_at_ms   INTEGER NOT NULL,
   rev             INTEGER NOT NULL,
   PRIMARY KEY (subject_kind, subject_key, source, key_kind, lookup_key, reference),
   FOREIGN KEY (subject_kind, subject_key, source, key_kind, lookup_key)
-    REFERENCES artwork_lookup (subject_kind, subject_key, source, key_kind, lookup_key),
+    REFERENCES artwork_lookup (subject_kind, subject_key, source, key_kind, lookup_key) ON DELETE CASCADE,
   CHECK ((entity_id IS NULL) = (subject_kind = 'person_portrait')),
   CHECK ((width IS NULL) = (height IS NULL)),
-  CHECK ((credit_line IS NULL) = (credit_url IS NULL)),
-  CHECK ((image_id IS NOT NULL) = (status = 'stored')),
-  CHECK ((match_scheme IS NULL) = (match_value IS NULL))
+  CHECK (credit_url IS NULL OR credit_line IS NOT NULL),
+  CHECK ((image_id IS NOT NULL) = (status = 'stored'))
 ) STRICT;
 
 CREATE INDEX artwork_offer_entity ON artwork_offer (entity_id);
 
-CREATE INDEX artwork_offer_image ON artwork_offer (image_id);
+CREATE INDEX artwork_offer_image ON artwork_offer (image_id) WHERE image_id IS NOT NULL;
 
 CREATE TABLE artwork_display (
   subject_kind    TEXT NOT NULL CHECK (subject_kind IN ('album_cover', 'artist_portrait', 'artist_header', 'person_portrait')),
   subject_key     TEXT NOT NULL CHECK (length(subject_key) > 0),
   entity_id       INTEGER REFERENCES entity(id),
-  image_id        INTEGER NOT NULL REFERENCES image(id),
-  source          TEXT NOT NULL CHECK (length(source) > 0),
-  reference       TEXT NOT NULL CHECK (length(reference) > 0),
+  override_own    INTEGER NOT NULL DEFAULT 0 CHECK (override_own IN (0, 1)),   -- it goes before the subject's own picture
+  image_id        INTEGER REFERENCES image(id),   -- NULL: no picture is to show
+  source          TEXT CHECK (length(source) > 0),
+  reference       TEXT CHECK (length(reference) > 0),
   edition_unsure  INTEGER NOT NULL CHECK (edition_unsure IN (0, 1)),
   credit_line     TEXT CHECK (length(credit_line) > 0),
   credit_url      TEXT CHECK (length(credit_url) > 0),
@@ -1893,10 +1891,14 @@ CREATE TABLE artwork_display (
   rev             INTEGER NOT NULL,
   PRIMARY KEY (subject_kind, subject_key),
   CHECK ((entity_id IS NULL) = (subject_kind = 'person_portrait')),
-  CHECK ((credit_line IS NULL) = (credit_url IS NULL))
+  CHECK (image_id IS NOT NULL OR override_own = 1),
+  CHECK ((image_id IS NULL) = (source IS NULL)),
+  CHECK ((image_id IS NULL) = (reference IS NULL)),
+  CHECK (image_id IS NOT NULL OR (edition_unsure = 0 AND credit_line IS NULL AND credit_url IS NULL)),
+  CHECK (credit_url IS NULL OR credit_line IS NOT NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX artwork_display_entity ON artwork_display (subject_kind, entity_id)
   WHERE entity_id IS NOT NULL;
 
-CREATE INDEX artwork_display_image ON artwork_display (image_id);
+CREATE INDEX artwork_display_image ON artwork_display (image_id) WHERE image_id IS NOT NULL;

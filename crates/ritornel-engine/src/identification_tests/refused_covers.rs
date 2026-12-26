@@ -6,7 +6,8 @@ use ritornel_store::InvalidationSet;
 
 use super::by_hand::{attached_match, seen};
 use super::*;
-use crate::artwork_tests::{answer, covers, id, offer, png, show, store as fetch};
+use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, OfferId};
+use crate::artwork_tests::{answer, by, covers, id, offer, png, show, store as fetch};
 use crate::{WriteRequest, Written};
 
 const ALBUM: &str = "musicbrainz:release-group";
@@ -74,8 +75,10 @@ async fn covers_found_by_the_match_go_with_it() {
     }
 }
 
+/// Which cover comes next is for the policy to say, and whether it is held for the
+/// cache: here its file is gone.
 #[tokio::test]
-async fn stored_cover_found_by_names_takes_the_place() {
+async fn no_other_cover_takes_the_place() {
     let (rig, release) = attached_match().await;
     let covers = covers(&rig);
     offered(
@@ -84,14 +87,16 @@ async fn stored_cover_found_by_names_takes_the_place() {
         &[(KeyKind::Release, "a"), (KeyKind::Names, "c")],
     );
     let by_names = offer(release, KeyKind::Names, "c");
-    let other = fetch(&rig, &covers, &by_names, png(90, [20, 200, 30])).unwrap();
+    fetch(&rig, &covers, &by_names, png(90, [20, 200, 30])).unwrap();
     let front = offer(release, KeyKind::Release, "a");
     show(&rig, &covers, &front, png(80, [200, 30, 30]));
+    std::fs::remove_dir_all(rig.scratch.path().join("cache/pictures")).unwrap();
     refuse(&rig, release);
-    assert_eq!(on_the_wall(&rig), Some(other));
+    assert_eq!(on_the_wall(&rig), None);
+    assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
     assert_eq!(rig.rows("SELECT key_kind FROM artwork_lookup"), ["names"]);
-    assert_eq!(rig.rows("SELECT reference FROM artwork_offer"), ["c"]);
-    assert_eq!(rig.one("SELECT edition_unsure FROM artwork_display"), "1");
+    let left = rig.rows("SELECT reference, status FROM artwork_offer");
+    assert_eq!(left, ["c|stored"]);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
 }
 
@@ -116,20 +121,60 @@ async fn cover_that_names_found_too_stays() {
     assert_eq!(rig.one("SELECT edition_unsure FROM artwork_display"), "1");
 }
 
-/// A cover found by a match before this one is of no match that is in force.
+/// A match that was undone leaves what it found, which is of no match in force: it
+/// does not show again, even where it has the very picture that showed.
 #[tokio::test]
-async fn cover_of_an_earlier_match_does_not_take_the_place() {
-    let (rig, release) = attached_match().await;
-    let covers = covers(&rig);
-    offered(&rig, release, &[(KeyKind::Release, "a")]);
-    let earlier = Some(id(MUSICBRAINZ, "earlier"));
-    answer(&rig.library, release, KeyKind::Barcode, earlier, &["b"]);
-    let old = offer(release, KeyKind::Barcode, "b");
-    fetch(&rig, &covers, &old, png(90, [20, 200, 30])).unwrap();
-    let front = offer(release, KeyKind::Release, "a");
-    show(&rig, &covers, &front, png(80, [200, 30, 30]));
-    refuse(&rig, release);
-    assert_eq!(on_the_wall(&rig), None);
+async fn cover_of_an_undone_match_does_not_come_back() {
+    for same in [false, true] {
+        let (rig, release) = attached_match().await;
+        let covers = covers(&rig);
+        let (red, green) = (png(80, [200, 30, 30]), png(90, [20, 200, 30]));
+        let undone = by_hand::choose(&rig.library, 1, release, "2").unwrap();
+        let earlier = Some(id(MUSICBRAINZ, "2"));
+        let reference = if same { "a" } else { "b" };
+        answer(
+            &rig.library,
+            release,
+            KeyKind::Barcode,
+            earlier,
+            &[reference],
+        );
+        let old = offer(release, KeyKind::Barcode, reference);
+        let picture = if same { &red } else { &green };
+        show(&rig, &covers, &old, picture.clone());
+        by_hand::undo(&rig.library, 2, undone).unwrap();
+        by_hand::choose(&rig.library, 3, release, "1").unwrap();
+        // The same source, asked by another barcode.
+        let now = AskedBy {
+            value: "another barcode".to_owned(),
+            ..by(KeyKind::Barcode)
+        };
+        rig.library
+            .store_cover_answer(CoverAnswer {
+                release,
+                by: now.clone(),
+                matched: Some(id(MUSICBRAINZ, "1")),
+                cassette_only: false,
+                offers: vec![CoverOffer {
+                    reference: "a".to_owned(),
+                    address: "https://pictures.invalid/a".to_owned(),
+                    size: None,
+                    credit: None,
+                }],
+            })
+            .unwrap();
+        let front = OfferId {
+            by: now,
+            ..offer(release, KeyKind::Barcode, "a")
+        };
+        show(&rig, &covers, &front, red);
+        offered(&rig, release, &[(KeyKind::Names, "c")]);
+        refuse(&rig, release);
+        assert_eq!(on_the_wall(&rig), None, "same: {same}");
+        answer(&rig.library, release, KeyKind::Names, None, &[]);
+        assert_eq!(on_the_wall(&rig), None, "same: {same}");
+        assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
+    }
 }
 
 /// It was on its way when the match was refused.

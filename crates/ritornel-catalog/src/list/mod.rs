@@ -489,13 +489,6 @@ mod tests {
     fn secondary_listener_is_ignored_for_sort_and_rows() {
         let replica = Connection::open_in_memory().unwrap();
         replica.execute_batch(REPLICA_SCHEMA).unwrap();
-        // Its schema has no table of downloaded covers yet.
-        replica
-            .execute_batch(
-                "CREATE TEMP TABLE artwork_display (subject_kind TEXT, entity_id INTEGER,
-                                                    image_id INTEGER)",
-            )
-            .unwrap();
         replica
             .execute_batch(
                 "INSERT INTO listener (id, public_uuid, name)
@@ -681,7 +674,7 @@ mod tests {
                 conn.execute_batch("ANALYZE;").unwrap();
             }
             let own = [
-                rows::own_records_sql(),
+                rows::own_records_sql(rows::COVER_JOIN),
                 super::narrow::OWN_RECORDS.to_owned(),
             ];
             for sql in own.iter().chain([&discography, &count]) {

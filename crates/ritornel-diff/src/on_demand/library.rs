@@ -74,7 +74,7 @@ fn expect_write(
 fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usize>) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE downloaded AS
-         SELECT image_id FROM artwork_display
+         SELECT image_id FROM artwork_display WHERE image_id IS NOT NULL
          UNION SELECT image_id FROM artwork_offer WHERE image_id IS NOT NULL",
     )?;
     let any: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM downloaded)", [], |r| r.get(0))?;
@@ -82,7 +82,7 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
         let (rev, stamp) = expect_write(db, "library.artwork", counts)?;
         counts.insert(
             "artwork_display",
-            db.execute("DELETE FROM artwork_display", [])?,
+            db.execute("DELETE FROM artwork_display WHERE image_id IS NOT NULL", [])?,
         );
         let offers = db.execute(
             "UPDATE artwork_offer SET status='pending',image_id=NULL,updated_at_ms=?1,rev=?2
@@ -93,7 +93,9 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
         let images = db.execute(
             "DELETE FROM image WHERE id IN (SELECT image_id FROM downloaded)
                AND id NOT IN (SELECT image_id FROM revision_image)
-               AND id NOT IN (SELECT image_id FROM artist_image)",
+               AND id NOT IN (SELECT image_id FROM artist_image)
+               AND id NOT IN
+                 (SELECT display_image_id FROM release WHERE display_image_id IS NOT NULL)",
             [],
         )?;
         counts.insert("image", images);
