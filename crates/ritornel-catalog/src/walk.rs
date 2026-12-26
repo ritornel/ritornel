@@ -6,7 +6,6 @@
 //! "Scanning and audio hashing" and "Rescans and file moves" in
 //! docs/internals/identity.md.
 
-use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ritornel_domain::layout;
 
 use crate::Error;
-use crate::media::{MAX_PICTURE_BYTES, folder_image_order, is_folder_image};
+use crate::local_art;
+use crate::media::MAX_PICTURE_BYTES;
 use crate::platform::{Folder, Kind, entry_missing, met_a_link};
 
 /// The extensions of the files a scan takes to be audio. A file Symphonia
@@ -43,9 +43,10 @@ pub type FolderId = (u64, u64);
 pub(crate) struct Walked {
     /// Every audio file, in the order of their paths.
     pub(crate) files: Vec<Seen>,
-    /// Each folder's own images, by the folder's path relative to the
-    /// root, in the order of their names.
-    pub(crate) images: BTreeMap<String, Vec<Seen>>,
+    /// Images in preference order, keyed by the audio folder.
+    pub(crate) images: local_art::Images,
+    /// Regular image files pending classification until the walk completes.
+    image_files: Vec<Seen>,
     /// Every file that may be a sidecar, by its name and size, in the order
     /// of their paths: a rip log, a CUE sheet, a checksum report, or a text
     /// file that may be a rip log. See "Disc layouts" in
@@ -112,9 +113,7 @@ fn unreadable(walked: &mut Walked, rel: &str) {
     };
     walked.files.retain(|seen| !inside(&seen.path));
     walked.sidecars.retain(|seen| !inside(&seen.path));
-    walked
-        .images
-        .retain(|folder, _| folder != rel && !inside(folder));
+    walked.image_files.retain(|file| !inside(&file.path));
     walked.unreadable.retain(|folder| !inside(folder));
     walked.unreadable.push(rel.to_owned());
     walked
@@ -177,7 +176,12 @@ fn list(
             folders.push(path);
             continue;
         }
-        // A link to a file is followed. A link to a folder is not: it
+        // Cover files, like the directories leading to them, must not be links.
+        let image = local_art::extension(text);
+        if image && kind == Kind::Link {
+            continue;
+        }
+        // A link to an audio file or sidecar is followed. A link to a folder is not: it
         // could lead back to where the walk came from. A link that leads
         // nowhere, or round to itself, is passed over. A file removed
         // since the folder was listed is gone, as it would be had the walk
@@ -208,13 +212,13 @@ fn list(
         };
         if is_audio(text) {
             walked.files.push(seen);
-        } else if is_folder_image(text) {
+        } else if image {
             // One too large to read is no folder image, so that a rescan
             // finds the images that were recorded.
             if seen.size > MAX_PICTURE_BYTES as u64 {
                 continue;
             }
-            walked.images.entry(rel.to_owned()).or_default().push(seen);
+            walked.image_files.push(seen);
         } else if layout::kind(text).is_some() && seen.size <= layout::SIDECAR_MAX_BYTES {
             walked.sidecars.push(seen);
         }
@@ -364,9 +368,7 @@ fn walk_by(root: &Path, stop: &AtomicBool, seams: &Seams<'_>) -> Result<Walked, 
     walked.sidecars.sort_by(|a, b| a.path.cmp(&b.path));
     walked.unreadable.sort();
     walked.skipped.sort();
-    for images in walked.images.values_mut() {
-        images.sort_by(|a, b| folder_image_order(&a.path).cmp(&folder_image_order(&b.path)));
-    }
+    walked.images = local_art::index(root, &walked.files, std::mem::take(&mut walked.image_files));
     Ok(walked)
 }
 
@@ -411,7 +413,7 @@ mod tests {
         let walked = walk(root, &AtomicBool::new(false)).unwrap();
         let images: Vec<&str> = walked.images[""]
             .iter()
-            .map(|seen| seen.path.as_str())
+            .map(|seen| seen.file.path.as_str())
             .collect();
         assert_eq!(
             images,
@@ -465,7 +467,7 @@ mod tests {
             .flat_map(|(folder, images)| {
                 images
                     .iter()
-                    .map(move |seen| (folder.as_str(), seen.path.as_str()))
+                    .map(move |seen| (folder.as_str(), seen.file.path.as_str()))
             })
             .collect();
         assert_eq!(images, [("a", "a/Folder.PNG"), ("b", "b/cover.jpg")]);

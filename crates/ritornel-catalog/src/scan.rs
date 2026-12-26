@@ -48,7 +48,7 @@ use crate::media::{
     read_folder_image_with_color,
 };
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
-use crate::walk::{Seen, Walked, file_name, folder_id, folder_of, read_under, walk};
+use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
 
 /// The most sidecar bytes one step reads and records.
@@ -363,12 +363,12 @@ pub struct ScanRun {
 
 /// Whether `walked` matches `prior` by image file name, size, and modification
 /// time.
-fn matches_folder_images(prior: &[FolderImage], walked: &[Seen]) -> bool {
+fn matches_folder_images(prior: &[FolderImage], walked: &[crate::local_art::Candidate]) -> bool {
     prior.len() == walked.len()
         && prior.iter().zip(walked).all(|(known, seen)| {
-            known.name == file_name(&seen.path)
-                && known.picture.size == seen.size
-                && known.mtime_ms == seen.mtime_ms
+            known.name == seen.name
+                && known.picture.size == seen.file.size
+                && known.mtime_ms == seen.file.mtime_ms
         })
 }
 
@@ -746,7 +746,8 @@ impl ScanRun {
                         .get(folder_of(&file.path))
                         .map(|reads| resolve_folder_images(reads, &known.folder_images))
                         .unwrap_or_default();
-                    let updated = (resolved != known.folder_images).then_some(resolved);
+                    let updated =
+                        (known.check_folder || resolved != known.folder_images).then_some(resolved);
                     if updated.is_some() {
                         progress.done += 1;
                     } else {
@@ -806,7 +807,7 @@ impl ScanRun {
     /// concurrency and shared colour deduplication. Returns `false` if the scan
     /// was asked to stop before finishing.
     fn ensure_folder_images(&mut self, folders: &[String], stop: &AtomicBool) -> bool {
-        let mut jobs: Vec<(usize, usize, String, i64)> = Vec::new();
+        let mut jobs = Vec::new();
         let mut counts = Vec::with_capacity(folders.len());
         for (folder_idx, folder) in folders.iter().enumerate() {
             let found = self
@@ -816,7 +817,7 @@ impl ScanRun {
                 .map_or(&[][..], Vec::as_slice);
             counts.push(found.len());
             for (img_idx, image) in found.iter().enumerate() {
-                jobs.push((folder_idx, img_idx, image.path.clone(), image.mtime_ms));
+                jobs.push((folder_idx, img_idx, image));
             }
         }
         if jobs.is_empty() {
@@ -836,12 +837,12 @@ impl ScanRun {
         let mut outcomes: Vec<(usize, usize, String, FolderImageRead)> =
             Vec::with_capacity(jobs.len());
         if workers == 1 {
-            for (folder_idx, img_idx, path, mtime_ms) in jobs {
+            for (folder_idx, img_idx, image) in jobs {
                 if stop.load(Ordering::Relaxed) {
                     return false;
                 }
-                let outcome = read_folder_image_with_color(root, &path, mtime_ms, shared_colors);
-                outcomes.push((folder_idx, img_idx, path, outcome));
+                let outcome = read_folder_image_with_color(root, image, shared_colors);
+                outcomes.push((folder_idx, img_idx, image.file.path.clone(), outcome));
             }
         } else {
             let (send, done) = mpsc::sync_channel(workers);
@@ -851,15 +852,14 @@ impl ScanRun {
                     scope.spawn(move || {
                         loop {
                             let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((folder_idx, img_idx, path, mtime_ms)) =
+                            let Some((folder_idx, img_idx, image)) =
                                 jobs.get(idx).filter(|_| !stop.load(Ordering::Relaxed))
                             else {
                                 break;
                             };
-                            let outcome =
-                                read_folder_image_with_color(root, path, *mtime_ms, shared_colors);
+                            let outcome = read_folder_image_with_color(root, image, shared_colors);
                             if send
-                                .send((*folder_idx, *img_idx, path.clone(), outcome))
+                                .send((*folder_idx, *img_idx, image.file.path.clone(), outcome))
                                 .is_err()
                             {
                                 break;
@@ -1103,9 +1103,9 @@ impl ScanRun {
         let Some(walked) = &self.walked else {
             return Err(Error::Corrupt("a scan with no walk"));
         };
-        self.known = library.known_items(self.source.row)?;
-        self.picture_colors
-            .seed_known(library.colored_image_hashes()?);
+        let colored = library.colored_image_hashes()?;
+        self.known = library.known_items(self.source.row, &colored)?;
+        self.picture_colors.seed_known(colored);
         let mut present: HashSet<&str> = HashSet::with_capacity(walked.files.len());
         let mut unchanged = 0;
         for file in &walked.files {
@@ -1121,10 +1121,13 @@ impl ScanRun {
                 Some(known)
                     if !known.missing
                         && !known.io_failed
+                        && !known.check_embedded
                         && unsigned(known.size) == file.size
                         && known.mtime_ms == file.mtime_ms =>
                 {
-                    if matches_folder_images(&known.folder_images, walked_images) {
+                    if !known.check_folder
+                        && matches_folder_images(&known.folder_images, walked_images)
+                    {
                         unchanged += 1;
                     } else {
                         self.cover_queue.push(file.clone());
