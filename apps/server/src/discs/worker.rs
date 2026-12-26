@@ -1796,6 +1796,9 @@ fn publish_and_import(
         hdcd_map.insert(tr.track_number, tr.hdcd.detected);
     }
     let (htoa, tracks) = types::judged_tracks_from_rip(&rip, &hdcd_map);
+    // Close the checkpoint spool file handle before `mark_completed` deletes
+    // `work/<rip-id>/generations/`, which Windows refuses while open.
+    drop(rip);
     report.htoa = htoa;
     report.tracks = tracks;
     if !staged.outcome().log_text.is_empty() {
