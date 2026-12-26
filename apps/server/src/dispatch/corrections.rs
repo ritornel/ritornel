@@ -115,7 +115,11 @@ pub(crate) fn services_over(
 }
 
 /// The catalogue this build asks: none, in a build without MusicBrainz.
-#[cfg(all(test, not(feature = "musicbrainz")))]
+#[cfg(all(
+    test,
+    not(feature = "musicbrainz"),
+    any(feature = "discogs", feature = "discs")
+))]
 pub(crate) fn catalogue(
     _: &MusicBrainzServer,
     _: Arc<Policy>,

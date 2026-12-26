@@ -149,6 +149,259 @@ fn assert_exact(rip: &mut Rip, disc: &[u32]) {
     assert!(ripped(rip)[..end] == disc[..end], "the rip differs");
 }
 
+struct ObservedDrive {
+    sim: SimDrive,
+    reads: Vec<(Range<i32>, Extras)>,
+    refuse_c2: bool,
+}
+
+impl ObservedDrive {
+    fn new(offset: i32) -> Self {
+        let mut sim = SimDrive::new(toc(), disc(), offset, BLIND);
+        sim.before_start = 2;
+        sim.past_end = 2;
+        Self {
+            sim,
+            reads: Vec::new(),
+            refuse_c2: false,
+        }
+    }
+
+    fn extract(&mut self, options: Options) -> Rip {
+        rip(
+            self,
+            &toc(),
+            options,
+            &Known::default(),
+            &mut |_| None,
+            &mut Quiet,
+        )
+        .unwrap()
+    }
+}
+
+impl Drive for ObservedDrive {
+    fn model(&self) -> &crate::drive::Model {
+        self.sim.model()
+    }
+
+    fn toc(&mut self) -> Result<DiscToc, Fault> {
+        self.sim.toc()
+    }
+
+    fn extras(&self) -> Extras {
+        BLIND
+    }
+
+    fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        self.read_signed(sector as i32, count, extras)
+    }
+
+    fn read_signed(&mut self, sector: i32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        self.reads.push((sector..sector + count as i32, extras));
+        if extras.c2 && self.refuse_c2 {
+            return Err(Fault::Unsupported);
+        }
+        self.sim.read_signed(sector, count, extras)
+    }
+
+    fn reopen(&mut self) -> Result<(), Fault> {
+        self.sim.reopen()
+    }
+
+    fn set_speed(&mut self, _: Option<u16>) {}
+}
+
+#[test]
+fn disabled_lead_in_pads_without_negative_reads() {
+    let mut drive = ObservedDrive::new(-OFFSET);
+    let mut rip = drive.extract(Options {
+        offset: -OFFSET,
+        overread_lead_in: false,
+        strict_edges: true,
+        ..options()
+    });
+    assert!(drive.reads.iter().all(|(r, _)| r.start >= 0));
+    assert!(!rip.overread_lead_in);
+    assert!(rip.tracks[0].edge_uncertain);
+    assert_eq!(rip.beyond_reach, OFFSET as u32);
+    assert_eq!(rip.kept.evidence[0].state, EvidenceState::EdgeUnreachable);
+    assert_eq!(
+        rip.spool.samples(0, OFFSET as usize).unwrap(),
+        [0; OFFSET as usize]
+    );
+}
+
+#[test]
+fn disabled_lead_out_pads_without_reads_beyond_audio() {
+    let mut drive = ObservedDrive::new(OFFSET);
+    let mut rip = drive.extract(Options {
+        overread_lead_out: false,
+        strict_edges: true,
+        ..options()
+    });
+    assert!(drive.reads.iter().all(|(r, _)| r.end <= LEAD_OUT as i32));
+    assert!(!rip.overread_lead_out);
+    assert!(rip.tracks[2].edge_uncertain);
+    assert_eq!(rip.beyond_reach, OFFSET as u32);
+    assert_eq!(
+        rip.kept.evidence.last().unwrap().state,
+        EvidenceState::EdgeUnreachable
+    );
+    let at = i64::from(LEAD_OUT) * SECTOR_SAMPLES as i64 - i64::from(OFFSET);
+    assert_eq!(
+        rip.spool.samples(at, OFFSET as usize).unwrap(),
+        [0; OFFSET as usize]
+    );
+}
+
+#[test]
+fn forced_c2_attempts_unadvertised_reads_until_refused() {
+    for (force, refuse) in [(false, false), (true, false), (true, true)] {
+        let mut drive = ObservedDrive::new(0);
+        drive.refuse_c2 = refuse;
+        let mut rip = drive.extract(Options {
+            mode: RipMode::Burst,
+            offset: 0,
+            c2_force: force,
+            ..options()
+        });
+        assert_eq!(drive.reads[0].1.c2, force);
+        assert_eq!(rip.extras.c2, force && !refuse);
+        if refuse {
+            assert_eq!(drive.reads[0].0, drive.reads[1].0);
+            assert!(drive.reads[1..].iter().all(|(_, extras)| !extras.c2));
+            assert_eq!(rip.c2_status, C2Status::NotOffered);
+        }
+        assert_eq!(ripped(&mut rip), drive.sim.audio);
+    }
+}
+
+#[test]
+fn selected_retry_preserves_other_uncertain_tracks() {
+    let mut drive = ObservedDrive::new(OFFSET);
+    drive.sim.damage = vec![Damage::Dead(900..902), Damage::Dead(1400..1402)];
+    let mut held = drive.extract(Options {
+        cache: 0,
+        rereads: 1,
+        ..options()
+    });
+    assert!(!held.tracks[1].sure() && !held.tracks[2].sure());
+    let before = ripped(&mut held);
+    let evidence = held.kept.evidence.clone();
+    let third = serde_json::to_value(&held.tracks[2]).unwrap();
+    drive.reads.clear();
+    drive.sim.damage.clear();
+    let mut result = again_tracks(
+        &mut drive,
+        held,
+        &Known::default(),
+        &mut |_| None,
+        &mut Quiet,
+        Some(&[2]),
+    )
+    .unwrap();
+    assert!(drive.reads.iter().any(|(r, _)| r.contains(&900)));
+    assert!(
+        drive
+            .reads
+            .iter()
+            .all(|(r, _)| r.start >= 600 && r.end <= 1200)
+    );
+    assert!(result.tracks[1].sure());
+    assert!(!result.tracks[2].sure());
+    assert_eq!(serde_json::to_value(&result.tracks[2]).unwrap(), third);
+    let after = ripped(&mut result);
+    assert_eq!(track(&after, 0), track(&before, 0));
+    assert_eq!(track(&after, 1), track(&drive.sim.audio, 1));
+    assert_eq!(track(&after, 2), track(&before, 2));
+    assert_eq!(result.kept.evidence[..=600], evidence[..=600]);
+    assert_eq!(result.kept.evidence[1200..], evidence[1200..]);
+    assert!(result.kept.doubtful_sectors.contains(&1400));
+}
+
+#[test]
+fn selected_retry_test_and_copy_with_nonzero_offset_verifies_track() {
+    let mut drive = ObservedDrive::new(OFFSET);
+    drive.sim.damage = vec![Damage::Dead(900..902), Damage::Dead(1400..1402)];
+    let mut held = drive.extract(Options {
+        mode: RipMode::TestAndCopy,
+        cache: 0,
+        rereads: 1,
+        ..options()
+    });
+    assert!(!held.tracks[1].sure() && !held.tracks[2].sure());
+    let before = ripped(&mut held);
+    let evidence = held.kept.evidence.clone();
+    let third = serde_json::to_value(&held.tracks[2]).unwrap();
+
+    drive.reads.clear();
+    drive.sim.damage.clear();
+    let mut result = again_tracks(
+        &mut drive,
+        held,
+        &Known::default(),
+        &mut |_| None,
+        &mut Quiet,
+        Some(&[2]),
+    )
+    .unwrap();
+    assert!(
+        result.tracks[1].test_copy_verified
+            && !result.tracks[1].test_copy_inconclusive
+            && result.tracks[1].sure(),
+        "scoped Test & Copy retry with nonzero offset must verify track 2: {:?}",
+        result.tracks[1]
+    );
+    assert!(!result.tracks[2].sure());
+    assert_eq!(serde_json::to_value(&result.tracks[2]).unwrap(), third);
+    let after = ripped(&mut result);
+    assert_eq!(track(&after, 0), track(&before, 0));
+    assert_eq!(track(&after, 1), track(&drive.sim.audio, 1));
+    assert_eq!(track(&after, 2), track(&before, 2));
+    assert_eq!(result.kept.evidence[..=600], evidence[..=600]);
+    assert_eq!(result.kept.evidence[1200..], evidence[1200..]);
+}
+
+#[test]
+fn selected_retry_short_track_defeats_nonzero_cache() {
+    // Track 2 is 600 sectors long, smaller than cache = 650, so restricting
+    // filler reads to track 2 cannot defeat the cache, while disc-wide filler
+    // reads across tracks 1 and 3 (~1,145 apart sectors) flush it cleanly
+    // without modifying any other track's bytes or evidence.
+    let mut drive = ObservedDrive::new(OFFSET);
+    drive.sim.damage = vec![Damage::Dead(900..902)];
+    let mut held = drive.extract(Options {
+        cache: 650,
+        rereads: 1,
+        ..options()
+    });
+    assert!(!held.tracks[1].sure());
+    let before = ripped(&mut held);
+    let evidence = held.kept.evidence.clone();
+
+    drive.sim.damage.clear();
+    let mut result = again_tracks(
+        &mut drive,
+        held,
+        &Known::default(),
+        &mut |_| None,
+        &mut Quiet,
+        Some(&[2]),
+    )
+    .unwrap();
+    assert!(
+        result.tracks[1].sure() && result.cache_defeated,
+        "short-track scoped retry must flush cache using disc-wide filler reads"
+    );
+    let after = ripped(&mut result);
+    assert_eq!(track(&after, 0), track(&before, 0));
+    assert_eq!(track(&after, 1), track(&drive.sim.audio, 1));
+    assert_eq!(track(&after, 2), track(&before, 2));
+    assert_eq!(result.kept.evidence[..=600], evidence[..=600]);
+    assert_eq!(result.kept.evidence[1200..], evidence[1200..]);
+}
+
 #[test]
 fn clean_disc_others_have_ripped_is_read_once() {
     let disc = disc();

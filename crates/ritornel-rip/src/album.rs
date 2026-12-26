@@ -305,31 +305,6 @@ impl Album {
             })
             .collect()
     }
-
-    /// Constructs a manually entered [`Album`].
-    pub fn from_manual(title: String, artist: String, track_titles: Vec<String>) -> Self {
-        let artist_credit = Credit::single(artist);
-        let songs = track_titles
-            .into_iter()
-            .map(|track_title| Song {
-                title: track_title,
-                artist: artist_credit.clone(),
-                recording_id: String::new(),
-                track_id: String::new(),
-                isrcs: Vec::new(),
-                composer: None,
-            })
-            .collect();
-        Self {
-            title,
-            artist: artist_credit,
-            disc: 1,
-            discs: 1,
-            songs,
-            source: MetadataSource::Manual,
-            ..Self::default()
-        }
-    }
 }
 
 fn song_from_detail(track: &DetailTrack, fallback_artist: &Credit) -> Song {
@@ -456,13 +431,6 @@ pub fn rank(albums: &mut [Album], barcode: Option<&str>) {
 /// where `toc` is `{first}+{last}+{lead_out}+{offsets...}`, with the standard
 /// 150-sector lead-in added to the lead-out and every Session 1 track start
 /// offset.
-///
-/// Note: `DiscToc::musicbrainz` in `toc.rs` currently excludes Session 1 data
-/// tracks and computes Enhanced CD lead-out via `data.start - SESSION_GAP`; it
-/// should be aligned to this same Session 1 rule in Wave 2. Here we derive
-/// `id` from the exact Session 1 TOC (falling back to `toc.musicbrainz()` only
-/// if Session 1 does not start at track 1) so the `id` and `toc` query
-/// parameters always agree.
 pub fn musicbrainz_submit_url(toc: &DiscToc) -> Option<String> {
     const SESSION_GAP: u32 = 11_400;
     let audio = toc.audio();

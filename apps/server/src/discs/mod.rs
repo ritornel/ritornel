@@ -64,7 +64,10 @@ pub(crate) trait Host: std::fmt::Debug + Send + Sync {
     fn toc(&self, disc: &str) -> Result<DiscToc, Fault>;
     fn open(
         &self,
+        disc_name: Option<&str>,
         model: &Model,
+        stable_id: Option<&str>,
+        serial: Option<&str>,
         toc: &DiscToc,
         waiting: &mut dyn FnMut(&Fault) -> bool,
     ) -> Result<Box<dyn Drive>, Fault>;
@@ -98,11 +101,37 @@ impl Host for System {
 
     fn open(
         &self,
+        disc_name: Option<&str>,
         model: &Model,
+        stable_id: Option<&str>,
+        serial: Option<&str>,
         toc: &DiscToc,
         waiting: &mut dyn FnMut(&Fault) -> bool,
     ) -> Result<Box<dyn Drive>, Fault> {
-        real::open_when_ready(model, toc, waiting)
+        const SPIN_UP: Duration = Duration::from_secs(60);
+        const TURNED_AWAY: u32 = 5;
+        let began = Instant::now();
+        let mut denied = 0_u32;
+        loop {
+            let fault = match real::open_matching(disc_name, model, stable_id, serial, toc) {
+                Ok(opened) => return Ok(opened),
+                Err(fault) => fault,
+            };
+            denied = if fault == Fault::Denied {
+                denied + 1
+            } else {
+                0
+            };
+            let may_pass = match fault {
+                Fault::Unreadable | Fault::Gone => began.elapsed() < SPIN_UP,
+                Fault::Denied => denied < TURNED_AWAY,
+                _ => false,
+            };
+            if !(may_pass && waiting(&fault)) {
+                return Err(fault);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     fn eject(&self, disc: &str) -> Result<(), Fault> {
@@ -212,6 +241,7 @@ pub(crate) struct Discs {
     host: Arc<dyn Host>,
     default_folder: Option<PathBuf>,
     store: DiscsStore,
+    epoch_persisted: AtomicBool,
     boot_id: BootId,
     /// Made when first needed, backed by `store.cache_dir()`.
     lookup: OnceLock<Option<Lookup>>,
@@ -238,7 +268,7 @@ pub(crate) struct Seen {
     pub(crate) looked: Option<Instant>,
     pub(crate) looking: bool,
     pub(crate) revision: u64,
-    pub(crate) media_rev_base: u64,
+    pub(crate) next_media_rev: u64,
     pub(crate) last_progress_emit: Option<Instant>,
     pub(crate) closed: bool,
 }
@@ -252,7 +282,7 @@ impl Default for Seen {
             looked: None,
             looking: false,
             revision: 1,
-            media_rev_base: 0,
+            next_media_rev: 0,
             last_progress_emit: None,
             closed: false,
         }
@@ -380,6 +410,31 @@ fn named(number: usize) -> String {
 }
 
 impl Seen {
+    /// Returns a strictly increasing `media_rev` across all slots for this boot.
+    pub(crate) fn bump_media_rev(&mut self) -> u64 {
+        self.next_media_rev = self.next_media_rev.saturating_add(1);
+        self.next_media_rev
+    }
+
+    pub(crate) fn load_slot(&mut self, idx: usize, toc: DiscToc, identifying: bool) -> u64 {
+        let rev = self.bump_media_rev();
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.load(toc, identifying, rev);
+        }
+        rev
+    }
+
+    pub(crate) fn empty_slot(&mut self, idx: usize) {
+        let needs_bump = self
+            .slots
+            .get(idx)
+            .is_some_and(|s| s.disc.is_some() || s.state != DiscDriveState::Empty);
+        let rev = needs_bump.then(|| self.bump_media_rev());
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.empty(rev);
+        }
+    }
+
     /// Matches discovered physical drives to existing slots by:
     /// 1. `stable_id`
     /// 2. `serial` + model
@@ -474,7 +529,7 @@ impl Seen {
                         drive.model.clone(),
                         drive.serial.clone(),
                         drive.stable_id.clone(),
-                        self.media_rev_base,
+                        self.next_media_rev,
                     ));
                     id
                 })
@@ -535,10 +590,10 @@ impl Slot {
             )
     }
 
-    pub(crate) fn load(&mut self, toc: DiscToc, identifying: bool) {
+    pub(crate) fn load(&mut self, toc: DiscToc, identifying: bool, media_rev: u64) {
         let (htoa, tracks) = types::initial_tracks_from_toc(&toc);
         let has_audio = !toc.audio().is_empty();
-        self.media_rev = self.media_rev.saturating_add(1);
+        self.media_rev = media_rev;
         self.rip_id = None;
         self.problem = None;
         self.phase = None;
@@ -587,9 +642,9 @@ impl Slot {
         });
     }
 
-    pub(crate) fn empty(&mut self) {
-        if self.disc.is_some() || self.state != DiscDriveState::Empty {
-            self.media_rev = self.media_rev.saturating_add(1);
+    pub(crate) fn empty(&mut self, next_rev: Option<u64>) {
+        if let Some(rev) = next_rev {
+            self.media_rev = rev;
         }
         self.state = DiscDriveState::Empty;
         self.disc = None;
@@ -730,6 +785,7 @@ impl Loaded {
             tracks: self.tracks.clone(),
             effective_options,
             has_cover,
+            generation: None,
             cover_edition: has_cover.then(|| self.edition.clone()).flatten(),
             cover_cleared: false,
             published_cover_file: None,
@@ -786,12 +842,16 @@ impl Loaded {
 }
 
 /// Runs startup reconciliation on `discs/profiles` and `discs/work` before
-/// generic job requeueing.
+/// generic job requeueing. Does nothing when `<data-dir>/discs/` does not yet
+/// exist so servers that never use CD ripping leave the data directory clean.
 pub(crate) fn reconcile_on_startup(
     data_dir: &Path,
     library_id: Option<Id>,
     now: &str,
 ) -> std::io::Result<()> {
+    if !data_dir.join("discs").exists() {
+        return Ok(());
+    }
     let store = DiscsStore::new(data_dir)?;
     store.profiles().reconcile_on_startup()?;
     if let Some(lib_id) = library_id {
@@ -817,19 +877,19 @@ pub(crate) fn reconcile_on_startup(
 
 impl Discs {
     pub(crate) fn new(run: DiscsRun, data_dir: &Path, boot_id: Id) -> Result<Self, crate::Error> {
-        let store = DiscsStore::new(data_dir).map_err(|source| crate::Error::Io {
-            doing: "prepare",
-            path: data_dir.join("discs"),
-            source,
-        })?;
-        let media_rev_base =
-            store
+        let store = DiscsStore::open_lazy(data_dir);
+        let (media_rev_base, epoch_persisted) = if store.exists() {
+            let base = store
                 .advance_media_rev_epoch()
                 .map_err(|source| crate::Error::Io {
                     doing: "advance media_rev epoch",
                     path: data_dir.join("discs"),
                     source,
                 })?;
+            (base, true)
+        } else {
+            (0, false)
+        };
         let host: Arc<dyn Host> = {
             #[cfg(test)]
             if let Some(custom) = run.host {
@@ -854,10 +914,11 @@ impl Discs {
             host,
             default_folder: run.folder,
             store,
+            epoch_persisted: AtomicBool::new(epoch_persisted),
             boot_id: BootId::from(boot_id),
             lookup: OnceLock::new(),
             state: Mutex::new(Seen {
-                media_rev_base,
+                next_media_rev: media_rev_base,
                 ..Seen::default()
             }),
             profiles_lock: Mutex::new(()),
@@ -868,6 +929,20 @@ impl Discs {
             #[cfg(test)]
             before_import_hook: TestHook::default(),
         })
+    }
+
+    /// Ensures `<data-dir>/discs/` and `media_rev_epoch.json` are durably
+    /// persisted BEFORE any `media_rev` is exposed to clients on a fresh boot,
+    /// so subsequent boots always start strictly above observed revisions.
+    pub(crate) fn ensure_epoch_persisted(&self) -> std::io::Result<()> {
+        if !self.epoch_persisted.swap(true, Ordering::AcqRel)
+            && let Err(error) = self.store.advance_media_rev_epoch()
+        {
+            self.epoch_persisted.store(false, Ordering::Release);
+            tracing::warn!(%error, "could not persist media_rev epoch");
+            return Err(error);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1033,6 +1108,7 @@ impl Discs {
     pub(crate) fn lookup_client(&self) -> Option<&Lookup> {
         self.lookup
             .get_or_init(|| {
+                let _ = self.store.ensure_ready();
                 Lookup::new()
                     .map(|l| l.with_cache_dir(self.store.cache_dir()))
                     .ok()
@@ -1302,8 +1378,15 @@ impl Discs {
     }
 
     pub(crate) fn load_workspace_report(&self, rip_id: &str) -> Option<types::StoredRipReport> {
+        let active_gen = self
+            .store
+            .workspaces()
+            .load(rip_id)
+            .ok()
+            .and_then(|m| m.active_generation.map(|g| g.generation));
         if let Ok(Some(bytes)) = self.store.workspaces().load_published_report(rip_id)
-            && let Ok(report) = serde_json::from_slice(&bytes)
+            && let Ok(report) = serde_json::from_slice::<types::StoredRipReport>(&bytes)
+            && report.generation == active_gen
         {
             return Some(report);
         }
@@ -1690,6 +1773,20 @@ impl Discs {
             })
             .collect();
 
+        // Persist the boot media_rev epoch BEFORE acquiring state and exposing
+        // the first media revision, so a restart can never reuse an observed
+        // revision. Skip creation when no disc TOC has been loaded yet.
+        let will_expose_disc = tables.iter().any(|t| matches!(t, Some(Ok(_))));
+        if will_expose_disc
+            && !self.epoch_persisted.load(Ordering::Acquire)
+            && self.ensure_epoch_persisted().is_err()
+        {
+            let mut seen = lock(&self.state);
+            seen.looked = Some(Instant::now());
+            seen.looking = false;
+            return;
+        }
+
         let auto_lookup = core.disc_auto_lookup_enabled();
         let mut to_identify = Vec::new();
         let mut to_check_in_library = Vec::new();
@@ -1706,74 +1803,106 @@ impl Discs {
                     }
                     continue;
                 }
-                let Some(slot) = seen.slots.iter_mut().find(|slot| slot.id == place) else {
+                let Some(idx) = seen.slots.iter().position(|slot| slot.id == place) else {
                     continue;
                 };
-                slot.seen = now;
-                if slot.busy() {
-                    continue;
+                enum SlotAction {
+                    None,
+                    Load {
+                        toc: DiscToc,
+                        will_identify: bool,
+                        slot_id: String,
+                    },
+                    BumpHeld,
+                    Empty,
                 }
-                let was_unloaded = slot.disc_name.is_none() || slot.empty_since.is_some();
-                if slot.disc_name != drive.disc {
-                    slot.disc_name.clone_from(&drive.disc);
-                    changed = true;
-                }
-                let denied = matches!(table, Some(Err(Fault::Denied)));
-                if slot.disc.is_none() {
-                    let new_problem = denied.then(|| DENIED.to_owned());
-                    if slot.problem != new_problem {
-                        slot.problem = new_problem;
+                let action = {
+                    let Some(slot) = seen.slots.get_mut(idx) else {
+                        continue;
+                    };
+                    slot.seen = now;
+                    if slot.busy() {
+                        continue;
+                    }
+                    let was_unloaded = slot.disc_name.is_none() || slot.empty_since.is_some();
+                    if slot.disc_name != drive.disc {
+                        slot.disc_name.clone_from(&drive.disc);
                         changed = true;
                     }
-                }
-                match table.and_then(Result::ok) {
-                    Some(toc) => {
-                        slot.empty_since = None;
-                        let toc_changed = slot.disc.as_ref().is_none_or(|disc| disc.toc != toc);
-                        if toc_changed {
-                            let will_identify = auto_lookup && !toc.audio().is_empty();
-                            slot.load(toc.clone(), will_identify);
-                            if let Some(disc_id) = toc.musicbrainz() {
-                                to_check_in_library.push((
-                                    slot.id.clone(),
-                                    slot.media_rev,
-                                    disc_id,
-                                ));
-                            }
-                            if will_identify {
-                                to_identify.push((slot.id.clone(), slot.media_rev, toc));
-                            }
+                    let denied = matches!(table, Some(Err(Fault::Denied)));
+                    if slot.disc.is_none() {
+                        let new_problem = denied.then(|| DENIED.to_owned());
+                        if slot.problem != new_problem {
+                            slot.problem = new_problem;
                             changed = true;
-                        } else if was_unloaded {
-                            // A disc was observed removed and reinserted (even with the
-                            // exact same TOC): always increment media_rev monotonically!
-                            if slot.holds_rip() {
-                                slot.media_rev = slot.media_rev.saturating_add(1);
-                            } else {
+                        }
+                    }
+                    match table.and_then(Result::ok) {
+                        Some(toc) => {
+                            slot.empty_since = None;
+                            let toc_changed = slot.disc.as_ref().is_none_or(|disc| disc.toc != toc);
+                            if toc_changed {
                                 let will_identify = auto_lookup && !toc.audio().is_empty();
-                                slot.load(toc.clone(), will_identify);
-                                if let Some(disc_id) = toc.musicbrainz() {
-                                    to_check_in_library.push((
-                                        slot.id.clone(),
-                                        slot.media_rev,
-                                        disc_id,
-                                    ));
+                                SlotAction::Load {
+                                    toc,
+                                    will_identify,
+                                    slot_id: slot.id.clone(),
                                 }
-                                if will_identify {
-                                    to_identify.push((slot.id.clone(), slot.media_rev, toc));
+                            } else if was_unloaded {
+                                if slot.holds_rip() {
+                                    SlotAction::BumpHeld
+                                } else {
+                                    let will_identify = auto_lookup && !toc.audio().is_empty();
+                                    SlotAction::Load {
+                                        toc,
+                                        will_identify,
+                                        slot_id: slot.id.clone(),
+                                    }
                                 }
+                            } else {
+                                SlotAction::None
                             }
-                            changed = true;
                         }
-                    }
-                    None if drive.disc.is_none() => {
-                        let since = *slot.empty_since.get_or_insert(now);
-                        if since.elapsed() >= GONE && !slot.holds_rip() && slot.disc.is_some() {
-                            slot.empty();
-                            changed = true;
+                        None if drive.disc.is_none() => {
+                            let since = *slot.empty_since.get_or_insert(now);
+                            if since.elapsed() >= GONE && !slot.holds_rip() && slot.disc.is_some() {
+                                SlotAction::Empty
+                            } else {
+                                SlotAction::None
+                            }
                         }
+                        None => SlotAction::None,
                     }
-                    None => {}
+                };
+                match action {
+                    SlotAction::None => {}
+                    SlotAction::Load {
+                        toc,
+                        will_identify,
+                        slot_id,
+                    } => {
+                        let rev = seen.load_slot(idx, toc.clone(), will_identify);
+                        if let Some(disc_id) = toc.musicbrainz() {
+                            to_check_in_library.push((slot_id.clone(), rev, disc_id));
+                        }
+                        if will_identify {
+                            to_identify.push((slot_id, rev, toc));
+                        }
+                        changed = true;
+                    }
+                    SlotAction::BumpHeld => {
+                        // A disc was observed removed and reinserted (even with the
+                        // exact same TOC): always increment media_rev monotonically!
+                        let rev = seen.bump_media_rev();
+                        if let Some(slot) = seen.slots.get_mut(idx) {
+                            slot.media_rev = rev;
+                        }
+                        changed = true;
+                    }
+                    SlotAction::Empty => {
+                        seen.empty_slot(idx);
+                        changed = true;
+                    }
                 }
             }
             // Never drop busy, reserved, or held-rip slots on transient disconnect or empty poll.
@@ -1940,7 +2069,10 @@ mod simulated {
 
         fn open(
             &self,
+            _disc_name: Option<&str>,
             _model: &Model,
+            _stable_id: Option<&str>,
+            _serial: Option<&str>,
             _toc: &DiscToc,
             _waiting: &mut dyn FnMut(&Fault) -> bool,
         ) -> Result<Box<dyn Drive>, Fault> {

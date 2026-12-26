@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{
-    AutoTrigger, DiscCalibrateCheck, DiscDriveState, DiscEffectiveOptions, DiscKeepExpectedState,
-    DiscLookupAction, DiscLookupSource, DiscManualMetadata, DiscPhase, DiscTrackDetail,
-    DiscTrackState, Id, ReleaseId,
+    AutoTrigger, DiscC2Mode, DiscCalibrateCheck, DiscDriveState, DiscEffectiveOptions,
+    DiscKeepExpectedState, DiscLookupAction, DiscLookupSource, DiscManualMetadata, DiscPhase,
+    DiscTrackDetail, DiscTrackState, Id, ReleaseId,
 };
 use ritornel_engine::{Job, JobState, JobStop};
 use ritornel_rip::accuraterip::Pressing;
@@ -23,7 +23,7 @@ use ritornel_rip::drive::{Fault, Model};
 use ritornel_rip::extract::{self, Event, Options, Phase, Rip, State, Watch};
 use ritornel_rip::log::LookupSummary;
 use ritornel_rip::lookup::{Cover, KnownWithStatus, LookupOutcome, LookupPolicy};
-use ritornel_rip::toc::{DiscToc, Entry};
+use ritornel_rip::toc::DiscToc;
 use ritornel_rip::verify::{self, DatabaseVerificationStatus, VerifyReport};
 use ritornel_rip::write::{
     self, About, DriveLogInfo, WriteOptions, next_free_destination, publish_staged_dir,
@@ -159,78 +159,129 @@ pub(crate) fn stopping(core: &Core, job: &Job) {
 }
 
 /// Reverts slot/workspace state when a queued disc job is canceled before being
-/// claimed by the worker.
+/// claimed by the worker. Restores `Held`/`SavedUnimported`/`Interrupted` slot
+/// states BEFORE `release_job_ops` clears `active_job_id`.
 pub(crate) fn cancelled_unclaimed(core: &Core, job: &Job) {
     let discs = core.discs();
-    discs.release_job_ops(job.public_id);
+    let workspaces = discs.store().workspaces();
     let now = crate::logs::utc(core.now_ms());
+    let wire_id = job.public_id.into();
     match job.kind.as_str() {
         JOB_RIP => {
             if let Ok(params) = serde_json::from_str::<RipJobParams>(&job.params_json) {
                 if params.retry {
-                    let _ = discs
-                        .store()
-                        .workspaces()
-                        .revert_to_held(&params.rip_id, None, &now);
+                    let _ = workspaces.revert_to_held(&params.rip_id, None, &now);
                 }
+                let restored_state = if params.retry {
+                    workspaces
+                        .load(&params.rip_id)
+                        .ok()
+                        .map(|m| types::map_workspace_state(m.state))
+                        .unwrap_or(DiscDriveState::Held)
+                } else {
+                    DiscDriveState::Ready
+                };
                 let mut seen = lock(discs.state());
                 for slot in &mut seen.slots {
-                    if slot.active_job_id == Some(job.public_id.into()) {
+                    if slot.active_job_id == Some(wire_id) {
                         slot.active_job_id = None;
                         slot.phase = None;
                         slot.progress_percent = None;
                         slot.speed_x100 = None;
                         slot.remaining = None;
-                        slot.state = if params.retry {
-                            DiscDriveState::Held
-                        } else if slot.disc.is_some() {
-                            DiscDriveState::Ready
+                        slot.away = false;
+                        if params.retry {
+                            slot.state = restored_state.clone();
                         } else {
-                            DiscDriveState::Empty
-                        };
+                            if slot.rip_id.as_deref() == Some(params.rip_id.as_str()) {
+                                slot.rip_id = None;
+                            }
+                            slot.state = if slot.disc.is_some() {
+                                DiscDriveState::Ready
+                            } else {
+                                DiscDriveState::Empty
+                            };
+                        }
                     }
                 }
                 drop(seen);
+                discs.release_job_ops(job.public_id);
                 discs.emit_now(core);
+                return;
             }
         }
         JOB_KEEP => {
             if let Ok(params) = serde_json::from_str::<KeepJobParams>(&job.params_json) {
+                let fallback = match params.expected_state {
+                    DiscKeepExpectedState::Held => DiscDriveState::Held,
+                    DiscKeepExpectedState::SavedUnimported => DiscDriveState::SavedUnimported,
+                };
+                let restored_state = workspaces
+                    .load(&params.rip_id)
+                    .ok()
+                    .map(|m| types::map_workspace_state(m.state))
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            DiscDriveState::Held
+                                | DiscDriveState::SavedUnimported
+                                | DiscDriveState::Interrupted
+                        )
+                    })
+                    .unwrap_or(fallback);
                 let mut seen = lock(discs.state());
                 for slot in &mut seen.slots {
-                    if slot.active_job_id == Some(job.public_id.into()) {
+                    if slot.active_job_id == Some(wire_id) {
                         slot.active_job_id = None;
                         slot.phase = None;
-                        slot.state = match params.expected_state {
-                            DiscKeepExpectedState::Held => DiscDriveState::Held,
-                            DiscKeepExpectedState::SavedUnimported => {
-                                DiscDriveState::SavedUnimported
-                            }
-                        };
+                        slot.progress_percent = None;
+                        slot.speed_x100 = None;
+                        slot.remaining = None;
+                        slot.away = false;
+                        slot.state = restored_state.clone();
                     }
                 }
                 drop(seen);
+                discs.release_job_ops(job.public_id);
                 discs.emit_now(core);
+                return;
             }
         }
         JOB_LOOKUP | JOB_CALIBRATE => {
             let mut seen = lock(discs.state());
             for slot in &mut seen.slots {
-                if slot.active_job_id == Some(job.public_id.into()) {
+                if slot.active_job_id == Some(wire_id) {
                     slot.active_job_id = None;
                     slot.phase = None;
-                    slot.state = if slot.disc.is_some() {
-                        DiscDriveState::Ready
-                    } else {
-                        DiscDriveState::Empty
-                    };
+                    slot.away = false;
+                    let held_state = slot.rip_id.as_deref().and_then(|rip_id| {
+                        let m = workspaces.load(rip_id).ok()?;
+                        let mapped = types::map_workspace_state(m.state);
+                        matches!(
+                            mapped,
+                            DiscDriveState::Held
+                                | DiscDriveState::SavedUnimported
+                                | DiscDriveState::Interrupted
+                        )
+                        .then_some(mapped)
+                    });
+                    slot.state = held_state.unwrap_or_else(|| {
+                        if slot.disc.is_some() {
+                            DiscDriveState::Ready
+                        } else {
+                            DiscDriveState::Empty
+                        }
+                    });
                 }
             }
             drop(seen);
+            discs.release_job_ops(job.public_id);
             discs.emit_now(core);
+            return;
         }
         _ => {}
     }
+    discs.release_job_ops(job.public_id);
 }
 
 fn dispatch_worker(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>, stop: &Arc<AtomicBool>) {
@@ -488,15 +539,20 @@ fn run_lookup_job(
         Err(e) => return finish_job(core, job.id, JobState::Failed, Some(e.to_string()), None),
     };
     let discs = core.discs();
-    let toc = discs.with(&params.drive, |slot| {
+    let snap = discs.with(&params.drive, |slot| {
         if slot.media_rev != params.media_rev {
             return None;
         }
-        slot.state = DiscDriveState::Identifying;
+        let restore_state = if slot.holds_rip() {
+            slot.state.clone()
+        } else {
+            slot.state = DiscDriveState::Identifying;
+            DiscDriveState::Ready
+        };
         slot.problem = None;
-        slot.disc.as_ref().map(|d| d.toc.clone())
+        slot.disc.as_ref().map(|d| (d.toc.clone(), restore_state))
     });
-    let Some(Some(toc)) = toc else {
+    let Some(Some((toc, restore_state))) = snap else {
         clear_slot_job(discs, &params.drive, job.public_id, None);
         discs.emit_now(core);
         return finish_job(
@@ -510,12 +566,7 @@ fn run_lookup_job(
     discs.emit_now(core);
 
     if is_canceled(cancel, stop) {
-        clear_slot_job(
-            discs,
-            &params.drive,
-            job.public_id,
-            Some(DiscDriveState::Ready),
-        );
+        clear_slot_job(discs, &params.drive, job.public_id, Some(restore_state));
         discs.emit_now(core);
         return finish_job(core, job.id, JobState::Canceled, None, None);
     }
@@ -531,12 +582,7 @@ fn run_lookup_job(
     );
 
     if is_canceled(cancel, stop) {
-        clear_slot_job(
-            discs,
-            &params.drive,
-            job.public_id,
-            Some(DiscDriveState::Ready),
-        );
+        clear_slot_job(discs, &params.drive, job.public_id, Some(restore_state));
         discs.emit_now(core);
         return finish_job(core, job.id, JobState::Canceled, None, None);
     }
@@ -554,7 +600,7 @@ fn run_lookup_job(
             slot.active_job_id = None;
             slot.phase = None;
             if slot.state == DiscDriveState::Identifying {
-                slot.state = DiscDriveState::Ready;
+                slot.state = restore_state.clone();
             }
         }
     });
@@ -589,9 +635,15 @@ fn run_rip_job(
         slot.progress_percent = Some(0);
         slot.speed_x100 = None;
         slot.remaining = None;
-        Some((slot.model.clone(), disc))
+        Some((
+            slot.disc_name.clone(),
+            slot.model.clone(),
+            slot.stable_id.clone(),
+            slot.serial.clone(),
+            disc,
+        ))
     });
-    let Some(Some((model, mut disc))) = snap else {
+    let Some(Some((disc_name, model, stable_id, serial, mut disc))) = snap else {
         clear_slot_job(discs, &params.drive, job.public_id, None);
         discs.emit_now(core);
         return finish_job(
@@ -619,11 +671,8 @@ fn run_rip_job(
             u32,
         )> {
             let manifest = workspaces.load(&params.rip_id)?;
-            let next_gen = manifest
-                .active_generation
-                .as_ref()
-                .map_or(0, |g| g.generation)
-                + 1;
+            let active_gen = manifest.active_generation.as_ref().map(|g| g.generation);
+            let next_gen = active_gen.unwrap_or(0) + 1;
             let mut loaded = workspaces.load_active_generation_files(&params.rip_id)?;
             let mut cover = loaded.cover.map(|(bytes, mime)| Cover { bytes, mime });
             let prior_report: StoredRipReport = match workspaces
@@ -631,6 +680,7 @@ fn run_rip_job(
                 .ok()
                 .flatten()
                 .and_then(|bytes| serde_json::from_slice::<StoredRipReport>(&bytes).ok())
+                .filter(|persisted| persisted.generation == active_gen)
             {
                 Some(persisted) => {
                     if persisted.cover_cleared {
@@ -813,17 +863,15 @@ fn run_rip_job(
         discs.with(&params.drive, |slot| {
             if let Some(d) = &mut slot.disc {
                 for track in &mut d.tracks {
-                    if !track.is_data && track.state == DiscTrackState::Uncertain {
-                        let selected = params
+                    if !track.is_data
+                        && track.state == DiscTrackState::Uncertain
+                        && params
                             .tracks
                             .as_ref()
-                            .is_none_or(|sel| sel.contains(&(track.number as u8)));
+                            .is_none_or(|sel| sel.contains(&(track.number as u8)))
+                    {
                         track.read_duration_ms = 0;
-                        track.state = if selected {
-                            DiscTrackState::Waiting
-                        } else {
-                            DiscTrackState::Skipped
-                        };
+                        track.state = DiscTrackState::Waiting;
                     }
                 }
             }
@@ -854,6 +902,9 @@ fn run_rip_job(
         &mut disc,
         &effective_opts,
         ReadContext {
+            disc_name,
+            stable_id,
+            serial,
             policy,
             prior_held,
             cancel,
@@ -947,15 +998,19 @@ fn run_rip_job(
             disc.htoa = htoa;
             disc.tracks = tracks;
 
-            // Fetch edition-specific cover if online & not cached yet.
+            // Fetch edition-specific cover if online & not cached yet, normalizing
+            // WebP covers to JPEG so persistence and publishing always succeed.
             let cover_for_gen = if disc.manual_metadata.is_some() {
                 None
             } else {
-                resolve_cover_for_rip(core, &mut disc, policy).or(prior_cover)
+                resolve_cover_for_rip(core, &mut disc, policy)
+                    .or(prior_cover)
+                    .and_then(types::normalize_cover_for_publish)
             };
 
             // Persist generational workspace durably BEFORE deciding Held vs Auto-Add!
             let mut report = disc.to_stored_report(Some(effective_opts.clone()));
+            report.generation = Some(next_generation);
             report.has_cover = cover_for_gen.is_some();
             report.cover_edition = cover_for_gen.as_ref().and_then(|_| disc.edition.clone());
             let persisted = persist_generation(
@@ -1067,6 +1122,9 @@ fn run_rip_job(
 }
 
 struct ReadContext<'a> {
+    disc_name: Option<String>,
+    stable_id: Option<String>,
+    serial: Option<String>,
     policy: LookupPolicy,
     prior_held: Option<Rip>,
     cancel: &'a ritornel_engine::JobCancel,
@@ -1082,6 +1140,9 @@ fn read_disc_with_progress(
     ctx: ReadContext<'_>,
 ) -> Result<(Rip, DriveLogInfo), extract::Error> {
     let ReadContext {
+        disc_name,
+        stable_id,
+        serial,
         policy,
         prior_held,
         cancel,
@@ -1091,12 +1152,19 @@ fn read_disc_with_progress(
     let drive_name = params.drive.clone();
     let mut drive = discs
         .host()
-        .open(model, &disc.toc, &mut |fault| {
-            let away = *fault == Fault::Gone;
-            discs.with(&drive_name, |slot| slot.away = away);
-            discs.emit_progress(core);
-            !is_stopping(cancel, stop)
-        })
+        .open(
+            disc_name.as_deref(),
+            model,
+            stable_id.as_deref(),
+            serial.as_deref(),
+            &disc.toc,
+            &mut |fault| {
+                let away = *fault == Fault::Gone;
+                discs.with(&drive_name, |slot| slot.away = away);
+                discs.emit_progress(core);
+                !is_stopping(cancel, stop)
+            },
+        )
         .map_err(|fault| {
             if is_stopping(cancel, stop) {
                 extract::Error::Stopped
@@ -1112,7 +1180,7 @@ fn read_disc_with_progress(
     });
 
     let drive_info = DriveLogInfo {
-        physical_id: drive.physical_id(),
+        physical_id: Some(params.drive_key.clone()),
         accurate_stream: drive
             .capabilities()
             .map(|c| AccurateStreamResult::Inconclusive {
@@ -1134,13 +1202,21 @@ fn read_disc_with_progress(
 
     let mut progress = RipProgress::new(core, &params.drive, disc, cancel, stop);
     let rip = if let Some(held) = prior_held {
-        extract::again(
+        extract::again_tracks(
             drive.as_mut(),
             held,
             &disc.known,
             &mut parity,
             &mut progress,
-        )?
+            params.tracks.as_deref(),
+        )
+        .map_err(|fault| {
+            if is_stopping(cancel, stop) {
+                extract::Error::Stopped
+            } else {
+                extract::Error::Drive(fault)
+            }
+        })?
     } else {
         let host_defaults = discs.host().options();
         let cache = if !effective.defeat_cache {
@@ -1163,6 +1239,9 @@ fn read_disc_with_progress(
             cache,
             mode: types::map_rip_mode_to_rip(effective.rip_mode),
             c2_mode: types::map_c2_to_rip(effective.c2_mode),
+            c2_force: effective.c2_mode == DiscC2Mode::ForceOn,
+            overread_lead_in: effective.overread_lead_in,
+            overread_lead_out: effective.overread_lead_out,
             max_speed: effective.speed_limit.and_then(|s| u16::try_from(s).ok()),
             selected_tracks: params.tracks.clone(),
             strict_edges: effective.strict_edges,
@@ -1365,6 +1444,7 @@ fn run_keep_job(
                     )?;
                 }
                 let loaded = workspaces.load_active_generation_files(&params.rip_id)?;
+                let active_gen = manifest.active_generation.as_ref().map(|g| g.generation);
                 let mut cover_opt = loaded.cover.map(|(bytes, mime)| Cover { bytes, mime });
                 let rip = Rip::from_checkpoint(loaded.spool, &loaded.evidence)?;
                 let mut report: StoredRipReport = match workspaces
@@ -1372,6 +1452,7 @@ fn run_keep_job(
                     .ok()
                     .flatten()
                     .and_then(|bytes| serde_json::from_slice::<StoredRipReport>(&bytes).ok())
+                    .filter(|persisted| persisted.generation == active_gen)
                 {
                     Some(persisted) => {
                         if persisted.cover_cleared {
@@ -1472,6 +1553,13 @@ fn run_keep_job(
                     report.cover_cleared = true;
                     None
                 };
+                let cover = cover.and_then(types::normalize_cover_for_publish);
+                if cover.is_none() {
+                    report.has_cover = false;
+                    report.cover_edition = None;
+                    report.cover_cleared = true;
+                }
+                report.generation = active_gen;
                 if params.edition.is_some() || params.manual_metadata.is_some() {
                     persist_publish_metadata_atomic(
                         &workspaces,
@@ -1549,15 +1637,19 @@ struct PublishContext {
 }
 
 /// Stages content-addressed cover bytes (if any), updates `report`'s
-/// `published_cover_file` / `published_cover_mime` fields, and atomically
-/// swaps `published_report.json` so report + cover can never mix across a
-/// crash and exact MIME (PNG/JPEG/WebP) is preserved.
+/// `generation` and `published_cover_file` / `published_cover_mime` fields,
+/// and atomically swaps `published_report.json` so report + cover can never
+/// mix across a crash or stale generation and exact MIME is preserved.
 fn persist_publish_metadata_atomic(
     workspaces: &crate::discs_store::workspace::WorkspaceStore,
     rip_id: &str,
     report: &mut StoredRipReport,
     cover: Option<&Cover>,
 ) -> std::io::Result<()> {
+    report.generation = workspaces
+        .load(rip_id)?
+        .active_generation
+        .map(|g| g.generation);
     match cover {
         Some(cov) => {
             let file_name = workspaces.stage_published_cover(rip_id, &cov.bytes)?;
@@ -1581,6 +1673,7 @@ fn publish_and_import(
     cancel: &ritornel_engine::JobCancel,
     stop: &Arc<AtomicBool>,
 ) {
+    let cover = cover.and_then(types::normalize_cover_for_publish);
     let discs = core.discs();
     let workspaces = discs.store().workspaces();
 
@@ -1611,7 +1704,7 @@ fn publish_and_import(
     let manual_album = report
         .manual_metadata
         .as_ref()
-        .map(|m| types::manual_to_album(m, rip.toc.audio().len()));
+        .map(|m| types::manual_to_album(m, &rip.toc));
     let selected_album = if manual_album.is_some() {
         manual_album.as_ref()
     } else if let Some(ref ed_id) = report.selected_edition {
@@ -2285,6 +2378,7 @@ fn run_calibrate_job(
         slot.phase = Some(DiscPhase::Calibrating);
         slot.problem = None;
         Some((
+            slot.disc_name.clone(),
             slot.model.clone(),
             slot.serial.clone(),
             slot.stable_id.clone(),
@@ -2292,7 +2386,7 @@ fn run_calibrate_job(
             disc,
         ))
     });
-    let Some(Some((model, serial, stable_id, drive_key, disc))) = snap else {
+    let Some(Some((disc_name, model, serial, stable_id, drive_key, disc))) = snap else {
         clear_slot_job(discs, &params.drive, job.public_id, None);
         discs.emit_now(core);
         return finish_job(
@@ -2305,10 +2399,14 @@ fn run_calibrate_job(
     };
     discs.emit_now(core);
 
-    let mut drive = match discs
-        .host()
-        .open(&model, &disc.toc, &mut |_| !is_stopping(cancel, stop))
-    {
+    let mut drive = match discs.host().open(
+        disc_name.as_deref(),
+        &model,
+        stable_id.as_deref(),
+        serial.as_deref(),
+        &disc.toc,
+        &mut |_| !is_stopping(cancel, stop),
+    ) {
         Ok(d) => d,
         Err(fault) => {
             let state = if is_canceled(cancel, stop) {
@@ -2475,32 +2573,64 @@ fn run_calibrate_job(
             discs.emit_now(core);
             return finish_job(core, job.id, JobState::Canceled, None, None);
         }
-        let mut profile = discs
-            .store()
-            .profiles()
-            .load(&drive_key)
-            .unwrap_or_else(|_| DriveProfile {
-                schema_version: SCHEMA_VERSION,
-                drive_key: drive_key.clone(),
-                vendor: model.vendor.clone(),
-                product: model.product.clone(),
-                revision: model.revision.clone(),
-                serial: serial.clone(),
-                stable_id: stable_id.clone().or(detected_physical_id.clone()),
-                measured_offset: None,
-                offset_source: None,
-                offset_confidence: None,
-                key_discs: Vec::new(),
-                cache_sectors: None,
-                accurate_stream: None,
-                c2_supported: None,
-                c2_empirically_verified: None,
-                overread_lead_in: None,
-                overread_lead_out: None,
-                max_speed: None,
-                overrides: DriveOverrides::default(),
-                updated_at: now.clone(),
-            });
+        let profiles = discs.store().profiles();
+        match core
+            .with_stores(|stores| crate::discs::flush_pending_profiles(&profiles, stores.server()))
+        {
+            Some(Ok(())) => {}
+            Some(Err(err)) => {
+                drop(_profile_guard);
+                warn!(%err, "could not flush pending drive profiles before calibration save");
+                let msg = "Could not flush pending drive profile updates.".to_owned();
+                clear_slot_job(
+                    discs,
+                    &params.drive,
+                    job.public_id,
+                    Some(DiscDriveState::Ready),
+                );
+                discs.emit_now(core);
+                return finish_job(core, job.id, JobState::Failed, Some(msg), None);
+            }
+            None => {
+                drop(_profile_guard);
+                clear_slot_job(
+                    discs,
+                    &params.drive,
+                    job.public_id,
+                    Some(DiscDriveState::Ready),
+                );
+                discs.emit_now(core);
+                return finish_job(
+                    core,
+                    job.id,
+                    JobState::Failed,
+                    Some("The server is stopping.".to_owned()),
+                    None,
+                );
+            }
+        }
+        let mut profile = profiles.load(&drive_key).unwrap_or_else(|_| DriveProfile {
+            schema_version: SCHEMA_VERSION,
+            drive_key: drive_key.clone(),
+            vendor: model.vendor.clone(),
+            product: model.product.clone(),
+            revision: model.revision.clone(),
+            serial: serial.clone(),
+            stable_id: stable_id.clone().or(detected_physical_id.clone()),
+            measured_offset: None,
+            offset_source: None,
+            offset_confidence: None,
+            key_discs: Vec::new(),
+            cache_sectors: None,
+            accurate_stream: None,
+            c2_supported: None,
+            c2_empirically_verified: None,
+            overread_lead_in: None,
+            overread_lead_out: None,
+            max_speed: None,
+            overrides: DriveOverrides::default(),
+            updated_at: now.clone(),
+        });
         if let Some(v) = overread_lead_in {
             profile.overread_lead_in = Some(v);
         }
@@ -2614,10 +2744,15 @@ fn run_verify_job(
         }
 
         // Pass 2: optional online AccurateRip/CTDB check when !offline & lookups enabled.
+        // Only run online lookup when the physical TOC (including any Mixed-Mode
+        // or Enhanced CD data tracks) could be reconstructed accurately.
+        let physical_toc = report
+            .toc
+            .clone()
+            .or_else(|| verify::reconstruct_toc(directory));
         if !params.offline
             && policy.online
-            && let Some(ref layout) = report.layout
-            && let Some(toc) = layout_toc_to_disc_toc(&layout.toc.starts, layout.toc.lead_out)
+            && let Some(toc) = physical_toc
             && let (Some(lookup), Some(rt)) = (core.discs().lookup_client(), core.runtime())
         {
             let known = rt.block_on(lookup.known_with_policy(&toc, policy));
@@ -2638,22 +2773,61 @@ fn run_verify_job(
 
     let all_ok = !reports.is_empty() && reports.iter().all(|r| r.ok);
 
-    // Persist `last_verify_ok` on matching rip result & live slot.
+    // Persist `last_verify_ok` on matching rip result, active workspace, & live slot.
+    // Never overwrite a report with empty Default on read error, and surface
+    // persistence failures cleanly.
     let discs = core.discs();
     if let Some(ref rip_id) = params.rip_id {
-        if let Ok(result) = discs.store().workspaces().load_result(rip_id) {
-            let mut stored: StoredRipReport = result
+        let workspaces = discs.store().workspaces();
+        let persist_err: Option<String> = if let Ok(result) = workspaces.load_result(rip_id) {
+            match result
                 .summary
                 .as_ref()
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            stored.last_verify_ok = Some(all_ok);
-            if let Ok(val) = serde_json::to_value(&stored) {
-                let _ = discs
-                    .store()
-                    .workspaces()
-                    .update_result_summary(rip_id, val);
+                .and_then(|v| serde_json::from_value::<StoredRipReport>(v.clone()).ok())
+            {
+                Some(mut stored) => {
+                    stored.last_verify_ok = Some(all_ok);
+                    match serde_json::to_value(&stored)
+                        .map_err(std::io::Error::other)
+                        .and_then(|val| workspaces.update_result_summary(rip_id, val).map(|_| ()))
+                    {
+                        Ok(()) => None,
+                        Err(err) => {
+                            warn!(%err, %rip_id, "could not persist verify result summary");
+                            Some("Could not save verification result.".to_owned())
+                        }
+                    }
+                }
+                None => {
+                    warn!(%rip_id, "skipping verify persistence: stored rip summary unreadable");
+                    Some("Could not load existing rip summary to save verification result.".into())
+                }
             }
+        } else if let Ok(manifest) = workspaces.load(rip_id) {
+            match discs.load_workspace_report(rip_id) {
+                Some(mut stored) => {
+                    stored.generation = manifest.active_generation.as_ref().map(|g| g.generation);
+                    stored.last_verify_ok = Some(all_ok);
+                    let keep_cover = stored.published_cover_file.clone();
+                    if let Err(err) =
+                        workspaces.commit_published_report(rip_id, &stored, keep_cover.as_deref())
+                    {
+                        warn!(%err, %rip_id, "could not persist workspace verify result");
+                        Some("Could not save verification result.".to_owned())
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    warn!(%rip_id, "skipping verify persistence: workspace report unreadable");
+                    Some("Could not load existing rip report to save verification result.".into())
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(err_msg) = persist_err {
+            return finish_job(core, job.id, JobState::Failed, Some(err_msg), None);
         }
         let mut seen = lock(discs.state());
         for slot in &mut seen.slots {
@@ -2724,23 +2898,6 @@ fn verify_failure_summary(reports: &[VerifyReport]) -> String {
     } else {
         format!("Verification failed: {}.", parts.join(", "))
     }
-}
-
-fn layout_toc_to_disc_toc(starts: &[u64], lead_out: u64) -> Option<DiscToc> {
-    let entries: Vec<Entry> = starts
-        .iter()
-        .enumerate()
-        .map(|(i, &start)| {
-            Some(Entry {
-                number: u8::try_from(i + 1).ok()?,
-                start: u32::try_from(start).ok()?,
-                data: false,
-                pre_emphasis: false,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let lead_out = u32::try_from(lead_out).ok()?;
-    DiscToc::checked(entries, lead_out)
 }
 
 fn clear_slot_job(discs: &Discs, drive: &str, job_id: Id, fallback_state: Option<DiscDriveState>) {

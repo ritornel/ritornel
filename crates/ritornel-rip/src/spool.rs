@@ -207,11 +207,6 @@ impl Spool {
         start..end
     }
 
-    /// The first sample, as mastered, of a sector as the drive counts it.
-    pub fn sample_of(&self, sector: u32) -> i64 {
-        i64::from(sector) * SECTOR_SAMPLES as i64 - i64::from(self.offset)
-    }
-
     /// The first sample, as mastered, of a signed sector as the drive counts it.
     pub fn sample_of_signed(&self, sector: i32) -> i64 {
         i64::from(sector) * SECTOR_SAMPLES as i64 - i64::from(self.offset)

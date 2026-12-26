@@ -14,7 +14,7 @@ use ritornel_contract::{
     DiscC2Mode, DiscCalibrateCheck as Check, DiscCalibrateParams, DiscDriveDetail, DiscDriveState,
     DiscFlacCompression as Flac, DiscGapMode as Gap, DiscOutputFormat as Format,
     DiscRipMode as Mode, DiscSetProfileParams, DiscVerifyParams, NoParams, Patch, ServerRole,
-    SetRippingSettingsParams as Defaults, SetServerSettingsParams,
+    SetBy, SetRippingSettingsParams as Defaults, SetServerSettingsParams,
 };
 use ritornel_ui::{OutsideDismiss, OverlayAnchor, capture_bounds, popover};
 
@@ -47,12 +47,40 @@ pub(super) enum Action {
     Reset,
 }
 
-fn manages(net: &Net) -> bool {
+pub(super) fn manages(net: &Net) -> bool {
     net.role == ServerRole::Hub
         && net
             .client
             .descriptor()
             .is_some_and(|d| d.can::<DiscsSetProfile>())
+}
+
+fn can_calibrate(item: &Item) -> bool {
+    item.loaded()
+        && !matches!(
+            item.state(),
+            DiscDriveState::Held | DiscDriveState::SavedUnimported | DiscDriveState::Interrupted
+        )
+}
+
+pub(super) fn offset_source_label(source: &str) -> &str {
+    match source {
+        "accuraterip_db" | "accuraterip" => "AccurateRip",
+        "calibrated" | "key_disc" => "Calibrated",
+        "key_disc_single" => "Calibrated (1 disc)",
+        "manual" | "manual_override" | "override" => "Manual override",
+        "unknown" => "Unknown",
+        other => other,
+    }
+}
+
+fn pinned_note(set_by: &SetBy) -> Option<&'static str> {
+    match set_by {
+        SetBy::File => Some("Set by config"),
+        SetBy::Environment => Some("Set by environment"),
+        SetBy::Flag => Some("Set by CLI"),
+        SetBy::Default | SetBy::Call | SetBy::Unrecognized(_) => None,
+    }
 }
 
 fn mode(value: Mode) -> &'static str {
@@ -93,13 +121,7 @@ fn info(item: &Item, detail: &DiscDriveDetail, folder: Option<&str>) -> Div {
     } else if let Some(rip) = item.rip_id() {
         facts.push(("Rip", rip.to_owned()));
     }
-    let source = match opts.offset_source.as_str() {
-        "accuraterip_db" | "accuraterip" => "AccurateRip",
-        "calibrated" => "Calibrated",
-        "manual" => "Manual",
-        "unknown" => "Unknown",
-        other => other,
-    };
+    let source = offset_source_label(&opts.offset_source);
     facts.push((
         "Offset",
         format!("{:+} samples · {source}", opts.read_offset),
@@ -154,8 +176,8 @@ fn info(item: &Item, detail: &DiscDriveDetail, folder: Option<&str>) -> Div {
 }
 
 impl Drives {
-    fn read_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net.clone().filter(|n| manages(n) && n.manages_folders) else {
+    fn read_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(net) = self.net.clone().filter(|n| manages(n)) else {
             return;
         };
         let client = net.client.clone();
@@ -165,14 +187,10 @@ impl Drives {
         cx.spawn(async move |this, cx| {
             let settings = read.await;
             let _ = this.update(cx, |d, cx| {
-                if d.net
-                    .as_ref()
-                    .is_some_and(|n| n.same_session(&net) && n.manages_folders)
+                if d.net.as_ref().is_some_and(|n| n.same_session(&net))
+                    && let Ok(Ok(settings)) = settings
                 {
-                    d.folder = settings
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|s| s.ripping?.output_dir.value);
+                    d.ripping = settings.ripping;
                     cx.notify();
                 }
             });
@@ -184,7 +202,13 @@ impl Drives {
         let Some(net) = &self.net else { return };
         // Server defaults still apply if the medium changed during the folder picker.
         if let Action::Defaults(patch) = action {
-            if !manages(net) || (!patch.output_dir.is_omit() && !net.manages_folders) {
+            let dir_pinned = self
+                .ripping
+                .as_ref()
+                .is_some_and(|r| pinned_note(&r.output_dir.set_by).is_some());
+            if !manages(net)
+                || (!patch.output_dir.is_omit() && (!net.manages_folders || dir_pinned))
+            {
                 return;
             }
             return self.send::<ServerSetSettings>(
@@ -202,7 +226,7 @@ impl Drives {
             return;
         };
         match action {
-            Action::Calibrate if item.loaded() && net.changes_library => {
+            Action::Calibrate if can_calibrate(item) && net.changes_library => {
                 let Key::Drive(drive, media_rev) = key.clone() else {
                     return;
                 };
@@ -292,7 +316,7 @@ impl DevicesPage {
                     .lit(matches!(self.panel, Some(Panel::About)))
                     .expanded(matches!(self.panel, Some(Panel::About)))
                     .on_click(cx.listener(|page, _, window, cx| {
-                        page.drives.update(cx, Drives::read_folder);
+                        page.drives.update(cx, Drives::read_settings);
                         page.show_panel(Panel::About, window, cx);
                     })),
             )
@@ -305,7 +329,7 @@ impl DevicesPage {
             .on_click(self.popup_click("cd-more", move |page, cx| page.drive_entries(&key, cx), cx))
     }
 
-    fn drive_entries(&self, key: &Key, cx: &Context<Self>) -> Vec<Option<Entry>> {
+    pub(super) fn drive_entries(&self, key: &Key, cx: &Context<Self>) -> Vec<Option<Entry>> {
         let drives = self.drives.read(cx);
         let Some(net) = &drives.net else {
             return vec![];
@@ -377,7 +401,7 @@ impl DevicesPage {
         if item.drive().is_none() {
             return entries;
         }
-        if item.loaded() {
+        if can_calibrate(item) {
             entries.push(action("Calibrate Drive…", write, false, Action::Calibrate));
         }
         if !manages(net) {
@@ -390,51 +414,104 @@ impl DevicesPage {
             })
         };
         entries.push(SEPARATOR);
-        let defaults =
-            |label: &str, checked, patch| action(label, free, checked, Action::Defaults(patch));
+        let ripping = drives.ripping.as_ref();
+        let profile = detail.profile.as_ref();
+        let defaults = |label: &str, enabled, checked, patch| {
+            action(label, free && enabled, checked, Action::Defaults(patch))
+        };
         if net.manages_folders {
-            entries.push(submenu(
-                "Rips Folder",
-                vec![
-                    action("Change Folder…", free, false, Action::Folder),
-                    defaults(
-                        "Use Default Folder",
-                        false,
-                        Defaults {
-                            output_dir: Patch::Clear,
-                            ..Defaults::default()
-                        },
-                    ),
-                ],
+            let pinned = ripping.and_then(|r| pinned_note(&r.output_dir.set_by));
+            let mut folder_items = Vec::new();
+            if let Some(note) = pinned {
+                folder_items.push(super::menu_note(note));
+                folder_items.push(SEPARATOR);
+            }
+            let allow = pinned.is_none();
+            folder_items.push(action(
+                "Change Folder…",
+                free && allow,
+                false,
+                Action::Folder,
             ));
+            folder_items.push(defaults(
+                "Use Default Folder",
+                allow,
+                false,
+                Defaults {
+                    output_dir: Patch::Clear,
+                    ..Defaults::default()
+                },
+            ));
+            entries.push(submenu("Rips Folder", folder_items));
         }
+        let eject_pinned = ripping.and_then(|r| pinned_note(&r.eject_after_rip.set_by));
+        let eject_default = ripping
+            .map(|r| r.eject_after_rip.value)
+            .unwrap_or(opts.eject_after_rip);
+        let eject_label = match eject_pinned {
+            Some(note) => format!("Eject After Rip · {note}"),
+            None => "Eject After Rip".to_owned(),
+        };
         entries.push(defaults(
-            "Eject After Rip",
-            opts.eject_after_rip,
+            &eject_label,
+            eject_pinned.is_none(),
+            eject_default,
             Defaults {
-                eject_after_rip: Some(!opts.eject_after_rip),
+                eject_after_rip: Some(!eject_default),
                 ..Defaults::default()
             },
         ));
-        let modes = [Mode::Secure, Mode::TestAndCopy, Mode::Burst]
-            .into_iter()
-            .map(|value| {
-                defaults(
-                    mode(value),
-                    value == opts.rip_mode,
-                    Defaults {
-                        rip_mode: Some(value),
-                        ..Defaults::default()
-                    },
-                )
-            })
-            .collect();
+        let rip_override = profile.and_then(|p| p.override_rip_mode);
+        let rip_pinned = ripping.and_then(|r| pinned_note(&r.rip_mode.set_by));
+        let hub_rip_mode = ripping
+            .map(|r| r.rip_mode.value)
+            .or_else(|| rip_override.is_none().then_some(opts.rip_mode));
+        let mut modes = Vec::new();
+        if let Some(ov) = rip_override {
+            modes.push(super::menu_note(&format!(
+                "Drive override active ({})",
+                mode(ov)
+            )));
+        }
+        if let Some(note) = rip_pinned {
+            modes.push(super::menu_note(note));
+        }
+        if !modes.is_empty() {
+            modes.push(SEPARATOR);
+        }
+        for value in [Mode::Secure, Mode::TestAndCopy, Mode::Burst] {
+            modes.push(defaults(
+                mode(value),
+                rip_pinned.is_none(),
+                hub_rip_mode == Some(value),
+                Defaults {
+                    rip_mode: Some(value),
+                    ..Defaults::default()
+                },
+            ));
+        }
         entries.push(submenu("Rip Mode", modes));
+        let format_pinned = ripping.and_then(|r| pinned_note(&r.output_format.set_by));
+        let flac_pinned = ripping.and_then(|r| pinned_note(&r.flac_compression.set_by));
+        let hub_format = ripping
+            .map(|r| r.output_format.value)
+            .unwrap_or(opts.output_format);
+        let hub_flac = ripping
+            .map(|r| r.flac_compression.value)
+            .unwrap_or(opts.flac_compression);
         let mut formats = Vec::new();
+        if let Some(note) = format_pinned {
+            formats.push(super::menu_note(note));
+            formats.push(SEPARATOR);
+        } else if let Some(note) = flac_pinned {
+            formats.push(super::menu_note(&format!("FLAC compression · {note}")));
+            formats.push(SEPARATOR);
+        }
         for value in [Flac::Best, Flac::Standard, Flac::Fast] {
-            let checked = opts.output_format == Format::Flac && opts.flac_compression == value;
+            let checked = hub_format == Format::Flac && hub_flac == value;
             formats.push(defaults(
                 format(Format::Flac, value),
+                format_pinned.is_none() && flac_pinned.is_none(),
                 checked,
                 Defaults {
                     output_format: Some(Format::Flac),
@@ -445,17 +522,33 @@ impl DevicesPage {
         }
         formats.push(defaults(
             "WAV",
-            opts.output_format == Format::Wav,
+            format_pinned.is_none(),
+            hub_format == Format::Wav,
             Defaults {
                 output_format: Some(Format::Wav),
                 ..Defaults::default()
             },
         ));
         formats.push(SEPARATOR);
+        let gap_override = profile.and_then(|p| p.override_gap_mode);
+        let gap_pinned = ripping.and_then(|r| pinned_note(&r.gap_mode.set_by));
+        let hub_gap_mode = ripping
+            .map(|r| r.gap_mode.value)
+            .or_else(|| gap_override.is_none().then_some(opts.gap_mode));
+        if let Some(ov) = gap_override {
+            formats.push(super::menu_note(&format!(
+                "Drive override active ({})",
+                gaps(ov)
+            )));
+        }
+        if let Some(note) = gap_pinned {
+            formats.push(super::menu_note(note));
+        }
         for value in [Gap::Append, Gap::Prepend, Gap::LeaveOut, Gap::SingleFile] {
             formats.push(defaults(
                 gaps(value),
-                opts.gap_mode == value,
+                gap_pinned.is_none(),
+                hub_gap_mode == Some(value),
                 Defaults {
                     gap_mode: Some(value),
                     ..Defaults::default()
@@ -562,7 +655,12 @@ impl DevicesPage {
         let (name, content, height) = match self.panel.as_ref()? {
             Panel::About => {
                 let detail = drives.detail(&item.key())?;
-                let body = info(item, detail, drives.folder.as_deref());
+                let folder = drives
+                    .net
+                    .as_ref()
+                    .filter(|n| n.manages_folders)
+                    .and_then(|_| drives.ripping.as_ref()?.output_dir.value.as_deref());
+                let body = info(item, detail, folder);
                 return self.card(
                     "cd-about",
                     ABOUT_CARD,

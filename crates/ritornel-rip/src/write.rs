@@ -1,7 +1,7 @@
 //! Writing a rip out: FLAC or WAV files with tags, ReplayGain, HDCD detection,
 //! cover art, forensic rip log, and multi-mode CUE sheet.
 //!
-//! Files are staged inside an ownership-marked `.ritornel-stage-<rip-id>/`
+//! Files are staged inside an ownership-marked `.ritornel-stage-<rip-id>-<nonce>/`
 //! folder with `.ritornel-stage.json` and published via an exclusive
 //! no-replace rename so scans never see partial albums and existing albums are
 //! never overwritten.
@@ -175,7 +175,7 @@ impl Default for WriteOptions {
     }
 }
 
-/// Ownership marker persisted inside `.ritornel-stage-<rip-id>/.ritornel-stage.json`.
+/// Ownership marker persisted inside `.ritornel-stage-<rip-id>-<nonce>/.ritornel-stage.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageMarker {
     pub schema_version: u32,
@@ -248,7 +248,7 @@ pub struct StagedRip {
 }
 
 impl StagedRip {
-    /// Path to the ownership-marked `.ritornel-stage-<rip-id>` directory.
+    /// Path to the ownership-marked `.ritornel-stage-<rip-id>-<nonce>` directory.
     pub fn stage_dir(&self) -> &Path {
         self.stage.path()
     }
@@ -306,32 +306,22 @@ impl Stage {
             None => STANDALONE_LIBRARY_ID.to_owned(),
         };
         fs::create_dir_all(library)?;
-        let (path, effective_rip_id) = match rip_id {
-            Some(id) => {
-                validate_stage_id(id)?;
-                let path = library.join(format!("{STAGE_DIR_PREFIX}{id}"));
-                fs::create_dir(&path)?;
-                (path, id.to_owned())
-            }
-            None => {
-                let mut created = None;
-                let stamp = jiff::Timestamp::now().as_millisecond().unsigned_abs();
-                for attempt in 0..1024_u64 {
-                    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let id = format!("rip-{stamp}-{seq}-{attempt}");
-                    let path = library.join(format!("{STAGE_DIR_PREFIX}{id}"));
-                    match fs::create_dir(&path) {
-                        Ok(()) => {
-                            created = Some((path, id));
-                            break;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                created.ok_or_else(|| {
-                    io::Error::other("no name is free for a rip staging directory")
-                })?
+        if let Some(id) = rip_id {
+            validate_stage_id(id)?;
+        }
+        // A crash after removing the marker can leave an unowned directory.
+        // Reserve a fresh name atomically even when retrying the same rip.
+        let stamp = jiff::Timestamp::now().as_nanosecond().unsigned_abs();
+        let (path, effective_rip_id) = loop {
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let suffix = format!("{stamp:x}{seq:016x}");
+            let id = rip_id.map_or_else(|| format!("rip-{suffix}"), str::to_owned);
+            let name = id.replace('_', "-");
+            let path = library.join(format!("{STAGE_DIR_PREFIX}{name}-{suffix}"));
+            match fs::create_dir(&path) {
+                Ok(()) => break (path, id),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
             }
         };
         let stage = Self(Some(path));
@@ -2026,17 +2016,6 @@ fn image_tags(
     tags
 }
 
-/// The rip's forensic log, backwards-compatible wrapper over [`log::format_log`].
-pub fn log(rip: &Rip, about: &About<'_>, names: &[String]) -> String {
-    log::format_log(rip, about, names, &LogContext::default())
-}
-
-/// A CUE sheet of the files (default [`GapMode::Append`]), backwards-compatible
-/// wrapper over [`cue::format_cue`].
-pub fn cue(rip: &Rip, album: Option<&Album>, names: &[String]) -> String {
-    cue::format_cue(rip, album, names, &CueOptions::default())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2051,6 +2030,14 @@ mod tests {
     use crate::extract::{Event, Known, Options, Watch, rip};
     use crate::sim::SimDrive;
     use crate::toc::{DiscToc, Entry};
+
+    fn log(rip: &Rip, about: &About<'_>, names: &[String]) -> String {
+        log::format_log(rip, about, names, &LogContext::default())
+    }
+
+    fn cue(rip: &Rip, album: Option<&Album>, names: &[String]) -> String {
+        cue::format_cue(rip, album, names, &CueOptions::default())
+    }
 
     struct Quiet;
     impl Watch for Quiet {
@@ -2385,7 +2372,7 @@ mod tests {
         assert_eq!(tracks[3].number, None); // lead-out 170
         assert_eq!(tracks[3].offset, 1200 * SECTOR_SAMPLES as u64);
 
-        // Verify Wave 2B layout parses the SingleFile image cleanly.
+        // The layout reader should recognize the single-file image.
         let image_file = AudioFile {
             item: SourceItemKey::from_raw(1),
             name: image_name,
@@ -2624,6 +2611,36 @@ mod tests {
     }
 
     #[test]
+    fn retry_leaves_markerless_stage_untouched() {
+        let library = tempfile::tempdir().unwrap();
+        let (mut rip, model) = ripped([0, 300, 700]);
+        let about = About {
+            album: None,
+            cover: None,
+            drive: &model,
+            when: "2026-12-26",
+        };
+        let opts = WriteOptions {
+            rip_id: Some("rip_retry".to_owned()),
+            library_id: Some("lib-main".to_owned()),
+            output_format: OutputFormat::Wav,
+            ..WriteOptions::default()
+        };
+        let first = stage_to_dir(&mut rip, &about, library.path(), &opts).unwrap();
+        let orphan = first.stage_dir().to_owned();
+        fs::remove_file(orphan.join(STAGE_MARKER_FILE)).unwrap();
+        first.disarm();
+        let retry = stage_to_dir(&mut rip, &about, library.path(), &opts).unwrap();
+        assert_ne!(retry.stage_dir(), orphan);
+        assert!(orphan.is_dir());
+        assert!(!orphan.join(STAGE_MARKER_FILE).exists());
+        let bytes = fs::read(retry.stage_dir().join(STAGE_MARKER_FILE)).unwrap();
+        let marker: StageMarker = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(marker.rip_id, "rip_retry");
+        assert_eq!(marker.library_id, "lib-main");
+    }
+
+    #[test]
     fn ownership_marked_stage_and_exclusive_rename_collision_handling() {
         let dir = tempfile::tempdir().unwrap();
         let library = dir.path().join("rips");
@@ -2641,7 +2658,7 @@ mod tests {
             ..WriteOptions::default()
         };
 
-        // Empty library_id is rejected so Wave 2C stage cleanup never fails.
+        // Stage cleanup needs a nonempty library ID to identify the owner.
         let empty_lib_opts = WriteOptions {
             rip_id: Some("rip-empty-lib".to_owned()),
             library_id: Some(String::new()),
@@ -2656,10 +2673,15 @@ mod tests {
 
         // Stage first and verify `.ritornel-stage.json` schema and exclusion from artifacts.
         let staged = stage_to_dir(&mut rip, &about, &library, &opts).unwrap();
-        assert_eq!(
-            staged.stage_dir(),
-            library.join(".ritornel-stage-rip-test-01")
-        );
+        let suffix = staged
+            .stage_dir()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix(".ritornel-stage-rip-test-01-")
+            .unwrap();
+        assert!(!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(
             staged
                 .outcome()

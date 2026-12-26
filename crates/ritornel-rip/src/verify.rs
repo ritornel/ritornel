@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::accuraterip::{self, Match, Place, Sums};
 use crate::ctdb;
-use crate::cue::GapMode;
+use crate::cue::{DataTrackRow, GapMode};
 use crate::extract::Known;
 use crate::hdcd::{HdcdDetector, HdcdInfo};
 use crate::log::{self, LogIntegrity};
 use crate::replaygain::{AlbumAnalyzer, TrackAnalyzer};
-use crate::toc::{SECTOR_SAMPLES, SECTORS_PER_SECOND};
+use crate::toc::{DiscToc, Entry, LEAD_IN, SECTOR_SAMPLES, SECTORS_PER_SECOND};
 use crate::write::{
     AlbumGainSummary, OutputFormat, decode_audio_stream, hex_bytes, read_flac_streaminfo_md5,
 };
@@ -104,6 +104,9 @@ pub struct VerifyReport {
     pub decode_errors: Vec<String>,
     pub album_replaygain: Option<AlbumGainSummary>,
     pub layout: Option<LayoutVerification>,
+    /// The physical TOC for database lookups, including any second data session.
+    #[serde(default)]
+    pub toc: Option<DiscToc>,
     pub database_status: DatabaseVerificationStatus,
     pub disc_ctdb_crc32: Option<u32>,
     pub disc_ctdb_confidence: u32,
@@ -118,6 +121,7 @@ struct ParsedCue {
     lossy_gaps_omitted: bool,
     partial: bool,
     leading_data: usize,
+    data: Vec<DataTrackRow>,
     /// Separate HTOA file referenced before Track 1's primary file (if any).
     htoa_file: Option<String>,
     /// Per audio track: `track_number -> (primary_file_name, index01_sectors)`.
@@ -141,6 +145,7 @@ struct ParsedLog {
     partial: bool,
     gap_mode: Option<GapMode>,
     toc_audio_tracks: Vec<u8>,
+    data: Vec<DataTrackRow>,
     htoa: Option<LogTrackMeta>,
     tracks: BTreeMap<u8, LogTrackMeta>,
 }
@@ -194,6 +199,7 @@ pub fn verify_directory(dir: &Path, known: Option<&Known>) -> io::Result<VerifyR
     let mut sidecars: Vec<Sidecar> = Vec::new();
     let mut parsed_logs: Vec<ParsedLog> = Vec::new();
     let mut parsed_cues: Vec<ParsedCue> = Vec::new();
+    let mut data_rows = BTreeMap::new();
     let mut rev_id = 1_i64;
 
     // Pass 0: read and parse sidecars so per-file log PCM MD5s are known
@@ -213,6 +219,7 @@ pub fn verify_directory(dir: &Path, known: Option<&Known>) -> io::Result<VerifyR
         if !layout::keeps(name, &bytes) {
             continue;
         }
+        let revision = SidecarRevisionKey::from_raw(rev_id);
         let text = layout::decode(&bytes);
         match kind {
             Kind::Log => {
@@ -223,15 +230,19 @@ pub fn verify_directory(dir: &Path, known: Option<&Known>) -> io::Result<VerifyR
                     integrity,
                     blake3,
                 });
-                parsed_logs.push(parse_log_metadata(&text));
+                let mut parsed = parse_log_metadata(&text);
+                data_rows.insert(revision, std::mem::take(&mut parsed.data));
+                parsed_logs.push(parsed);
             }
             Kind::Cue => {
-                parsed_cues.push(parse_cue_metadata(&text));
+                let mut parsed = parse_cue_metadata(&text);
+                data_rows.insert(revision, std::mem::take(&mut parsed.data));
+                parsed_cues.push(parsed);
             }
             Kind::AccurateRip | Kind::Text => {}
         }
         sidecars.push(Sidecar {
-            revision: SidecarRevisionKey::from_raw(rev_id),
+            revision,
             name: name.clone(),
             bytes,
         });
@@ -434,12 +445,74 @@ pub fn verify_directory(dir: &Path, known: Option<&Known>) -> io::Result<VerifyR
         decode_errors,
         album_replaygain,
         layout: layout_ver,
+        toc: chosen_layout
+            .as_ref()
+            .and_then(|l| physical_toc(l, &data_rows)),
         database_status,
         disc_ctdb_crc32,
         disc_ctdb_confidence,
         track_checks,
         ok,
     })
+}
+
+/// Reconstructs a physical TOC using the same layout and sidecars as verification.
+/// Callers already verifying a directory can use [`VerifyReport::toc`] directly.
+pub fn reconstruct_toc(dir: &Path) -> Option<DiscToc> {
+    verify_directory(dir, None).ok()?.toc
+}
+
+fn physical_toc(
+    layout: &layout::Layout,
+    data_rows: &BTreeMap<SidecarRevisionKey, Vec<DataTrackRow>>,
+) -> Option<DiscToc> {
+    if layout.provisional || layout.leading_data >= layout.toc.starts.len() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for (idx, &start) in layout.toc.starts.iter().enumerate() {
+        entries.push(Entry {
+            number: u8::try_from(idx + 1).ok()?,
+            start: u32::try_from(start).ok()?,
+            data: idx < layout.leading_data,
+            pre_emphasis: false,
+        });
+    }
+    // Layout already includes leading data but ends at the audio lead-out.
+    // Only use session-two rows from sidecars that established this layout.
+    let mut trailing = BTreeMap::new();
+    for (_, revision) in &layout.found {
+        for row in data_rows.get(revision).into_iter().flatten() {
+            if usize::from(row.number) <= layout.leading_data {
+                continue;
+            }
+            if let Some(previous) = trailing.insert(row.number, row)
+                && previous != row
+            {
+                return None;
+            }
+        }
+    }
+    let audio_end = u32::try_from(layout.toc.lead_out).ok()?;
+    let mut lead_out = audio_end;
+    if !trailing.is_empty() {
+        lead_out = audio_end.checked_add(11_400)?;
+        for row in trailing.values() {
+            if row.start != lead_out || usize::from(row.number) != entries.len() + 1 {
+                return None;
+            }
+            entries.push(Entry {
+                number: row.number,
+                start: row.start,
+                data: true,
+                pre_emphasis: false,
+            });
+            lead_out = row.last.checked_add(1)?;
+        }
+    }
+    let mut toc = DiscToc::checked(entries, lead_out)?;
+    toc.audio_end = (lead_out != audio_end).then_some(audio_end);
+    Some(toc)
 }
 
 fn verify_single_file_wav_md5s(
@@ -757,6 +830,19 @@ fn parse_cue_file_name(line: &str) -> Option<String> {
     }
 }
 
+fn data_row(number: &str, start: &str, last: &str) -> Option<DataTrackRow> {
+    let number = number.parse().ok()?;
+    let start = start.parse().ok()?;
+    let last = last.parse().ok()?;
+    ((1..=99).contains(&number) && start <= last && last < u32::MAX - LEAD_IN).then_some(
+        DataTrackRow {
+            number,
+            start,
+            last,
+        },
+    )
+}
+
 fn parse_cue_metadata(text: &str) -> ParsedCue {
     let mut parsed = ParsedCue::default();
     let mut current_file: Option<String> = None;
@@ -784,8 +870,16 @@ fn parse_cue_metadata(text: &str) -> ParsedCue {
                         parsed.partial = true;
                     }
                 }
-                Some("RITORNEL_DATA_TRACK") if !leading_data_ended => {
-                    parsed.leading_data += 1;
+                Some("RITORNEL_DATA_TRACK") => {
+                    if let (Some(number), Some(start), Some(last), None) =
+                        (words.next(), words.next(), words.next(), words.next())
+                        && let Some(row) = data_row(number, start, last)
+                    {
+                        parsed.data.push(row);
+                        if !leading_data_ended {
+                            parsed.leading_data += 1;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -865,7 +959,6 @@ fn parse_log_metadata(text: &str) -> ParsedLog {
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            in_toc = false;
             continue;
         }
         if trimmed == "TOC" {
@@ -881,9 +974,17 @@ fn parse_log_metadata(text: &str) -> ParsedLog {
                 let is_data = parts.get(5).is_some_and(|k| k.eq_ignore_ascii_case("data"));
                 if !is_data {
                     parsed.toc_audio_tracks.push(num);
+                } else if let [number, _, _, start, last, _] = parts.as_slice()
+                    && let Some(row) = data_row(number, start, last)
+                {
+                    parsed.data.push(row);
                 }
+                continue;
             }
-            continue;
+            if trimmed.starts_with("Track |") || trimmed.starts_with("---") {
+                continue;
+            }
+            in_toc = false;
         }
         if trimmed == "Track 00 (Hidden)" {
             section = Some(0);
@@ -1549,7 +1650,6 @@ mod tests {
     use crate::drive::{Drive, Extras};
     use crate::extract::{Event, Options, Watch, bytes, rip};
     use crate::sim::SimDrive;
-    use crate::toc::{DiscToc, Entry};
     use crate::write::{About, WriteOptions, write_with_options};
 
     struct Quiet;
@@ -1681,6 +1781,52 @@ mod tests {
         )
         .unwrap();
         (ripped, drive.model().clone())
+    }
+
+    #[test]
+    fn physical_ids_round_trip_through_log_or_cue() {
+        for (name, data) in [("audio", 0), ("mixed", 1), ("enhanced", 3)] {
+            let starts = if data == 3 {
+                [0, 300, 700 + 11_400]
+            } else {
+                [0, 300, 700]
+            };
+            let entries = (1..)
+                .zip(starts)
+                .map(|(number, start)| Entry {
+                    number,
+                    start,
+                    data: number == data,
+                    pre_emphasis: false,
+                })
+                .collect();
+            let mut toc = DiscToc::checked(entries, if data == 3 { 13_000 } else { 1200 }).unwrap();
+            toc.audio_end = (data == 3).then_some(700);
+            let audio = synth_audio(toc.audio_end.unwrap_or(toc.lead_out));
+            let (mut ripped, model) = rip_disc(&toc, audio, &Known::default());
+            let about = About {
+                album: None,
+                drive: &model,
+                cover: None,
+                when: "2026-12-26",
+            };
+            for write_log in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let opts = WriteOptions {
+                    write_log,
+                    write_cue: !write_log,
+                    output_format: OutputFormat::Wav,
+                    ..WriteOptions::default()
+                };
+                let out = write_with_options(&mut ripped, &about, dir.path(), &opts).unwrap();
+                let got = reconstruct_toc(&out.folder)
+                    .unwrap_or_else(|| panic!("no TOC for {name}, log={write_log}"));
+                assert_eq!(got.accurate_rip(), toc.accurate_rip(), "{name}");
+                assert_eq!(got.ctdb_id(), toc.ctdb_id(), "{name}");
+                assert_eq!(got.musicbrainz(), toc.musicbrainz(), "{name}");
+                assert_eq!(got, toc, "{name}");
+            }
+        }
     }
 
     #[test]

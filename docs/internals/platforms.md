@@ -57,6 +57,8 @@ Linux and Windows share `mmc.rs`. MMC `MODE SENSE (10)` page `0x2A` supplies `Dr
 | Linux | Discovery reads `/sys/class/block/sr*`. `SG_IO` on `/dev/sr*` accepts `GOOD` with `DRIVER_SENSE` when sense data is absent or reports `NO SENSE` or `RECOVERED ERROR`. `CHECK CONDITION` still reports a problem. |
 | Windows | `IOCTL_SCSI_PASS_THROUGH_DIRECT` sends MMC commands. Discovery caches successful inquiries by drive letter, reuses them while a drive is busy and drops entries for vanished letters or mounted ISO devices. A busy letter without a cached inquiry stands in for the model. |
 
+Physical optical drive behavior and native Linux and Windows ripping runtime behavior remain unverified on real hardware; see [Known limits](ripping.md#known-limits).
+
 **Album publication.** `ritornel-rip` stages the album beside its destination. In `write.rs`, `rename_noreplace` requests an exclusive rename with `RENAME_NOREPLACE` on Linux or `RENAME_EXCL` on macOS. If the filesystem rejects that operation as unsupported, the fallback checks for an existing destination before `fs::rename`. Windows also checks the destination before renaming the directory. The separate check and rename lack the atomic exclusion of the native Unix operation.
 
 ## Decisions
@@ -159,7 +161,7 @@ Linux and Windows share `mmc.rs`. MMC `MODE SENSE (10)` page `0x2A` supplies `Dr
 - `ritornel-server` measured 35.5 MiB as built and 25.4 MiB stripped. `ritornelctl` measured 11.6 MiB as built and 7.8 MiB stripped. The stripped size limits in `budgets.toml` are 27 MiB and 8 MiB, respectively.
 - With an empty data directory, the idle server held 13.6 MiB resident, including 1.8 MiB of anonymous memory.
 
-**Not yet verified on hardware:** hardware media keys or desktop media widgets, the systemd service across logout/login, real Bluetooth or HDMI output changes, headphone unplug/device loss on Windows, playback on Windows with every core busy, syncing and ejecting a real player or card on any system, the headless player on a Raspberry Pi, a USB output unplugged behind PipeWire, which the stall rule ("Audio pipeline" in `docs/internals/playback.md`) is there to catch, and a PipeWire restart while paused, which the stale-output rule there handles.
+**Not yet verified on hardware:** hardware media keys or desktop media widgets, the systemd service across logout/login, real Bluetooth or HDMI output changes, headphone unplug/device loss on Windows, playback on Windows with every core busy, syncing and ejecting a real player or card on any system, physical CD drives and native Linux and Windows ripping ([Known limits](ripping.md#known-limits)), the headless player on a Raspberry Pi, a USB output unplugged behind PipeWire, which the stall rule ("Audio pipeline" in `docs/internals/playback.md`) is there to catch, and a PipeWire restart while paused, which the stale-output rule there handles.
 
 ## Later
 

@@ -69,10 +69,6 @@ pub enum AccurateStreamResult {
 }
 
 impl AccurateStreamResult {
-    pub fn is_accurate(self) -> bool {
-        matches!(self, Self::Accurate { .. })
-    }
-
     pub fn advertised(self) -> Option<bool> {
         match self {
             Self::Accurate { advertised }

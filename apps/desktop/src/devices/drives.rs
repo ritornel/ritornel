@@ -14,14 +14,15 @@ use gpui::{
 use ritornel_client::{Client, Error, idempotency_key};
 use ritornel_contract::methods::{
     DiscsCover, DiscsDiscard, DiscsEject, DiscsGet, DiscsKeep, DiscsList, DiscsLookup, DiscsRip,
-    JobsCancel, Method,
+    JobsCancel, Method, ServerSettingsCall,
 };
 use ritornel_contract::{
     BootId, CommandId, Credit, DiscCoverParams, DiscDetail, DiscDiscardParams, DiscDriveDetail,
     DiscDriveState as State, DiscDriveSummary, DiscDrives, DiscEdition, DiscEjectParams,
     DiscGetParams, DiscKeepExpectedState as Expected, DiscKeepParams, DiscListParams,
     DiscLookupAction as Lookup, DiscLookupParams, DiscLookupSource, DiscManualMetadata,
-    DiscRipParams, DiscTrackState, JobCancelParams, RecoverableRipSummary, Topic, hex,
+    DiscRipParams, DiscTrackState, JobCancelParams, NoParams, RecoverableRipSummary,
+    RippingSettings, Topic, hex,
 };
 
 use super::{DevicesPage, chrome, drawings};
@@ -269,7 +270,7 @@ pub(crate) struct Drives {
     data: Snapshot,
     pub(super) asking: HashMap<Key, Act>,
     pub(super) problem: Option<String>,
-    pub(super) folder: Option<String>,
+    pub(super) ripping: Option<RippingSettings>,
     topic: Option<tokio::sync::watch::Sender<bool>>,
     watching: Option<Task<()>>,
     no_devices: bool,
@@ -359,7 +360,7 @@ impl Drives {
                     drives.reading = None;
                     drives.topic = None;
                     drives.asking.clear();
-                    drives.folder = None;
+                    drives.ripping = None;
                     if drives.ready() {
                         drives.problem = Some("Server disconnected.".into());
                     }
@@ -385,7 +386,7 @@ impl Drives {
             data: Snapshot::default(),
             asking: HashMap::new(),
             problem: None,
-            folder: None,
+            ripping: None,
             topic: None,
             watching: None,
             no_devices: false,
@@ -420,7 +421,7 @@ impl Drives {
             self.data = Snapshot::default();
             self.asking.clear();
             self.reading = None;
-            self.folder = None;
+            self.ripping = None;
             self.problem = None;
         }
         if !same || changed {
@@ -493,11 +494,30 @@ impl Drives {
             let Some(key) = key else { return };
             let client = net.client.clone();
             let target = key.clone();
-            let read = net
-                .rt()
-                .spawn(async move { detail(&client, &target).await });
-            let result = read.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let read_settings = super::drive_menu::manages(&net);
+            let read = net.rt().spawn(async move {
+                let detail = detail(&client, &target).await;
+                let settings = if read_settings {
+                    client
+                        .call::<ServerSettingsCall>(&NoParams {})
+                        .await
+                        .ok()
+                        .map(|s| s.ripping)
+                } else {
+                    None
+                };
+                (detail, settings)
+            });
+            let (result, settings) = match read.await {
+                Ok((result, settings)) => (result, settings),
+                Err(e) => (Err(e.to_string()), None),
+            };
             let _ = this.update(cx, |drives, cx| {
+                if let Some(ripping) = settings
+                    && drives.net.as_ref().is_some_and(|n| n.same_session(&net))
+                {
+                    drives.ripping = ripping;
+                }
                 if drives.shown().is_none_or(|one| one.key() != key) {
                     drives.again = true;
                     drives.finish(None, cx);

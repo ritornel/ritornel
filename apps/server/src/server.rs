@@ -257,14 +257,13 @@ impl Server {
                 path: dir.root().join("discs"),
                 source,
             })?;
-            let profiles = crate::discs_store::DiscsStore::new(dir.root())
-                .map_err(|source| Error::Io {
-                    doing: "reconcile",
-                    path: dir.root().join("discs"),
-                    source,
-                })?
-                .profiles();
-            crate::discs::flush_pending_profiles(&profiles, &store)?;
+            if store
+                .read_server_setting(crate::discs::PROFILE_PENDING_SETTING)?
+                .is_some()
+            {
+                let profiles = crate::discs_store::DiscsStore::open_lazy(dir.root()).profiles();
+                crate::discs::flush_pending_profiles(&profiles, &store)?;
+            }
         }
         let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
         if requeued > 0 {

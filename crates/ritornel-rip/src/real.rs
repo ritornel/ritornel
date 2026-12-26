@@ -69,6 +69,29 @@ const SPIN_UP: Duration = Duration::from_secs(60);
 /// that was just plugged in a moment before it says who may use it.
 const TURNED_AWAY: u32 = 5;
 
+/// Opens this disc in a drive of the given model.
+pub fn open(model: &Model, toc: &DiscToc) -> Result<Box<dyn Drive>, Fault> {
+    open_matching(None, model, None, None, toc)
+}
+
+/// Opens the selected drive, allowing the OS to rename a known device.
+/// Only callers without a drive identity fall back to the model and TOC alone.
+pub fn open_matching(
+    disc_name: Option<&str>,
+    model: &Model,
+    stable_id: Option<&str>,
+    serial: Option<&str>,
+    toc: &DiscToc,
+) -> Result<Box<dyn Drive>, Fault> {
+    let wanted = Found {
+        model: model.clone(),
+        disc: disc_name.map(str::to_owned),
+        stable_id: stable_id.map(str::to_owned),
+        serial: serial.map(str::to_owned),
+    };
+    Ok(Box::new(RealDrive::open(&wanted, toc)?))
+}
+
 /// Opens a disc in a drive of this model, waiting for one that is not ready:
 /// a drive that takes its power from the computer may drop off as it spins
 /// up, and be back with its disc some seconds later. `waiting` is told why it
@@ -78,9 +101,7 @@ pub fn open_when_ready(
     toc: &DiscToc,
     waiting: impl FnMut(&Fault) -> bool,
 ) -> Result<Box<dyn Drive>, Fault> {
-    let open = || RealDrive::open(model.clone(), toc.clone());
-    let drive = when_ready(open, waiting, Duration::from_secs(1))?;
-    Ok(Box::new(drive))
+    when_ready(|| open(model, toc), waiting, Duration::from_secs(1))
 }
 
 fn when_ready<T>(
@@ -117,42 +138,63 @@ fn when_ready<T>(
 struct Opened {
     disc: Disc,
     _claim: Option<File>,
-    physical_id: Option<String>,
+    found: Found,
     caps: Option<DriveCaps>,
 }
 
-/// Opens this disc in whichever drive of this model it is in: one that went
-/// away may be back under another name, and there may be two of a kind.
-/// Prefers matching `preferred_id` (`stable_id` or `serial`) when available,
-/// and keeps checking remaining drives if one is already in use.
-fn find(model: &Model, toc: &DiscToc, preferred_id: Option<&str>) -> Result<Opened, Fault> {
-    let mut candidates: Vec<(bool, Option<String>, String)> = ritornel_cdrom::drives(&[])
+/// Never switch to a twin just because the requested drive is busy or absent.
+/// A name can be reused, so reject contradictory hardware IDs even at that name.
+fn candidates(wanted: &Found, available: Vec<Found>) -> Vec<Found> {
+    let mut matches = Vec::new();
+    for found in available {
+        if found.model != wanted.model || found.disc.is_none() {
+            continue;
+        }
+        let same_name = found.disc == wanted.disc;
+        let same_id = wanted.stable_id.is_some() && found.stable_id == wanted.stable_id;
+        let same_serial = wanted.serial.is_some() && found.serial == wanted.serial;
+        if wanted.stable_id.is_some() && found.stable_id.is_some() && !same_id {
+            continue;
+        }
+        if wanted.serial.is_some() && found.serial.is_some() && !same_serial {
+            continue;
+        }
+        let anonymous = wanted.stable_id.is_none() && wanted.serial.is_none();
+        let rank = if same_id && same_name {
+            0
+        } else if same_id {
+            1
+        } else if same_name && (anonymous || same_serial) {
+            2
+        } else if same_serial {
+            3
+        } else if wanted.disc.is_none() && anonymous {
+            4
+        } else {
+            continue;
+        };
+        matches.push((rank, found));
+    }
+    let best = matches.iter().map(|(rank, _)| *rank).min();
+    matches
         .into_iter()
-        .filter(|found| {
-            found.vendor == model.vendor
-                && found.product == model.product
-                && found.revision == model.revision
-        })
-        .filter_map(|found| {
-            let disc = found.disc?;
-            let id = found.stable_id.or(found.serial);
-            let preferred = preferred_id.is_some() && id.as_deref() == preferred_id;
-            Some((preferred, id, disc))
-        })
-        .collect();
-    // Try the same physical drive first when reconnecting.
-    candidates.sort_by_key(|(preferred, _, _)| std::cmp::Reverse(*preferred));
-    first_open(candidates.into_iter().map(|(_, physical_id, name)| {
-        let disc = Disc::open(&name).map_err(fault)?;
+        .filter_map(|(rank, found)| (Some(rank) == best).then_some(found))
+        .collect()
+}
+
+fn find(wanted: &Found, toc: &DiscToc) -> Result<Opened, Fault> {
+    first_open(candidates(wanted, drives(&[])).into_iter().map(|found| {
+        let name = found.disc.as_deref().ok_or(Fault::Gone)?;
+        let disc = Disc::open(name).map_err(fault)?;
         if table(&disc)? != *toc {
             return Err(Fault::AnotherDisc);
         }
-        let _claim = claim(&std::env::temp_dir(), &name)?;
+        let _claim = claim(&std::env::temp_dir(), name)?;
         let caps = disc.capabilities().ok().flatten();
         Ok(Opened {
             disc,
             _claim,
-            physical_id,
+            found,
             caps,
         })
     }))
@@ -352,11 +394,8 @@ pub(crate) fn probe_extras(
 
 #[derive(Debug)]
 struct RealDrive {
-    model: Model,
-    /// The disc's, which it is known by.
+    found: Found,
     toc: DiscToc,
-    /// Physical drive identifier preferred on reconnect.
-    physical_id: Option<String>,
     /// `None` while the drive is away.
     opened: Option<Opened>,
     extras: Extras,
@@ -365,14 +404,12 @@ struct RealDrive {
 }
 
 impl RealDrive {
-    fn open(model: Model, toc: DiscToc) -> Result<Self, Fault> {
-        let opened = find(&model, &toc, None)?;
-        let physical_id = opened.physical_id.clone();
+    fn open(wanted: &Found, toc: &DiscToc) -> Result<Self, Fault> {
+        let opened = find(wanted, toc)?;
         let mut drive = Self {
+            found: opened.found.clone(),
             opened: Some(opened),
-            physical_id,
-            model,
-            toc,
+            toc: toc.clone(),
             extras: Extras::default(),
             order: Order::C2First,
             separate_subcode: false,
@@ -425,7 +462,8 @@ impl ProbeTarget for RealDrive {
 
     fn probe_reopen(&mut self) -> Result<(), Fault> {
         self.opened = None;
-        let reopened = find(&self.model, &self.toc, self.physical_id.as_deref())?;
+        let reopened = find(&self.found, &self.toc)?;
+        self.found.disc.clone_from(&reopened.found.disc);
         self.opened = Some(reopened);
         Ok(())
     }
@@ -433,7 +471,7 @@ impl ProbeTarget for RealDrive {
 
 impl Drive for RealDrive {
     fn model(&self) -> &Model {
-        &self.model
+        &self.found.model
     }
 
     fn extras(&self) -> Extras {
@@ -451,7 +489,7 @@ impl Drive for RealDrive {
     }
 
     fn read_signed(&mut self, sector: i32, count: u32, extras: Extras) -> Result<Block, Fault> {
-        if extras.c2 && extras.subcode && self.separate_subcode {
+        if extras.c2 && extras.subcode && (self.separate_subcode || !self.extras.c2) {
             let c2_block = self.raw_read(
                 sector,
                 count,
@@ -508,7 +546,10 @@ impl Drive for RealDrive {
     }
 
     fn physical_id(&self) -> Option<String> {
-        self.physical_id.clone()
+        self.found
+            .stable_id
+            .clone()
+            .or_else(|| self.found.serial.clone())
     }
 
     fn set_speed(&mut self, times: Option<u16>) {
@@ -518,12 +559,7 @@ impl Drive for RealDrive {
 
     fn reopen(&mut self) -> Result<(), Fault> {
         // The system cannot clear away a drive that is still held open.
-        self.opened = None;
-        let reopened = find(&self.model, &self.toc, self.physical_id.as_deref())?;
-        if self.physical_id.is_none() {
-            self.physical_id.clone_from(&reopened.physical_id);
-        }
-        self.opened = Some(reopened);
+        self.probe_reopen()?;
         // Re-verify extras and byte order after reconnect.
         self.learn()?;
         Ok(())
@@ -534,6 +570,53 @@ impl Drive for RealDrive {
 mod tests {
     use super::*;
     use crate::toc::{Entry, SECTOR_BYTES};
+
+    fn twin(name: &str, id: &str, serial: &str) -> Found {
+        Found {
+            model: Model {
+                vendor: "Acme".into(),
+                product: "CD".into(),
+                revision: "1".into(),
+            },
+            disc: Some(name.into()),
+            stable_id: Some(id.into()),
+            serial: Some(serial.into()),
+        }
+    }
+
+    #[test]
+    fn requested_drive_wins_even_when_listed_last() {
+        let first = twin("D:", "one", "a");
+        let second = twin("E:", "two", "b");
+        let both = vec![first.clone(), second.clone()];
+        let mut wanted = second.clone();
+        wanted.serial = None;
+        wanted.stable_id = None;
+        assert_eq!(
+            candidates(&wanted, both.clone()),
+            std::slice::from_ref(&second)
+        );
+        assert!(candidates(&wanted, vec![first]).is_empty());
+        wanted.disc = None;
+        assert_eq!(candidates(&wanted, both.clone()), both);
+        wanted.stable_id = second.stable_id.clone();
+        assert_eq!(
+            candidates(&wanted, both.clone()),
+            std::slice::from_ref(&second)
+        );
+        wanted.stable_id = None;
+        wanted.serial = second.serial.clone();
+        assert_eq!(candidates(&wanted, both), [second]);
+    }
+
+    #[test]
+    fn reused_letter_cannot_override_the_hardware_identity() {
+        let wanted = twin("D:", "one", "a");
+        let moved = twin("E:", "one", "a");
+        let other = twin("D:", "two", "b");
+        assert!(candidates(&wanted, vec![other.clone()]).is_empty());
+        assert_eq!(candidates(&wanted, vec![other, moved.clone()]), [moved]);
+    }
 
     /// Opens a drive that says these in turn, and then opens. Gives what came
     /// of it and how often it was tried.
@@ -661,5 +744,39 @@ mod tests {
         assert!(claim(files.path(), "disk4").unwrap().is_some());
         // Nowhere to make a claim.
         assert!(claim(&files.path().join("none"), "sr0").unwrap().is_none());
+    }
+
+    #[test]
+    fn candidates_rejects_contradictory_stable_id_and_prefers_exact_stable_id() {
+        let model = Model {
+            vendor: "Acme".into(),
+            product: "Twin".into(),
+            revision: "1.0".into(),
+        };
+        let wanted = Found {
+            model: model.clone(),
+            disc: Some("sr0".into()),
+            serial: Some("DUP-SERIAL".into()),
+            stable_id: Some("usb-port-A".into()),
+        };
+        let wrong_at_same_name = Found {
+            model: model.clone(),
+            disc: Some("sr0".into()),
+            serial: Some("DUP-SERIAL".into()),
+            stable_id: Some("usb-port-B".into()),
+        };
+        let exact_at_other_name = Found {
+            model,
+            disc: Some("sr1".into()),
+            serial: Some("DUP-SERIAL".into()),
+            stable_id: Some("usb-port-A".into()),
+        };
+        let chosen = candidates(
+            &wanted,
+            vec![wrong_at_same_name, exact_at_other_name.clone()],
+        );
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].disc.as_deref(), Some("sr1"));
+        assert_eq!(chosen[0].stable_id.as_deref(), Some("usb-port-A"));
     }
 }

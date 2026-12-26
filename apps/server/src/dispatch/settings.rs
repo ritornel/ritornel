@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ritornel_contract::methods::{Method, ServerSetSettings};
 use ritornel_contract::{
-    Awake, ErrorCode, LogLevel, OptionalSetting, Receipt, RippingSettings, RpcError,
+    Awake, ErrorCode, ErrorReason, LogLevel, OptionalSetting, Receipt, RippingSettings, RpcError,
     ServerSettings, ServerSettingsSet, SetBy, SetServerSettingsParams, Setting,
 };
 #[cfg(feature = "discs")]
@@ -234,7 +234,11 @@ impl Core {
             }
         };
         #[cfg(feature = "discs")]
-        let ripping = Some(self.effective_ripping_settings(stores, show_paths)?);
+        let ripping = if self.uplink().is_some() {
+            None
+        } else {
+            Some(self.effective_ripping_settings(stores, show_paths)?)
+        };
         #[cfg(not(feature = "discs"))]
         let ripping = self.effective_ripping_settings(stores, show_paths)?;
         Ok(ServerSettings {
@@ -287,6 +291,13 @@ impl Core {
             ));
         }
         if let Some(ref ripping) = params.ripping {
+            if self.uplink().is_some() {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "ripping settings are managed on the library hub",
+                )
+                .with_reason(ErrorReason::HubOnly));
+            }
             #[cfg(not(feature = "discs"))]
             {
                 let _ = ripping;

@@ -12,9 +12,10 @@ use ritornel_contract::{
     CommandId, DiscCalibrateParams, DiscCover, DiscCoverParams, DiscDiscardParams, DiscDriveDetail,
     DiscDriveState, DiscDrives, DiscEjectParams, DiscGapMode, DiscGetParams, DiscJobStarted,
     DiscKeepExpectedState, DiscKeepParams, DiscListParams, DiscLogPage, DiscLogParams,
-    DiscLookupAction, DiscLookupParams, DiscProfileSet, DiscRipParams, DiscSetProfileParams,
-    DiscVerifyParams, DiscsParams, ErrorCode, ErrorReason, Id, MAX_DISC_LOG_PAGE_BYTES,
-    MAX_EDITIONS_PAGE, OpsEntityKind, Patch, Permission, Receipt, RpcError, SourcesAddParams, hex,
+    DiscLookupAction, DiscLookupParams, DiscOutputFormat, DiscProfileSet, DiscRipParams,
+    DiscSetProfileParams, DiscVerifyParams, DiscsParams, ErrorCode, ErrorReason, Id,
+    MAX_DISC_LOG_PAGE_BYTES, MAX_EDITIONS_PAGE, OpsEntityKind, Patch, Permission, Receipt,
+    RpcError, SourcesAddParams, hex,
 };
 use ritornel_engine::{Command, NewJob};
 use ritornel_rip::accuraterip;
@@ -364,11 +365,24 @@ impl Core {
         })
     }
 
-    pub(super) fn discs_log(&self, params: &DiscLogParams) -> Result<DiscLogPage, RpcError> {
+    pub(super) fn discs_log(
+        &self,
+        params: &DiscLogParams,
+        show_paths: bool,
+    ) -> Result<DiscLogPage, RpcError> {
         validate_id(&params.rip_id).map_err(|_| invalid("ripId", "invalid ripId"))?;
-        let text = self.discs.read_rip_log(&params.rip_id).ok_or_else(|| {
+        let raw_text = self.discs.read_rip_log(&params.rip_id).ok_or_else(|| {
             RpcError::new(ErrorCode::NotFound, "no log is available for that rip")
         })?;
+        let integrity = types::map_log_integrity(log::verify_log(&raw_text));
+        let text = if show_paths {
+            raw_text
+        } else {
+            raw_text
+                .split_inclusive('\n')
+                .filter(|line| !types::contains_host_path(line))
+                .collect()
+        };
         let total_bytes = u32::try_from(text.len())
             .map_err(|_| RpcError::new(ErrorCode::Internal, "log exceeds supported byte size"))?;
         let offset = params.offset_bytes.unwrap_or(0) as usize;
@@ -392,7 +406,6 @@ impl Core {
         let slice = text.get(offset..end).unwrap_or_default().to_owned();
         let next_offset_bytes = (end < text.len()).then_some(end as u32);
         let blake3 = blake3::hash(text.as_bytes()).to_hex().to_string();
-        let integrity = types::map_log_integrity(log::verify_log(&text));
         Ok(DiscLogPage {
             offset_bytes: offset as u32,
             text: slice,
@@ -470,6 +483,12 @@ impl Core {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     "that disc is not in the drive any more",
+                ));
+            }
+            if slot.holds_rip() {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "finish or discard the held rip before looking up this drive",
                 ));
             }
             slot.drive_key.as_str().to_owned()
@@ -565,7 +584,7 @@ impl Core {
             .try_claim_rip(Some(&params.drive), &rip_id, false)
             .map_err(|()| busy_error())?;
 
-        let (drive_key, model, has_edition, audio_numbers) = {
+        let (drive_key, model, has_edition, toc, audio_numbers) = {
             let seen = lock(self.discs.state());
             let slot = seen
                 .slots
@@ -606,6 +625,7 @@ impl Core {
                 slot.drive_key.clone(),
                 slot.model.clone(),
                 has_edition,
+                disc.toc.clone(),
                 audio_numbers,
             )
         };
@@ -672,10 +692,50 @@ impl Core {
                     .clone()
                     .or_else(|| committed.as_ref().and_then(|r| r.selected_edition.clone()))
             };
+            let retry_tracks = if let Some(ref requested) = params.tracks {
+                if requested.is_empty() {
+                    return Err(invalid("tracks", "tracks must not be empty"));
+                }
+                let mut seen_t = HashSet::new();
+                let mut out = Vec::with_capacity(requested.len());
+                for &num in requested {
+                    let Ok(t8) = u8::try_from(num) else {
+                        return Err(invalid("tracks", "track number is out of range"));
+                    };
+                    if t8 == 0 {
+                        if toc.hidden_sectors() == 0 {
+                            return Err(invalid(
+                                "tracks",
+                                "track 0 is only valid when the disc has a hidden track",
+                            ));
+                        }
+                    } else if !audio_numbers.contains(&t8) {
+                        return Err(invalid(
+                            "tracks",
+                            format!("track {num} is not an audio track on this disc"),
+                        ));
+                    } else if let Some(ref planned) = manifest.plan.selected_tracks
+                        && !planned.contains(&t8)
+                    {
+                        return Err(invalid(
+                            "tracks",
+                            format!("track {num} was not part of this rip"),
+                        ));
+                    }
+                    if !seen_t.insert(t8) {
+                        return Err(invalid("tracks", "duplicate track number in tracks"));
+                    }
+                    out.push(t8);
+                }
+                out.sort_unstable();
+                Some(out)
+            } else {
+                None
+            };
             (
                 effective,
                 manifest.plan.naming_template.clone(),
-                manifest.plan.selected_tracks.clone(),
+                retry_tracks,
                 edition,
                 manual,
                 Some(manifest.plan.destination_root),
@@ -753,6 +813,41 @@ impl Core {
                     "single_file gap mode requires all audio tracks",
                 ));
             }
+            if is_partial && effective.gap_mode == DiscGapMode::Prepend {
+                let audio = toc.audio();
+                let first_audio = audio.first().map(|(e, _)| e.number);
+                let sel = selected_tracks.as_deref().unwrap_or(&[]);
+                let selected_audio: Vec<_> = audio
+                    .into_iter()
+                    .filter(|(e, _)| sel.contains(&e.number))
+                    .collect();
+                let missing_prev = selected_audio.iter().enumerate().any(|(at, (entry, _))| {
+                    if Some(entry.number) == first_audio {
+                        false
+                    } else {
+                        at.checked_sub(1)
+                            .and_then(|i| selected_audio.get(i))
+                            .is_none_or(|(_, prev_end)| *prev_end != entry.start)
+                    }
+                });
+                if missing_prev {
+                    return Err(invalid(
+                        "tracks",
+                        "prepend gap mode requires each selected track's preceding track \
+                         to also be selected",
+                    ));
+                }
+            }
+            if effective.gap_mode == DiscGapMode::SingleFile
+                && effective.output_format == DiscOutputFormat::Flac
+                && toc.entries.first().is_some_and(|e| e.data)
+            {
+                return Err(invalid(
+                    "gapMode",
+                    "single_file FLAC is not supported for mixed-mode discs with a leading \
+                     data track",
+                ));
+            }
             (
                 effective,
                 settings.naming_template.value.clone(),
@@ -813,7 +908,8 @@ impl Core {
                 // Enforce exclusive slot ownership: at most one live drive slot
                 // may own `rip_id`. Atomically detach any other idle/ejected slot
                 // as ownership transfers to `params.drive`.
-                for slot in &mut seen.slots {
+                let mut to_empty = Vec::new();
+                for (idx, slot) in seen.slots.iter_mut().enumerate() {
                     if slot.id != params.drive && slot.rip_id.as_deref() == Some(rip_id.as_str()) {
                         slot.rip_id = None;
                         if !slot.busy() {
@@ -830,10 +926,13 @@ impl Core {
                                     d.tracks = tracks;
                                 }
                             } else {
-                                slot.empty();
+                                to_empty.push(idx);
                             }
                         }
                     }
+                }
+                for idx in to_empty {
+                    seen.empty_slot(idx);
                 }
                 if let Some(slot) = seen.slots.iter_mut().find(|s| s.id == params.drive) {
                     slot.active_job_id = Some(job.public_id.into());
@@ -1131,7 +1230,8 @@ impl Core {
         let mut changed = false;
         {
             let mut seen = lock(self.discs.state());
-            for slot in &mut seen.slots {
+            let mut to_empty = Vec::new();
+            for (idx, slot) in seen.slots.iter_mut().enumerate() {
                 if slot.rip_id.as_deref() == Some(rip_id) {
                     changed = true;
                     slot.rip_id = None;
@@ -1148,9 +1248,12 @@ impl Core {
                             d.tracks = tracks;
                         }
                     } else {
-                        slot.empty();
+                        to_empty.push(idx);
                     }
                 }
+            }
+            for idx in to_empty {
+                seen.empty_slot(idx);
             }
         }
         if changed {
@@ -1210,23 +1313,37 @@ impl Core {
         };
 
         let ejected = self.discs.host().eject(&disc_name);
-        self.discs.with(&params.drive, |slot| {
-            slot.ejecting = false;
-            if ejected.is_ok() {
-                slot.disc_name = None;
-                if !slot.holds_rip() {
-                    slot.empty();
+        {
+            let mut seen = lock(self.discs.state());
+            if let Some(idx) = seen.slots.iter().position(|s| s.id == params.drive) {
+                let holds_rip = if let Some(slot) = seen.slots.get_mut(idx) {
+                    slot.ejecting = false;
+                    if ejected.is_ok() {
+                        slot.disc_name = None;
+                    }
+                    slot.holds_rip()
                 } else {
-                    slot.media_rev = slot.media_rev.saturating_add(1);
+                    false
+                };
+                if ejected.is_ok() {
+                    if !holds_rip {
+                        seen.empty_slot(idx);
+                    } else {
+                        let rev = seen.bump_media_rev();
+                        if let Some(slot) = seen.slots.get_mut(idx) {
+                            slot.media_rev = rev;
+                        }
+                    }
                 }
             }
-        });
+        }
         if let Err(fault) = ejected {
             return Err(RpcError::new(
                 ErrorCode::Unavailable,
                 format!("the disc could not be ejected: {fault}"),
             ));
         }
+        let _ = self.discs.ensure_epoch_persisted();
         // Hardware eject is non-transactional: emit the updated drive state now
         // and propagate any receipt persistence error cleanly.
         self.discs.emit_now(self);
@@ -1273,6 +1390,12 @@ impl Core {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     "that disc is not in the drive any more",
+                ));
+            }
+            if slot.holds_rip() {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "finish or discard the held rip before calibrating this drive",
                 ));
             }
             slot.drive_key.as_str().to_owned()

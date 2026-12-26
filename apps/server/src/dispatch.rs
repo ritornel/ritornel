@@ -113,7 +113,10 @@ pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "musicbrainz", feature = "discogs", feature = "discs")
+))]
 pub(crate) use corrections::catalogue;
 pub(crate) use corrections::musicbrainz_services;
 #[cfg(feature = "portable-sync")]
@@ -2336,6 +2339,11 @@ impl Core {
             MethodId::DiscsCover => {
                 run::<methods::DiscsCover>(params, |params| self.discs_cover(&params))
             }
+            #[cfg(feature = "discs")]
+            MethodId::DiscsLog => {
+                run::<methods::DiscsLog>(params, |params| self.discs_log(&params, show_paths))
+            }
+            #[cfg(not(feature = "discs"))]
             MethodId::DiscsLog => {
                 run::<methods::DiscsLog>(params, |params| self.discs_log(&params))
             }
@@ -7175,6 +7183,28 @@ mod tests {
                 .unwrap_err();
             assert_eq!(refused.kind(), ErrorCode::Unsupported);
             assert_eq!(refused.data.details["reason"], "hub_only");
+
+            // Satellite omits `ripping` from `server.settings` and refuses
+            // `server.setSettings({ ripping: ... })` with `hub_only`.
+            let settings = ask(&session, "server.settings", Some(json!({})))
+                .await
+                .unwrap();
+            assert!(
+                settings.get("ripping").is_none(),
+                "satellite server.settings must omit ripping: {settings}"
+            );
+            let set_ripping = ask(
+                &session,
+                "server.setSettings",
+                Some(json!({
+                    "commandId": CommandId::from(Id::from_bytes([0xe2; 16])),
+                    "ripping": { "ripMode": "burst" }
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(set_ripping.kind(), ErrorCode::Unsupported);
+            assert_eq!(set_ripping.data.details["reason"], "hub_only");
 
             // Targeting another server on ops.runtime from a satellite returns HubOnly.
             let other = Id::from_bytes([0xee; 16]);

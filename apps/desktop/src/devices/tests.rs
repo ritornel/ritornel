@@ -329,6 +329,7 @@ struct There {
     formats: Vec<DeviceFormatOffer>,
     calls: Vec<(String, Value)>,
     cd: Option<ritornel_contract::DiscDriveDetail>,
+    ripping: Option<ritornel_contract::RippingSettings>,
     /// The descriptor `server.hello` answers with, when a test exercises
     /// contract-version negotiation.
     descriptor: Option<Descriptor>,
@@ -489,6 +490,21 @@ impl Fake {
         };
         Ok(match request.method.as_str() {
             "server.hello" => json!(there.descriptor.as_ref().ok_or_else(none)?),
+            "server.settings" => {
+                let ripping = there.ripping.clone().ok_or_else(none)?;
+                json!({
+                    "ripping": ripping,
+                    "name": { "value": "Studio Mac", "setBy": "default" },
+                    "awake": { "value": { "type": "never" }, "setBy": "default" },
+                    "cacheBudgetBytes": { "value": 1, "setBy": "default" },
+                    "listen": {
+                        "value": { "network": "loopback", "port": 4747 },
+                        "setBy": "default",
+                    },
+                    "logLevel": { "value": "info", "setBy": "default" },
+                    "backupDir": { "setBy": "default" },
+                })
+            }
             "discs.list" => {
                 let detail = there.cd.as_ref().ok_or_else(none)?;
                 json!({
@@ -7942,4 +7958,223 @@ fn drive_snapshot_failure_is_actionable(cx: &mut TestAppContext) {
         open.click("cd-retry");
         assert!(!open.drawn("cd-retry"));
     }
+}
+
+fn ripping_settings(output_set_by: &str) -> ritornel_contract::RippingSettings {
+    serde_json::from_value(json!({
+        "outputDir": { "value": "/rips", "setBy": output_set_by },
+        "ripMode": { "value": "secure", "setBy": "default" },
+        "outputFormat": { "value": "flac", "setBy": "default" },
+        "flacCompression": { "value": "best", "setBy": "default" },
+        "gapMode": { "value": "append", "setBy": "default" },
+        "computeReplaygain": { "value": true, "setBy": "default" },
+        "deemphasize": { "value": false, "setBy": "default" },
+        "writeCue": { "value": true, "setBy": "default" },
+        "writeLog": { "value": true, "setBy": "default" },
+        "strictEdges": { "value": false, "setBy": "default" },
+        "autoLookup": { "value": true, "setBy": "default" },
+        "ejectAfterRip": { "value": false, "setBy": "default" },
+        "namingTemplate": { "value": "auto", "setBy": "default" },
+    }))
+    .unwrap_or_else(|e| unreachable!("invalid ripping fixture: {e}"))
+}
+
+fn managing_cd_window(
+    cx: &mut TestAppContext,
+    detail: ritornel_contract::DiscDriveDetail,
+    ripping: Option<ritornel_contract::RippingSettings>,
+) -> Open<'_> {
+    let fake = Fake::default();
+    fake.there().cd = Some(detail);
+    fake.there().ripping = ripping;
+    let mut desc = descriptor(ServerRole::Hub, CONTRACT_VERSION, None);
+    desc.server.capabilities.push("discs".to_owned());
+    desc.permissions.push(Permission::ServerManage);
+    desc.permissions.push(Permission::FoldersManage);
+    let mut net = hello_net(&fake, desc);
+    net.devices = false;
+    net.discs = true;
+    open(fake, net, cx)
+}
+
+fn drive_menu_entries(open: &mut Open) -> Vec<Option<crate::menu::Entry>> {
+    let key = open
+        .page
+        .read_with(open.cx, |page, cx| {
+            page.drives.read(cx).shown().map(super::drives::Item::key)
+        })
+        .unwrap_or_else(|| unreachable!("expected a shown drive"));
+    let page = open.page.clone();
+    page.update(open.cx, |page, cx| page.drive_entries(&key, cx))
+}
+
+fn submenu_items<'a>(
+    entries: &'a [Option<crate::menu::Entry>],
+    name: &str,
+) -> Vec<(&'a str, bool, bool)> {
+    entries
+        .iter()
+        .flatten()
+        .find_map(|entry| match entry {
+            crate::menu::Entry::Sub { text, items } if text == name => Some(
+                items
+                    .iter()
+                    .flatten()
+                    .filter_map(|item| match item {
+                        crate::menu::Entry::Action {
+                            text,
+                            enabled,
+                            checked,
+                            ..
+                        } => Some((text.as_str(), *enabled, *checked)),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_else(|| unreachable!("missing submenu {name}"))
+}
+
+#[gpui::test]
+fn mixed_mode_metadata_editor_indexes_audio_tracks_without_data_offset(cx: &mut TestAppContext) {
+    let mut detail = cd_detail();
+    let disc = detail.disc.as_mut().unwrap_or_else(|| unreachable!());
+    let mut data = disc_track();
+    data.number = 1;
+    data.is_data = true;
+    let mut track2 = disc_track();
+    track2.number = 2;
+    let mut track3 = disc_track();
+    track3.number = 3;
+    disc.tracks = vec![data, track2, track3];
+    disc.editions[1].titles = vec!["First Audio".into(), "Second Audio".into()];
+    disc.editions[1].track_artists = vec!["Artist A".into(), "Artist B".into()];
+
+    let mut open = cd_window(cx, detail);
+    open.click("cd-tile-Edition");
+    open.click("cd-edit");
+    open.click("cd-apply");
+    open.click("cd-rip");
+    let rip = &open.fake.asked("discs.rip")[0];
+    assert_eq!(
+        rip["manualMetadata"]["tracks"],
+        json!([
+            { "number": 2, "title": "First Audio", "artist": "Artist A" },
+            { "number": 3, "title": "Second Audio", "artist": "Artist B" },
+        ])
+    );
+}
+
+#[gpui::test]
+fn calibrate_drive_hidden_for_unfinalized_rips_and_shown_when_ready(cx: &mut TestAppContext) {
+    use ritornel_contract::DiscDriveState;
+
+    let has_calibrate = |entries: &[Option<crate::menu::Entry>]| {
+        entries.iter().flatten().any(|entry| {
+            matches!(
+                entry,
+                crate::menu::Entry::Action { text, .. } if text == "Calibrate Drive…"
+            )
+        })
+    };
+
+    for (state, expected) in [
+        (DiscDriveState::Held, false),
+        (DiscDriveState::SavedUnimported, false),
+        (DiscDriveState::Interrupted, false),
+        (DiscDriveState::Ready, true),
+    ] {
+        let mut detail = cd_detail();
+        let summary = detail.summary.as_mut().unwrap_or_else(|| unreachable!());
+        summary.state = state.clone();
+        summary.rip_id = (!expected).then(|| "rip_1".into());
+        let mut open = cd_window(cx, detail);
+        let entries = drive_menu_entries(&mut open);
+        assert_eq!(
+            has_calibrate(&entries),
+            expected,
+            "unexpected Calibrate Drive… visibility for state {state:?}"
+        );
+    }
+}
+
+#[test]
+fn drive_offset_source_labels_are_human_readable() {
+    use super::drive_menu::offset_source_label;
+
+    assert_eq!(offset_source_label("key_disc"), "Calibrated");
+    assert_eq!(
+        offset_source_label("key_disc_single"),
+        "Calibrated (1 disc)"
+    );
+    assert_eq!(offset_source_label("manual_override"), "Manual override");
+    assert_eq!(offset_source_label("manual"), "Manual override");
+    assert_eq!(offset_source_label("override"), "Manual override");
+    assert_eq!(offset_source_label("accuraterip_db"), "AccurateRip");
+    assert_eq!(offset_source_label("accuraterip"), "AccurateRip");
+    assert_eq!(offset_source_label("calibrated"), "Calibrated");
+    assert_eq!(offset_source_label("unknown"), "Unknown");
+}
+
+#[gpui::test]
+fn pinned_rips_folder_disables_folder_actions(cx: &mut TestAppContext) {
+    for (set_by, note, enabled) in [
+        ("file", Some("Set by config"), false),
+        ("flag", Some("Set by CLI"), false),
+        ("environment", Some("Set by environment"), false),
+        ("default", None, true),
+    ] {
+        let mut open = managing_cd_window(cx, cd_detail(), Some(ripping_settings(set_by)));
+        let entries = drive_menu_entries(&mut open);
+        let items = submenu_items(&entries, "Rips Folder");
+        if let Some(note) = note {
+            assert!(
+                items.contains(&(note, false, false)),
+                "expected note {note} for setBy={set_by}, got {items:?}"
+            );
+        }
+        assert!(
+            items.contains(&("Change Folder…", enabled, false)),
+            "expected Change Folder… enabled={enabled} for setBy={set_by}, got {items:?}"
+        );
+        assert!(
+            items.contains(&("Use Default Folder", enabled, false)),
+            "expected Use Default Folder enabled={enabled} for setBy={set_by}, got {items:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn drive_overrides_keep_hub_default_checkmarks_and_note_override(cx: &mut TestAppContext) {
+    let mut detail = cd_detail();
+    detail.effective_options.rip_mode = ritornel_contract::DiscRipMode::Burst;
+    detail.effective_options.gap_mode = ritornel_contract::DiscGapMode::Prepend;
+    detail.profile = Some(
+        serde_json::from_value(json!({
+            "driveKey": "test",
+            "vendor": "Vendor",
+            "product": "Test",
+            "revision": "1",
+            "keyDiscsVerified": 2,
+            "overrideRipMode": "burst",
+            "overrideGapMode": "prepend",
+        }))
+        .unwrap_or_else(|e| unreachable!("invalid profile fixture: {e}")),
+    );
+    let mut open = managing_cd_window(cx, detail, Some(ripping_settings("default")));
+    let entries = drive_menu_entries(&mut open);
+
+    let modes = submenu_items(&entries, "Rip Mode");
+    assert!(modes.contains(&("Drive override active (Burst)", false, false)));
+    assert!(modes.contains(&("Secure", true, true)));
+    assert!(modes.contains(&("Test & Copy", true, false)));
+    assert!(modes.contains(&("Burst", true, false)));
+
+    let formats = submenu_items(&entries, "Format & Gaps");
+    assert!(formats.contains(&("Drive override active (Prepend)", false, false)));
+    assert!(formats.contains(&("Append", true, true)));
+    assert!(formats.contains(&("Prepend", true, false)));
+    assert!(formats.contains(&("Leave out", true, false)));
+    assert!(formats.contains(&("Single-file image", true, false)));
 }

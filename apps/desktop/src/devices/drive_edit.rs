@@ -27,8 +27,8 @@ fn draft(
     let tracks = disc
         .tracks
         .iter()
+        .filter(|t| !t.is_data)
         .enumerate()
-        .filter(|(_, t)| !t.is_data)
         .map(|(at, t)| {
             if let Some(song) = manual.and_then(|m| m.tracks.iter().find(|s| s.number == t.number))
             {
@@ -372,5 +372,39 @@ impl DevicesPage {
         }
         self.top = 0.;
         self.close_card_in(true, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::tests::{cd_detail, disc_track};
+
+    #[test]
+    fn draft_indexes_mixed_mode_audio_tracks_without_data_offset() {
+        let mut detail = cd_detail();
+        let disc = detail.disc.as_mut().unwrap_or_else(|| unreachable!());
+        let mut data = disc_track();
+        data.number = 1;
+        data.is_data = true;
+        let mut track2 = disc_track();
+        track2.number = 2;
+        let mut track3 = disc_track();
+        track3.number = 3;
+        disc.tracks = vec![data, track2, track3];
+        let edition = disc.editions.get_mut(1).unwrap_or_else(|| unreachable!());
+        edition.titles = vec!["First Audio".into(), "Second Audio".into()];
+        edition.track_artists = vec!["Artist A".into(), "Artist B".into()];
+
+        let meta = draft(disc, disc.editions.get(1), None);
+        let [first, second] = meta.tracks.as_slice() else {
+            unreachable!("expected two audio tracks");
+        };
+        assert_eq!(first.number, 2);
+        assert_eq!(first.title, "First Audio");
+        assert_eq!(first.artist.as_deref(), Some("Artist A"));
+        assert_eq!(second.number, 3);
+        assert_eq!(second.title, "Second Audio");
+        assert_eq!(second.artist.as_deref(), Some("Artist B"));
     }
 }

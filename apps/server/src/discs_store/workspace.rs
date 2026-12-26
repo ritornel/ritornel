@@ -255,17 +255,43 @@ impl PublishTarget {
 
     fn verify_destination(&self, root: &Path) -> io::Result<()> {
         check_descendants(root, &self.destination_dir)?;
+        self.verify_artifacts_in(&self.destination_dir)
+    }
+
+    fn verify_artifacts_in(&self, dir: &Path) -> io::Result<()> {
         for file in &self.expected_artifacts {
-            let path = self.destination_dir.join(&file.rel_path);
-            check_descendants(&self.destination_dir, super::parent(&path)?)?;
+            let path = dir.join(&file.rel_path);
+            check_descendants(dir, super::parent(&path)?)?;
             verify(&path, file.size, &file.blake3)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies that `dir` holds ONLY the exact set of `expected_artifacts`
+    /// (no extra regular files, no symlinks, no unexpected subdirectories) so
+    /// markerless crash-window cleanup can never delete unrelated files.
+    fn verify_exact_inventory(&self, dir: &Path) -> io::Result<()> {
+        let mut expected = std::collections::BTreeSet::new();
+        for file in &self.expected_artifacts {
+            expected.insert(file.rel_path.clone());
+        }
+        let mut found = std::collections::BTreeSet::new();
+        collect_inventory(dir, Path::new(""), &mut found)?;
+        if found != expected {
+            return Err(invalid_data("stage directory contains unexpected entries"));
         }
         Ok(())
     }
 
     // After a rename the stage name may be absent, reused, or even another
     // spelling of the saved directory on a case-insensitive volume.
-    fn clean_stage(&self, root: &Path, id: &str, expected_library_id: &str) {
+    fn clean_stage(
+        &self,
+        root: &Path,
+        id: &str,
+        expected_library_id: &str,
+        allow_markerless: bool,
+    ) {
         let cleanup = || -> io::Result<()> {
             open_root_subdir(root)?;
             check_descendants(root, &self.stage_dir)?;
@@ -274,7 +300,29 @@ impl PublishTarget {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
-            remove_owned_stage_dir(&self.stage_dir, id, expected_library_id)
+            match remove_owned_stage_dir(&self.stage_dir, id, expected_library_id) {
+                Ok(()) => Ok(()),
+                Err(err) if allow_markerless && err.kind() == io::ErrorKind::NotFound => {
+                    // Crash window between removing `.ritornel-stage.json` and
+                    // `rename_noreplace`: remove only if the stage directory
+                    // exists, is a non-symlink `.ritornel-stage-` dir for this
+                    // rip with no marker file, and matches every expected hash.
+                    check_dir(&self.stage_dir)?;
+                    match fs::symlink_metadata(self.stage_dir.join(super::STAGE_MARKER)) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        _ => return Err(invalid_data("unexpected stage marker state")),
+                    }
+                    let dir_name = super::name(&self.stage_dir)?;
+                    if !is_stage_dir_name_for_rip(dir_name, id) {
+                        return Err(invalid_data("stage directory name does not match rip"));
+                    }
+                    self.verify_exact_inventory(&self.stage_dir)?;
+                    self.verify_artifacts_in(&self.stage_dir)?;
+                    fs::remove_dir_all(&self.stage_dir)?;
+                    sync_dir(super::parent(&self.stage_dir)?)
+                }
+                Err(err) => Err(err),
+            }
         };
         if let Err(error) = cleanup()
             && error.kind() != io::ErrorKind::NotFound
@@ -282,6 +330,71 @@ impl PublishTarget {
             tracing::warn!(%error, %id, "leaving rip stage in place");
         }
     }
+}
+
+/// Walks a markerless stage directory recursively without following symlinks,
+/// recording every regular file's slash-separated path and rejecting symlinks,
+/// special files, and empty stray subdirectories.
+fn collect_inventory(
+    dir: &Path,
+    prefix: &Path,
+    found: &mut std::collections::BTreeSet<String>,
+) -> io::Result<()> {
+    let mut had_child = false;
+    for entry in fs::read_dir(dir)? {
+        had_child = true;
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid_data("non-utf8 entry in stage dir"))?;
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = if prefix.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            prefix.join(&name)
+        };
+        if meta.file_type().is_symlink() {
+            return Err(invalid_data("symlink inside markerless stage dir"));
+        } else if meta.is_dir() {
+            collect_inventory(&path, &rel, found)?;
+        } else if meta.is_file() {
+            let mut slash = String::new();
+            for (i, comp) in rel.components().enumerate() {
+                if i > 0 {
+                    slash.push('/');
+                }
+                slash.push_str(&comp.as_os_str().to_string_lossy());
+            }
+            found.insert(slash);
+        } else {
+            return Err(invalid_data("special file inside markerless stage dir"));
+        }
+    }
+    if !prefix.as_os_str().is_empty() && !had_child {
+        return Err(invalid_data("empty stray subdirectory in stage dir"));
+    }
+    Ok(())
+}
+
+/// Returns whether `dir_name` matches either legacy `.ritornel-stage-<rip-id>`
+/// or unique per-attempt `.ritornel-stage-<normalized-rip-id>-<hex>` created
+/// by `ritornel_rip::write::stage_to_dir`.
+fn is_stage_dir_name_for_rip(dir_name: &str, rip_id: &str) -> bool {
+    let Some(rest) = dir_name.strip_prefix(".ritornel-stage-") else {
+        return false;
+    };
+    if rest == rip_id {
+        return true;
+    }
+    let normalized = rip_id.replace('_', "-");
+    if rest == normalized {
+        return true;
+    }
+    rest.strip_prefix(&normalized)
+        .and_then(|tail| tail.strip_prefix('-'))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 // The caller has opened the root. Only the configured root may itself be a link.
@@ -297,20 +410,37 @@ fn check_descendants(root: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes any leftover ownership-marked `.ritornel-stage-<rip-id>` directory
+/// Removes any leftover ownership-marked staging directories for `rip_id`
+/// (`.ritornel-stage-<rip-id>` or `.ritornel-stage-<normalized>-<hex>`)
 /// under `destination_root` when that root is online and the marker confirms
 /// ownership for `(rip_id, library_id)`.
 pub(crate) fn clean_owned_stage_for_rip(destination_root: &Path, rip_id: &str, library_id: &str) {
-    let stage_dir = destination_root.join(format!(".ritornel-stage-{rip_id}"));
-    let cleanup = || -> io::Result<()> {
-        open_root_subdir(destination_root)?;
-        check_descendants(destination_root, &stage_dir)?;
-        remove_owned_stage_dir(&stage_dir, rip_id, library_id)
-    };
-    if let Err(error) = cleanup()
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, %rip_id, "leaving leftover rip stage in place");
+    let entries =
+        match open_root_subdir(destination_root).and_then(|_| fs::read_dir(destination_root)) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%error, %rip_id, "leaving leftover rip stage in place");
+                }
+                return;
+            }
+        };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_stage_dir_name_for_rip(name_str, rip_id) {
+            continue;
+        }
+        let stage_dir = destination_root.join(name_str);
+        let res = check_descendants(destination_root, &stage_dir)
+            .and_then(|()| remove_owned_stage_dir(&stage_dir, rip_id, library_id));
+        if let Err(error) = res
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, %rip_id, "leaving leftover rip stage in place");
+        }
     }
 }
 
@@ -442,6 +572,7 @@ impl WorkspaceStore {
         plan: FrozenPlan,
         now: &str,
     ) -> io::Result<WorkspaceManifest> {
+        super::ensure_store_ready(&self.0)?;
         let dir = self.dir(id)?;
         if self.result_path(id)?.try_exists()? {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -479,8 +610,13 @@ impl WorkspaceStore {
     }
 
     pub(crate) fn list(&self) -> io::Result<Vec<WorkspaceManifest>> {
+        let work = match self.work() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
         let mut items = Vec::new();
-        for entry in fs::read_dir(self.work()?)? {
+        for entry in fs::read_dir(work)? {
             let item = entry.and_then(|entry| {
                 let path = entry.path();
                 self.load(super::name(&path)?)
@@ -777,6 +913,7 @@ impl WorkspaceStore {
 
     pub(crate) fn save_log(&self, id: &str, text: &str) -> io::Result<String> {
         validate_id(id)?;
+        super::ensure_store_ready(&self.0)?;
         let dir = self.0.join("results");
         check_dir(&dir)?;
         let blake3 = blake3::hash(text.as_bytes()).to_hex().to_string();
@@ -904,8 +1041,12 @@ impl WorkspaceStore {
 
     fn revert(&self, m: &mut WorkspaceManifest, now: &str) -> io::Result<()> {
         m.transition(WorkspaceState::Held, now)?;
-        m.target()?
-            .clean_stage(&m.plan.destination_root, &m.rip_id, &m.plan.library_id);
+        m.target()?.clean_stage(
+            &m.plan.destination_root,
+            &m.rip_id,
+            &m.plan.library_id,
+            true,
+        );
         m.publish = None;
         self.save(m)
     }
@@ -1007,7 +1148,11 @@ impl WorkspaceStore {
     /// Callers supply fixed-width UTC timestamps so lexical order is chronological.
     pub(crate) fn list_results(&self, limit: usize) -> io::Result<Vec<TerminalResult>> {
         let dir = self.0.join("results");
-        check_dir(&dir)?;
+        match check_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -1053,7 +1198,12 @@ impl WorkspaceStore {
         now: &str,
     ) -> io::Result<ReconcileReport> {
         let mut report = ReconcileReport::default();
-        for entry in fs::read_dir(self.work()?)? {
+        let work = match self.work() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+            Err(e) => return Err(e),
+        };
+        for entry in fs::read_dir(work)? {
             let path = entry?.path();
             let quarantine = |report: &mut ReconcileReport, reason| -> io::Result<()> {
                 report.quarantined.push(super::quarantine(&path, reason)?);
@@ -1126,7 +1276,7 @@ impl WorkspaceStore {
                     let root = &m.plan.destination_root;
                     match target.destination_matches(root) {
                         Ok(true) => {
-                            target.clean_stage(root, &id, &m.plan.library_id);
+                            target.clean_stage(root, &id, &m.plan.library_id, false);
                             m.transition(SavedUnimported, now)?;
                             self.save(&m)?;
                             report.promoted_to_saved_unimported.push(id);
@@ -1886,5 +2036,132 @@ mod tests {
         let val: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(val["generation"], 1);
         assert!(store.verify_active_generation(ID).is_err());
+    }
+
+    #[test]
+    fn reconcile_cleans_unique_per_attempt_stage_dirs_and_markerless_crash_window() {
+        // 1. Unique per-attempt owned stage dir (underscores normalized to hyphens).
+        let (temp, store) = held();
+        let unique_stage = temp.path().join(".ritornel-stage-rip-1-deadbeef01");
+        fs::create_dir(&unique_stage).unwrap();
+        marker().write(&unique_stage).unwrap();
+        fs::write(unique_stage.join("01 One.flac"), b"partial").unwrap();
+
+        let report = restart(&temp);
+        assert_eq!(report.held, [ID]);
+        assert!(!unique_stage.exists());
+
+        // 2. Crash after removing `.ritornel-stage.json` before `rename_noreplace`:
+        //    reconcile reverts Publishing -> Held and removes verified markerless stage.
+        let stage_dir = temp.path().join(".ritornel-stage-rip-1-cafe1234");
+        fs::create_dir_all(stage_dir.join("tracks")).unwrap();
+        let mut expected_artifacts = Vec::new();
+        for rel in ["tracks/one.flac", "album.cue"] {
+            let path = stage_dir.join(rel);
+            fs::write(&path, rel).unwrap();
+            let (size, blake3) = hash_file(&path).unwrap();
+            expected_artifacts.push(ArtifactHash {
+                rel_path: rel.into(),
+                size,
+                blake3,
+            });
+        }
+        let pub_target = PublishTarget {
+            stage_dir: stage_dir.clone(),
+            destination_dir: temp.path().join("Album"),
+            expected_artifacts: expected_artifacts.clone(),
+            started_at: "03".into(),
+        };
+        store.begin_publish(ID, pub_target.clone(), "03").unwrap();
+        // No `.ritornel-stage.json` exists in `stage_dir` (removed right before crash).
+        assert!(!stage_dir.join(STAGE_MARKER).exists());
+
+        let report = restart(&temp);
+        assert_eq!(report.reverted_to_held, [ID]);
+        assert!(
+            !stage_dir.exists(),
+            "verified markerless stage dir must be cleaned on Publishing -> Held revert"
+        );
+        assert_eq!(store.load(ID).unwrap().state, Held);
+        assert!(store.load(ID).unwrap().publish.is_none());
+
+        // Subsequent publish succeeds cleanly.
+        let stage_dir_2 = temp.path().join(".ritornel-stage-rip-1-cafe5678");
+        fs::create_dir_all(stage_dir_2.join("tracks")).unwrap();
+        for rel in ["tracks/one.flac", "album.cue"] {
+            fs::write(stage_dir_2.join(rel), rel).unwrap();
+        }
+        let pub_target_2 = PublishTarget {
+            stage_dir: stage_dir_2.clone(),
+            destination_dir: temp.path().join("Album"),
+            expected_artifacts,
+            started_at: "06".into(),
+        };
+        store.begin_publish(ID, pub_target_2, "06").unwrap();
+        fs::rename(&stage_dir_2, temp.path().join("Album")).unwrap();
+        store
+            .mark_saved_unimported(ID, &temp.path().join("Album"), "07")
+            .unwrap();
+        assert_eq!(store.load(ID).unwrap().state, SavedUnimported);
+    }
+
+    #[test]
+    fn markerless_stage_with_mismatched_hash_is_preserved() {
+        let (temp, store) = held();
+        let stage_dir = temp.path().join(".ritornel-stage-rip-1-abcd1234");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let file = stage_dir.join("album.cue");
+        fs::write(&file, b"original").unwrap();
+        let (size, blake3) = hash_file(&file).unwrap();
+        let pub_target = PublishTarget {
+            stage_dir: stage_dir.clone(),
+            destination_dir: temp.path().join("Album"),
+            expected_artifacts: vec![ArtifactHash {
+                rel_path: "album.cue".into(),
+                size,
+                blake3,
+            }],
+            started_at: "03".into(),
+        };
+        store.begin_publish(ID, pub_target, "03").unwrap();
+        // Tamper file so hashes do not match.
+        fs::write(&file, b"tampered").unwrap();
+
+        let report = restart(&temp);
+        assert_eq!(report.reverted_to_held, [ID]);
+        assert!(
+            stage_dir.exists(),
+            "markerless stage dir with hash mismatch must NOT be deleted"
+        );
+    }
+
+    #[test]
+    fn markerless_stage_with_unexpected_extra_file_is_preserved() {
+        let (temp, store) = held();
+        let stage_dir = temp.path().join(".ritornel-stage-rip-1-dead9999");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let file = stage_dir.join("album.cue");
+        fs::write(&file, b"original").unwrap();
+        let (size, blake3) = hash_file(&file).unwrap();
+        let extra = stage_dir.join("unrelated.txt");
+        fs::write(&extra, b"keep me").unwrap();
+        let pub_target = PublishTarget {
+            stage_dir: stage_dir.clone(),
+            destination_dir: temp.path().join("Album"),
+            expected_artifacts: vec![ArtifactHash {
+                rel_path: "album.cue".into(),
+                size,
+                blake3,
+            }],
+            started_at: "03".into(),
+        };
+        store.begin_publish(ID, pub_target, "03").unwrap();
+
+        let report = restart(&temp);
+        assert_eq!(report.reverted_to_held, [ID]);
+        assert!(
+            extra.is_file(),
+            "markerless stage dir containing an unexpected file must NOT be deleted"
+        );
     }
 }

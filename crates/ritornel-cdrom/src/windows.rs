@@ -131,7 +131,7 @@ pub(crate) fn drives(busy: &[String]) -> Vec<Found> {
                 },
                 revision,
                 serial: device.as_ref().ok().and_then(mmc::serial),
-                stable_id: Some(name.clone()),
+                stable_id: None,
                 disc: holds.then(|| name.clone()),
             };
             if identified && let Ok(mut map) = KNOWN.lock() {
@@ -148,7 +148,7 @@ fn busy_drive(name: String, cached: Option<Found>) -> Found {
         product: name.clone(),
         revision: String::new(),
         serial: None,
-        stable_id: Some(name.clone()),
+        stable_id: None,
         disc: None,
     });
     found.disc = Some(name);
@@ -293,9 +293,11 @@ mod tests {
     fn busy_drive_keeps_its_model_even_if_last_seen_empty() {
         let mut cached = busy_drive("D:".into(), None);
         assert_eq!(cached.disc.as_deref(), Some("D:"));
+        assert_eq!(cached.stable_id, None);
         cached.disc = None;
         cached.product = "Acme".into();
         let busy = busy_drive("D:".into(), Some(cached));
+        assert_eq!(busy.stable_id, None);
         assert_eq!(busy.product, "Acme");
         assert_eq!(busy.disc.as_deref(), Some("D:"));
     }

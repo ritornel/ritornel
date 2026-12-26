@@ -98,6 +98,15 @@ pub struct Options {
     /// Whether to use C2 error pointers automatically or disable them.
     #[serde(default)]
     pub c2_mode: C2Mode,
+    /// Request C2 even after an inconclusive probe, unless explicitly disabled.
+    #[serde(default)]
+    pub c2_force: bool,
+    /// Permit offset correction to read before sector zero.
+    #[serde(default = "allow_overread")]
+    pub overread_lead_in: bool,
+    /// Permit offset correction to read beyond the audio program.
+    #[serde(default = "allow_overread")]
+    pub overread_lead_out: bool,
     /// Optional read speed cap as a multiple of 1x audio speed.
     #[serde(default)]
     pub max_speed: Option<u16>,
@@ -108,6 +117,10 @@ pub struct Options {
     /// track uncertain (`sure() == false`).
     #[serde(default)]
     pub strict_edges: bool,
+}
+
+fn allow_overread() -> bool {
+    true
 }
 
 impl Default for Options {
@@ -121,6 +134,9 @@ impl Default for Options {
             agree_blind: 5,
             mode: RipMode::Secure,
             c2_mode: C2Mode::Auto,
+            c2_force: false,
+            overread_lead_in: true,
+            overread_lead_out: true,
             max_speed: None,
             selected_tracks: None,
             strict_edges: false,
@@ -906,9 +922,9 @@ impl Drop for SpeedGuard<'_, '_> {
     }
 }
 
-fn effective_extras(raw: Extras, c2_mode: C2Mode) -> Extras {
+fn effective_extras(raw: Extras, options: &Options) -> Extras {
     Extras {
-        c2: raw.c2 && c2_mode != C2Mode::Off,
+        c2: (raw.c2 || options.c2_force) && options.c2_mode != C2Mode::Off,
         subcode: raw.subcode,
     }
 }
@@ -972,7 +988,7 @@ pub fn rip(
     let from = from_signed.max(0) as u32;
     let to = to_signed.max(0) as u32;
     let raw_extras = drive.extras();
-    let extras = effective_extras(raw_extras, options.c2_mode);
+    let extras = effective_extras(raw_extras, &options);
     let cd_text_raw = drive.cd_text().ok().flatten();
     let state_len = (i64::from(to_signed) - i64::from(from_signed)) as usize;
     let offset = options.offset;
@@ -981,7 +997,6 @@ pub fn rip(
         options,
         known,
         watch,
-        c2_offered: raw_extras.c2,
         extras,
         spool: Spool::new_signed(from_signed..to_signed, offset)?,
         states: vec![State::Unread; state_len],
@@ -1018,6 +1033,7 @@ pub fn rip(
         filler: from,
         cd_text_raw,
         proofs_invalidated: false,
+        retry_scope: None,
     };
     if ripper.partial {
         let ranges = ripper.selected_sector_ranges_signed();
@@ -1045,6 +1061,33 @@ pub fn again(
     parity: &mut FetchParity<'_>,
     watch: &mut dyn Watch,
 ) -> Result<Rip, Error> {
+    retry(drive, rip, known, parity, watch, None)
+}
+
+/// Retries uncertainty on the requested physical track numbers (zero for HTOA).
+/// With no selection, retries the same tracks as [`again`].
+pub fn again_tracks(
+    drive: &mut dyn Drive,
+    rip: Rip,
+    known: &Known,
+    parity: &mut FetchParity<'_>,
+    watch: &mut dyn Watch,
+    only_tracks: Option<&[u8]>,
+) -> Result<Rip, Fault> {
+    retry(drive, rip, known, parity, watch, only_tracks).map_err(|error| match error {
+        Error::Drive(fault) => fault,
+        other => Fault::Refused(other.to_string()),
+    })
+}
+
+fn retry(
+    drive: &mut dyn Drive,
+    rip: Rip,
+    known: &Known,
+    parity: &mut FetchParity<'_>,
+    watch: &mut dyn Watch,
+    only_tracks: Option<&[u8]>,
+) -> Result<Rip, Error> {
     if rip.options.rereads > MAX_REREADS {
         return Err(Error::Drive(Fault::Refused(format!(
             "rereads {} exceeds supported maximum {MAX_REREADS}",
@@ -1059,14 +1102,20 @@ pub fn again(
     let unsure_tracks: Vec<usize> = rip
         .tracks
         .iter()
-        .filter(|track| !track.sure())
+        .filter(|track| {
+            !track.sure() && only_tracks.is_none_or(|s| s.contains(&track.entry.number))
+        })
         .filter_map(|track| {
             audio
                 .iter()
                 .position(|(e, _)| e.number == track.entry.number)
         })
         .collect();
-    let retry_htoa = rip.htoa.as_ref().is_some_and(|h| !h.sure());
+    let retry_htoa =
+        only_tracks.is_none_or(|s| s.contains(&0)) && rip.htoa.as_ref().is_some_and(|h| !h.sure());
+    if only_tracks.is_some() && unsure_tracks.is_empty() && !retry_htoa {
+        return Ok(rip);
+    }
     let start = if rip.toc.hidden_sectors() > 0 {
         0
     } else {
@@ -1075,7 +1124,7 @@ pub fn again(
     let end = audio.last().map_or(0, |(_, end)| *end);
     let spool_range = rip.spool.sectors_signed();
     let raw_extras = drive.extras();
-    let extras = effective_extras(raw_extras, rip.options.c2_mode);
+    let extras = effective_extras(raw_extras, &rip.options);
     let total_sectors = (i64::from(spool_range.end) - i64::from(spool_range.start)) as usize;
     let neg_sectors = (0_i64 - i64::from(spool_range.start)).max(0) as usize;
     let mut kept = rip.kept;
@@ -1108,7 +1157,6 @@ pub fn again(
         options: rip.options,
         known,
         watch,
-        c2_offered: raw_extras.c2,
         extras,
         from_signed: spool_range.start,
         to_signed: spool_range.end,
@@ -1137,6 +1185,7 @@ pub fn again(
         states,
         cd_text_raw: rip.cd_text_raw,
         proofs_invalidated: false,
+        retry_scope: None,
     };
 
     let mut retried_sectors: Vec<Range<i32>> = Vec::new();
@@ -1149,23 +1198,31 @@ pub fn again(
         let samples = ripper.samples_of(track);
         retried_sectors.push(ripper.spool.sectors_of_signed(samples));
     }
-    let anchors = ripper.continuity_anchors(&retried_sectors)?;
-    ripper.verify_reconnect_continuity(&anchors)?;
+    if only_tracks.is_some() {
+        ripper.selected_tracks.clone_from(&unsure_tracks);
+        ripper.restrict_retry(&retried_sectors, retry_htoa);
+        let anchors = ripper.continuity_anchors(&[])?;
+        ripper.verify_reconnect_continuity(&anchors)?;
+        ripper.retry_uncertain(&rip.tracks)?;
+    } else {
+        let anchors = ripper.continuity_anchors(&retried_sectors)?;
+        ripper.verify_reconnect_continuity(&anchors)?;
 
-    if retry_htoa {
-        let hidden = ripper.toc.hidden_sectors();
-        let samples = 0..i64::from(hidden) * SECTOR_SAMPLES as i64;
-        ripper.prepare_retry_range(samples.clone(), &[])?;
-        let sectors = ripper.spool.sectors_of_signed(samples);
-        ripper.read_once_signed(sectors)?;
-    }
+        if retry_htoa {
+            let hidden = ripper.toc.hidden_sectors();
+            let samples = 0..i64::from(hidden) * SECTOR_SAMPLES as i64;
+            ripper.prepare_retry_range(samples.clone(), &[])?;
+            let sectors = ripper.spool.sectors_of_signed(samples);
+            ripper.read_once_signed(sectors)?;
+        }
 
-    for &track in &unsure_tracks {
-        let samples = ripper.samples_of(track);
-        let track_num = ripper.audio.get(track).map_or(0, |(e, _)| e.number);
-        ripper.prepare_retry_range(samples.clone(), &[track_num])?;
-        let sectors = ripper.spool.sectors_of_signed(samples);
-        ripper.read_once_signed(sectors)?;
+        for &track in &unsure_tracks {
+            let samples = ripper.samples_of(track);
+            let track_num = ripper.audio.get(track).map_or(0, |(e, _)| e.number);
+            ripper.prepare_retry_range(samples.clone(), &[track_num])?;
+            let sectors = ripper.spool.sectors_of_signed(samples);
+            ripper.read_once_signed(sectors)?;
+        }
     }
     if ripper.options.mode == RipMode::TestAndCopy {
         ripper.record_test_crcs(&unsure_tracks, retry_htoa)?;
@@ -1173,7 +1230,21 @@ pub fn again(
         let tracks_to_check = ripper.selected_tracks.clone();
         ripper.check_unproven(tracks_to_check)?;
     }
-    ripper.go_on(parity, &unsure_tracks, retry_htoa)
+    let mut result = ripper.go_on(parity, &unsure_tracks, retry_htoa)?;
+    if let Some(selection) = only_tracks {
+        // The lookup reply and drive metadata may differ on a later attempt.
+        // Keep the original reports for everything outside this retry.
+        for (current, prior) in result.tracks.iter_mut().zip(rip.tracks) {
+            if prior.sure() || !selection.contains(&prior.entry.number) {
+                *current = prior;
+            }
+        }
+        if !retry_htoa {
+            result.htoa = rip.htoa;
+            result.hidden = rip.hidden;
+        }
+    }
+    Ok(result)
 }
 
 /// What is done with each signed sector read, or that could not be.
@@ -1188,7 +1259,6 @@ struct Ripper<'a, 'b> {
     audio: Vec<(Entry, u32)>,
     selected_tracks: Vec<usize>,
     partial: bool,
-    c2_offered: bool,
     extras: Extras,
     spool: Spool,
     /// Signed physical sector bounds `[from_signed..to_signed)` (covering
@@ -1222,6 +1292,9 @@ struct Ripper<'a, 'b> {
     filler: u32,
     cd_text_raw: Option<Vec<u8>>,
     proofs_invalidated: bool,
+    /// Physical sectors owned by a scoped retry. A sector shared with an
+    /// unselected track retains its original bytes and evidence.
+    retry_scope: Option<Vec<bool>>,
 }
 
 impl Ripper<'_, '_> {
@@ -1251,7 +1324,7 @@ impl Ripper<'_, '_> {
     fn current_c2_status(&self) -> C2Status {
         calibrate::validate_c2_observations(
             self.options.c2_mode,
-            self.c2_offered,
+            self.extras.c2,
             self.kept.c2_flagged_reads,
             self.kept.c2_silent_disagreements,
         )
@@ -1344,6 +1417,80 @@ impl Ripper<'_, '_> {
         self.tell(Event::Sectors(start as u32, &states))
     }
 
+    fn in_scope(&self, sector: i32) -> bool {
+        self.retry_scope.as_ref().is_none_or(|mask| {
+            self.idx(sector)
+                .and_then(|i| mask.get(i))
+                .copied()
+                .unwrap_or(false)
+        })
+    }
+
+    fn restrict_retry(&mut self, ranges: &[Range<i32>], retry_htoa: bool) {
+        let mut mask = vec![false; self.states.len()];
+        let mut set = |range: Range<i32>, value| {
+            for sector in range {
+                if let Some(i) = self.idx(sector)
+                    && let Some(slot) = mask.get_mut(i)
+                {
+                    *slot = value;
+                }
+            }
+        };
+        for range in ranges {
+            set(range.clone(), true);
+        }
+        // The drive offset can put samples of two tracks in one physical
+        // sector. Shifted pressing proofs can reach into a neighbor too.
+        for track in 0..self.audio.len() {
+            if !self.selected_tracks.contains(&track) {
+                set(self.spool.sectors_of_signed(self.samples_of(track)), false);
+                if let Some(Some(v)) = self.kept.vouched.get(track) {
+                    for interval in v.all_intervals() {
+                        set(self.spool.sectors_of_signed(interval), false);
+                    }
+                }
+            }
+        }
+        if !retry_htoa {
+            let end = i64::from(self.toc.hidden_sectors()) * SECTOR_SAMPLES as i64;
+            set(self.spool.sectors_of_signed(0..end), false);
+        }
+        self.retry_scope = Some(mask);
+    }
+
+    fn retry_uncertain(&mut self, tracks: &[Track]) -> Result<(), Error> {
+        // A track-level mismatch has no sector diagnosis. Test and Copy
+        // likewise needs two complete passes to make a CRC comparison.
+        let whole: Vec<_> = tracks
+            .iter()
+            .filter(|t| t.odd_one_out && t.doubtful == 0)
+            .map(|t| {
+                self.spool.sectors_of_signed(
+                    i64::from(t.entry.start) * SECTOR_SAMPLES as i64
+                        ..i64::from(t.end) * SECTOR_SAMPLES as i64,
+                )
+            })
+            .collect();
+        let wanted: Vec<_> = (self.from_signed..self.to_signed)
+            .filter(|&s| {
+                self.in_scope(s)
+                    && (self.options.mode == RipMode::TestAndCopy
+                        || self.suspects.contains(&s)
+                        || self.state_signed(s) == State::Read
+                        || self.evidence_at_signed(s).state == EvidenceState::EdgeUnreachable
+                        || whole.iter().any(|range| range.contains(&s)))
+            })
+            .collect();
+        for run in runs_signed(&wanted, 0, u32::MAX) {
+            let samples =
+                self.samples_in_signed(run.start).start..self.samples_in_signed(run.end).start;
+            self.prepare_retry_range(samples, &[])?;
+            self.read_once_signed(run)?;
+        }
+        Ok(())
+    }
+
     fn selected_sector_ranges_signed(&self) -> Vec<Range<i32>> {
         let mut ranges: Vec<Range<i32>> = Vec::new();
         for &track in &self.selected_tracks {
@@ -1368,20 +1515,21 @@ impl Ripper<'_, '_> {
     fn prepare_retry_range(&mut self, samples: Range<i64>, track_nums: &[u8]) -> Result<(), Error> {
         let sectors = self.spool.sectors_of_signed(samples.clone());
         self.forget_signed(sectors.clone())?;
-        self.kept
-            .rereads
-            .retain(|sector, _| !sectors.contains(sector));
-        self.kept.voted.retain(|sector| !sectors.contains(sector));
-        self.suspects.retain(|sector| !sectors.contains(sector));
-        self.seed_c2.retain(|sector, _| !sectors.contains(sector));
-        self.seed_second
-            .retain(|sector, _| !sectors.contains(sector));
+        for sector in sectors.clone() {
+            self.kept.rereads.remove(&sector);
+            self.kept.voted.remove(&sector);
+            self.suspects.remove(&sector);
+            self.seed_c2.remove(&sector);
+            self.seed_second.remove(&sector);
+        }
         self.kept.repairs.retain(|s| !samples.contains(s));
         if self.kept.repairs.is_empty() {
             self.repaired_from = None;
         }
         let nonneg_sectors = sectors.start.max(0) as u32..sectors.end.max(0) as u32;
-        self.kept.notes.clear_range(nonneg_sectors, track_nums);
+        if self.retry_scope.is_none() {
+            self.kept.notes.clear_range(nonneg_sectors, track_nums);
+        }
         // Clear any previously recorded unreachable edge intervals inside the retried samples.
         let clip_start = samples.start.max(0) as u64;
         let clip_end = samples.end.max(0) as u64;
@@ -1422,7 +1570,16 @@ impl Ripper<'_, '_> {
         extras: Extras,
     ) -> Result<Option<Block>, Error> {
         for lost in 0.. {
-            match self.drive.read_signed(sector, count, extras) {
+            let mut request = extras;
+            request.c2 &= self.extras.c2;
+            request.subcode &= self.extras.subcode;
+            let mut result = self.drive.read_signed(sector, count, request);
+            if matches!(result, Err(Fault::Unsupported)) && request.c2 && self.options.c2_force {
+                self.extras.c2 = false;
+                request.c2 = false;
+                result = self.drive.read_signed(sector, count, request);
+            }
+            match result {
                 Ok(block) => {
                     for s in sector..sector.saturating_add(count as i32) {
                         // One it still held pushes no other out.
@@ -1482,7 +1639,7 @@ impl Ripper<'_, '_> {
         let candidates: Vec<u32> = (self.from..self.end.min(self.to))
             .filter(|&sector| {
                 let s = sector as i32;
-                if excluded.iter().any(|r| r.contains(&s)) {
+                if !self.in_scope(s) || excluded.iter().any(|r| r.contains(&s)) {
                     return false;
                 }
                 let ev = self.evidence_at_signed(s);
@@ -1593,8 +1750,7 @@ impl Ripper<'_, '_> {
                     Ok(toc) if toc == self.toc => {
                         // Re-verify extras and check audio continuity!
                         let raw_extras = self.drive.extras();
-                        self.c2_offered = raw_extras.c2;
-                        self.extras = effective_extras(raw_extras, self.options.c2_mode);
+                        self.extras = effective_extras(raw_extras, &self.options);
                         self.verify_reconnect_continuity(&anchors)?;
                         self.apply_speed(None);
                         return self.tell(Event::Away(false));
@@ -1641,6 +1797,14 @@ impl Ripper<'_, '_> {
     ) -> Result<(), Error> {
         let count = (i64::from(sectors.end) - i64::from(sectors.start)).max(0) as u32;
         if count == 0 {
+            return Ok(());
+        }
+        if (sectors.start < 0 && !self.options.overread_lead_in)
+            || (sectors.start >= self.end as i32 && !self.options.overread_lead_out)
+        {
+            for sector in sectors {
+                take(self, sector, None)?;
+            }
             return Ok(());
         }
         if sectors.start < 0 {
@@ -1735,6 +1899,9 @@ impl Ripper<'_, '_> {
         match self.options.mode {
             RipMode::Burst => {
                 for sector in self.suspects.iter().copied().collect::<Vec<_>>() {
+                    if !self.in_scope(sector) {
+                        continue;
+                    }
                     self.set_evidence_state_signed(sector, EvidenceState::Doubtful);
                     self.mark_signed(sector..sector + 1, State::Doubtful)?;
                 }
@@ -1818,14 +1985,14 @@ impl Ripper<'_, '_> {
             } else {
                 sectors.end
             };
-            let extras = self.extras_at_signed(at, true);
+            let extras = self.extras_at_signed(at, self.retry_scope.is_none());
             let next = at.saturating_add(chunk(extras) as i32).min(limit);
             self.each_sector_signed(at..next, extras, &mut |rip, sector, read| {
                 rip.take_first_signed(sector, read)
             })?;
             self.show_signed(at..next)?;
             at = next;
-            while checked < self.audio.len() {
+            while self.retry_scope.is_none() && checked < self.audio.len() {
                 if !self.selected_tracks.contains(&checked) {
                     checked += 1;
                     continue;
@@ -1888,6 +2055,8 @@ impl Ripper<'_, '_> {
             // Before sector 0 or past the end of the disc there is only what the
             // offset asks for: record the exact clipped unreachable sample interval.
             None if sector < 0 || sector >= end_signed => {
+                self.spool
+                    .write_signed(sector, &[0; crate::toc::SECTOR_BYTES])?;
                 self.record_unreachable_sector(sector);
                 self.set_evidence_state_signed(sector, EvidenceState::EdgeUnreachable);
                 State::Settled
@@ -2030,7 +2199,7 @@ impl Ripper<'_, '_> {
                 // Only mark Proven (and remove from recovery) when every sample in
                 // the sector is vouched, AND for C2/unreadable/disagreeing sectors
                 // require strong coverage (ARv2 or CTDB, NEVER ARv1 alone!).
-                if self.vouched_for_sector_signed(sector) {
+                if self.in_scope(sector) && self.vouched_for_sector_signed(sector) {
                     self.set_state_signed(sector, State::Proven);
                     let ev_state = if self.vouched_for(self.samples_in_signed(sector), true) {
                         EvidenceState::ProvenStrong
@@ -2139,7 +2308,7 @@ impl Ripper<'_, '_> {
     /// downgrade, never manufacturing `TwoPassAgreed` from `reads >= 2` when
     /// `!ev.local_agreed`.
     fn reconcile_proven_sector(&mut self, sector: i32, final_pass: bool) -> bool {
-        if self.state_signed(sector) != State::Proven {
+        if !self.in_scope(sector) || self.state_signed(sector) != State::Proven {
             return false;
         }
         if self.vouched_for_sector_signed(sector) {
@@ -2303,7 +2472,7 @@ impl Ripper<'_, '_> {
     /// Reads again what nothing vouches for yet (`State::Read`).
     fn read_again(&mut self) -> Result<(), Error> {
         let wanted: Vec<i32> = (self.from_signed..self.to_signed)
-            .filter(|sector| self.state_signed(*sector) == State::Read)
+            .filter(|sector| self.in_scope(*sector) && self.state_signed(*sector) == State::Read)
             .collect();
         self.read_second_pass_signed(&wanted, None, None)
     }
@@ -2413,12 +2582,15 @@ impl Ripper<'_, '_> {
             if !self.turn_cache_over_signed(&run)? {
                 self.cache_defeated = false;
                 for sector in run.clone() {
-                    self.suspects.insert(sector);
+                    if self.in_scope(sector) {
+                        self.suspects.insert(sector);
+                        self.set_state_signed(sector, State::Suspect);
+                    }
                     if let Some(inc) = inconclusive_sectors.as_deref_mut() {
                         inc.insert(sector);
                     }
                 }
-                self.mark_signed(run, State::Suspect)?;
+                self.show_signed(run)?;
                 continue;
             }
             let extras = self.extras_at_signed(run.start, false);
@@ -2433,6 +2605,17 @@ impl Ripper<'_, '_> {
                     && let Some(inc) = inconclusive_sectors.as_deref_mut()
                 {
                     inc.insert(sector);
+                }
+                if !rip.in_scope(sector) {
+                    // Boundary sector shared with an unselected neighbor during a
+                    // scoped Test & Copy retry: copy Pass-2 bytes into pass2_spool
+                    // for CRC comparison without mutating the neighbor's evidence.
+                    if let Some(read) = read
+                        && let Some(p2) = pass2_spool.as_deref_mut()
+                    {
+                        p2.write_signed(sector, read.audio)?;
+                    }
+                    return Ok(());
                 }
                 let had_clean_first = ev_before.reads >= 1 && !ev_before.had_error;
                 let same = read.is_some_and(|read| {
@@ -2514,7 +2697,9 @@ impl Ripper<'_, '_> {
             let apart =
                 i64::from(stretch.end) <= near.start || near.end <= i64::from(stretch.start);
             let stretch_signed = stretch.start as i32..stretch.end as i32;
-            // Damage takes long to read, and gives nothing.
+            // Damage takes long to read, and gives nothing. Filler reads are
+            // discarded and never mutate spool/evidence, so any clean stretch
+            // on the disc may flush the cache even during a scoped retry.
             if apart && self.suspects.range(stretch_signed.clone()).next().is_none() {
                 self.read_signed_internal(
                     stretch_signed.start,
@@ -2536,7 +2721,12 @@ impl Ripper<'_, '_> {
         self.tell(Event::Phase(Phase::Settling))?;
         self.same_disc()?;
 
-        let mut pending: BTreeSet<i32> = self.suspects.clone();
+        let mut pending: BTreeSet<i32> = self
+            .suspects
+            .iter()
+            .copied()
+            .filter(|&s| self.in_scope(s))
+            .collect();
         let mut attempted: BTreeSet<i32> = BTreeSet::new();
         while !pending.is_empty() {
             self.check_cancelled()?;
@@ -2617,11 +2807,15 @@ impl Ripper<'_, '_> {
                         self.cache_defeated = false;
                         continue;
                     }
-                    let from = if run.start >= 0 && run.start < self.end as i32 {
-                        (run.start - RUN_UP as i32).max(self.from as i32)
-                    } else {
-                        run.start
-                    };
+                    let mut from = run.start;
+                    if from >= 0 && from < self.end as i32 {
+                        for _ in 0..RUN_UP {
+                            if from <= self.from as i32 || !self.in_scope(from - 1) {
+                                break;
+                            }
+                            from -= 1;
+                        }
+                    }
                     let extras = self.extras_at_signed(run.start, false);
                     let run_bounds = run.clone();
                     self.each_sector_signed(from..run.end, extras, &mut |rip, sector, read| {
@@ -2694,7 +2888,7 @@ impl Ripper<'_, '_> {
             // Enqueue any newly added suspects (O(N log N) only if proofs invalidated).
             if self.proofs_invalidated != invalidated_before {
                 for &s in &self.suspects {
-                    if !attempted.contains(&s) {
+                    if self.in_scope(s) && !attempted.contains(&s) {
                         pending.insert(s);
                     }
                 }
@@ -2823,7 +3017,7 @@ impl Ripper<'_, '_> {
         entry: &ctdb::Entry,
         track_crcs: &[u32],
     ) -> bool {
-        if self.proven(track) {
+        if self.proven(track) || !self.selected_tracks.contains(&track) {
             return false;
         }
         let samples = self.samples_of(track);
@@ -2872,6 +3066,11 @@ impl Ripper<'_, '_> {
                 .filter(|(a, b)| a == b)
                 .count();
             if entry.confidence < TRUSTED
+                || (self.retry_scope.is_some()
+                    && self
+                        .repaired_from
+                        .as_ref()
+                        .is_some_and(|id| *id != entry.id))
                 || entry.parity.is_none()
                 || (doubtful.is_empty() && shared == 0)
             {
@@ -2889,7 +3088,7 @@ impl Ripper<'_, '_> {
             };
             if self.repair_from(entry, &right, &doubtful, &sums)? {
                 self.repaired_from = Some(entry.id.clone());
-                return self.check_unproven((0..self.audio.len()).collect());
+                return self.check_unproven(self.selected_tracks.clone());
             }
         }
         Ok(())
@@ -2965,7 +3164,9 @@ impl Ripper<'_, '_> {
             let Some(next) = sample.checked_add(1) else {
                 return Ok(false);
             };
-            if self.vouched_for(sample..next, false) {
+            if !self.in_scope(self.spool.sectors_of_signed(sample..next).start)
+                || self.vouched_for(sample..next, false)
+            {
                 return Ok(false);
             }
             let Some(track) = self.track_of_sample(sample) else {
@@ -2997,7 +3198,11 @@ impl Ripper<'_, '_> {
                 self.invalidate_vouched_intersecting(sample..next)?;
             }
         }
-        self.kept.repairs = changes.iter().map(|(sample, _)| *sample).collect();
+        self.kept
+            .repairs
+            .extend(changes.iter().map(|(sample, _)| *sample));
+        self.kept.repairs.sort_unstable();
+        self.kept.repairs.dedup();
         Ok(true)
     }
 
@@ -3015,12 +3220,11 @@ impl Ripper<'_, '_> {
         Ok(disc.finalize())
     }
 
-    /// Mandatory final proof invariant: recomputes every retained track proof
-    /// (AR at its recorded shift, and CTDB at shift 0) against the FINAL spool
-    /// PCM, dropping or downgrading any proof that no longer holds and
-    /// reconciling EVERY `State::Proven` sector against the updated proofs.
+    /// Recheck proofs against final PCM. A scoped retry leaves other proofs
+    /// and every sector they cover untouched.
     fn verify_final_proofs(&mut self) -> Result<(), Error> {
         let tracks_with_proofs: Vec<usize> = (0..self.audio.len())
+            .filter(|&t| self.retry_scope.is_none() || self.selected_tracks.contains(&t))
             .filter(|&t| self.kept.vouched.get(t).is_some_and(Option::is_some))
             .collect();
         for track in tracks_with_proofs {
@@ -3066,12 +3270,17 @@ impl Ripper<'_, '_> {
     fn finish(mut self) -> Result<Rip, Error> {
         // Re-verify every retained proof against the final spool PCM!
         self.verify_final_proofs()?;
+        if self.retry_scope.is_some() {
+            self.selected_tracks = selected_track_indices(&self.audio, &self.options).0;
+        }
 
         // In Secure / TestAndCopy mode, any selected sector still only read
         // once or left suspect (neither proven nor settled) must be marked doubtful.
         if self.options.mode != RipMode::Burst {
             for sector in self.from_signed..self.to_signed {
-                if matches!(self.state_signed(sector), State::Read | State::Suspect) {
+                if self.in_scope(sector)
+                    && matches!(self.state_signed(sector), State::Read | State::Suspect)
+                {
                     self.suspects.insert(sector);
                     self.set_evidence_state_signed(sector, EvidenceState::Doubtful);
                     self.mark_signed(sector..sector + 1, State::Doubtful)?;

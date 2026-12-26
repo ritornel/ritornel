@@ -27,12 +27,23 @@ pub(crate) struct DiscsStore {
 
 impl DiscsStore {
     pub(crate) fn new(data_dir: &Path) -> io::Result<Self> {
-        let root = data_dir.join("discs");
-        ensure_dir(&root)?;
-        for name in ["profiles", "work", "results", "quarantine", "cache"] {
-            ensure_dir(&root.join(name))?;
+        let store = Self::open_lazy(data_dir);
+        store.ensure_ready()?;
+        Ok(store)
+    }
+
+    pub(crate) fn open_lazy(data_dir: &Path) -> Self {
+        Self {
+            root: data_dir.join("discs"),
         }
-        Ok(Self { root })
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.root.exists()
+    }
+
+    pub(crate) fn ensure_ready(&self) -> io::Result<()> {
+        ensure_store_ready(&self.root)
     }
 
     #[cfg(test)]
@@ -61,6 +72,7 @@ impl DiscsStore {
         struct MediaRevEpoch {
             epoch: u64,
         }
+        self.ensure_ready()?;
         let path = self.root.join("media_rev_epoch.json");
         let current = match read_json::<MediaRevEpoch>(&path) {
             Ok(v) => v.epoch,
@@ -71,6 +83,14 @@ impl DiscsStore {
         atomic_json(&path, &MediaRevEpoch { epoch: next })?;
         Ok(current.saturating_mul(1_000_000))
     }
+}
+
+pub(super) fn ensure_store_ready(root: &Path) -> io::Result<()> {
+    ensure_dir(root)?;
+    for name in ["profiles", "work", "results", "quarantine", "cache"] {
+        ensure_dir(&root.join(name))?;
+    }
+    Ok(())
 }
 
 fn parent(path: &Path) -> io::Result<&Path> {

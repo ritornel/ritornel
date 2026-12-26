@@ -20,7 +20,7 @@ use ritornel_rip::cue::GapMode as RipGapMode;
 use ritornel_rip::drive::Model;
 use ritornel_rip::extract::{self, HiddenTrack, Known, Rip, RipMode as RipRipMode, SectorRange};
 use ritornel_rip::log::{LogIntegrity, LookupStatus};
-use ritornel_rip::lookup::LookupOutcome;
+use ritornel_rip::lookup::{Cover, LookupOutcome};
 use ritornel_rip::subcode::FlagSource;
 use ritornel_rip::toc::DiscToc;
 use ritornel_rip::write::{
@@ -54,6 +54,8 @@ pub(crate) struct StoredRipReport {
     pub(crate) tracks: Vec<DiscTrackDetail>,
     pub(crate) effective_options: Option<DiscEffectiveOptions>,
     pub(crate) has_cover: bool,
+    #[serde(default)]
+    pub(crate) generation: Option<u32>,
     #[serde(default)]
     pub(crate) cover_edition: Option<String>,
     #[serde(default)]
@@ -89,6 +91,7 @@ impl Default for StoredRipReport {
             tracks: Vec::new(),
             effective_options: None,
             has_cover: false,
+            generation: None,
             cover_edition: None,
             cover_cleared: false,
             published_cover_file: None,
@@ -543,6 +546,26 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// Normalizes a cover image for persistence and publishing: transcodes WebP
+/// covers to JPEG via `ritornel_audio::cover` so `write.rs` never rejects
+/// WebP bytes, and aligns `mime` with the sniffed format.
+pub(crate) fn normalize_cover_for_publish(raw: Cover) -> Option<Cover> {
+    match sniff_image_mime(&raw.bytes) {
+        "image/webp" => {
+            let decoded = cover::decode(&raw.bytes).ok()?;
+            let jpeg = cover::encode_jpeg(&decoded).ok()?;
+            Some(Cover {
+                bytes: jpeg,
+                mime: "image/jpeg".to_owned(),
+            })
+        }
+        sniffed => Some(Cover {
+            bytes: raw.bytes,
+            mime: sniffed.to_owned(),
+        }),
+    }
+}
+
 /// Sanitizes an error/problem message, stripping any host filesystem paths
 /// when `show_paths` is false. Checks host-path syntax BEFORE known-root
 /// substitution so path suffixes after a known root can never leak.
@@ -568,7 +591,7 @@ pub(crate) fn sanitize_problem(raw: &str, show_paths: bool, known_paths: &[&Path
     truncate_utf8(raw, 512)
 }
 
-fn contains_host_path(text: &str) -> bool {
+pub(crate) fn contains_host_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         // Windows UNC path: `\\<non-space>`
@@ -776,15 +799,15 @@ pub(crate) fn validate_manual_metadata(
     Ok(())
 }
 
-/// Builds a `ritornel_rip::album::Album` from user-supplied `DiscManualMetadata`.
-pub(crate) fn manual_to_album(meta: &DiscManualMetadata, audio_tracks: usize) -> Album {
+/// Builds a `ritornel_rip::album::Album` from user-supplied `DiscManualMetadata`,
+/// matching each audio track in `toc.audio()` by its physical track number.
+pub(crate) fn manual_to_album(meta: &DiscManualMetadata, toc: &DiscToc) -> Album {
     let album_artist = Credit::single(meta.artist.trim());
-    let mut sorted = meta.tracks.clone();
-    sorted.sort_by_key(|t| t.number);
-    let mut songs = Vec::with_capacity(audio_tracks.max(sorted.len()));
-    for idx in 0..audio_tracks.max(sorted.len()) {
-        let num = (idx + 1) as u32;
-        if let Some(t) = sorted.iter().find(|t| t.number == num) {
+    let audio = toc.audio();
+    let mut songs = Vec::with_capacity(audio.len());
+    for (entry, _) in audio {
+        let num = u32::from(entry.number);
+        if let Some(t) = meta.tracks.iter().find(|t| t.number == num) {
             let artist = t
                 .artist
                 .as_deref()

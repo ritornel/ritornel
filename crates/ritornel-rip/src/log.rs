@@ -9,7 +9,7 @@ use crate::calibrate::{AccurateStreamResult, C2Status, CacheProfile};
 use crate::cue::{self, GapMode};
 use crate::extract::{HiddenTrack, Rip, RipMode, SectorRange, Track};
 use crate::hdcd::HdcdInfo;
-use crate::lookup::{KnownWithStatus, LookupOutcome};
+use crate::lookup::LookupOutcome;
 use crate::replaygain::{self, AlbumGain, TrackGain};
 use crate::subcode::FlagSource;
 use crate::toc::{SECTORS_PER_SECOND, msf};
@@ -65,17 +65,6 @@ pub struct LookupSummary {
     pub accuraterip: LookupStatus,
     pub ctdb: LookupStatus,
     pub metadata: LookupStatus,
-}
-
-impl LookupSummary {
-    /// Builds a [`LookupSummary`] from [`KnownWithStatus`] and a metadata outcome.
-    pub fn from_known(known: &KnownWithStatus, metadata: LookupStatus) -> Self {
-        Self {
-            accuraterip: LookupStatus::from_outcome(&known.ar_outcome),
-            ctdb: LookupStatus::from_outcome(&known.ctdb_outcome),
-            metadata,
-        }
-    }
 }
 
 /// Per-track encoding/analysis supplements attached to the forensic log.
@@ -285,7 +274,13 @@ pub fn format_log(rip: &Rip, about: &About<'_>, names: &[String], ctx: &LogConte
     if let Some(id) = ctx
         .drive_info
         .and_then(|d| d.physical_id.as_deref())
-        .filter(|id| !id.trim().is_empty())
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && !id.starts_with(['/', '\\'])
+                && !matches!(id.as_bytes(), [letter, b':', b'/' | b'\\', ..]
+                    if letter.is_ascii_alphabetic())
+        })
     {
         let _ = write!(drive_desc, " [{}]", sanitize_inline(id));
     }
@@ -418,15 +413,19 @@ pub fn format_log(rip: &Rip, about: &About<'_>, names: &[String], ctx: &LogConte
             OutputFormat::Wav => "WAV (16-bit/44.1 kHz PCM)".to_owned(),
         },
     );
-    kv(
-        out,
-        "Pre-emphasis handling",
-        if ctx.deemphasize {
-            "De-emphasized derivative written (50/15 us IEC 60908)".to_owned()
-        } else {
-            "Preserved raw PCM (FLAGS PRE + PRE_EMPHASIS=1)".to_owned()
-        },
-    );
+    if rip.tracks.iter().any(|track| track.pre_emphasis)
+        || rip.htoa.as_ref().is_some_and(|htoa| htoa.pre_emphasis)
+    {
+        kv(
+            out,
+            "Pre-emphasis handling",
+            if ctx.deemphasize {
+                "De-emphasized derivative written (50/15 us IEC 60908)".to_owned()
+            } else {
+                "Preserved raw PCM (FLAGS PRE + PRE_EMPHASIS=1)".to_owned()
+            },
+        );
+    }
     if ctx.compute_replaygain {
         let mut rg = "Computed (EBU R128 / BS.1770-4, -18 LUFS, 4x true peak)".to_owned();
         if let Some(album_rg) = ctx.album_gain {
@@ -572,7 +571,7 @@ pub fn format_log(rip: &Rip, about: &About<'_>, names: &[String], ctx: &LogConte
         }
     }
 
-    // 6-column TOC table matching Wave 2B `ritornel-domain::layout::log_row`.
+    // The last sector in each TOC row is inclusive.
     out.push_str("\nTOC\n\n");
     out.push_str("     Track |   Start  |  Length  | Start sector | End sector | Type\n");
     out.push_str("    -----------------------------------------------------------------\n");
@@ -1189,6 +1188,68 @@ mod tests {
         )
         .unwrap();
         (ripped, drive.model().clone())
+    }
+
+    #[test]
+    fn handling_describes_only_pre_emphasized_audio() {
+        let (mut rip, model) = sample_rip();
+        let about = About {
+            album: None,
+            cover: None,
+            drive: &model,
+            when: "2026-12-26",
+        };
+        for (deemphasize, expected) in [
+            (false, "Preserved raw PCM (FLAGS PRE + PRE_EMPHASIS=1)"),
+            (
+                true,
+                "De-emphasized derivative written (50/15 us IEC 60908)",
+            ),
+        ] {
+            let ctx = LogContext {
+                deemphasize,
+                ..LogContext::default()
+            };
+            rip.tracks[1].pre_emphasis = true;
+            let text = format_log(&rip, &about, &[], &ctx);
+            assert!(
+                text.lines()
+                    .any(|line| line == format!("Pre-emphasis handling {expected}"))
+            );
+            rip.tracks[1].pre_emphasis = false;
+            let text = format_log(&rip, &about, &[], &ctx);
+            assert!(!text.contains("Pre-emphasis handling"));
+            assert!(!text.contains(expected));
+        }
+    }
+
+    #[test]
+    fn physical_id_omits_host_paths() {
+        let (rip, model) = sample_rip();
+        let about = About {
+            album: None,
+            cover: None,
+            drive: &model,
+            when: "2026-12-26",
+        };
+        for id in [
+            "/sys/devices/drive",
+            r"\\host\drive",
+            r"D:\drive",
+            " c:/drive",
+            "ACME-42",
+        ] {
+            let info = DriveLogInfo {
+                physical_id: Some(id.into()),
+                ..DriveLogInfo::default()
+            };
+            let ctx = LogContext {
+                drive_info: Some(&info),
+                ..LogContext::default()
+            };
+            let text = format_log(&rip, &about, &[], &ctx);
+            assert_eq!(text.contains(id.trim()), id == "ACME-42");
+        }
     }
 
     #[test]

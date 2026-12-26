@@ -1789,7 +1789,10 @@ fn exclusive_ops_serialization_and_cancellation_gates() {
         }
         fn open(
             &self,
+            _disc_name: Option<&str>,
             _model: &Model,
+            _stable_id: Option<&str>,
+            _serial: Option<&str>,
             _toc: &DiscToc,
             _waiting: &mut dyn FnMut(&Fault) -> bool,
         ) -> Result<Box<dyn Drive>, Fault> {
@@ -2104,7 +2107,10 @@ fn media_rev_increments_after_observed_empty_and_same_toc_reinsertion() {
         }
         fn open(
             &self,
+            _disc_name: Option<&str>,
             _model: &Model,
+            _stable_id: Option<&str>,
+            _serial: Option<&str>,
             _toc: &DiscToc,
             _waiting: &mut dyn FnMut(&Fault) -> bool,
         ) -> Result<Box<dyn Drive>, Fault> {
@@ -2464,8 +2470,8 @@ fn retry_checkpoint_failure_preserves_held_and_pre_publish_cancel_leaves_no_file
     );
 }
 
-/// Wave 3B Round 2 — Blocking #1:
-/// - `discs.setProfile` mutates the profile file BEFORE recording the command
+/// Immediate command receipt durability on failure and replay:
+/// - `discs.setProfile` stages the profile write BEFORE recording the command
 ///   receipt, so a failed file write never leaves a bogus success replay receipt.
 /// - `discs.discard` propagates non-NotFound deletion errors on receipt replay
 ///   and never removes `work/<rip_id>/` when `results/<rip_id>.json` shows a
@@ -2496,7 +2502,10 @@ fn immediate_command_receipt_durability_on_failure_and_replay() {
         }
         fn open(
             &self,
+            _disc_name: Option<&str>,
             _model: &Model,
+            _stable_id: Option<&str>,
+            _serial: Option<&str>,
             _toc: &DiscToc,
             _waiting: &mut dyn FnMut(&Fault) -> bool,
         ) -> Result<Box<dyn Drive>, Fault> {
@@ -2704,7 +2713,6 @@ fn immediate_command_receipt_durability_on_failure_and_replay() {
     assert_eq!(replay_eject["status"], "done");
 }
 
-/// Wave 3B Round 2 — Blocking #2:
 /// On retry (`ripId: Some(...)`), resolve `album` strictly from `manifest.plan`
 /// + committed `report.json`:
 /// - Part A: live slot populated with a modified album of the SAME `release_id`/disc
@@ -2898,7 +2906,6 @@ fn retry_stays_faithful_to_frozen_report_ignoring_mutated_or_new_live_editions()
     }
 }
 
-/// Wave 3B Round 2 — Blocking #3:
 /// `keep` held edition A with `manualMetadata`, interrupt import after
 /// publication (`SavedUnimported`), assert detached `discs.cover` returns
 /// `NotFound` (not A's cover!) AND subsequent `keep(SavedUnimported)` archives
@@ -3053,10 +3060,9 @@ fn keep_manual_override_persists_cover_clearance_and_report_across_saved_unimpor
     assert_eq!(cov_archived["code"], "not_found");
 }
 
-/// Wave 3B Round 2 — Blocking #4:
 /// Retrying a held rip from ejected drive A on drive B atomically detaches
 /// drive A's `rip_id`, transfers exclusive ownership to drive B, refuses if
-/// drive A is busy, and completes `keep` with neither slot stuck busy!
+/// drive A is busy, and completes `keep` with neither slot stuck busy.
 #[test]
 fn cross_drive_retry_transfers_exclusive_ownership_and_never_leaves_slot_busy() {
     #[derive(Debug)]
@@ -3101,7 +3107,10 @@ fn cross_drive_retry_transfers_exclusive_ownership_and_never_leaves_slot_busy() 
         }
         fn open(
             &self,
+            _disc_name: Option<&str>,
             _model: &Model,
+            _stable_id: Option<&str>,
+            _serial: Option<&str>,
             _toc: &DiscToc,
             _waiting: &mut dyn FnMut(&Fault) -> bool,
         ) -> Result<Box<dyn Drive>, Fault> {
@@ -3275,10 +3284,9 @@ fn cross_drive_retry_transfers_exclusive_ownership_and_never_leaves_slot_busy() 
     assert_eq!(final_b["state"], "added");
 }
 
-/// Wave 3B Round 2 — Blocking #5:
 /// Cancellation triggered inside a running worker IMMEDIATELY before
 /// `publish_staged_dir` (after `begin_publish`) unwinds the journal cleanly
-/// back to `Held`, cleans the stage dir, and publishes ZERO album files!
+/// back to `Held`, cleans the stage dir, and publishes zero album files.
 #[test]
 fn cancel_immediately_before_publish_staged_dir_aborts_journal_and_publishes_nothing() {
     let rig = Rig::new(&["dead:250-260"]);
@@ -3359,8 +3367,7 @@ fn cancel_immediately_before_publish_staged_dir_aborts_journal_and_publishes_not
     assert!(slot.get("activeJobId").is_none());
 }
 
-/// Wave 3B Round 2 — Blocking #6:
-/// `sanitize_problem` must NEVER leak partial suffixes of paths containing
+/// `sanitize_problem` never leaks partial suffixes of paths containing
 /// spaces (e.g. `/Volumes/My Music/Private/Album` or Windows drive/UNC paths)
 /// when `show_paths == false`, even without `destination_dir` in `known_paths`.
 #[test]
@@ -3409,11 +3416,10 @@ fn sanitize_problem_redacts_spaced_unix_and_windows_paths_completely() {
     assert_eq!(types::sanitize_problem(io_msg, false, &[]), io_msg);
 }
 
-/// Wave 3B Round 2 — Blocking #7:
-/// `shrink_detail_to_fit` and `shrink_list_to_fit` MUST always guarantee
+/// `shrink_detail_to_fit` and `shrink_list_to_fit` guarantee
 /// `<= MAX_DISC_DETAIL_BYTES` and `<= MAX_DISC_LIST_BYTES`, even with
 /// 99 tracks × 100 4-byte UTF-8 chars in every manual track field + 16
-/// suspicious ranges per track, keeping `suspicious_ranges_total` accurate!
+/// suspicious ranges per track, keeping `suspicious_ranges_total` accurate.
 #[test]
 fn shrink_detail_and_list_guarantee_max_byte_postconditions() {
     let utf8_100 = "🎵".repeat(100); // 400 bytes each
@@ -3617,10 +3623,9 @@ fn shrink_detail_and_list_guarantee_max_byte_postconditions() {
     );
 }
 
-/// Wave 3B Round 2 — Blocking #8:
 /// Unplugging drive A (`stable_id = "dev-A"`, model X) and connecting drive B
-/// (`stable_id = "dev-B"`, identical model X) before A's slot expires MUST give
-/// B a NEW slot and its OWN `drive_key`, never inheriting A's slot or key!
+/// (`stable_id = "dev-B"`, identical model X) before A's slot expires gives
+/// B a new slot and its own `drive_key`, never inheriting A's slot or key.
 #[test]
 fn physical_drive_identity_conflict_prevents_slot_and_key_inheritance() {
     let mut seen = Seen::default();
@@ -3681,7 +3686,6 @@ fn physical_drive_identity_conflict_prevents_slot_and_key_inheritance() {
     assert_ne!(seen_ser.slots[1].drive_key, key_c);
 }
 
-/// Wave 3B Final Check — Finding #1:
 /// 1. `discs.setProfile` outbox committed atomically with `command_receipt`
 ///    materializes on flush/next call, and an old retry cannot overwrite a
 ///    newer edit.
@@ -3771,17 +3775,16 @@ fn set_profile_outbox_recovery_and_monotonic_media_rev_across_restart() {
     let data_dir = rig.core.discs().store().root().parent().unwrap();
     let boot2_discs =
         Discs::new(DiscsRun::default(), data_dir, Id::from_bytes([0x63; 16])).unwrap();
-    let boot2_base = lock(boot2_discs.state()).media_rev_base;
+    let boot2_base = lock(boot2_discs.state()).next_media_rev;
     assert!(
         boot2_base > boot1_rev,
         "restart media_rev_base ({boot2_base}) must exceed prior boot media_rev ({boot1_rev})"
     );
 }
 
-/// Wave 3B Final Check — Finding #2:
 /// Start a held rip with `manualMetadata`, cancel a `keep(edition)` before
-/// publish, then run `retry` -> retry MUST honor the selected `edition` and
-/// NEVER resurrect the superseded manual metadata!
+/// publish, then run `retry` -> retry honors the selected `edition` and
+/// never resurrects the superseded manual metadata.
 #[test]
 fn canceled_keep_edition_override_is_honored_on_retry_without_resurrecting_manual_tags() {
     let rig = Rig::new(&["dead:250-260"]);
@@ -3898,10 +3901,9 @@ fn canceled_keep_edition_override_is_honored_on_retry_without_resurrecting_manua
     );
 }
 
-/// Wave 3B Final Check — Finding #3:
-/// Persisting a PNG cover on a canceled `keep` must preserve `"image/png"`
+/// Persisting a PNG cover on a canceled `keep` preserves `"image/png"`
 /// MIME on the subsequent `keep` (no MIME mismatch error), and staging a
-/// new cover before swapping `published_report.json` must never corrupt the
+/// new cover before swapping `published_report.json` never corrupts the
 /// previously committed report+cover pair.
 #[test]
 fn png_cover_mime_persists_across_canceled_keep_and_atomic_cover_report_swap() {
@@ -4016,4 +4018,577 @@ fn png_cover_mime_persists_across_canceled_keep_and_atomic_cover_report_swap() {
         albums[0].join("cover.png").is_file(),
         "PNG cover must be preserved as cover.png, not rejected as JPEG mismatch"
     );
+}
+
+/// Evicting `drive-0` after absence (> 45s) and plugging in a replacement drive
+/// that reuses `drive-0` yields a strictly higher `media_rev` and rejects stale
+/// `discs.eject` calls.
+#[test]
+fn same_boot_monotonic_media_rev_across_slot_eviction_and_replacement() {
+    #[derive(Debug)]
+    struct ReplaceableDriveHost {
+        phase: std::sync::atomic::AtomicU8,
+    }
+    impl Host for ReplaceableDriveHost {
+        fn drives(&self, _busy: &[String]) -> Vec<FoundDrive> {
+            match self.phase.load(Ordering::Acquire) {
+                0 => vec![FoundDrive {
+                    model: Model {
+                        vendor: "Acme".into(),
+                        product: "FirstDrive".into(),
+                        revision: "1".into(),
+                    },
+                    disc: Some("diskA".into()),
+                    serial: Some("SER-A".into()),
+                    stable_id: Some("drv-A".into()),
+                }],
+                1 => Vec::new(),
+                _ => vec![FoundDrive {
+                    model: Model {
+                        vendor: "Beta".into(),
+                        product: "SecondDrive".into(),
+                        revision: "1".into(),
+                    },
+                    disc: Some("diskB".into()),
+                    serial: Some("SER-B".into()),
+                    stable_id: Some("drv-B".into()),
+                }],
+            }
+        }
+        fn toc(&self, _disc: &str) -> Result<DiscToc, Fault> {
+            ritornel_rip::sim::table(&TOC).ok_or(Fault::Unreadable)
+        }
+        fn open(
+            &self,
+            _disc_name: Option<&str>,
+            _model: &Model,
+            _stable_id: Option<&str>,
+            _serial: Option<&str>,
+            _toc: &DiscToc,
+            _waiting: &mut dyn FnMut(&Fault) -> bool,
+        ) -> Result<Box<dyn Drive>, Fault> {
+            Err(Fault::Gone)
+        }
+        fn eject(&self, _disc: &str) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    let host = Arc::new(ReplaceableDriveHost {
+        phase: std::sync::atomic::AtomicU8::new(0),
+    });
+    let rig = Rig::with_services(&[], |services| {
+        services.discs.image = None;
+        services.discs.host = Some(Arc::clone(&host) as Arc<dyn Host>);
+    });
+
+    let first = rig.once_state("ready");
+    assert_eq!(first["drive"], "drive-0");
+    let first_rev = first["mediaRev"].as_u64().unwrap();
+    assert_eq!(first_rev, 1);
+
+    // Unplug first drive and age its `seen` timestamp past `DRIVE_GONE` (45s).
+    host.phase.store(1, Ordering::Release);
+    {
+        let mut seen = lock(rig.core.discs().state());
+        seen.slots[0].seen = Instant::now() - Duration::from_secs(60);
+        seen.looked = None;
+    }
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = rig.ok("discs.list", json!({}));
+        if listed["drives"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "drive-0 was never evicted");
+        std::thread::sleep(Duration::from_millis(20)); // sleep: wait for slot eviction
+    }
+
+    // Plug in a second drive reusing `drive-0`: media_rev MUST be > first_rev.
+    host.phase.store(2, Ordering::Release);
+    lock(rig.core.discs().state()).looked = None;
+    let second = rig.once_state("ready");
+    assert_eq!(second["drive"], "drive-0");
+    let second_rev = second["mediaRev"].as_u64().unwrap();
+    assert!(
+        second_rev > first_rev,
+        "replacement reusing drive-0 must get higher media_rev ({second_rev} <= {first_rev})"
+    );
+
+    // Stale eject targeting first_rev is rejected with Conflict.
+    let err = rig
+        .call(
+            "discs.eject",
+            json!({ "drive": "drive-0", "mediaRev": first_rev }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "conflict");
+}
+
+/// Canceling a queued `discs.keep` or queued `discs.rip` (retry) on an attached
+/// `Held` drive BEFORE a worker claims it restores the slot to `Held`, not `Ready`.
+#[test]
+fn cancelled_unclaimed_restores_held_state_for_queued_keep_and_retry() {
+    let files = Scratch::new();
+    let audio = files.path().join("disc.pcm");
+    let samples: Vec<u8> = (0..603 * 588_u32)
+        .flat_map(|n| (n.wrapping_mul(0x9E37_79B1) & 0x0FFF_0FFF).to_le_bytes())
+        .collect();
+    std::fs::write(&audio, samples).unwrap();
+    let rips = files.path().join("rips");
+    let boot_id = Id::from_bytes([0xb7; 16]);
+    let services = CoreServices {
+        boot_id: Some(boot_id),
+        discs: DiscsRun {
+            folder: Some(rips.clone()),
+            image: Some(Image {
+                audio,
+                toc: TOC.to_vec(),
+                damage: vec!["dead:250-260".into()],
+            }),
+            host: None,
+        },
+        ..CoreServices::default()
+    };
+    let (core, _scratch) = core_with(services);
+    let session = core.open_session(SessionGrant::OWNER).unwrap();
+
+    // Start a worker only long enough to produce a real Held rip, then stop it
+    // so subsequent queued jobs stay unclaimed until `jobs.cancel` runs.
+    let worker = Worker::start(Arc::clone(&core), boot_id, Default::default()).unwrap();
+    let mut cmd_seq = 1_u8;
+    let mut call = |method: &str, mut params: Value| -> Result<Value, Value> {
+        let is_query = matches!(method, "discs.list" | "discs.get" | "jobs.get");
+        if !is_query && params.get("commandId").is_none() {
+            cmd_seq = cmd_seq.wrapping_add(1).max(1);
+            params["commandId"] = json!(CommandId::from(Id::from_bytes([cmd_seq; 16])));
+        }
+        let req = Frame::Request(Request {
+            id: RequestId::Number(1),
+            method: method.to_owned(),
+            params: Some(params),
+        });
+        let Some(Frame::Response(resp)) = core.dispatch(&session, req) else {
+            panic!("expected response");
+        };
+        resp.outcome
+            .map_err(|e| json!({ "code": e.data.code, "message": e.message }))
+    };
+    call(
+        "server.hello",
+        json!({
+            "name": "test",
+            "kind": "cli",
+            "version": "1.2.3",
+            "contractVersion": ritornel_contract::CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+        }),
+    )
+    .unwrap();
+    call("library.create", json!({})).unwrap();
+
+    let drive = loop {
+        let listed = call("discs.list", json!({})).unwrap();
+        if let Some(d) = listed["drives"].as_array().and_then(|a| a.first())
+            && d["state"] == "ready"
+        {
+            break d.clone();
+        }
+        std::thread::sleep(Duration::from_millis(20)); // sleep: poll discovery
+    };
+    let started = call(
+        "discs.rip",
+        json!({
+            "drive": drive["drive"],
+            "mediaRev": drive["mediaRev"],
+            "discId": drive["discId"],
+            "offline": true,
+        }),
+    )
+    .unwrap();
+    let rip_id = started["ripId"].as_str().unwrap().to_owned();
+    let job_id = started["jobId"].as_str().unwrap().to_owned();
+    loop {
+        let j = call("jobs.get", json!({ "jobId": job_id })).unwrap();
+        if j["job"]["state"] == "succeeded" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20)); // sleep: wait for held rip
+    }
+    let held = call("discs.get", json!({ "drive": drive["drive"] })).unwrap();
+    assert_eq!(held["summary"]["state"], "held");
+
+    // Stop the worker so subsequent Keep & Retry jobs remain queued & unclaimed.
+    worker.stop();
+
+    // 1. Queued Keep canceled before claim -> slot returns to Held (not Ready).
+    let keep = call(
+        "discs.keep",
+        json!({ "ripId": rip_id, "expectedState": "held" }),
+    )
+    .unwrap();
+    let keep_job_id = keep["jobId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call("discs.get", json!({ "drive": drive["drive"] })).unwrap()["summary"]["state"],
+        "adding"
+    );
+    call("jobs.cancel", json!({ "jobId": keep_job_id })).unwrap();
+    assert_eq!(
+        call("discs.get", json!({ "drive": drive["drive"] })).unwrap()["summary"]["state"],
+        "held",
+        "canceled unclaimed Keep must restore slot to Held, not Ready"
+    );
+
+    // 2. Queued Retry canceled before claim -> slot returns to Held (not Ready).
+    let retry = call(
+        "discs.rip",
+        json!({
+            "drive": drive["drive"],
+            "mediaRev": drive["mediaRev"],
+            "discId": drive["discId"],
+            "ripId": rip_id,
+            "offline": true,
+        }),
+    )
+    .unwrap();
+    let retry_job_id = retry["jobId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call("discs.get", json!({ "drive": drive["drive"] })).unwrap()["summary"]["state"],
+        "ripping"
+    );
+    call("jobs.cancel", json!({ "jobId": retry_job_id })).unwrap();
+    assert_eq!(
+        call("discs.get", json!({ "drive": drive["drive"] })).unwrap()["summary"]["state"],
+        "held",
+        "canceled unclaimed Retry must restore slot to Held, not Ready"
+    );
+}
+
+/// `discs.calibrate` and `discs.lookup` on a `Held` drive return `Conflict`
+/// and never hide or clobber the held rip.
+#[test]
+fn calibrate_and_lookup_refused_on_held_drive_without_hiding_rip() {
+    let rig = Rig::new(&["dead:250-260"]);
+    let drive = rig.once_state("ready");
+    let drive_id = drive["drive"].as_str().unwrap().to_owned();
+    let media_rev = drive["mediaRev"].as_u64().unwrap();
+
+    let started = rig.ok(
+        "discs.rip",
+        json!({
+            "drive": drive_id,
+            "mediaRev": media_rev,
+            "discId": drive["discId"],
+            "offline": true,
+        }),
+    );
+    let rip_id = started["ripId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rig.wait_job(started["jobId"].as_str().unwrap())["state"],
+        "succeeded"
+    );
+    let _ = rig.once_state("held");
+
+    let cal_err = rig
+        .call(
+            "discs.calibrate",
+            json!({
+                "drive": drive_id,
+                "mediaRev": media_rev,
+                "checks": ["cache"],
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(cal_err["code"], "conflict");
+
+    let lookup_err = rig
+        .call(
+            "discs.lookup",
+            json!({
+                "drive": drive_id,
+                "mediaRev": media_rev,
+                "action": "identify",
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(lookup_err["code"], "conflict");
+
+    let detail = rig.detail_drive(&drive_id);
+    assert_eq!(detail["summary"]["state"], "held");
+    assert_eq!(detail["summary"]["ripId"], rip_id);
+}
+
+/// Mixed-Mode TOC (Data track 1, Audio tracks 2–3) matches `manualMetadata`
+/// tracks by physical track number so `songs[0]` gets track 2 and `songs[1]`
+/// gets track 3.
+#[test]
+fn mixed_mode_manual_to_album_matches_physical_track_numbers() {
+    use ritornel_contract::DiscManualTrack;
+    use ritornel_rip::toc::Entry;
+
+    let toc = DiscToc::checked(
+        vec![
+            Entry {
+                number: 1,
+                start: 0,
+                data: true,
+                pre_emphasis: false,
+            },
+            Entry {
+                number: 2,
+                start: 200,
+                data: false,
+                pre_emphasis: false,
+            },
+            Entry {
+                number: 3,
+                start: 400,
+                data: false,
+                pre_emphasis: false,
+            },
+        ],
+        600,
+    )
+    .unwrap();
+    let manual = DiscManualMetadata {
+        title: "Mixed-Mode CD".into(),
+        artist: "Hybrid Artist".into(),
+        date: None,
+        disc_number: None,
+        disc_total: None,
+        disc_subtitle: None,
+        genre: None,
+        label: None,
+        catalog_number: None,
+        barcode: None,
+        tracks: vec![
+            DiscManualTrack {
+                number: 2,
+                title: "First Audio Track".into(),
+                artist: None,
+                composer: None,
+                isrc: None,
+            },
+            DiscManualTrack {
+                number: 3,
+                title: "Second Audio Track".into(),
+                artist: None,
+                composer: None,
+                isrc: None,
+            },
+        ],
+    };
+
+    let album = types::manual_to_album(&manual, &toc);
+    assert_eq!(album.songs.len(), 2);
+    assert_eq!(album.songs[0].title, "First Audio Track");
+    assert_eq!(album.songs[1].title, "Second Audio Track");
+}
+
+/// Pre-flight `discs.rip` rejects unpublishable partial Prepend selections and
+/// Mixed-Mode SingleFile FLAC before spawning a job.
+#[test]
+fn preflight_rejects_unpublishable_partial_prepend_and_mixed_mode_single_file_flac() {
+    use ritornel_rip::toc::Entry;
+
+    let rig = Rig::new(&[]);
+    let drive = rig.once_state("ready");
+    let drive_id = drive["drive"].as_str().unwrap().to_owned();
+    let media_rev = drive["mediaRev"].as_u64().unwrap();
+    let disc_id = drive["discId"].as_str().unwrap().to_owned();
+
+    // 1. Partial Prepend with non-contiguous tracks [1, 3] or [2, 3] rejected.
+    for bad_tracks in [vec![1, 3], vec![2, 3]] {
+        let err = rig
+            .call(
+                "discs.rip",
+                json!({
+                    "drive": drive_id,
+                    "mediaRev": media_rev,
+                    "discId": disc_id,
+                    "gapMode": "prepend",
+                    "tracks": bad_tracks,
+                    "offline": true,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err["code"], "invalid", "{err}");
+        assert_eq!(err["details"]["field"], "tracks", "{err}");
+    }
+
+    // 2. Mixed-Mode (leading Data track 1) SingleFile FLAC rejected.
+    let mixed_toc = DiscToc::checked(
+        vec![
+            Entry {
+                number: 1,
+                start: 0,
+                data: true,
+                pre_emphasis: false,
+            },
+            Entry {
+                number: 2,
+                start: 200,
+                data: false,
+                pre_emphasis: false,
+            },
+            Entry {
+                number: 3,
+                start: 400,
+                data: false,
+                pre_emphasis: false,
+            },
+        ],
+        600,
+    )
+    .unwrap();
+    let mixed_disc_id = mixed_toc.musicbrainz().unwrap();
+    let mixed_rev = {
+        let mut seen = lock(rig.core.discs().state());
+        seen.load_slot(0, mixed_toc, false)
+    };
+    let err = rig
+        .call(
+            "discs.rip",
+            json!({
+                "drive": drive_id,
+                "mediaRev": mixed_rev,
+                "discId": mixed_disc_id,
+                "gapMode": "single_file",
+                "outputFormat": "flac",
+                "offline": true,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], "invalid", "{err}");
+    assert_eq!(err["details"]["field"], "gapMode", "{err}");
+}
+
+/// Verifying a detached `SavedUnimported` rip offline persists `lastVerifyOk`
+/// into `published_report.json` so `discs.get({ ripId })` returns it immediately.
+#[test]
+fn detached_saved_unimported_verify_persists_last_verify_ok() {
+    let rig = Rig::new(&[]);
+    let drive = rig.once_state("ready");
+    let drive_id = drive["drive"].as_str().unwrap().to_owned();
+
+    // Cancel during import so the published album lands in SavedUnimported.
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let hook_entered = Arc::clone(&entered);
+    let hook_release = Arc::clone(&release);
+    rig.core.discs().set_before_import_hook(move |_job_id| {
+        hook_entered.wait();
+        hook_release.wait();
+    });
+    let started = rig.ok(
+        "discs.rip",
+        json!({
+            "drive": drive_id,
+            "mediaRev": drive["mediaRev"],
+            "discId": drive["discId"],
+            "offline": true,
+            "manualMetadata": {
+                "title": "Detached Verify Album",
+                "artist": "Detached Artist",
+                "tracks": [
+                    { "number": 1, "title": "One" },
+                    { "number": 2, "title": "Two" },
+                    { "number": 3, "title": "Three" }
+                ]
+            }
+        }),
+    );
+    let rip_id = started["ripId"].as_str().unwrap().to_owned();
+    let job_id = started["jobId"].as_str().unwrap().to_owned();
+    entered.wait();
+    rig.ok("jobs.cancel", json!({ "jobId": job_id }));
+    release.wait();
+    assert_eq!(rig.wait_job(&job_id)["state"], "failed");
+
+    // Detach the rip from the live slot so `discs.get({ ripId })` reads from workspace.
+    rig.core.discs().with(&drive_id, |slot| {
+        slot.rip_id = None;
+        slot.state = DiscDriveState::Ready;
+    });
+    let before = rig.ok("discs.get", json!({ "ripId": rip_id }));
+    assert!(before.get("summary").is_none());
+    assert_eq!(before["workspace"]["state"], "saved_unimported");
+    assert!(before["disc"].get("lastVerifyOk").is_none());
+
+    let verify = rig.ok("discs.verify", json!({ "ripId": rip_id, "offline": true }));
+    let vjob = rig.wait_job(verify["jobId"].as_str().unwrap());
+    assert_eq!(vjob["state"], "succeeded", "{vjob}");
+
+    let after = rig.ok("discs.get", json!({ "ripId": rip_id }));
+    assert_eq!(
+        after["disc"]["lastVerifyOk"], true,
+        "detached SavedUnimported rip must return lastVerifyOk after offline verify: {after}"
+    );
+}
+
+/// Leaving a generation-1 `published_report.json` alongside a generation-2
+/// manifest causes readers to ignore the stale generation-1 report.
+#[test]
+fn stale_generation_published_report_is_ignored() {
+    let rig = Rig::new(&["dead:250-260"]);
+    let drive = rig.once_state("ready");
+    let drive_id = drive["drive"].as_str().unwrap().to_owned();
+
+    let started = rig.ok(
+        "discs.rip",
+        json!({
+            "drive": drive_id,
+            "mediaRev": drive["mediaRev"],
+            "discId": drive["discId"],
+            "offline": true,
+            "manualMetadata": {
+                "title": "Gen1 Album",
+                "artist": "Gen1 Artist",
+                "tracks": [
+                    { "number": 1, "title": "One" },
+                    { "number": 2, "title": "Two" },
+                    { "number": 3, "title": "Three" }
+                ]
+            }
+        }),
+    );
+    let rip_id = started["ripId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rig.wait_job(started["jobId"].as_str().unwrap())["state"],
+        "succeeded"
+    );
+
+    let ws = rig.core.discs().store().workspaces();
+    let gen2_report = types::StoredRipReport {
+        title: Some("Gen2 Album".into()),
+        artist: Some("Gen2 Artist".into()),
+        generation: Some(2),
+        ..types::StoredRipReport::default()
+    };
+    let loaded = ws.load_active_generation_files(&rip_id).unwrap();
+    let files = ws
+        .stage_generation(&rip_id, 2)
+        .unwrap()
+        .write(loaded.spool, &loaded.evidence, &gen2_report, None)
+        .unwrap();
+    ws.commit_generation(&rip_id, files, WorkspaceState::Held, "2026-12-26T00:00:00Z")
+        .unwrap();
+
+    // Simulate a crash leaving a stale gen-1 `published_report.json` beside gen-2 manifest.
+    let stale_gen1 = types::StoredRipReport {
+        title: Some("Stale Gen1 Override".into()),
+        artist: Some("Stale Artist".into()),
+        generation: Some(1),
+        ..types::StoredRipReport::default()
+    };
+    ws.commit_published_report(&rip_id, &stale_gen1, None)
+        .unwrap();
+
+    let report = rig.core.discs().load_workspace_report(&rip_id).unwrap();
+    assert_eq!(
+        report.title.as_deref(),
+        Some("Gen2 Album"),
+        "stale gen-1 published_report.json must be ignored when active generation is 2"
+    );
+    assert_eq!(report.generation, Some(2));
 }

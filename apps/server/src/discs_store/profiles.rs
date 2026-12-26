@@ -151,6 +151,7 @@ impl ProfileStore {
         if profile.schema_version != SCHEMA_VERSION {
             return Err(invalid_data("unsupported drive profile"));
         }
+        super::ensure_store_ready(super::parent(&self.0)?)?;
         atomic_json(&self.path(&profile.drive_key)?, profile)
     }
 
@@ -162,6 +163,7 @@ impl ProfileStore {
             return Err(invalid_data("unsupported drive profile"));
         }
         let _ = self.path(&profile.drive_key)?;
+        super::ensure_store_ready(super::parent(&self.0)?)?;
         check_dir(&self.0)?;
         let mut temp = NamedTempFile::new_in(&self.0)?;
         {
@@ -186,7 +188,11 @@ impl ProfileStore {
     /// when the target profile currently exists.
     pub(crate) fn check_writable_for_delete(&self, key: &DriveKey) -> io::Result<()> {
         let path = self.path(key)?;
-        check_dir(&self.0)?;
+        match check_dir(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
         if path.exists() {
             let probe = NamedTempFile::new_in(&self.0)?;
             drop(probe);
@@ -203,7 +209,11 @@ impl ProfileStore {
     }
 
     fn scan(&self, quarantine_corrupt: bool) -> io::Result<Vec<DriveProfile>> {
-        check_dir(&self.0)?;
+        match check_dir(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
         let mut profiles = Vec::new();
         for entry in fs::read_dir(&self.0)? {
             let entry = entry?;
