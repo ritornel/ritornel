@@ -284,3 +284,48 @@ async fn cover_does_not_make_what_was_seen_stale() {
     let here = listed.identifications[0].release.as_ref().unwrap();
     assert_eq!(here.image_id, Some(art.into()));
 }
+
+/// What a new lookup found takes the place of the match in one write, which nobody
+/// needs to follow with another: covers may be looked for no more.
+#[tokio::test]
+async fn cover_goes_when_another_decision_is_stored() {
+    let same = decided(&only(&attached_match().await.0), &one()).await;
+    let other = known(&[pressing("2", "h", 1991, &[&FIRST])]);
+    let other = decided(&only(&attached_match().await.0), &other).await;
+    assert_eq!(other.outcome, DecisionOutcome::Attached);
+    let nothing = decided(&Evidence::default(), &Fake::default()).await;
+    assert_eq!(nothing.outcome, DecisionOutcome::Nothing);
+    let suggested = StoredDecision {
+        outcome: DecisionOutcome::Suggested,
+        ..same.clone()
+    };
+    for (decision, stays) in [
+        (same, true),
+        (other, false),
+        (nothing, false),
+        (suggested, false),
+    ] {
+        let outcome = decision.outcome;
+        let (rig, release) = attached_match().await;
+        let covers = covers(&rig);
+        offered(&rig, release, &[(KeyKind::Release, "a")]);
+        let front = offer(release, KeyKind::Release, "a");
+        let art = show(&rig, &covers, &front, png(80, [200, 30, 30]));
+        let (tell, told) = std::sync::mpsc::channel();
+        let hear = move |committed: crate::Committed| tell.send(committed.touched).unwrap();
+        rig.library.on_commit(std::sync::Arc::new(hear));
+        let before = rig.revision();
+        store(&rig, decision);
+        assert_eq!(rig.revision(), before + 1);
+        let mut touched = InvalidationSet::IDENTIFICATION;
+        if !stays {
+            touched |= InvalidationSet::ARTWORK;
+        }
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [touched],
+            "{outcome:?}"
+        );
+        assert_eq!(on_the_wall(&rig), stays.then_some(art), "{outcome:?}");
+    }
+}

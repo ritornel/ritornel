@@ -48,7 +48,7 @@ A picture that was downloaded has an `image` row, as any other has, with its col
 
 **A refused match takes its covers with it.** `Catalog::refuse_match` deletes the lookups and offers that were found by the refused release or its album, in the transaction of the refusal. When the cover that shows was one of them, none shows. A picture that the names had found as well stays, and from then on may be another edition's.
 
-**An offer that a match found counts only while that match is in force:** the one a listener chose, or else the one that was attached and not refused (`match_in_force`). Undoing a match, choosing another, or withdrawing one whose files have changed leaves its rows and takes away the cover that only they found, in the same transaction and also with lookups off. What is left of them neither keeps a cover nor gives it their credit.
+**An offer that a match found counts only while that match is in force:** the one a listener chose, or else the one that was attached and not refused (`match_in_force`). Undoing a match, choosing another, withdrawing one whose files have changed, or storing what a new lookup found in its place leaves its rows and takes away the cover that only they found, in the same transaction and also with lookups off. What is left of them neither keeps a cover nor gives it their credit.
 
 **Nothing takes the place of a cover that goes** in the same write. That holds for a refused or undone match and for a new answer that is without it. The rows do not say which cover comes next, which is for `CoverPolicy`, nor whether its bytes are held, which is for the cache. The task is woken and finds the next one.
 
