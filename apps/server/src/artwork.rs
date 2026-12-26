@@ -950,7 +950,8 @@ fn plan(core: &Core, services: &ArtworkServices) -> Result<Plan, Error> {
             _ => core.artwork().is_done_with(of),
         }
     }
-    for pick in picks {
+    let mut seen = BTreeSet::new();
+    for pick in picks.into_iter().filter(|pick| seen.insert(pick.decision)) {
         match pick_opens(core, services, &pick, now) {
             Some(at) if at > now => {
                 plan.asks_at = Some(plan.asks_at.map_or(at, |of| of.min(at)));

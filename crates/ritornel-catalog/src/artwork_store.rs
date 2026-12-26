@@ -12,7 +12,7 @@ use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
-use crate::artwork_decisions::project_choices;
+use crate::artwork_decisions::{awaits_offer, has_artist_choice, project_choices};
 use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
 use crate::credit_store::{MatchIds, cover_matches};
 use crate::curation_store::release_row;
@@ -685,10 +685,7 @@ pub(crate) fn settle_artists(
             }
         }
     }
-    let choices = "SELECT EXISTS (SELECT 1 FROM curation_decision d
-                   WHERE kind = 'picture_choice' AND NOT EXISTS
-                     (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)) AS chosen";
-    if db.query_row(choices, [], |row| row.get("chosen"))? {
+    if has_artist_choice(db)? {
         project_choices(write, rules.artists)?;
     }
     Ok(())
@@ -1080,6 +1077,9 @@ fn artist_links(
     scheme: &str,
     ids: &[&str],
 ) -> Result<BTreeMap<String, StoredLinks>, Error> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let mut stored = connection.prepare_cached(
         "SELECT value, CAST(zstd_decompress(document_zstd) AS TEXT) AS body, fetched_at_ms
          FROM credit_document WHERE source = ?1 AND scheme = ?2 AND outcome = 'found'
@@ -1386,7 +1386,9 @@ impl Catalog {
                 (offer, write.now_ms(), write.rev(), image, width, height),
             )?;
             // The listener may have picked it before it was downloaded.
-            project_choices(write, rules.artists)?;
+            if awaits_offer(connection, &of)? {
+                project_choices(write, rules.artists)?;
+            }
             Ok(Some(image_id(connection, image)?.to_string()))
         })?;
         art.map(|art| art.parse().map_err(|_| Error::Corrupt("a picture's ID")))

@@ -11,7 +11,7 @@ use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::artwork_store::{forget_found_by, settle_release};
+use crate::artwork_store::{SubjectRow, forget_found_by, settle, settle_artists, settle_release};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, release_row, withdraw};
 use crate::identification_store::{forget, mark};
 use crate::library_store::Write;
@@ -428,10 +428,12 @@ impl Catalog {
                 let id = withdraw(write, request, row)?;
                 let record: Record = serde_json::from_str(&record)?;
                 // One that was found before the decision may be of other files.
-                for release in releases_of(connection, &record.items)? {
+                let releases = releases_of(connection, &record.items)?;
+                for &release in &releases {
                     forget(connection, release)?;
-                    settle_release(write, release, rules)?;
+                    settle(write, SubjectRow::cover(release), rules)?;
                 }
+                settle_artists(write, releases, rules)?;
                 let undone = Undone {
                     id,
                     undoes: decision,

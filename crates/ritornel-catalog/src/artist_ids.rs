@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ritornel_domain::identify::Identifier;
+use ritornel_domain::identify::{Identifier, is_placeholder_artist};
 use ritornel_domain::normalize::normalize;
 use rusqlite::Connection;
 
@@ -17,8 +17,10 @@ pub(crate) const RELEASE: &str = "musicbrainz:release";
 /// The engine reads its stored credit format and validates MusicBrainz IDs.
 #[derive(Clone, Copy, Debug)]
 pub struct ArtistReader {
-    /// Whether an ID names an artist and is not a placeholder.
-    pub valid: fn(&str) -> bool,
+    /// Whether an ID is well formed.
+    pub is_mbid: fn(&str) -> bool,
+    /// Whether the ID stands for nobody in particular.
+    pub is_placeholder: fn(&str) -> bool,
     /// One entry per release artist, including those with no usable ID.
     pub read: fn(&str) -> Vec<CreditedArtist>,
 }
@@ -30,6 +32,8 @@ pub struct CreditedArtist {
     pub name: String,
     /// The artist's own name, where different.
     pub own_name: Option<String>,
+    /// Whether the source or the ID marks this as a placeholder.
+    pub placeholder: bool,
     /// Their MusicBrainz ID, if usable.
     pub mbid: Option<String>,
 }
@@ -43,21 +47,10 @@ fn identifier(value: String) -> Identifier {
 
 /// One candidate per release. Count both credits before excluding placeholders.
 fn candidate<'a>(name: &str, sole: bool, artists: &'a [CreditedArtist]) -> Option<&'a str> {
-    let name = normalize(name);
-    if matches!(
-        name.as_str(),
-        "" | "various artists"
-            | "various"
-            | "va"
-            | "v a"
-            | "unknown"
-            | "unknown artist"
-            | "traditional"
-            | "anonymous"
-            | "no artist"
-    ) {
+    if is_placeholder_artist(name) {
         return None;
     }
+    let name = normalize(name);
     let same = |other: &str| normalize(other) == name;
     let mut ids = artists.iter().filter_map(|artist| {
         let id = artist.mbid.as_deref()?;
@@ -81,7 +74,8 @@ const PARTS: &str = "SELECT r.id AS release, a.id AS artist, coalesce(a.display_
     FROM artist_credit_name p JOIN release r ON r.display_artist_credit_id = p.artist_credit_id
     LEFT JOIN entity_successor s ON s.entity_id = p.artist_id
     JOIN artist a ON a.id = coalesce(s.successor_id, p.artist_id)
-    WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)";
+    WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+      AND r.tile_key IS NOT NULL";
 
 const DOCUMENTS: &str = "SELECT value, document_zstd FROM credit_document
     WHERE source = 'musicbrainz' AND scheme = 'musicbrainz:release' AND outcome = 'found'";
@@ -99,35 +93,45 @@ impl ArtistReader {
              WHERE key_kind = 'mbid' AND artist_id IN ({PREDECESSORS})
              ORDER BY artist_id <> ?1, id"
         ))?;
+        let mut placeholder = false;
         for value in keys.query_map([artist], |row| row.get::<_, String>("key_value"))? {
             let value = value?.to_ascii_lowercase();
-            if (self.valid)(&value) {
+            if (self.is_placeholder)(&value) {
+                placeholder = true;
+            } else if (self.is_mbid)(&value) {
                 return Ok(Some(identifier(value)));
             }
         }
+        if placeholder {
+            return Ok(None);
+        }
         let mut ids = BTreeMap::new();
-        self.fill_missing(db, Some(artist), &mut ids)?;
+        self.fill_missing(db, Some(artist), &mut ids, BTreeSet::new())?;
         Ok(ids.remove(&artist))
     }
 
     /// All listed artists, with the same tag precedence as a single read.
     pub(crate) fn all(self, db: &Connection) -> Result<BTreeMap<i64, Identifier>, Error> {
         let mut ids = BTreeMap::new();
+        let mut blocked = BTreeSet::new();
         let mut keys = db.prepare_cached(
             "SELECT a.id AS artist, k.key_value FROM artist_key k
              LEFT JOIN entity_successor s ON s.entity_id = k.artist_id
              JOIN artist a ON a.id = coalesce(s.successor_id, k.artist_id)
              WHERE a.listed = 1 AND k.key_kind = 'mbid'
-             ORDER BY k.artist_id = a.id, k.id DESC",
+             ORDER BY k.artist_id <> a.id, k.id",
         )?;
         let mut rows = keys.query([])?;
         while let Some(row) = rows.next()? {
             let value = row.get::<_, String>("key_value")?.to_ascii_lowercase();
-            if (self.valid)(&value) {
-                ids.insert(row.get("artist")?, identifier(value));
+            let artist = row.get("artist")?;
+            if (self.is_placeholder)(&value) {
+                blocked.insert(artist);
+            } else if (self.is_mbid)(&value) {
+                ids.entry(artist).or_insert_with(|| identifier(value));
             }
         }
-        self.fill_missing(db, None, &mut ids)?;
+        self.fill_missing(db, None, &mut ids, blocked)?;
         Ok(ids)
     }
 
@@ -138,6 +142,7 @@ impl ArtistReader {
         db: &Connection,
         artist: Option<i64>,
         known: &mut BTreeMap<i64, Identifier>,
+        mut blocked: BTreeSet<i64>,
     ) -> Result<(), Error> {
         let mut parts = BTreeMap::<String, Vec<(i64, String, bool)>>::new();
         let (filter, matched) = if artist.is_some() {
@@ -149,7 +154,7 @@ impl ArtistReader {
         let mut rows = query.query(rusqlite::params_from_iter(artist))?;
         while let Some(row) = rows.next()? {
             let local = row.get("artist")?;
-            if known.contains_key(&local) {
+            if known.contains_key(&local) || blocked.contains(&local) {
                 continue;
             }
             let release = row.get("release")?;
@@ -183,13 +188,16 @@ impl ArtistReader {
             let value: String = row.get("value")?;
             let artists = (self.read)(&unpacked(row.get("document_zstd")?));
             for (artist, name, sole) in parts.remove(&value).unwrap_or_default() {
-                if let Some(id) = candidate(&name, sole, &artists) {
+                // A compilation and a solo credit cannot identify the same local artist.
+                if sole && artists.iter().any(|artist| artist.placeholder) {
+                    blocked.insert(artist);
+                } else if let Some(id) = candidate(&name, sole, &artists) {
                     candidates.entry(artist).or_default().insert(id.to_owned());
                 }
             }
         }
         for (artist, ids) in candidates {
-            if ids.len() == 1 {
+            if ids.len() == 1 && !blocked.contains(&artist) {
                 known.extend(ids.into_iter().map(|id| (artist, identifier(id))));
             }
         }
@@ -228,7 +236,8 @@ impl ArtistIndex {
             }
             self.rows = Some(index);
         }
-        let rows = self.rows.as_ref().and_then(|all| all.get(mbid));
+        let mbid = mbid.to_ascii_lowercase();
+        let rows = self.rows.as_ref().and_then(|all| all.get(&mbid));
         Ok(rows.into_iter().flatten().copied().collect())
     }
 }

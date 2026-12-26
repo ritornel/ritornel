@@ -242,29 +242,35 @@ fn conflicting_release_clears_both_pictures() {
     check(&rig, &[("Moss Arcade", FIRST_ID)]);
 }
 
-#[test]
-fn choice_follows_every_alias_until_undone() {
-    let rig = pair("Glass Orchard");
-    let library = &rig.library;
-    let request = || WriteRequest {
+fn request() -> WriteRequest {
+    WriteRequest {
         method: "test.pick",
         command: None,
         client: None,
-    };
-    let of = library.artwork_wanted(ArtworkRole::Portrait).unwrap()[0]
-        .of
-        .of;
+    }
+}
+
+fn pick(rig: &Rig, of: ArtworkOf, choice: NewChoice) -> Id {
+    let library = &rig.library;
     let seen = library
         .artwork_choices(of.target().unwrap().into())
         .unwrap()
         .unwrap()
         .seen;
     let chosen = library
-        .choose_artwork(request(), (of, seen), NewChoice::Nothing, None, |_, id| {
-            id.to_string()
-        })
+        .choose_artwork(request(), (of, seen), choice, None, |_, id| id.to_string())
         .unwrap();
-    let decision = chosen.result_json.parse().unwrap();
+    chosen.result_json.parse().unwrap()
+}
+
+#[test]
+fn choice_follows_every_alias_until_undone() {
+    let rig = pair("Glass Orchard");
+    let library = &rig.library;
+    let of = library.artwork_wanted(ArtworkRole::Portrait).unwrap()[0]
+        .of
+        .of;
+    let decision = pick(&rig, of, NewChoice::Nothing);
     let count = || rig.one("SELECT count(*) FROM artwork_display WHERE override_own = 1");
     assert_eq!(count(), "1");
     credit(&rig, "2", vec![person("Glass Orchard", FIRST_ID)]);
@@ -277,4 +283,110 @@ fn choice_follows_every_alias_until_undone() {
         .undo_artwork_choice(request(), decision, vec![], |_| String::new())
         .unwrap();
     assert_eq!(count(), "0");
+}
+
+#[test]
+fn automatic_withdraws_both_choices_until_undone() {
+    let rig = pair("Glass Orchard");
+    let library = &rig.library;
+    let portraits = |name: &str| {
+        let artists = library.list_artists(&ListParams::default()).unwrap().items;
+        let artist = artists
+            .iter()
+            .find(|a| a.name.as_deref() == Some(name))
+            .unwrap();
+        ArtworkOf::Portrait(artist.artist_id.into())
+    };
+    let local = portraits("Glass Orchard");
+    let shared = portraits("Moss Arcade");
+    pick(&rig, local, NewChoice::Nothing);
+    pick(&rig, shared, NewChoice::Nothing);
+    credit(&rig, "2", vec![person("Glass Orchard", FIRST_ID)]);
+    let chosen = |of| library.artwork_record(of).unwrap().unwrap().is_chosen;
+    assert!(chosen(local) && chosen(shared));
+    let automatic = pick(&rig, local, NewChoice::Automatic);
+    assert!(!chosen(local) && !chosen(shared));
+    library
+        .undo_artwork_choice(request(), automatic, vec![], |_| String::new())
+        .unwrap();
+    assert!(chosen(local) && chosen(shared));
+    // The local choice still stands when the shared ID goes away.
+    credit(&rig, "2", vec![person("Glass Orchard", OTHER_ID)]);
+    assert!(chosen(local) && chosen(shared));
+}
+
+const VARIOUS: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
+
+#[test]
+fn localized_compilation_tag_blocks_a_solo_credit() {
+    let mut rig = Rig::new();
+    let tag = format!("MusicBrainz Album Artist Id\0{VARIOUS}");
+    for (album, songs, seed) in [("Tin Weather", FIRST, 10), ("Elsewhere", SECOND, 20)] {
+        let tags = [
+            ("TALB", album),
+            ("TPE2", "Verschiedene Interpreten"),
+            ("TXXX", &tag),
+        ];
+        files(&mut rig, album, &songs, seed, &tags);
+    }
+    rig.scan();
+    let albums = open(&rig);
+    choose(&rig.library, 1, albums["Tin Weather"], "1").unwrap();
+    choose(&rig.library, 2, albums["Elsewhere"], "2").unwrap();
+    credit(&rig, "1", vec![person("Moss Arcade", FIRST_ID)]);
+    check(&rig, &[]);
+    credit(&rig, "2", vec![person("Various Artists", VARIOUS)]);
+    check(&rig, &[]);
+}
+
+#[test]
+fn placeholder_credit_conflicts_with_a_soloist() {
+    let rig = pair("Moss Arcade");
+    check(&rig, &[("Moss Arcade", FIRST_ID)]);
+    credit(&rig, "2", vec![person("Various Artists", VARIOUS)]);
+    check(&rig, &[]);
+    let mut placeholder = person("Nobody", FIRST_ID);
+    placeholder.placeholder = true;
+    credit(&rig, "2", vec![placeholder]);
+    check(&rig, &[]);
+}
+
+#[tokio::test]
+async fn departed_release_stops_conflicting_at_rescan() {
+    let mut rig = Rig::new();
+    let mut fake = releases(&[FIRST_ID, OTHER_ID]);
+    fake.releases[1].title = "Elsewhere".to_owned();
+    for (release, seed) in fake.releases.iter().zip([10, 20]) {
+        let tag = format!("MusicBrainz Album Id\0{}", release.edition.value);
+        let tags = [("TALB", release.title.as_str()), ("TXXX", &tag)];
+        files(&mut rig, &release.title, &FIRST, seed, &tags);
+    }
+    rig.scan();
+    let read = rig.library.identifiable().unwrap().unwrap();
+    let mut decisions = BTreeMap::new();
+    for (id, evidence) in read.releases {
+        let decision = decided(&evidence, &fake).await;
+        assert_eq!(decision.outcome, DecisionOutcome::Attached);
+        decisions.insert(id, decision);
+    }
+    assert_eq!(decisions.len(), 2);
+    assert!(
+        rig.library
+            .store_decisions(read.mark, decisions.into())
+            .unwrap()
+    );
+    credit(&rig, FIRST_ID, vec![person("Moss Arcade", FIRST_ID)]);
+    check(&rig, &[("Moss Arcade", FIRST_ID)]);
+    credit(&rig, OTHER_ID, vec![person("Moss Arcade", OTHER_ID)]);
+    check(&rig, &[]);
+    // Missing files keep their release. Moving the surviving album over the
+    // deleted one's paths retires the old items in the same scan.
+    let deleted = rig.root().join("Elsewhere");
+    std::fs::remove_dir_all(&deleted).unwrap();
+    std::fs::rename(rig.root().join("Tin Weather"), deleted).unwrap();
+    assert_eq!(rig.scan().retired, 3);
+    let gone = "SELECT i.edition_value FROM release_identification i
+                JOIN release r ON r.id = i.release_id WHERE r.tile_key IS NULL";
+    assert_eq!(rig.rows(gone), [OTHER_ID]);
+    check(&rig, &[("Moss Arcade", FIRST_ID)]);
 }

@@ -14,7 +14,7 @@ use ritornel_domain::identify::{Album, File, Identifier, Misfit, Policy, fit};
 use ritornel_source::{CreditDescription, Details, Edition, ExternalId, Pressing, ReleaseCredits};
 
 use crate::album_credits::identifier;
-use crate::credit_format::{FORMAT, is_readable, read, write};
+use crate::credit_format::{FORMAT, is_readable, read, read_artists, write};
 use crate::identification::candidate;
 use crate::{Error, LibraryStore};
 
@@ -86,24 +86,24 @@ pub fn credits_in(document: &Document) -> Option<ReleaseCredits> {
 
 /// The catalog can read the release artists without depending on a source.
 pub(crate) const ARTISTS: ArtistReader = ArtistReader {
-    valid: |id| ritornel_source::is_mbid(id) && !ritornel_source::is_placeholder(id),
+    is_mbid: ritornel_source::is_mbid,
+    is_placeholder: ritornel_source::is_placeholder,
     read: |body| {
-        let Some(release) = read(body) else {
-            return Vec::new();
-        };
-        release
-            .artists
+        read_artists(body)
             .into_iter()
+            .flatten()
             .map(|artist| {
                 let mbid = artist
                     .ids
                     .iter()
                     .find_map(|id| id.mbid_of(crate::artwork::ARTIST));
+                let placeholder = artist.placeholder
+                    || mbid.as_deref().is_some_and(ritornel_source::is_placeholder);
                 CreditedArtist {
                     name: artist.name,
                     own_name: artist.own_name,
-                    mbid: mbid
-                        .filter(|id| !artist.placeholder && !ritornel_source::is_placeholder(id)),
+                    placeholder,
+                    mbid: mbid.filter(|_| !placeholder),
                 }
             })
             .collect()

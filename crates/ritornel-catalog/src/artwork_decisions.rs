@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::artist_ids::{ArtistIndex, ArtistReader};
 use crate::artwork_store::{
-    ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OWN, OfferId, PICKED, StoredAnswer,
-    StoredOffer, SubjectRow, clear_unfit_over_own, offer_row, prune, record, show, state_now,
+    ARTIST, ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OWN, OfferId, PICKED,
+    StoredAnswer, StoredOffer, SubjectRow, clear_unfit_over_own, offer_row, prune, record, show,
+    state_now,
 };
 use crate::covers::{FetchedPicture, HAS_A_FILE, NewImage, image_id, image_row};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, withdraw};
@@ -477,6 +478,49 @@ pub(crate) fn project_shown(write: &Write<'_>, artists: ArtistReader) -> Result<
     project_choices(write, artists)
 }
 
+/// Check just the relevant kind of decision before projecting the whole library.
+fn any_standing(
+    db: &Connection,
+    kind: DecisionKind,
+    matches: impl Fn(&Standing) -> bool,
+) -> Result<bool, Error> {
+    let mut query = db.prepare_cached(
+        "SELECT d.id, d.public_uuid, d.record FROM curation_decision d
+         WHERE d.kind = ?1 AND NOT EXISTS
+           (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)",
+    )?;
+    let mut rows = query.query([kind.as_str()])?;
+    while let Some(row) = rows.next()? {
+        if matches(&Standing::read(row)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn has_artist_choice(db: &Connection) -> Result<bool, Error> {
+    any_standing(db, DecisionKind::PictureChoice, |choice| {
+        let about = &choice.record.about;
+        matches!(about, About::Artist { artist, .. } if artist.scheme == ARTIST)
+    })
+}
+
+pub(crate) fn awaits_offer(db: &Connection, offer: &OfferId) -> Result<bool, Error> {
+    let role = offer.of.role();
+    let kind = match role {
+        ArtworkRole::Cover => DecisionKind::CoverChoice,
+        ArtworkRole::Portrait | ArtworkRole::Header => DecisionKind::PictureChoice,
+        ArtworkRole::Person => return Ok(false),
+    };
+    let held = held(db)?;
+    any_standing(db, kind, |choice| {
+        choice.record.about.role() == role
+            && !held.contains_key(&choice.id)
+            && matches!(&choice.record.shows, Shows::Picture(picked)
+                if picked.source == offer.by.source && picked.asset == offer.reference)
+    })
+}
+
 /// Brings what shows into line with the choices in force. It runs in the transaction
 /// of each write that changes a choice too. A picture that only a choice had which
 /// stands no longer goes from the library.
@@ -644,12 +688,18 @@ pub struct ArtworkChoices {
     pub seen: String,
 }
 
-/// The same for the subject of this row, read in one transaction.
+/// What a new choice replaces. Automatic withdraws only choices in force here.
+struct Replacement {
+    about: About,
+    shared: Vec<i64>,
+    in_force: Vec<i64>,
+}
+
 fn choices(
     connection: &Connection,
     subject: SubjectRow,
     rules: ArtworkRules,
-) -> Result<ArtworkChoices, Error> {
+) -> Result<(ArtworkChoices, Replacement), Error> {
     let record = record(connection, state_now(connection, subject, rules)?)?;
     let mut pictures = HashMap::new();
     let mut stored = connection.prepare_cached(
@@ -690,6 +740,7 @@ fn choices(
     let mut chosen = None;
     let mut index = ArtistIndex::new(rules.artists);
     let mut others = Vec::new();
+    let mut in_force = Vec::new();
     for choice in standing(connection)? {
         if choice.record.about.shares(connection, &mut index, &now)? {
             others.push(choice.row);
@@ -699,6 +750,7 @@ fn choices(
             .about
             .is_met_by(connection, &mut index, subject, &now)?
         {
+            in_force.push(choice.row);
             chosen = Some(choice);
         }
     }
@@ -741,11 +793,12 @@ fn choices(
             let shown = shown.as_ref().map(|shown| hex::encode(&shown.hash));
             (choice.row, shown)
         }),
-        others,
+        &others,
+        &in_force,
     ))?;
     let seen = blake3::hash(&rests_on).to_hex().to_string();
     let (library_revision, _) = list_catalog_revisions(connection)?;
-    Ok(ArtworkChoices {
+    let choices = ArtworkChoices {
         pictures,
         own,
         chosen: chosen.map(|choice| ChosenPicture {
@@ -756,7 +809,15 @@ fn choices(
         library_revision,
         seen,
         record,
-    })
+    };
+    Ok((
+        choices,
+        Replacement {
+            about: now,
+            shared: others,
+            in_force,
+        },
+    ))
 }
 
 /// What a listener has an album or an artist show.
@@ -784,18 +845,18 @@ pub struct MissingPick {
     pub picked: PickedPicture,
 }
 
-/// The row of the subject, if all that a choice rests on is what the listener was
-/// shown.
+/// Reuse the decisions read to verify what the listener saw.
 fn as_seen(
     connection: &Connection,
     (of, seen): (ArtworkOf, &str),
     rules: ArtworkRules,
-) -> Result<SubjectRow, Error> {
+) -> Result<(ArtworkChoices, Replacement), Error> {
     let subject = SubjectRow::find(connection, of)?;
-    if choices(connection, subject, rules)?.seen != seen {
+    let (choices, replacement) = choices(connection, subject, rules)?;
+    if choices.seen != seen {
         return Err(Error::PlanStale);
     }
-    Ok(subject)
+    Ok((choices, replacement))
 }
 
 /// Shows the choices as they are now, and for a subject without one or a picture of
@@ -823,7 +884,7 @@ impl Catalog {
         self.read_snapshot(|connection| {
             let found = SubjectRow::asked(connection, subject)?;
             found
-                .map(|subject| choices(connection, subject, self.artwork))
+                .map(|subject| choices(connection, subject, self.artwork).map(|(read, _)| read))
                 .transpose()
         })
     }
@@ -848,32 +909,34 @@ impl Catalog {
         let rules = self.artwork;
         self.decide(request, InvalidationSet::ARTWORK, move |write, request| {
             let connection = write.connection();
-            let subject = as_seen(connection, (of, &seen), rules)?;
-            let chosen = in_force(connection, subject, rules.artists)?;
-            let is_small = subject.own_art(connection)? == OwnArt::Small;
+            let (choices, replace) = as_seen(connection, (of, &seen), rules)?;
+            let is_small = choices.record.of.own_art == OwnArt::Small;
             let shows = match choice {
                 NewChoice::Picture(picked) => Shows::Picture(picked),
                 NewChoice::Own if is_small => Shows::Own,
                 NewChoice::Nothing => Shows::None,
                 NewChoice::Own | NewChoice::Automatic => {
-                    let chosen = chosen.ok_or(Error::AlreadyChosen)?;
-                    let id = withdraw(write, request, chosen.row)?;
+                    let mut last = None;
+                    for row in replace.in_force {
+                        last = Some(withdraw(write, request, row)?);
+                    }
+                    let id = last.ok_or(Error::AlreadyChosen)?;
                     project(write, rules.artists, automatic.as_slice())?;
                     return Ok(finish(write.rev(), id));
                 }
             };
-            if chosen.is_some_and(|chosen| is_same(&chosen.record.shows, &shows)) {
+            if choices
+                .chosen
+                .is_some_and(|chosen| is_same(&chosen.shows, &shows))
+            {
                 return Err(Error::AlreadyChosen);
             }
-            let about = About::now(connection, subject, rules.artists)?;
+            let about = replace.about;
             if matches!(&about, About::Files { items, .. } if items.is_empty()) {
                 return Err(Error::Invalid("that release has no files"));
             }
-            let mut index = ArtistIndex::new(rules.artists);
-            for other in standing(connection)? {
-                if other.record.about.shares(connection, &mut index, &about)? {
-                    withdraw(write, request, other.row)?;
-                }
+            for row in replace.shared {
+                withdraw(write, request, row)?;
             }
             let kind = about.kind();
             let record = Record { about, shows };
@@ -918,11 +981,7 @@ impl Catalog {
             let (row, about) = decided(connection, decision)?;
             let is_choice = row == about.row;
             let mut abouts = vec![about.record.about.clone()];
-            let again = if is_choice {
-                withdrawn_with(connection, row)?
-            } else {
-                vec![about.record]
-            };
+            let again = withdrawn_with(connection, row, about.record.about.kind())?;
             // One of those may have been about files that this one was not.
             abouts.extend(again.iter().map(|record| record.about.clone()));
             if is_overtaken(connection, rules.artists, row, &abouts)? {
@@ -997,21 +1056,17 @@ impl Catalog {
         projected.map(drop)
     }
 
-    /// The pictures in force that listeners picked and that cannot show, as the cache
-    /// does not have them.
+    /// Each subject whose chosen picture is missing, including every local alias.
     pub fn missing_picks(&self) -> Result<Vec<MissingPick>, Error> {
         self.read_snapshot(|connection| {
             let artists = self.artwork.artists;
             let mut missing = Vec::new();
-            let mut seen = BTreeSet::new();
             for subject in overridden(connection, true)? {
                 let Some(Standing { id, record, .. }) = in_force(connection, subject, artists)?
                 else {
                     continue;
                 };
-                if let Shows::Picture(picked) = record.shows
-                    && seen.insert(id)
-                {
+                if let Shows::Picture(picked) = record.shows {
                     missing.push(MissingPick {
                         of: subject.of(connection)?,
                         decision: id,
@@ -1126,16 +1181,20 @@ fn is_standing(connection: &Connection, choice: i64) -> Result<bool, Error> {
     Ok(connection.query_row(sql, [choice], |row| row.get("is_so"))?)
 }
 
-/// What the write that made a choice withdrew for it, the oldest first.
-fn withdrawn_with(connection: &Connection, choice: i64) -> Result<Vec<Record>, Error> {
+/// Restore every choice withdrawn by the same action, oldest first.
+fn withdrawn_with(
+    connection: &Connection,
+    choice: i64,
+    kind: DecisionKind,
+) -> Result<Vec<Record>, Error> {
     let mut before = connection.prepare_cached(
         "SELECT c.id, c.public_uuid, c.record
          FROM curation_decision made
          JOIN curation_decision w ON w.rev = made.rev AND w.kind = 'withdraw'
-         JOIN curation_decision c ON c.id = w.withdraws_id AND c.kind = made.kind
+         JOIN curation_decision c ON c.id = w.withdraws_id AND c.kind = ?2
          WHERE made.id = ?1 ORDER BY c.id",
     )?;
-    let mut rows = before.query([choice])?;
+    let mut rows = before.query((choice, kind.as_str()))?;
     let mut before = Vec::new();
     while let Some(row) = rows.next()? {
         before.push(Standing::read(row)?.record);

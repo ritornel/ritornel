@@ -264,6 +264,22 @@ impl Rig {
         self.reopen(ON, "").await;
     }
 
+    async fn lose_pictures(&mut self) {
+        self.stop().await;
+        let library = self.scratch.path().join("data/library.db");
+        let db = rusqlite::Connection::open(library).unwrap();
+        db.execute("DELETE FROM artwork_lookup", []).unwrap();
+        drop(db);
+        std::fs::remove_dir_all(self.scratch.path().join("data/cache/pictures")).unwrap();
+        self.reopen(ON, "").await;
+        self.core
+            .with_library(|server, library| {
+                let covers = self.core.covers();
+                covers.reconcile_displayed_artwork(library, server).unwrap();
+            })
+            .unwrap();
+    }
+
     /// Picks the picture of this source, which is not downloaded yet.
     fn picks_pending(&self, kind: &str, source: &str) -> Value {
         let offers = self.artist_offers(kind);
@@ -901,19 +917,7 @@ mod choices {
         let artist = json!({"scheme": "musicbrainz:artist", "value": ARTIST});
         assert_eq!(record["artist"], artist);
         rig.fakes.has_fanart(&[square(300, RED)], &[]);
-        rig.stop().await;
-        let library = rig.scratch.path().join("data/library.db");
-        let db = rusqlite::Connection::open(library).unwrap();
-        db.execute("DELETE FROM artwork_lookup", []).unwrap();
-        drop(db);
-        std::fs::remove_dir_all(rig.scratch.path().join("data/cache/pictures")).unwrap();
-        rig.reopen(ON, "").await;
-        rig.core
-            .with_library(|server, library| {
-                let covers = rig.core.covers();
-                covers.reconcile_displayed_artwork(library, server).unwrap();
-            })
-            .unwrap();
+        rig.lose_pictures().await;
         // Nothing takes its place meanwhile, not even the folder's.
         assert_eq!(rig.artist().artist.image_id, None);
         rig.fakes
@@ -1090,4 +1094,52 @@ async fn release_credits_wake_both_artist_lookups() {
     assert_eq!(rig.artist_offers(kind)["inForce"], "automatic");
     assert!(is_near(rig.middle().await, RED));
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn look_retries_a_missing_pick_from_the_second_alias() {
+    let fakes = Fakes::start();
+    let aliases = [(1, "Fern Depot"), (2, "Depot, Fern")];
+    for (n, name) in aliases {
+        let mut release = described(n, &[]);
+        release["artist-credit"][0] = json!({"name": name, "artist": {"id": ARTIST, "name": name}});
+        fakes.musicbrainz.release(&release_id(n), &release);
+    }
+    fakes.is_a(json!("Group"), None, None);
+    fakes.has_fanart(&[square(300, RED)], &[]);
+    let mut rig = Rig::over(fakes, ON, "", |music| {
+        for (n, name) in aliases {
+            let album = format!("Album {n}");
+            crate::identifying::tests::write_tagged_by(music, &album, &release_id(n), name);
+        }
+    });
+    rig.start();
+    rig.settled().await;
+    let kind = "artist_portrait";
+    let tile = rig.artist_offers(kind)["tiles"][0]["tileId"].clone();
+    rig.chooses_for(kind, json!({"type": "tile", "tileId": tile}));
+    let aliases = rig
+        .rows("SELECT subject_key FROM artwork_display WHERE override_own = 1 ORDER BY entity_id");
+    assert_eq!(aliases.len(), 2);
+    rig.fakes.has_fanart(&[], &[]);
+    rig.lose_pictures().await;
+    assert!(rig.sizes(kind).is_empty());
+    let services = rig.core.services.artwork.as_ref().unwrap();
+    assert_eq!(plan(&rig.core, services).unwrap().picks.len(), 1);
+
+    // Only the interactive look can recover the picture, now absent from the offers.
+    let worker = tokio::spawn(looks(Arc::clone(&rig.core)));
+    let second = ritornel_contract::ArtistId::from(aliases[1].parse::<Id>().unwrap());
+    let subject = json!({"type": kind, "artistId": second});
+    let offers = rig.call("artwork.offers", json!({"subject": subject}));
+    let command = CommandId::from(rig.core.new_id().unwrap());
+    let look = json!({"commandId": command, "target": offers["target"]});
+    assert_eq!(rig.call("artwork.look", look)["looking"], true);
+    until("look finished", || {
+        *rig.core.artwork().looks.count().borrow() == 0
+    })
+    .await;
+    assert_eq!(rig.sizes(kind).len(), 2);
+    rig.core.begin_shutdown();
+    worker.await.unwrap();
 }
