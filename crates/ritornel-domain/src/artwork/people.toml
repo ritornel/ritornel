@@ -1,0 +1,25 @@
+# Where the portrait of somebody that an album credits is looked for. It is as the
+# policy of artists' portraits is. Each rule goes by an ID, and nobody is asked by a
+# name.
+
+# How many days until a source that had nothing is asked again.
+not_there_days = 30
+
+# By the Wikidata item that MusicBrainz links them to.
+[[rule]]
+source = "wikimedia"
+key = "wikidata"
+on = true
+
+# By their ID at Discogs: the one that MusicBrainz links to, or the credit's own
+# where only Discogs knows them.
+[[rule]]
+source = "discogs"
+key = "linked_artist"
+on = true
+
+# By their MusicBrainz ID.
+[[rule]]
+source = "theaudiodb"
+key = "artist"
+on = true

@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::config::{MusicBrainzServer, Origins};
+use crate::covers::PolicyChanges;
 use crate::crediting::DiscogsRun;
 use crate::crediting::tests::{described, edition, printed};
 use crate::dispatch::corrections::services_over;
@@ -168,13 +169,15 @@ impl Fakes {
 
     fn artwork(&self, policy: &str) -> ArtworkRun {
         ArtworkRun {
-            policy: policy.parse().unwrap(),
+            changes: PolicyChanges {
+                policy: policy.parse().unwrap(),
+                ..PolicyChanges::default()
+            },
             coverartarchive_url: Some(self.archive.base_url()),
             itunes_url: Some(self.itunes.base_url()),
             fanarttv_url: Some(self.fanarttv.base_url()),
             theaudiodb_url: Some(self.theaudiodb.base_url()),
             wikimedia_url: Some(self.wikimedia.base_url()),
-            ..ArtworkRun::default()
         }
     }
 

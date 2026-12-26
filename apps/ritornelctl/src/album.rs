@@ -1,13 +1,15 @@
 //! `ritornelctl album`: who made an album, as online services say it. See
-//! docs/internals/album-credits.md. Its covers are in `covers.rs`.
+//! docs/internals/album-credits.md. Its covers are in `pictures.rs`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write;
 
 use ritornel_client::contract::methods::AlbumsCredits;
 use ritornel_client::contract::{
-    AlbumCredits, AlbumGetParams, AlbumRef, CreditEntry, CreditHeading, CreditProvider,
-    CreditSection, CreditState, IdentificationOutcome, ReleaseGroupId, ReleaseId, TrackSpan,
+    AlbumCredits, AlbumGetParams, AlbumRef, ArtworkSource, CreditEntry, CreditHeading,
+    CreditProvider, CreditSection, CreditState, IdentificationOutcome, ReleaseGroupId, ReleaseId,
+    TrackSpan,
 };
 use ritornel_client::local;
 
@@ -96,6 +98,24 @@ fn render(credits: &AlbumCredits, server: &ServerArgs) -> String {
         for page in used.flat_map(|of| &of.pages) {
             let _ = writeln!(text, "  {}", safe_text(&page.url));
         }
+    }
+    text.push_str(&portraits(&credits.portrait_sources));
+    text
+}
+
+/// One line that names where the portraits come from, with the pages that they are
+/// credited to under it. A service may ask for the same words with a page for each.
+fn portraits(sources: &[ArtworkSource]) -> String {
+    let mut known = BTreeSet::new();
+    let lines = sources.iter();
+    let lines = lines.map(|of| safe_text(of.credit.as_ref().unwrap_or(&of.source)));
+    let lines: Vec<_> = lines.filter(|line| known.insert(line.clone())).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut text = format!("Portraits: {}.\n", lines.join(", "));
+    for url in sources.iter().filter_map(|of| of.credit_url.as_ref()) {
+        let _ = writeln!(text, "  {}", safe_text(url));
     }
     text
 }
@@ -251,6 +271,31 @@ mod tests {
             safe_text("Tom Reed\u{1b}[2J")
         );
         assert_eq!(shown, expected);
+        assert!(!shown.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn portraits_are_credited_in_one_line() {
+        let mut answer = answer();
+        answer["sections"][0]["entries"][0]["imageId"] =
+            json!("image_00000000000070008000000000000003");
+        answer["portraitSources"] = json!([
+            {"source": "wikimedia", "credit": "Wren \u{1b}[2J (Tin Commons)",
+                "creditUrl": "https://tin.example/wren"},
+            {"source": "discogs", "credit": "Data provided by Tin",
+                "creditUrl": "https://tin.example/72"},
+            {"source": "discogs", "credit": "Data provided by Tin",
+                "creditUrl": "https://tin.example/73"},
+            {"source": "wax"},
+        ]);
+        let shown = shown(&answer);
+        let expected = format!(
+            "Data provided by MusicBrainz.\n  https://tin.example/c1\n\
+             Portraits: {}, Data provided by Tin, wax.\n  \
+             https://tin.example/wren\n  https://tin.example/72\n  https://tin.example/73\n",
+            safe_text("Wren \u{1b}[2J (Tin Commons)")
+        );
+        assert!(shown.ends_with(&expected), "{shown}");
         assert!(!shown.contains('\u{1b}'));
     }
 

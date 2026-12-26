@@ -101,7 +101,7 @@ pace_ms = 0
 
 `pace_ms` is the least time between two requests, in milliseconds. It is 1100 unless you set it, and less than 1000 is refused for musicbrainz.org. That service is recognised by its name, so if you reach it by another name or a bare IP address, keeping to its limit is up to you. A mirror may use plain `http`, but anyone on the network between it and the hub can then read and change what is sent, so keep it to a network you trust.
 
-`ritornelctl album credits <release>` shows who made an album, with each service's state and the pages that the credits are from.
+`ritornelctl album credits <release>` shows who made an album, with each service's state and the pages that the credits are from. Only once you open an album's credits does the hub look for portraits of the people in them, at Wikimedia Commons, then Discogs, then TheAudioDB, by their MusicBrainz or Discogs ID and never by name. A studio or a label gets none. The command names the sources of the portraits as well.
 
 ### Discogs
 

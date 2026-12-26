@@ -9,7 +9,8 @@ use ritornel_contract::{
     AlbumCredits, AlbumGetParams, CreditPage, CreditProvider, Event, LibraryChange, LibraryEvent,
     RpcError,
 };
-use ritornel_engine::credit_page::{Counted, Words, fill, links_in};
+use ritornel_engine::artist_links::may_have_portrait;
+use ritornel_engine::credit_page::{Counted, Words, fill, links_in, people_on};
 use ritornel_engine::credit_sources::{Matched, external};
 use ritornel_engine::identification::Identifier;
 use ritornel_source::ExternalId;
@@ -17,6 +18,7 @@ use ritornel_source::ExternalId;
 use super::pages::not_found;
 use super::playback::refused;
 use super::{Core, Stores};
+use crate::artwork::look_for_people;
 use crate::crediting::Glance;
 
 /// What is known of a service without asking it.
@@ -79,17 +81,40 @@ fn address(release: &Identifier) -> Option<String> {
 
 impl Core {
     /// `albums.credits`: who made one album. What is left to ask about it goes
-    /// before all else.
+    /// before all else, and from then on the people in the answer have portraits looked
+    /// for.
     pub(super) fn album_credits(
         &self,
         stores: &Stores,
         params: &AlbumGetParams,
     ) -> Result<AlbumCredits, RpcError> {
         let sources: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
-        let evidence = self.library(stores, |library| {
-            let evidence = library.credit_evidence(params.album, &sources, links_in);
-            evidence.map_err(refused)?.ok_or_else(|| not_found("album"))
+        // By the service, and not by whether this run may ask it.
+        let takes = |source: &str, link: &Identifier| {
+            let mut known = SERVICES.iter().filter(|known| known.key == source);
+            known.any(|known| (known.takes)(&external(link)))
+        };
+        let read = self.library(stores, |library| {
+            let read = library.credits_snapshot(|at| {
+                let Some(mut evidence) = at.evidence(params.album, &sources, links_in)? else {
+                    return Ok(None);
+                };
+                let Some(matched) = evidence.matched.take() else {
+                    return Ok(Some((evidence, None)));
+                };
+                let counted = Counted::of(&matched, self.services.policy.as_deref(), takes);
+                let titles = evidence.tracks.iter();
+                let titles: Vec<&str> = titles
+                    .map(|(_, title)| title.as_deref().unwrap_or_default())
+                    .collect();
+                let page = counted.page(&titles, words());
+                // Every page counts until it is known which entries fit.
+                let portraits = at.portraits(&people_on(&page), may_have_portrait)?;
+                Ok(Some((evidence, Some((matched, counted, page, portraits)))))
+            });
+            read.map_err(refused)?.ok_or_else(|| not_found("album"))
         })?;
+        let (evidence, of_match) = read;
         let mut answer = AlbumCredits {
             release_id: evidence.release.into(),
             identification: evidence.identification,
@@ -97,27 +122,19 @@ impl Core {
             track_ids: Vec::new(),
             sections: Vec::new(),
             more_entries: 0,
+            portrait_sources: Vec::new(),
             library_revision: evidence.library_revision,
         };
-        let Some(matched) = evidence.matched else {
+        let Some((matched, counted, page, portraits)) = of_match else {
             return Ok(answer);
         };
-        // By the service, and not by whether this run may ask it.
-        let takes = |source: &str, link: &Identifier| {
-            let mut known = SERVICES.iter().filter(|known| known.key == source);
-            known.any(|known| (known.takes)(&external(link)))
-        };
-        let counted = Counted::of(&matched, self.services.policy.as_deref(), takes);
         answer.providers = self.providers(&matched.album, &counted);
-        let titles = evidence.tracks.iter();
-        let titles: Vec<&str> = titles
-            .map(|(_, title)| title.as_deref().unwrap_or_default())
-            .collect();
-        let page = counted.page(&titles, words());
         let tracks = evidence.tracks.iter().map(|(id, _)| (*id).into());
-        // Every page counts until it is known which entries fit.
-        let from = fill(&mut answer, tracks.collect(), page).map_err(refused)?;
-        let from: BTreeSet<String> = from.iter().filter_map(address).collect();
+        let filled = fill(&mut answer, tracks.collect(), page, &portraits).map_err(refused)?;
+        self.library(stores, |library| {
+            look_for_people(self, library, filled.without_portrait).map_err(refused)
+        })?;
+        let from: BTreeSet<String> = filled.from.iter().filter_map(address).collect();
         for provider in &mut answer.providers {
             provider.pages.retain(|page| from.contains(&page.url));
         }

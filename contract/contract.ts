@@ -523,6 +523,12 @@ export type AlbumCredits = {
    */
   moreEntries: number,
   /**
+   * Where the portraits in the sections come from, each once, in the order that
+   * the sections have them. A client prints them in one line. Omitted when there
+   * are none. Since contract 23.
+   */
+  portraitSources?: Array<ArtworkSource>,
+  /**
    * The library revision this was read at.
    */
   libraryRevision: number,
@@ -2172,6 +2178,11 @@ export type CreditEntry = {
    * How many more there are.
    */
   moreRoles: number,
+  /**
+   * Their portrait, a square. Omitted when none is known yet, or they get none.
+   * Since contract 23.
+   */
+  imageId?: `image_${string}`,
 };
 
 /**
