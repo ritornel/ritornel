@@ -107,14 +107,15 @@ impl Fanout {
             self.crediting.wake();
         }
         // An album came, went or got its own art, its names or its match are others,
-        // or the cache has lost its cover.
-        let of_covers = [
+        // the cache has lost a picture, or a picture folder has other portraits.
+        let of_pictures = [
             InvalidationSet::MEMBERSHIP,
             InvalidationSet::METADATA,
             InvalidationSet::IDENTIFICATION,
             InvalidationSet::ARTWORK,
+            InvalidationSet::PORTRAITS,
         ];
-        if of_covers.into_iter().any(touches) {
+        if of_pictures.into_iter().any(touches) {
             self.artwork.wake();
             // Also while lookups are off, when nothing else looks at the library.
             self.lookup_hints.counted();
@@ -199,12 +200,14 @@ impl Core {
         if !ritornel_contract::IMAGE_SIZES.contains(&size) {
             return Err(NoCover::NotFound);
         }
+        let uplink = self.uplink();
+        let size = uplink.as_ref().map_or(size, |hub| hub.served_size(size));
         if let Ok(bytes) = tokio::fs::read(self.cover_path(art, size)).await
             && ritornel_engine::covers::Covers::is_complete_jpeg(&bytes)
         {
             return Ok(bytes);
         }
-        if let Some(uplink) = self.uplink() {
+        if let Some(uplink) = uplink {
             return self.cover_from_hub(&uplink, art, size).await;
         }
         let (send, made) = tokio::sync::oneshot::channel();

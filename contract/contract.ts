@@ -75,7 +75,7 @@ export const MEDIA_TOKEN_PARAM = "token";
  * The sizes a cover is served at, in pixels on its longer side. The
  * descriptor lists the ones a server serves.
  */
-export const IMAGE_SIZES = [64, 96, 128, 192, 256, 384, 512, 768, 1024] as const;
+export const IMAGE_SIZES = [64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048] as const;
 
 /** The version of the filter language a filter is written in. */
 export const FILTER_VERSION = 1;
@@ -1140,7 +1140,7 @@ export type ArtistLocateTarget = { "type": "artist",
 
 /**
  * The result of `artists.get`: one artist, as the Artists list has them,
- * and the colour of their picture.
+ * the colour of their picture, and the wide picture across their page.
  */
 export type ArtistPage = {
   /**
@@ -1148,6 +1148,21 @@ export type ArtistPage = {
    * to grey.
    */
   dominantColor?: DominantColor,
+  /**
+   * The picture to show across the top of their page, three times as wide as it
+   * is high. Omitted when there is none, and the page is then drawn from their
+   * `imageId`. Since contract 23, as are the next two.
+   */
+  headerImageId?: `image_${string}`,
+  /**
+   * Where their portrait comes from, when an online service has it. Omitted for
+   * one of a picture folder, and when they have none.
+   */
+  portraitSource?: ArtworkSource,
+  /**
+   * Where their header comes from. Omitted when they have none.
+   */
+  headerSource?: ArtworkSource,
   /**
    * The library revision this was read at.
    */
@@ -1266,7 +1281,7 @@ export type ArtistsLocateParams = {
 };
 
 /**
- * What `artwork.choose` has an album show.
+ * What `artwork.choose` has an album or an artist show.
  */
 export type ArtworkChoice = { "type": "tile",
   /**
@@ -1333,14 +1348,14 @@ export type ArtworkChosen = {
 };
 
 /**
- * Which cover an album shows, and why.
+ * Which picture an album or an artist shows, and why.
  *
  * The set is open: a client shows a word a newer server adds as it came.
  */
 export type ArtworkInForce = "own" | "automatic" | "picked" | "none" | (string & {});
 
 /**
- * One thing that a service can be asked by for an album's covers.
+ * One thing that a service can be asked by for these pictures.
  */
 export type ArtworkKeyProgress = {
   /**
@@ -1373,7 +1388,7 @@ export type ArtworkKeyState = "not_asked" | "asking" | "there" | "not_there" | "
  *
  * The set is open: a client shows a word a newer server adds as it came.
  */
-export type ArtworkKind = "cover" | (string & {});
+export type ArtworkKind = "cover" | "portrait" | "header" | (string & {});
 
 /**
  * How far the pictures of one kind are.
@@ -1385,7 +1400,9 @@ export type ArtworkKindProgress = {
   kind: Open<ArtworkKind>,
   /**
    * What one is wanted for. For covers: the albums that have no art of their
-   * own, and whose cover no listener has chosen.
+   * own. For portraits: the artists with a MusicBrainz ID who have none in a
+   * picture folder. For headers: all artists with such an ID. Those that a
+   * listener has chosen for are never among them.
    */
   subjects: number,
   /**
@@ -1464,7 +1481,7 @@ export type ArtworkOffers = {
    */
   seen: string,
   /**
-   * The pictures in order, that of the files first.
+   * The pictures in order, its own first.
    */
   tiles: Array<ArtworkTile>,
   /**
@@ -1498,6 +1515,24 @@ export type ArtworkOffersParams = {
    * What to give the pictures of.
    */
   subject: ArtworkSubject,
+};
+
+/**
+ * Where a picture comes from that an online service has.
+ */
+export type ArtworkSource = {
+  /**
+   * The service, by the `key` of its [`LookupService`](crate::LookupService).
+   */
+  source: string,
+  /**
+   * The line to show with it, where the service asks for one.
+   */
+  credit?: string,
+  /**
+   * The page that this line links to.
+   */
+  creditUrl?: string,
 };
 
 /**
@@ -1548,7 +1583,15 @@ export type ArtworkSubject = { "type": "album_cover",
   /**
    * The release, or the group whose release it is.
    */
-  album: AlbumRef,
+  album: AlbumRef, } | { "type": "artist_portrait",
+  /**
+   * The artist.
+   */
+  artistId: `artist_${string}`, } | { "type": "artist_header",
+  /**
+   * The artist.
+   */
+  artistId: `artist_${string}`,
 };
 
 /**
@@ -1558,11 +1601,19 @@ export type ArtworkTarget = { "type": "album_cover",
   /**
    * The release of the library.
    */
-  releaseId: `release_${string}`,
+  releaseId: `release_${string}`, } | { "type": "artist_portrait",
+  /**
+   * The artist.
+   */
+  artistId: `artist_${string}`, } | { "type": "artist_header",
+  /**
+   * The artist.
+   */
+  artistId: `artist_${string}`,
 };
 
 /**
- * One picture that an album can show. The same picture from two services is one.
+ * One picture that an album or an artist can show. The same picture from two services is one.
  */
 export type ArtworkTile = {
   /**
@@ -1574,8 +1625,8 @@ export type ArtworkTile = {
    */
   kind: Open<ArtworkTileKind>,
   /**
-   * The services that have it, the one that stands for it first. None for the
-   * files' own.
+   * The services that have it, the one that stands for it first. None for its
+   * own.
    */
   sources: Array<ArtworkTileSource>,
   /**
@@ -1595,7 +1646,7 @@ export type ArtworkTile = {
    */
   cassetteOnly: boolean,
   /**
-   * Whether it is what the album shows without a choice.
+   * Whether it is what shows without a choice.
    */
   isAutomatic: boolean,
   /**
@@ -1648,8 +1699,8 @@ export type ArtworkUndoParams = {
   commandId: `command_${string}`,
   /**
    * What to take back, as `artwork.choose` gave it. When another choice was made
-   * for any of the same files since, nothing is undone, and the answer is
-   * `plan_stale`.
+   * for any of the same files, or for the same picture of the artist, since, nothing
+   * is undone, and the answer is `plan_stale`.
    */
   decisionId: `decision_${string}`,
 };
@@ -14842,7 +14893,7 @@ export type YearSpan = {
  * `known` checks a value against.
  */
 export const OPEN_TAGS = {
-  ArtworkTarget: { "album_cover": {} },
+  ArtworkTarget: { "album_cover": {}, "artist_portrait": {}, "artist_header": {} },
   DeviceFormat: { "lossless": { hiRes: ["as_is", "cd"] }, "encode": { target: { "mp3": { mode: { "v0": {}, "v2": {}, "cbr": {} } }, "opus": { vbr: ["variable", "constrained", "hard_cbr"] } } } },
   JobTarget: { "server": {}, "source": {}, "service_account": {}, "import_run": {} },
   Target: { "mp3": { mode: { "v0": {}, "v2": {}, "cbr": {} } }, "opus": { vbr: ["variable", "constrained", "hard_cbr"] }, "flac": {} },

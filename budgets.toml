@@ -170,7 +170,16 @@
 # the plugin boundary (121). A credit without a link takes 1 from the engine.
 # Finding the faces in a picture, and where its portrait and header are cut, adds
 # 303 in a crate of its own.
-max_shipped_loc = 249674
+# Fetching those pictures, cutting them and choosing another adds 1,505: the task,
+# the crops, the settings and the calls in the server (639), the choices by an
+# artist's ID and what shows for an artist in the catalogue (424), their commands
+# (158), what an artist is asked about by and the stored links in the engine (125),
+# a policy for each role in the domain (90), the types (31), who says what an artist
+# links to in the plugin boundary and MusicBrainz's crate (28), and the portraits of
+# the history (10).
+# Letting a picked portrait without a face show by the pick alone, asking a hub only for
+# the image sizes that it advertises, and the smaller fixes of their review add 42.
+max_shipped_loc = 251221
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -205,7 +214,9 @@ max_workspace_deps = 400
 # `windows-link` 0.100 and drops `combine`.
 # 2026-12-20: +1 for `windows-link` 0.101.0 (Windows only, under `tokio` 1.55.0
 # in #957, alongside 0.2.1 and 0.100.0; already in root `Cargo.lock`).
-max_headless_hub_deps = 276
+# 2026-12-26: +19 for `rten` 0.28.0, by which the hub finds the faces in artists'
+# pictures (`artist-pictures`). They are those that `max_workspace_deps` names.
+max_headless_hub_deps = 295
 # 2026-12-16: +2 for `zocket`, which `zbus` 6.6's `zruntime` 0.2.5 adds, and
 # `windows-sys` and `windows-link` 0.101 under `async-signal` 0.2.15 and
 # `polling` 3.12 (Windows only), less a second `roxmltree`.
@@ -249,8 +260,8 @@ max_rpcs = 133
 # `albums.credits`.
 # Contract 22 adds the eleven types of `lookups.status`.
 # Contract 23 adds the five types of the artwork stage of `lookups.status`,
-# `CoverSource`, and the sixteen of the calls that choose a cover.
-max_wire_types = 597
+# `CoverSource`, the sixteen of the calls that choose a cover, and `ArtworkSource`.
+max_wire_types = 598
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -308,14 +319,17 @@ shipped = true
 # Showing how far the online lookups are adds 135.
 # Showing how far the covers are adds 28.
 # Listing and choosing the covers of an album adds 232.
-max_loc = 9749
+# The same for an artist's portrait and header, and their counts, adds 158.
+max_loc = 9907
 
 [crates."apps/server"]
 baseline_loc = 37911
 shipped = true
 # Fetching covers adds 905 (46281 -> 47186), which takes the rest of the allowance.
 # Choosing a cover adds 907: the look, the states, picked covers and the calls.
-max_loc = 48093
+# Portraits and headers of artists add 639: who is asked, the crops and the settings.
+# Their review adds 16: crops cut with no store held, and the hub's image sizes.
+max_loc = 48748
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -345,7 +359,9 @@ shipped = true
 # The types of `lookups.status` and the version that each topic came with add 128.
 # The artwork stage, where a cover comes from, and the word for its change add 63.
 # The types of the calls that choose a cover add 213.
-max_loc = 10942
+# Portraits and headers of artists, and where one comes from, add 31.
+# What a target is asked about by adds 11.
+max_loc = 10984
 
 [crates."crates/ritornel-crop"]
 baseline_loc = 0
@@ -393,7 +409,8 @@ shipped = true
 # The order that covers are looked for in, as a policy, and what to ask or
 # download next add 246.
 # When a source that had nothing is asked again adds 24.
-max_loc = 13878
+# A policy for each kind of picture, and the larger of two first, add 90.
+max_loc = 13968
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -408,7 +425,9 @@ shipped = true
 # hiding a cover, also when its match is undone or replaced, where one comes from,
 # and which releases are still to be identified add 286.
 # Choices of a cover, what shows by them, and one download for one picture add 874.
-max_loc = 18387
+# Artists as subjects, a choice by their ID and their page's pictures add 424.
+# The size and the face of a picked portrait add 15.
+max_loc = 18826
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -419,14 +438,16 @@ shipped = true
 # add 54, and the covers of a service that is not asked any more 29.
 # The tiles of the pictures that an album can show add 212.
 # A credit that may have no link takes 1.
-max_loc = 12710
+# What an artist is asked about by, and the stored form of their links, add 125.
+max_loc = 12835
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
 shipped = true
 # The contract-20 History reads and the search index.
 # Showing downloaded covers in seven reads adds 23.
-max_loc = 31452
+# Downloaded portraits, and an artist who is to have none, add 10.
+max_loc = 31462
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
@@ -459,7 +480,9 @@ shipped = true
 # The Cover Art Archive, with a client of its own, adds 151.
 # The archive's description and address, which `lookups.status` gives, add 2.
 # What an artist is, and their links to Wikidata and Discogs, add 85.
-max_loc = 1242
+# Saying what artists are through a trait adds 1 beyond what the list of those that
+# stand for nobody, now in the plugin boundary, takes away.
+max_loc = 1243
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -540,7 +563,8 @@ shipped = true
 # read, which was in Discogs's crate, adds 67, and one in a header of its own 15.
 # The kinds of an artist's pictures, what an artist is with their links, and which
 # IDs are MusicBrainz's and Wikidata's add 39.
-max_loc = 1282
+# The trait for what an artist is, and the artists that stand for nobody, add 27.
+max_loc = 1309
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

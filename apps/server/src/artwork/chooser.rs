@@ -4,8 +4,8 @@
 
 use ritornel_contract::{ArtworkKeyState, ArtworkSubject};
 use ritornel_engine::artwork::{
-    ArtworkChoices, ArtworkKey, ArtworkPolicy, KeyKind, KnownBy, MissingPick, Picture, Rule,
-    StoredAnswer, artwork_keys,
+    ArtworkChoices, ArtworkKey, ArtworkPolicy, ArtworkRole, KeyKind, KnownBy, MissingPick, Picture,
+    Rule, StoredAnswer, artwork_keys,
 };
 use ritornel_engine::artwork_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
@@ -86,6 +86,7 @@ fn keys(
     let open = artwork_keys(&*input, policy, sources.unwrap_or_default());
     // Nobody is asked for a picture of an artist before that is known.
     let learns = learns(core, wanted);
+    let role = wanted.of().role;
     let state = |rule: Rule<'_>| {
         if let Some(state) = &learns {
             return Some(state.clone());
@@ -102,7 +103,7 @@ fn keys(
         // Nothing leads to a linked release that nobody may ask about.
         let is_matched = wanted.record.of.matched().is_some();
         let is_unlinked = rule.kind == KeyKind::LinkedRelease && is_matched;
-        is_unlinked.then(|| in_the_way(core, rule.source, true))?
+        is_unlinked.then(|| in_the_way(core, (role, rule.source), true))?
     };
     let keys = policy
         .rules()
@@ -144,7 +145,7 @@ fn state_of(
     }
     let tried = lock(&artwork.tried).get(&(wanted.of(), by)).copied();
     let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > Instant::now());
-    match in_the_way(core, source, is_taken) {
+    match in_the_way(core, (wanted.of().role, source), is_taken) {
         Some(state) => state,
         None if is_waiting => State::NotNow,
         None => State::NotAsked,
@@ -152,19 +153,25 @@ fn state_of(
 }
 
 /// How far it is to know what an artist links to, while nobody can be asked for a
-/// picture of them for want of that.
+/// picture of them for want of that. While a listener has that asked, all wait for it,
+/// also where it was known before: what was found by it may change, and they are asked
+/// next.
 fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     use ArtworkKeyState as State;
 
-    if wanted.links.is_some() || !matches!(wanted.record.of.known_by, KnownBy::Artist(_)) {
+    if !matches!(wanted.record.of.known_by, KnownBy::Artist(_)) {
         return None;
     }
     let services = core.services.artwork.as_ref()?;
-    let (source, id) = wanted.to_learn(services, core.clock_ms())?;
+    let source = services.links.as_ref()?.description().key;
     let artwork = core.artwork();
     if artwork.looks.tried(wanted.of(), source).is_some() {
         return Some(State::Asking);
     }
+    if wanted.links.is_some() {
+        return None;
+    }
+    let (_, id) = wanted.to_learn(services, core.clock_ms())?;
     let now = Instant::now();
     let opens = lock(&core.crediting().trouble).opens(now, source);
     let tried = (wanted.of(), learnt_by(source, &id));
@@ -179,9 +186,13 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
 
 /// Why a source is not to be asked now, if it is not. `is_taken` says whether it may
 /// be asked by the key that is meant.
-fn in_the_way(core: &Core, source: &str, is_taken: bool) -> Option<ArtworkKeyState> {
+fn in_the_way(
+    core: &Core,
+    (role, source): (ArtworkRole, &str),
+    is_taken: bool,
+) -> Option<ArtworkKeyState> {
     let services = core.services.artwork.as_ref();
-    let Some(service) = services.and_then(|services| services.by_key(source)) else {
+    let Some(service) = services.and_then(|services| services.by_key(role, source)) else {
         let lacks_token = core.services.lookups.lacks_token(source);
         return Some(if lacks_token {
             ArtworkKeyState::NoToken
@@ -209,7 +220,7 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     if tried.is_some_and(|tried| tried.is_gone) {
         return ArtworkKeyState::NotThere;
     }
-    if let Some(state) = in_the_way(core, source, true) {
+    if let Some(state) = in_the_way(core, (pick.of.role, source), true) {
         return state;
     }
     let services = core.services.artwork.as_ref();

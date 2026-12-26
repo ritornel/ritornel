@@ -4,11 +4,10 @@
 
 use ritornel_contract::methods::{ArtworkChoose, ArtworkLook, ArtworkUndo, Method};
 use ritornel_contract::{
-    AlbumRef, ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce,
-    ArtworkKeyProgress, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkOffersParams,
-    ArtworkSubject, ArtworkTarget, ArtworkTile, ArtworkTileKind, ArtworkTileSource,
-    ArtworkUndoParams, ErrorCode, ErrorReason, Event, Id, LibraryChange, LibraryEvent, Receipt,
-    RpcError,
+    ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce, ArtworkKeyProgress,
+    ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkOffersParams, ArtworkSubject,
+    ArtworkTarget, ArtworkTile, ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ErrorCode,
+    ErrorReason, Event, Id, LibraryChange, LibraryEvent, Receipt, RpcError,
 };
 use ritornel_engine::artwork::{NewChoice, OfferId};
 use ritornel_engine::artwork_tiles::{Tile, TileSource};
@@ -44,17 +43,6 @@ fn unreadable(error: CoverError) -> RpcError {
     match error {
         CoverError::Engine(error) => choice_refused(error),
         error => RpcError::new(ErrorCode::Internal, error.to_string()),
-    }
-}
-
-/// What a target is asked about by.
-fn subject_of(target: ArtworkTarget) -> ArtworkSubject {
-    match target {
-        ArtworkTarget::AlbumCover { release_id } => ArtworkSubject::AlbumCover {
-            album: AlbumRef::Release { id: release_id },
-        },
-        ArtworkTarget::ArtistPortrait { artist_id } => ArtworkSubject::ArtistPortrait { artist_id },
-        ArtworkTarget::ArtistHeader { artist_id } => ArtworkSubject::ArtistHeader { artist_id },
     }
 }
 
@@ -143,10 +131,7 @@ impl Core {
             let record = library
                 .artwork_record(params.target.into())
                 .map_err(refused)?;
-            let of = record
-                .ok_or_else(|| missing(subject_of(params.target)))?
-                .of
-                .of;
+            let of = record.ok_or_else(|| missing(params.target.into()))?.of.of;
             Ok(ArtworkLookResult {
                 receipt: Receipt::done(params.command_id, None),
                 looking: start_look(self, library, of).map_err(refused)?,
@@ -162,7 +147,7 @@ impl Core {
         params: &ArtworkChooseParams,
     ) -> Result<ArtworkChosen, RpcError> {
         let key = params.command_id;
-        let subject = subject_of(params.target);
+        let subject = ArtworkSubject::from(params.target);
         let request = command_write::<ArtworkChoose>(key, params, session)?;
         let finish = move |rev, decision: Id| {
             let done = ArtworkChosen {
@@ -258,7 +243,7 @@ impl Core {
         let subjects = library.subjects_of_choice(decision);
         let (mut automatic, mut pictures) = (Vec::new(), Vec::new());
         for of in subjects.map_err(choice_refused)? {
-            let subject = subject_of(of.into());
+            let subject = ArtworkTarget::from(of).into();
             let found = chooser(self, stores.server(), library, subject).map_err(unreadable)?;
             let Some(Chooser { choices, tiles, .. }) = found else {
                 continue;

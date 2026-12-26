@@ -14,7 +14,10 @@ async fn stage_counts_each_album_once() {
     let failing = format!("release/{}", release_id(3));
     fakes.archive.reply(failing, 500, &JSON, "{}");
     let mut rig = matched(3, fakes).await;
-    let kinds = |states: Value, outstanding: u32| json!({"kind": "cover", "subjects": 3, "states": states, "outstanding": outstanding});
+    let kinds = |states: Value, outstanding: u32| {
+        json!({"kind": "cover", "subjects": 3, "states": states,
+            "outstanding": outstanding})
+    };
     // Nothing runs yet.
     let waiting = json!([{"state": "waiting", "count": 3}]);
     assert_eq!(rig.status()["kinds"][0], kinds(waiting, 3));

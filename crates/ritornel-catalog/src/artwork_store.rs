@@ -29,6 +29,9 @@ pub(crate) type ContentHash = [u8; 32];
 /// The scheme of an artist's MusicBrainz ID.
 pub const ARTIST: &str = "musicbrainz:artist";
 
+/// The source that says what an artist is and links to.
+const LINKS_FROM: &str = "musicbrainz";
+
 /// What a picture is of: an album, by its release, or an artist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArtworkOf {
@@ -433,7 +436,7 @@ pub(crate) fn record(
         .optional()?;
     let (is_chosen, shown) = display.unwrap_or_default();
     let links = match &of.known_by {
-        KnownBy::Artist(Some(id)) => links(connection, id)?,
+        KnownBy::Artist(Some(id)) => links(connection, LINKS_FROM, id)?,
         KnownBy::Album { .. } | KnownBy::Artist(None) => None,
     };
     Ok(ArtworkRecord {
@@ -671,23 +674,26 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
         let (width, height) = offer.size.unzip();
         let (line, url) = offer.credit.clone().unzip();
         offered.execute(named_params! {
-            ":role": role, ":subject": subject, ":entity": row.id, ":source": by.source, ":kind": kind,
+            ":role": role, ":subject": subject, ":entity": row.id, ":source": by.source,
+            ":kind": kind,
             ":key": by.value, ":reference": offer.reference, ":order": order,
             ":address": offer.address, ":width": width, ":height": height, ":line": line,
             ":url": url, ":unsure": by.kind.is_edition_unsure(),
             ":cassette": answer.cassette_only, ":now": now, ":rev": rev,
         })?;
     }
-    // What another key found already is not downloaded again.
+    // What another key found already is not downloaded again. The picture that an artist
+    // has by a pick may be none to show without it.
     connection.execute(
         "UPDATE artwork_offer AS o SET (status, image_id) = (s.status, s.image_id)
          FROM artwork_offer s
          WHERE (o.subject_kind, o.subject_key, o.source, o.key_kind, o.lookup_key)
              = (?1, ?2, ?3, ?4, ?5)
            AND o.status = 'pending' AND s.status <> 'pending'
+           AND (s.key_kind <> ?6 OR s.subject_kind = 'album_cover')
            AND (s.subject_kind, s.subject_key, s.source, s.reference, s.address)
              = (o.subject_kind, o.subject_key, o.source, o.reference, o.address)",
-        (role, &subject, &by.source, kind, &by.value),
+        (role, &subject, &by.source, kind, &by.value, PICKED),
     )?;
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
     let mut images = BTreeSet::new();
@@ -708,14 +714,19 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
     Ok(())
 }
 
-/// What MusicBrainz said of the artist with this ID.
-fn links(connection: &Connection, artist: &Identifier) -> Result<Option<StoredLinks>, Error> {
+/// What this source said that the artist with this ID is and links to.
+fn links(
+    connection: &Connection,
+    source: &str,
+    artist: &Identifier,
+) -> Result<Option<StoredLinks>, Error> {
     let links = connection
         .prepare_cached(
-            "SELECT CAST(zstd_decompress(document_zstd) AS TEXT) AS body, fetched_at_ms FROM credit_document
-             WHERE source = 'musicbrainz' AND scheme = ?1 AND value = ?2 AND outcome = 'found'",
+            "SELECT CAST(zstd_decompress(document_zstd) AS TEXT) AS body, fetched_at_ms
+             FROM credit_document
+             WHERE source = ?1 AND scheme = ?2 AND value = ?3 AND outcome = 'found'",
         )?
-        .query_row((&artist.scheme, &artist.value), |row| {
+        .query_row((source, &artist.scheme, &artist.value), |row| {
             Ok(StoredLinks {
                 body: row.get("body")?,
                 asked_at_ms: row.get("fetched_at_ms")?,

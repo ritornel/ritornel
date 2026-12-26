@@ -228,6 +228,9 @@ enum Command {
     /// Review and correct album matches.
     #[command(subcommand)]
     Curation(CurationCommand),
+    /// Choose the portrait and the header of an artist.
+    #[command(subcommand)]
+    Artist(ArtistCommand),
     /// Show who made an album, and choose its cover.
     #[command(subcommand)]
     Album(AlbumCommand),
@@ -1014,6 +1017,61 @@ pub(crate) struct CoverUndoArgs {
     pub(crate) server: ServerArgs,
 }
 
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum ArtistCommand {
+    /// Show and choose the portrait of an artist.
+    #[command(subcommand)]
+    Portrait(ArtistPictureCommand),
+    /// Show and choose the wide picture across an artist's page.
+    #[command(subcommand)]
+    Header(ArtistPictureCommand),
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum ArtistPictureCommand {
+    /// List the pictures that were found, and which one shows.
+    Offers(ArtistPictureArgs),
+    /// Ask every service for pictures of an artist now.
+    ///
+    /// They are asked by the artist's IDs, and never by name.
+    Look(ArtistPictureArgs),
+    /// Choose the picture that an artist shows.
+    Choose(ArtistPictureChooseArgs),
+    /// Take a choice back.
+    Undo(ArtistPictureUndoArgs),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct ArtistPictureArgs {
+    /// The artist, by their ID.
+    #[arg(value_name = "artist")]
+    pub(crate) artist: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct ArtistPictureChooseArgs {
+    /// The artist, by their ID.
+    #[arg(value_name = "artist")]
+    pub(crate) artist: String,
+    /// The ID that `offers` lists a picture by, `none`, or `automatic` for what shows
+    /// without a choice.
+    #[arg(value_name = "picture")]
+    pub(crate) picture: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct ArtistPictureUndoArgs {
+    /// The choice, by the ID that `choose` gave.
+    #[arg(value_name = "choice")]
+    pub(crate) decision: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct AlbumCreditsArgs {
     /// The release, by its ID, as `identification list` shows it, or its
@@ -1423,6 +1481,7 @@ fn try_run(
         Command::Jobs(args) => jobs::jobs(&args, env, out),
         Command::Curation(command) => curation(command, env, out),
         Command::Album(command) => crate::album::album(&command, env, out),
+        Command::Artist(command) => crate::pictures::artist(&command, env, out),
         Command::Identification(command) => {
             crate::identification::identification(&command, env, out)
         }
@@ -1476,6 +1535,49 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    #[test]
+    fn artist_picture_is_named_after_its_kind() {
+        type Kind = fn(ArtistPictureCommand) -> ArtistCommand;
+        let kinds: [(&str, Kind); 2] = [
+            ("portrait", ArtistCommand::Portrait),
+            ("header", ArtistCommand::Header),
+        ];
+        for (kind, command) in kinds {
+            let of = || ArtistPictureArgs {
+                artist: "a1".to_owned(),
+                ..Default::default()
+            };
+            let choose = ArtistPictureChooseArgs {
+                artist: "a1".to_owned(),
+                picture: "none".to_owned(),
+                server: ServerArgs {
+                    data_dir: None,
+                    json: true,
+                },
+            };
+            let undo = ArtistPictureUndoArgs {
+                decision: "d1".to_owned(),
+                ..Default::default()
+            };
+            for (line, act) in [
+                (&["offers", "a1"][..], ArtistPictureCommand::Offers(of())),
+                (&["look", "a1"], ArtistPictureCommand::Look(of())),
+                (
+                    &["choose", "a1", "none", "--json"],
+                    ArtistPictureCommand::Choose(choose),
+                ),
+                (&["undo", "d1"], ArtistPictureCommand::Undo(undo)),
+            ] {
+                let line = [&["artist", kind], line].concat();
+                let parsed = parse(args(&line)).unwrap().command;
+                assert_eq!(parsed, Command::Artist(command(act)), "{line:?}");
+            }
+            for short in [&["artist", kind][..], &["artist", kind, "choose", "a1"]] {
+                assert!(parse(args(short)).is_err(), "{short:?}");
+            }
+        }
     }
 
     #[test]

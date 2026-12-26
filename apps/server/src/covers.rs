@@ -90,6 +90,30 @@ impl ArtistKeys {
 }
 
 impl ArtworkRun {
+    /// The one that a server has with these changes to the policies: of covers, of
+    /// portraits and of headers.
+    pub(crate) fn new(
+        policy: toml::Table,
+        portrait_policy: toml::Table,
+        header_policy: toml::Table,
+    ) -> Self {
+        Self {
+            policy,
+            portrait_policy,
+            header_policy,
+            #[cfg(any(test, feature = "test-hooks"))]
+            coverartarchive_url: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            itunes_url: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            fanarttv_url: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            theaudiodb_url: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            wikimedia_url: None,
+        }
+    }
+
     /// The policies in force.
     pub(crate) fn policies(&self) -> Result<ArtworkPolicies, ConfigError> {
         let effective = |role, name, overrides| {

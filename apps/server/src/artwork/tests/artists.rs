@@ -245,6 +245,40 @@ impl Rig {
         ))
     }
 
+    /// Has MusicBrainz have said what the artist links to a month ago and a day.
+    async fn outdates_links(&mut self) {
+        self.stop().await;
+        let library = self.scratch.path().join("data/library.db");
+        let db = rusqlite::Connection::open(library).unwrap();
+        let sql = "UPDATE credit_document SET fetched_at_ms = fetched_at_ms - 31 * 86400000
+                   WHERE scheme = 'musicbrainz:artist'";
+        assert_eq!(db.execute(sql, []).unwrap(), 1);
+        drop(db);
+        self.reopen(ON, "").await;
+    }
+
+    /// Picks the picture of this source, which is not downloaded yet.
+    fn picks_pending(&self, kind: &str, source: &str) -> Value {
+        let offers = self.artist_offers(kind);
+        let mut tiles = offers["tiles"].as_array().unwrap().iter();
+        let tile = tiles.find(|tile| tile["sources"][0]["key"] == source);
+        let tile = tile.unwrap();
+        assert!(tile["imageId"].is_null(), "{tile}");
+        self.chooses_for(kind, json!({"type": "tile", "tileId": tile["tileId"]}))
+    }
+
+    /// Whether clients were told since this was last asked that the counts of the
+    /// lookups changed.
+    fn told_of_counts(&self) -> bool {
+        self.session.drain().into_iter().any(|frame| {
+            let Frame::Notification(event) = frame else {
+                return false;
+            };
+            let event = event.params.map(serde_json::from_value);
+            matches!(event, Some(Ok(Event::Lookups)))
+        })
+    }
+
     /// Puts this picture of the artist in a picture folder, and imports that.
     fn imports(&self, portrait: &[u8]) {
         let folder = self.scratch.path().join("pictures");
@@ -255,10 +289,16 @@ impl Rig {
         let manifest =
             json!({"format": 1, "files": [], "chosen": {"portrait": {"file": "own.png"}}});
         std::fs::write(of.join("manifest.json"), manifest.to_string()).unwrap();
+        self.imports_folder();
+    }
+
+    /// Imports the picture folder as it is.
+    fn imports_folder(&self) -> Value {
+        let folder = self.scratch.path().join("pictures");
         let command = CommandId::from(self.core.new_id().unwrap());
         let path = folder.canonicalize().unwrap();
         let params = json!({"commandId": command, "name": "pictures", "path": path});
-        self.call("images.import", params);
+        self.call("images.import", params)
     }
 }
 
@@ -310,6 +350,31 @@ mod crops {
         rig.stop().await;
     }
 
+    /// A camera writes the picture as its sensor lies, and says how to turn it.
+    #[tokio::test]
+    async fn picture_is_turned_before_it_is_cut() {
+        use image::ImageEncoder;
+
+        // Its only entry says that the top row is on the right.
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut turned = Vec::new();
+        let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut turned, 95);
+        jpeg.set_exif_metadata(exif).unwrap();
+        let upright = image::load_from_memory(&face()).unwrap();
+        upright.rotate270().write_with_encoder(jpeg).unwrap();
+        let fakes = Fakes::start();
+        fakes.is_a(json!(null), None, None);
+        fakes.has_fanart(&[turned.clone()], &[turned]);
+        let mut rig = started(fakes).await;
+        // Not one found on its side, nor the middle.
+        assert!(!is_near(rig.middle().await, PLAIN));
+        assert_eq!(rig.sizes("artist_header"), ["1500 x 500"]);
+        let sizes = rig.rows("SELECT width || ' x ' || height FROM artwork_offer");
+        assert_eq!(sizes, ["1500 x 900"; 2]);
+        rig.stop().await;
+    }
+
     /// A logo is a portrait only of who is known to be a person or a group.
     #[tokio::test]
     async fn picture_without_a_face_needs_a_known_subject() {
@@ -356,17 +421,14 @@ mod crops {
     #[test]
     fn crop_says_which_rule_cut_it() {
         let cropper = crop::Cropper::default();
-        let cut = crop::Cut {
-            role: ArtworkRole::Header,
-            needs_face: false,
-        };
         let mut jpeg = std::io::Cursor::new(Vec::new());
         let picture = RgbImage::from_pixel(900, 600, Rgb(RED));
         picture
             .write_to(&mut jpeg, image::ImageFormat::Jpeg)
             .unwrap();
         for file in [square(900, RED), jpeg.into_inner()] {
-            let cut = cropper.cut(file.clone(), cut).unwrap().unwrap();
+            let cut = cropper.cut(file.clone(), ArtworkRole::Header);
+            let cut = cut.unwrap().unwrap().picture;
             let version = format!("ritornel-crop {}", ritornel_crop::CROP_RULE_VERSION);
             let has = |bytes: &[u8]| {
                 let mut parts = bytes.windows(version.len());
@@ -480,6 +542,127 @@ mod asking {
         rig.stop().await;
     }
 
+    /// What they have stands for nobody, or is none at all.
+    #[tokio::test]
+    async fn artist_with_no_id_of_their_own_is_not_counted() {
+        for id in ["89ad4ac3-39f7-470e-963a-56509c546377", "no-id"] {
+            let mut rig = by_artist(Fakes::start(), Some(ARTIST));
+            // No scan takes the second from a file.
+            let library = rig.scratch.path().join("data/library.db");
+            let db = rusqlite::Connection::open(library).unwrap();
+            let sql = "UPDATE artist_key SET key_value = ?1 WHERE key_kind = 'mbid'";
+            assert_eq!(db.execute(sql, [id]).unwrap(), 1);
+            drop(db);
+            rig.start();
+            rig.settled().await;
+            let counted = |rig: &Rig| {
+                let kinds = rig.status()["kinds"].as_array().unwrap()[1..].to_vec();
+                kinds.into_iter().map(|kind| kind["subjects"].clone())
+            };
+            assert!(counted(&rig).all(|subjects| subjects == 0), "{id}");
+            assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
+            rig.reopen(OFF, "").await;
+            assert!(counted(&rig).all(|subjects| subjects == 0), "{id}");
+        }
+    }
+
+    /// Somebody may have added a link since.
+    #[tokio::test]
+    async fn outdated_links_are_asked_for_again() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        let mut rig = started(fakes).await;
+        assert_eq!(rig.fakes.asked_about_artists()[0], 1);
+        rig.outdates_links().await;
+        rig.fakes.is_a(json!("Person"), Some("Q42"), None);
+        rig.fakes.has_commons((1300, 900), &square(300, GREEN));
+        // On a thread of its own, as one that waits for itself never ends.
+        let (core, services) = (Arc::clone(&rig.core), rig.core.services.artwork.clone());
+        let (done, planned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let plan = plan(&core, &services.unwrap()).unwrap();
+            done.send(plan.now.len())
+        });
+        let planned = planned.recv_timeout(Duration::from_secs(60));
+        // The portrait and the header.
+        assert_eq!(planned.expect("never planned"), 2);
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.fakes.asked_about_artists()[0], 2);
+        assert!(is_near(rig.middle().await, GREEN));
+        rig.stop().await;
+    }
+
+    /// What the others have is known, and may be another once it is.
+    #[tokio::test]
+    async fn look_goes_on_while_outdated_links_are_asked_for() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(400, RED)], &[square(900, RED)]);
+        let mut rig = started(fakes).await;
+        rig.outdates_links().await;
+        let held = rig.fakes.musicbrainz.hold(ARTIST);
+        let kind = "artist_portrait";
+        let target = rig.artist_offers(kind)["target"].clone();
+        let command = CommandId::from(rig.core.new_id().unwrap());
+        let look = json!({"commandId": command, "target": target});
+        assert_eq!(rig.call("artwork.look", look)["looking"], true);
+        rig.start();
+        until("asked", || rig.fakes.asked_about_artists()[0] == 2).await;
+        let offers = rig.artist_offers(kind);
+        rig.fakes.is_a(json!("Person"), Some("Q42"), None);
+        drop(held);
+        let found = states(&offers);
+        assert!(!found.is_empty() && found.iter().all(|(_, state)| *state == "asking"));
+        until("looked", || {
+            let offers = rig.artist_offers(kind);
+            states(&offers).iter().all(|(_, state)| *state != "asking")
+        })
+        .await;
+        let offers = rig.artist_offers(kind);
+        assert_eq!(states(&offers)[0], ("fanarttv", "there"));
+        rig.stop().await;
+    }
+
+    /// The folder has no portrait of them any more, so one is wanted from then on.
+    #[tokio::test]
+    async fn portrait_that_leaves_its_folder_is_looked_for() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(300, RED)], &[]);
+        let mut rig = by_artist(fakes, Some(ARTIST));
+        rig.imports(&square(200, BLUE));
+        rig.start();
+        rig.settled().await;
+        assert!(is_near(rig.middle().await, BLUE));
+        std::fs::remove_dir_all(rig.scratch.path().join("pictures").join(ARTIST)).unwrap();
+        let wakes = rig.core.artwork().wakes.subscribe();
+        assert_eq!(rig.imports_folder()["dropped"], 1);
+        assert!(wakes.has_changed().unwrap());
+        until("fetched", || rig.artist().portrait_source.is_some()).await;
+        assert!(is_near(rig.middle().await, RED));
+        rig.stop().await;
+    }
+
+    /// Nothing else looks at the library then.
+    #[tokio::test]
+    async fn portrait_that_leaves_its_folder_is_told_of_with_lookups_off() {
+        let mut rig = Rig::over(Fakes::start(), OFF, "", |music| {
+            write_by(music, "Low Tide", "Wren Calloway", Some(ARTIST));
+        });
+        rig.imports(&square(200, BLUE));
+        rig.start();
+        assert_eq!(rig.status()["kinds"][1]["subjects"], 0);
+        std::fs::remove_dir_all(rig.scratch.path().join("pictures").join(ARTIST)).unwrap();
+        // Whatever was to be told before.
+        rig.pass_time(Duration::from_secs(60)).await;
+        rig.told_of_counts();
+        assert_eq!(rig.imports_folder()["dropped"], 1);
+        until("told", || rig.told_of_counts()).await;
+        assert_eq!(rig.status()["kinds"][1]["subjects"], 1);
+        rig.stop().await;
+    }
+
     /// Fanart.tv tells of portraits and headers in one answer.
     #[tokio::test]
     async fn each_service_is_asked_once_and_by_ids_alone() {
@@ -551,6 +734,27 @@ mod asking {
         assert!(!is_near(rig.middle().await, RED));
         let asked = rig.fakes.asked_about_artists();
         assert_eq!((asked[0], asked[3]), (0, 0));
+        rig.stop().await;
+    }
+
+    /// It is asked nothing more, and the others go on.
+    #[tokio::test]
+    async fn service_that_refuses_its_key_is_passed_over() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), Some("Q42"), None);
+        // How TheAudioDB answers a wrong key.
+        fakes
+            .theaudiodb
+            .reply("artist".to_owned(), 404, &JSON, "{}");
+        fakes.has_commons((1300, 900), &square(300, GREEN));
+        let mut rig = started(fakes).await;
+        assert!(is_near(rig.middle().await, GREEN));
+        let services = rig.call("lookups.status", json!({}))["services"].clone();
+        let mut services = services.as_array().unwrap().iter();
+        let audiodb = services.find(|of| of["key"] == "theaudiodb").unwrap();
+        assert_eq!(audiodb["token"], "refused");
+        rig.looked_at("artist_header").await;
+        assert_eq!(rig.fakes.theaudiodb.seen().len(), 1);
         rig.stop().await;
     }
 
@@ -711,6 +915,103 @@ mod choices {
         rig.start();
         until("shown again", || rig.artist().artist.portrait).await;
         assert!(is_near(rig.middle().await, GREEN));
+        rig.stop().await;
+    }
+
+    /// It is none without the pick, neither at once nor when the service is asked anew.
+    #[tokio::test]
+    async fn picked_portrait_without_a_face_shows_by_the_pick_alone() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!(null), None, None);
+        fakes.has_fanart(&[square(400, RED)], &[]);
+        let file = "thumb/0.png".to_owned();
+        fakes.fanarttv.reply(file.clone(), 503, &[], "");
+        let mut rig = started(fakes).await;
+        let kind = "artist_portrait";
+        let decision = rig.picks_pending(kind, "fanarttv");
+        rig.fakes.fanarttv.reply(file, 200, &[], square(400, RED));
+        until("shown", || rig.artist().artist.portrait).await;
+        let offers = "SELECT status FROM artwork_offer WHERE key_kind = 'artist'";
+        assert_eq!(rig.rows(offers), ["dropped"]);
+        rig.stop().await;
+        let library = rig.scratch.path().join("data/library.db");
+        let db = rusqlite::Connection::open(library).unwrap();
+        let sql = "DELETE FROM artwork_lookup WHERE key_kind = 'artist'";
+        db.execute(sql, []).unwrap();
+        drop(db);
+        rig.reopen(ON, "").await;
+        rig.start();
+        rig.looked_at(kind).await;
+        assert_eq!(rig.rows(offers), ["dropped"]);
+        assert!(is_near(rig.middle().await, RED));
+        rig.undoes_choice(&decision);
+        assert!(!rig.artist().artist.portrait);
+        rig.settled().await;
+        assert!(!rig.artist().artist.portrait);
+        rig.stop().await;
+    }
+
+    /// The larger of the two shows once the pick is undone, though it was downloaded for
+    /// the pick.
+    #[tokio::test]
+    async fn picked_portrait_keeps_its_place_by_size() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(400, RED)], &[]);
+        fakes.has_audiodb(&square(700, GREEN));
+        let file = "images/thumb.png".to_owned();
+        fakes.theaudiodb.reply(file, 503, &[], "");
+        let mut rig = started(fakes).await;
+        let decision = rig.picks_pending("artist_portrait", "theaudiodb");
+        rig.fakes.has_audiodb(&square(700, GREEN));
+        until("picked", || {
+            let source = rig.artist().portrait_source;
+            source.is_some_and(|source| source.source == "theaudiodb")
+        })
+        .await;
+        let size = "SELECT width || ' x ' || height FROM artwork_offer
+                    WHERE source = 'theaudiodb' AND key_kind = 'artist'";
+        assert_eq!(rig.rows(size), ["700 x 700"]);
+        rig.undoes_choice(&decision);
+        rig.settled().await;
+        assert!(is_near(rig.middle().await, GREEN));
+        rig.stop().await;
+    }
+
+    /// Neither the task nor a listener who looks has it downloaded.
+    #[tokio::test]
+    async fn pick_waits_in_a_build_that_cuts_no_artists() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, Some(72));
+        let uri = format!("{}wren.png", fakes.discogs.base_url());
+        let artist = json!({"id": 72, "images": [
+            {"type": "primary", "uri": uri, "width": 300, "height": 300}]});
+        fakes.discogs.artist(72, 200, &artist.to_string());
+        fakes.discogs.file("wren.png", 503, &[]);
+        let mut rig = started(fakes).await;
+        let kind = "artist_portrait";
+        rig.stop().await;
+        rig.picks_pending(kind, "discogs");
+        rig.fakes.discogs.file("wren.png", 200, &square(300, BLUE));
+        let asked = rig.fakes.discogs.seen().len();
+        let mut services = rig.fakes.services(ON, "");
+        services.artwork.as_mut().unwrap().cuts_artists = false;
+        (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
+        let services = rig.core.services.artwork.clone().unwrap();
+        assert!(plan(&rig.core, &services).unwrap().picks.is_empty());
+        let offers = rig.artist_offers(kind);
+        assert_eq!(offers["pickState"], "off");
+        let command = CommandId::from(rig.core.new_id().unwrap());
+        let look = json!({"commandId": command, "target": offers["target"]});
+        assert_eq!(rig.call("artwork.look", look)["looking"], false);
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.fakes.discogs.seen().len(), asked);
+        // Another build downloads it.
+        rig.reopen(ON, "").await;
+        rig.start();
+        until("shown", || rig.artist().artist.portrait).await;
+        assert!(is_near(rig.middle().await, BLUE));
         rig.stop().await;
     }
 

@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -125,7 +125,13 @@ pub struct PeerConfig {
     /// `ErrorCode::Unsupported`. When `false`, returns the descriptor anyway so
     /// client-side floor checks can be tested directly.
     pub enforce_hello_floor: bool,
+    /// The sizes that pictures are served at, as the descriptor says. A picture of any
+    /// other is not found.
+    pub image_sizes: Vec<u32>,
 }
+
+/// The sizes that hubs served before contract 23 added a larger one.
+const OLDER_IMAGE_SIZES: [u32; 9] = [64, 96, 128, 192, 256, 384, 512, 768, 1024];
 
 impl PeerConfig {
     fn minimal_hub(seed: u8, name: &str, contract_range: ContractRange) -> Self {
@@ -137,6 +143,7 @@ impl PeerConfig {
             capabilities: vec![capability::LINK.to_owned(), capability::PLAYERS.to_owned()],
             extra_wire_fields: false,
             enforce_hello_floor: true,
+            image_sizes: OLDER_IMAGE_SIZES.to_vec(),
         }
     }
 
@@ -156,6 +163,7 @@ impl PeerConfig {
     pub fn newer_compatible_hub(seed: u8) -> Self {
         Self {
             extra_wire_fields: true,
+            image_sizes: IMAGE_SIZES.to_vec(),
             ..Self::minimal_hub(seed, "Synthetic Newer Hub", newer_compatible_range())
         }
     }
@@ -193,6 +201,8 @@ struct MutableState {
     revision: u64,
     capabilities: Vec<String>,
     stats: PeerStats,
+    /// The size of each picture that was asked for, in order.
+    asked_sizes: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -267,6 +277,7 @@ impl SyntheticPeer {
                     invite_available: true,
                     ..PeerStats::default()
                 },
+                asked_sizes: Vec::new(),
             }),
             events,
         });
@@ -280,6 +291,10 @@ impl SyntheticPeer {
             .route(route::DESCRIPTOR, get(handle_descriptor))
             .route(route::LINK, post(handle_link))
             .route(route::WS, get(handle_ws))
+            .route(
+                &format!("{}/{{image}}/{{size}}", route::IMAGES),
+                get(handle_image),
+            )
             .with_state(Arc::clone(&core));
 
         let mut tasks = JoinSet::new();
@@ -377,6 +392,11 @@ impl SyntheticPeer {
         self.core.state.lock().await.stats
     }
 
+    /// The size of each picture that this peer was asked for, in order.
+    pub async fn asked_sizes(&self) -> Vec<u32> {
+        self.core.state.lock().await.asked_sizes.clone()
+    }
+
     /// Replaces this peer's advertised capability flags, advances its server
     /// revision, and broadcasts `Event::Servers` to subscribed clients.
     pub async fn set_capabilities(&self, capabilities: Vec<String>) {
@@ -422,7 +442,7 @@ impl PeerCore {
                 max_page_rows: 500,
             },
             lists: ListSupport::for_version(range.version),
-            image_sizes: IMAGE_SIZES.to_vec(),
+            image_sizes: self.config.image_sizes.clone(),
             public_key: Some(hex::encode(&self.signer.public_key())),
             proof: nonce.map(|bytes| {
                 hex::encode(&self.signer.sign(&descriptor_proof(
@@ -670,6 +690,30 @@ async fn handle_link(
         obj.insert("futureGrantField".to_owned(), json!("ok"));
     }
     json_response(&value)
+}
+
+/// What stands for the JPEG of any picture at this size.
+pub fn jpeg_of(size: u32) -> Vec<u8> {
+    let [a, b, c, d] = size.to_be_bytes();
+    vec![0xFF, 0xD8, a, b, c, d, 0xFF, 0xD9]
+}
+
+async fn handle_image(
+    State(core): State<Arc<PeerCore>>,
+    Path((_, size)): Path<(String, u32)>,
+    headers: HeaderMap,
+) -> Response {
+    let token = headers.get(header::AUTHORIZATION);
+    if token
+        .is_none_or(|token| token.as_bytes() != format!("Bearer {}", core.link_token).as_bytes())
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    core.state.lock().await.asked_sizes.push(size);
+    if !core.config.image_sizes.contains(&size) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    ([(header::CONTENT_TYPE, "image/jpeg")], jpeg_of(size)).into_response()
 }
 
 async fn handle_ws(

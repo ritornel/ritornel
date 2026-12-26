@@ -244,7 +244,7 @@ fn restored_choice_shows_nothing_until_it_has_its_picture() {
     );
     let missing = rig.library.missing_picks().unwrap().remove(0);
     let picture = FetchedPicture::decode(png(80, RED)).unwrap();
-    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture);
+    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture, false);
     assert_eq!(on_the_wall(&rig), stored.unwrap());
     // Its offer has it too.
     let status = "SELECT status FROM artwork_offer WHERE key_kind = 'names'";
@@ -282,7 +282,7 @@ fn picture_of_an_earlier_pick_is_not_shown() {
     let missing = rig.library.missing_picks().unwrap().remove(0);
     choose(&rig, of, NewChoice::Nothing).unwrap();
     let picture = FetchedPicture::decode(png(90, [20, 200, 30])).unwrap();
-    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture);
+    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture, false);
     assert_eq!(stored.unwrap(), None);
     assert_eq!(on_the_wall(&rig), None);
 }

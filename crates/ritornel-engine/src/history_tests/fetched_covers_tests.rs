@@ -247,3 +247,68 @@ fn every_read_for_display_takes_an_override() {
     );
     assert_eq!(suppressed, answers(&library, listener));
 }
+
+/// The answers that have a portrait of an artist.
+const WITH_PORTRAITS: [&str; 2] = ["artists", "heard artists"];
+
+fn has_portrait(answer: &str) -> bool {
+    answer.contains("portrait: true") || answer.contains("portrait: Some(true)")
+}
+
+fn portraits(library: &Library, listener: Id) -> Vec<(&'static str, String)> {
+    let mut answers = answers(library, listener);
+    answers.retain(|(name, _)| WITH_PORTRAITS.contains(name));
+    answers
+}
+
+/// The same of an artist: a portrait of the picture folder, one that was downloaded,
+/// and what a listener chose, which may be none and then gives way to no cover.
+#[test]
+fn every_read_for_display_takes_a_fetched_portrait() {
+    let (library, listener) = played();
+    let covers = portraits(&library, listener);
+    let picture = "(SELECT max(id) FROM image)";
+    let fetched = |change: &str| {
+        let row = format!(
+            "DELETE FROM artwork_display;
+             INSERT INTO artwork_display
+               (subject_kind, subject_key, entity_id, image_id, source, reference,
+                edition_unsure, shown_at_ms, rev)
+             SELECT 'artist_portrait', lower(hex(public_uuid)), id, {picture}, 'invented', 'a',
+                    0, 1, 1
+             FROM artist;
+             {change}"
+        );
+        tamper(&library.store, &row);
+    };
+    fetched("");
+    let downloaded = portraits(&library, listener);
+    for ((name, cover), (_, portrait)) in covers.iter().zip(&downloaded) {
+        assert_ne!(cover, portrait, "{name}");
+        assert!(has_portrait(portrait), "{name}");
+    }
+    // The folder's goes before one that was downloaded, and not before a pick.
+    tamper(
+        &library.store,
+        "INSERT INTO source (public_uuid, kind, name, server_id, created_at_ms, rev, role)
+         SELECT randomblob(16), 'images', 'pictures', max(id), 1, 1, 'images' FROM server;
+         INSERT INTO artist_image (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+         SELECT id, 'portrait', (SELECT min(id) FROM image),
+                (SELECT id FROM source WHERE role = 'images'), 'a.png', 'name', 1
+         FROM artist",
+    );
+    let of_folder = portraits(&library, listener);
+    assert_ne!(of_folder, downloaded);
+    fetched("UPDATE artwork_display SET override_own = 1");
+    assert_eq!(portraits(&library, listener), downloaded);
+    fetched(
+        "UPDATE artwork_display
+         SET override_own = 1, image_id = NULL, source = NULL, reference = NULL",
+    );
+    for (name, none) in portraits(&library, listener) {
+        assert!(!has_portrait(&none), "{name}");
+        assert!(none.contains("image_id: None"), "{name}");
+    }
+    tamper(&library.store, "DELETE FROM artwork_display");
+    assert_eq!(portraits(&library, listener), of_folder);
+}

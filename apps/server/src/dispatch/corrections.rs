@@ -59,9 +59,9 @@ pub(crate) fn catalogue(
     }
 }
 
-/// The two services that ask through this client: the catalogue for what a
-/// listener looks up, and what identifies albums and says what artists link to. This is the one place that
-/// makes them, so that its pace and its rests hold for all that is asked.
+/// The two services that ask through this client: the catalogue for what a listener
+/// looks up, and what identifies albums and says what artists link to. This is the one
+/// place that makes them, so that its pace and its rests hold for all that is asked.
 #[cfg(feature = "musicbrainz")]
 pub(crate) fn services_over(
     musicbrainz: MusicBrainz,

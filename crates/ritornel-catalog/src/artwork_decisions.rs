@@ -18,7 +18,7 @@ use crate::artwork_store::{
     ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OfferId, PICKED, StoredAnswer,
     SubjectRow, artist_mbid, offer_row, prune, record, show, state_now,
 };
-use crate::covers::{HAS_A_FILE, NewImage, image_id, image_row};
+use crate::covers::{FetchedPicture, HAS_A_FILE, NewImage, image_id, image_row};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, withdraw};
 use crate::identification::public_id;
 use crate::library_store::Write;
@@ -483,31 +483,31 @@ fn overridden(connection: &Connection, only_empty: bool) -> Result<BTreeSet<Subj
     Ok(all)
 }
 
-/// Keeps a picture that the cache has for a pick, and for the offers of it that wait.
-fn keep(
+/// Has the offers of a picked picture that wait for it have the `image`, with the size
+/// of what it was cut from if it was, or drops them where there is none to have.
+fn fill_offers(
     write: &Write<'_>,
     subject: SubjectRow,
-    (choice, picked): (Id, &PickedPicture),
-    picture: &NewImage,
-) -> Result<i64, Error> {
-    let image = image_row(write, picture)?;
+    picked: &PickedPicture,
+    image: Option<i64>,
+    cut_from: Option<(u32, u32)>,
+) -> Result<(), Error> {
+    let (width, height) = cut_from.unzip();
     write.connection().execute(
         "UPDATE artwork_offer
-         SET status = 'stored', image_id = ?4, updated_at_ms = ?5, rev = ?6
-         WHERE subject_kind = ?7 AND entity_id = ?1 AND source = ?2
-           AND reference = ?3 AND status = 'pending'",
-        (
-            subject.id,
-            &picked.source,
-            &picked.asset,
-            image,
-            write.now_ms(),
-            write.rev(),
-            subject.role.name(),
-        ),
+         SET status = :status, image_id = :image, updated_at_ms = :now, rev = :rev,
+             width = coalesce(:width, width), height = coalesce(:height, height)
+         WHERE subject_kind = :role AND entity_id = :entity AND source = :source
+           AND reference = :reference AND status = 'pending'",
+        named_params! {
+            ":status": if image.is_some() { "stored" } else { "dropped" },
+            ":image": image, ":now": write.now_ms(), ":rev": write.rev(),
+            ":width": width, ":height": height,
+            ":role": subject.role.name(), ":entity": subject.id,
+            ":source": picked.source, ":reference": picked.asset,
+        },
     )?;
-    hold(write, subject, (choice, picked), image)?;
-    Ok(image)
+    Ok(())
 }
 
 /// A picture that the library has a row of.
@@ -793,8 +793,9 @@ impl Catalog {
     /// withdrew are written again, as the ledger takes nothing back. It is refused as
     /// stale once another choice was made for any file of these, or for the artist.
     /// `automatic` has the picture to show for each of its
-    /// [subjects](Self::subjects_of_choice) that has none of its own and no choice left, with the `seen` that it goes by. One
-    /// that is another by now is left for whoever looks for pictures.
+    /// [subjects](Self::subjects_of_choice) that has none of its own and no choice left,
+    /// with the `seen` that it goes by. One that is another by now is left for whoever
+    /// looks for pictures.
     pub fn undo_artwork_choice(
         &self,
         request: WriteRequest,
@@ -869,7 +870,13 @@ impl Catalog {
                     && !held.contains_key(&id)
                     && let Some(subject) = subject_then(connection, &record.about)?
                 {
-                    keep(write, subject, (id, picked), picture)?;
+                    let image = image_row(write, picture)?;
+                    // Neither its face nor its first size is known of an artist's, so
+                    // their offers wait until it is downloaded again.
+                    if subject.role == ArtworkRole::Cover {
+                        fill_offers(write, subject, picked, Some(image), None)?;
+                    }
+                    hold(write, subject, (id, picked), image)?;
                 }
             }
             project_choices(write)?;
@@ -901,13 +908,15 @@ impl Catalog {
 
     /// Has a picked picture show once the cache holds its picture, and gives the ID of
     /// that. `None` when the pick is not in force any more, or has a picture by now. An
-    /// offer of the same picture has it too.
+    /// offer of the same picture has it too, or is dropped where it `is_only_picked`.
     pub(crate) fn store_picked_picture(
         &self,
         of: &MissingPick,
-        picture: &NewImage,
+        picture: &FetchedPicture,
+        is_only_picked: bool,
     ) -> Result<Option<Id>, Error> {
-        let (of, picture) = (of.clone(), picture.clone());
+        let (of, cut_from) = (of.clone(), picture.cut_from());
+        let picture = picture.facts().clone();
         let art = self.write_artwork(move |write| {
             let connection = write.connection();
             let subject = match SubjectRow::find(connection, of.of) {
@@ -920,7 +929,10 @@ impl Catalog {
             {
                 return Ok(None);
             }
-            let image = keep(write, subject, (of.decision, &of.picked), &picture)?;
+            let image = image_row(write, &picture)?;
+            let offered = (!is_only_picked).then_some(image);
+            fill_offers(write, subject, &of.picked, offered, cut_from)?;
+            hold(write, subject, (of.decision, &of.picked), image)?;
             project_choices(write)?;
             write.touch(InvalidationSet::ARTWORK);
             Ok(Some(image_id(connection, image)?.to_string()))

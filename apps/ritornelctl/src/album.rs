@@ -22,7 +22,7 @@ pub(crate) fn album(
 ) -> Result<(), Error> {
     match command {
         AlbumCommand::Credits(args) => credits(args, env, out),
-        AlbumCommand::Cover(command) => crate::covers::cover(command, env, out),
+        AlbumCommand::Cover(command) => crate::pictures::cover(command, env, out),
     }
 }
 

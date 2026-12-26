@@ -199,9 +199,11 @@ fn ahead(
     (of, source): (ArtworkOf, &str),
     tried: &HashSet<Tried>,
 ) -> Result<Option<Ahead>, Error> {
+    let of_source = services.by_key(of.role, source).cloned();
     let mut picks = library.missing_picks()?.into_iter();
     let pick = picks.find(|pick| pick.of == of && pick.picked.source == source);
-    if let Some(pick) = pick.filter(|pick| !tried.contains(&Tried::pick(pick))) {
+    let pick = pick.filter(|pick| !tried.contains(&Tried::pick(pick)));
+    if let Some(pick) = pick.filter(|_| of_source.is_some()) {
         return Ok(Some(Ahead::Pick(Box::new(pick))));
     }
     let record = library.artwork_record(of)?;
@@ -216,8 +218,6 @@ fn ahead(
     {
         return Ok(Some(Ahead::Step(Box::new((wanted, Step::Learn(from, id))))));
     }
-    let mut of_source = services.sources_for(of.role).iter();
-    let of_source = of_source.find(|of| of.description().key == source).cloned();
     let policy = services.policies.of(of.role);
     let keys = artwork_keys(&*wanted.input(), policy, of_source.as_slice());
     let step = keys

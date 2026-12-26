@@ -24,7 +24,7 @@ Ritornel was built on macOS first. Linux and Windows came early, while the code 
 | Touchpad scrolling that coasts | AppKit's momentum | On Wayland, GTK 4's coast in patched GPUI; not on X11 | Direct Manipulation's inertia | None |
 | Data directory | `~/Library/Application Support/Ritornel` | `$XDG_DATA_HOME/ritornel` | `%LOCALAPPDATA%\Ritornel` | As Linux |
 
-The headless hub is the server built for Linux with `--no-default-features --features musicbrainz,discogs,itunes,portable-sync,extra-image-formats`: no sound, no media session, no Last.fm, no UPnP/DLNA external renderers, and no system library beyond libc. MusicBrainz is reached over rustls.
+The headless hub is the server built for Linux with `--no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats`: no sound, no media session, no Last.fm, no UPnP/DLNA external renderers, and no system library beyond libc. MusicBrainz is reached over rustls.
 
 A private-network hub built with the `upnp` feature (enabled by default, or opted into on headless Linux via `--features upnp`) discovers external renderers with mDNS and SSDP multicast. The browser and SOAP client use pure-Rust networking code on all platforms. A loopback-only listener leaves multicast discovery off and probes only the devices in its settings.
 

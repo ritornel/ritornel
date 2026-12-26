@@ -140,7 +140,7 @@ impl Rig {
     /// How far the only album's cover is.
     async fn cover_state(&self) -> ArtworkState {
         let artwork = self.lookups().await.artwork.unwrap();
-        assert_eq!((artwork.kinds.len(), artwork.kinds[0].subjects), (1, 1));
+        assert_eq!(artwork.kinds[0].subjects, 1);
         artwork.kinds[0].states[0].state.clone()
     }
 

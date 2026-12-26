@@ -185,12 +185,16 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Cover Art Archive | None (`lookups.coverartarchive` in the file) | None | On (`true`) |
 | iTunes | None (`lookups.itunes` in the file) | None | On (`true`) |
 | iTunes by artist and title | None (`lookups.itunes_names` in the file) | None | On (`true`) |
+| Fanart.tv | None (`lookups.fanarttv` in the file) | None | On (`true`) |
+| TheAudioDB | None (`lookups.theaudiodb` in the file) | None | On (`true`) |
+| Wikimedia Commons | None (`lookups.wikimedia` in the file) | None | On (`true`) |
 | Identification policy | None (`[identification.policy]`) | None | The shipped policy |
 | Cover policy | None (`[artwork.policy]`) | None | The shipped policy |
+| Portrait and header policies | None (`[artwork.portrait_policy]`, `[artwork.header_policy]`) | None | The shipped policies |
 | MusicBrainz server | None (`musicbrainz.url` in the file) | None | `https://musicbrainz.org/ws/2` |
 | MusicBrainz pace | None (`musicbrainz.pace_ms` in the file) | None | `1100` milliseconds |
 
-Only a hub uses the last ten. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). For an album without art of its own it asks the Cover Art Archive by MusicBrainz IDs, and iTunes by barcode and then by the album's artist and title (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)). What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
+Only a hub uses the last fourteen. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). For an album without art of its own it asks the Cover Art Archive by MusicBrainz IDs, and iTunes by barcode and then by the album's artist and title (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)). For portraits and headers of artists it asks MusicBrainz, Fanart.tv, TheAudioDB, Wikidata, Wikimedia Commons and Discogs, by IDs alone (["Portraits and headers"](artwork.md#portraits-and-headers) there). What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 
