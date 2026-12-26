@@ -8,7 +8,4 @@ mod detector;
 mod geometry;
 
 pub use detector::{Detector, Error, PortraitAnalysis};
-pub use geometry::{
-    CROP_RULE_VERSION, CropRect, FACE_THRESHOLD, FRAMING_THRESHOLD, Face, has_face, header_crop,
-    portrait_crop,
-};
+pub use geometry::{CROP_RULE_VERSION, CropRect, Face, has_face, header_crop, portrait_crop};
