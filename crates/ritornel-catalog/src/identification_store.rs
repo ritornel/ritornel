@@ -288,6 +288,23 @@ pub(crate) fn forget(connection: &Connection, release: i64) -> Result<(), Error>
     Ok(())
 }
 
+/// Clears the covers of these releases that only a match not in force any more found.
+fn settle_covers<'a>(
+    write: &Write<'_>,
+    releases: impl IntoIterator<Item = &'a Id>,
+) -> Result<(), Error> {
+    let mut rows = write
+        .connection()
+        .prepare("SELECT id FROM entity WHERE public_uuid = ?1")?;
+    for release in releases {
+        let row = rows.query_row([release.as_bytes()], |row| row.get("id"));
+        if let Some(row) = row.optional()? {
+            settle(write, row)?;
+        }
+    }
+    Ok(())
+}
+
 fn external(of: Identifier) -> ExternalId {
     ExternalId {
         scheme: of.scheme,
@@ -544,20 +561,14 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
-            for release in demoted.iter().chain(&withdrawn) {
-                let row = "SELECT id FROM entity WHERE public_uuid = ?1";
-                let row = connection.query_row(row, [release.as_bytes()], |row| row.get("id"));
-                if let Some(row) = row.optional()? {
-                    settle(write, row)?;
-                }
-            }
-            Ok(())
+            settle_covers(write, demoted.iter().chain(&withdrawn))
         })
     }
 
     /// Stores these decisions, each in place of the one before about its
     /// release. The library had their evidence at `at`. Changes nothing, and
-    /// says so with `false`, when it is no longer as it was then.
+    /// says so with `false`, when it is no longer as it was then. A cover that only
+    /// a match before these found shows no longer.
     pub fn store_decisions(
         &self,
         at: Mark,
@@ -603,7 +614,7 @@ impl Catalog {
                     rev
                 ])?;
             }
-            Ok(())
+            settle_covers(write, decisions.keys())
         })
     }
 
