@@ -1,5 +1,5 @@
 //! `ritornelctl album`: who made an album, as online services say it. See
-//! docs/internals/album-credits.md.
+//! docs/internals/album-credits.md. Its covers are in `covers.rs`.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -22,6 +22,7 @@ pub(crate) fn album(
 ) -> Result<(), Error> {
     match command {
         AlbumCommand::Credits(args) => credits(args, env, out),
+        AlbumCommand::Cover(command) => crate::covers::cover(command, env, out),
     }
 }
 
@@ -37,7 +38,7 @@ fn credits(args: &AlbumCreditsArgs, env: local::Env<'_>, out: &mut dyn Write) ->
     })
 }
 
-fn album_ref(text: &str) -> Result<AlbumRef, Error> {
+pub(crate) fn album_ref(text: &str) -> Result<AlbumRef, Error> {
     let group = text.parse::<ReleaseGroupId>();
     let group = group.map(|id| AlbumRef::ReleaseGroup { id });
     let release = || text.parse::<ReleaseId>().map(|id| AlbumRef::Release { id });

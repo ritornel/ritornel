@@ -3,11 +3,14 @@
 //! sent, and what becomes of it when a backup is put back.
 
 use ritornel_client::contract::methods::{
-    AlbumsGet, AlbumsList, LookupsStatusCall, MediaTokenCall, PlaybackGet, PlaybackPlay,
+    AlbumsGet, AlbumsList, ArtworkChoose, ArtworkLook, ArtworkOffersCall, LookupsStatusCall,
+    MediaTokenCall, PlaybackGet, PlaybackPlay,
 };
 use ritornel_client::contract::{
-    AlbumGetParams, AlbumPage, ArtworkState, CoverSource, ImageId, ListParams, LookupState,
-    LookupsStatus, MEDIA_TOKEN_PARAM, PlaySource, PlaybackGetParams, PlaybackPlayParams, route,
+    AlbumGetParams, AlbumPage, ArtworkChoice, ArtworkChooseParams, ArtworkInForce,
+    ArtworkKeyProgress, ArtworkKeyState, ArtworkLookParams, ArtworkOffers, ArtworkState,
+    CoverSource, ImageId, ListParams, LookupState, LookupsStatus, MEDIA_TOKEN_PARAM, PlaySource,
+    PlaybackGetParams, PlaybackPlayParams, route,
 };
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
 use ritornel_playback::Output;
@@ -89,8 +92,16 @@ impl Fakes {
 }
 
 fn picture() -> Vec<u8> {
+    png([200, 30, 30])
+}
+
+fn other_picture() -> Vec<u8> {
+    png([30, 30, 200])
+}
+
+fn png(colour: [u8; 3]) -> Vec<u8> {
     let mut written = std::io::Cursor::new(Vec::new());
-    image::RgbImage::from_pixel(300, 300, image::Rgb([200, 30, 30]))
+    image::RgbImage::from_pixel(300, 300, image::Rgb(colour))
         .write_to(&mut written, image::ImageFormat::Png)
         .unwrap();
     written.into_inner()
@@ -143,6 +154,16 @@ impl Rig {
         let album = page.unwrap().items[0].album;
         let params = AlbumGetParams { album };
         self.client.call::<AlbumsGet>(&params).await.unwrap()
+    }
+
+    async fn offers(&self) -> ArtworkOffers {
+        let page = self.client.call::<AlbumsList>(&ListParams::default()).await;
+        let album = page.unwrap().items[0].album;
+        let params = AlbumGetParams { album };
+        self.client
+            .call::<ArtworkOffersCall>(&params)
+            .await
+            .unwrap()
     }
 
     async fn until_covered(&self) -> ImageId {
@@ -235,6 +256,63 @@ async fn matched_album_without_art_gains_a_cover_everywhere_but_on_devices() {
         assert_eq!(after, before);
         assert_eq!(rig.rows(device, Of::Plan(after.plan_revision)).await, rows);
         assert_eq!(fakes.itunes.seen().len(), 0);
+    })
+    .await;
+}
+
+/// A device keeps the art of the files whatever shows in its place, and has nothing
+/// worked out again.
+#[tokio::test]
+async fn choice_over_own_art_leaves_devices_as_they_are() {
+    bounded(async {
+        let fakes = Fakes::start();
+        let with_art = |music: &Path| {
+            write_tagged(music);
+            std::fs::write(music.join("Tin Weather/cover.png"), other_picture()).unwrap();
+        };
+        let rig = Rig::with_music(fakes.run(true), None, with_art).await;
+        let own = rig.until_covered().await;
+        while rig.lookups().await.credits.albums == 0 {
+            tick().await;
+        }
+        let (device, _) = rig.folder("player").await;
+        rig.want_everything(device).await;
+        let before = rig.ready(device).await.plan.unwrap();
+        let rows = rig.rows(device, Of::Plan(before.plan_revision)).await;
+
+        let offers = rig.offers().await;
+        let look = ArtworkLookParams {
+            command_id: key().into(),
+            release_id: offers.release_id,
+        };
+        assert!(rig.client.call::<ArtworkLook>(&look).await.unwrap().looking);
+        let offers = loop {
+            let offers = rig.offers().await;
+            let is_asking = |key: &ArtworkKeyProgress| key.state == ArtworkKeyState::Asking;
+            if !offers.keys.iter().any(is_asking) {
+                break offers;
+            }
+            tick().await;
+        };
+        assert_eq!(offers.in_force, ArtworkInForce::Own);
+        let tile_id = offers.tiles[1].tile_id.clone();
+        for (choice, shows) in [
+            (ArtworkChoice::Tile { tile_id }, offers.tiles[1].image_id),
+            (ArtworkChoice::None {}, None),
+        ] {
+            let choose = ArtworkChooseParams {
+                command_id: key().into(),
+                release_id: offers.release_id,
+                seen: rig.offers().await.seen,
+                choice,
+            };
+            rig.client.call::<ArtworkChoose>(&choose).await.unwrap();
+            assert_eq!(rig.wall().await, shows);
+            assert_ne!(rig.wall().await, Some(own));
+            let after = rig.ready(device).await.plan.unwrap();
+            assert_eq!(after, before);
+            assert_eq!(rig.rows(device, Of::Plan(after.plan_revision)).await, rows);
+        }
     })
     .await;
 }

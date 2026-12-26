@@ -20,8 +20,8 @@ use super::{Core, Stores};
 use crate::crediting::Glance;
 
 /// What is known of a service without asking it.
-pub(super) struct Known {
-    pub(super) key: &'static str,
+pub(crate) struct Known {
+    pub(crate) key: &'static str,
     name: &'static str,
     /// The address of its page about a release of its own.
     page: fn(&ExternalId) -> Option<String>,
@@ -32,7 +32,7 @@ pub(super) struct Known {
 /// The services, in the order they are asked: the one of recordings, and then
 /// those of editions. A build without them asks nobody, and names nobody.
 #[cfg(feature = "musicbrainz")]
-pub(super) const SERVICES: &[Known] = &[
+pub(crate) const SERVICES: &[Known] = &[
     Known {
         key: ritornel_musicbrainz::KEY,
         name: ritornel_musicbrainz::NAME,
@@ -48,7 +48,7 @@ pub(super) const SERVICES: &[Known] = &[
     },
 ];
 #[cfg(not(feature = "musicbrainz"))]
-pub(super) const SERVICES: &[Known] = &[];
+pub(crate) const SERVICES: &[Known] = &[];
 
 /// The files that say how the services word their roles.
 #[cfg(feature = "musicbrainz")]

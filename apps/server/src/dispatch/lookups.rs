@@ -60,6 +60,26 @@ impl LookupRun {
             }),
         }
     }
+
+    fn service(&self, key: &str) -> Option<&LookupService> {
+        self.services.iter().find(|service| service.key == key)
+    }
+
+    /// The name of a service, or its key where this build does not have it.
+    pub(super) fn name_of<'a>(&'a self, key: &'a str) -> &'a str {
+        self.service(key).map_or(key, |service| &service.name)
+    }
+
+    /// Whether a service is not asked only because there is no token for it that can
+    /// be used.
+    pub(crate) fn lacks_token(&self, key: &str) -> bool {
+        let is_on = |of: &&LookupService| self.enabled.value && of.on.value;
+        let token = self
+            .service(key)
+            .filter(is_on)
+            .and_then(|of| of.token.as_ref());
+        matches!(token, Some(LookupToken::None | LookupToken::Unusable))
+    }
 }
 
 /// A service that nobody has set the address of, and that takes no token.

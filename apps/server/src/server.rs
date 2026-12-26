@@ -422,6 +422,7 @@ impl Server {
                 online: online.filter(|_| enabled && run.lookups.musicbrainz),
                 credits,
                 covers,
+                cover_policy: Some(run.artwork.policy()?),
                 lookups,
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
@@ -479,6 +480,7 @@ impl Server {
         background.spawn(crate::identifying::run(Arc::clone(&core), policy));
         background.spawn(crate::crediting::run(Arc::clone(&core)));
         background.spawn(crate::artwork::run(Arc::clone(&core)));
+        background.spawn(crate::artwork::looks(Arc::clone(&core)));
         background.spawn(crate::artwork::follow(Arc::clone(&core)));
         background.spawn(crate::lookup_hints::run(Arc::clone(&core)));
 

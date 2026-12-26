@@ -72,7 +72,8 @@ enum DeviceMethod {
     Resolve,
     Sync,
 }
-mod album_credits;
+pub(crate) mod album_credits;
+mod artwork;
 mod export;
 mod external;
 mod handoff;
@@ -284,6 +285,9 @@ pub(crate) struct CoreServices {
     /// Who is asked for covers. None when online lookups are off for this run, or
     /// nobody may be asked.
     pub(crate) covers: Option<crate::artwork::CoverServices>,
+    /// Which cover comes before which, also with lookups off. None is the policy as
+    /// shipped.
+    pub(crate) cover_policy: Option<ritornel_engine::artwork::CoverPolicy>,
     /// What the settings have of all three.
     pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is
@@ -2437,6 +2441,26 @@ impl Core {
             MethodId::IdentificationUndo => {
                 self.run_stored::<methods::IdentificationUndo>(external, params, |stores, p| {
                     self.identification_undo(stores, session, &p)
+                })
+            }
+            MethodId::ArtworkOffersCall => {
+                self.run_stored::<methods::ArtworkOffersCall>(external, params, |stores, p| {
+                    self.artwork_offers(stores, &p)
+                })
+            }
+            MethodId::ArtworkLook => {
+                self.run_stored::<methods::ArtworkLook>(external, params, |stores, p| {
+                    self.artwork_look(stores, session, &p)
+                })
+            }
+            MethodId::ArtworkChoose => {
+                self.run_stored::<methods::ArtworkChoose>(external, params, |stores, p| {
+                    self.artwork_choose(stores, session, &p)
+                })
+            }
+            MethodId::ArtworkUndo => {
+                self.run_stored::<methods::ArtworkUndo>(external, params, |stores, p| {
+                    self.artwork_undo(stores, session, &p)
                 })
             }
             MethodId::LookupsStatusCall => {

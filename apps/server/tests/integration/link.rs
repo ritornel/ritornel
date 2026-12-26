@@ -10,20 +10,21 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    AlbumsList, LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage,
-    LinkObservation, LinkPing, LinkStatusCall, LookupsStatusCall, PlaybackGet, PlaybackPause,
-    PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
-    SourcesAdd, TracksList,
+    AlbumsList, ArtworkChoose, ArtworkLook, ArtworkOffersCall, ArtworkUndo, LibraryCreate,
+    LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage, LinkObservation, LinkPing,
+    LinkStatusCall, LookupsStatusCall, PlaybackGet, PlaybackPause, PlaybackPlay, QueueWindow,
+    ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
-    Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, ImageId, InviteLink,
-    LibraryCreateParams, LinkInviteParams, LinkManageParams, LinkObservationParams, LinkPingParams,
-    LinkRequest, LinkStatus, ListParams, MIN_CONTRACT_VERSION, NoParams, ObservationTaken,
-    Permission, PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams,
-    PlaybackPlayParams, PlaybackStatus, PlayerKind, QueryCollection, QueueOrder, QueueWindowParams,
-    RatingSetParams, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
-    SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, TrackId, TrackRow, capability,
-    hex, link_request_proof, route,
+    AlbumGetParams, ArtworkChoice, ArtworkChooseParams, ArtworkInForce, ArtworkLookParams,
+    ArtworkUndoParams, Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id,
+    ImageId, InviteLink, LibraryChange, LibraryCreateParams, LinkInviteParams, LinkManageParams,
+    LinkObservationParams, LinkPingParams, LinkRequest, LinkStatus, ListParams,
+    MIN_CONTRACT_VERSION, NoParams, ObservationTaken, Permission, PermissionSet, PlaySource,
+    PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind,
+    QueryCollection, QueueOrder, QueueWindowParams, RatingSetParams, ScanStartParams, SecretString,
+    SecretUrl, ServerRole, SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic,
+    TrackId, TrackRow, capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -1026,6 +1027,68 @@ async fn lookups_are_read_through_a_satellite_without_the_addresses() {
         .unwrap();
         scan_named(&mut hub_client, "more", &more).await;
         while desk_client.next_event().await.unwrap().unwrap() != Event::Lookups {}
+    })
+    .await;
+}
+
+/// The choice is the hub's: a satellite's client makes it there, and every client
+/// sees it. Its link has to let it write.
+#[tokio::test(flavor = "multi_thread")]
+async fn cover_is_chosen_through_a_satellite() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut hub_client, _desk, mut desk_client) = two(&scratch).await;
+        scan_folder(&mut hub_client, &album(&scratch.0)).await;
+        let invite = LinkInviteParams {
+            routes: vec![hub.endpoint().to_string()],
+            role: None,
+            permissions: Some(vec![
+                Permission::LibraryRead,
+                Permission::LibraryWrite,
+                Permission::StatusRead,
+            ]),
+        };
+        let invited = hub_client.call::<LinkInvite>(&invite).await.unwrap().link;
+        join(&desk_client, &invited.into_inner()).await.unwrap();
+        desk_client.subscribe(&[Topic::Library]).await.unwrap();
+        let albums = hub_client.call::<AlbumsList>(&ListParams::default()).await;
+        let of = AlbumGetParams {
+            album: albums.unwrap().items[0].album,
+        };
+        let offers = desk_client.call::<ArtworkOffersCall>(&of).await.unwrap();
+        let look = ArtworkLookParams {
+            command_id: key().into(),
+            release_id: offers.release_id,
+        };
+        let looked = desk_client.call::<ArtworkLook>(&look).await.unwrap();
+        // The hub of a test may ask nobody.
+        assert!(!looked.looking);
+        let choose = ArtworkChooseParams {
+            command_id: key().into(),
+            release_id: offers.release_id,
+            seen: offers.seen,
+            choice: ArtworkChoice::None {},
+        };
+        let chosen = desk_client.call::<ArtworkChoose>(&choose).await.unwrap();
+        loop {
+            if let Event::Library(event) = desk_client.next_event().await.unwrap().unwrap()
+                && event.changed == [LibraryChange::Artwork]
+            {
+                break;
+            }
+        }
+        let at_hub = hub_client.call::<ArtworkOffersCall>(&of).await.unwrap();
+        assert_eq!(at_hub.in_force, ArtworkInForce::None);
+        assert_eq!(at_hub.decision_id, Some(chosen.decision_id));
+        let undo = ArtworkUndoParams {
+            command_id: key().into(),
+            decision_id: chosen.decision_id,
+            seen: at_hub.seen,
+        };
+        desk_client.call::<ArtworkUndo>(&undo).await.unwrap();
+        let at_hub = hub_client.call::<ArtworkOffersCall>(&of).await.unwrap();
+        assert_eq!(at_hub.in_force, offers.in_force);
+        assert_eq!(at_hub.decision_id, None);
     })
     .await;
 }

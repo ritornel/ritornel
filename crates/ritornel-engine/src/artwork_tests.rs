@@ -1,7 +1,6 @@
 //! Downloaded covers of an invented album without art of its own: what shows
 //! them, what the cache keeps, and what becomes of them when it loses one.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use ritornel_contract::{AlbumRef, IMAGE_SIZES, IdentificationListParams, ListParams};
@@ -92,15 +91,15 @@ pub(crate) fn offer(release: Id, kind: KeyKind, reference: &str) -> OfferId {
     }
 }
 
-/// Stores the picture of an offer, and has it show.
+/// Stores the picture of an offer, unless it came with another, and has it show.
 pub(crate) fn show(rig: &Rig, covers: &Covers, offer: &OfferId, picture: Vec<u8>) -> Id {
-    let art = store(rig, covers, offer, picture).unwrap();
+    let art = store(rig, covers, offer, picture);
     assert!(
         covers
             .show_fetched_cover(&rig.library, &rig.server, offer.clone())
             .unwrap()
     );
-    art
+    art.or_else(|| on_the_wall(rig)).unwrap()
 }
 
 /// Stores the picture of an offer, if that still waits for one.
@@ -113,7 +112,6 @@ pub(crate) fn store(rig: &Rig, covers: &Covers, of: &OfferId, picture: Vec<u8>) 
             &subject(&rig.library, of.release),
             of.clone(),
             &picture,
-            &HashSet::new(),
         )
         .unwrap()
 }
@@ -154,7 +152,7 @@ fn covered() -> (Rig, Covers, Id, Id) {
 }
 
 /// The cover that the wall has for the only album.
-fn on_the_wall(rig: &Rig) -> Option<Id> {
+pub(crate) fn on_the_wall(rig: &Rig) -> Option<Id> {
     let page = rig.library.list_albums(&ListParams::default()).unwrap();
     page.items[0].image_id.map(Into::into)
 }
@@ -326,6 +324,26 @@ fn key_of_a_match_needs_one() {
     assert!(matches!(refused, Err(crate::Error::Invalid(_))));
 }
 
+/// A source that tells of one picture by two keys is asked for it once.
+#[test]
+fn picture_of_two_keys_is_downloaded_once() {
+    let (rig, covers, release, art) = covered();
+    let other = AskedBy {
+        value: "other names".to_owned(),
+        ..by(KeyKind::Names)
+    };
+    answer_by(&rig.library, release, other, &["front", "back"]);
+    let waiting = "SELECT reference FROM artwork_offer WHERE status = 'pending'";
+    assert_eq!(rig.rows(waiting), ["back"]);
+    // The other way round, both wait for the one download.
+    answer(&rig.library, release, KeyKind::Names, &["front", "back"]);
+    assert_eq!(rig.rows(waiting), ["back", "back"]);
+    let back = offer(release, KeyKind::Names, "back");
+    store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
+    assert_eq!(rig.rows(waiting), [""; 0]);
+    assert_eq!(on_the_wall(&rig), Some(art));
+}
+
 /// The databases are as a backup has them, and the cache is another machine's.
 #[test]
 fn restored_library_names_no_picture_that_is_not_there() {
@@ -460,7 +478,7 @@ fn cover_that_shows_already_is_not_written_again() {
 }
 
 /// What a listener said goes before the album's own art and before what is
-/// fetched later. Nothing writes it yet.
+/// fetched later.
 #[test]
 fn override_goes_before_own_art() {
     let (mut rig, covers, release, art) = covered();
@@ -487,40 +505,34 @@ fn override_goes_before_own_art() {
 }
 
 /// The picture used longest ago goes first, with its scaled copies. One that
-/// shows stays however old it is, and so does one that is wanted.
+/// shows stays however old it is.
 #[test]
-fn eviction_spares_what_shows_and_what_is_wanted() {
+fn eviction_spares_what_shows() {
     let (rig, release) = album();
-    let names = ["shown", "wanted", "old", "used", "new"];
+    let names = ["shown", "old", "used", "new"];
     answer(&rig.library, release, KeyKind::Names, &names);
     let picture = |at: usize| png(80, [200, 40 * u8::try_from(at).unwrap(), 30]);
     // Room for two, of about one size.
     let covers = covers(&rig).with_picture_budget(2 * picture(0).len() as u64 + 20);
-    let wanted = FetchedPicture::decode(picture(1)).unwrap().content_hash();
     let keep = |at: usize| {
         rig.clock.set(1_000 + i64::try_from(at).unwrap());
-        let picture = FetchedPicture::decode(picture(at)).unwrap();
         let of = offer(release, KeyKind::Names, names[at]);
-        let wanted = HashSet::from([wanted]);
-        let album = subject(&rig.library, release);
-        let (library, server) = (&rig.library, &rig.server);
-        let stored = covers.store_fetched_picture(library, server, &album, of, &picture, &wanted);
-        stored.unwrap().unwrap()
+        store(&rig, &covers, &of, picture(at)).unwrap()
     };
     let render = |art| covers.render(&rig.library, &rig.server, art, 64);
     let shown = keep(0);
     let front = offer(release, KeyKind::Names, "shown");
     let shows = covers.show_fetched_cover(&rig.library, &rig.server, front);
     assert!(shows.unwrap());
-    let [_, old, used] = [1, 2, 3].map(keep);
+    let [old, used] = [1, 2].map(keep);
     render(old).unwrap();
     rig.clock.set(2_000);
     render(used).unwrap();
     let stored = || rig.rows("SELECT reference FROM artwork_offer WHERE status = 'stored'");
-    assert_eq!(stored().len(), 4);
+    assert_eq!(stored().len(), 3);
     assert!(covers.cached(old, 64).is_some());
     // The next two make one too many, and then another.
-    let new = keep(4);
+    let new = keep(3);
     rig.clock.set(3_000);
     render(new).unwrap();
     let other_names = AskedBy {

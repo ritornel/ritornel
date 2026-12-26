@@ -21,13 +21,13 @@ use super::{
 use crate::local::{PreparingJson, ServerJson};
 use crate::transcode::Mp3;
 use crate::{
-    Answered, AnsweredCandidate, AutoTrigger, Awake, BackupReason, CommandId, DeviceChoice,
-    DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format,
-    HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
-    LibrarySettingsSet, ListKind, LookupDone, MatchChosen, MatchRefused, MatchUndone, Permission,
-    PlaybackChanged, PlaybackMoveParams, Predicate, Query, RatingSet, Receipt, ScanSummary,
-    SourceAdded, SpotifyStream, SyncActionErrorCode, SyncActionReason, SyncRunErrorCode,
-    SyncStepName, SyncSummary, TokenRole, TranscodeOutcome,
+    Answered, AnsweredCandidate, ArtworkChosen, ArtworkUndone, AutoTrigger, Awake, BackupReason,
+    CommandId, DeviceChoice, DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging,
+    DeviceLossyTarget, Format, HandoffResult, HistoryRebuilt, ImagesImported, ImportReport,
+    JobState, LibraryCreated, LibrarySettingsSet, ListKind, LookupDone, MatchChosen, MatchRefused,
+    MatchUndone, Permission, PlaybackChanged, PlaybackMoveParams, Predicate, Query, RatingSet,
+    Receipt, ScanSummary, SourceAdded, SpotifyStream, SyncActionErrorCode, SyncActionReason,
+    SyncRunErrorCode, SyncStepName, SyncSummary, TokenRole, TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`]. Opening the word
@@ -48,9 +48,9 @@ use crate::{
 /// `preparing.json` (`PreparingJson`) keeps `pid` and `step` unchanged so
 /// older local readers and writers stay compatible; unknown `phase` words
 /// deserialize as `PreparingPhase::Unrecognized`.
-/// The answers of the contract-21 decisions about a match are new, so none was
-/// kept before in another shape.
-const EXPECTED_DIGEST: &str = "6364c3fc8e0cd62f1e071d0e617165af01d471a2a14c7b1128bf93743015afb3";
+/// The answers of the contract-21 decisions about a match are new, and so are
+/// those of contract 23 about a cover, so none was kept before in another shape.
+const EXPECTED_DIGEST: &str = "bd65e83d1b7fa90b9e5f2967b54bf7a97fad8d875ad4bcd867642bbeb2903f48";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -68,6 +68,8 @@ macro_rules! kept {
 const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     Answered => "a stored command result",
     AnsweredCandidate => "`curation_decision.record` in library.db, read back as it is",
+    ArtworkChosen => "a stored command result",
+    ArtworkUndone => "a stored command result",
     AutoTrigger => "`job.params_json` of an automatic scan in server.db",
     Awake => "`server_setting` `link.awake` in server.db",
     BackupReason => "`server_setting` `backup.last` in server.db, and a backup's `backup.json`",

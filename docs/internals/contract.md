@@ -742,6 +742,7 @@ The methods registered in `crates/ritornel-contract/src/methods.rs`, by area (se
 | Imports | `imports.stage`, `imports.run`, `imports.get`, `imports.list` |
 | Curation | `curation.discs`, `curation.lookup`, `curation.list`, `curation.get`, `curation.preview`, `curation.apply`, `curation.answers`, `curation.answer`, `library.editMetadata` |
 | Identification | `identification.list`, `identification.choose`, `identification.refuse`, `identification.undo` |
+| Covers | `artwork.offers`, `artwork.look`, `artwork.choose`, `artwork.undo` |
 | Online lookups | `lookups.status` |
 | Devices | `devices.list`, `devices.get`, `devices.formats`, `devices.actions`, `devices.music`, `devices.unmanaged`, `devices.plays`, `devices.set`, `devices.addFolder`, `devices.resolve`, `devices.sync`, `devices.eject`, `devices.forget` |
 | Inspection | `ops.db`, `ops.table`, `ops.entity`, `ops.play`, `ops.conflicts`, `ops.runtime`, `ops.revisions` |
@@ -778,6 +779,23 @@ Every change to what `identification.list` gives sends a `library` event with th
 Whatever changes the answer of `albums.credits` for any album sends a `library` event with the word `credits`: credits that were fetched, and a service that fails, refuses the token or may be asked again. It is sent at once for the album whose credits were last read, while something is left to ask about it, and otherwise every half a minute at most. It does not say which albums it is about, and how far a service is moves no `libraryRevision`. So a client reads the credits that it shows again on the word, whatever the revision, and once it is connected again. A change of an album's match, told by `identification`, changes its credits too.
 
 A client of contract 21 on an older server, or on a satellite whose hub is one, finds none of the calls there: `Descriptor::can` says so before a call.
+
+## Choosing a cover
+
+Contract 23 adds four calls by which a listener chooses the cover of one album. What they are about is in ["The chooser" in `docs/internals/artwork.md`](artwork.md#the-chooser). All are forwarded by a satellite, whose link needs `library:write` for the last three.
+
+- **`artwork.offers`** (query, `library:read`) takes a `ref` as `albums.get` does, and gives the `releaseId` that it is about, which the other calls name. It asks nobody.
+  - `tiles` are the pictures, that of the files first (`kind` is `own`). Each has a `tileId`, which only means something to `artwork.choose`, and the `sources` that have it, with the credit line of each that asks for one. `imageId`, `width` and `height` are there once the picture was downloaded. `isAutomatic` is what shows without a choice, and `isChosen` what the listener picked.
+  - `keys` has each service with what it is asked by and its `state`: `not_asked`, `asking`, `there`, `not_there`, `not_now` (it failed, or is left alone for now), `off`, `no_token` or `token_refused`. What a service said before is given also while it is switched off.
+  - `inForce` is `own`, `automatic`, `picked` or `none`, with the `decisionId` of the choice behind the last two. `pickState` is there while the server does not have the picked picture, and says why, in the words of `state`. The album shows no cover until it does.
+  - `seen` stands for all of this. The two commands below take it, and answer `plan_stale` when it is another by now.
+- **`artwork.look`** (command, `library:write`) has every service asked for the covers of a release that has yet to say which it has. It answers at once, with `looking` false when nobody has anything to add, and also while lookups are off. Looking is over once no key is `asking`.
+- **`artwork.choose`** (command, `library:write`) takes a `choice`: a `tile`, `none` or `automatic`. The files' own tile is the same as `automatic`. It answers `conflict` with the reason `already_chosen` when that is what is in force, and `invalid` for a tile that is not there.
+- **`artwork.undo`** (command, `library:write`) takes the `decisionId` that `artwork.choose` gave, and a `seen` that was read after it. It puts back what that choice replaced. It answers `plan_stale` once another choice was made for any of the same files, and `invalid` for a choice that is undone already.
+
+The three commands take a `commandId` and answer with a receipt. `artwork.look` keeps none: sent again, it joins the look under way.
+
+A choice sends a `library` event with the word `artwork`, as every change of the cover that shows does. While a listener looks, each answer of a service sends one with the word `artwork_offers`. That is about what `artwork.offers` gives and nothing else, so a client that shows no chooser passes over it. As with `credits`, a client that does reads again whatever the revision.
 
 ## Lookups status
 

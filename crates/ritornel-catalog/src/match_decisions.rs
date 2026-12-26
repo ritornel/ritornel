@@ -148,7 +148,7 @@ impl ByHand {
 }
 
 /// The releases that some of these files are on, by their rows.
-fn releases_of(connection: &Connection, files: &[i64]) -> Result<BTreeSet<i64>, Error> {
+pub(crate) fn releases_of(connection: &Connection, files: &[i64]) -> Result<BTreeSet<i64>, Error> {
     let mut release_of = connection.prepare_cached(
         "SELECT coalesce(s.successor_id, ta.release_id)
          FROM placement a
@@ -329,11 +329,15 @@ impl Catalog {
         id: Identifier,
         finish: impl FnOnce(i64, Decided) -> String + Send + 'static,
     ) -> Result<Written, Error> {
-        self.decide(request, move |write, request| {
-            let row = as_seen(write.connection(), release, &seen)?;
-            let offered = row.offered(&id).ok_or(NOT_SHOWN)?;
-            Ok(finish(write.rev(), row.choose(write, request, offered)?))
-        })
+        self.decide(
+            request,
+            InvalidationSet::IDENTIFICATION,
+            move |write, request| {
+                let row = as_seen(write.connection(), release, &seen)?;
+                let offered = row.offered(&id).ok_or(NOT_SHOWN)?;
+                Ok(finish(write.rev(), row.choose(write, request, offered)?))
+            },
+        )
     }
 
     /// Keeps a release that the listener named as the album that this one is,
@@ -345,11 +349,15 @@ impl Catalog {
         named: Candidate,
         finish: impl FnOnce(i64, Decided) -> String + Send + 'static,
     ) -> Result<Written, Error> {
-        self.decide(request, move |write, request| {
-            let row = as_seen(write.connection(), release, &seen)?;
-            let chosen = row.choose(write, request, named.summary())?;
-            Ok(finish(write.rev(), chosen))
-        })
+        self.decide(
+            request,
+            InvalidationSet::IDENTIFICATION,
+            move |write, request| {
+                let row = as_seen(write.connection(), release, &seen)?;
+                let chosen = row.choose(write, request, named.summary())?;
+                Ok(finish(write.rev(), chosen))
+            },
+        )
     }
 
     /// Keeps that the release is not the one of this ID, which is listed for
@@ -363,15 +371,19 @@ impl Catalog {
         id: Identifier,
         finish: impl FnOnce(i64, Decided) -> String + Send + 'static,
     ) -> Result<Written, Error> {
-        self.decide(request, move |write, request| {
-            let row = as_seen(write.connection(), release, &seen)?;
-            let offered = row.offered(&id).ok_or(NOT_SHOWN)?;
-            let kind = DecisionKind::MatchRefusal;
-            let decided = row.keep(write, request, kind, offered, &row.on.chosen)?;
-            let refused = decided.release.edition.iter().chain(&decided.release.album);
-            forget_found_by(write, row.release, refused)?;
-            Ok(finish(write.rev(), decided))
-        })
+        self.decide(
+            request,
+            InvalidationSet::IDENTIFICATION,
+            move |write, request| {
+                let row = as_seen(write.connection(), release, &seen)?;
+                let offered = row.offered(&id).ok_or(NOT_SHOWN)?;
+                let kind = DecisionKind::MatchRefusal;
+                let decided = row.keep(write, request, kind, offered, &row.on.chosen)?;
+                let refused = decided.release.edition.iter().chain(&decided.release.album);
+                forget_found_by(write, row.release, refused)?;
+                Ok(finish(write.rev(), decided))
+            },
+        )
     }
 
     /// Undoes a choice or a refusal, by its ID, and has the releases that its
@@ -383,47 +395,56 @@ impl Catalog {
         decision: Id,
         finish: impl FnOnce(i64, Undone) -> String + Send + 'static,
     ) -> Result<Written, Error> {
-        self.decide(request, move |write, request| {
-            let connection = write.connection();
-            let found: Option<(i64, String, bool)> = connection
-                .query_row(
-                    "SELECT d.id, d.record,
+        self.decide(
+            request,
+            InvalidationSet::IDENTIFICATION,
+            move |write, request| {
+                let connection = write.connection();
+                let found: Option<(i64, String, bool)> = connection
+                    .query_row(
+                        "SELECT d.id, d.record,
                             EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
                      FROM curation_decision d
                      WHERE d.public_uuid = ?1 AND d.kind IN (?2, ?3)",
-                    (
-                        decision.as_bytes(),
-                        DecisionKind::MatchChoice.as_str(),
-                        DecisionKind::MatchRefusal.as_str(),
-                    ),
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let (row, record, undone) =
-                found.ok_or(Error::NotFound("no such choice or refusal of a match"))?;
-            if undone {
-                return Err(Error::Invalid("that decision is undone already"));
-            }
-            let id = withdraw(write, request, row)?;
-            let record: Record = serde_json::from_str(&record)?;
-            // One that was found before the decision may be of other files.
-            for release in releases_of(connection, &record.items)? {
-                forget(connection, release)?;
-                settle(write, release)?;
-            }
-            let undone = Undone {
-                id,
-                undoes: decision,
-                title: record.title.unwrap_or_default(),
-            };
-            Ok(finish(write.rev(), undone))
-        })
+                        (
+                            decision.as_bytes(),
+                            DecisionKind::MatchChoice.as_str(),
+                            DecisionKind::MatchRefusal.as_str(),
+                        ),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let (row, record, undone) =
+                    found.ok_or(Error::NotFound("no such choice or refusal of a match"))?;
+                if undone {
+                    return Err(Error::Invalid("that decision is undone already"));
+                }
+                let id = withdraw(write, request, row)?;
+                let record: Record = serde_json::from_str(&record)?;
+                // One that was found before the decision may be of other files.
+                for release in releases_of(connection, &record.items)? {
+                    forget(connection, release)?;
+                    settle(write, release)?;
+                }
+                let undone = Undone {
+                    id,
+                    undoes: decision,
+                    title: record.title.unwrap_or_default(),
+                };
+                Ok(finish(write.rev(), undone))
+            },
+        )
     }
 
-    /// Runs `work` as one write of the ledger. The catalog reads nothing of
-    /// it, so its revision stays. A command that was carried out before is
-    /// answered as it was, and has nothing written.
-    fn decide<F>(&self, request: WriteRequest, work: F) -> Result<Written, Error>
+    /// Runs `work` as one write of the ledger, which touches this. The catalog
+    /// reads nothing of it, so its revision stays. A command that was carried out
+    /// before is answered as it was, and has nothing written.
+    pub(crate) fn decide<F>(
+        &self,
+        request: WriteRequest,
+        touches: InvalidationSet,
+        work: F,
+    ) -> Result<Written, Error>
     where
         F: FnOnce(&Write<'_>, &WriteRequest) -> Result<String, Error> + Send + 'static,
     {
@@ -434,7 +455,7 @@ impl Catalog {
         }
         let _ = self.catch_up_catalog()?;
         let scoped = request
-            .scoped(WriteScope::CurationOnly, InvalidationSet::IDENTIFICATION)
+            .scoped(WriteScope::CurationOnly, touches)
             .search_when_marked();
         self.write(scoped, move |write| work(write, &request))
     }
