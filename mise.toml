@@ -125,6 +125,8 @@ run = [
     "cargo clippy --locked --package ritornel-server --no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats --all-targets -- -D warnings",
     # And with no plugin at all, which a server may still be built as.
     "cargo clippy --locked --package ritornel-server --no-default-features --all-targets -- -D warnings",
+    # Check the bare server without features contributed by test dependencies.
+    "cargo clippy --locked --package ritornel-server --no-default-features -- -D warnings",
 ]
 
 [tasks.test]

@@ -31,7 +31,7 @@ A **hub** is the single `ritornel-server` allowed to write a `library.db` (enfor
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds 25 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
+The main Cargo workspace (`Cargo.toml`) holds 25 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 3 unshipped test helpers (`ritornel-conformance-server`, `ritornel-playback-alloc-test`, `workspace-hack`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
 
 | Path | Role |
 |---|---|
@@ -63,6 +63,7 @@ The main Cargo workspace (`Cargo.toml`) holds 25 shipped library crates, 2 shipp
 | `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
 | `crates/ritornel-playback-alloc-test` | Unshipped test-only crate (`shipped = false`) with a `#[global_allocator]` counting allocator verifying zero heap allocations and deallocations in the real-time audio callback. |
+| `crates/workspace-hack` | Shares third-party dependency features across test builds. Every other main workspace member uses it only as a dev-dependency. |
 | `apps/server` | `ritornel-server`: HTTP/WS/TLS listener, auth/sessions, hub/satellite uplink, per-player async `PlayerActor` tasks, job runner, file watcher, UPnP/DLNA external player discovery/streaming, portable-device tending, media keys/Now Playing, and platform service integration. |
 | `apps/ritornelctl` | Command-line client over `ritornel-client`. Never opens SQLite directly. |
 | `apps/desktop` | GPUI desktop app (`ritornel-desktop-gpui`, binary `ritornel-gpui`), built on `ritornel-client`, `ritornel-contract`, and `ritornel-ui`. |
@@ -124,6 +125,7 @@ Key boundary rules:
 | Invariant | Enforced by | Notes |
 |---|---|---|
 | One-way crate dependencies and feature isolation (clients, headless hub, bare server, iOS) | `scripts/check-deps.py` | Covers main workspace and `apps/desktop`. |
+| Shared test features | `mise run deps` | Checks each member’s dev-dependency and compares the helper manifest with Hakari’s output. |
 | Crate registration, shipped LOC, lint exemptions, table/RPC/dependency caps | `scripts/check-budgets.py` | Enforced against `budgets.toml`; test code is excluded from LOC and exemption caps. |
 | Crates awaiting Clippy migration, positional SQLite reads outside `ritornel-store`, and lock-poison recovery | `scripts/check-budgets.py` | Lower each workspace cap in `budgets.toml` as debt is removed. The Rust call counts cover shipped, non-test code. |
 | Shipped servers hold no test hooks, fail points or `invent` (`test-hooks` and `invent` features are off by default, on in every test build), and `invent` fills only a new data directory | `scripts/check-shipped-server.py`, `apps/server/src/invent.rs::refuses_data_dir_holding_a_server_or_library_and_leaves_it_alone` | `mise run shipped-server` builds the default server; CI checks the headless hub and the arm64 player's release build, and starts each with `--no-volumes --no-media-session`. |
