@@ -14,12 +14,13 @@ use ritornel_domain::identify::{Identifier, Summary, shortened};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
+use crate::artwork_store::CoverMatch;
 use crate::curation_store::corrected_files;
 use crate::identification::public_id;
 use crate::identification_store::{DecisionOutcome, StoredDecision, decision_about, matched};
 use crate::match_decisions::{ByHand, Standing, by_hand_about};
 use crate::resolver_task::unsigned;
-use crate::{Error, Id};
+use crate::{Error, Id, SuggestedCovers};
 
 /// How many dormant choices, and how many refusals, a row lists among others.
 const MOST_DECISIONS: usize = 10;
@@ -447,19 +448,35 @@ pub(crate) fn found(connection: &Connection, release: i64, on: &ByHand) -> Resul
     Ok(found.filter(|(found, _)| !is_refused(found, on)))
 }
 
-/// What the release of this row is matched to: what a listener chose, or else what
-/// was attached and not refused. A suggestion is no match.
-pub(crate) fn match_in_force(
+/// What the covers of the release of this row are looked for by: what a listener chose,
+/// or else what was attached and not refused, or was only suggested where that counts.
+pub(crate) fn cover_match(
     connection: &Connection,
     release: i64,
-) -> Result<Option<Summary>, Error> {
+    SuggestedCovers(by_suggestion): SuggestedCovers,
+) -> Result<CoverMatch, Error> {
     let on = by_hand_about(connection, release)?;
     if let Some(choice) = &on.chosen {
-        return Ok(Some(choice.record.summary()));
+        return Ok(CoverMatch {
+            ids: choice.record.summary().into(),
+            is_suggested: false,
+        });
     }
-    let found = found(connection, release, &on)?.map(|(found, _)| found);
-    let attached = found.filter(|found| found.outcome == DecisionOutcome::Attached);
-    Ok(attached.and_then(|found| found.matched.map(|of| of.summary())))
+    let Some((found, _)) = found(connection, release, &on)? else {
+        return Ok(CoverMatch::default());
+    };
+    let is_suggested = match found.outcome {
+        DecisionOutcome::Attached => false,
+        DecisionOutcome::Suggested if by_suggestion => true,
+        DecisionOutcome::Suggested | DecisionOutcome::Tie | DecisionOutcome::Nothing => {
+            return Ok(CoverMatch::default());
+        }
+    };
+    let ids = found.matched.map(|of| of.summary().into());
+    Ok(CoverMatch {
+        is_suggested: is_suggested && ids.is_some(),
+        ids: ids.unwrap_or_default(),
+    })
 }
 
 /// Whether the listener refused what was found, or the album of it.

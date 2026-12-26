@@ -50,7 +50,7 @@ async fn album_with_its_own_art_is_asked_about() {
     let there = [&there[..], &["names there", "linked_release there"]].concat();
     assert_eq!(states(&offers), there);
     let tiles = offers["tiles"].as_array().unwrap();
-    assert!(tiles.iter().all(|tile| tile["width"] == 80), "{tiles:?}");
+    assert!(tiles.iter().all(|tile| tile["width"] == SIDE), "{tiles:?}");
     assert_eq!(tiles.len(), 5);
     // The archive told of one picture twice, and is asked for it once.
     let asked = rig.fakes.asked_archive();
@@ -215,7 +215,7 @@ async fn choice_that_is_made_meanwhile_loses_no_answer() {
     let offers = rig.chooser(1);
     assert_eq!(states(&offers)[3], "names there");
     let tiles = offers["tiles"].as_array().unwrap();
-    assert_eq!((tiles.len(), &tiles[1]["width"]), (2, &json!(80)));
+    assert_eq!((tiles.len(), &tiles[1]["width"]), (2, &json!(SIDE)));
     assert!(is_near(rig.colour(1).await, RED));
     rig.stop().await;
 }

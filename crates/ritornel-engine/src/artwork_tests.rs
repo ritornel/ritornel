@@ -353,7 +353,7 @@ fn offer_with_another_address_is_downloaded_again() {
     // Nor is the size of the smaller one that of the larger.
     let sizes = "SELECT reference, coalesce(width, 0), coalesce(height, 0) FROM artwork_offer
                  ORDER BY source_order";
-    assert_eq!(rig.rows(sizes), ["front|0|0", "back|600|600"]);
+    assert_eq!(rig.rows(sizes), ["front|0|0", "back|90|90"]);
     assert_eq!(on_the_wall(&rig), None);
     // Nothing else has the smaller one.
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");

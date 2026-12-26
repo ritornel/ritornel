@@ -16,7 +16,7 @@ use crate::curation_store::{DecisionKind, files_of, insert_decision, release_row
 use crate::identification_store::{forget, mark};
 use crate::library_store::Write;
 use crate::match_row::{MatchRow, RowReader, found};
-use crate::{Catalog, Error, Id, WriteRequest, Written};
+use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest, Written};
 
 /// What a row of either kind records. No such row is ever written again, so
 /// this form is its own, and changes only when the rows are to have another.
@@ -306,6 +306,7 @@ impl MatchRow {
         write: &Write<'_>,
         request: &WriteRequest,
         of: Summary,
+        by_suggestion: SuggestedCovers,
     ) -> Result<Decided, Error> {
         let chosen = self.on.chosen.as_ref();
         if chosen.is_some_and(|choice| choice.record.ids().next() == of.id()) {
@@ -314,7 +315,7 @@ impl MatchRow {
         let others = chosen.into_iter().chain(&self.on.dormant);
         let decided = self.keep(write, request, DecisionKind::MatchChoice, of, others)?;
         // A cover that only the match before this one found shows no longer.
-        settle(write, SubjectRow::cover(self.release))?;
+        settle(write, SubjectRow::cover(self.release), by_suggestion)?;
         Ok(decided)
     }
 }
@@ -329,13 +330,15 @@ impl Catalog {
         id: Identifier,
         finish: impl FnOnce(i64, Decided) -> String + Send + 'static,
     ) -> Result<Written, Error> {
+        let by_suggestion = self.suggested_covers;
         self.decide(
             request,
             InvalidationSet::IDENTIFICATION,
             move |write, request| {
                 let row = as_seen(write.connection(), release, &seen)?;
                 let offered = row.offered(&id).ok_or(NOT_SHOWN)?;
-                Ok(finish(write.rev(), row.choose(write, request, offered)?))
+                let chosen = row.choose(write, request, offered, by_suggestion)?;
+                Ok(finish(write.rev(), chosen))
             },
         )
     }
@@ -349,12 +352,13 @@ impl Catalog {
         named: Candidate,
         finish: impl FnOnce(i64, Decided) -> String + Send + 'static,
     ) -> Result<Written, Error> {
+        let by_suggestion = self.suggested_covers;
         self.decide(
             request,
             InvalidationSet::IDENTIFICATION,
             move |write, request| {
                 let row = as_seen(write.connection(), release, &seen)?;
-                let chosen = row.choose(write, request, named.summary())?;
+                let chosen = row.choose(write, request, named.summary(), by_suggestion)?;
                 Ok(finish(write.rev(), chosen))
             },
         )
@@ -371,6 +375,7 @@ impl Catalog {
         id: Identifier,
         finish: impl FnOnce(i64, Decided) -> String + Send + 'static,
     ) -> Result<Written, Error> {
+        let by_suggestion = self.suggested_covers;
         self.decide(
             request,
             InvalidationSet::IDENTIFICATION,
@@ -380,7 +385,7 @@ impl Catalog {
                 let kind = DecisionKind::MatchRefusal;
                 let decided = row.keep(write, request, kind, offered, &row.on.chosen)?;
                 let refused = decided.release.edition.iter().chain(&decided.release.album);
-                forget_found_by(write, row.release, refused)?;
+                forget_found_by(write, row.release, refused, by_suggestion)?;
                 Ok(finish(write.rev(), decided))
             },
         )
@@ -395,6 +400,7 @@ impl Catalog {
         decision: Id,
         finish: impl FnOnce(i64, Undone) -> String + Send + 'static,
     ) -> Result<Written, Error> {
+        let by_suggestion = self.suggested_covers;
         self.decide(
             request,
             InvalidationSet::IDENTIFICATION,
@@ -424,7 +430,7 @@ impl Catalog {
                 // One that was found before the decision may be of other files.
                 for release in releases_of(connection, &record.items)? {
                     forget(connection, release)?;
-                    settle(write, SubjectRow::cover(release))?;
+                    settle(write, SubjectRow::cover(release), by_suggestion)?;
                 }
                 let undone = Undone {
                     id,

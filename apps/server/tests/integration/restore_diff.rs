@@ -27,7 +27,7 @@ use ritornel_client::contract::{
 };
 use ritornel_engine::credit_sources::{Choice, Document, Said, Subject, store as keep};
 use ritornel_engine::identification::{
-    Decision, Identified, Identifier, Policy, Summary, Versions,
+    Candidate, Decision, Identified, Identifier, Match, Policy, Summary, Versions,
 };
 use ritornel_engine::{Clock, LibraryStore, OsEntropy, ServerStore, SystemClock, WriteRequest};
 use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
@@ -62,8 +62,8 @@ impl Clock for SourceClock {
 
 /// Stores what a listener chose and refused for the only release of the stopped
 /// server on `data_dir`, and a decision about it as a background lookup would
-/// have.
-fn decide(data_dir: &Path) {
+/// have: that one album is suggested, or that two fit.
+fn decide(data_dir: &Path, is_suggested: bool) {
     let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
     let server = data_dir.join("server.db");
     let server = ServerStore::open(&server, clock.clone(), entropy.clone()).unwrap();
@@ -85,24 +85,44 @@ fn decide(data_dir: &Path) {
         link: None,
         track_count: 2,
     };
-    let store = || {
+    let tie = || Decision::Tie(vec![album("1"), album("2")]);
+    let suggestion = || {
+        let of = album("2");
+        let found = Candidate {
+            edition: of.edition,
+            album: of.album,
+            title: of.title,
+            artist: of.artist,
+            year: of.year,
+            country: of.country,
+            formats: of.formats,
+            link: of.link,
+            album_title: None,
+            version_notes: Vec::new(),
+            artists: Vec::new(),
+            tracks: Vec::new(),
+        };
+        let complete = true;
+        Decision::Ask(Match { found, complete })
+    };
+    let store = |decision: Decision| {
         let read = library.identifiable().unwrap().unwrap();
         assert_eq!(read.releases.len(), 1);
         let (release, evidence) = &read.releases[0];
-        let tie = Identified {
+        let found = Identified {
             step: Some("disc_id"),
-            decision: Decision::Tie(vec![album("1"), album("2")]),
+            decision,
         };
         // By the policy in force, or the next start withdraws it.
         let versions = Versions {
             policy: Policy::shipped().unwrap().recorded_version(),
             reader: "invented".to_owned(),
         };
-        let all = BTreeMap::from([(*release, tie.into_stored(evidence, versions).unwrap())]);
+        let all = BTreeMap::from([(*release, found.into_stored(evidence, versions).unwrap())]);
         assert!(library.store_decisions(read.mark, all.into()).unwrap());
         *release
     };
-    let release = store();
+    let release = store(tie());
     let request = || WriteRequest {
         method: "test.decide",
         command: None,
@@ -124,7 +144,7 @@ fn decide(data_dir: &Path) {
     library
         .refuse_match(request(), seen(), id("1"), done)
         .unwrap();
-    store();
+    store(if is_suggested { suggestion() } else { tie() });
 
     let of = Subject {
         source: "invented".to_owned(),
@@ -163,6 +183,8 @@ enum Cover {
     /// The automatic one, beside a portrait of the artist that was downloaded, a header
     /// that the listener picked, and the portraits of two people that an album credits.
     WithArtist,
+    /// One that was found by a suggested match, which the restored hub does not go by.
+    Suggested,
 }
 
 /// Has this cover show for the only release of the stopped hub in `data_dir`.
@@ -178,6 +200,7 @@ fn cover(data_dir: &Path, cover: Cover) {
     let server = ServerStore::open(&path, clock.clone(), entropy.clone()).unwrap();
     let hub = server.identity().unwrap().unwrap().server_id;
     let library = LibraryStore::open(&data_dir.join("library.db"), hub, clock, entropy).unwrap();
+    let library = library.with_suggested_covers(cover == Cover::Suggested);
     let release = ArtworkOf::Cover(library.identifiable().unwrap().unwrap().releases[0].0);
     let covers = Covers::new(&data_dir.join("cache")).unwrap();
     // Has a picture offered, and gives what names it.
@@ -233,7 +256,15 @@ fn cover(data_dir: &Path, cover: Cover) {
         chosen.unwrap();
     };
     let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
-    let front = offered(release, KeyKind::Names);
+    let by_match = cover == Cover::Suggested;
+    let front = offered(
+        release,
+        if by_match {
+            KeyKind::ReleaseGroup
+        } else {
+            KeyKind::Names
+        },
+    );
     if cover == Cover::PickedFromFolder {
         pick(release, None);
     }
@@ -437,6 +468,12 @@ async fn restored_hub_with_pictures_of_an_artist_matches() {
     restore_matches(Cover::WithArtist).await;
 }
 
+/// The setting is off there, and the cover goes in the one write that lets go of its bytes.
+#[tokio::test]
+async fn restored_hub_without_suggested_covers_matches() {
+    restore_matches(Cover::Suggested).await;
+}
+
 async fn restore_matches(shows: Cover) {
     bounded(async {
         let scratch = Scratch::new("ritornel-restore-diff-");
@@ -569,19 +606,24 @@ async fn restore_matches(shows: Cover) {
             )
             .unwrap();
         drop(library);
+        decide(&source_dir, shows == Cover::Suggested);
         cover(&source_dir, shows);
-        decide(&source_dir);
 
         // The idle hub, with no Last.fm credentials, backed up and stopped.
-        let idle = Run {
+        let mut idle = Run {
             backup_dir: Some(backups.clone()),
             ..Run::default()
         };
+        idle.artwork.changes.suggested_covers = shows == Cover::Suggested;
         let (server, client) = start(&source_dir, idle).await;
         let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
                              AND json_extract(params_json, '$.trigger') = 'start'";
         let before = count(&read_only(&source_dir.join("server.db")), startup_scans);
         let taken = backup(&client).await;
+        if shows == Cover::Suggested {
+            let albums = client.call::<AlbumsList>(&ListParams::default()).await;
+            assert!(albums.unwrap().items[0].image_id.is_some());
+        }
         drop(client);
         server.stop().await.unwrap();
 
@@ -652,7 +694,7 @@ async fn restore_matches(shows: Cover) {
         };
         assert_eq!(
             kept("override_own = 1"),
-            i64::from(shows != Cover::Automatic)
+            i64::from(!matches!(shows, Cover::Automatic | Cover::Suggested))
         );
         assert_eq!(kept("image_id IS NOT NULL"), i64::from(is_in_folder));
         // What says which picture the picked cover is, is an offer of its own.

@@ -20,11 +20,7 @@ fn asked(name: &str, answer: Answer) -> Asked {
         kind: rule.kind,
         cassette_only: false,
     };
-    Asked {
-        key,
-        answer,
-        pixels: None,
-    }
+    Asked { key, answer }
 }
 
 fn cassette(name: &str, answer: Answer) -> Asked {
@@ -53,8 +49,17 @@ fn cassette_album(answers: [Answer; 5]) -> [Asked; 5] {
     keys
 }
 
+/// Pictures of which no size is known.
+fn there(pictures: &[Picture]) -> Answer {
+    let pictures = pictures.iter().map(|picture| Offered {
+        picture: *picture,
+        size: None,
+    });
+    There(pictures.collect())
+}
+
 fn one(picture: Picture) -> Answer {
-    There(vec![picture])
+    there(&[picture])
 }
 
 fn at(key: usize, offer: usize) -> At {
@@ -93,10 +98,10 @@ mod order {
     #[test]
     fn offers_go_by_rule_and_then_as_the_source_has_them() {
         let mut keys = album([
-            There(vec![Pending; 2]),
+            there(&[Pending; 2]),
             one(Pending),
             NONE,
-            There(vec![Pending; 3]),
+            there(&[Pending; 3]),
             one(Pending),
         ]);
         let order = [
@@ -158,11 +163,11 @@ mod order {
     fn first_stored_picture_shows() {
         let shown = |keys: &[Asked]| policy().automatic(keys);
         assert_eq!(shown(&[]), None);
-        let unstored = There(vec![Pending, Picture::Dropped, Picture::NotNow]);
+        let unstored = there(&[Pending, Picture::Dropped, Picture::NotNow]);
         let mut keys = album([
             unstored,
             NotNow,
-            There(vec![Pending, Stored]),
+            there(&[Pending, Stored]),
             one(Stored),
             Unasked,
         ]);
@@ -202,7 +207,7 @@ mod steps {
         assert_eq!(next(&keys), done(1, 0));
         // Nor is another of the same source downloaded.
         let keys = album([
-            There(vec![Stored, Pending]),
+            there(&[Stored, Pending]),
             Unasked,
             Unasked,
             Unasked,
@@ -213,9 +218,7 @@ mod steps {
 
     #[test]
     fn dropped_offer_gives_way_to_the_next() {
-        let of = |offers: &[Picture]| {
-            album([There(offers.to_vec()), Unasked, NONE, NONE, NONE]).to_vec()
-        };
+        let of = |offers: &[Picture]| album([there(offers), Unasked, NONE, NONE, NONE]).to_vec();
         let download = |offer| NextStep::Download(at(0, offer));
         assert_eq!(next(&of(&[Pending, Pending])), download(0));
         assert_eq!(next(&of(&[Dropped, Pending])), download(1));
@@ -230,7 +233,7 @@ mod steps {
         for failed in [
             NotNow,
             one(Picture::NotNow),
-            There(vec![Dropped, Picture::NotNow, Pending]),
+            there(&[Dropped, Picture::NotNow, Pending]),
         ] {
             for later in [Unasked, one(Pending), one(Stored)] {
                 let keys = album([NONE, failed.clone(), NONE, later, NONE]);
@@ -343,7 +346,7 @@ mod steps {
                 cassette("itunes.barcode", last),
             ]
         };
-        let both = of(There(vec![Dropped, Pending]), one(Pending));
+        let both = of(there(&[Dropped, Pending]), one(Pending));
         assert_eq!(next(&both), NextStep::Download(at(0, 1)));
         let second = of(one(Dropped), one(Pending));
         assert_eq!(next(&second), NextStep::Download(at(1, 0)));
@@ -360,16 +363,19 @@ mod together {
     use super::*;
 
     /// The portrait's keys at both, and at Wikimedia Commons.
-    fn keys(answers: [(Answer, Option<u64>); 2]) -> Vec<Asked> {
+    fn keys(answers: [(Answer, Option<u32>); 2]) -> Vec<Asked> {
         let [fanart, audiodb] = answers;
-        let of = |source: &str, kind, (answer, pixels)| Asked {
-            key: Key {
+        let of = |source: &str, kind, (mut answer, pixels): (Answer, Option<u32>)| {
+            if let There(offers) = &mut answer {
+                let size = pixels.map(|pixels| (pixels, 1));
+                offers.iter_mut().for_each(|of| of.size = size);
+            }
+            let key = Key {
                 source: source.to_owned(),
                 kind,
                 cassette_only: false,
-            },
-            answer,
-            pixels,
+            };
+            Asked { key, answer }
         };
         vec![
             of("wikimedia", KeyKind::Wikidata, (one(Stored), Some(9_000))),
@@ -378,7 +384,7 @@ mod together {
         ]
     }
 
-    fn step(answers: [(Answer, Option<u64>); 2]) -> NextStep {
+    fn step(answers: [(Answer, Option<u32>); 2]) -> NextStep {
         let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
         policy.next_step(&keys(answers), NOW)
     }
@@ -411,5 +417,339 @@ mod together {
         let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
         let again = policy.asks_again_at(&keys([(one(Stored), Some(500)), (NONE, None)]));
         assert_eq!(again, Some(NOW - 1 + DAYS_30));
+    }
+}
+
+/// What the cover of an album has to look like.
+mod covers {
+    use super::Picture::{Dropped, Pending, Stored};
+    use super::*;
+
+    const PENDING: Offered = of_no_size(Pending);
+    const STORED: Offered = of_no_size(Stored);
+
+    const fn of_no_size(picture: Picture) -> Offered {
+        Offered {
+            picture,
+            size: None,
+        }
+    }
+
+    fn sized(width: u32, height: u32) -> Offered {
+        Offered {
+            picture: Stored,
+            size: Some((width, height)),
+        }
+    }
+
+    fn one(cover: Offered) -> Answer {
+        There(vec![cover])
+    }
+
+    fn square(side: u32) -> Offered {
+        sized(side, side)
+    }
+
+    /// An album whose release has these fronts, and whose other keys have nothing.
+    fn fronts(fronts: &[Offered]) -> [Asked; 5] {
+        album([There(fronts.to_vec()), NONE, NONE, NONE, NONE])
+    }
+
+    fn download(key: usize, offer: usize) -> NextStep {
+        NextStep::Download(at(key, offer))
+    }
+
+    /// The search is over, and the same picture shows.
+    fn assert_done(keys: &[Asked], shown: Option<At>) {
+        assert_eq!(next(keys), NextStep::Done(shown), "{keys:?}");
+        assert_eq!(policy().automatic(keys), shown, "{keys:?}");
+    }
+
+    #[test]
+    fn misshapen_cover_never_shows_by_itself() {
+        for unfolded in [sized(2000, 996), sized(996, 2000), sized(630, 1000)] {
+            assert!(!policy().may_show(unfolded.size));
+            assert_done(&fronts(&[unfolded]), None);
+            assert_eq!(next(&fronts(&[unfolded, PENDING])), download(0, 1));
+            assert_done(&fronts(&[unfolded, square(300)]), Some(at(0, 1)));
+            let keys = album([one(unfolded), one(PENDING), NONE, NONE, NONE]);
+            assert_eq!(next(&keys), download(1, 0));
+        }
+    }
+
+    /// Without rounding: 719 of 999 is 0.7197, and 719 of 998 is 0.7204.
+    #[test]
+    fn bounds_of_a_shape_are_exact() {
+        for (size, may_show) in [
+            (sized(720, 1000), true),
+            (sized(1000, 720), true),
+            (sized(719, 1000), false),
+            (sized(719, 999), false),
+            (sized(719, 998), true),
+            (sized(u32::MAX, u32::MAX), true),
+            (STORED, true),
+        ] {
+            assert_eq!(policy().may_show(size.size), may_show, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn digipak_shows() {
+        for digipak in [sized(1200, 1008), sized(1200, 1020), sized(1200, 1068)] {
+            assert_done(&fronts(&[digipak]), Some(at(0, 0)));
+        }
+    }
+
+    /// A header is three times as wide as it is high.
+    #[test]
+    fn pictures_of_artists_are_not_judged() {
+        let rules = [
+            (ArtworkRole::Portrait, "wikimedia", KeyKind::Wikidata),
+            (ArtworkRole::Header, "fanarttv", KeyKind::Artist),
+            (ArtworkRole::Person, "theaudiodb", KeyKind::Artist),
+        ];
+        for (role, source, kind) in rules {
+            let policy = ArtworkPolicy::shipped(role).unwrap();
+            let key = Key {
+                source: source.to_owned(),
+                kind,
+                cassette_only: false,
+            };
+            for size in [sized(1000, 185), sized(100, 85), square(40)] {
+                let keys = [Asked {
+                    key: key.clone(),
+                    answer: There(vec![size, PENDING]),
+                }];
+                assert!(policy.may_show(size.size));
+                assert_eq!(policy.next_step(&keys, NOW), done(0, 0));
+                assert_eq!(policy.automatic(&keys), Some(at(0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn small_cover_does_not_end_the_search() {
+        let small = square(299);
+        assert_eq!(next(&fronts(&[small, PENDING])), download(0, 1));
+        let mut keys = album([one(small), Unasked, Unasked, Unasked, one(PENDING)]);
+        for key in 1..4 {
+            assert_eq!(next(&keys), NextStep::Ask(key));
+            assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+            keys[key].answer = NONE;
+        }
+        assert_eq!(next(&keys), download(4, 0));
+        keys[4].answer = one(square(500));
+        assert_done(&keys, Some(at(4, 0)));
+        // Nor does anything after a large one count.
+        keys[2].answer = one(square(600));
+        keys[4].answer = Unasked;
+        assert_done(&keys, Some(at(2, 0)));
+    }
+
+    #[test]
+    fn cover_that_is_not_small_ends_the_search() {
+        for size in [square(300), square(350), sized(300, 270), STORED] {
+            let keys = album([one(size), Unasked, Unasked, Unasked, Unasked]);
+            assert_done(&keys, Some(at(0, 0)));
+        }
+    }
+
+    /// After a small one, only a large one ends it.
+    #[test]
+    fn largest_cover_shows_where_none_is_large() {
+        let of = |sides: [u32; 5]| album(sides.map(|side| one(square(side))));
+        assert_done(&of([200, 250, 220, 100, 250]), Some(at(1, 0)));
+        assert_done(&of([200, 400, 250, 450, 420]), Some(at(3, 0)));
+        assert_done(&of([200, 499, 500, 1000, 1000]), Some(at(2, 0)));
+        let mut keys = of([200, 400, 200, 200, 200]);
+        keys[2].answer = Unasked;
+        assert_eq!(next(&keys), NextStep::Ask(2));
+        // A misshapen one is no cover, however large.
+        keys[2].answer = one(sized(2000, 1000));
+        assert_done(&keys, Some(at(1, 0)));
+    }
+
+    #[test]
+    fn small_cover_shows_while_a_later_rule_is_waited_for() {
+        for failed in [NotNow, one(of_no_size(Picture::NotNow))] {
+            let keys = album([one(square(200)), NONE, failed, Unasked, Unasked]);
+            assert_eq!(next(&keys), NextStep::Wait);
+            assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+        }
+    }
+
+    /// The rules that a small cover led to had nothing, and may have by then.
+    #[test]
+    fn rules_after_a_small_cover_are_asked_again() {
+        let none = |ago| NotThere { at_ms: NOW - ago };
+        let of = |side| album([one(square(side)), none(5), none(9), none(7), none(99)]);
+        let again = policy().asks_again_at(&of(200));
+        // Discogs is never asked.
+        assert_eq!(again, Some(NOW - 9 + DAYS_30));
+        assert_eq!(policy().asks_again_at(&of(300)), None);
+        let mut keys = of(200);
+        keys[1].answer = one(square(500));
+        assert_eq!(policy().asks_again_at(&keys), None);
+    }
+
+    #[test]
+    fn square_front_goes_before_one_with_its_spine() {
+        let spine = sized(1200, 1020);
+        assert_eq!(next(&fronts(&[spine, PENDING])), download(0, 1));
+        assert_done(&fronts(&[spine, sized(1200, 1180)]), Some(at(0, 1)));
+        // The first that is square will do.
+        let more = [spine, spine, square(500), PENDING];
+        assert_done(&fronts(&more), Some(at(0, 2)));
+        // The same goes for the album's.
+        let keys = album([NONE, There(vec![spine, square(900)]), Unasked, NONE, NONE]);
+        assert_done(&keys, Some(at(1, 1)));
+        // Each of the archive's keys is looked at by itself.
+        let keys = album([one(spine), one(square(900)), Unasked, Unasked, Unasked]);
+        assert_done(&keys, Some(at(0, 0)));
+    }
+
+    #[test]
+    fn front_stays_where_no_other_is_better() {
+        let digipak = sized(1200, 1020);
+        for others in [
+            &[][..],
+            &[sized(1200, 1032)],
+            &[sized(1200, 1127)],
+            &[square(250)],
+            &[square(499)],
+            &[STORED],
+            &[of_no_size(Dropped)],
+            &[of_no_size(Picture::NotNow)],
+            &[sized(2000, 1000)],
+        ] {
+            let offers = [&[digipak][..], others].concat();
+            assert_done(&fronts(&offers), Some(at(0, 0)));
+        }
+        // One of 0.94 is square, and one of 0.9 is square enough to stay.
+        assert_done(&fronts(&[digipak, sized(1000, 940)]), Some(at(0, 1)));
+        assert_done(&fronts(&[sized(1000, 900), PENDING]), Some(at(0, 0)));
+    }
+
+    /// Its size is known where the cache has lost it.
+    #[test]
+    fn front_that_cannot_be_had_now_does_not_hold_up_the_next() {
+        let spine = sized(1200, 1020);
+        let failed = Offered {
+            picture: Picture::NotNow,
+            ..square(1200)
+        };
+        assert_eq!(next(&fronts(&[spine, failed, PENDING])), download(0, 2));
+        assert_done(&fronts(&[spine, failed, square(900)]), Some(at(0, 2)));
+        assert_done(&fronts(&[spine, failed]), Some(at(0, 0)));
+    }
+
+    #[test]
+    fn front_that_is_no_large_one_gives_way_to_its_like() {
+        let spine = sized(400, 340);
+        assert_done(&fronts(&[spine, square(300)]), Some(at(0, 1)));
+        assert_done(&fronts(&[spine, square(299)]), Some(at(0, 0)));
+    }
+
+    #[test]
+    fn three_other_fronts_are_tried_at_most() {
+        let spine = sized(1200, 1020);
+        let mut offers = [PENDING; 6];
+        for next_one in 0..4 {
+            assert_eq!(next(&fronts(&offers)), download(0, next_one));
+            offers[next_one] = spine;
+        }
+        assert_done(&fronts(&offers), Some(at(0, 0)));
+        offers[4] = square(1200);
+        assert_done(&fronts(&offers), Some(at(0, 0)));
+    }
+
+    /// So a release with many broken fronts is not gone through.
+    #[test]
+    fn dropped_front_counts_among_the_four() {
+        const DROPPED: Offered = of_no_size(Dropped);
+        for first in [sized(1200, 1020), square(200)] {
+            for last in [PENDING, square(1200)] {
+                let offers = [first, DROPPED, DROPPED, DROPPED, last];
+                assert_done(&fronts(&offers), Some(at(0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn four_fronts_start_at_the_first_that_may_show() {
+        const DROPPED: Offered = of_no_size(Dropped);
+        assert_eq!(
+            next(&fronts(&[DROPPED, DROPPED, DROPPED, DROPPED, PENDING])),
+            download(0, 4)
+        );
+        let (unfolded, spine) = (sized(2000, 1000), sized(1200, 1020));
+        let mut offers = [unfolded, DROPPED, spine, DROPPED, DROPPED, PENDING, PENDING];
+        assert_eq!(next(&fronts(&offers)), download(0, 5));
+        offers[5] = DROPPED;
+        assert_done(&fronts(&offers), Some(at(0, 2)));
+    }
+
+    /// The same bound holds where the first are small.
+    #[test]
+    fn four_fronts_are_looked_at_for_a_large_one() {
+        let small = square(200);
+        let offers = [small, small, small, small, PENDING];
+        let mut keys = fronts(&offers);
+        keys[1].answer = Unasked;
+        assert_eq!(next(&keys), NextStep::Ask(1));
+        // What may not show is no front to stop at.
+        let unfolded = sized(2000, 1000);
+        let offers = [unfolded, unfolded, unfolded, unfolded, PENDING];
+        assert_eq!(next(&fronts(&offers)), download(0, 4));
+    }
+
+    #[test]
+    fn other_sources_are_not_searched_for_a_square_one() {
+        let spine = sized(1200, 1020);
+        let keys = album([NONE, NONE, There(vec![spine, PENDING]), Unasked, Unasked]);
+        assert_done(&keys, Some(at(2, 0)));
+    }
+
+    /// The cache has lost it, or its source says how large it is.
+    fn lost(cover: Offered) -> Offered {
+        Offered {
+            picture: Pending,
+            ..cover
+        }
+    }
+
+    #[test]
+    fn cover_that_was_passed_over_is_not_downloaded_again() {
+        let (spine, small) = (sized(1200, 1020), square(200));
+        let shown = square(900);
+        for before in [lost(spine), lost(small), lost(sized(2000, 1000))] {
+            assert_done(&fronts(&[before, shown]), Some(at(0, 1)));
+        }
+        assert_done(&fronts(&[spine, lost(spine), lost(small)]), Some(at(0, 0)));
+        assert_done(&fronts(&[lost(sized(2000, 1000))]), None);
+    }
+
+    #[test]
+    fn cover_that_is_lost_is_downloaded_where_it_is_to_show() {
+        let (spine, small) = (sized(1200, 1020), square(200));
+        let better = lost(square(900));
+        for before in [spine, lost(spine), small, sized(2000, 1000)] {
+            assert_eq!(next(&fronts(&[before, better])), download(0, 1));
+        }
+        // What is here shows meanwhile.
+        let keys = fronts(&[spine, better]);
+        assert_eq!(policy().automatic(&keys), Some(at(0, 0)));
+        // Of small ones only the largest, once nobody has a large one.
+        let mut keys = album([one(lost(small)), Unasked, one(small), NONE, NONE]);
+        assert_eq!(next(&keys), NextStep::Ask(1));
+        keys[1].answer = one(lost(square(250)));
+        assert_eq!(next(&keys), download(1, 0));
+        assert_eq!(policy().automatic(&keys), Some(at(2, 0)));
+        // It was tried within the hour.
+        keys[1].answer = one(Offered {
+            picture: Picture::NotNow,
+            ..square(250)
+        });
+        assert_eq!(next(&keys), NextStep::Wait);
     }
 }

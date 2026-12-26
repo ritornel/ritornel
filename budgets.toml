@@ -193,7 +193,12 @@
 # which picture shows and which albums lack a cover in the catalogue (58).
 # Local cover discovery and validation add 280 lines in the catalog. Reading
 # picture metadata from the bytes alone removes 18 in audio, for 262 net.
-max_shipped_loc = 252356
+# Judging covers by their size and shape, and looking for covers by suggested matches, add
+# 337: the search for a cover in the domain (131), which match a cover goes by, what
+# becomes of it with that, and the size that an offer keeps in the catalogue (149), the
+# keys that a suggestion has in the engine (11), and the setting, what was tried of each
+# picture and what shows meanwhile in the server (46).
+max_shipped_loc = 252693
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -348,7 +353,9 @@ shipped = true
 # Portraits of credited people add 91: who is looked for, when, and the setting.
 # Asking a source again for what an older reader stored adds 16, and asking Discogs about
 # the albums without a cover first 5. Comparing what shows by its picture takes 3.
-max_loc = 48857
+# Trying each picture of a key by itself, having a cover show while a larger one is waited
+# for, hiding one that may not show, and the setting for suggested matches add 46.
+max_loc = 48903
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -431,7 +438,8 @@ shipped = true
 # When a source that had nothing is asked again adds 24.
 # A policy for each kind of picture, and the larger of two first, add 90.
 # Which roles are a company's, who may have a portrait, and their policy add 89.
-max_loc = 14057
+# The search for a cover that is neither small nor far from square adds 131.
+max_loc = 14188
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -455,7 +463,9 @@ shipped = true
 # shows, by which a larger copy is told from a smaller one, adds 40.
 # Ranking local covers, resolving their paths, sharing decode results and
 # rechecking earlier picture metadata add 280 lines.
-max_loc = 19339
+# Covers by suggested matches, which follow each decision in its transaction and the
+# setting at start, and the size that an offer keeps, add 149.
+max_loc = 19488
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -468,7 +478,8 @@ shipped = true
 # A credit that may have no link takes 1.
 # What an artist is asked about by, and the stored form of their links, add 125.
 # Who a credit is, and the portraits that fit on the page, add 76.
-max_loc = 12911
+# The keys that a suggested match has, and the size of each offer for the policy, add 11.
+max_loc = 12922
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

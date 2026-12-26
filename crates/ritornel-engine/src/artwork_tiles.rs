@@ -7,7 +7,7 @@ use ritornel_contract::hex;
 
 use crate::artwork::{
     Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, At, LookedFor,
-    OfferId, PickedPicture, Picture, StoredOffer, StoredPicture, first_pixels,
+    OfferId, Offered as OfferedPicture, PickedPicture, Picture, StoredOffer, StoredPicture,
 };
 
 /// The ID of the tile that is the subject's own picture.
@@ -67,6 +67,7 @@ struct Offered<'a> {
     by: AskedBy,
     offer: &'a ArtworkOffer,
     picture: Option<&'a StoredPicture>,
+    edition_unsure: bool,
 }
 
 impl Offered<'_> {
@@ -88,7 +89,7 @@ impl Offered<'_> {
         let credit = self.offer.credit.clone().unzip();
         TileSource {
             key: self.by.source.clone(),
-            edition_unsure: self.by.kind.is_edition_unsure(),
+            edition_unsure: self.edition_unsure,
             credit: credit.0,
             credit_url: credit.1.flatten(),
         }
@@ -129,11 +130,13 @@ pub fn tiles(
     let asked = keys.iter().map(|key| {
         let answer = stored(&key.asked_by());
         let offers = answer.map(|answer| &answer.offers);
-        let pictures = offers.into_iter().flatten().map(|of| of.picture);
+        let offers = offers.into_iter().flatten().map(|of| OfferedPicture {
+            picture: of.picture,
+            size: of.offer.size,
+        });
         Asked {
             key: key.key.clone(),
-            answer: Answer::There(pictures.collect()),
-            pixels: answer.and_then(first_pixels),
+            answer: Answer::There(offers.collect()),
         }
     });
     let asked: Vec<Asked> = asked.collect();
@@ -145,6 +148,7 @@ pub fn tiles(
         let stored = choices.pictures.get(&of);
         (*picture != Picture::Dropped).then_some(Offered {
             key,
+            edition_unsure: choices.record.of.is_edition_unsure(of.0.kind),
             by: of.0,
             offer,
             picture: stored,
@@ -330,6 +334,7 @@ mod tests {
                 album: Some(&group),
                 release: Some(&release),
                 linked: &[],
+                is_suggested: false,
             }),
         };
         let mut answers: Vec<StoredAnswer> = Vec::new();

@@ -14,15 +14,15 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 
 use crate::artwork_decisions::project_choices;
 use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
-use crate::credit_store::{MatchIds, matches};
+use crate::credit_store::{MatchIds, cover_matches};
 use crate::curation_store::release_row;
 use crate::identification::public_id;
 use crate::library_store::Write;
 use crate::list::pages::group_and_release;
 use crate::list::{canonical_id, discography};
-use crate::match_row::match_in_force;
+use crate::match_row::cover_match;
 use crate::resolver_task::rows;
-use crate::{Catalog, Error, Id, WriteRequest};
+use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest};
 
 /// The BLAKE3 hash of a picture's bytes: its `image.content_hash`.
 pub(crate) type ContentHash = [u8; 32];
@@ -303,7 +303,8 @@ pub struct ArtworkOffer {
     pub reference: String,
     /// Where it is downloaded from.
     pub address: String,
-    /// How many pixels wide and high the source says that it is, if it says.
+    /// How many pixels wide and high it is, where that is known: as the source says, or as
+    /// what was downloaded was. The size of a crop is that of what it was cut from.
     pub size: Option<(u32, u32)>,
     /// The line to show with it, where the source asks for one, and the page that
     /// it links to, if it has one. Neither is empty.
@@ -342,19 +343,40 @@ pub enum KnownBy {
         /// Its title, as the library shows it. May be empty.
         title: String,
         /// Its match in force. It has no ID where there is none.
-        matched: MatchIds,
+        matched: CoverMatch,
     },
     /// An artist, by their MusicBrainz ID if they have one, or somebody credited, by
     /// the ID that they are kept by. They are never looked for by name.
     Artist(Option<Identifier>),
 }
 
+/// The match that the covers of an album are looked for by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoverMatch {
+    /// What it is matched to. There is no ID where it is not.
+    pub ids: MatchIds,
+    /// Whether that is only a suggestion, which counts here where the settings say so. Only
+    /// a key [of the archive](KeyKind::is_of_archive) comes from one, and whatever is
+    /// found by it may be of another edition.
+    pub is_suggested: bool,
+}
+
 impl SubjectState {
+    /// Whether it is an album that has no more than a suggested match.
+    pub fn is_suggested(&self) -> bool {
+        matches!(&self.known_by, KnownBy::Album { matched, .. } if matched.is_suggested)
+    }
+
+    /// Whether what is found of it by such a key may be of another edition.
+    pub fn is_edition_unsure(&self, by: KeyKind) -> bool {
+        by.is_edition_unsure() || self.is_suggested()
+    }
+
     /// The ID at a service that it goes by: what an album is matched to, or that of an
     /// artist or of somebody credited.
     pub fn matched(&self) -> Option<&Identifier> {
         match &self.known_by {
-            KnownBy::Album { matched, .. } => matched.to(),
+            KnownBy::Album { matched, .. } => matched.ids.to(),
             KnownBy::Artist(id) => id.as_ref(),
         }
     }
@@ -449,7 +471,11 @@ const SAME_PICTURE: &str = "status = 'pending'
       FROM artwork_offer WHERE rowid = ?1)";
 
 /// The release of this row, with its match.
-fn album(connection: &Connection, release: i64, matched: MatchIds) -> Result<SubjectState, Error> {
+fn album(
+    connection: &Connection,
+    release: i64,
+    matched: CoverMatch,
+) -> Result<SubjectState, Error> {
     let album = connection
         .prepare_cached(
             "SELECT r.public_uuid, coalesce(c.display_text, '') AS artist,
@@ -476,10 +502,11 @@ fn album(connection: &Connection, release: i64, matched: MatchIds) -> Result<Sub
 pub(crate) fn state_now(
     connection: &Connection,
     subject: SubjectRow,
+    by_suggestion: SuggestedCovers,
 ) -> Result<SubjectState, Error> {
     if subject.role == ArtworkRole::Cover {
-        let matched = match_in_force(connection, subject.id)?.map(MatchIds::from);
-        return album(connection, subject.id, matched.unwrap_or_default());
+        let matched = cover_match(connection, subject.id, by_suggestion)?;
+        return album(connection, subject.id, matched);
     }
     Ok(SubjectState {
         of: subject.of(connection)?,
@@ -489,9 +516,14 @@ pub(crate) fn state_now(
 }
 
 /// The same by what it is. Somebody credited is only what their ID says.
-fn state_of(connection: &Connection, of: ArtworkOf) -> Result<SubjectState, Error> {
+fn state_of(
+    connection: &Connection,
+    of: ArtworkOf,
+    by_suggestion: SuggestedCovers,
+) -> Result<SubjectState, Error> {
     let ArtworkOf::Person(person) = of else {
-        return state_now(connection, SubjectRow::find(connection, of)?);
+        let subject = SubjectRow::find(connection, of)?;
+        return state_now(connection, subject, by_suggestion);
     };
     Ok(SubjectState {
         of,
@@ -503,8 +535,12 @@ fn state_of(connection: &Connection, of: ArtworkOf) -> Result<SubjectState, Erro
 /// Whether a subject still is all that it was when a source was asked for pictures of
 /// it, or a picture was asked for: it has got no picture of its own since, and it has
 /// the same names and match. What a listener chose meanwhile changes none of that.
-fn is_still(connection: &Connection, state: &SubjectState) -> Result<bool, Error> {
-    match state_of(connection, state.of) {
+fn is_still(
+    connection: &Connection,
+    state: &SubjectState,
+    by_suggestion: SuggestedCovers,
+) -> Result<bool, Error> {
+    match state_of(connection, state.of, by_suggestion) {
         Ok(now) => Ok(now == *state),
         Err(Error::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
@@ -517,7 +553,9 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
-                o.width, o.height, o.credit_line, o.credit_url, o.status, p.public_uuid
+                coalesce(iif(l.subject_kind = 'album_cover', p.width, NULL), o.width) AS width,
+                coalesce(iif(l.subject_kind = 'album_cover', p.height, NULL), o.height) AS height,
+                o.credit_line, o.credit_url, o.status, p.public_uuid
          FROM artwork_lookup l
          LEFT JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
          LEFT JOIN image p ON p.id = o.image_id
@@ -601,26 +639,34 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
 
 /// Clears what shows for a subject where no source offers it any more, and
 /// else says of it what those that do say. An offer that was found by a match
-/// counts only while that match is in force, and what a listener picked is left as
-/// it is. Nothing takes the place of a cover here:
-/// [`ArtworkPolicy`](ritornel_domain::artwork::ArtworkPolicy) picks the next cover,
-/// and [`Covers`](crate::covers::Covers) knows whether its bytes are held.
-pub(crate) fn settle(write: &Write<'_>, subject: SubjectRow) -> Result<(), Error> {
+/// counts only while that match is in force, and may be another edition's while that is
+/// only suggested. What a listener picked is left as it is. Nothing takes the place of a
+/// cover here: [`ArtworkPolicy`](ritornel_domain::artwork::ArtworkPolicy) picks the next
+/// one, and [`Covers`](crate::covers::Covers) knows whether its bytes are held.
+pub(crate) fn settle(
+    write: &Write<'_>,
+    subject: SubjectRow,
+    by_suggestion: SuggestedCovers,
+) -> Result<(), Error> {
     let connection = write.connection();
     let goes_by = if subject.role == ArtworkRole::Cover {
-        match_in_force(connection, subject.id)?.map(MatchIds::from)
+        cover_match(connection, subject.id, by_suggestion)?
     } else {
-        artist_mbid(connection, subject.id)?.map(by_id)
+        let id = artist_mbid(connection, subject.id)?;
+        id.map(by_id).unwrap_or_default()
     };
     let of = Stored::of_row(connection, subject)?;
-    settle_by(write, &of, goes_by.unwrap_or_default())
+    settle_by(write, &of, goes_by)
 }
 
 /// Whoever goes by one ID, in the form of a match.
-fn by_id(id: Identifier) -> MatchIds {
-    MatchIds {
-        edition: Some(id),
-        album: None,
+fn by_id(id: Identifier) -> CoverMatch {
+    CoverMatch {
+        ids: MatchIds {
+            edition: Some(id),
+            album: None,
+        },
+        is_suggested: false,
     }
 }
 
@@ -628,19 +674,40 @@ fn by_id(id: Identifier) -> MatchIds {
 fn settle_by(
     write: &Write<'_>,
     of: &Stored,
-    MatchIds { edition, album }: MatchIds,
+    CoverMatch { ids, is_suggested }: CoverMatch,
 ) -> Result<(), Error> {
     let connection = write.connection();
-    let (edition_scheme, edition) = edition.map(|id| (id.scheme, id.value)).unzip();
-    let (album_scheme, album) = album.map(|id| (id.scheme, id.value)).unzip();
+    let (edition_scheme, edition) = ids.edition.map(|id| (id.scheme, id.value)).unzip();
+    let (album_scheme, album) = ids.album.map(|id| (id.scheme, id.value)).unzip();
+    let by_match = "(l.match_scheme, l.match_value) IN (
+             VALUES (:edition_scheme, :edition), (:album_scheme, :album))";
+    let [by_release, by_group] = [KeyKind::Release, KeyKind::ReleaseGroup].map(KeyKind::name);
+    // What was found by the release was stored for a match that may have been suggested then
+    // and is accepted now, or the other way round. All else says the same of both.
+    connection.execute(
+        &format!(
+            "UPDATE artwork_offer AS o SET edition_unsure = :suggested, rev = :rev
+             FROM artwork_lookup l
+             WHERE o.subject_kind = :kind AND o.subject_key = :key
+               AND o.key_kind = '{by_release}' AND o.edition_unsure <> :suggested
+               AND (l.subject_kind, l.subject_key, l.source, l.key_kind, l.lookup_key)
+                 = (o.subject_kind, o.subject_key, o.source, o.key_kind, o.lookup_key)
+               AND {by_match}"
+        ),
+        named_params! {
+            ":kind": of.role, ":key": of.key, ":suggested": is_suggested,
+            ":edition_scheme": edition_scheme, ":edition": edition,
+            ":album_scheme": album_scheme, ":album": album, ":rev": write.rev(),
+        },
+    )?;
     let offers = format!(
         "FROM artwork_offer o
          JOIN artwork_lookup l USING (subject_kind, subject_key, source, key_kind, lookup_key)
          WHERE o.subject_kind = d.subject_kind AND o.subject_key = d.subject_key
            AND o.key_kind <> '{PICKED}'
            AND (o.image_id, o.source, o.reference) = (d.image_id, d.source, d.reference)
-           AND (l.match_scheme IS NULL OR (l.match_scheme, l.match_value) IN (
-             VALUES (:edition_scheme, :edition), (:album_scheme, :album)))"
+           AND (l.match_scheme IS NULL OR ({by_match}
+             AND (NOT :suggested OR o.key_kind IN ('{by_release}', '{by_group}'))))"
     );
     let said = format!("(SELECT min(o.edition_unsure), o.credit_line, o.credit_url {offers})");
     let shows = "d.subject_kind = :kind AND d.subject_key = :key
@@ -651,7 +718,7 @@ fn settle_by(
              WHERE {shows} AND NOT EXISTS (SELECT 1 {offers})"
         ),
         named_params! {
-            ":kind": of.role, ":key": of.key,
+            ":kind": of.role, ":key": of.key, ":suggested": is_suggested,
             ":edition_scheme": edition_scheme, ":edition": edition,
             ":album_scheme": album_scheme, ":album": album,
         },
@@ -663,7 +730,7 @@ fn settle_by(
              WHERE {shows} AND (edition_unsure, credit_line, credit_url) IS NOT {said}"
         ),
         named_params! {
-            ":kind": of.role, ":key": of.key,
+            ":kind": of.role, ":key": of.key, ":suggested": is_suggested,
             ":edition_scheme": edition_scheme, ":edition": edition,
             ":album_scheme": album_scheme, ":album": album, ":rev": write.rev(),
         },
@@ -698,6 +765,7 @@ pub(crate) fn forget_found_by<'a>(
     write: &Write<'_>,
     release: i64,
     refused: impl Iterator<Item = &'a Identifier>,
+    by_suggestion: SuggestedCovers,
 ) -> Result<(), Error> {
     let connection = write.connection();
     let mut images = BTreeSet::new();
@@ -719,7 +787,7 @@ pub(crate) fn forget_found_by<'a>(
             of,
         )?;
     }
-    settle(write, SubjectRow::cover(release))?;
+    settle(write, SubjectRow::cover(release), by_suggestion)?;
     prune(connection, &images)?;
     Ok(())
 }
@@ -757,10 +825,10 @@ pub(crate) fn offer_row(
 /// when the picture was asked for.
 fn waiting_row(
     connection: &Connection,
-    state: &SubjectState,
+    (state, by_suggestion): (&SubjectState, SuggestedCovers),
     of: &OfferId,
 ) -> Result<Option<i64>, Error> {
-    if !is_still(connection, state)? {
+    if !is_still(connection, state, by_suggestion)? {
         return Ok(None);
     }
     offer_row(connection, of, "pending")
@@ -851,6 +919,7 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
            height = CASE WHEN address = excluded.address
              THEN coalesce(excluded.height, height) ELSE excluded.height END,
            credit_line = excluded.credit_line, credit_url = excluded.credit_url,
+           edition_unsure = excluded.edition_unsure,
            cassette_only = excluded.cassette_only, updated_at_ms = excluded.updated_at_ms,
            rev = excluded.rev",
     )?;
@@ -862,14 +931,15 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
             ":kind": kind,
             ":key": by.value, ":reference": offer.reference, ":order": order,
             ":address": offer.address, ":width": width, ":height": height, ":line": line,
-            ":url": url, ":unsure": by.kind.is_edition_unsure(),
+            ":url": url, ":unsure": answer.of.is_edition_unsure(by.kind),
             ":cassette": answer.cassette_only, ":now": now, ":rev": rev,
         })?;
     }
     // What another key found already is not downloaded again. The picture that an artist
     // has by a pick may be none to show without it.
     connection.execute(
-        "UPDATE artwork_offer AS o SET (status, image_id) = (s.status, s.image_id)
+        "UPDATE artwork_offer AS o SET (status, image_id, width, height)
+           = (s.status, s.image_id, coalesce(s.width, o.width), coalesce(s.height, o.height))
          FROM artwork_offer s
          WHERE (o.subject_kind, o.subject_key, o.source, o.key_kind, o.lookup_key)
              = (?1, ?2, ?3, ?4, ?5)
@@ -1023,7 +1093,7 @@ impl Catalog {
             if role != ArtworkRole::Cover {
                 for id in artists_wanted(connection, role)? {
                     let subject = SubjectRow { role, id };
-                    let state = state_now(connection, subject)?;
+                    let state = state_now(connection, subject, self.suggested_covers)?;
                     let record = record(connection, state)?;
                     // One who has lost it may still show what was found by it.
                     if record.of.matched().is_some() || record.shown.is_some() {
@@ -1032,7 +1102,7 @@ impl Catalog {
                 }
                 return Ok(records);
             }
-            let mut matches = matches(connection)?;
+            let mut matches = cover_matches(connection, self.suggested_covers)?;
             let wanted: Vec<i64> = rows(
                 connection,
                 "SELECT r.id FROM release r
@@ -1055,7 +1125,8 @@ impl Catalog {
     /// One album, artist or person, with what is stored of its pictures for this role.
     /// `None` when there is no such album or artist.
     pub fn artwork_record(&self, of: ArtworkOf) -> Result<Option<ArtworkRecord>, Error> {
-        self.read_snapshot(|connection| match state_of(connection, of) {
+        let state = |connection: &_| state_of(connection, of, self.suggested_covers);
+        self.read_snapshot(|connection| match state(connection) {
             Ok(of) => record(connection, of).map(Some),
             Err(Error::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
@@ -1071,8 +1142,9 @@ impl Catalog {
                 "a picture's key comes from a match, and there is none",
             ));
         }
+        let by_suggestion = self.suggested_covers;
         let stored = self.write_artwork(move |write| {
-            if !is_still(write.connection(), &answer.of)? {
+            if !is_still(write.connection(), &answer.of, by_suggestion)? {
                 return Ok(None);
             }
             write_answer(write, &answer)?;
@@ -1081,13 +1153,38 @@ impl Catalog {
         Ok(stored.is_some())
     }
 
+    /// Has the covers of the albums with a suggested match follow whether this run looks for
+    /// covers by those, as the one before may not have or did. Nothing is written where all
+    /// is as it should be.
+    pub(crate) fn settle_suggested_covers(&self) -> Result<(), Error> {
+        let by_suggestion = self.suggested_covers;
+        let settled = self.write_artwork(move |write| {
+            let connection = write.connection();
+            let before = connection.total_changes();
+            let suggested: Vec<i64> = rows(
+                connection,
+                "SELECT release_id FROM release_identification i
+                 WHERE outcome = 'suggested' AND EXISTS (
+                   SELECT 1 FROM artwork_lookup
+                   WHERE entity_id = i.release_id AND match_scheme IS NOT NULL)",
+                |row| row.get("release_id"),
+            )?;
+            for release in suggested {
+                settle(write, SubjectRow::cover(release), by_suggestion)?;
+            }
+            Ok((connection.total_changes() > before).then(String::new))
+        });
+        settled.map(drop)
+    }
+
     /// Marks an offer that waits for its picture as one that can never be used, with
     /// every other of the same picture, unless its subject is anything else by now
     /// than when the picture was asked for.
     pub fn drop_offer(&self, state: SubjectState, of: OfferId) -> Result<(), Error> {
+        let by_suggestion = self.suggested_covers;
         self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = waiting_row(connection, &state, &of)? else {
+            let Some(offer) = waiting_row(connection, (&state, by_suggestion), &of)? else {
                 return Ok(None);
             };
             connection.execute(
@@ -1141,13 +1238,17 @@ impl Catalog {
         of: OfferId,
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, Error> {
-        let (width, height) = picture.cut_from().unzip();
-        let picture = picture.facts().clone();
+        let picture = (picture.cut_from(), picture.facts().clone());
+        let by_suggestion = self.suggested_covers;
         let art = self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = waiting_row(connection, &state, &of)? else {
+            let Some(offer) = waiting_row(connection, (&state, by_suggestion), &of)? else {
                 return Ok(None);
             };
+            let (cut_from, picture) = picture;
+            // It is told by once the cache has lost the picture.
+            let size = cut_from.or(picture.width.zip(picture.height));
+            let (width, height) = size.unzip();
             let image = image_row(write, &picture)?;
             connection.execute(
                 &format!(
