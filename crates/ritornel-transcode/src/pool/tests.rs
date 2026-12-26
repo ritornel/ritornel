@@ -10,9 +10,7 @@ use std::sync::mpsc;
 const WAIT: Duration = Duration::from_secs(60);
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(name)
+    Path::new("../../fixtures/audio").join(name)
 }
 
 struct Setup {

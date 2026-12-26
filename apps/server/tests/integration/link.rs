@@ -1353,7 +1353,7 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
     bounded(async {
         let scratch = Scratch::new();
         // Two more songs beside the album, each with a master of its own.
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         for (folder, fixture) in [
             ("Somebody Else", "a.retagged.flac"),
             ("Field Notes", "b.no-artist.flac"),
@@ -1610,7 +1610,7 @@ async fn a_satellites_stop_ends_its_pull_and_leaves_nothing_behind() {
 async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song() {
     bounded(async {
         let scratch = Scratch::new();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         let music = scratch.data_dir("music");
         std::fs::create_dir(&music).unwrap();
         // A scannable WAV whose header declares an unsupported 999 Hz sample rate.
@@ -3332,7 +3332,7 @@ async fn cache_routes_require_a_link_and_serve_the_exact_pinned_bytes() {
         };
 
         // Seed the cache with the production pool, independent of PATH.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
+        let path = PathBuf::from("../../fixtures/audio/a.flac");
         let master = Master {
             asset: AudioAsset {
                 scheme: 1,
@@ -5325,7 +5325,7 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
 
     bounded(async {
         let scratch = Scratch::new();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         let extra = scratch.0.0.join("music").join("Somebody Else");
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
@@ -5816,7 +5816,7 @@ async fn cached_track_revalidates_and_plays_new_revision_while_hub_is_online() {
 
         // While the hub is online, both replace entry 0's audio file with
         // `a.id3v1.flac` (bumping its copy revision) AND update its rating.
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         let replacement = fixtures.join("a.id3v1.flac");
         let replacement_size = std::fs::metadata(&replacement).unwrap().len();
         std::fs::copy(&replacement, &audio_file).unwrap();
@@ -5928,7 +5928,7 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
 
     bounded(async {
         let scratch = Scratch::new();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         let extra = scratch.0.0.join("music").join("Somebody Else");
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();

@@ -567,9 +567,7 @@ fn closed_words(schema: &Value) -> Option<String> {
 /// Holds the committed `file`, from the repository root, to what the
 /// contract generates, or writes it when [`BLESS`] is set.
 pub(super) fn committed_is(file: &str, produced: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(file);
+    let path = Path::new("../..").join(file);
     if std::env::var_os(BLESS).is_some() {
         std::fs::write(&path, produced).unwrap();
         return;
@@ -638,9 +636,7 @@ fn version_file(digest: &str) -> String {
 /// `scripts/check-contract.py`; here, that the file is this build's.
 #[test]
 fn the_version_file_is_this_builds_version_and_wire() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(VERSION_FILE);
+    let path = Path::new("../..").join(VERSION_FILE);
     let digest = wire_digest(&generate());
     let committed = std::fs::read_to_string(&path).unwrap_or_default();
     let field = |name: &str| {

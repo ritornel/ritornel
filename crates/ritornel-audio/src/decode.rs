@@ -1043,7 +1043,7 @@ mod channel_discovery_tests {
                 self.0.push(count);
             }
         }
-        let clean = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.m4a");
+        let clean = PathBuf::from("../../fixtures/audio/a.m4a");
         let scratch = tempfile::tempdir().unwrap();
         let damaged = scratch.path().join("skipped.m4a");
         let mut bytes = std::fs::read(&clean).unwrap();
@@ -1077,8 +1077,8 @@ mod channel_discovery_tests {
 
     #[test]
     fn discovering_channels_preserves_the_first_packet() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
-        let mut source = Source::open(&path, 0).unwrap();
+        let path = Path::new("../../fixtures/audio/a.flac");
+        let mut source = Source::open(path, 0).unwrap();
         source.channels = 0;
         source.discover_channels().unwrap();
         assert_eq!(source.spec(), (16_000, 1));

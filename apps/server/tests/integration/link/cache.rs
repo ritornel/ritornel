@@ -259,7 +259,7 @@ async fn a_restarted_satellite_with_nothing_kept_asks_its_hub_what_it_is_paused_
 async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
     bounded(async {
         let scratch = Scratch::new();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         let music = scratch.data_dir("music");
         for (folder, fixture, cover) in [
             (

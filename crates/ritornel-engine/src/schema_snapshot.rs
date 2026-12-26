@@ -63,9 +63,7 @@ fn dump(database: &str, migrations: &[Migration]) -> String {
 }
 
 fn check(file: &str, database: &str, migrations: &[Migration]) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schema")
-        .join(file);
+    let path = Path::new("../../schema").join(file);
     let produced = dump(database, migrations);
     if std::env::var_os(BLESS).is_some() {
         std::fs::write(&path, &produced).unwrap();
@@ -233,8 +231,8 @@ fn replica_schema_matches_the_committed_snapshot() {
     assert_eq!(views, 0);
     assert_eq!(tables_without_rev(&conn), vec!["artist_image", "listener"]);
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/replica.sql");
-    let committed = std::fs::read_to_string(&path).unwrap();
+    let path = Path::new("../../schema/replica.sql");
+    let committed = std::fs::read_to_string(path).unwrap();
     assert_eq!(committed.trim(), ritornel_store::REPLICA_SCHEMA.trim());
 
     let tables: Vec<String> = conn

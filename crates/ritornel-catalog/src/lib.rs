@@ -128,5 +128,5 @@ impl Deref for Catalog {
 
 #[cfg(test)]
 fn fixtures() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio")
+    std::path::PathBuf::from("../../fixtures/audio")
 }

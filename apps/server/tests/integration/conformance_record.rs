@@ -442,8 +442,7 @@ fn project_capabilities_for_build(value: &mut Value) {
 }
 
 fn fixture_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/ritornel-client/tests/conformance/fixtures")
+    Path::new("../../crates/ritornel-client/tests/conformance/fixtures")
         .join(format!("{name}.json"))
 }
 

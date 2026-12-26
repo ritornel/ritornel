@@ -9,9 +9,7 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 fn fixture(codec: Codec) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(format!("a.{}", codec.extension()))
+    Path::new("../../fixtures/audio").join(format!("a.{}", codec.extension()))
 }
 
 fn audio_hash(path: &Path) -> String {

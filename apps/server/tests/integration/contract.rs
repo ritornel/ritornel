@@ -389,7 +389,7 @@ async fn creating_a_library_makes_the_server_its_hub(via: Via) {
 /// A folder of the audio fixtures under the test's own directory: three
 /// files that are audio, and one that is not.
 fn music(running: &Running) -> PathBuf {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let fixtures = Path::new("../../fixtures/audio");
     let folder = running.scratch.0.join("music");
     for (to, fixture) in [
         ("Tin Weather/02.flac", "a.flac"),
@@ -2464,8 +2464,8 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
 
         let music = running.scratch.0.join("music");
         std::fs::create_dir_all(&music).unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
-        std::fs::copy(&fixture, music.join("a.flac")).unwrap();
+        let fixture = Path::new("../../fixtures/audio/a.flac");
+        std::fs::copy(fixture, music.join("a.flac")).unwrap();
 
         let source = owner
             .call::<SourcesAdd>(&SourcesAddParams {

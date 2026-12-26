@@ -698,8 +698,7 @@ mod tests {
         let open = |path: &std::path::Path| {
             ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()
         };
-        let fixtures =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = std::path::Path::new("../../fixtures/audio");
         for file in ["a.flac", "b.flac"] {
             std::fs::copy(fixtures.join(file), root.join(file)).unwrap();
         }

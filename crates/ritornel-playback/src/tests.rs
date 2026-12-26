@@ -5759,15 +5759,15 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
         }
     }
 
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac");
-    let other_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/b.flac");
+    let fixture = Path::new("../../fixtures/audio/a.flac");
+    let other_fixture = Path::new("../../fixtures/audio/b.flac");
     let dir = tempfile::Builder::new()
         .prefix("ritornel-resume-check-")
         .tempdir()
         .unwrap();
     let path = dir.path().join("track.flac");
     let before = dir.path().join("before.flac");
-    std::fs::copy(&fixture, &path).unwrap();
+    std::fs::copy(fixture, &path).unwrap();
     let initial_facts = super::FileFacts::of(&std::fs::metadata(&path).unwrap());
 
     let mut rig = Rig::new();
@@ -5829,7 +5829,7 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
     // path leaves the open handle untouched, so a short-pause resume plays on
     // across every platform (Unix and Windows alike).
     std::fs::rename(&path, &before).unwrap();
-    std::fs::copy(&other_fixture, &path).unwrap();
+    std::fs::copy(other_fixture, &path).unwrap();
     let req = rig.request("playback.resume");
     player.resume(req, &rig.server, Some(&catalog)).unwrap();
     assert_eq!(player.status(), Status::Playing);

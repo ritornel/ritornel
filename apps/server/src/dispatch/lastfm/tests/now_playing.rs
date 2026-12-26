@@ -54,9 +54,7 @@ impl Hub {
         let folder = dir.path().join("music");
         std::fs::create_dir(&folder).unwrap();
         for name in ["b.flac", "a.retagged.flac"] {
-            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/audio")
-                .join(name);
+            let source = std::path::Path::new("../../fixtures/audio").join(name);
             std::fs::copy(source, folder.join(name)).unwrap();
         }
         let added = call(

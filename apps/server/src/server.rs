@@ -1215,8 +1215,7 @@ mod tests {
             let music = scratch.path().join("album");
             std::fs::create_dir(&music).unwrap();
             std::fs::copy(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/audio/a.flac"),
+                std::path::Path::new("../../fixtures/audio/a.flac"),
                 music.join("one.flac"),
             )
             .unwrap();
@@ -1960,8 +1959,7 @@ mod tests {
             let music = scratch.path().join("album");
             std::fs::create_dir(&music).unwrap();
             std::fs::copy(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/audio/a.flac"),
+                std::path::Path::new("../../fixtures/audio/a.flac"),
                 music.join("one.flac"),
             )
             .unwrap();
@@ -2899,8 +2897,7 @@ mod tests {
         let data_dir = scratch.path().join("data");
         let music = scratch.path().join("music");
         std::fs::create_dir_all(music.join("Split Album")).unwrap();
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/b.flac");
+        let fixture = std::path::Path::new("../../fixtures/audio/b.flac");
         std::fs::copy(fixture, music.join("Split Album/01.flac")).unwrap();
         std::fs::write(music.join("Split Album/cover.png"), &png).unwrap();
 

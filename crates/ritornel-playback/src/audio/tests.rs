@@ -35,9 +35,7 @@ const NO_META: TrackMeta = TrackMeta {
 };
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(name)
+    Path::new("../../fixtures/audio").join(name)
 }
 
 /// Every sample the pipeline makes of a file, from `start_ms`, for an
@@ -64,12 +62,7 @@ const AS_IS: OutputSpec = OutputSpec {
 };
 
 fn decoded_by_ffmpeg(name: &str) -> Vec<u8> {
-    std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/decoded")
-            .join(name),
-    )
-    .unwrap()
+    std::fs::read(Path::new("../../fixtures/decoded").join(name)).unwrap()
 }
 
 fn flac_reference() -> Vec<i16> {
@@ -621,13 +614,13 @@ fn an_opus_seek_plays_the_audible_suffix() {
 fn seeking_into_the_final_page_of_a_longer_opus_file_keeps_both_stereo_channels_in_time() {
     // libopus lowdelay encode: 32 s of silence, then 1.437 s of 440 Hz
     // on the left and 660 Hz on the right. The final page has padding.
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/audio/seek.opus");
-    let source = Source::open(&path, 0).unwrap();
+    let path = Path::new("src/audio/seek.opus");
+    let source = Source::open(path, 0).unwrap();
     assert_eq!(source.info.duration_ms, Some(33_437));
     assert_eq!(source.spec(), (48_000, 2));
     let whole = decoded_source(source, STEREO_48K);
     let from = 33_213;
-    let suffix = decoded_source(Source::open(&path, from).unwrap(), STEREO_48K);
+    let suffix = decoded_source(Source::open(path, from).unwrap(), STEREO_48K);
     assert_eq!(suffix.len(), (33_437 - from as usize) * 48 * 2);
     let expected = &whole[from as usize * 48 * 2..];
     let peak_error = suffix

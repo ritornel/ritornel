@@ -22,9 +22,7 @@ use ritornel_server::{Bounds, HeldDir, Listen, Run, Server, WatchRun};
 use super::support::{Scratch, WAIT, key};
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(name)
+    Path::new("../../fixtures/audio").join(name)
 }
 
 #[tokio::test]

@@ -3,9 +3,7 @@ use crate::testing::{CountingEntropy, FixedClock};
 use std::sync::Arc;
 
 fn fixture(codec: Codec) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(format!("a.{}", codec.extension()))
+    Path::new("../../fixtures/audio").join(format!("a.{}", codec.extension()))
 }
 
 fn pin(n: u8) -> Pin {

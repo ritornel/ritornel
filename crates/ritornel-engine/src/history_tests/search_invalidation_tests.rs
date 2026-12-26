@@ -288,10 +288,7 @@ pub(super) fn listen_record(
 
 #[test]
 fn every_write_that_may_leave_search_index_is_listed() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap();
+    let workspace = Path::new("../..");
     assert_eq!(when_marked_writes(workspace), WHEN_MARKED);
 }
 
