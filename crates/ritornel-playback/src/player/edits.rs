@@ -278,19 +278,15 @@ impl Player {
         }
     }
 
-    /// Reads again what the listener has said of the track the player is
-    /// on, after a rating was set. Whether it changed.
+    /// Reads again what the listener has said of the track the player is on,
+    /// after a rating was set, and its cover, after that changed. Whether either
+    /// did.
     pub fn said_again(&mut self, library: &dyn Catalog) -> Result<bool, Error> {
-        let Some(display) = &mut self.display else {
+        let Some(mut again) = self.display.clone() else {
             return Ok(false);
         };
-        let before = (display.rating, display.loved);
-        library.said_again(display)?;
-        let changed = before != (display.rating, display.loved);
-        if changed {
-            self.revision += 1;
-        }
-        Ok(changed)
+        library.said_again(&mut again)?;
+        Ok(self.apply_said_again(&again))
     }
 
     /// Sets the volume, whether it is muted, shuffle and repeat, in one

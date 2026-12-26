@@ -28,10 +28,9 @@ impl InvalidationSet {
     /// What is found or decided about which album a release is changed. Nothing
     /// else shows it, so [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out.
     pub const IDENTIFICATION: Self = Self(1 << 5);
-    /// What is offered as a cover, or which downloaded one shows, changed. It is no
-    /// part of the catalog and of nothing that a device is sent, so
-    /// [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out. No
-    /// [`LibraryChange`] tells of it yet.
+    /// Which downloaded cover shows changed. It is no part of the catalog and of
+    /// nothing that a device is sent, so [`ALL_VISIBLE`](Self::ALL_VISIBLE)
+    /// leaves it out. What services offer is shown nowhere and marks nothing.
     pub const ARTWORK: Self = Self(1 << 6);
 
     /// Every user-visible library change (`MEMBERSHIP | METADATA | STATS | RATINGS`).
@@ -67,6 +66,9 @@ impl InvalidationSet {
         if self.contains(Self::IDENTIFICATION) {
             out.push(LibraryChange::Identification);
         }
+        if self.contains(Self::ARTWORK) {
+            out.push(LibraryChange::Artwork);
+        }
         out
     }
 }
@@ -99,7 +101,7 @@ mod tests {
     fn union_preserves_canonical_library_change_order() {
         let mut set = InvalidationSet::RATINGS | InvalidationSet::MEMBERSHIP;
         set |= InvalidationSet::STATS | InvalidationSet::PORTRAITS;
-        set |= InvalidationSet::IDENTIFICATION;
+        set |= InvalidationSet::IDENTIFICATION | InvalidationSet::ARTWORK;
         // Changed credits are told by whoever fetched them, with the albums.
         let all = LibraryChange::ALL.iter();
         let all = all.filter(|of| **of != LibraryChange::Credits).cloned();
@@ -108,10 +110,10 @@ mod tests {
     }
 
     #[test]
-    fn artwork_is_told_by_no_library_change() {
-        assert!(!InvalidationSet::ARTWORK.is_empty());
+    fn artwork_is_a_change_of_its_own() {
+        let told = InvalidationSet::ARTWORK.library_changes();
+        assert_eq!(told, [LibraryChange::Artwork]);
         assert!(!InvalidationSet::ALL_VISIBLE.contains(InvalidationSet::ARTWORK));
-        assert!(InvalidationSet::ARTWORK.library_changes().is_empty());
     }
 
     #[test]

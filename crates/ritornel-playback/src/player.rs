@@ -1065,19 +1065,20 @@ impl Player {
             .collect()
     }
 
-    /// Applies fresh rating/loved values for the current track, read off the
-    /// player lock. Returns whether the displayed state changed.
-    pub fn apply_said_again(&mut self, appearance: Id, rating: Option<i64>, loved: bool) -> bool {
+    /// Applies the rating, the love and the cover of the current track as they
+    /// were read again off the player lock. Returns whether the displayed state
+    /// changed.
+    pub fn apply_said_again(&mut self, again: &TrackDisplay) -> bool {
         let Some(display) = &mut self.display else {
             return false;
         };
-        if display.appearance != appearance {
+        if display.appearance != again.appearance {
             return false;
         }
-        let changed = (display.rating, display.loved) != (rating, loved);
+        let said = |of: &TrackDisplay| (of.rating, of.loved, of.art);
+        let changed = said(display) != said(again);
         if changed {
-            display.rating = rating;
-            display.loved = loved;
+            (display.rating, display.loved, display.art) = said(again);
             self.revision += 1;
         }
         changed

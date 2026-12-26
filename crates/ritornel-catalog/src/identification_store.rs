@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::identification::{Evidence, EvidenceHashes, Releases, public_id};
-use crate::match_decisions::{as_seen, by_hand};
+use crate::match_decisions::{ByHand, as_seen, by_hand};
 use crate::match_row::{RowReader, found, is_refused, outcome};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
 use crate::stored_match::StoredMatch;
@@ -142,6 +142,42 @@ pub struct IdentificationCounts {
 /// The releases that a check found to identify, with what each was identified by
 /// then.
 pub type PendingEvidence = BTreeMap<Id, EvidenceHashes>;
+
+/// A release, with what was found about it, unless that was refused, and what was
+/// decided by hand.
+type Standing = (Id, Option<StoredDecision>, ByHand);
+
+/// Every release of the library with what is decided about it.
+fn standing(connection: &Connection) -> Result<Vec<Standing>, Error> {
+    let releases: Vec<(i64, Id)> = rows(
+        connection,
+        "SELECT id, public_uuid FROM release r
+         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
+        |row| Ok((row.get("id")?, Id::from_bytes(row.get("public_uuid")?))),
+    )?;
+    let mut by_hand = by_hand(connection)?;
+    let mut decisions = decisions(connection)?;
+    let decided = releases.into_iter().map(|(row, release)| {
+        let on = by_hand.remove(&row).unwrap_or_default();
+        let found = decisions.remove(&release);
+        (release, found.filter(|found| !is_refused(found, &on)), on)
+    });
+    Ok(decided.collect())
+}
+
+/// Whether a release is still to be identified, of those that were `pending` at the
+/// last check: nobody chose its album, and nothing was decided since of the same
+/// evidence with these versions. What is `found` is no more than what was not
+/// refused.
+fn is_outstanding(
+    release: Id,
+    (pending, versions): (&PendingEvidence, &Versions),
+    found: Option<&StoredDecision>,
+    on: &ByHand,
+) -> bool {
+    let stands = |now| found.is_some_and(|of| of.evidence == now && of.versions == *versions);
+    on.chosen.is_none() && pending.get(&release).is_some_and(|now| !stands(*now))
+}
 
 /// How far the library has come, or `None` while the catalog has yet to show
 /// the last change to it.
@@ -367,29 +403,13 @@ impl Catalog {
         pending: Option<(&PendingEvidence, &Versions)>,
     ) -> Result<IdentificationCounts, Error> {
         self.read_snapshot(|connection| {
-            let releases: Vec<(i64, Id)> = rows(
-                connection,
-                "SELECT id, public_uuid FROM release r
-                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
-                |row| Ok((row.get("id")?, Id::from_bytes(row.get("public_uuid")?))),
-            )?;
-            let mut by_hand = by_hand(connection)?;
-            let mut decisions = decisions(connection)?;
             let mut counts = IdentificationCounts::default();
             let mut decided = BTreeMap::<_, u32>::new();
             let mut outstanding = 0;
-            for (row, release) in releases {
-                let on = by_hand.remove(&row).unwrap_or_default();
-                let found = decisions.remove(&release);
-                let found = found.filter(|found| !is_refused(found, &on));
-                let is_left = pending.is_some_and(|(pending, versions)| {
-                    let stands = |now| {
-                        let mut found = found.iter();
-                        found.any(|of| of.evidence == now && of.versions == *versions)
-                    };
-                    pending.get(&release).is_some_and(|now| !stands(*now))
-                });
-                outstanding += u32::from(is_left && on.chosen.is_none());
+            for (release, found, on) in standing(connection)? {
+                let is_left = pending
+                    .is_some_and(|pending| is_outstanding(release, pending, found.as_ref(), &on));
+                outstanding += u32::from(is_left);
                 counts.releases += 1;
                 match outcome(found.as_ref(), &on) {
                     IdentificationOutcome::Pending => counts.undecided += 1,
@@ -412,6 +432,21 @@ impl Catalog {
             counts.decisions = decided.collect();
             counts.outstanding = pending.map(|_| outstanding);
             Ok(counts)
+        })
+    }
+
+    /// The releases that count as outstanding by
+    /// [`identification_counts`](Self::identification_counts).
+    pub fn yet_to_identify(
+        &self,
+        pending: (&PendingEvidence, &Versions),
+    ) -> Result<BTreeSet<Id>, Error> {
+        self.read_snapshot(|connection| {
+            let releases = standing(connection)?.into_iter();
+            let left = releases.filter(|(release, found, on)| {
+                is_outstanding(*release, pending, found.as_ref(), on)
+            });
+            Ok(left.map(|(release, ..)| release).collect())
         })
     }
 

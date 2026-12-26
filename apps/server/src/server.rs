@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
+use crate::artwork::CoverServices;
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
 #[cfg(feature = "transcode")]
@@ -377,17 +378,26 @@ impl Server {
         let policy = Arc::new(run.identification.policy()?);
         let (catalogue, online) =
             crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)).unzip();
-        #[cfg(feature = "musicbrainz")]
-        let credits = online.as_ref().filter(|_| enabled).map(|online| {
-            let discogs = run.lookups.discogs.then(|| run.discogs.service());
-            online.credits(discogs.flatten(), run.lookups)
-        });
-        #[cfg(not(feature = "musicbrainz"))]
-        let credits = None;
         let lookups = crate::Lookups {
             enabled,
             ..run.lookups
         };
+        #[cfg(feature = "musicbrainz")]
+        let (discogs, of_pictures) = Some(())
+            .filter(|()| enabled && lookups.discogs)
+            .and_then(|()| run.discogs.service())
+            .unzip();
+        // Its releases are found by MusicBrainz's links.
+        #[cfg(not(feature = "musicbrainz"))]
+        let of_pictures = None;
+        #[cfg(feature = "musicbrainz")]
+        let credits = online
+            .as_ref()
+            .filter(|_| enabled)
+            .map(|online| online.credits(discogs, lookups));
+        #[cfg(not(feature = "musicbrainz"))]
+        let credits = None;
+        let covers = CoverServices::new(lookups, &run.artwork, of_pictures)?;
         let lookups = LookupRun::new(lookups, &run.musicbrainz, &run.discogs, &run.origins);
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
@@ -411,6 +421,7 @@ impl Server {
                 catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
                 online: online.filter(|_| enabled && run.lookups.musicbrainz),
                 credits,
+                covers,
                 lookups,
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
@@ -467,6 +478,8 @@ impl Server {
         background.spawn(crate::search_warm::run(Arc::clone(&core)));
         background.spawn(crate::identifying::run(Arc::clone(&core), policy));
         background.spawn(crate::crediting::run(Arc::clone(&core)));
+        background.spawn(crate::artwork::run(Arc::clone(&core)));
+        background.spawn(crate::artwork::follow(Arc::clone(&core)));
         background.spawn(crate::lookup_hints::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.

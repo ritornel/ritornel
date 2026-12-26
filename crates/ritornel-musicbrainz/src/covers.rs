@@ -41,6 +41,12 @@ pub struct CoverArtArchive {
 }
 
 impl CoverArtArchive {
+    /// What it is, and the pace that it is asked at.
+    pub const DESCRIPTION: &Description = &DESCRIPTION;
+
+    /// Where it is.
+    pub const BASE_URL: &str = BASE_URL;
+
     /// The client of the archive. Nothing is sent.
     pub fn new() -> Result<Self, Error> {
         let client = Client::new(&DESCRIPTION, BASE_URL, None)?.with(HABITS);

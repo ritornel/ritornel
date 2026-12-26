@@ -174,9 +174,8 @@ fn cover(data_dir: &Path) {
         credit: None,
     };
     let answer = CoverAnswer {
-        release,
+        of: library.cover_record(release).unwrap().unwrap().of,
         by: by.clone(),
-        matched: None,
         cassette_only: false,
         offers: vec![offer],
     };

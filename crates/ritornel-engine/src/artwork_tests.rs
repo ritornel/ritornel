@@ -9,7 +9,7 @@ use ritornel_domain::artwork::KeyKind;
 use ritornel_domain::identify::Identifier;
 use ritornel_playback::Catalog as _;
 
-use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, OfferId};
+use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, CoverSubject, OfferId};
 use crate::covers::{CoverError, Covers, FetchedPicture};
 use crate::scan_tests::Rig;
 use crate::testing::{CountingEntropy, FixedClock};
@@ -58,15 +58,17 @@ pub(crate) fn by(kind: KeyKind) -> AskedBy {
     }
 }
 
-/// Stores that the source has these pictures, found by a match where the key
-/// comes from one.
-pub(crate) fn answer(
-    library: &LibraryStore,
-    release: Id,
-    kind: KeyKind,
-    matched: Option<Identifier>,
-    references: &[&str],
-) {
+/// The release, as its covers are looked for by it now.
+pub(crate) fn subject(library: &LibraryStore, release: Id) -> CoverSubject {
+    library.cover_record(release).unwrap().unwrap().of
+}
+
+/// Stores that the source has these pictures.
+pub(crate) fn answer(library: &LibraryStore, release: Id, kind: KeyKind, references: &[&str]) {
+    answer_by(library, release, by(kind), references);
+}
+
+fn answer_by(library: &LibraryStore, release: Id, by: AskedBy, references: &[&str]) {
     let offers = references.iter().map(|reference| CoverOffer {
         reference: (*reference).to_owned(),
         address: format!("https://pictures.invalid/{reference}"),
@@ -74,13 +76,12 @@ pub(crate) fn answer(
         credit: None,
     });
     let answer = CoverAnswer {
-        release,
-        by: by(kind),
-        matched,
+        of: subject(library, release),
+        by,
         cassette_only: false,
         offers: offers.collect(),
     };
-    library.store_cover_answer(answer).unwrap();
+    assert!(library.store_cover_answer(answer).unwrap());
 }
 
 pub(crate) fn offer(release: Id, kind: KeyKind, reference: &str) -> OfferId {
@@ -145,7 +146,7 @@ fn album() -> (Rig, Id) {
 fn covered() -> (Rig, Covers, Id, Id) {
     let (rig, release) = album();
     let covers = covers(&rig);
-    answer(&rig.library, release, KeyKind::Names, None, &["front"]);
+    answer(&rig.library, release, KeyKind::Names, &["front"]);
     let front = offer(release, KeyKind::Names, "front");
     let art = show(&rig, &covers, &front, png(80, [200, 30, 30]));
     (rig, covers, release, art)
@@ -254,7 +255,7 @@ fn covers_leave_the_catalog_where_it_is() {
         of.map(revision)
     };
     let (before, at) = (catalog(), rig.revision());
-    answer(&rig.library, release, KeyKind::Names, None, &["front"]);
+    answer(&rig.library, release, KeyKind::Names, &["front"]);
     let front = offer(release, KeyKind::Names, "front");
     show(&rig, &covers, &front, png(80, [200, 30, 30]));
     assert_eq!(rig.revision(), at + 3);
@@ -274,7 +275,7 @@ fn picture_that_a_file_has_too_is_one_row() {
     std::fs::write(rig.root().join("Copper Hours/cover.png"), &same).unwrap();
     rig.scan();
     let covers = covers(&rig);
-    answer(&rig.library, releases[0], KeyKind::Names, None, &["front"]);
+    answer(&rig.library, releases[0], KeyKind::Names, &["front"]);
     show(
         &rig,
         &covers,
@@ -282,7 +283,7 @@ fn picture_that_a_file_has_too_is_one_row() {
         same,
     );
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
-    answer(&rig.library, releases[0], KeyKind::Names, None, &[]);
+    answer(&rig.library, releases[0], KeyKind::Names, &[]);
     assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
 }
@@ -291,13 +292,7 @@ fn picture_that_a_file_has_too_is_one_row() {
 fn new_answer_takes_the_place_of_the_old() {
     let (rig, covers, release, art) = covered();
     // The one that shows is offered still, and keeps its picture.
-    answer(
-        &rig.library,
-        release,
-        KeyKind::Names,
-        None,
-        &["back", "front"],
-    );
+    answer(&rig.library, release, KeyKind::Names, &["back", "front"]);
     let offers = "SELECT reference, status, source_order FROM artwork_offer ORDER BY source_order";
     assert_eq!(rig.rows(offers), ["back|pending|0", "front|stored|1"]);
     assert_eq!(on_the_wall(&rig), Some(art));
@@ -305,36 +300,29 @@ fn new_answer_takes_the_place_of_the_old() {
     let back = offer(release, KeyKind::Names, "back");
     let other = store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
     assert_eq!(on_the_wall(&rig), Some(art));
-    answer(&rig.library, release, KeyKind::Names, None, &["back"]);
+    answer(&rig.library, release, KeyKind::Names, &["back"]);
     assert_eq!(on_the_wall(&rig), None);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
     let shown = covers.show_fetched_cover(&rig.library, &rig.server, back);
     assert!(shown.unwrap());
     assert_eq!(on_the_wall(&rig), Some(other));
-    answer(&rig.library, release, KeyKind::Names, None, &[]);
+    answer(&rig.library, release, KeyKind::Names, &[]);
     assert_eq!(on_the_wall(&rig), None);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
     assert_eq!(rig.one("SELECT outcome FROM artwork_lookup"), "not_there");
 }
 
 #[test]
-fn answer_names_its_match_when_its_key_has_one() {
+fn key_of_a_match_needs_one() {
     let (rig, release) = album();
-    let kinds = [
-        (KeyKind::Release, None),
-        (KeyKind::Names, Some(id("a", "b"))),
-    ];
-    for (kind, matched) in kinds {
-        let answer = CoverAnswer {
-            release,
-            by: by(kind),
-            matched,
-            cassette_only: false,
-            offers: Vec::new(),
-        };
-        let refused = rig.library.store_cover_answer(answer);
-        assert!(matches!(refused, Err(crate::Error::Invalid(_))));
-    }
+    let answer = CoverAnswer {
+        of: subject(&rig.library, release),
+        by: by(KeyKind::Release),
+        cassette_only: false,
+        offers: Vec::new(),
+    };
+    let refused = rig.library.store_cover_answer(answer);
+    assert!(matches!(refused, Err(crate::Error::Invalid(_))));
 }
 
 /// The databases are as a backup has them, and the cache is another machine's.
@@ -416,34 +404,46 @@ fn picture_that_is_lost_is_not_found_and_shows_no_longer() {
     }
 }
 
+/// The cache has lost a picture, or a part of it, that the library has as stored.
+/// It is downloaded again.
 #[test]
-fn offer_without_its_picture_does_not_show() {
+fn offer_without_its_picture_waits_for_it_again() {
     let (rig, release) = album();
     let covers = covers(&rig);
-    answer(&rig.library, release, KeyKind::Names, None, &["front"]);
+    answer(&rig.library, release, KeyKind::Names, &["front"]);
     let front = offer(release, KeyKind::Names, "front");
     let show = || {
         let shown = covers.show_fetched_cover(&rig.library, &rig.server, front.clone());
         shown.unwrap()
     };
+    let status = || rig.one("SELECT status FROM artwork_offer");
     assert!(!show());
     let picture = png(80, [200, 30, 30]);
-    store(&rig, &covers, &front, picture.clone()).unwrap();
     let hash = FetchedPicture::decode(picture.clone())
         .unwrap()
         .content_hash();
     let file = cache(&rig)
         .join("pictures")
         .join(ritornel_contract::hex::encode(&hash));
-    std::fs::write(&file, &picture[..picture.len() - 1]).unwrap();
-    assert!(!show(), "a part of it");
-    std::fs::remove_file(&file).unwrap();
-    assert!(!show(), "nothing of it");
-    std::fs::create_dir(&file).unwrap();
-    assert!(!show(), "a folder");
-    assert_eq!(on_the_wall(&rig), None);
-    std::fs::remove_dir(&file).unwrap();
-    std::fs::write(&file, &picture).unwrap();
+    let damage: [&dyn Fn(); 3] = [
+        &|| std::fs::write(&file, &picture[..picture.len() - 1]).unwrap(),
+        &|| std::fs::remove_file(&file).unwrap(),
+        &|| {
+            rig.server
+                .transact(|tx, _, _| Ok(tx.execute("DELETE FROM picture_cache", [])?))
+                .map(drop)
+                .unwrap()
+        },
+    ];
+    for damage in damage {
+        store(&rig, &covers, &front, picture.clone()).unwrap();
+        damage();
+        assert_eq!(status(), "stored");
+        assert!(!show());
+        assert_eq!(status(), "pending");
+        assert_eq!(on_the_wall(&rig), None);
+    }
+    store(&rig, &covers, &front, picture.clone()).unwrap();
     assert!(show());
 }
 
@@ -480,7 +480,7 @@ fn override_goes_before_own_art() {
     let front = offer(release, KeyKind::Names, "front");
     let shown = covers.show_fetched_cover(&rig.library, &rig.server, front);
     assert!(!shown.unwrap());
-    answer(&rig.library, release, KeyKind::Names, None, &[]);
+    answer(&rig.library, release, KeyKind::Names, &[]);
     assert_eq!((on_the_wall(&rig), covered()), (None, 0));
     assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "1");
 }
@@ -491,7 +491,7 @@ fn override_goes_before_own_art() {
 fn eviction_spares_what_shows_and_what_is_wanted() {
     let (rig, release) = album();
     let names = ["shown", "wanted", "old", "used", "new"];
-    answer(&rig.library, release, KeyKind::Names, None, &names);
+    answer(&rig.library, release, KeyKind::Names, &names);
     let picture = |at: usize| png(80, [200, 40 * u8::try_from(at).unwrap(), 30]);
     // Room for two, of about one size.
     let covers = covers(&rig).with_picture_budget(2 * picture(0).len() as u64 + 20);
@@ -520,14 +520,15 @@ fn eviction_spares_what_shows_and_what_is_wanted() {
     let new = keep(4);
     rig.clock.set(3_000);
     render(new).unwrap();
-    answer(
-        &rig.library,
-        release,
-        KeyKind::Release,
-        Some(id("a", "b")),
-        &["last"],
-    );
-    let last = offer(release, KeyKind::Release, "last");
+    let other_names = AskedBy {
+        value: "other names".to_owned(),
+        ..by(KeyKind::Names)
+    };
+    answer_by(&rig.library, release, other_names.clone(), &["last"]);
+    let last = OfferId {
+        by: other_names,
+        ..offer(release, KeyKind::Names, "last")
+    };
     store(&rig, &covers, &last, png(80, [9, 9, 200])).unwrap();
     assert_eq!(covers.cached(old, 64), None);
     assert!(matches!(render(old), Err(CoverError::NotFound)));
@@ -545,7 +546,7 @@ fn eviction_spares_what_shows_and_what_is_wanted() {
 fn oversized_picture_leaves_the_smaller_ones() {
     let (rig, release) = album();
     let names = ["small", "large", "last"];
-    answer(&rig.library, release, KeyKind::Names, None, &names);
+    answer(&rig.library, release, KeyKind::Names, &names);
     let small = png(80, [200, 30, 30]);
     let mut large = small.clone();
     large.resize(small.len() * 4, 0);
@@ -590,7 +591,7 @@ fn copies_of_a_files_picture_outlast_the_downloaded_one() {
         rig.scan();
         let covers = covers(&rig);
         let names = ["front", "dropped"];
-        answer(&rig.library, releases[0], KeyKind::Names, None, &names);
+        answer(&rig.library, releases[0], KeyKind::Names, &names);
         let front = offer(releases[0], KeyKind::Names, "front");
         let art = store(&rig, &covers, &front, same).unwrap();
         covers.render(&rig.library, &rig.server, art, 64).unwrap();
@@ -598,16 +599,10 @@ fn copies_of_a_files_picture_outlast_the_downloaded_one() {
         if dropped {
             let gone = offer(releases[0], KeyKind::Names, "dropped");
             store(&rig, &covers, &gone, png(80, [9, 9, 200])).unwrap();
-            answer(&rig.library, releases[0], KeyKind::Names, None, &["front"]);
+            answer(&rig.library, releases[0], KeyKind::Names, &["front"]);
         }
         let covers = covers.with_picture_budget(0);
-        answer(
-            &rig.library,
-            releases[1],
-            KeyKind::Names,
-            None,
-            &["another"],
-        );
+        answer(&rig.library, releases[1], KeyKind::Names, &["another"]);
         let another = offer(releases[1], KeyKind::Names, "another");
         store(&rig, &covers, &another, png(80, [20, 200, 30])).unwrap();
         let pending = "SELECT status FROM artwork_offer WHERE reference = 'front'";
@@ -626,7 +621,7 @@ fn copies_of_a_files_picture_outlast_the_downloaded_one() {
 fn copies_of_a_dropped_picture_go_with_its_bytes() {
     let (rig, covers, release, art) = covered();
     covers.render(&rig.library, &rig.server, art, 64).unwrap();
-    answer(&rig.library, release, KeyKind::Names, None, &["next"]);
+    answer(&rig.library, release, KeyKind::Names, &["next"]);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
     assert!(covers.cached(art, 64).is_some());
     let covers = covers.with_picture_budget(0);
@@ -643,7 +638,7 @@ fn pixel_hash_is_of_what_is_seen() {
     let (rig, release) = album();
     let covers = covers(&rig);
     let names = ["plain", "alpha", "wider"];
-    answer(&rig.library, release, KeyKind::Names, None, &names);
+    answer(&rig.library, release, KeyKind::Names, &names);
     let write = |picture: image::DynamicImage| {
         let mut written = std::io::Cursor::new(Vec::new());
         picture

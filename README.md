@@ -69,6 +69,15 @@ From its first start, a hub looks its albums up at [MusicBrainz](https://musicbr
 
 For each album that is matched to a release, the hub also asks MusicBrainz who made it, by that release's ID. With a Discogs token of your own it asks [Discogs](https://www.discogs.com) too, by the IDs of the Discogs pages that MusicBrainz links to and of up to eight editions of the album. Discogs is sent those IDs and your token, and nothing about your files. Without a token nothing is sent to it. What was fetched stays in the library, and counts for an album for as long as its match stands, with lookups on or off.
 
+For an album that has no picture in its files or its folder, the hub looks for a cover. It asks the [Cover Art Archive](https://coverartarchive.org) by the album's MusicBrainz IDs, then Apple's iTunes by the release's barcode, and then **iTunes by the album's artist and title**, which is on unless you turn it off. With a Discogs token the picture of the linked Discogs release comes last. A cover that is found shows wherever the album does, and is never written into your files or sent to a portable player. `ritornelctl lookups status` shows how far all of this is. To send no artist or title to Apple, put this in `config.toml`:
+
+```toml
+[lookups]
+itunes_names = false
+```
+
+`itunes = false` and `coverartarchive = false` turn each of the two off altogether.
+
 `ritornelctl identification list` shows what was found. If a match is wrong, `ritornelctl identification refuse <release> <id>`, with the two IDs that the list shows, removes it, and its album is not found for those files again. `replace <release> <musicbrainz-release-id>` names the right release, `accept <release> <id>` keeps a match, and `undo <decision>` takes back any of these.
 
 To stop it, put this in `config.toml` in the data directory and start the server again:

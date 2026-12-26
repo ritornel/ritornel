@@ -7,8 +7,8 @@
 //! the listen address, where backups go, which a migration needs before it
 //! opens a database, the server's name, which a machine nobody sits at can
 //! be given no other way, the size of a satellite's cache of masters, the
-//! player's volume curve, how a hub identifies its albums online, and the
-//! MusicBrainz server it asks.
+//! player's volume curve, how a hub identifies its albums online and which cover
+//! it looks for first, and the MusicBrainz server it asks.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -281,7 +281,8 @@ pub struct Identification {
 impl Identification {
     /// The policy in force.
     pub(crate) fn policy(&self) -> Result<Policy, ConfigError> {
-        Policy::effective(&self.policy).map_err(ConfigError::Policy)
+        Policy::effective(&self.policy)
+            .map_err(|error| ConfigError::Policy("identification.policy", error))
     }
 }
 
@@ -332,6 +333,7 @@ pub(crate) struct Settings {
     pub(crate) no_watch: bool,
     pub(crate) lookups: Lookups,
     pub(crate) identification: Identification,
+    pub(crate) artwork: crate::ArtworkRun,
     pub(crate) musicbrainz: MusicBrainzServer,
     /// Where each was given.
     pub(crate) origins: Origins,
@@ -360,6 +362,12 @@ pub struct Origins {
     pub lookups_musicbrainz: Option<Origin>,
     /// The switch of Discogs.
     pub lookups_discogs: Option<Origin>,
+    /// The switch of the Cover Art Archive.
+    pub lookups_coverartarchive: Option<Origin>,
+    /// The switch of iTunes.
+    pub lookups_itunes: Option<Origin>,
+    /// Its switch for the search by names.
+    pub lookups_itunes_names: Option<Origin>,
     /// The address of the MusicBrainz server.
     pub musicbrainz_url: Option<Origin>,
 }
@@ -406,6 +414,8 @@ struct File {
     #[serde(default)]
     identification: IdentificationFile,
     #[serde(default)]
+    artwork: ArtworkFile,
+    #[serde(default)]
     musicbrainz: MusicBrainzFile,
 }
 
@@ -426,6 +436,15 @@ struct LookupsFile {
 struct IdentificationFile {
     /// What differs from the shipped policy: a table for the limits of the fit
     /// test, and one for each step by its kind.
+    #[serde(default)]
+    policy: toml::Table,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtworkFile {
+    /// What differs from the shipped policy: its days, its order, and a table for
+    /// each source, by what it is asked by.
     #[serde(default)]
     policy: toml::Table,
 }
@@ -555,8 +574,8 @@ pub enum ConfigError {
     CacheBudget(Origin),
     /// The volume curve is not `cubic` or `log`.
     VolumeCurve(Origin),
-    /// The identification policy cannot be used.
-    Policy(PolicyError),
+    /// The policy of this section cannot be used.
+    Policy(&'static str, PolicyError),
     /// The MusicBrainz server cannot be asked, or not as fast. This says why,
     /// from the name of the setting at fault.
     MusicBrainz(String),
@@ -612,9 +631,7 @@ impl fmt::Display for ConfigError {
                 "{} must be cubic or log",
                 origin.place("--volume-curve", VOLUME_CURVE_VAR, "volume_curve")
             ),
-            Self::Policy(error) => {
-                write!(f, "identification.policy in config.toml: {error}")
-            }
+            Self::Policy(section, error) => write!(f, "{section} in config.toml: {error}"),
             Self::MusicBrainz(why) => write!(f, "config.toml: musicbrainz.{why}"),
             Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
             Self::Renamed(old, new) => write!(f, "{old} is no longer read: set {new} instead"),
@@ -626,7 +643,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::File(error) => Some(error),
-            Self::Policy(error) => Some(error),
+            Self::Policy(_, error) => Some(error),
             Self::ExternalPlayer
             | Self::Transcode(_)
             | Self::LogLevel(_)
@@ -792,6 +809,9 @@ fn resolve(
     };
     origins.lookups_musicbrainz = in_file(file.lookups.musicbrainz.is_some());
     origins.lookups_discogs = in_file(file.lookups.discogs.is_some());
+    origins.lookups_coverartarchive = in_file(file.lookups.coverartarchive.is_some());
+    origins.lookups_itunes = in_file(file.lookups.itunes.is_some());
+    origins.lookups_itunes_names = in_file(file.lookups.itunes_names.is_some());
     origins.musicbrainz_url = in_file(file.musicbrainz.url.is_some());
     let lookups = Lookups {
         enabled: file.lookups.enabled.unwrap_or(true) && !no_lookups,
@@ -806,6 +826,11 @@ fn resolve(
     };
     // One that cannot be used is refused before anything is opened.
     identification.policy()?;
+    let artwork = crate::ArtworkRun {
+        policy: file.artwork.policy,
+        ..Default::default()
+    };
+    artwork.policy()?;
     Ok(Settings {
         external_players: file
             .external_players
@@ -824,6 +849,7 @@ fn resolve(
         no_watch: switch(flags.no_watch, env(NO_WATCH_VAR), NO_WATCH_VAR)?,
         lookups,
         identification,
+        artwork,
         musicbrainz: file.musicbrainz.server()?,
         origins,
     })
@@ -1561,6 +1587,7 @@ mod tests {
                     ..Lookups::default()
                 },
                 identification: Identification::default(),
+                artwork: crate::ArtworkRun::default(),
                 musicbrainz: MusicBrainzServer::default(),
                 origins: Origins::default(),
             }
@@ -1626,6 +1653,29 @@ mod tests {
             "identification.policy in config.toml: there is no step `name_search` to change"
         );
         assert!(refused("[identification]\nlookups = true").contains("unknown field `lookups`"));
+    }
+
+    #[test]
+    fn cover_policy_is_read_from_the_file() {
+        use ritornel_engine::artwork::CoverPolicy;
+
+        let read = |file: &str| {
+            let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
+            resolved.map(|settings| settings.artwork.policy().unwrap())
+        };
+        let shipped = CoverPolicy::shipped().unwrap();
+        for file in ["", "[artwork]", "[artwork.policy]"] {
+            assert_eq!(read(file).unwrap(), shipped);
+        }
+        let changed = read("[artwork.policy]\nitunes.names.on = false").unwrap();
+        assert_eq!(changed.rules().count(), shipped.rules().count() - 1);
+
+        let refused = |file: &str| read(file).unwrap_err().to_string();
+        assert_eq!(
+            refused("[artwork.policy]\nshop.names.on = false"),
+            "artwork.policy in config.toml: there is no source `shop`"
+        );
+        assert!(refused("[artwork]\nbudget = 1").contains("unknown field `budget`"));
     }
 
     /// The order the steps are tried in is a setting as any other.

@@ -40,6 +40,18 @@ impl KeyKind {
         }
     }
 
+    /// The one of this name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let all = [
+            Self::Release,
+            Self::ReleaseGroup,
+            Self::Barcode,
+            Self::Names,
+            Self::LinkedRelease,
+        ];
+        all.into_iter().find(|kind| kind.name() == name)
+    }
+
     /// Whether what is found by it goes when the match is refused.
     pub fn depends_on_match(self) -> bool {
         self != Self::Names
@@ -183,6 +195,20 @@ impl CoverPolicy {
             }
         }
         NextStep::Done(None)
+    }
+
+    /// When a source that had nothing is asked again first, of those that
+    /// [`next_step`](Self::next_step) goes past on its way to the cover.
+    pub fn asks_again_at(&self, keys: &[Asked]) -> Option<i64> {
+        let passed = self.ordered(keys).map(|(key, asked)| match &asked.answer {
+            Answer::NotThere { at_ms } => {
+                let is_asked = asked.key.kind != KeyKind::LinkedRelease;
+                Some(is_asked.then(|| self.outdated_at(*at_ms)))
+            }
+            Answer::There(offers) if first_usable(key, offers).is_none() => Some(None),
+            Answer::Unasked | Answer::There(_) | Answer::NotNow => None,
+        });
+        passed.map_while(|of| of).flatten().min()
     }
 
     /// The keys that a rule asks for, each with its place in the list: by rule,

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, RenderImage, Rgba};
-use ritornel_contract::Id;
+use ritornel_contract::{Id, LibraryChange, LibraryEvent};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
@@ -43,6 +43,12 @@ const MAX_FETCHES: usize = 8;
 const COMPRESSED_BUDGET: usize = 32 * 1024 * 1024;
 /// A cover that arrives while its tile is on screen comes up over this.
 pub(crate) const FADE: Duration = crate::theme::motion::dur(crate::theme::motion::FAST_MS);
+
+/// Whether an event says that another downloaded cover shows for some album. What
+/// the server had no picture for before, it may have one for now.
+pub(crate) fn have_changed(event: &LibraryEvent) -> bool {
+    event.changed.contains(&LibraryChange::Artwork)
+}
 
 /// What the wall wants, most wanted first, and the pixels it draws them at.
 #[derive(Clone, Default, PartialEq)]
@@ -986,6 +992,9 @@ pub(crate) struct ImageCache {
     bytes: usize,
     in_flight: HashMap<(Id, u32), u64>,
     missing: HashSet<(Id, u32)>,
+    /// The last fetch that began before what was missing was forgotten. That it
+    /// finds nothing is not remembered either.
+    forgot_at: u64,
     retries: Retries,
     fetches: FetchBag,
     next_token: u64,
@@ -1164,7 +1173,11 @@ impl ImageCache {
             }
             Err(NoArt::Missing) if !self.immediate_retry => {
                 self.retries.read(art);
-                self.missing.insert((art, px));
+                if token > self.forgot_at {
+                    self.missing.insert((art, px));
+                } else {
+                    out.notify = true;
+                }
             }
             Err(NoArt::Failed) if !self.immediate_retry => {
                 if !self.retries.waits(art, now) {
@@ -1268,6 +1281,13 @@ impl ImageCache {
     pub(crate) fn cancel(&mut self) {
         self.fetches.clear();
         self.in_flight.clear();
+    }
+
+    /// Has what the server had no picture for asked for again: it may have one by
+    /// now. What is on its way goes on.
+    pub(crate) fn retry_missing(&mut self) {
+        self.missing.clear();
+        self.forgot_at = self.next_token;
     }
 
     /// Clears retry backoff timers (e.g. when a session restates).
@@ -1796,6 +1816,27 @@ mod tests {
             })
             .await?
         })
+    }
+
+    /// A cover that the server has since downloaded is asked for again, also where
+    /// the answer that there was none is still on its way.
+    #[test]
+    fn missing_picture_is_asked_for_again_once_covers_change() {
+        let (art, late) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
+        let (mut cache, now) = (ImageCache::default(), Instant::now());
+        let first = cache.want(art, 64, now).unwrap_or_default();
+        cache.land(art, 64, first, Err(NoArt::Missing), now);
+        assert_eq!(cache.want(art, 64, now), None);
+        let on_its_way = cache.want(late, 64, now).unwrap_or_default();
+        cache.retry_missing();
+        assert!(cache.want(art, 64, now).is_some());
+        // It draws again, and so asks again.
+        let landed = cache.land(late, 64, on_its_way, Err(NoArt::Missing), now);
+        assert!(landed.notify);
+        let again = cache.want(late, 64, now).unwrap_or_default();
+        assert!(again > on_its_way);
+        cache.land(late, 64, again, Err(NoArt::Missing), now);
+        assert_eq!(cache.want(late, 64, now), None);
     }
 
     #[gpui::test]

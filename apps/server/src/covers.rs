@@ -3,30 +3,83 @@
 
 use std::sync::Arc;
 
+use ritornel_engine::artwork::CoverPolicy;
 use ritornel_source::{Error, PictureSource};
 
-use crate::Lookups;
+use crate::{ConfigError, Lookups};
+
+/// How this run looks for pictures.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArtworkRun {
+    /// What the settings change of the shipped policy: `[artwork.policy]` in
+    /// `config.toml`.
+    pub policy: toml::Table,
+    /// For tests: the loopback address that stands for the Cover Art Archive.
+    /// Without one, a build with the test hooks does not ask it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub coverartarchive_url: Option<String>,
+    /// The same for iTunes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub itunes_url: Option<String>,
+}
+
+impl ArtworkRun {
+    /// The policy in force.
+    pub(crate) fn policy(&self) -> Result<CoverPolicy, ConfigError> {
+        CoverPolicy::effective(&self.policy)
+            .map_err(|error| ConfigError::Policy("artwork.policy", error))
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    fn archive(&self) -> Result<Option<ritornel_musicbrainz::CoverArtArchive>, Error> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self
+            .coverartarchive_url
+            .as_deref()
+            .map(ritornel_musicbrainz::CoverArtArchive::on_loopback)
+            .transpose();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        ritornel_musicbrainz::CoverArtArchive::new().map(Some)
+    }
+
+    #[cfg(feature = "itunes")]
+    fn itunes(&self, by_names: bool) -> Result<Option<ritornel_itunes::ITunes>, Error> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self
+            .itunes_url
+            .as_deref()
+            .map(|url| ritornel_itunes::ITunes::on_loopback(url, by_names))
+            .transpose();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        ritornel_itunes::ITunes::new(by_names).map(Some)
+    }
+}
 
 /// The services that the settings allow, in the order they are asked. `discogs`
 /// is the one that credits are fetched through, as both keep to one limit.
 /// Nothing is sent.
-pub fn cover_sources(
+pub(crate) fn cover_sources(
     lookups: Lookups,
+    run: &ArtworkRun,
     discogs: Option<Arc<dyn PictureSource>>,
 ) -> Result<Vec<Arc<dyn PictureSource>>, Error> {
     let mut sources: Vec<Arc<dyn PictureSource>> = Vec::new();
     if !lookups.enabled {
         return Ok(sources);
     }
+    #[cfg(not(any(feature = "musicbrainz", feature = "itunes")))]
+    let _ = run;
     #[cfg(feature = "musicbrainz")]
-    if lookups.coverartarchive {
-        sources.push(Arc::new(ritornel_musicbrainz::CoverArtArchive::new()?));
+    if lookups.coverartarchive
+        && let Some(archive) = run.archive()?
+    {
+        sources.push(Arc::new(archive));
     }
     #[cfg(feature = "itunes")]
-    if lookups.itunes {
-        sources.push(Arc::new(ritornel_itunes::ITunes::new(
-            lookups.itunes_names,
-        )?));
+    if lookups.itunes
+        && let Some(itunes) = run.itunes(lookups.itunes_names)?
+    {
+        sources.push(Arc::new(itunes));
     }
     sources.extend(discogs.filter(|_| lookups.discogs));
     Ok(sources)
@@ -54,7 +107,14 @@ mod tests {
             ..Lookups::default()
         };
         off(&mut lookups);
-        cover_sources(lookups, Some(Arc::new(discogs))).unwrap()
+        // Nothing is sent there.
+        let nowhere = Some("http://127.0.0.1:9/".to_owned());
+        let run = ArtworkRun {
+            coverartarchive_url: nowhere.clone(),
+            itunes_url: nowhere,
+            ..ArtworkRun::default()
+        };
+        cover_sources(lookups, &run, Some(Arc::new(discogs))).unwrap()
     }
 
     #[test]

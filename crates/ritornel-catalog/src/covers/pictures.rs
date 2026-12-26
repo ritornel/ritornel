@@ -178,30 +178,41 @@ impl Covers {
     }
 
     /// Has the picture of a stored offer show for its release, where that has none
-    /// of its own. Says whether it does: not when the cache has lost it, or a
-    /// part of it.
+    /// of its own. Says whether it does. When the cache has lost it, or a part of
+    /// it, it does not, and the offer waits for a download again.
     pub fn show_fetched_cover(
         &self,
         library: &Catalog,
         servers: &ServerStore,
         offer: OfferId,
     ) -> Result<bool, CoverError> {
-        let _using = self.pictures.using()?;
         let Some(hash) = library.offered_picture(&offer)? else {
             return Ok(false);
         };
+        {
+            let _using = self.pictures.using()?;
+            if self.holds(servers, &hash)? {
+                return Ok(library.show_offer(offer)?);
+            }
+        }
+        let _changing = self.pictures.changing()?;
+        if !self.holds(servers, &hash)? {
+            self.let_go(library, servers, vec![hash])?;
+        }
+        Ok(false)
+    }
+
+    /// Whether a picture has a row, and a file as long as that says.
+    fn holds(&self, servers: &ServerStore, hash: &ContentHash) -> Result<bool, CoverError> {
         let size: Option<i64> = servers.read(|connection| {
             Ok(connection
                 .prepare_cached("SELECT size_bytes FROM picture_cache WHERE content_hash = ?1")?
                 .query_row([hash], |row| row.get("size_bytes"))
                 .optional()?)
         })?;
-        let file = std::fs::metadata(self.pictures.path(&hash)).ok();
+        let file = std::fs::metadata(self.pictures.path(hash)).ok();
         let held = file.filter(|file| file.is_file()).map(|file| file.len());
-        if held.is_none() || held != size.map(i64::unsigned_abs) {
-            return Ok(false);
-        }
-        Ok(library.show_offer(offer)?)
+        Ok(held.is_some() && held == size.map(i64::unsigned_abs))
     }
 
     /// Checks every downloaded picture that the library names against the cache,

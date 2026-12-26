@@ -1394,13 +1394,16 @@ pub(crate) struct HistoryPage {
     _subs: [Subscription; 3],
 }
 
-/// Whether a library change can show in listening history: its plays, or what
-/// the music in it is called.
+/// Whether a library change can show in listening history: its plays, what the
+/// music in it is called, or its covers.
 fn concerns_history(changes: &[LibraryChange]) -> bool {
     changes.iter().any(|change| {
         matches!(
             change,
-            LibraryChange::Membership | LibraryChange::Metadata | LibraryChange::Stats
+            LibraryChange::Membership
+                | LibraryChange::Metadata
+                | LibraryChange::Stats
+                | LibraryChange::Artwork
         )
     })
 }
@@ -1489,6 +1492,9 @@ impl HistoryPage {
                     if event.library_revision > page.announced =>
                 {
                     page.announced = event.library_revision;
+                    if crate::covers::have_changed(event) {
+                        page.thumbs.retry_missing();
+                    }
                     if concerns_history(&event.changed) && page.freshness.heard(true).is_some() {
                         page.quiet = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(SETTLE).await;

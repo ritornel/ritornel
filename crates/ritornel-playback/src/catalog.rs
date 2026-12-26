@@ -105,7 +105,7 @@ pub trait Catalog: Send + Sync {
     /// Which of `appearances` the library does not have, if any.
     fn unknown_appearance(&self, appearances: &[Id]) -> Result<Option<Id>, Error>;
 
-    /// Reads again what is said of a track: after a rating is set.
+    /// Reads again what is said of a track, after a rating is set, and its cover.
     fn said_again(&self, track: &mut TrackDisplay) -> Result<(), Error>;
 
     /// The tracks of a release, in disc and track order. `None` when there
@@ -507,8 +507,9 @@ fn unknown_appearance_of(library: &LibraryStore, appearances: &[Id]) -> Result<O
     })
 }
 
-/// Reads again what is said of a track: after a rating is set.
+/// Reads again what is said of a track, after a rating is set, and its cover.
 fn said_again_of(library: &LibraryStore, track: &mut TrackDisplay) -> Result<(), Error> {
+    track.art = track_art(library, track.appearance)?;
     library.read(|connection| with_said(connection, std::iter::once(track)))
 }
 

@@ -145,6 +145,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "coverSource": {
+              "$ref": "#/$defs/fromServer/$defs/CoverSource",
+              "description": "Where its cover comes from, when an online service has it. Omitted for one of its own files, and when it has none. Since contract 23."
+            },
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
               "description": "The colour of its cover. Omitted when it has none, or it is close to grey."
@@ -1007,6 +1011,142 @@
           ],
           "type": "object"
         },
+        "ArtworkKind": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "cover",
+                  "description": "The cover of an album.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What a picture is of.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
+        "ArtworkKindProgress": {
+          "description": "How far the pictures of one kind are.",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkKind",
+              "description": "The kind."
+            },
+            "outstanding": {
+              "description": "Those for which a service is still to be asked or a picture to be downloaded. One that is `fetched` may be among them.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "states": {
+              "description": "They by how far each is. The counts add up to `subjects`, and a state that none is in is left out.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtworkStateCount"
+              },
+              "type": "array"
+            },
+            "subjects": {
+              "description": "What one is wanted for. For covers: the albums that have no art of their own, and whose cover no listener has chosen.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "subjects",
+            "states",
+            "outstanding"
+          ],
+          "type": "object"
+        },
+        "ArtworkStage": {
+          "description": "Finding pictures for what has none of its own. It has no job.",
+          "properties": {
+            "activity": {
+              "$ref": "#/$defs/fromServer/$defs/LookupActivity",
+              "description": "What it does now. It is `idle` too while all that is left is to ask again, weeks later, what had nothing."
+            },
+            "kinds": {
+              "description": "Each kind of picture that is looked for.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtworkKindProgress"
+              },
+              "type": "array"
+            },
+            "searchByNames": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean",
+              "description": "Whether iTunes is asked by an album's artist and title, and not by its barcode alone. Left out by a build without iTunes."
+            }
+          },
+          "required": [
+            "kinds",
+            "activity"
+          ],
+          "type": "object"
+        },
+        "ArtworkState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "fetched",
+                  "description": "One was downloaded and shows. A better one may still be looked for.",
+                  "type": "string"
+                },
+                {
+                  "const": "absent",
+                  "description": "No service has one.",
+                  "type": "string"
+                },
+                {
+                  "const": "waiting",
+                  "description": "It is still to be looked for, or to be downloaded.",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "description": "The service whose turn it is could not say, or is left alone. It is asked again later, and no other in its place.",
+                  "type": "string"
+                },
+                {
+                  "const": "lookups_off",
+                  "description": "None shows, and none is looked for in this run.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How far the search for a picture is.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
+        "ArtworkStateCount": {
+          "description": "How many subjects are this far.",
+          "properties": {
+            "count": {
+              "description": "How many subjects.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkState",
+              "description": "How far."
+            }
+          },
+          "required": [
+            "state",
+            "count"
+          ],
+          "type": "object"
+        },
         "AudioRuntime": {
           "description": "Audio pipeline since-boot diagnostic counters and active output state.",
           "properties": {
@@ -1512,6 +1652,32 @@
           "required": [
             "name",
             "count"
+          ],
+          "type": "object"
+        },
+        "CoverSource": {
+          "description": "Where a cover comes from that is not of the album's own files.",
+          "properties": {
+            "credit": {
+              "description": "The line to show with it, where the service asks for one.",
+              "type": "string"
+            },
+            "creditUrl": {
+              "description": "The page that this line links to.",
+              "type": "string"
+            },
+            "editionUnsure": {
+              "description": "Whether it may be the cover of another edition: it was found by the album or by its names, and not by the very release.",
+              "type": "boolean"
+            },
+            "source": {
+              "description": "The service that has it, by the `key` of its [`LookupService`](crate::LookupService).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "editionUnsure"
           ],
           "type": "object"
         },
@@ -10034,6 +10200,11 @@
                   "const": "credits",
                   "description": "What `albums.credits` gives changed for some album, and nothing that any other call does. How far a service is belongs to it and is not stored, so a client reads the credits that it shows again whatever the revision, and once it is connected again. Which album a release is decides on its credits too, so `identification` may mean the same. Since contract 21.",
                   "type": "string"
+                },
+                {
+                  "const": "artwork",
+                  "description": "Which downloaded cover shows for some album changed, wherever a call gives an `imageId`, and nothing else did. A picture that was missing may be there now. No device is synced by it. Since contract 23.",
+                  "type": "string"
                 }
               ]
             },
@@ -11124,7 +11295,7 @@
           "description": "A service that the hub asks, as this run has it.",
           "properties": {
             "key": {
-              "description": "What it goes by: `musicbrainz` or `discogs`. It never changes.",
+              "description": "What it goes by, such as `musicbrainz` or `discogs`. It never changes.",
               "type": "string"
             },
             "name": {
@@ -11143,7 +11314,7 @@
             },
             "resting": {
               "$ref": "#/$defs/fromServer/$defs/LookupRest",
-              "description": "There while credits leave it alone, as it gave no usable answer to several requests in a row."
+              "description": "There while credits and artwork leave it alone, as it gave no usable answer to several requests in a row."
             },
             "token": {
               "$ref": "#/$defs/fromServer/$defs/LookupToken",
@@ -11232,6 +11403,10 @@
         "LookupsStatus": {
           "description": "The result of `lookups.status`. It carries no revision, as much of it is not stored: a client reads it again on the `lookups` event, and whenever it connects.",
           "properties": {
+            "artwork": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkStage",
+              "description": "Pictures for what has none of its own. A server before contract 23 leaves it out."
+            },
             "credits": {
               "$ref": "#/$defs/fromServer/$defs/CreditsStage",
               "description": "Who made each album."
@@ -25676,7 +25851,7 @@
       "since": 18
     }
   },
-  "contractVersion": 22,
+  "contractVersion": 23,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"

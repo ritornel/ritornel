@@ -121,6 +121,7 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         cache_bytes: settings.cache_bytes,
         lookups: settings.lookups,
         identification: settings.identification.clone(),
+        artwork: settings.artwork.clone(),
         musicbrainz: settings.musicbrainz.clone(),
         log_level: Some(settings.log_level),
         origins: settings.origins,
@@ -263,10 +264,13 @@ fn run(
 /// - `RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH`: the server aborts straight
 ///   after the library commits that many batches of a Last.fm sync, as a
 ///   crash there would.
+/// - `RITORNEL_TEST_COVERARTARCHIVE_URL` and `RITORNEL_TEST_ITUNES_URL`: loopback
+///   addresses to ask for covers in place of the two services. Without its own
+///   neither is asked.
 /// - `RITORNEL_TEST_COMPUTER_NAME`: stands in for the machine's name, so
 ///   that a test need not know it.
 #[cfg(any(test, feature = "test-hooks"))]
-fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
+pub(crate) fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
     let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
     let number = |name: &str| text(name).and_then(|value| value.parse::<i64>().ok());
     if let Some(files) =
@@ -289,6 +293,8 @@ fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
     run.lastfm.page_size = number("RITORNEL_TEST_LASTFM_PAGE").and_then(|n| u32::try_from(n).ok());
     run.lastfm.fail_after_batch =
         number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH").and_then(|n| u64::try_from(n).ok());
+    run.artwork.coverartarchive_url = text("RITORNEL_TEST_COVERARTARCHIVE_URL");
+    run.artwork.itunes_url = text("RITORNEL_TEST_ITUNES_URL");
     run.computer_name = text("RITORNEL_TEST_COMPUTER_NAME");
 }
 
