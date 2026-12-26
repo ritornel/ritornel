@@ -15,13 +15,13 @@ use ritornel_domain::library::Library;
 use ritornel_domain::propose::{self, DiscLayout, FolderDiscs, ReplyRelease, propose};
 use ritornel_domain::values::{self, ALBUM_CREDIT, Value};
 use ritornel_domain::{Facts, Policy, Source};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use super::plan::year;
 use super::resident::{claims_for_revision, reset_answers_for_undo};
 use super::worker::{ResolverHandle, SnapState};
-use super::{rows, unsigned, watermarks};
+use super::{Which, rows, unsigned, watermarks};
 use crate::lookup_store::{lookups_enabled_in, parse_disc_reply};
 use crate::walk::folder_of;
 use crate::{Catalog, Error, Id};
@@ -352,9 +352,10 @@ fn read_track_and_title(
 fn sync_file_items(
     connection: &Connection,
     items: &mut HashMap<i64, CachedFile>,
-    since_rev: Option<i64>,
+    which: Which<'_>,
 ) -> Result<bool, Error> {
-    let mut stmt = connection.prepare_cached(
+    let (condition, param) = which.condition()?;
+    let mut stmt = connection.prepare_cached(&format!(
         "SELECT si.id, si.public_uuid, si.source_id, si.provider_key,
                 si.current_revision_id, si.missing_since_ms IS NULL AS present,
                 si.retired_at_ms IS NOT NULL AS retired,
@@ -362,12 +363,10 @@ fn sync_file_items(
          FROM source_item si
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
          LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-         WHERE si.item_kind = 'file'
-           AND ((?1 IS NULL AND si.retired_at_ms IS NULL)
-                OR (?1 IS NOT NULL AND (si.rev > ?1 OR sr.rev > ?1)))",
-    )?;
+         WHERE si.item_kind = 'file' AND {condition}"
+    ))?;
     let mut changed = false;
-    let mut rows = stmt.query([since_rev])?;
+    let mut rows = stmt.query([param])?;
     while let Some(r) = rows.next()? {
         changed = true;
         let id: i64 = r.get("id")?;
@@ -413,17 +412,26 @@ fn sync_file_items(
     Ok(changed)
 }
 
+/// The sidecars that are there, or these of them, by their rows.
 fn load_active_sidecars(
     connection: &Connection,
+    only: Option<&BTreeSet<i64>>,
 ) -> Result<BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>>, Error> {
     let mut sidecars: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
-    let mut stmt = connection.prepare_cached(
+    let (these, param) = match only {
+        None => ("", None),
+        Some(rows) => (
+            "AND s.id IN (SELECT value FROM json_each(?1))",
+            Some(serde_json::to_string(rows)?),
+        ),
+    };
+    let mut stmt = connection.prepare_cached(&format!(
         "SELECT s.source_id, s.rel_path, s.id, zstd_decompress(s.content_zstd) AS bytes
          FROM sidecar s
-         WHERE s.current = 1 AND s.missing_since_ms IS NULL
-         ORDER BY s.source_id, s.rel_path",
-    )?;
-    let mut rows = stmt.query([])?;
+         WHERE s.current = 1 AND s.missing_since_ms IS NULL {these}
+         ORDER BY s.source_id, s.rel_path"
+    ))?;
+    let mut rows = stmt.query(params_from_iter(param))?;
     while let Some(r) = rows.next()? {
         let source: i64 = r.get("source_id")?;
         let path: String = r.get("rel_path")?;
@@ -444,7 +452,12 @@ fn load_active_sidecars(
     Ok(sidecars)
 }
 
-fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<LayoutBundle, Error> {
+/// The layouts of these files by the sidecars that are there, or by `only` these.
+fn derive_layouts(
+    connection: &Connection,
+    mut state: LayoutState,
+    only: Option<&BTreeSet<i64>>,
+) -> Result<LayoutBundle, Error> {
     let mut folders_with_audio = HashSet::new();
     for file in state.items.values() {
         if file.present {
@@ -452,7 +465,7 @@ fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<Lay
         }
     }
     let sidecars_by_source = if state.sidecar_rev > 0 {
-        load_active_sidecars(connection)?
+        load_active_sidecars(connection, only)?
     } else {
         BTreeMap::new()
     };
@@ -644,7 +657,7 @@ fn load_evidence_snapshot(
         Some(prev) if prev.synced_rev <= rev => {
             let (check_external, check_items, _) = store.write_revs_since(prev.synced_rev);
             if check_external {
-                hydrate_layouts(connection, key.sidecar_rev, source_names)?
+                hydrate_layouts(connection, key.sidecar_rev, source_names, None)?
             } else {
                 let sources_changed = source_names != prev.layout_state.source_names;
                 let sidecar_changed = key.sidecar_rev != prev.layout_state.sidecar_rev;
@@ -660,7 +673,11 @@ fn load_evidence_snapshot(
                     state.source_names = source_names;
                     state.sidecar_rev = key.sidecar_rev;
                     let items_changed = if check_items {
-                        sync_file_items(connection, &mut state.items, Some(prev.synced_rev))?
+                        sync_file_items(
+                            connection,
+                            &mut state.items,
+                            Which::Since(Some(prev.synced_rev)),
+                        )?
                     } else {
                         false
                     };
@@ -672,12 +689,12 @@ fn load_evidence_snapshot(
                             paths: Arc::clone(&prev.paths),
                         }
                     } else {
-                        derive_layouts(connection, state)?
+                        derive_layouts(connection, state, None)?
                     }
                 }
             }
         }
-        _ => hydrate_layouts(connection, key.sidecar_rev, source_names)?,
+        _ => hydrate_layouts(connection, key.sidecar_rev, source_names, None)?,
     };
 
     let (replies, reply_meta) = if bundle.discs.is_empty() {
@@ -707,7 +724,20 @@ fn load_evidence_snapshot(
 pub(crate) fn read_discs(connection: &Connection) -> Result<Arc<Vec<InRamDisc>>, Error> {
     let (_, key) = evidence_key(connection)?;
     // The names of the roots are only for display.
-    let layouts = hydrate_layouts(connection, key.sidecar_rev, HashMap::new())?;
+    let layouts = hydrate_layouts(connection, key.sidecar_rev, HashMap::new(), None)?;
+    Ok(layouts.discs)
+}
+
+/// The same of these files and sidecars alone, by their rows. It is as in the
+/// whole library for each folder of which all are given that its layouts may turn
+/// on (see [`layouts`](layout::layouts)).
+pub(crate) fn read_discs_of(
+    connection: &Connection,
+    files: &BTreeSet<i64>,
+    sidecars: &BTreeSet<i64>,
+) -> Result<Arc<Vec<InRamDisc>>, Error> {
+    // Any revision but 0 says that there are sidecars.
+    let layouts = hydrate_layouts(connection, 1, HashMap::new(), Some((files, sidecars)))?;
     Ok(layouts.discs)
 }
 
@@ -715,14 +745,17 @@ fn hydrate_layouts(
     connection: &Connection,
     sidecar_rev: i64,
     source_names: HashMap<i64, String>,
+    only: Option<(&BTreeSet<i64>, &BTreeSet<i64>)>,
 ) -> Result<LayoutBundle, Error> {
     let mut state = LayoutState {
         sidecar_rev,
         source_names,
         items: HashMap::new(),
     };
-    sync_file_items(connection, &mut state.items, None)?;
-    derive_layouts(connection, state)
+    let (files, sidecars) = only.unzip();
+    let which = files.map_or(Which::Since(None), Which::Only);
+    sync_file_items(connection, &mut state.items, which)?;
+    derive_layouts(connection, state, sidecars)
 }
 
 pub(super) fn build_evidence_cache(

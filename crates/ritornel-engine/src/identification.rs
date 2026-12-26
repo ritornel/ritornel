@@ -698,7 +698,7 @@ async fn by_search(
     let mut releases: Vec<Candidate> = Vec::new();
     for found in likely {
         let album = external(&found.album);
-        let listed = source.album_releases(&album, Priority::Background);
+        let listed = source.album_releases(&album, 0, Priority::Background);
         let listed = listed.await?.map(|of| of.releases).unwrap_or_default();
         *unanswered = 0;
         let listed = listed

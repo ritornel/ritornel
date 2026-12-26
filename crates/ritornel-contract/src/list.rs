@@ -1014,6 +1014,12 @@ pub struct AlbumTile {
     /// What the tile is.
     #[serde(rename = "ref")]
     pub album: AlbumRef,
+    /// The release it shows, which its title, cover and tracks are of. In a list
+    /// with a `match` filter that is one in the state asked for, and may be
+    /// another than the album's own page shows. Since contract 23: an older server
+    /// leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_release_id: Option<ReleaseId>,
     /// The title of the release it shows. Omitted until the library has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -1233,6 +1239,7 @@ mod tests {
             items: vec![AlbumTile {
                 play_count: None,
                 album: AlbumRef::ReleaseGroup { id: id(1).into() },
+                shown_release_id: None,
                 title: Some("Night".to_owned()),
                 artist_credit: None,
                 year: Some(1997),

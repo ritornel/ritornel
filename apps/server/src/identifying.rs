@@ -21,7 +21,7 @@ use ritornel_engine::identification::{
     Candidate, Evidence, EvidenceHashes, Failed, Identifier, Mark, Misfit, PendingEvidence, Policy,
     Services, StoredDecision, Versions, check, identify, named,
 };
-use ritornel_engine::match_candidates;
+use ritornel_engine::match_candidates::{self, About};
 use ritornel_engine::{Error, Id, Job, JobCancel, LibraryStore, Progress};
 use ritornel_source::{AlbumSource, CreditSource, DiscSource, ExternalId};
 use tokio::time::Instant;
@@ -158,15 +158,16 @@ impl Online {
         match_candidates::search(evidence, &self.policy, &*self.albums, names).await
     }
 
-    /// Compares files with the editions of an album, or finds that there is none.
-    /// Their evidence was read at a library revision.
+    /// Compares files with the editions of an album after the first `offset`, or
+    /// finds that there is no such album.
     pub(crate) async fn editions(
         &self,
-        (evidence, library_revision): (&Evidence, u64),
+        files: &About,
         album: &Identifier,
+        offset: u32,
     ) -> Result<Option<MatchComparisons>, ritornel_source::Error> {
-        let files = (evidence, library_revision);
-        match_candidates::editions(files, &self.policy, &*self.albums, album).await
+        let page = (album, offset);
+        match_candidates::editions(files, &self.policy, &*self.albums, page).await
     }
 }
 

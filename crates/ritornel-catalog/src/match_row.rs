@@ -406,12 +406,12 @@ fn folder_of(path: &str) -> &str {
 }
 
 /// The folder that a folder is in: none for the root.
-fn parent(folder: &str) -> Option<&str> {
+pub(crate) fn parent(folder: &str) -> Option<&str> {
     (!folder.is_empty()).then(|| folder_of(folder))
 }
 
 /// The first path in a folder, and one after the last.
-fn within(folder: &str) -> (String, String) {
+pub(crate) fn within(folder: &str) -> (String, String) {
     if folder.is_empty() {
         return (String::new(), char::MAX.to_string());
     }

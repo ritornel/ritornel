@@ -841,6 +841,7 @@ impl Album {
                 album: AlbumRef::Release {
                     id: version.release_id,
                 },
+                shown_release_id: Some(version.release_id),
                 title: version.title.clone(),
                 artist_credit: page.tile.artist_credit.clone(),
                 year: version.year,

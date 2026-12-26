@@ -9,7 +9,7 @@ use super::search::finds;
 use super::*;
 use crate::credit_sources::{Document, documents, store as keep};
 use crate::identification::named;
-use crate::match_candidates::{editions, held, search};
+use crate::match_candidates::{About, editions, held, search};
 
 /// The release that the one of [`TAG`] was joined to.
 const CURRENT: &str = "00000000-0000-4000-8000-0000000000c8";
@@ -233,6 +233,92 @@ async fn release_that_misses_a_file_is_compared_with_what_is_there() {
     assert_eq!(there, [true, false, true]);
 }
 
+/// What says how a release stands, as `identification.list` has it.
+fn context(of: &MatchComparisons) -> (Option<&str>, Option<&str>) {
+    (of.step.as_deref(), of.reason.as_deref())
+}
+
+#[tokio::test]
+async fn comparison_says_how_the_release_stands() {
+    let policy = Policy::shipped().unwrap();
+    let one = pressing("1", "g", 1987, &[&FIRST]);
+    let other = pressing("2", "h", 1987, &[&FIRST]);
+    let near = |releases: &[DiscRelease], cut_off: Vec<String>| Fake {
+        close: BTreeMap::from([(disc_id(&FIRST), releases.to_vec())]),
+        cut_off,
+        ..Fake::default()
+    };
+    let is_cut_off = vec![disc_id(&FIRST)];
+    let both = [one.clone(), other];
+    for (fake, outcome, expected) in [
+        (
+            super::one(),
+            DecisionOutcome::Attached,
+            (Some("disc_id"), None),
+        ),
+        // Nothing differs, and it is only suggested.
+        (
+            near(std::slice::from_ref(&one), is_cut_off),
+            DecisionOutcome::Suggested,
+            (Some("toc"), Some("incomplete_answer")),
+        ),
+        (known(&both), DecisionOutcome::Tie, (Some("disc_id"), None)),
+    ] {
+        let rig = ripped();
+        let decision = decided_by(&policy, &only(&rig), &fake).await;
+        assert_eq!(decision.outcome, outcome);
+        store(&rig, decision);
+        let found = compared(&rig, &policy);
+        assert_eq!(context(&found), expected);
+        assert_eq!(found.local_artist.as_deref(), Some("Moss Arcade"));
+        assert_eq!(found.local_has_disc_layout, Some(true));
+        assert_eq!(found.next_offset, None);
+        let rows = found.comparisons.iter().flat_map(|of| &of.rows);
+        assert!(
+            rows.into_iter()
+                .all(|row| !row.title_differs && !row.length_differs)
+        );
+    }
+}
+
+/// Files without a log, that name a release by another artist.
+#[tokio::test]
+async fn comparison_says_who_the_files_are_by() {
+    let mut rig = Rig::new();
+    named_by(&mut rig, &[TAG; 3], "Tin Weather");
+    let policy = Policy::shipped().unwrap();
+    let mut fake = tagged(&FIRST).1;
+    fake.discs.clear();
+    fake.releases[0].artists[0].name = "Fern Depot".to_owned();
+    fake.releases[0].album_artists[0].name = "Fern Depot".to_owned();
+    store(&rig, decided_by(&policy, &only(&rig), &fake).await);
+    keep_credits(&rig, &fake);
+    let found = compared(&rig, &policy);
+    assert_eq!(context(&found), (Some("file_identifier"), Some("artist")));
+    assert_eq!(found.local_artist.as_deref(), Some("Moss Arcade"));
+    assert_eq!(found.comparisons[0].candidate.artist, "Fern Depot");
+    assert_eq!(found.comparisons[0].misfit.as_deref(), Some("artist"));
+    assert_eq!(found.local_has_disc_layout, Some(false));
+}
+
+/// The listener's choice was found by no step.
+#[tokio::test]
+async fn choice_has_no_step() {
+    let (rig, release) = matched(&attaching("")).await;
+    let edition = |rig: &Rig| {
+        let about = rig.library.evidence_about(release).unwrap();
+        about.matched.map(|of| of.value)
+    };
+    assert_eq!(edition(&rig).as_deref(), Some("1"));
+    choose(&rig.library, 1, release, TAG).unwrap();
+    assert_eq!(edition(&rig).as_deref(), Some(TAG));
+    let found = compared(&rig, &Policy::shipped().unwrap());
+    assert_eq!(context(&found), (None, None));
+    // What was found before is gone with the choice.
+    refuse(&rig.library, 2, release, TAG).unwrap();
+    assert_eq!(edition(&rig), None);
+}
+
 #[test]
 fn unknown_release_is_not_found() {
     let rig = ripped();
@@ -319,14 +405,38 @@ fn album_g() -> Identifier {
     }
 }
 
+/// These files, whose match is the release of this ID.
+fn about(evidence: &Evidence, matched: Option<&str>) -> About {
+    About {
+        evidence: evidence.clone(),
+        matched: matched.map(release_named),
+        library_revision: 7,
+    }
+}
+
 /// The editions of the album `g`, beside these files.
 async fn editions_of(evidence: &Evidence, releases: &[DiscRelease]) -> MatchComparisons {
+    page_of(&about(evidence, None), releases, 0).await
+}
+
+/// The same after the first `offset` of them.
+async fn page_of(of: &About, releases: &[DiscRelease], offset: u32) -> MatchComparisons {
     let fake = listener(finds(releases));
     let policy = Policy::shipped().unwrap();
-    let found = editions((evidence, 7), &policy, &fake, &album_g()).await;
-    assert_eq!(asked(&fake), ["editions of g"]);
+    let found = editions(of, &policy, &fake, (&album_g(), offset)).await;
+    let after = match offset {
+        0 => String::new(),
+        _ => format!(" after {offset}"),
+    };
+    assert_eq!(asked(&fake), [format!("editions of g{after}")]);
     let found = found.unwrap().unwrap();
     assert_eq!(found.library_revision, 7);
+    // How the release stands is for `identification.compare` to say.
+    assert_eq!((&found.step, &found.reason), (&None, &None));
+    assert_eq!(
+        (&found.local_artist, found.local_has_disc_layout),
+        (&None, None)
+    );
     found
 }
 
@@ -381,21 +491,63 @@ async fn pressings_with_one_track_list_are_one() {
     assert_eq!(found.more, 0);
 }
 
-/// Of many, the best are listed, and the others are counted.
+/// The match is the one that a client knows the group by, wherever its rank is.
 #[tokio::test]
-async fn editions_left_out_are_counted() {
+async fn pressing_that_is_the_match_stands_for_its_twins() {
     let evidence = only(&ripped());
-    let mut all: Vec<_> = (10..30)
+    let twins = [("1", 1987), ("2", 1999), ("3", 2007)];
+    let twins = twins.map(|(id, year)| pressing(id, "g", year, &[&FIRST]));
+    let other = pressing("4", "g", 1987, &[&FIRST, &SECOND]);
+    let all = [&twins[..], &[other]].concat();
+    for (matched, expected) in [
+        (None, "1"),
+        (Some("1"), "1"),
+        (Some("2"), "2"),
+        (Some("3"), "3"),
+        // It is another group's, or none of these.
+        (Some("4"), "1"),
+        (Some("9"), "1"),
+    ] {
+        let found = page_of(&about(&evidence, matched), &all, 0).await;
+        let told = found
+            .comparisons
+            .iter()
+            .map(|of| (edition(of), of.pressings));
+        assert_eq!(told.collect::<Vec<_>>(), [(expected, 3), ("4", 1)]);
+        let first = &found.comparisons[0];
+        let year = twins.iter().find(|of| of.edition.value == expected);
+        assert_eq!(first.candidate.year, year.unwrap().pressing.year);
+        assert_eq!((first.rows.len(), &first.misfit), (3, &None));
+    }
+}
+
+/// Every edition is on some page, each with the best of its own first.
+#[tokio::test]
+async fn editions_are_given_in_pages() {
+    let evidence = only(&ripped());
+    let mut all: Vec<_> = (10..44)
         .map(|id| {
             let mut release = pressing(&id.to_string(), "g", 1987, &[&FIRST]);
             release.media[0].tracks[0].title = format!("Reel {id}");
             release
         })
         .collect();
-    all.push(pressing("99", "g", 1999, &[&FIRST]));
-    let found = editions_of(&evidence, &all).await;
-    assert_eq!((found.comparisons.len(), found.more), (15, 6));
-    assert_eq!(edition(&found.comparisons[0]), "99");
+    all[24] = pressing("99", "g", 1999, &[&FIRST]);
+    let of = about(&evidence, None);
+    let first = page_of(&of, &all, 0).await;
+    assert_eq!((first.comparisons.len(), first.more), (25, 9));
+    assert_eq!(first.next_offset, Some(25));
+    assert_eq!(edition(&first.comparisons[0]), "99");
+    let last = page_of(&of, &all, 25).await;
+    assert_eq!((last.comparisons.len(), last.more), (9, 0));
+    assert_eq!(last.next_offset, None);
+    let pages = first.comparisons.iter().chain(&last.comparisons);
+    let given: std::collections::BTreeSet<_> = pages.map(edition).collect();
+    assert_eq!(given.len(), 34);
+    // The album has no more by now.
+    let none = page_of(&of, &all, 34).await;
+    assert_eq!((none.comparisons.len(), none.more), (0, 0));
+    assert_eq!(none.next_offset, None);
 }
 
 /// An edition of so many tracks with titles of the greatest size that is shown.
@@ -484,6 +636,7 @@ async fn unknown_album_has_no_editions() {
     let fake = listener(Fake::default());
     let policy = Policy::shipped().unwrap();
     let evidence = only(&ripped());
-    let found = editions((&evidence, 1), &policy, &fake, &album_g()).await;
+    let of = about(&evidence, None);
+    let found = editions(&of, &policy, &fake, (&album_g(), 0)).await;
     assert_eq!(found, Ok(None));
 }

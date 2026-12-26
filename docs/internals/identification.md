@@ -172,7 +172,7 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 
 `compare`, beside the fit test, puts the files next to the tracks of one release, for a person to see what fits and what does not. It decides nothing. It gives the reason why the release does not fit, by the same `fit`, and a row for each file and each track:
 
-- **Pairs are those of the fit test.** Where the release does not fit, the numbered files and tracks are paired in order or by their numbers, whichever makes more titles and lengths agree. So a missing file moves none of the others. A file that the release has no place for is alone in its row, and so is a track that no file holds.
+- **Pairs are those of the fit test.** Where the release does not fit, the numbered files and tracks are paired in order or by their numbers, whichever makes more titles and lengths agree. So a missing file moves none of the others. Where several files have one number, such as the audio before the first track tagged as track 1, the one most like the track of that number goes beside it, by its title and then its length, and the others are alone. A file that the release has no place for is alone in its row, and so is a track that no file holds.
 - **Hidden files** go beside the hidden tracks of their disc, where the release lists any, and are alone where it does not. In a release that does not fit they are set apart before the others are paired, also when there are as many files as tracks: a hidden file that the release does not list would otherwise move every other by one.
 - **Discs.** `Candidate::media` has how many of the tracks are on each medium. A part of a set keeps a 0 for each medium that is not the files', so the place of a medium says which disc it is. Without it, every track is on disc 1, and files on several discs are paired with them in order. The files have their own disc and track numbers (`File::disc`, `File::number`), of which the disc is in `describing_hash` and the number in no hash.
 - **A title differs** by the rule that the fit test goes by. The same words, or the same placeholder, never do.
@@ -188,14 +188,26 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 | A choice, or a tie | Each release, by what its service said of it when it was asked who made it (`credit_document`). Without such a document the release is given without rows. |
 | Nothing, or no decision | The releases that the files' own IDs name, where such a document is there, the one that came nearest first. Each is told by the ID that its service gives it now, so one that the files name by an old ID and by the current one is there once. One that was refused is left out, by the ID in the files, its own or its album's. |
 
+With them it gives what a client explains the row by (`MatchComparisons`): the `step` and the `reason` of the decision, as on the row, the artist that the files name (`localArtist`, by `SearchTerms`), and whether a rip log or CUE sheet shows that files of the release are the tracks of a CD (`localHasDiscLayout`). So a suggestion in which nothing differs can say that it is only one for an `incomplete_answer`, and files of a CD can be told from an edition on vinyl.
+
 An album that was only looked up by its discs or its names and fitted nothing has no comparison, as what was rejected is not stored. The documents keep neither the media of a release nor which of its notes are its own, so such a comparison has all its tracks on disc 1.
+
+### Reading one release
+
+A comparison, a search and a choice that is looked up need the evidence of one release. `Releases::read_of` reads it without the rest of the library, by the same code as for all of them, and gives the same `Evidence` with the same hashes. `one_release.rs` finds what else that turns on:
+
+- **The folders of its files**, with every file in them, for the layouts of its discs. A layout also goes by the sidecars and the presence of music in the folder above and in those inside.
+- **The folders beside one that names a disc**, such as `CD1`. The rule that makes such folders the discs of one album looks at all that are in the same folder.
+- **Files anywhere whose album title is the same and names a disc**, such as "(Disc 2)". One with a tag for another disc takes that meaning from the title. They are found by looking through the stored tags, which is the one case that reads a whole table, and is passed over when no title in reach names a disc.
 
 ### The candidate picker
 
-A listener who looks for another album goes in two steps, each one request to MusicBrainz before all background work:
+A listener who looks for another album goes in two steps, each with one request to MusicBrainz, and one for each further page of editions, before all background work:
 
 1. **The album.** `identification.search` searches by the names in the files, or by those that the listener gives, and orders the albums as the `search` step does (`albums_found`).
-2. **The edition.** `identification.editions` lists the editions of an album, each compared with the files by the strict test. `rank` orders them, so one that fits goes first and one whose lengths are not known last. Where every file says which disc it is on, an edition that is divided otherwise has the reason `discs` (`Policy::limits_by_numbers`). `identification.choose` and the `search` step go by the same test, and so do the check and the comparison of a match that the step found. When there are as many files as tracks with the hidden ones, all of them are counted on each disc, and only the numbered ones otherwise. Editions with the same track list are one, by the best of them: the same titles as names are compared, the same lengths in whole seconds, on the same media. The first 15 are given, and the others counted.
+2. **The edition.** `identification.editions` lists the editions of an album, each compared with the files by the strict test. `rank` orders them, so one that fits goes first and one whose lengths are not known last. Where every file says which disc it is on, an edition that is divided otherwise has the reason `discs` (`Policy::limits_by_numbers`). `identification.choose` and the `search` step go by the same test, and so do the check and the comparison of a match that the step found. When there are as many files as tracks with the hidden ones, all of them are counted on each disc, and only the numbered ones otherwise. Editions with the same track list are one: the same titles as names are compared, the same lengths in whole seconds, on the same media. The best of them stands for the others, unless the release's match is one of them, chosen, attached or suggested. Then that does, so that a client can mark the group as the current one.
+
+**Editions come in pages.** MusicBrainz gives 25 at a time, and fewer when they have many tracks, so the next page begins after as many as were given (`AlbumReleases::after`) and not 25 further on. `nextOffset` says where, until MusicBrainz's count is reached. A page that is of another place than was asked for, or that is empty before the end, is a failure, as following it would never end. Order and grouping are those of each page by itself.
 
 **An answer is 512 KiB at most** (`MOST_BYTES`), that of `identification.compare` too. It ends before the first comparison that would make it larger, and counts that and the rest. A comparison that is too large by itself, as of an edition of a thousand tracks with long titles, is given with its `misfit` and without any `rows`: a part of them would look like the whole.
 
@@ -237,7 +249,9 @@ Each release is in one of four states, for a client to group and filter by. The 
 | `looking` | Nothing is decided, lookups are on, and there is a file for each track of the release. That is what the next job looks up, so after a check these are the undecided releases that `lookups.status` counts as outstanding. |
 | `unmatched` | It is `nothing`, or nothing is decided and the hub does not look: lookups are off, or a file is missing. |
 
-A lookup that failed leaves a release undecided, so it is `looking` until one is answered. One that is decided and due to be looked up again keeps the state of its decision. A tile of `albums.list` that stands for several releases is in the state of each of them. The filter goes by a decision's outcome without reading the match itself, so for as long as a stored match cannot be read, until the next check, the filter has the release as decided and its row has it as undecided.
+An undecided release has the outcome `pending`. `identification.list` leaves it out unless a listener decided something about its files, or it is asked for: by its ID, or with all others by the outcome `pending`. Those are the releases that a tile stands for, so one that has no files any more is not among them, although `lookups.status` counts it as undecided.
+
+A lookup that failed leaves a release undecided, so it is `looking` until one is answered. One that is decided and due to be looked up again keeps the state of its decision. A tile of `albums.list` that stands for several releases is in the state of each of them. In a list filtered by a state it shows a release that is in it: the one that it shows by itself if that is, or else the first of the others in the order that the shown one is chosen in. The tile keeps its place in the list, which goes by the one that it shows by itself. The filter goes by a decision's outcome without reading the match itself, so for as long as a stored match cannot be read, until the next check, the filter has the release as decided and its row has it as undecided.
 
 ### When a decision stands
 
@@ -452,9 +466,10 @@ pace_ms = 0
 - MusicBrainz finds no disc of 80 minutes or more by its table of contents, nor one with a track of unknown length.
 - An album whose tags give a shortened name does not fit a release with the fuller name, even when a CUE sheet beside the files has the fuller one.
 - `search` runs by default when no earlier step finds a match or a tie, and finds only one that fits exactly. An album whose tags spell its title or its artist quite otherwise than MusicBrainz does is not found.
-- A search tells of 100 releases at most, and the list of an album's editions of 25. `identification.editions` counts those that it did not get in `more`, and has no call for them.
+- A search tells of 100 releases at most, and the `search` step looks at the first page of an album's editions alone.
+- Two pressings with one track list that are on different pages of `identification.editions` are given twice, and an edition that is left out for the size of an answer is counted in `more` and is on no page.
 - MusicBrainz's search leaves out what kinds of album one is beside its primary type, so `identification.search` seldom says that an album is live.
-- `identification.compare`, `identification.search` and `identification.editions` read every file's tags for the files of one release.
+- `identification.compare`, `identification.search` and `identification.editions` look through the stored tags of the whole library for a release whose album title names a disc ("Reading one release").
 - Files that hold some of a release's hidden tracks and not others do not fit.
 - A match that was stored before a release's disambiguation was kept apart has it among its version notes, where the looser test may excuse it when a tag changes. A lookup puts it right.
 - A disambiguation that says how an edition was mixed, such as `remixed and remastered`, counts as a version. Files that do not say so do not fit that edition, and may fit another of the album by their discs.

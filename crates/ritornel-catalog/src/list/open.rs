@@ -144,6 +144,8 @@ struct Ordered {
     count_sql: String,
     params: Vec<Value>,
     counts: Option<HashMap<i64, u64>>,
+    /// As [`Resolved::shown`].
+    shown: HashMap<i64, i64>,
 }
 
 pub(super) fn list_sql(
@@ -268,6 +270,7 @@ impl Ordered {
             )?);
         }
         let mut counts = None;
+        let mut shown = HashMap::new();
         let mut lifetime = None;
         for predicate in &plan.narrow {
             match predicate {
@@ -305,7 +308,9 @@ impl Ordered {
                     counts = Some(plays);
                 }
                 Predicate::Match { state } => {
-                    intersect(tiles_in(connection, state, plan.automatic_lookups)?);
+                    let tiles = tiles_in(connection, state, plan.automatic_lookups)?;
+                    intersect(tiles.keys().copied().collect());
+                    shown = tiles;
                 }
                 _ => intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?),
             }
@@ -348,6 +353,7 @@ impl Ordered {
                 count_sql: format!("SELECT count(*) {source}"),
                 params: vec![serde_json::to_string(&plays)?.into()],
                 counts,
+                shown,
             });
         }
         let (sql, count_sql) = list_sql(&plan.kind, &plan.sort, plan.appears, members.is_some());
@@ -363,6 +369,7 @@ impl Ordered {
             count_sql,
             params,
             counts,
+            shown,
         })
     }
 
@@ -506,6 +513,7 @@ pub(super) fn resolve(
         ids,
         sections,
         counts,
+        shown: ordered.shown,
     })
 }
 

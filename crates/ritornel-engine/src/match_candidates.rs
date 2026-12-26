@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use ritornel_catalog::identification::Evidence;
 use ritornel_catalog::identification_store::matched;
+pub use ritornel_catalog::match_comparison::About;
 use ritornel_catalog::match_comparison::{Held, HeldRelease};
 use ritornel_contract::{
     AlbumCandidate, AlbumCandidates, ComparedRow, ComparedTrack, Comparison, ExternalId,
@@ -22,10 +23,6 @@ use serde::Serialize;
 use crate::album_credits::identifier;
 use crate::credit_sources::{credits_in, external};
 use crate::identification::{Refusals, candidate, disc_candidate, search_hit};
-
-/// How many editions of an album are listed at most. A person can look through
-/// so many, and the best come first.
-const MOST_EDITIONS: usize = 15;
 
 /// How many bytes an answer has at most, so that it stays well within
 /// [`MAX_MESSAGE_BYTES`](ritornel_contract::MAX_MESSAGE_BYTES).
@@ -95,20 +92,16 @@ fn size(of: &impl Serialize) -> usize {
     serde_json::to_vec(of).map_or(0, |json| json.len())
 }
 
-/// The first of these, as many as an answer holds, and how many more there are
-/// with the `unlisted` ones. One that no answer would hold, even alone, is given
-/// without its rows, as a part of them would look like the whole.
+/// This answer with the first of these, as many as it holds, and how many more
+/// there are with the `unlisted` ones. One that no answer would hold, even alone,
+/// is given without its rows, as a part of them would look like the whole.
 fn answer(
-    library_revision: u64,
+    mut answer: MatchComparisons,
     album: &Album,
     all: &[Beside],
-    unlisted: usize,
+    unlisted: u32,
 ) -> MatchComparisons {
-    let mut answer = MatchComparisons {
-        library_revision,
-        comparisons: Vec::new(),
-        more: u32::MAX,
-    };
+    answer.more = u32::MAX;
     let empty = size(&answer);
     let mut bytes = empty;
     for beside in all {
@@ -125,7 +118,8 @@ fn answer(
         }
         answer.comparisons.push(listed);
     }
-    answer.more = count(all.len() - answer.comparisons.len() + unlisted);
+    let left_out = count(all.len() - answer.comparisons.len());
+    answer.more = left_out.saturating_add(unlisted);
     answer
 }
 
@@ -192,7 +186,16 @@ pub fn held(
     });
     let rejected = rejected.into_iter();
     all.extend(rejected.map(|of| Beside::one(of.0.summary(), Some(of))));
-    answer(of.library_revision, album, &all, 0)
+    let artist = SearchTerms::of(album, policy.limits()).artist;
+    let with = MatchComparisons {
+        library_revision: of.library_revision,
+        step: of.step,
+        reason: of.reason,
+        local_artist: Some(shortened(artist)).filter(|artist| !artist.is_empty()),
+        local_has_disc_layout: Some(!of.evidence.discs.is_empty()),
+        ..Default::default()
+    };
+    answer(with, album, &all, 0)
 }
 
 /// Searches a service for the albums that a release may be: by its own artist and
@@ -243,24 +246,24 @@ pub async fn search(
     }))
 }
 
-/// The files of a release beside the editions of an album, which a service is
-/// asked for once: those that fit first, by the test that a release has to pass
-/// that no ID names. Editions with one track list are one, by the best of them.
-/// `None` is that the service has no such album. The files were read at this
-/// revision.
+/// The files of a release beside the editions of an album after the first
+/// `offset`, which a service is asked for once: those that fit first, by the test
+/// that a release has to pass that no ID names. Editions with one track list are
+/// one: the release's match where it is among them, for a client to know it by, or
+/// else the best. `None` is that the service has no such album.
 pub async fn editions(
-    (evidence, library_revision): (&Evidence, u64),
+    of: &About,
     policy: &Policy,
     source: &dyn AlbumSource,
-    album: &Identifier,
+    (album, offset): (&Identifier, u32),
 ) -> Result<Option<MatchComparisons>, Error> {
     let album = external(album);
-    let listed = source.album_releases(&album, Priority::Interactive);
+    let listed = source.album_releases(&album, offset, Priority::Interactive);
     let Some(listed) = listed.await? else {
         return Ok(None);
     };
-    let unlisted = listed.count.saturating_sub(listed.releases.len());
-    let files = &evidence.album;
+    let unlisted = listed.after();
+    let files = &of.evidence.album;
     let releases = listed.releases.iter();
     let releases = releases.map(|of| disc_candidate(of, source.page(&of.edition)));
     let mut tested: Vec<(Candidate, Result<Fit, Misfit>)> = releases
@@ -272,19 +275,28 @@ pub async fn editions(
     tested.sort_by(|(a, by_a), (b, by_b)| rank(*by_a, a).cmp(&rank(*by_b, b)));
     let mut places: BTreeMap<TrackList, usize> = BTreeMap::new();
     let mut all: Vec<Beside> = Vec::new();
-    let mut unlike = 0;
+    let beside = |release: Candidate| {
+        let compared = compare(files, &release, policy.limits_by_numbers());
+        Beside::one(release.summary(), Some((release, compared)))
+    };
     for (release, _) in tested {
-        let place = *places.entry(release.track_list()).or_insert_with(|| {
-            unlike += 1;
-            unlike - 1
-        });
-        if let Some(twin) = all.get_mut(place) {
-            twin.pressings += 1;
-        } else if place == all.len() && all.len() < MOST_EDITIONS {
-            let compared = compare(files, &release, policy.limits_by_numbers());
-            all.push(Beside::one(release.summary(), Some((release, compared))));
+        let place = *places.entry(release.track_list()).or_insert(all.len());
+        let Some(twin) = all.get_mut(place) else {
+            all.push(beside(release));
+            continue;
+        };
+        twin.pressings += 1;
+        if release.edition.is_some() && release.edition == of.matched {
+            *twin = Beside {
+                pressings: twin.pressings,
+                ..beside(release)
+            };
         }
     }
-    let unlisted = unlisted + unlike - all.len();
-    Ok(Some(answer(library_revision, files, &all, unlisted)))
+    let with = MatchComparisons {
+        library_revision: of.library_revision,
+        next_offset: (unlisted > 0).then(|| listed.count - unlisted),
+        ..Default::default()
+    };
+    Ok(Some(answer(with, files, &all, unlisted)))
 }

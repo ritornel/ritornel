@@ -2,8 +2,8 @@
 //! counts say the same of it.
 
 use ritornel_contract::{
-    AlbumLocateTarget, AlbumsLocateParams, FILTER_VERSION, Filter, IdentificationListParams,
-    ListParams, MatchState, Predicate, SortKey,
+    AlbumLocateTarget, AlbumsLocateParams, FILTER_VERSION, Filter, Identification,
+    IdentificationListParams, IdentificationOutcome, ListParams, MatchState, Predicate, SortKey,
 };
 
 use super::by_hand::{choose, refuse};
@@ -217,6 +217,145 @@ async fn tile_goes_by_any_of_its_releases() {
     choose(&rig.library, 1, releases(&rig)["Tin Weather (Deluxe)"], "7").unwrap();
     let [matched, review, looking, unmatched] = listed(&rig, true).map(|of| of.len());
     assert_eq!((matched, review, looking, unmatched), (1, 0, 1, 0));
+}
+
+/// Two releases of one album, of which the tile shows the one with more
+/// tracks by itself, given first.
+fn album_of_two() -> (Rig, [Id; 2]) {
+    let mut rig = Rig::new();
+    let group = "MusicBrainz Release Group Id\x000c9fdb94c-4975-4ed6-a96f-ef6d80bb7738";
+    let titles = ["Tin Weather (Deluxe)", "Tin Weather"];
+    for ((seed, title), year) in [40, 10].into_iter().zip(titles).zip(["2007", "1987"]) {
+        let id = format!("MusicBrainz Album Id\0{seed:08}-0000-4000-8000-000000000001");
+        let tags = [
+            ("TALB", title),
+            ("TXXX", group),
+            ("TXXX", &*id),
+            ("TDRC", year),
+        ];
+        files(
+            &mut rig,
+            title,
+            &FIRST[..(seed / 10).min(3) as usize],
+            seed,
+            &tags,
+        );
+    }
+    rig.scan();
+    let of = releases(&rig);
+    let ids = titles.map(|title| of[title]);
+    (rig, ids)
+}
+
+/// The release that the only tile of a list shows, and its title and tracks.
+fn tile(rig: &Rig, params: &ListParams) -> Option<(Id, String, u64)> {
+    let page = rig.library.list_albums(params, false).unwrap();
+    assert!(page.items.len() < 2);
+    let tile = page.items.into_iter().next()?;
+    assert!(matches!(
+        tile.album,
+        ritornel_contract::AlbumRef::ReleaseGroup { .. }
+    ));
+    Some((tile.shown_release_id?.into(), tile.title?, tile.track_count))
+}
+
+/// A tile stands for its group, and shows the release that is in the state asked
+/// for.
+#[tokio::test]
+async fn tile_shows_a_release_in_the_state() {
+    let (rig, [whole, short]) = album_of_two();
+    let shown = |of: Id| {
+        Some(if of == whole {
+            (whole, "Tin Weather (Deluxe)".to_owned(), 3)
+        } else {
+            (short, "Tin Weather".to_owned(), 1)
+        })
+    };
+    let any = ListParams::default();
+    let [matched, unmatched] = [MatchState::Matched, MatchState::Unmatched].map(in_state);
+    // Both are in one state, so the tile is as it is by itself.
+    assert_eq!(tile(&rig, &any), shown(whole));
+    assert_eq!(tile(&rig, &unmatched), shown(whole));
+    assert_eq!(tile(&rig, &matched), None);
+    choose(&rig.library, 1, short, "7").unwrap();
+    assert_eq!(tile(&rig, &any), shown(whole));
+    assert_eq!(tile(&rig, &matched), shown(short));
+    assert_eq!(tile(&rig, &unmatched), shown(whole));
+    choose(&rig.library, 2, whole, "8").unwrap();
+    assert_eq!(tile(&rig, &matched), shown(whole));
+    assert_eq!(tile(&rig, &unmatched), None);
+}
+
+/// Every page of the list of one outcome, by the titles of its releases.
+fn pages(rig: &Rig, outcome: Option<&str>, limit: u32) -> Vec<Vec<Identification>> {
+    let mut params = IdentificationListParams {
+        outcome: outcome.map(IdentificationOutcome::parse),
+        limit: Some(limit),
+        ..Default::default()
+    };
+    let mut pages = Vec::new();
+    loop {
+        let list = rig.library.identifications(&params, true).unwrap();
+        pages.push(list.identifications);
+        params.before_release_id = list.next_release_id;
+        if params.before_release_id.is_none() {
+            return pages;
+        }
+    }
+}
+
+fn title(of: &Identification) -> &str {
+    of.release.as_ref().unwrap().title.as_deref().unwrap()
+}
+
+/// Who asks for the undecided is given them all, in pages, and who does not is
+/// given what was decided.
+#[tokio::test]
+async fn undecided_are_listed_as_pending() {
+    let rig = one_of_each().await;
+    let expected = ["Waiting", "Refused", "Gone"];
+    for limit in [1, 2, 50] {
+        let pages = pages(&rig, Some("pending"), limit);
+        assert!(pages.iter().all(|page| page.len() <= limit as usize));
+        let all: Vec<_> = pages.into_iter().flatten().collect();
+        assert_eq!(all.iter().map(title).collect::<Vec<_>>(), expected);
+        let states = all.iter().map(|of| of.state.clone().unwrap());
+        assert_eq!(
+            states.collect::<Vec<_>>(),
+            [
+                MatchState::Looking,
+                MatchState::Looking,
+                MatchState::Unmatched
+            ]
+        );
+        for of in &all {
+            assert_eq!(of.outcome, IdentificationOutcome::Pending);
+            assert_eq!((&of.matched, &of.tied[..]), (&None, &[][..]));
+            // It is the row that the release has by its ID.
+            let alone = IdentificationListParams {
+                release_id: Some(of.release_id),
+                ..Default::default()
+            };
+            let alone = rig.library.identifications(&alone, true).unwrap();
+            assert_eq!(&alone.identifications[..], std::slice::from_ref(of));
+        }
+        assert_eq!(all[0].decided_at_ms, 0);
+        assert_eq!(all[2].release.as_ref().unwrap().missing_track_count, 1);
+    }
+    // They are those that the counts have as undecided.
+    let counts = rig.library.identification_counts(None).unwrap();
+    assert_eq!(counts.undecided, 3);
+    let others = pages(&rig, None, 50).concat();
+    let others: Vec<_> = others.iter().map(title).collect();
+    let decided = [
+        "Tied",
+        "Suggested",
+        "Refused",
+        "Nothing",
+        "Chosen",
+        "Attached",
+    ];
+    assert_eq!(others, decided);
 }
 
 /// The order, the place of an album and the other conditions are as in any list.

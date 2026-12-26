@@ -216,6 +216,7 @@ pub(super) fn track_counts(
 // ---------------------------------------------------------------- albums
 
 struct ShownRelease {
+    public_id: Id,
     title: Option<String>,
     year: Option<i64>,
     credit: Option<i64>,
@@ -225,6 +226,15 @@ struct ShownRelease {
 pub(super) fn albums(
     connection: &Connection,
     keys: &[i64],
+) -> Result<Vec<Option<AlbumTile>>, Error> {
+    albums_as(connection, keys, &HashMap::new())
+}
+
+/// The same, where a tile in `as_release` shows that release of its group.
+pub(super) fn albums_as(
+    connection: &Connection,
+    keys: &[i64],
+    as_release: &HashMap<i64, i64>,
 ) -> Result<Vec<Option<AlbumTile>>, Error> {
     let groups: Vec<i64> = keys.iter().copied().filter(|key| *key > 0).collect();
     let expanded: Vec<i64> = keys
@@ -280,12 +290,17 @@ pub(super) fn albums(
 
     // Explicit edition pages can also request a hidden version of a collapsed tile.
     let mut tile_releases = super::listed_releases(connection, &groups)?;
+    let asked = groups
+        .iter()
+        .filter_map(|key| as_release.get_key_value(key));
+    tile_releases.extend(asked);
     tile_releases.extend(release_rows.keys().map(|&key| (-key, key)));
     let shown_keys: Vec<i64> = tile_releases.values().copied().collect();
     let mut shown: HashMap<i64, ShownRelease> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_uuid
+        "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_uuid,
+                r.public_uuid AS release_uuid
          FROM release r LEFT JOIN image p ON p.id = r.display_image_id
          WHERE r.id IN ({})",
         &shown_keys,
@@ -293,6 +308,7 @@ pub(super) fn albums(
             shown.insert(
                 row.get(0)?,
                 ShownRelease {
+                    public_id: id(row.get("release_uuid")?),
                     title: row.get(1)?,
                     year: row.get(2)?,
                     credit: row.get(3)?,
@@ -356,6 +372,7 @@ pub(super) fn albums(
             Some(AlbumTile {
                 play_count: None,
                 album,
+                shown_release_id: Some(release.public_id.into()),
                 title: release.title.clone(),
                 artist_credit: release
                     .credit

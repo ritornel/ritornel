@@ -2125,6 +2125,7 @@ mod tests {
             album: ritornel_contract::AlbumRef::ReleaseGroup {
                 id: Id::from_bytes(id).into(),
             },
+            shown_release_id: None,
             title: Some(format!("Invented Album {n}")),
             artist_credit: None,
             year: Some(2000),

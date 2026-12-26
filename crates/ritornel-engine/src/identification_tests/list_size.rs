@@ -167,6 +167,13 @@ fn identification_list_size() {
         "one read of the whole library, as the job does: {:?}",
         began.elapsed()
     );
+    let few: Vec<Id> = releases.iter().step_by(ALBUMS / 10).copied().collect();
+    let began = Instant::now();
+    for release in &few {
+        library.evidence_about(*release).unwrap();
+    }
+    let each = began.elapsed() / few.len() as u32;
+    eprintln!("one release read alone, as the picker does: {each:?}");
 }
 
 fn releases_of_ten_tracks() -> ReleaseCredits {

@@ -16,8 +16,8 @@ use ritornel_contract::{
     Receipt, RpcError,
 };
 use ritornel_engine::credit_sources::{external, store};
-use ritornel_engine::identification::{Decided, Evidence, Identifier, Policy, Undone, matched};
-use ritornel_engine::match_candidates::held;
+use ritornel_engine::identification::{Decided, Identifier, Policy, Undone, matched};
+use ritornel_engine::match_candidates::{About, held};
 use ritornel_engine::{LibraryStore, WriteRequest, Written};
 
 use super::album_credits::address;
@@ -208,8 +208,8 @@ impl Core {
             return Err(RpcError::new(ErrorCode::Invalid, why));
         }
         let online = self.lookups_on("no album can be searched for")?;
-        let (evidence, _) = self.files_of(params.release_id.into()).await?;
-        let found = online.search(&evidence, names).await;
+        let files = self.files_of(params.release_id.into()).await?;
+        let found = online.search(&files.evidence, names).await;
         found.map_err(unanswered)?.ok_or_else(|| {
             let why = "name an artist or a title: the release's files say neither";
             RpcError::new(ErrorCode::Invalid, why)
@@ -230,18 +230,16 @@ impl Core {
                 "name the album by its MusicBrainz release group ID",
             ));
         }
-        let (evidence, revision) = self.files_of(params.release_id.into()).await?;
-        let listed = online.editions((&evidence, revision), &album).await;
+        let files = self.files_of(params.release_id.into()).await?;
+        let offset = params.offset.unwrap_or_default();
+        let listed = online.editions(&files, &album, offset).await;
         listed.map_err(unanswered)?.ok_or_else(|| {
             RpcError::new(ErrorCode::NotFound, "MusicBrainz has no album with that ID")
         })
     }
 
-    /// What the files of a release say, and the library revision of that.
-    async fn files_of(
-        self: &Arc<Self>,
-        release: ritornel_engine::Id,
-    ) -> Result<(Evidence, u64), RpcError> {
+    /// What the files of a release say, and its match.
+    async fn files_of(self: &Arc<Self>, release: ritornel_engine::Id) -> Result<About, RpcError> {
         self.lookup_library_async(move |library| library.evidence_about(release).map_err(refused))
             .await
     }

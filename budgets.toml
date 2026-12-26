@@ -159,7 +159,13 @@
 # Search cooldowns and reply limits (76), MusicBrainz paging and search (6),
 # fit and upgrade rules (25), identification decisions (11) and job warnings
 # (10) add 128 lines.
-max_shipped_loc = 245899
+# Paging an album's editions, saying why an album is only suggested, listing the
+# undecided releases, showing the release of a tile that a match filter is about
+# and reading one release without the rest of the library add 324: 278 in the
+# catalogue, 16 types' fields in the contract, 15 in the engine, 9 in the trait for
+# albums, 8 for MusicBrainz and 3 in the desktop, less 5 in the domain and the
+# server.
+max_shipped_loc = 246223
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -271,7 +277,8 @@ shipped = true
 # Naming the filter by a match among those that no device takes adds 1.
 # Live lookup counts, album match actions and the two-stage picker with
 # track comparisons add 1,284 desktop lines.
-max_loc = 62618
+# Naming the release that an album tile shows and the page of editions adds 3 lines.
+max_loc = 62621
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -329,7 +336,9 @@ shipped = true
 # The types of `lookups.status` and the version that each topic came with add 128.
 # The types of the contract-23 identification calls and the filter by a match add
 # 128.
-max_loc = 10794
+# The page of an album's editions, what explains a comparison and the release that a
+# tile shows add 16 lines.
+max_loc = 10810
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -376,7 +385,8 @@ shipped = true
 # without their gaps and with one before the first track 54, and one artist
 # written in several ways 10.
 # Per-disc rejections, direct link lengths and version 7 suggestions add 25.
-max_loc = 14461
+# Pairing by number where several files have one takes 4 lines away.
+max_loc = 14457
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -392,7 +402,9 @@ shipped = true
 # albums by that, and the media of a stored match add 227.
 # Discs whose files lack their gaps, and the file before a disc's first track,
 # add 68.
-max_loc = 16747
+# Reading one release without the rest of the library adds 218 lines, and what a
+# comparison explains, the undecided releases and the release of a filtered tile 60.
+max_loc = 17025
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -404,7 +416,9 @@ shipped = true
 # listener picks an album from add 378 (12320 -> 12698).
 # Only suggesting an album by a disc whose files lack their gaps adds 3.
 # Skipping redundant searches and retaining earlier rejections add 11.
-max_loc = 12712
+# Pages of an album's editions, the match among its pressings and what explains a
+# comparison add 15 lines.
+max_loc = 12727
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -443,7 +457,8 @@ shipped = true
 # The search by name, the list of an album's editions, their readers and how a
 # query is written add 223.
 # Following rising counts and queuing name searches separately add 6.
-max_loc = 1233
+# Reading an album's editions from an offset adds 8 lines.
+max_loc = 1241
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -494,7 +509,8 @@ shipped = true
 # Finding an album by name and listing its editions, and telling a busy service
 # from another failure, add 51.
 # Search cooldowns and distinguishing oversized replies add 76.
-max_loc = 1073
+# The offset of a page of editions and how many come after it add 9 lines.
+max_loc = 1082
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
