@@ -1,0 +1,57 @@
+[package]
+name = "ritornel-rip"
+description = "Reads audio CDs exactly: error-aware extraction, checks against AccurateRip and CTDB, repair from parity, and the rip's log and CUE sheet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A drive that is not there, reading a disc from memory and going wrong as
+# asked, for the tests and for the tool's `--image`.
+sim = []
+
+[dependencies]
+# A disc's MusicBrainz ID, computed where the library computes it.
+ritornel-domain.workspace = true
+# The machine's drives, and all the unsafe code it takes to read them.
+ritornel-cdrom.workspace = true
+# CTDB's checksums, and how two reads of a sector are compared.
+crc32fast = "1.5.0"
+# Canonical log and workspace integrity digests.
+blake3.workspace = true
+# Independent PCM MD5 verification against FLAC STREAMINFO.
+md5 = "0.8.1"
+# CTDB replies in XML.
+roxmltree = "0.21.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# The encoder, so that ripping needs no program installed, and the decoder that
+# reads each file back.
+flac-codec = "=1.3.3"
+symphonia = { workspace = true, features = ["flac"] }
+# The disc is spooled to an unnamed file while it is read.
+tempfile = "3.27.0"
+# The lookups.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+ritornel-source.workspace = true
+tokio = { version = "1.54.1", features = ["macros", "sync", "time"] }
+
+# The time of a rip, for its log.
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+# The `rip` example: a ripper on its own, to try a drive or an image with.
+[dev-dependencies]
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ritornel-musicbrainz.workspace = true
+tokio = { version = "1.54.1", features = ["rt"] }
+
+[[example]]
+name = "rip"
+required-features = ["sim"]
+
+[lints]
+workspace = true

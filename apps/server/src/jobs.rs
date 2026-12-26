@@ -78,6 +78,9 @@ pub struct Run {
     /// `config.toml`. `server.settings` reports it. A value given here with
     /// no origin, as by a test, is reported as the default.
     pub origins: crate::Origins,
+    /// Startup ripping defaults from CLI flags, environment, and `[ripping]`.
+    #[cfg(feature = "discs")]
+    pub ripping: crate::config::RippingConfig,
     /// Whether this run asks the system to keep the machine awake when its
     /// wake setting says to. `serve` does. A server in a test does not, so
     /// that a test neither changes the machine's power settings nor starts
@@ -87,6 +90,9 @@ pub struct Run {
     /// How this run reaches the players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     pub devices: crate::devices::DevicesRun,
+    /// How this run reaches the machine's CD drives.
+    #[cfg(feature = "discs")]
+    pub discs: crate::discs::DiscsRun,
 }
 
 /// The running worker.
@@ -227,6 +233,11 @@ fn run(
     if job.kind == crate::devices::JOB {
         // It goes on on a thread of its own, and this one takes the next.
         return crate::devices::start_run(core, job, shutdown);
+    }
+    #[cfg(feature = "discs")]
+    if crate::discs::is_disc_job(&job.kind) {
+        // Disc I/O runs on a dedicated worker thread so it never blocks scans.
+        return crate::discs::start_job(core, job, shutdown);
     }
     if job.kind == crate::identifying::JOB {
         // It waits on services, and this one takes the next.

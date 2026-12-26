@@ -6,12 +6,13 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{ServerSetSettings, ServerSettingsCall};
 use ritornel_client::contract::{
-    Awake, ListenNetwork, ListenOn, NoParams, OptionalSetting, ServerSettings, ServerSettingsSet,
-    SetBy, SetServerSettingsParams,
+    Awake, ListenNetwork, ListenOn, NoParams, OptionalSetting, RippingSettings, ServerSettings,
+    ServerSettingsSet, SetBy, SetRippingSettingsParams, SetServerSettingsParams, Setting,
 };
 use ritornel_client::local;
 
-use crate::cli::{AwakeArgs, Error, SettingsArgs, SettingsCommand};
+use crate::cli::{AwakeArgs, Error, ServerArgs, SettingsArgs, SettingsCommand};
+use crate::discs::Choice;
 use crate::server;
 
 pub(crate) fn settings(
@@ -33,6 +34,7 @@ pub(crate) fn settings(
                     .call::<ServerSetSettings>(&SetServerSettingsParams {
                         command_id: (ritornel_client::idempotency_key()?).into(),
                         awake: Some(awake),
+                        ripping: None,
                     })
                     .await
             })?;
@@ -116,7 +118,7 @@ fn backup_dir(setting: &OptionalSetting) -> &str {
 }
 
 fn render(settings: &ServerSettings) -> String {
-    server::facts(&[
+    let mut text = server::facts(&[
         (
             "Name",
             given(
@@ -151,6 +153,67 @@ fn render(settings: &ServerSettings) -> String {
             given(
                 server::safe_text(backup_dir(&settings.backup_dir)),
                 &settings.backup_dir.set_by,
+            ),
+        ),
+    ]);
+    if let Some(defaults) = &settings.ripping {
+        text.push_str("\nRipping\n");
+        text.push_str(&render_ripping(defaults));
+    }
+    text
+}
+
+pub(crate) async fn ripping(
+    args: &ServerArgs,
+    changes: SetRippingSettingsParams,
+    client: &ritornel_client::Client,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let show = |settings: &ServerSettings| {
+        settings.ripping.as_ref().map_or_else(
+            || "This server does not report ripping defaults.\n".to_owned(),
+            render_ripping,
+        )
+    };
+    if changes == SetRippingSettingsParams::default() {
+        let settings = client.call::<ServerSettingsCall>(&NoParams {}).await?;
+        server::print(args, out, &settings, show)
+    } else {
+        let set = client
+            .call::<ServerSetSettings>(&SetServerSettingsParams {
+                command_id: ritornel_client::idempotency_key()?.into(),
+                awake: None,
+                ripping: Some(changes),
+            })
+            .await?;
+        server::print(args, out, &set, |set| show(&set.settings))
+    }
+}
+
+fn render_ripping(r: &RippingSettings) -> String {
+    fn choice<T: Choice + Copy>(setting: &Setting<T>) -> String {
+        given(setting.value.name().to_owned(), &setting.set_by)
+    }
+    let flag = |s: &Setting<bool>| given(s.value.to_string(), &s.set_by);
+    let folder = server::safe_or(r.output_dir.value.as_deref(), "default or hidden");
+    server::facts(&[
+        ("Output folder", given(folder, &r.output_dir.set_by)),
+        ("Rip mode", choice(&r.rip_mode)),
+        ("Format", choice(&r.output_format)),
+        ("FLAC compression", choice(&r.flac_compression)),
+        ("Gaps", choice(&r.gap_mode)),
+        ("ReplayGain", flag(&r.compute_replaygain)),
+        ("De-emphasis", flag(&r.deemphasize)),
+        ("Cue sheet", flag(&r.write_cue)),
+        ("Rip log", flag(&r.write_log)),
+        ("Strict edges", flag(&r.strict_edges)),
+        ("Automatic lookup", flag(&r.auto_lookup)),
+        ("Eject after rip", flag(&r.eject_after_rip)),
+        (
+            "Naming template",
+            given(
+                server::safe_text(&r.naming_template.value),
+                &r.naming_template.set_by,
             ),
         ),
     ])
@@ -219,8 +282,9 @@ mod tests {
 
     #[test]
     fn each_setting_is_shown_with_what_gave_it() {
-        let settings = ServerSettings {
+        let mut settings = ServerSettings {
             transcode: None,
+            ripping: None,
             name: Setting {
                 value: "Kitchen Speakers".to_owned(),
                 set_by: SetBy::Environment,
@@ -260,6 +324,33 @@ Log level         info (default)
 Backups           none (default)
 "
         );
+        let flag = serde_json::json!({"value":true,"setBy":"default"});
+        settings.ripping = Some(
+            serde_json::from_value(serde_json::json!({
+                "outputDir":{"value":"Music\nCD","setBy":"file"},
+                "ripMode":{"value":"test_and_copy","setBy":"call"},
+                "outputFormat":{"value":"flac","setBy":"flag"},
+                "flacCompression":{"value":"best","setBy":"environment"},
+                "gapMode":{"value":"single_file","setBy":"default"},
+                "computeReplaygain":flag, "deemphasize":flag, "writeCue":flag, "writeLog":flag,
+                "strictEdges":flag, "autoLookup":flag, "ejectAfterRip":flag,
+                "namingTemplate":{"value":"track\u{1b}","setBy":"call"}
+            }))
+            .unwrap(),
+        );
+        let text = render(&settings);
+        for part in [
+            "Ripping\n",
+            "Music\\nCD (config.toml)",
+            "test-and-copy (set by a call)",
+            "flac (command line)",
+            "best (environment)",
+            "single-file (default)",
+            "track\\u{1b} (set by a call)",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert_eq!(text.matches("true (default)").count(), 7);
         assert_eq!(cache_budget(2 << 30), "2 GiB");
         assert_eq!(cache_budget(1025 << 20), "1025 MiB");
         assert_eq!(cache_budget(1536 << 20), "1536 MiB");

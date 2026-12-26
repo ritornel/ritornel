@@ -256,7 +256,10 @@ fn is_hash_blob_column(column: &str) -> bool {
 }
 
 fn path_carrying_setting_key(key: &str) -> bool {
-    matches!(key, "backup_dir" | "backup.last" | "backup.failed")
+    matches!(
+        key,
+        "backup_dir" | "backup.last" | "backup.failed" | "discs.ripping" | "discs.profile_pending"
+    )
 }
 
 /// Whether the stored receipt of a command can name a host path: that of
@@ -1374,6 +1377,34 @@ mod tests {
                     )
                     .unwrap_err();
                 assert!(matches!(filter_err, OpsTableError::Forbidden(_)));
+            }
+        }
+
+        #[test]
+        fn pending_disc_profile_requires_path_access() {
+            let (store, _) = populated_store();
+            let key = "discs.profile_pending";
+            let value = r#"{"drive":"/sys/devices/example"}"#;
+            store
+                .update_server_setting(key, move |_| Ok(Some(value.into())))
+                .unwrap();
+            let query = OpsTableParams {
+                db: OpsDb::Server,
+                table: "server_setting".into(),
+                offset: 0,
+                limit: Some(1),
+                order: None,
+                column: Some("key".into()),
+                equals: Some(key.into()),
+            };
+            for (show_paths, expected) in [(false, Value::Null), (true, Value::from(value))] {
+                let page = store.ops_table(&query, show_paths).unwrap();
+                let idx = page
+                    .columns
+                    .iter()
+                    .position(|c| c.name == "value_json")
+                    .unwrap();
+                assert_eq!(page.rows[0][idx], expected);
             }
         }
 

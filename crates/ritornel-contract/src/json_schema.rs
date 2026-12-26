@@ -52,6 +52,8 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
     "Awake",
     "DeviceFormat",
     "DeviceLossyTarget",
+    "DiscManualMetadata",
+    "DiscManualTrack",
     "Filter",
     "HandoffEntry",
     "HandoffSnapshot",
@@ -739,6 +741,8 @@ fn to_server_strict_defs_reject_additional_properties_while_from_server_stays_to
     for name in [
         "AlbumGetParams",
         "AlbumRef",
+        "DiscManualMetadata",
+        "DiscManualTrack",
         "Filter",
         "HandoffEntry",
         "HandoffSnapshot",
@@ -767,7 +771,13 @@ fn to_server_strict_defs_reject_additional_properties_while_from_server_stays_to
             );
         }
     }
-    for name in ["AlbumRef", "PlayContext", "Predicate"] {
+    for name in [
+        "AlbumRef",
+        "DiscManualMetadata",
+        "DiscManualTrack",
+        "PlayContext",
+        "Predicate",
+    ] {
         let def = definition(&doc, FROM_SERVER, name);
         if let Some(variants) = def.get("oneOf").and_then(Value::as_array) {
             for v in variants {

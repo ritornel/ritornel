@@ -441,6 +441,15 @@ baseline_loc = 1207
 shipped = true
 max_loc = 1600
 
+# The server links these behind its `discs` feature.
+[crates."crates/ritornel-cdrom"]
+baseline_loc = 0
+shipped = true
+
+[crates."crates/ritornel-rip"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-diff"]
 baseline_loc = 0
 shipped = false

@@ -82,7 +82,11 @@ define_class!(
             OPEN.with(|open| open.set(Some(menu.clone())));
             let opened = std::time::Instant::now();
             let positioned = request.under.and_then(|index| menu.itemWithTag(index as isize));
-            menu.popUpMenuPositioningItem_atLocation_inView(positioned.as_deref(), request.at, Some(&request.view));
+            menu.popUpMenuPositioningItem_atLocation_inView(
+                positioned.as_deref(),
+                request.at,
+                Some(&request.view),
+            );
             OPEN.with(Cell::take);
             crate::debug(format_args!("menu: tracked for {} ms", opened.elapsed().as_millis()));
             let chosen = self.ivars().chosen.take().and_then(|tag| usize::try_from(tag).ok());
@@ -253,7 +257,8 @@ pub(super) async fn pop_up(
     let target: Retained<Target> = unsafe { msg_send![super(target), init] };
     // SAFETY: `show` takes no argument; the run loop retains the target until it runs.
     let _: () = unsafe {
-        msg_send![&*target, performSelector: sel!(show), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+        msg_send![&*target, performSelector: sel!(show),
+            withObject: None::<&AnyObject>, afterDelay: 0.0f64]
     };
     answered.await.ok().flatten()
 }

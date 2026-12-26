@@ -35,6 +35,10 @@ mod crediting;
 mod data_dir;
 #[cfg(feature = "portable-sync")]
 pub(crate) mod devices;
+#[cfg(feature = "discs")]
+mod discs;
+#[cfg(feature = "discs")]
+pub(crate) mod discs_store;
 mod dispatch;
 mod error;
 #[cfg(feature = "upnp")]
@@ -85,7 +89,7 @@ pub use bounds::{
 pub use cli::run;
 pub use config::{
     ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
-    TranscodeConfig,
+    RippingConfig, TranscodeConfig,
 };
 pub use crediting::DiscogsRun;
 pub use data_dir::HeldDir;
@@ -95,6 +99,10 @@ pub use devices::SystemMtp;
 pub use devices::{DevicesRun, MtpHost, SystemVolumes, VolumeHost};
 #[cfg(all(feature = "portable-sync", any(test, feature = "test-hooks")))]
 pub use devices::{RunHook, RunPoint};
+#[cfg(feature = "discs")]
+pub use discs::DiscsRun;
+#[cfg(all(feature = "discs", any(test, feature = "test-hooks")))]
+pub use discs::Image;
 pub use dispatch::{LocalMediaKey, NoCover};
 pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;

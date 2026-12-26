@@ -527,7 +527,7 @@ impl LeanBack {
                     }
                 }
                 LinkEvent::Server(Event::Queue(_)) => lean.read_next(cx),
-                LinkEvent::Server(_) => {}
+                LinkEvent::Server(_) | LinkEvent::Discs(_) => {}
             },
         );
         let followed = cx.observe(&player, |lean: &mut Self, _, cx| lean.follow(cx));

@@ -19,7 +19,7 @@ use unicode_normalization::char::is_combining_mark;
 use crate::key::{SidecarRevisionKey, SourceItemKey};
 
 /// The version of how sidecars are read into layouts.
-pub const LAYOUT_VERSION: u32 = 3;
+pub const LAYOUT_VERSION: u32 = 4;
 
 /// The largest sidecar a scan keeps, in bytes.
 pub const SIDECAR_MAX_BYTES: u64 = 1 << 20;
@@ -77,14 +77,22 @@ pub fn keeps(name: &str, bytes: &[u8]) -> bool {
 /// Whether text is a rip log by what it says it is.
 fn reads_as_rip_log(text: &str) -> bool {
     let text = text.to_lowercase();
+    let cd_log = text.contains("cd rip log");
     [
         "eac extraction logfile",
         "exact audio copy",
         "x lossless decoder",
         "cdda2wav",
+        "cuetools log",
     ]
     .iter()
     .any(|needle| text.contains(needle))
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|word| {
+                matches!(word, "cueripper" | "whipper" | "dbpoweramp")
+                    || (cd_log && matches!(word, "ritornel" | "accuraterip" | "toc"))
+            })
 }
 
 /// The bytes of a sidecar as text. Rip logs come as UTF-16 with a byte
@@ -133,8 +141,8 @@ fn windows_1252(byte: u8) -> char {
     }
 }
 
-/// Where each track of a disc starts and where its audio ends, in sectors
-/// from the start of the first track's audio, without the lead-in.
+/// First-session track offsets and lead-out in sectors, excluding the
+/// lead-in. Mixed-mode discs include the data tracks before the audio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Toc {
     /// The sector each track starts at, in order.
@@ -316,8 +324,11 @@ pub struct Layout {
     /// A CUE sheet that disagrees with the CDDB ID printed in it: the
     /// layout may not be the disc's.
     pub provisional: bool,
-    /// The file at each position, if every position has exactly one file
-    /// of its length and track number. Empty if not.
+    /// Data tracks before the first audio track. These count toward the
+    /// disc ID but have no audio file.
+    pub leading_data: usize,
+    /// One file per audio track in disc order, starting at track
+    /// `leading_data + 1`. Empty unless every audio track matches uniquely.
     pub tracks: Vec<SourceItemKey>,
     /// The one file that holds the whole disc, if the folder holds one
     /// file and it is the disc's length.
@@ -401,18 +412,8 @@ pub fn layouts(
         {
             let items: Vec<&Sidecar> = items.iter().collect();
             let any_present = folder.files.iter().any(|file| file.present);
-            let covers_folder = |placed: &[SourceItemKey]| {
-                !placed.is_empty()
-                    && folder
-                        .files
-                        .iter()
-                        .all(|file| (any_present && !file.present) || placed.contains(&file.item))
-            };
             for layout in describe(&folder.files, &items) {
-                let fits = covers_folder(&layout.tracks)
-                    || layout
-                        .whole_file
-                        .is_some_and(|whole| covers_folder(&[whole]));
+                let fits = covers_folder(&layout, &folder.files, any_present);
                 if fits
                     && !layout.provisional
                     && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
@@ -429,6 +430,33 @@ pub fn layouts(
         }
     }
     found
+}
+
+/// A separate file holding track one's pregap covers the hidden audio
+/// before the first index. It has no numbered position in the TOC.
+fn covers_folder(layout: &Layout, files: &[AudioFile], any_present: bool) -> bool {
+    if layout.tracks.is_empty() && layout.whole_file.is_none() {
+        return false;
+    }
+    let mut extra = files.iter().filter(|file| {
+        (!any_present || file.present)
+            && !layout.tracks.contains(&file.item)
+            && layout.whole_file != Some(file.item)
+    });
+    let Some(file) = extra.next() else {
+        return true;
+    };
+    layout.leading_data == 0 && extra.next().is_none() && is_hidden(file, &layout.toc)
+}
+
+fn is_hidden(file: &AudioFile, toc: &Toc) -> bool {
+    number(file) == Some(0) && matches_pregap(file, toc)
+}
+
+fn matches_pregap(file: &AudioFile, toc: &Toc) -> bool {
+    toc.starts
+        .first()
+        .is_some_and(|&start| start > 0 && file.sectors == Some(start))
 }
 
 /// The folder a folder is in: `None` for the root.
@@ -457,8 +485,8 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
     }
     let mut found = Found::default();
     for (revision, text) in logs.iter().chain(&text_logs) {
-        for toc in log_tocs(text) {
-            found.record(toc, Method::Log, *revision);
+        for (toc, leading_data) in log_tocs(text) {
+            found.record(toc, leading_data, Method::Log, *revision);
         }
     }
     let cddb: Vec<(String, SidecarRevisionKey)> = cues
@@ -480,18 +508,17 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
     // Each CUE sheet is checked against the CDDB ID it prints itself.
     for (revision, text) in &cues {
         let own = printed_cddb(text);
-        let extra = extra_session || has_data_track(text);
-        if let Some(toc) = cue_toc(text, &lengths) {
+        if let Some((toc, leading_data, trailing_data)) = cue_toc(text, &lengths) {
             let agrees = own.is_empty()
                 || own.contains(&toc.cddb())
-                || (extra && counts_data_track(&own, &toc));
+                || ((extra_session || trailing_data) && counts_data_track(&own, &toc));
             if agrees {
-                found.record(toc, Method::Cue, *revision);
+                found.record(toc, leading_data, Method::Cue, *revision);
             } else {
-                found.provisional(toc, *revision);
+                found.provisional(toc, leading_data, *revision);
             }
-        } else if let Some(toc) = renamed_cue(text, files, &own, extra) {
-            found.record(toc, Method::RenamedCue, *revision);
+        } else if let Some((toc, leading_data)) = renamed_cue(text, files, &own, extra_session) {
+            found.record(toc, leading_data, Method::RenamedCue, *revision);
         }
     }
     // Files renamed since, or an older log with no table of sectors: their
@@ -534,7 +561,7 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
                     starts: starts.to_vec(),
                     lead_out: *lead_out,
                 };
-                found.record(toc, Method::AccurateRip, *revision);
+                found.record(toc, 0, Method::AccurateRip, *revision);
             }
         }
         if let Some((lead_out, starts)) = bounds.split_last() {
@@ -549,12 +576,12 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
                     .all(|(method, _)| *method == Method::RenamedCue)
             });
             if only_renamed && let Some(revision) = printed(&toc.cddb()) {
-                found.record(toc, Method::Cddb, revision);
+                found.record(toc, 0, Method::Cddb, revision);
             }
         }
     }
     let mut layouts = found.layouts;
-    for (toc, revision) in found.provisional {
+    for (toc, leading_data, revision) in found.provisional {
         let Some(disc_id) = toc.disc_id() else {
             continue;
         };
@@ -564,6 +591,7 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
         layouts.push(Layout {
             disc_id,
             toc,
+            leading_data,
             found: vec![(Method::Cue, revision)],
             provisional: true,
             tracks: Vec::new(),
@@ -571,11 +599,15 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
         });
     }
     for layout in &mut layouts {
-        layout.tracks = sector_files(files, &layout.toc);
+        layout.tracks = sector_files(files, &layout.toc, layout.leading_data);
         // One file the length of a disc of several tracks is an image of
         // it. A disc of one track that file fills is that track.
         layout.whole_file = match files {
-            [file] if layout.tracks.is_empty() && file.sectors == Some(layout.toc.lead_out) => {
+            [file]
+                if layout.leading_data == 0
+                    && layout.tracks.is_empty()
+                    && file.sectors == Some(layout.toc.lead_out) =>
+            {
                 Some(file.item)
             }
             _ => None,
@@ -588,11 +620,17 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
 #[derive(Default)]
 struct Found {
     layouts: Vec<Layout>,
-    provisional: Vec<(Toc, SidecarRevisionKey)>,
+    provisional: Vec<(Toc, usize, SidecarRevisionKey)>,
 }
 
 impl Found {
-    fn record(&mut self, toc: Toc, method: Method, revision: SidecarRevisionKey) {
+    fn record(
+        &mut self,
+        toc: Toc,
+        leading_data: usize,
+        method: Method,
+        revision: SidecarRevisionKey,
+    ) {
         let Some(disc_id) = toc.disc_id() else {
             return;
         };
@@ -601,6 +639,8 @@ impl Found {
             .iter_mut()
             .find(|layout| layout.disc_id == disc_id)
         {
+            // A five-column log may have supplied the same offsets without types.
+            layout.leading_data = layout.leading_data.max(leading_data);
             if !layout.found.iter().any(|(had, _)| *had == method) {
                 layout.found.push((method, revision));
             }
@@ -609,6 +649,7 @@ impl Found {
         self.layouts.push(Layout {
             disc_id,
             toc,
+            leading_data,
             found: vec![(method, revision)],
             provisional: false,
             tracks: Vec::new(),
@@ -616,9 +657,9 @@ impl Found {
         });
     }
 
-    fn provisional(&mut self, toc: Toc, revision: SidecarRevisionKey) {
-        if toc.disc_id().is_some() && !self.provisional.iter().any(|(had, _)| *had == toc) {
-            self.provisional.push((toc, revision));
+    fn provisional(&mut self, toc: Toc, leading_data: usize, revision: SidecarRevisionKey) {
+        if toc.disc_id().is_some() && !self.provisional.iter().any(|(had, ..)| *had == toc) {
+            self.provisional.push((toc, leading_data, revision));
         }
     }
 }
@@ -635,14 +676,14 @@ fn leading_digits(text: &str) -> Option<u64> {
 
 /// The files at each position of a layout, if every position has exactly
 /// one file of its length, and of its number when the file has one.
-fn sector_files(files: &[AudioFile], toc: &Toc) -> Vec<SourceItemKey> {
+fn sector_files(files: &[AudioFile], toc: &Toc, leading_data: usize) -> Vec<SourceItemKey> {
     let mut aligned: Vec<SourceItemKey> = Vec::with_capacity(toc.starts.len());
     let ends = toc
         .starts
         .iter()
         .skip(1)
         .chain(std::iter::once(&toc.lead_out));
-    for (position, (start, stop)) in (1..).zip(toc.starts.iter().zip(ends)) {
+    for (position, (start, stop)) in (1..).zip(toc.starts.iter().zip(ends)).skip(leading_data) {
         let length = stop.saturating_sub(*start);
         let mut fitting = files.iter().filter(|file| {
             file.sectors == Some(length) && number(file).is_none_or(|n| n == position)
@@ -682,12 +723,26 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// One row of a drive's table of sectors, as EAC and XLD print it: the
-/// track, its start and length as times, and its first and last sectors.
-fn log_row(line: &str) -> Option<(u64, u64, u64)> {
+/// A log row or CUE data-track remark. Both sector bounds are inclusive.
+struct TrackRow {
+    number: u64,
+    start: u64,
+    last: u64,
+    data: bool,
+}
+
+/// EAC and XLD print five columns. Ritornel adds a track type.
+fn log_row(line: &str) -> Option<TrackRow> {
     let parts: Vec<&str> = line.split('|').map(str::trim).collect();
-    let [track, start, length, first, last] = parts.as_slice() else {
+    let [track, start, length, first, last, kind @ ..] = parts.as_slice() else {
         return None;
+    };
+    let data = match kind {
+        [] => false,
+        [kind] => kind
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data")),
+        _ => return None,
     };
     let time = |text: &str| {
         !text.is_empty()
@@ -699,50 +754,55 @@ fn log_row(line: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
     let sector = |text: &str| text.parse::<u64>().ok().filter(|n| *n < MAX_SECTOR);
-    Some((track.parse().ok()?, sector(first)?, sector(last)?))
+    let start = sector(first)?;
+    let last = sector(last)?;
+    (start <= last).then_some(TrackRow {
+        number: track.parse().ok()?,
+        start,
+        last,
+        data,
+    })
 }
 
 /// Every table of sectors in a rip log. The end sector a log prints is
 /// the track's last. On an enhanced CD the audio ends where the gap before
 /// the data session begins.
-fn log_tocs(text: &str) -> Vec<Toc> {
-    let rows: Vec<(u64, u64, u64)> = lines(text).filter_map(log_row).collect();
+fn log_tocs(text: &str) -> Vec<(Toc, usize)> {
+    let rows: Vec<_> = lines(text).filter_map(log_row).collect();
     let mut tocs = Vec::new();
-    let mut at = 0;
-    while let Some(first) = rows.get(at) {
-        // A run of rows whose track numbers count up by one is one table.
-        let key = |index: usize, row: &(u64, u64, u64)| row.0 as i128 - index as i128;
-        let run = rows
-            .iter()
-            .enumerate()
-            .skip(at)
-            .take_while(|(index, row)| key(*index, row) == key(at, first))
-            .count();
-        let table = rows.get(at..at + run).unwrap_or_default();
-        at += run.max(1);
-        if first.0 != 1 {
+    // A run of consecutive track numbers is one table.
+    for table in rows.chunk_by(|a, b| a.number.checked_add(1) == Some(b.number)) {
+        if table.first().is_none_or(|row| row.number != 1) {
             continue;
         }
         let mut starts = Vec::new();
         let mut end: Option<u64> = None;
-        for (_, start, last) in table {
+        let mut leading_data = 0;
+        for row in table {
             if let Some(end) = end
-                && *start != end
+                && row.start != end
             {
-                if start.checked_sub(end) != Some(SESSION_GAP) {
+                if row.start.checked_sub(end) != Some(SESSION_GAP) {
                     starts.clear();
                 }
                 break;
             }
-            starts.push(*start);
-            end = Some(last + 1);
+            if row.data {
+                if starts.len() != leading_data {
+                    starts.clear();
+                    break;
+                }
+                leading_data += 1;
+            }
+            starts.push(row.start);
+            end = Some(row.last + 1);
         }
-        if let Some(lead_out) = end.filter(|_| !starts.is_empty()) {
-            tocs.push(Toc { starts, lead_out });
+        if let Some(lead_out) = end.filter(|_| starts.len() > leading_data) {
+            tocs.push((Toc { starts, lead_out }, leading_data));
         }
     }
     if let Some(toc) = cdda2wav_toc(text) {
-        tocs.push(toc);
+        tocs.push((toc, 0));
     }
     tocs
 }
@@ -810,20 +870,38 @@ fn counts_data_track(cddb: &[String], audio: &Toc) -> bool {
     cddb.iter().any(|id| count(id) == Some(with_data))
 }
 
-fn has_data_track(text: &str) -> bool {
-    lines(text).any(|line| {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        words.windows(3).any(|w| match w {
-            [track, number, mode] => {
-                track.eq_ignore_ascii_case("TRACK")
-                    && is_number(number)
-                    && mode
-                        .get(..4)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("MODE"))
-            }
-            _ => false,
-        })
-    })
+/// Ritornel records the sectors of unextracted data without naming a file.
+fn cue_data_tracks(text: &str) -> Option<Vec<TrackRow>> {
+    let mut rows = Vec::new();
+    for line in lines(text) {
+        let mut words = line.split_whitespace();
+        if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("REM"))
+            || !words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("RITORNEL_DATA_TRACK"))
+        {
+            continue;
+        }
+        let mut value = || {
+            let word = words.next()?;
+            is_number(word).then(|| word.parse::<u64>().ok()).flatten()
+        };
+        let (number, start, last) = (value()?, value()?, value()?);
+        if words.next().is_some()
+            || !(1..=99).contains(&number)
+            || start > last
+            || last >= MAX_SECTOR
+        {
+            return None;
+        }
+        rows.push(TrackRow {
+            number,
+            start,
+            last,
+            data: true,
+        });
+    }
+    Some(rows)
 }
 
 /// A name folded for matching a CUE sheet's file to a file: case folded,
@@ -908,7 +986,7 @@ fn cue_time(line: &str, keyword: &str) -> Option<u64> {
 /// An `INDEX 01` is relative to its `FILE`, and a pregap a sheet declares
 /// rather than stores is added. A data track after the audio ends the
 /// audio session where its `INDEX 00` says.
-fn cue_toc(text: &str, files: &[(&str, Option<u64>)]) -> Option<Toc> {
+fn cue_toc(text: &str, files: &[(&str, Option<u64>)]) -> Option<(Toc, usize, bool)> {
     let lengths: HashMap<String, Option<u64>> = files
         .iter()
         .map(|(name, sectors)| (fold(stem(name)), *sectors))
@@ -918,7 +996,22 @@ fn cue_toc(text: &str, files: &[(&str, Option<u64>)]) -> Option<Toc> {
     }
     let (mut base, mut length, mut gap) = (0u64, 0u64, 0u64);
     let mut data_track = false;
-    let mut starts: Vec<u64> = Vec::new();
+    let mut starts = Vec::new();
+    // A leading run of data belongs to session one. A later data session
+    // counts toward the printed CDDB ID but leaves the audio offsets alone.
+    let rows = cue_data_tracks(text)?;
+    for row in &rows {
+        if row.number > starts.len() as u64 + 1 {
+            break;
+        }
+        if row.number != starts.len() as u64 + 1 || row.start != base {
+            return None;
+        }
+        starts.push(row.start);
+        base = row.last + 1;
+    }
+    let leading_data = starts.len();
+    let trailing = rows.get(leading_data..)?;
     let mut track = None;
     for line in lines(text) {
         let line = line.trim();
@@ -930,6 +1023,8 @@ fn cue_toc(text: &str, files: &[(&str, Option<u64>)]) -> Option<Toc> {
             if kind
                 .get(..4)
                 .is_some_and(|m| m.eq_ignore_ascii_case("MODE"))
+                && !data_track
+                && trailing.is_empty()
                 && number == next
             {
                 data_track = true;
@@ -941,10 +1036,12 @@ fn cue_toc(text: &str, files: &[(&str, Option<u64>)]) -> Option<Toc> {
             track = Some(number);
         } else if data_track {
             if cue_time(line, "INDEX 00") == Some(length) {
-                return Some(Toc {
-                    starts,
-                    lead_out: base.checked_add(gap)?.checked_add(length)?,
-                });
+                let lead_out = base.checked_add(gap)?.checked_add(length)?;
+                return (starts.len() > leading_data).then_some((
+                    Toc { starts, lead_out },
+                    leading_data,
+                    true,
+                ));
             }
         } else if let Some(frames) = cue_time(line, "INDEX 01") {
             if track != Some(starts.len() as u64 + 1) || frames >= length {
@@ -957,7 +1054,19 @@ fn cue_toc(text: &str, files: &[(&str, Option<u64>)]) -> Option<Toc> {
         }
     }
     let lead_out = base.checked_add(length)?.checked_add(gap)?;
-    (!starts.is_empty() && !data_track).then_some(Toc { starts, lead_out })
+    if starts.len() == leading_data || data_track {
+        return None;
+    }
+    if !trailing.is_empty() {
+        let mut next = lead_out.checked_add(SESSION_GAP)?;
+        for (number, row) in (starts.len() as u64 + 1..).zip(trailing) {
+            if row.number != number || row.start != next {
+                return None;
+            }
+            next = row.last + 1;
+        }
+    }
+    Some((Toc { starts, lead_out }, leading_data, !trailing.is_empty()))
 }
 
 /// The number at the start of a file's name, or after a ` - ` in it, as
@@ -981,13 +1090,43 @@ fn number_in_name(name: &str) -> Option<u64> {
     None
 }
 
+/// A hidden track occupies the first FILE up to the next FILE, where
+/// track one's INDEX 01 belongs.
+fn split_pregap(text: &str) -> bool {
+    let mut in_first = false;
+    let mut track_one = false;
+    let mut index_zero = false;
+    for line in lines(text).map(str::trim) {
+        if cue_file(line).is_some() {
+            if in_first {
+                return index_zero;
+            }
+            in_first = true;
+        } else if in_first {
+            if let Some((n, kind)) = cue_track(line) {
+                track_one = n == 1 && kind.eq_ignore_ascii_case("AUDIO");
+            } else if cue_time(line, "INDEX 01").is_some() {
+                return false;
+            } else if track_one && cue_time(line, "INDEX 00") == Some(0) {
+                index_zero = true;
+            }
+        }
+    }
+    false
+}
+
 /// A CUE sheet whose files were renamed since it was written: its files
 /// taken in the order of the folder's track numbers. It counts only if a
 /// CDDB ID it prints agrees, or if every file's title [ends](ends_in) the name
 /// the sheet gave it where no ID can be checked: with none printed, or on an
-/// enhanced CD (`extra`) with one that counts the data track. The names are not
+/// enhanced CD with one that counts the data track. The names are not
 /// the files' here, so that count alone would not say whose sheet it is.
-fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String], extra: bool) -> Option<Toc> {
+fn renamed_cue(
+    text: &str,
+    files: &[AudioFile],
+    cddb: &[String],
+    extra_session: bool,
+) -> Option<(Toc, usize)> {
     let refs: Vec<String> = lines(text)
         .filter_map(|line| {
             let name = cue_file(line.trim())?.replace('\\', "/");
@@ -1003,22 +1142,30 @@ fn renamed_cue(text: &str, files: &[AudioFile], cddb: &[String], extra: bool) ->
         .map(|file| Some((file.track.or_else(|| number_in_name(&file.name))?, file)))
         .collect::<Option<_>>()?;
     by_number.sort_by_key(|(number, _)| *number);
-    if !(1..=refs.len() as u64).eq(by_number.iter().map(|(n, _)| *n)) {
-        return None;
-    }
     let renamed: Vec<(&str, Option<u64>)> = refs
         .iter()
         .zip(&by_number)
         .map(|(name, (_, file))| (name.as_str(), file.sectors))
         .collect();
-    let toc = cue_toc(text, &renamed)?;
+    let (toc, leading_data, trailing_data) = cue_toc(text, &renamed)?;
+    let first = match by_number.first()? {
+        (0, file) if leading_data == 0 && matches_pregap(file, &toc) && split_pregap(text) => 0,
+        _ => leading_data as u64 + 1,
+    };
+    if !(first..)
+        .take(refs.len())
+        .eq(by_number.iter().map(|(n, _)| *n))
+    {
+        return None;
+    }
     let titles_agree = refs
         .iter()
         .zip(&by_number)
         .all(|(name, (_, file))| ends_in(stem(name), file.title.as_deref().unwrap_or_default()));
     let printed = cddb.contains(&toc.cddb());
-    let unchecked = cddb.is_empty() || (extra && counts_data_track(cddb, &toc));
-    (printed || (unchecked && titles_agree)).then_some(toc)
+    let unchecked =
+        cddb.is_empty() || ((extra_session || trailing_data) && counts_data_track(cddb, &toc));
+    (printed || (unchecked && titles_agree)).then_some((toc, leading_data))
 }
 
 #[cfg(test)]

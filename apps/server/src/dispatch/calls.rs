@@ -32,10 +32,20 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
     Job {
         job_id: job.public_id.into(),
         kind: job.kind.clone(),
-        // A device's job names no source or server it changes.
+        // A device's or disc's job names no source or server it changes.
         target: job
             .target
-            .filter(|_| job.kind != ritornel_contract::methods::DevicesSync::NAME)
+            .filter(|_| {
+                job.kind != ritornel_contract::methods::DevicesSync::NAME
+                    && !matches!(
+                        job.kind.as_str(),
+                        "discs.rip"
+                            | "discs.keep"
+                            | "discs.lookup"
+                            | "discs.calibrate"
+                            | "discs.verify"
+                    )
+            })
             .map(|id| {
                 if job.target_kind.as_deref() == Some("account")
                     || job.kind == crate::lastfm::SYNC_JOB
@@ -147,7 +157,10 @@ fn transcodes(
 /// kind no call here starts is cancelled only by a session that holds every
 /// permission.
 fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
-    use ritornel_contract::methods::{DevicesSync, ImportsRun, LastfmSync, TranscodeRun};
+    use ritornel_contract::methods::{
+        DevicesSync, DiscsCalibrate, DiscsKeep, DiscsLookup, DiscsRip, DiscsVerify, ImportsRun,
+        LastfmSync, TranscodeRun,
+    };
     match kind {
         // Scans the watcher starts are the same kind as those a call does.
         "scan" => LibraryScan::NEEDS,
@@ -157,6 +170,11 @@ fn needed_to_cancel(kind: &str) -> &'static [ritornel_contract::Permission] {
         crate::lastfm::SYNC_JOB => LastfmSync::NEEDS,
         ENCODE_JOB | PRUNE_JOB => TranscodeRun::NEEDS,
         DevicesSync::NAME => DevicesSync::NEEDS,
+        "discs.rip" => DiscsRip::NEEDS,
+        "discs.keep" => DiscsKeep::NEEDS,
+        "discs.lookup" => DiscsLookup::NEEDS,
+        "discs.calibrate" => DiscsCalibrate::NEEDS,
+        "discs.verify" => DiscsVerify::NEEDS,
         _ => ritornel_contract::Permission::ALL,
     }
 }
@@ -719,6 +737,14 @@ impl Core {
                 crate::devices::cancelled_unclaimed(self, stores, &asked);
             } else if !asked.state.ended() {
                 crate::devices::stopping(self, &asked);
+            }
+        }
+        #[cfg(feature = "discs")]
+        if crate::discs::is_disc_job(&found.kind) {
+            if asked.state == JobState::Canceled {
+                crate::discs::cancelled_unclaimed(self, &asked);
+            } else if !asked.state.ended() {
+                crate::discs::stopping(self, &asked);
             }
         }
         Ok(JobCanceled {

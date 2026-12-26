@@ -27,6 +27,7 @@
     )
 )]
 
+mod details;
 mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -41,6 +42,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
+pub use crate::details::{RIP_RELEASE_INCLUDES, read_release_details};
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};
 pub use crate::server::{Server, ServerError};

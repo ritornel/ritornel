@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "discogs", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
+default = ["audio-output", "discogs", "discs", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
@@ -32,6 +32,9 @@ lastfm = ["dep:ritornel-lastfm"]
 # `ritornel-sync`. A headless hub built without it links no USB MTP code.
 # See docs/internals/plugins.md.
 mtp = ["portable-sync", "ritornel-sync/mtp"]
+# CD drives and ripping, through `ritornel-rip`, on macOS, Linux and Windows.
+# It links no system library.
+discs = ["dep:ritornel-rip", "dep:ritornel-audio"]
 # MusicBrainz: asking it about the library's discs, through
 # `ritornel-musicbrainz`, once the library's switch allows it. The hub is
 # built with it, portable sync and all cover formats, and still links no
@@ -58,7 +61,7 @@ invent = ["ritornel-engine/invent"]
 # the fail points that abort the server as a crash would. Off in every
 # shipped build, whose binary holds neither. The tests turn it on through
 # the dev-dependency on this package below.
-test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake"]
+test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake", "ritornel-rip?/sim"]
 
 [build-dependencies]
 ritornel-build.workspace = true
@@ -74,6 +77,9 @@ ritornel-lastfm = { workspace = true, optional = true }
 ritornel-discogs = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
+ritornel-rip = { workspace = true, optional = true }
+# Scales the picture of a disc that is shown.
+ritornel-audio = { workspace = true, optional = true }
 ritornel-transcode = { workspace = true, optional = true }
 # The players and folders the library is synced to, and every device family,
 # through sync. A mounted volume needs no system library, so the hub links none

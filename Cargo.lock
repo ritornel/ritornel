@@ -221,6 +221,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bitstream-io"
+version = "4.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7eff00be299a18769011411c9def0d827e8f2d7bf0c3dbf53633147a8867fd1f"
+dependencies = [
+ "no_std_io2",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -752,6 +761,17 @@ name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "flac-codec"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59c7588004ca8c0d0c6fce15a02c0bdca964d94a83a73e45680a6874d551d405"
+dependencies = [
+ "arrayvec",
+ "bitstream-io",
+ "md5",
+]
 
 [[package]]
 name = "flate2"
@@ -1590,6 +1610,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "md5"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
+
+[[package]]
 name = "mdns-sd"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1722,6 +1748,15 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "no_std_io2"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -2388,6 +2423,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-cdrom"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ritornel-client"
 version = "0.3.0"
 dependencies = [
@@ -2627,6 +2670,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-rip"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "crc32fast",
+ "flac-codec",
+ "jiff",
+ "md5",
+ "reqwest",
+ "ritornel-cdrom",
+ "ritornel-domain",
+ "ritornel-musicbrainz",
+ "ritornel-source",
+ "roxmltree",
+ "rustix",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ritornel-server"
 version = "0.3.0"
 dependencies = [
@@ -2641,6 +2708,7 @@ dependencies = [
  "mdns-sd",
  "notify",
  "objc2-core-foundation",
+ "ritornel-audio",
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",
@@ -2650,6 +2718,7 @@ dependencies = [
  "ritornel-lastfm",
  "ritornel-musicbrainz",
  "ritornel-playback",
+ "ritornel-rip",
  "ritornel-server",
  "ritornel-source",
  "ritornel-store",

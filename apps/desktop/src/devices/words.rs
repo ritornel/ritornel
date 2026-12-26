@@ -345,7 +345,8 @@ pub(crate) fn problem(
         DeviceProblemReason::RootUnbound => match kind {
             DeviceKind::Folder => (
                 "The folder isn’t where it was.",
-                "It was moved, or the library now lives on another machine. Choose the folder again so Ritornel can reconnect to it.",
+                "It was moved, or the library now lives on another machine. Choose the \
+                    folder again so Ritornel can reconnect to it.",
             ),
             DeviceKind::Portable => (
                 "Its storage isn’t known here.",
@@ -408,27 +409,33 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
         ),
         Code::Conflict => (
             "Some files need a choice.",
-            "They aren’t as Ritornel left them, or it can’t make them again. Nothing is done to them until you choose.",
+            "They aren’t as Ritornel left them, or it can’t make them again. Nothing is \
+                done to them until you choose.",
         ),
         Code::ManyChanges => (
             "A lot would change at once.",
-            "More files than usual are missing from it or no longer wanted, so a sync won’t start by itself. Look through the list, then press Sync.",
+            "More files than usual are missing from it or no longer wanted, so a sync won’t \
+                start by itself. Look through the list, then press Sync.",
         ),
         Code::PathsBlocked => (
             "Some tracks are blocked by existing files.",
-            "Files already on the device use the same paths as tracks Ritornel wants to copy. Move or remove them so Ritornel can copy those tracks.",
+            "Files already on the device use the same paths as tracks Ritornel wants to \
+                copy. Move or remove them so Ritornel can copy those tracks.",
         ),
         Code::RecordBehind => (
             "It has been synced since this library’s record of it.",
-            "The library may have been restored from a backup. Start fresh keeps your rules and settings. Files already on it are left alone.",
+            "The library may have been restored from a backup. Start fresh keeps your rules \
+                and settings. Files already on it are left alone.",
         ),
         Code::StorageChanged => (
             "Its storage was erased or replaced.",
-            "Start fresh keeps your rules and settings and syncs from scratch. Files already on it are left alone.",
+            "Start fresh keeps your rules and settings and syncs from scratch. Files \
+                already on it are left alone.",
         ),
         Code::AnotherDevices => (
             "This storage was set up for another device.",
-            "Start fresh claims it for this device and keeps your rules and settings. Files already on it are left alone.",
+            "Start fresh claims it for this device and keeps your rules and settings. Files \
+                already on it are left alone.",
         ),
         Code::AskToSync => (
             "It’s ready to sync.",
@@ -448,11 +455,13 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
         ),
         Code::LogTooLong => (
             "Its play log is too long to read.",
-            "A sync would lose the plays in it, so none can start. Move the log off the device and connect it again, or turn off Import plays under History.",
+            "A sync would lose the plays in it, so none can start. Move the log off the \
+                device and connect it again, or turn off Import plays under History.",
         ),
         Code::ReplayGainUnread => (
             "The library’s volume levels are still being read.",
-            "They’re part of every file’s tags. What a sync would do is worked out once they’re read, which needs nothing from you.",
+            "They’re part of every file’s tags. What a sync would do is worked out once \
+                they’re read, which needs nothing from you.",
         ),
         Code::SyncFailed => (
             "The last sync failed.",
@@ -468,7 +477,8 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
         ),
         Code::ReadFailed => (
             "It couldn’t be read.",
-            "Unplug it and plug it in again. If it keeps failing, its storage may need to be repaired.",
+            "Unplug it and plug it in again. If it keeps failing, its storage may need to \
+                be repaired.",
         ),
         Code::BadRule => (
             "One of its rules can’t be read by this version.",
@@ -476,7 +486,8 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
         ),
         Code::LoggingOff => (
             "Plays on it are being lost.",
-            "Playback logging is off. On the player, open Settings, Playback Settings, Logging, and turn it on. Then connect it again.",
+            "Playback logging is off. On the player, open Settings, Playback Settings, \
+                Logging, and turn it on. Then connect it again.",
         ),
         // From a newer hub: its colour says how much it matters.
         Code::Unrecognized(_) => ("Something about it needs a look.", ""),

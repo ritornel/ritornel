@@ -228,6 +228,43 @@ impl Server {
         )?;
         #[cfg(not(feature = "transcode"))]
         settle_disabled_transcode_jobs(&store)?;
+        // Fail any disc jobs left by an earlier run and reconcile disc
+        // workspaces + drive profiles BEFORE generic job requeueing.
+        {
+            #[cfg(feature = "discs")]
+            let disc_reason = "the server stopped before the disc job had ended";
+            #[cfg(not(feature = "discs"))]
+            let disc_reason = "this server was built without CD ripping";
+            for kind in [
+                "discs.rip",
+                "discs.keep",
+                "discs.lookup",
+                "discs.calibrate",
+                "discs.verify",
+            ] {
+                store.fail_jobs_left(kind, disc_reason)?;
+            }
+        }
+        #[cfg(feature = "discs")]
+        {
+            crate::discs::reconcile_on_startup(
+                dir.root(),
+                identity.library_id,
+                &crate::logs::utc(clock.now_ms()),
+            )
+            .map_err(|source| Error::Io {
+                doing: "reconcile",
+                path: dir.root().join("discs"),
+                source,
+            })?;
+            if store
+                .read_server_setting(crate::discs::PROFILE_PENDING_SETTING)?
+                .is_some()
+            {
+                let profiles = crate::discs_store::DiscsStore::open_lazy(dir.root()).profiles();
+                crate::discs::flush_pending_profiles(&profiles, &store)?;
+            }
+        }
         let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
         if requeued > 0 {
             info!(requeued, "jobs that an earlier run left are queued again");
@@ -375,8 +412,36 @@ impl Server {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let enabled = run.lookups.enabled;
         let policy = Arc::new(run.identification.policy()?);
-        let (catalogue, online) =
-            crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)).unzip();
+        let mb_set = crate::dispatch::musicbrainz_services(&run.musicbrainz, Arc::clone(&policy));
+        let (catalogue, online, disc_source, mb_details) = match mb_set {
+            Some(set) => (
+                Some(set.catalogue),
+                Some(set.online),
+                {
+                    #[cfg(feature = "discs")]
+                    {
+                        Some(set.disc_source)
+                    }
+                    #[cfg(not(feature = "discs"))]
+                    {
+                        None::<()>
+                    }
+                },
+                {
+                    #[cfg(feature = "discs")]
+                    {
+                        Some(set.release_details)
+                    }
+                    #[cfg(not(feature = "discs"))]
+                    {
+                        None::<()>
+                    }
+                },
+            ),
+            None => (None, None, None, None),
+        };
+        #[cfg(not(feature = "discs"))]
+        let _ = (disc_source, mb_details);
         #[cfg(feature = "musicbrainz")]
         let credits = online.as_ref().filter(|_| enabled).map(|online| {
             let discogs = run.lookups.discogs.then(|| run.discogs.service());
@@ -384,11 +449,19 @@ impl Server {
         });
         #[cfg(not(feature = "musicbrainz"))]
         let credits = None;
-        let lookups = crate::Lookups {
+        #[cfg(all(feature = "discs", feature = "discogs"))]
+        let discogs_details = run
+            .lookups
+            .discogs
+            .then(|| run.discogs.details_service())
+            .flatten();
+        #[cfg(all(feature = "discs", not(feature = "discogs")))]
+        let discogs_details = None;
+        let lookups_flags = crate::Lookups {
             enabled,
             ..run.lookups
         };
-        let lookups = LookupRun::new(lookups, &run.musicbrainz, &run.discogs, &run.origins);
+        let lookups = LookupRun::new(lookups_flags, &run.musicbrainz, &run.discogs, &run.origins);
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -409,6 +482,16 @@ impl Server {
                 lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
                 musicbrainz_off: !run.lookups.musicbrainz,
                 catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
+                #[cfg(feature = "discs")]
+                disc_source: disc_source.filter(|_| run.lookups.musicbrainz),
+                #[cfg(feature = "discs")]
+                mb_details: mb_details.filter(|_| run.lookups.musicbrainz),
+                #[cfg(feature = "discs")]
+                discogs_details,
+                #[cfg(feature = "discs")]
+                lookups_flags,
+                #[cfg(feature = "discs")]
+                boot_id: Some(boot_id),
                 online: online.filter(|_| enabled && run.lookups.musicbrainz),
                 credits,
                 lookups,
@@ -422,6 +505,8 @@ impl Server {
                     listen,
                     log_level: run.log_level.unwrap_or(tracing::Level::INFO),
                     origins: run.origins,
+                    #[cfg(feature = "discs")]
+                    ripping: run.ripping,
                 },
                 #[cfg(any(feature = "upnp", feature = "portable-sync"))]
                 external_start: Some((endpoint, boot_id)),
@@ -429,6 +514,8 @@ impl Server {
                 keep_awake: run.keep_awake,
                 #[cfg(feature = "portable-sync")]
                 devices: run.devices,
+                #[cfg(feature = "discs")]
+                discs: run.discs,
             },
         )?;
         core.tidy_audio_cache(player.as_ref());
@@ -776,6 +863,13 @@ impl Server {
         }
         let core = Arc::clone(&self.core);
         run_blocking(move || playback::deliver_final(&core, run_id)).await?;
+        // Before the watcher and the worker, which a rip being written ends with.
+        #[cfg(feature = "discs")]
+        {
+            let core = Arc::clone(&self.core);
+            let wait = phase2_remaining();
+            run_blocking(move || core.discs().close(wait)).await?;
+        }
         // The watcher first, so that it queues no scan the worker would
         // leave behind.
         self.watcher.stop().await;

@@ -32,6 +32,7 @@ mod credits;
 mod discs;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+mod release_details;
 
 use std::fmt;
 use std::future::Future;
@@ -44,6 +45,10 @@ pub use credits::{
     TrackKind, class,
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
+pub use release_details::{
+    DetailArtist, DetailCredit, DetailLabel, DetailMedium, DetailTrack, ReleaseDetails,
+    ReleaseDetailsSource,
+};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

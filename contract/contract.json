@@ -4904,6 +4904,675 @@
           ],
           "type": "object"
         },
+        "DiscC2Mode": {
+          "description": "Use of drive-reported C2 errors.",
+          "enum": [
+            "auto",
+            "force_on",
+            "force_off"
+          ],
+          "type": "string"
+        },
+        "DiscCover": {
+          "description": "The front cover as a small JPEG.",
+          "properties": {
+            "discId": {
+              "type": "string"
+            },
+            "edition": {
+              "type": "string"
+            },
+            "hex": {
+              "description": "JPEG bytes in hexadecimal.",
+              "type": "string"
+            },
+            "mediaRev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "discId",
+            "hex"
+          ],
+          "type": "object"
+        },
+        "DiscDetail": {
+          "description": "The disc, its possible editions and the evidence for each track.",
+          "properties": {
+            "accurateRipId": {
+              "type": "string"
+            },
+            "accurateripStatus": {
+              "$ref": "#/$defs/fromServer/$defs/DiscLookupState"
+            },
+            "barcode": {
+              "type": "string"
+            },
+            "cddbId": {
+              "type": "string"
+            },
+            "ctdbStatus": {
+              "$ref": "#/$defs/fromServer/$defs/DiscLookupState"
+            },
+            "ctdbTocid": {
+              "type": "string"
+            },
+            "destinationDir": {
+              "description": "Omitted unless the caller holds `folders:manage`.",
+              "type": "string"
+            },
+            "discId": {
+              "type": "string"
+            },
+            "editions": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscEdition"
+              },
+              "type": "array"
+            },
+            "editionsTotal": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hasCover": {
+              "type": "boolean"
+            },
+            "htoa": {
+              "$ref": "#/$defs/fromServer/$defs/DiscTrackDetail",
+              "description": "Hidden track one audio, when present."
+            },
+            "inLibrary": {
+              "type": "boolean"
+            },
+            "knownRips": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "lastVerifyOk": {
+              "type": "boolean"
+            },
+            "logAvailable": {
+              "type": "boolean"
+            },
+            "logBlake3": {
+              "type": "string"
+            },
+            "manualMetadata": {
+              "$ref": "#/$defs/fromServer/$defs/DiscManualMetadata"
+            },
+            "mediaRev": {
+              "description": "Omitted when the requested rip has no disc in a drive.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "metadataStatus": {
+              "$ref": "#/$defs/fromServer/$defs/DiscLookupState"
+            },
+            "nextEditionsCursor": {
+              "type": "string"
+            },
+            "releaseId": {
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "selectedEdition": {
+              "type": "string"
+            },
+            "submitUrl": {
+              "type": "string"
+            },
+            "tracks": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscTrackDetail"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "discId",
+            "accurateRipId",
+            "cddbId",
+            "inLibrary",
+            "knownRips",
+            "accurateripStatus",
+            "ctdbStatus",
+            "metadataStatus",
+            "hasCover",
+            "editions",
+            "editionsTotal",
+            "tracks",
+            "logAvailable"
+          ],
+          "type": "object"
+        },
+        "DiscDriveDetail": {
+          "description": "One drive or saved workspace, with its resolved settings.",
+          "properties": {
+            "disc": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDetail"
+            },
+            "effectiveOptions": {
+              "$ref": "#/$defs/fromServer/$defs/DiscEffectiveOptions"
+            },
+            "profile": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDriveProfile"
+            },
+            "summary": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDriveSummary",
+              "description": "Omitted when the requested rip has no attached drive."
+            },
+            "workspace": {
+              "$ref": "#/$defs/fromServer/$defs/RecoverableRipSummary"
+            }
+          },
+          "required": [
+            "effectiveOptions"
+          ],
+          "type": "object"
+        },
+        "DiscDriveProfile": {
+          "description": "Drive measurements and the overrides that take precedence over them.",
+          "properties": {
+            "accurateStream": {
+              "type": "boolean"
+            },
+            "c2EmpiricallyVerified": {
+              "type": "boolean"
+            },
+            "c2Supported": {
+              "type": "boolean"
+            },
+            "cacheSectors": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "driveKey": {
+              "type": "string"
+            },
+            "keyDiscsVerified": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxSpeed": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "measuredOffset": {
+              "description": "Read offset in stereo samples.",
+              "format": "int32",
+              "type": "integer"
+            },
+            "offsetConfidence": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offsetSource": {
+              "type": "string"
+            },
+            "overreadLeadIn": {
+              "type": "boolean"
+            },
+            "overreadLeadOut": {
+              "type": "boolean"
+            },
+            "overrideC2Mode": {
+              "$ref": "#/$defs/fromServer/$defs/DiscC2Mode"
+            },
+            "overrideDefeatCache": {
+              "type": "boolean"
+            },
+            "overrideGapMode": {
+              "$ref": "#/$defs/fromServer/$defs/DiscGapMode"
+            },
+            "overrideOverreadLeadIn": {
+              "type": "boolean"
+            },
+            "overrideOverreadLeadOut": {
+              "type": "boolean"
+            },
+            "overrideReadOffset": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "overrideRipMode": {
+              "$ref": "#/$defs/fromServer/$defs/DiscRipMode"
+            },
+            "overrideSpeedLimit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "product": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "updatedAtMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "vendor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "driveKey",
+            "vendor",
+            "product",
+            "revision",
+            "keyDiscsVerified"
+          ],
+          "type": "object"
+        },
+        "DiscDriveState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "empty",
+                  "description": "There is no disc in the drive.",
+                  "type": "string"
+                },
+                {
+                  "const": "identifying",
+                  "description": "The hub is identifying the disc.",
+                  "type": "string"
+                },
+                {
+                  "const": "ready",
+                  "description": "The disc is ready to rip.",
+                  "type": "string"
+                },
+                {
+                  "const": "ripping",
+                  "description": "The hub is extracting audio.",
+                  "type": "string"
+                },
+                {
+                  "const": "adding",
+                  "description": "The hub is saving the rip or importing it into the library.",
+                  "type": "string"
+                },
+                {
+                  "const": "saved_unimported",
+                  "description": "The files were saved but the library has yet to import them.",
+                  "type": "string"
+                },
+                {
+                  "const": "added",
+                  "description": "The library contains the rip.",
+                  "type": "string"
+                },
+                {
+                  "const": "held",
+                  "description": "Some tracks are uncertain. Retry them, keep the rip or discard it.",
+                  "type": "string"
+                },
+                {
+                  "const": "interrupted",
+                  "description": "The rip stopped before it finished.",
+                  "type": "string"
+                },
+                {
+                  "const": "calibrating",
+                  "description": "The hub is measuring the drive.",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "description": "The drive or rip failed. The problem field explains why.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Current state of a drive or a recoverable rip.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscDriveSummary": {
+          "description": "One drive as last seen by the hub.",
+          "properties": {
+            "activeJobId": {
+              "description": "Follow with jobs.get or cancel with jobs.cancel.",
+              "pattern": "^job_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "job"
+            },
+            "artist": {
+              "type": "string"
+            },
+            "away": {
+              "type": "boolean"
+            },
+            "calibrated": {
+              "type": "boolean"
+            },
+            "discId": {
+              "description": "MusicBrainz DiscID.",
+              "type": "string"
+            },
+            "drive": {
+              "type": "string"
+            },
+            "driveKey": {
+              "type": "string"
+            },
+            "edition": {
+              "type": "string"
+            },
+            "hasCover": {
+              "type": "boolean"
+            },
+            "inLibrary": {
+              "type": "boolean"
+            },
+            "loaded": {
+              "type": "boolean"
+            },
+            "mediaRev": {
+              "description": "Changes when the medium changes, even if another copy has the same disc ID.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/fromServer/$defs/DiscPhase"
+            },
+            "problem": {
+              "type": "string"
+            },
+            "product": {
+              "type": "string"
+            },
+            "progressPercent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "releaseId": {
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "remainingDurationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "revision": {
+              "description": "Firmware revision.",
+              "type": "string"
+            },
+            "ripId": {
+              "type": "string"
+            },
+            "speedX100": {
+              "description": "Current multiple of CD playback speed, in hundredths.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDriveState"
+            },
+            "title": {
+              "type": "string"
+            },
+            "uncertainTracks": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "vendor": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "drive",
+            "driveKey",
+            "name",
+            "vendor",
+            "product",
+            "revision",
+            "state",
+            "away",
+            "loaded",
+            "calibrated",
+            "mediaRev",
+            "inLibrary",
+            "uncertainTracks",
+            "hasCover"
+          ],
+          "type": "object"
+        },
+        "DiscDrives": {
+          "description": "The hub's drive snapshot and one page of recoverable rips.",
+          "properties": {
+            "bootId": {
+              "pattern": "^boot_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "boot"
+            },
+            "drives": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscDriveSummary"
+              },
+              "type": "array"
+            },
+            "looking": {
+              "description": "Whether discovery is still in progress.",
+              "type": "boolean"
+            },
+            "nextCursor": {
+              "type": "string"
+            },
+            "recoverableRips": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/RecoverableRipSummary"
+              },
+              "type": "array"
+            },
+            "revision": {
+              "description": "Compare with a discs event from the same boot.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "bootId",
+            "revision",
+            "looking",
+            "drives",
+            "recoverableRips"
+          ],
+          "type": "object"
+        },
+        "DiscEdition": {
+          "description": "One candidate for the disc, in track order.",
+          "properties": {
+            "approximate": {
+              "type": "boolean"
+            },
+            "artist": {
+              "type": "string"
+            },
+            "barcode": {
+              "type": "string"
+            },
+            "catalogNumber": {
+              "type": "string"
+            },
+            "country": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "discNumber": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "discSubtitle": {
+              "type": "string"
+            },
+            "discTotal": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "editionId": {
+              "description": "Opaque selection token to pass back as edition.",
+              "type": "string"
+            },
+            "hasCover": {
+              "type": "boolean"
+            },
+            "label": {
+              "type": "string"
+            },
+            "mediaFormat": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            },
+            "packaging": {
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/fromServer/$defs/DiscMetadataSource"
+            },
+            "title": {
+              "type": "string"
+            },
+            "titles": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "trackArtists": {
+              "description": "Empty for a single-artist release. Otherwise one artist per title, in order.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "editionId",
+            "source",
+            "title",
+            "artist",
+            "discNumber",
+            "discTotal",
+            "hasCover",
+            "approximate",
+            "titles",
+            "trackArtists"
+          ],
+          "type": "object"
+        },
+        "DiscEffectiveOptions": {
+          "description": "The options in force for this drive or frozen for this rip.",
+          "properties": {
+            "c2Mode": {
+              "$ref": "#/$defs/fromServer/$defs/DiscC2Mode"
+            },
+            "computeReplaygain": {
+              "type": "boolean"
+            },
+            "deemphasize": {
+              "type": "boolean"
+            },
+            "defeatCache": {
+              "type": "boolean"
+            },
+            "ejectAfterRip": {
+              "type": "boolean"
+            },
+            "flacCompression": {
+              "$ref": "#/$defs/fromServer/$defs/DiscFlacCompression"
+            },
+            "gapMode": {
+              "$ref": "#/$defs/fromServer/$defs/DiscGapMode"
+            },
+            "offsetSource": {
+              "type": "string"
+            },
+            "outputFormat": {
+              "$ref": "#/$defs/fromServer/$defs/DiscOutputFormat"
+            },
+            "overreadLeadIn": {
+              "type": "boolean"
+            },
+            "overreadLeadOut": {
+              "type": "boolean"
+            },
+            "readOffset": {
+              "description": "Read offset in stereo samples.",
+              "format": "int32",
+              "type": "integer"
+            },
+            "ripMode": {
+              "$ref": "#/$defs/fromServer/$defs/DiscRipMode"
+            },
+            "speedLimit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "strictEdges": {
+              "type": "boolean"
+            },
+            "writeCue": {
+              "type": "boolean"
+            },
+            "writeLog": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "readOffset",
+            "offsetSource",
+            "ripMode",
+            "outputFormat",
+            "flacCompression",
+            "gapMode",
+            "c2Mode",
+            "defeatCache",
+            "overreadLeadIn",
+            "overreadLeadOut",
+            "computeReplaygain",
+            "deemphasize",
+            "writeCue",
+            "writeLog",
+            "strictEdges",
+            "ejectAfterRip"
+          ],
+          "type": "object"
+        },
         "DiscFile": {
           "description": "One file at one position of a disc.",
           "properties": {
@@ -4921,6 +5590,81 @@
           "required": [
             "position",
             "path"
+          ],
+          "type": "object"
+        },
+        "DiscFlacCompression": {
+          "description": "Compression effort for lossless FLAC encoding.",
+          "enum": [
+            "fast",
+            "standard",
+            "best"
+          ],
+          "type": "string"
+        },
+        "DiscFlagSource": {
+          "description": "Where the pre-emphasis flag was found.",
+          "enum": [
+            "none",
+            "toc",
+            "subcode",
+            "both"
+          ],
+          "type": "string"
+        },
+        "DiscGapMode": {
+          "description": "Where pregaps go in the output.",
+          "enum": [
+            "append",
+            "prepend",
+            "leave_out",
+            "single_file"
+          ],
+          "type": "string"
+        },
+        "DiscJobStarted": {
+          "description": "A job to follow with jobs.get or stop with jobs.cancel.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "jobId": {
+              "pattern": "^job_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "job"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "ripId": {
+              "description": "Present for rip and keep, and when verifying a particular rip.",
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "jobId"
           ],
           "type": "object"
         },
@@ -4961,6 +5705,73 @@
           ],
           "type": "object"
         },
+        "DiscLogIntegrity": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "valid",
+                  "description": "The recorded checksum matches.",
+                  "type": "string"
+                },
+                {
+                  "const": "invalid",
+                  "description": "The recorded checksum differs.",
+                  "type": "string"
+                },
+                {
+                  "const": "missing_checksum",
+                  "description": "The log has no checksum.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Whether the checksum on the complete log matches its contents.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscLogPage": {
+          "description": "A UTF-8 page and the integrity of the complete log.",
+          "properties": {
+            "blake3": {
+              "description": "Canonical digest of the whole log.",
+              "type": "string"
+            },
+            "integrity": {
+              "$ref": "#/$defs/fromServer/$defs/DiscLogIntegrity"
+            },
+            "nextOffsetBytes": {
+              "description": "Omitted on the last page.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offsetBytes": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "totalBytes": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "offsetBytes",
+            "text",
+            "totalBytes",
+            "blake3",
+            "integrity"
+          ],
+          "type": "object"
+        },
         "DiscLookup": {
           "description": "One disc a lookup was about, and what its current reply says.",
           "properties": {
@@ -4988,6 +5799,509 @@
             "discId",
             "outcome",
             "albums"
+          ],
+          "type": "object"
+        },
+        "DiscLookupState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "not_checked",
+                  "description": "The service has yet to be queried.",
+                  "type": "string"
+                },
+                {
+                  "const": "matched",
+                  "description": "The service recognized the disc.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_found",
+                  "description": "The service had no match.",
+                  "type": "string"
+                },
+                {
+                  "const": "offline",
+                  "description": "Online lookups were disabled.",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "description": "The lookup failed.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Outcome of asking one service about the disc.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscManualMetadata": {
+          "description": "Album and track details supplied by the listener.",
+          "properties": {
+            "artist": {
+              "type": "string"
+            },
+            "barcode": {
+              "type": "string"
+            },
+            "catalogNumber": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "discNumber": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "discSubtitle": {
+              "type": "string"
+            },
+            "discTotal": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "genre": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "tracks": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscManualTrack"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "title",
+            "artist",
+            "tracks"
+          ],
+          "type": "object"
+        },
+        "DiscManualTrack": {
+          "description": "Details supplied for a numbered track.",
+          "properties": {
+            "artist": {
+              "type": "string"
+            },
+            "composer": {
+              "type": "string"
+            },
+            "isrc": {
+              "type": "string"
+            },
+            "number": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "number",
+            "title"
+          ],
+          "type": "object"
+        },
+        "DiscMetadataSource": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "musicbrainz",
+                  "description": "A release from MusicBrainz.",
+                  "type": "string"
+                },
+                {
+                  "const": "discogs",
+                  "description": "A release from Discogs.",
+                  "type": "string"
+                },
+                {
+                  "const": "cd_text",
+                  "description": "CD-Text read from the disc.",
+                  "type": "string"
+                },
+                {
+                  "const": "manual",
+                  "description": "Details entered by the listener.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Where an edition came from. New providers can supply editions.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscOutputFormat": {
+          "description": "Audio file format.",
+          "enum": [
+            "flac",
+            "wav"
+          ],
+          "type": "string"
+        },
+        "DiscPhase": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "reading",
+                  "description": "Reading the selected audio.",
+                  "type": "string"
+                },
+                {
+                  "const": "reading_again",
+                  "description": "Reading again for comparison.",
+                  "type": "string"
+                },
+                {
+                  "const": "settling",
+                  "description": "Comparing repeated reads of damaged sectors.",
+                  "type": "string"
+                },
+                {
+                  "const": "repairing",
+                  "description": "Applying recovery data.",
+                  "type": "string"
+                },
+                {
+                  "const": "encoding",
+                  "description": "Writing the encoded audio.",
+                  "type": "string"
+                },
+                {
+                  "const": "scanning",
+                  "description": "Looking for the saved files in the library.",
+                  "type": "string"
+                },
+                {
+                  "const": "calibrating",
+                  "description": "Measuring drive properties.",
+                  "type": "string"
+                },
+                {
+                  "const": "verifying",
+                  "description": "Checking a saved rip.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Work in progress on a drive or rip.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscProfileSet": {
+          "description": "The saved drive profile, omitted after a reset.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "profile": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDriveProfile"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status"
+          ],
+          "type": "object"
+        },
+        "DiscRipMode": {
+          "description": "How the drive reads audio.",
+          "enum": [
+            "secure",
+            "test_and_copy",
+            "burst"
+          ],
+          "type": "string"
+        },
+        "DiscTimeRange": {
+          "description": "An interval measured from the start of a track.",
+          "properties": {
+            "durationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "positionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "positionMs",
+            "durationMs"
+          ],
+          "type": "object"
+        },
+        "DiscTrackDetail": {
+          "description": "One track, with read progress and verification evidence.",
+          "properties": {
+            "accurateRipShift": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "accurateRipTotal": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "accurateRipV1": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "accurateRipV2": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "copyPermitted": {
+              "type": "boolean"
+            },
+            "ctdb": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ctdbTotal": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "damagedDurationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "durationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "fourChannel": {
+              "type": "boolean"
+            },
+            "hdcd": {
+              "type": "boolean"
+            },
+            "isData": {
+              "type": "boolean"
+            },
+            "isrc": {
+              "type": "string"
+            },
+            "missingEdgeSamples": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "number": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "preEmphasis": {
+              "type": "boolean"
+            },
+            "preEmphasisSource": {
+              "$ref": "#/$defs/fromServer/$defs/DiscFlagSource"
+            },
+            "pregapDurationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "readDurationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repairedSamples": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rereadSectors": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/DiscTrackState"
+            },
+            "suspiciousRanges": {
+              "description": "At most MAX_SUSPICIOUS_RANGES_PER_TRACK intervals.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DiscTimeRange"
+              },
+              "type": "array"
+            },
+            "suspiciousRangesTotal": {
+              "description": "Count before truncation.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "testCopyInconclusive": {
+              "type": "boolean"
+            },
+            "testCopyVerified": {
+              "type": "boolean"
+            },
+            "votedSectors": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "number",
+            "isData",
+            "durationMs",
+            "readDurationMs",
+            "pregapDurationMs",
+            "state",
+            "preEmphasis",
+            "preEmphasisSource",
+            "copyPermitted",
+            "fourChannel",
+            "hdcd",
+            "accurateRipTotal",
+            "ctdb",
+            "ctdbTotal",
+            "testCopyInconclusive",
+            "rereadSectors",
+            "votedSectors",
+            "repairedSamples",
+            "missingEdgeSamples",
+            "damagedDurationMs",
+            "suspiciousRanges",
+            "suspiciousRangesTotal"
+          ],
+          "type": "object"
+        },
+        "DiscTrackState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "waiting",
+                  "description": "The drive has yet to read this track.",
+                  "type": "string"
+                },
+                {
+                  "const": "reading",
+                  "description": "The drive is reading this track.",
+                  "type": "string"
+                },
+                {
+                  "const": "read",
+                  "description": "The audio has been read and awaits verification.",
+                  "type": "string"
+                },
+                {
+                  "const": "verified",
+                  "description": "The audio agrees with independent rips.",
+                  "type": "string"
+                },
+                {
+                  "const": "consistent",
+                  "description": "Repeated reads agree.",
+                  "type": "string"
+                },
+                {
+                  "const": "repaired",
+                  "description": "Recovery data corrected the audio.",
+                  "type": "string"
+                },
+                {
+                  "const": "uncertain",
+                  "description": "Some samples remain uncertain.",
+                  "type": "string"
+                },
+                {
+                  "const": "skipped",
+                  "description": "This audio track was left out of the rip.",
+                  "type": "string"
+                },
+                {
+                  "const": "data",
+                  "description": "This is a data track.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How far extraction and verification of one track have got.",
+          "x-ritornel-enum-class": "open"
+        },
+        "DiscsEvent": {
+          "description": "A hint to refresh disc snapshots older than this revision on this boot.",
+          "properties": {
+            "bootId": {
+              "pattern": "^boot_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "boot"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "bootId",
+            "revision"
           ],
           "type": "object"
         },
@@ -5731,6 +7045,20 @@
               "properties": {
                 "topic": {
                   "const": "lookups",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "topic"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/$defs/fromServer/$defs/DiscsEvent",
+              "description": "A drive or rip changed.",
+              "properties": {
+                "topic": {
+                  "const": "discs",
                   "type": "string"
                 }
               },
@@ -14339,6 +15667,60 @@
           ],
           "type": "object"
         },
+        "RecoverableRipSummary": {
+          "description": "A rip that can be resumed or imported without starting over.",
+          "properties": {
+            "artist": {
+              "type": "string"
+            },
+            "destinationDir": {
+              "description": "Omitted unless the caller holds `folders:manage`.",
+              "type": "string"
+            },
+            "discId": {
+              "type": "string"
+            },
+            "driveKey": {
+              "type": "string"
+            },
+            "problem": {
+              "type": "string"
+            },
+            "releaseId": {
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
+            "ripId": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/DiscDriveState"
+            },
+            "title": {
+              "type": "string"
+            },
+            "uncertainTracks": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "updatedAtMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "ripId",
+            "driveKey",
+            "discId",
+            "state",
+            "updatedAtMs",
+            "uncertainTracks"
+          ],
+          "type": "object"
+        },
         "Repeat": {
           "description": "Repeat. See \"Queue and session\" in docs/internals/playback.md.",
           "oneOf": [
@@ -14499,6 +15881,67 @@
             "libraryRevision",
             "causes",
             "reviews"
+          ],
+          "type": "object"
+        },
+        "RippingSettings": {
+          "description": "The hub's defaults for new rips, with the source of each value.",
+          "properties": {
+            "autoLookup": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            },
+            "computeReplaygain": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            },
+            "deemphasize": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            },
+            "ejectAfterRip": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            },
+            "flacCompression": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_DiscFlacCompression"
+            },
+            "gapMode": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_DiscGapMode"
+            },
+            "namingTemplate": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_string"
+            },
+            "outputDir": {
+              "$ref": "#/$defs/fromServer/$defs/OptionalSetting",
+              "description": "Folder for new rips. Its path may be hidden from the caller."
+            },
+            "outputFormat": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_DiscOutputFormat"
+            },
+            "ripMode": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_DiscRipMode"
+            },
+            "strictEdges": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            },
+            "writeCue": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            },
+            "writeLog": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean"
+            }
+          },
+          "required": [
+            "outputDir",
+            "ripMode",
+            "outputFormat",
+            "flacCompression",
+            "gapMode",
+            "computeReplaygain",
+            "deemphasize",
+            "writeCue",
+            "writeLog",
+            "strictEdges",
+            "autoLookup",
+            "ejectAfterRip",
+            "namingTemplate"
           ],
           "type": "object"
         },
@@ -15003,7 +16446,7 @@
           ]
         },
         "ServerSettings": {
-          "description": "The result of `server.settings`: the settings of the server called, a satellite's own on a satellite.\n\nOnly `awake` is changed by a call. The rest are given as the server starts, by a flag, a `RITORNEL_*` variable or `config.toml`, and hold until it starts again.",
+          "description": "The result of `server.settings`: the settings of the server called, a satellite's own on a satellite.\n\nA call can change `awake` and `ripping`. The rest are given as the server starts, by a flag, a `RITORNEL_*` variable or `config.toml`, and hold until it starts again.",
           "properties": {
             "awake": {
               "$ref": "#/$defs/fromServer/$defs/Setting_of_Awake",
@@ -15028,6 +16471,10 @@
             "name": {
               "$ref": "#/$defs/fromServer/$defs/Setting_of_string",
               "description": "What the server is called. With no name given as it starts, it is the default: the name it already had, which a new server takes from its computer."
+            },
+            "ripping": {
+              "$ref": "#/$defs/fromServer/$defs/RippingSettings",
+              "description": "Ripping defaults, when the server supports them."
             },
             "transcode": {
               "$ref": "#/$defs/fromServer/$defs/TranscodeStatus",
@@ -15270,6 +16717,78 @@
             },
             "value": {
               "$ref": "#/$defs/fromServer/$defs/Awake",
+              "description": "The value the server, or the library, runs with."
+            }
+          },
+          "required": [
+            "value",
+            "setBy"
+          ],
+          "type": "object"
+        },
+        "Setting_of_DiscFlacCompression": {
+          "description": "A setting's value, and what gave it.",
+          "properties": {
+            "setBy": {
+              "$ref": "#/$defs/fromServer/$defs/SetBy",
+              "description": "What gave it."
+            },
+            "value": {
+              "$ref": "#/$defs/fromServer/$defs/DiscFlacCompression",
+              "description": "The value the server, or the library, runs with."
+            }
+          },
+          "required": [
+            "value",
+            "setBy"
+          ],
+          "type": "object"
+        },
+        "Setting_of_DiscGapMode": {
+          "description": "A setting's value, and what gave it.",
+          "properties": {
+            "setBy": {
+              "$ref": "#/$defs/fromServer/$defs/SetBy",
+              "description": "What gave it."
+            },
+            "value": {
+              "$ref": "#/$defs/fromServer/$defs/DiscGapMode",
+              "description": "The value the server, or the library, runs with."
+            }
+          },
+          "required": [
+            "value",
+            "setBy"
+          ],
+          "type": "object"
+        },
+        "Setting_of_DiscOutputFormat": {
+          "description": "A setting's value, and what gave it.",
+          "properties": {
+            "setBy": {
+              "$ref": "#/$defs/fromServer/$defs/SetBy",
+              "description": "What gave it."
+            },
+            "value": {
+              "$ref": "#/$defs/fromServer/$defs/DiscOutputFormat",
+              "description": "The value the server, or the library, runs with."
+            }
+          },
+          "required": [
+            "value",
+            "setBy"
+          ],
+          "type": "object"
+        },
+        "Setting_of_DiscRipMode": {
+          "description": "A setting's value, and what gave it.",
+          "properties": {
+            "setBy": {
+              "$ref": "#/$defs/fromServer/$defs/SetBy",
+              "description": "What gave it."
+            },
+            "value": {
+              "$ref": "#/$defs/fromServer/$defs/DiscRipMode",
               "description": "The value the server, or the library, runs with."
             }
           },
@@ -17399,6 +18918,12 @@
                   "description": "How far online lookups are changed: a hint to read `lookups.status` again. Since contract 22.",
                   "type": "string",
                   "x-ritornel-since": 22
+                },
+                {
+                  "const": "discs",
+                  "description": "A drive or rip changed. Read the list or detail again.",
+                  "type": "string",
+                  "x-ritornel-since": 23
                 }
               ]
             },
@@ -19460,6 +20985,763 @@
               "type": "string"
             }
           ]
+        },
+        "DiscC2Mode": {
+          "description": "Use of drive-reported C2 errors.",
+          "enum": [
+            "auto",
+            "force_on",
+            "force_off"
+          ],
+          "type": "string"
+        },
+        "DiscCalibrateCheck": {
+          "description": "A property of the drive to measure.",
+          "enum": [
+            "cache",
+            "accurate_stream",
+            "c2",
+            "offset"
+          ],
+          "type": "string"
+        },
+        "DiscCalibrateParams": {
+          "additionalProperties": false,
+          "description": "Measure the selected drive properties with the disc shown.",
+          "properties": {
+            "checks": {
+              "items": {
+                "$ref": "#/$defs/toServer/$defs/DiscCalibrateCheck"
+              },
+              "type": "array"
+            },
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "drive": {
+              "type": "string"
+            },
+            "mediaRev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "commandId",
+            "drive",
+            "mediaRev",
+            "checks"
+          ],
+          "type": "object"
+        },
+        "DiscCoverParams": {
+          "additionalProperties": false,
+          "description": "Request a cover using either `drive` with `mediaRev` or `ripId`, never both.",
+          "properties": {
+            "drive": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "edition": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mediaRev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "ripId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "DiscDiscardParams": {
+          "additionalProperties": false,
+          "description": "Discard a held workspace. Published files are never removed.",
+          "properties": {
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "ripId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "commandId",
+            "ripId"
+          ],
+          "type": "object"
+        },
+        "DiscEjectParams": {
+          "additionalProperties": false,
+          "description": "Eject only if the drive still holds the medium shown.",
+          "properties": {
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "drive": {
+              "type": "string"
+            },
+            "mediaRev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "commandId",
+            "drive",
+            "mediaRev"
+          ],
+          "type": "object"
+        },
+        "DiscFlacCompression": {
+          "description": "Compression effort for lossless FLAC encoding.",
+          "enum": [
+            "fast",
+            "standard",
+            "best"
+          ],
+          "type": "string"
+        },
+        "DiscGapMode": {
+          "description": "Where pregaps go in the output.",
+          "enum": [
+            "append",
+            "prepend",
+            "leave_out",
+            "single_file"
+          ],
+          "type": "string"
+        },
+        "DiscGetParams": {
+          "additionalProperties": false,
+          "description": "Give exactly one of drive and ripId.",
+          "properties": {
+            "drive": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "editionsCursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "editionsLimit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "ripId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "DiscKeepExpectedState": {
+          "description": "The state the caller saw when deciding to keep a rip.",
+          "enum": [
+            "held",
+            "saved_unimported"
+          ],
+          "type": "string"
+        },
+        "DiscKeepParams": {
+          "additionalProperties": false,
+          "description": "Publish a held rip or retry the import of one already saved. When `expectedState` is `held`, supply at most one of `edition` and `manualMetadata`. For `saved_unimported`, the hub rejects either field.",
+          "properties": {
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "edition": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expectedState": {
+              "$ref": "#/$defs/toServer/$defs/DiscKeepExpectedState",
+              "description": "Refuse if the workspace is no longer in this state."
+            },
+            "manualMetadata": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscManualMetadata"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ripId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "commandId",
+            "ripId",
+            "expectedState"
+          ],
+          "type": "object"
+        },
+        "DiscListParams": {
+          "additionalProperties": false,
+          "description": "Page through recoverable rips. Every page includes all current drives.",
+          "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "DiscLogParams": {
+          "additionalProperties": false,
+          "description": "Read a page starting on a UTF-8 character boundary.",
+          "properties": {
+            "limitBytes": {
+              "description": "At most MAX_DISC_LOG_PAGE_BYTES.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offsetBytes": {
+              "description": "Start at zero when omitted.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "ripId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ripId"
+          ],
+          "type": "object"
+        },
+        "DiscLookupAction": {
+          "description": "Which lookup to perform.",
+          "enum": [
+            "identify",
+            "refresh",
+            "fuzzy",
+            "resolve_release"
+          ],
+          "type": "string"
+        },
+        "DiscLookupParams": {
+          "additionalProperties": false,
+          "description": "Look up the disc shown, or resolve a provider release.",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/toServer/$defs/DiscLookupAction"
+            },
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "drive": {
+              "type": "string"
+            },
+            "mediaRev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "release": {
+              "description": "Release identifier in that source.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscLookupSource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "MusicBrainz or Discogs for resolve_release."
+            }
+          },
+          "required": [
+            "commandId",
+            "drive",
+            "mediaRev",
+            "action"
+          ],
+          "type": "object"
+        },
+        "DiscLookupSource": {
+          "description": "A service that can resolve a release by ID.",
+          "enum": [
+            "musicbrainz",
+            "discogs"
+          ],
+          "type": "string"
+        },
+        "DiscManualMetadata": {
+          "additionalProperties": false,
+          "description": "Album and track details supplied by the listener.",
+          "properties": {
+            "artist": {
+              "type": "string"
+            },
+            "barcode": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "catalogNumber": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "discNumber": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "discSubtitle": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "discTotal": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "genre": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "tracks": {
+              "items": {
+                "$ref": "#/$defs/toServer/$defs/DiscManualTrack"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "title",
+            "artist",
+            "tracks"
+          ],
+          "type": "object"
+        },
+        "DiscManualTrack": {
+          "additionalProperties": false,
+          "description": "Details supplied for a numbered track.",
+          "properties": {
+            "artist": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "composer": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "isrc": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "number": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "number",
+            "title"
+          ],
+          "type": "object"
+        },
+        "DiscOutputFormat": {
+          "description": "Audio file format.",
+          "enum": [
+            "flac",
+            "wav"
+          ],
+          "type": "string"
+        },
+        "DiscRipMode": {
+          "description": "How the drive reads audio.",
+          "enum": [
+            "secure",
+            "test_and_copy",
+            "burst"
+          ],
+          "type": "string"
+        },
+        "DiscRipParams": {
+          "additionalProperties": false,
+          "description": "Start a rip, or give a held rip ID to retry its uncertain tracks.",
+          "properties": {
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "computeReplaygain": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "deemphasize": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "discId": {
+              "description": "MusicBrainz DiscID of the disc shown.",
+              "type": "string"
+            },
+            "drive": {
+              "type": "string"
+            },
+            "edition": {
+              "description": "Select an offered edition. Mutually exclusive with `manualMetadata`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ejectAfterRip": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "flacCompression": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscFlacCompression"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "gapMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscGapMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "manualMetadata": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscManualMetadata"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mediaRev": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offline": {
+              "description": "Suppress network lookups for this rip.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "outputFormat": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscOutputFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ripId": {
+              "description": "A retry uses the original plan.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ripMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscRipMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "strictEdges": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "tracks": {
+              "description": "Physical track numbers for a partial rip. Omit for all audio tracks.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "writeCue": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "writeLog": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "commandId",
+            "drive",
+            "mediaRev",
+            "discId"
+          ],
+          "type": "object"
+        },
+        "DiscSetProfileParams": {
+          "additionalProperties": false,
+          "description": "Set overrides for a physical drive. Null clears an override, omission keeps it.",
+          "properties": {
+            "c2Mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscC2Mode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-ritornel-patch": true
+            },
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "defeatCache": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "x-ritornel-patch": true
+            },
+            "driveKey": {
+              "type": "string"
+            },
+            "gapMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscGapMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-ritornel-patch": true
+            },
+            "overreadLeadIn": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "x-ritornel-patch": true
+            },
+            "overreadLeadOut": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "x-ritornel-patch": true
+            },
+            "readOffset": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-ritornel-patch": true
+            },
+            "reset": {
+              "description": "Remove the entire profile, including measurements. A reset cannot be combined with any override patch, even one that clears a value.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "ripMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscRipMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-ritornel-patch": true
+            },
+            "speedLimit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ],
+              "x-ritornel-patch": true
+            }
+          },
+          "required": [
+            "commandId",
+            "driveKey"
+          ],
+          "type": "object"
+        },
+        "DiscVerifyParams": {
+          "additionalProperties": false,
+          "description": "Verify exactly one saved rip or library release without changing its files.",
+          "properties": {
+            "commandId": {
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "offline": {
+              "description": "Suppress network lookups. Defaults to false.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "releaseId": {
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "release"
+            },
+            "ripId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "commandId"
+          ],
+          "type": "object"
         },
         "DiscsParams": {
           "additionalProperties": false,
@@ -24475,6 +26757,109 @@
           },
           "type": "object"
         },
+        "SetRippingSettingsParams": {
+          "additionalProperties": false,
+          "description": "Changes to ripping defaults. Omit a field to keep its value.",
+          "properties": {
+            "autoLookup": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "computeReplaygain": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "deemphasize": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "ejectAfterRip": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "flacCompression": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscFlacCompression"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "gapMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscGapMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "namingTemplate": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "outputDir": {
+              "description": "Send null to return to the default output folder.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-patch": true
+            },
+            "outputFormat": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscOutputFormat"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ripMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/DiscRipMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "strictEdges": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "writeCue": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "writeLog": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "SetServerSettingsParams": {
           "additionalProperties": false,
           "description": "The params of `server.setSettings`: the settings to change, each left out to keep it as it is. At least one is given.",
@@ -24495,6 +26880,18 @@
               "pattern": "^command_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "command"
+            },
+            "ripping": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/SetRippingSettingsParams"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Changes to the hub's ripping defaults.",
+              "x-ritornel-since": 23
             }
           },
           "required": [
@@ -25261,6 +27658,12 @@
               "description": "How far online lookups are changed: a hint to read `lookups.status` again. Since contract 22.",
               "type": "string",
               "x-ritornel-since": 22
+            },
+            {
+              "const": "discs",
+              "description": "A drive or rip changed. Read the list or detail again.",
+              "type": "string",
+              "x-ritornel-since": 23
             }
           ]
         },
@@ -25645,6 +28048,7 @@
   "capabilities": {
     "curationLookup": "curation.lookup",
     "devices": "devices",
+    "discs": "discs",
     "lastfm": "lastfm",
     "link": "link",
     "playback": "playback",
@@ -25658,6 +28062,10 @@
     "devices": {
       "forwarded": true,
       "since": 18
+    },
+    "discs": {
+      "forwarded": true,
+      "since": 23
     },
     "lastfm": {
       "forwarded": true,
@@ -25676,7 +28084,7 @@
       "since": 18
     }
   },
-  "contractVersion": 22,
+  "contractVersion": 23,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -26232,6 +28640,234 @@
         "$ref": "#/$defs/fromServer/$defs/DeviceUnmanaged"
       },
       "since": 18
+    },
+    "discs.calibrate": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscCalibrateParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscJobStarted"
+      },
+      "since": 23
+    },
+    "discs.cover": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscCoverParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscCover"
+      },
+      "since": 23
+    },
+    "discs.discard": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscDiscardParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
+    },
+    "discs.eject": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscEjectParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
+    },
+    "discs.get": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscGetParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscDriveDetail"
+      },
+      "since": 23
+    },
+    "discs.keep": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscKeepParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscJobStarted"
+      },
+      "since": 23
+    },
+    "discs.list": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscListParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscDrives"
+      },
+      "since": 23
+    },
+    "discs.log": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscLogParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscLogPage"
+      },
+      "since": 23
+    },
+    "discs.lookup": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscLookupParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscJobStarted"
+      },
+      "since": 23
+    },
+    "discs.rip": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscRipParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscJobStarted"
+      },
+      "since": 23
+    },
+    "discs.setProfile": {
+      "kind": "command",
+      "linkAccess": "none",
+      "linkOnly": false,
+      "needs": [
+        "server:manage"
+      ],
+      "onSatellite": "refused",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscSetProfileParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscProfileSet"
+      },
+      "since": 23
+    },
+    "discs.verify": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/DiscVerifyParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "discs",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/DiscJobStarted"
+      },
+      "since": 23
     },
     "events.subscribe": {
       "kind": "session",
@@ -28205,6 +30841,13 @@
         "library:read"
       ],
       "perPlayer": false
+    },
+    "discs": {
+      "needsAny": [
+        "library:read"
+      ],
+      "perPlayer": false,
+      "since": 23
     },
     "jobs": {
       "needsAny": [

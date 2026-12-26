@@ -2,6 +2,7 @@
 //! contract. It talks to a running server through `ritornel-client` and
 //! never opens a database (docs/internals/server.md, "Decisions").
 
+#![forbid(unsafe_code)]
 // Tests may unwrap and index. Everything else is held to the workspace's
 // lints, which CI denies.
 #![cfg_attr(
@@ -20,6 +21,7 @@ mod backup;
 mod cli;
 mod corrections;
 mod devices;
+mod discs;
 mod export;
 mod history;
 mod identification;

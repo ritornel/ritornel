@@ -36,9 +36,12 @@
 //! - `devices choose <name>`: open that device's page, as its tab in the column does;
 //!   `devices show changes|rules|history|music`: that part of it, as its tile does;
 //!   `devices by album|artist|track|rule`: group the list shown so, as its pop-up does;
+//!   `devices drive open|tracks|edition|verified|rip|stop|keep|eject`: the first CD
+//!   drive's page, a part of it or a button of it;
 //!   `devices icons`: open the card of drawings, or close it, as Icon… in its dots does
 //! - `lean`: open Lean back, or close it, as the player bar's button does
-//! - `connection`: hold the pointer on the title bar's connection, as hovering it does; `connection leave` lets go
+//! - `connection`: hold the pointer on the title bar's connection, as hovering it does;
+//!   `connection leave` lets go
 //! - `upnext`: open or close Up next's card, as ⌥⌘U does; `upnext open` or `upnext close`
 //! - `press <x> <y>`, `move <x> <y>`, `release`: the left button held down
 //!   there, the pointer moved there in steps while it is held, and let go
@@ -107,7 +110,11 @@ pub(crate) fn run(
         // Where the pointer is, for a drag by hand.
         let mut pointer = gpui::point(px(0.), px(0.));
         // Frames, covers asked for, and when, at the last count.
-        let mut counted = (FRAMES.with(Cell::get), crate::net::art_reads(), Instant::now());
+        let mut counted = (
+            FRAMES.with(Cell::get),
+            crate::net::art_reads(),
+            Instant::now(),
+        );
         for step in script
             .split(';')
             .map(str::trim)
@@ -251,9 +258,10 @@ pub(crate) fn run(
                             wall.update(cx, |wall, cx| {
                                 let styles = wall.kind.styles();
                                 let label = rest.trim();
-                                if let Some(style) = styles.iter().find(|s| {
-                                    s.label().eq_ignore_ascii_case(label)
-                                }) {
+                                if let Some(style) = styles
+                                    .iter()
+                                    .find(|s| s.label().eq_ignore_ascii_case(label))
+                                {
                                     cx.emit(crate::wall::Choice::Display(*style));
                                 }
                             });
@@ -582,11 +590,16 @@ pub(crate) fn run(
                     let _ = window.update(cx, |_, window, _| window.remove_window());
                 }
                 "count" => {
-                    let now = (FRAMES.with(Cell::get), crate::net::art_reads(), Instant::now());
+                    let now = (
+                        FRAMES.with(Cell::get),
+                        crate::net::art_reads(),
+                        Instant::now(),
+                    );
                     let secs = now.2.duration_since(counted.2).as_secs_f64();
                     let frames = now.0 - counted.0;
                     eprintln!(
-                        "count {}: {frames} frames in {secs:.1} s, {:.1} a second; {} covers asked for",
+                        "count {}: {frames} frames in {secs:.1} s, {:.1} a second; {} \
+                            covers asked for",
                         rest.trim(),
                         frames as f64 / secs.max(1e-3),
                         now.1 - counted.1

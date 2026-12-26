@@ -101,6 +101,22 @@ impl DiscogsRun {
 
 #[cfg(feature = "discogs")]
 impl DiscogsRun {
+    /// Rich release-details source for CD ripping, independent of `musicbrainz`.
+    #[cfg(feature = "discs")]
+    pub(crate) fn details_service(&self) -> Option<Arc<dyn ritornel_source::ReleaseDetailsSource>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let test_url = self.base_url.as_deref();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let test_url = None;
+        match ritornel_discogs::Discogs::new(self.token.as_ref()?, test_url) {
+            Ok(discogs) => Some(Arc::new(discogs)),
+            Err(error) => {
+                warn!(%error, "Discogs cannot be asked");
+                None
+            }
+        }
+    }
+
     /// What there is to ask it with as the server starts.
     pub(crate) fn token_state(&self) -> ritornel_contract::LookupToken {
         use ritornel_contract::LookupToken;

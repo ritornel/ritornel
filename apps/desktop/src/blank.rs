@@ -108,7 +108,8 @@ pub(crate) fn not_built(tab: crate::stage::Tab, height: f32) -> AnyElement {
     let (title, text) = match tab {
         Tab::Today => (
             "Today is not built yet.",
-            "It will have something to say each day: what you were playing years ago, a record worth going back to.",
+            "It will have something to say each day: what you were playing years ago, a \
+                record worth going back to.",
         ),
         Tab::Playlists => (
             "Playlists are not built yet.",

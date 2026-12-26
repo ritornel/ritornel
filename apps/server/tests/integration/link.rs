@@ -2436,6 +2436,7 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
         let to = |awake| SetServerSettingsParams {
             command_id: ritornel_client::idempotency_key().unwrap().into(),
             awake: Some(awake),
+            ripping: None,
         };
         let set = hub_client
             .call::<ServerSetSettings>(&to(Awake::Never))
@@ -2480,8 +2481,9 @@ async fn a_satellite_pings_its_hub_and_only_the_hubs_own_machine_says_when_it_st
         let once = to(Awake::Always);
         hub_client.call::<ServerSetSettings>(&once).await.unwrap();
         let other = SetServerSettingsParams {
+            command_id: once.command_id,
             awake: Some(Awake::Never),
-            ..once
+            ripping: None,
         };
         let refused = hub_client
             .call::<ServerSetSettings>(&other)
@@ -2520,6 +2522,7 @@ async fn a_satellite_answers_with_its_own_settings_and_changes_only_its_own() {
             .call::<ServerSetSettings>(&SetServerSettingsParams {
                 command_id: key().into(),
                 awake: Some(Awake::Always),
+                ripping: None,
             })
             .await
             .unwrap();

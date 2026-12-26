@@ -58,6 +58,8 @@ pub enum HubOnly {
     Transcodes,
     /// A folder to sync to.
     DeviceFolders,
+    /// The hub's CD drive profiles.
+    DiscProfiles,
     /// The Last.fm account.
     Lastfm,
 }
@@ -1076,6 +1078,56 @@ methods! {
     /// reason `busy` while a run is open.
     DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
     DeviceCommandParams => Receipt, on_satellite: Forward, capability: Devices;
+
+    /// `discs.list`: the hub's drives and one page of recoverable rips.
+    DiscsList: "discs.list", Query, needs: [LibraryRead],
+    DiscListParams => DiscDrives, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.get`: one drive or rip, with tracks and one page of editions.
+    DiscsGet: "discs.get", Query, needs: [LibraryRead],
+    DiscGetParams => DiscDriveDetail, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.cover`: the front cover of a disc, edition or rip.
+    DiscsCover: "discs.cover", Query, needs: [LibraryRead],
+    DiscCoverParams => DiscCover, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.log`: one page of a rip's log and its integrity check.
+    DiscsLog: "discs.log", Query, needs: [LibraryRead],
+    DiscLogParams => DiscLogPage, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.lookup`: looks up the disc or a particular release.
+    /// Read `discs.get` when the job finishes.
+    DiscsLookup: "discs.lookup", Command, needs: [LibraryWrite],
+    DiscLookupParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.rip`: starts a rip or retries uncertain tracks of a held rip.
+    DiscsRip: "discs.rip", Command, needs: [LibraryWrite],
+    DiscRipParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.keep`: publishes a held rip or retries a saved rip's import.
+    DiscsKeep: "discs.keep", Command, needs: [LibraryWrite],
+    DiscKeepParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.discard`: gives up a held rip.
+    DiscsDiscard: "discs.discard", Command, needs: [LibraryWrite],
+    DiscDiscardParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.eject`: ejects the disc shown in a drive.
+    DiscsEject: "discs.eject", Command, needs: [LibraryWrite],
+    DiscEjectParams => Receipt, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.calibrate`: checks the drive with the disc in it.
+    DiscsCalibrate: "discs.calibrate", Command, needs: [LibraryWrite],
+    DiscCalibrateParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
+
+    /// `discs.setProfile`: changes a drive's overrides on the hub.
+    DiscsSetProfile: "discs.setProfile", Command, needs: [ServerManage],
+    DiscSetProfileParams => DiscProfileSet, on_satellite: Refused(DiscProfiles),
+    since: 23, capability: Discs;
+
+    /// `discs.verify`: checks a saved rip or a release already in the library.
+    DiscsVerify: "discs.verify", Command, needs: [LibraryWrite],
+    DiscVerifyParams => DiscJobStarted, on_satellite: Forward, since: 23, capability: Discs;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -1223,6 +1275,18 @@ mod tests {
                 "devices.sync",
                 "devices.eject",
                 "devices.forget",
+                "discs.list",
+                "discs.get",
+                "discs.cover",
+                "discs.log",
+                "discs.lookup",
+                "discs.rip",
+                "discs.keep",
+                "discs.discard",
+                "discs.eject",
+                "discs.calibrate",
+                "discs.setProfile",
+                "discs.verify",
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

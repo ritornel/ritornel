@@ -22,6 +22,8 @@ members = [
     "crates/ritornel-musicbrainz",
     "crates/ritornel-discogs",
     "crates/ritornel-windows",
+    "crates/ritornel-cdrom",
+    "crates/ritornel-rip",
     "crates/ritornel-conformance-server",
     "crates/ritornel-diff",
     "apps/server",
@@ -68,6 +70,8 @@ ritornel-lastfm = { path = "crates/ritornel-lastfm" }
 ritornel-musicbrainz = { path = "crates/ritornel-musicbrainz" }
 ritornel-discogs = { path = "crates/ritornel-discogs" }
 ritornel-windows = { path = "crates/ritornel-windows" }
+ritornel-cdrom = { path = "crates/ritornel-cdrom" }
+ritornel-rip = { path = "crates/ritornel-rip" }
 # Pure-Rust MTP/PTP client for USB portable players.
 mtp-rs = "0.43.1"
 # The Last.fm crate that `ritornel-lastfm` stands on: sign-in, a

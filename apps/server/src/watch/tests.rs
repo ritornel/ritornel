@@ -1379,6 +1379,57 @@ fn the_timer_rescans_a_folder_with_no_events_and_the_start_one_left_too_long() {
 }
 
 #[test]
+fn new_folder_is_not_scanned_until_it_has_music() {
+    let mut rig = Rig::new();
+    let rips = rig.scratch.path().join("rips");
+    std::fs::create_dir(&rips).unwrap();
+    let mut add = rig.key();
+    add["name"] = json!("rips");
+    add["path"] = json!(rips.to_str().unwrap());
+    rig.call("sources.add", add);
+    rig.look();
+    // The timer comes round to it, and then things that are not music are put
+    // in it.
+    rig.at(T0 + 10 * SECOND);
+    rig.look();
+    std::fs::write(rips.join("desktop.ini"), "").unwrap();
+    std::fs::create_dir(rips.join("Orla Finch")).unwrap();
+    rig.changed(&[rips.join("desktop.ini"), rips.join("Orla Finch")]);
+    rig.at(T0 + 20 * SECOND);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 1);
+
+    let song = rips.join("Orla Finch/01.flac");
+    std::fs::copy(fixture("b.flac"), &song).unwrap();
+    rig.changed(std::slice::from_ref(&song));
+    rig.at(T0 + 30 * SECOND);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2);
+
+    // Its first scan runs as the music goes: that is no new folder's, and has
+    // a scan of its own, which finds the folder offline.
+    let first = rig.claim(Id::from_bytes([0xb1; 16]));
+    rig.at(T0 + 31 * SECOND);
+    std::fs::remove_file(&song).unwrap();
+    rig.changed(&[song]);
+    rig.at(T0 + 40 * SECOND);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2);
+    rig.core
+        .with_stores(|stores| {
+            let server = stores.server();
+            server.finish_job(first.id, JobState::Succeeded, None)
+        })
+        .unwrap()
+        .unwrap();
+    rig.look();
+    rig.run_jobs();
+    let jobs = rig.jobs();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].state, JobState::Failed);
+}
+
+#[test]
 fn a_server_that_is_not_the_hub_watches_nothing() {
     let clock = Arc::new(SetClock::at(T0));
     let scratch = Scratch::new();

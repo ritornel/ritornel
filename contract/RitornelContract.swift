@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 22
+public let CONTRACT_VERSION = 23
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -296,6 +296,18 @@ public enum MethodName: String, CaseIterable, Sendable {
     case devicesSet = "devices.set"
     case devicesSync = "devices.sync"
     case devicesUnmanaged = "devices.unmanaged"
+    case discsCalibrate = "discs.calibrate"
+    case discsCover = "discs.cover"
+    case discsDiscard = "discs.discard"
+    case discsEject = "discs.eject"
+    case discsGet = "discs.get"
+    case discsKeep = "discs.keep"
+    case discsList = "discs.list"
+    case discsLog = "discs.log"
+    case discsLookup = "discs.lookup"
+    case discsRip = "discs.rip"
+    case discsSetProfile = "discs.setProfile"
+    case discsVerify = "discs.verify"
     case eventsSubscribe = "events.subscribe"
     case eventsUnsubscribe = "events.unsubscribe"
     case healthDismiss = "health.dismiss"
@@ -412,6 +424,7 @@ public enum LinkAccess: String, CaseIterable, Sendable {
 public enum Capability: String, CaseIterable, Sendable {
     case curationLookup = "curation.lookup"
     case devices = "devices"
+    case discs = "discs"
     case lastfm = "lastfm"
     case link = "link"
     case playback = "playback"
@@ -432,6 +445,7 @@ public let ROUTES: [String: String] = [
 public let CAPABILITIES: [String: String] = [
     "curationLookup": "curation.lookup",
     "devices": "devices",
+    "discs": "discs",
     "lastfm": "lastfm",
     "link": "link",
     "playback": "playback",
@@ -441,6 +455,7 @@ public let CAPABILITIES: [String: String] = [
 public let CAPABILITY_INFO: [Capability: CapabilityInfo] = [
     .curationLookup: .init(since: 18, forwarded: true),
     .devices: .init(since: 18, forwarded: true),
+    .discs: .init(since: 23, forwarded: true),
     .lastfm: .init(since: 18, forwarded: true),
     .link: .init(since: 18, forwarded: false),
     .playback: .init(since: 18, forwarded: false),
@@ -476,6 +491,18 @@ public let METHODS: [MethodName: MethodInfo] = [
     .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
     .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
     .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .discsCalibrate: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsCover: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsDiscard: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsKeep: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsLog: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsRip: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
+    .discsSetProfile: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .refused, since: 23),
+    .discsVerify: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .discs, onSatellite: .forward, since: 23),
     .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .healthDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -572,6 +599,7 @@ public let METHODS: [MethodName: MethodInfo] = [
 
 public let TOPICS: [String: TopicInfo] = [
     "devices": .init(needsAny: ["library:read"], perPlayer: false),
+    "discs": .init(needsAny: ["library:read"], perPlayer: false),
     "jobs": .init(needsAny: ["status:read"], perPlayer: false),
     "library": .init(needsAny: ["library:read"], perPlayer: false),
     "lookups": .init(needsAny: ["library:read"], perPlayer: false),
@@ -1255,6 +1283,296 @@ public enum DeviceUnit: String, Codable, Hashable, Sendable {
 public enum DeviceWhenFull: String, Codable, Hashable, Sendable {
     case ask = "ask"
     case fill = "fill"
+}
+
+public enum DiscC2Mode: String, Codable, Hashable, Sendable {
+    case auto = "auto"
+    case forceOn = "force_on"
+    case forceOff = "force_off"
+}
+
+public enum DiscCalibrateCheck: String, Codable, Hashable, Sendable {
+    case cache = "cache"
+    case accurateStream = "accurate_stream"
+    case c2 = "c2"
+    case offset = "offset"
+}
+
+public struct DiscCalibrateParams: Codable, Hashable, Sendable {
+    public var checks: [DiscCalibrateCheck]
+    public var commandId: RitornelID<IDKinds.command>
+    public var drive: String
+    public var mediaRev: Int64
+    public init(checks: [DiscCalibrateCheck], commandId: RitornelID<IDKinds.command>, drive: String, mediaRev: Int64) {
+        self.checks = checks
+        self.commandId = commandId
+        self.drive = drive
+        self.mediaRev = mediaRev
+    }
+}
+
+public struct DiscCoverParams: Codable, Hashable, Sendable {
+    public var drive: String?
+    public var edition: String?
+    public var mediaRev: Int64?
+    public var ripId: String?
+    public init(drive: String? = nil, edition: String? = nil, mediaRev: Int64? = nil, ripId: String? = nil) {
+        self.drive = drive
+        self.edition = edition
+        self.mediaRev = mediaRev
+        self.ripId = ripId
+    }
+}
+
+public struct DiscDiscardParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var ripId: String
+    public init(commandId: RitornelID<IDKinds.command>, ripId: String) {
+        self.commandId = commandId
+        self.ripId = ripId
+    }
+}
+
+public struct DiscEjectParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var drive: String
+    public var mediaRev: Int64
+    public init(commandId: RitornelID<IDKinds.command>, drive: String, mediaRev: Int64) {
+        self.commandId = commandId
+        self.drive = drive
+        self.mediaRev = mediaRev
+    }
+}
+
+public enum DiscFlacCompression: String, Codable, Hashable, Sendable {
+    case fast = "fast"
+    case standard = "standard"
+    case best = "best"
+}
+
+public enum DiscGapMode: String, Codable, Hashable, Sendable {
+    case append = "append"
+    case prepend = "prepend"
+    case leaveOut = "leave_out"
+    case singleFile = "single_file"
+}
+
+public struct DiscGetParams: Codable, Hashable, Sendable {
+    public var drive: String?
+    public var editionsCursor: String?
+    public var editionsLimit: Int64?
+    public var ripId: String?
+    public init(drive: String? = nil, editionsCursor: String? = nil, editionsLimit: Int64? = nil, ripId: String? = nil) {
+        self.drive = drive
+        self.editionsCursor = editionsCursor
+        self.editionsLimit = editionsLimit
+        self.ripId = ripId
+    }
+}
+
+public enum DiscKeepExpectedState: String, Codable, Hashable, Sendable {
+    case held = "held"
+    case savedUnimported = "saved_unimported"
+}
+
+public struct DiscKeepParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var edition: String?
+    public var expectedState: DiscKeepExpectedState
+    public var manualMetadata: DiscManualMetadata?
+    public var ripId: String
+    public init(commandId: RitornelID<IDKinds.command>, edition: String? = nil, expectedState: DiscKeepExpectedState, manualMetadata: DiscManualMetadata? = nil, ripId: String) {
+        self.commandId = commandId
+        self.edition = edition
+        self.expectedState = expectedState
+        self.manualMetadata = manualMetadata
+        self.ripId = ripId
+    }
+}
+
+public struct DiscListParams: Codable, Hashable, Sendable {
+    public var cursor: String?
+    public var limit: Int64?
+    public init(cursor: String? = nil, limit: Int64? = nil) {
+        self.cursor = cursor
+        self.limit = limit
+    }
+}
+
+public struct DiscLogParams: Codable, Hashable, Sendable {
+    public var limitBytes: Int64?
+    public var offsetBytes: Int64?
+    public var ripId: String
+    public init(limitBytes: Int64? = nil, offsetBytes: Int64? = nil, ripId: String) {
+        self.limitBytes = limitBytes
+        self.offsetBytes = offsetBytes
+        self.ripId = ripId
+    }
+}
+
+public enum DiscLookupAction: String, Codable, Hashable, Sendable {
+    case identify = "identify"
+    case refresh = "refresh"
+    case fuzzy = "fuzzy"
+    case resolveRelease = "resolve_release"
+}
+
+public struct DiscLookupParams: Codable, Hashable, Sendable {
+    public var action: DiscLookupAction
+    public var commandId: RitornelID<IDKinds.command>
+    public var drive: String
+    public var mediaRev: Int64
+    public var release: String?
+    public var source: DiscLookupSource?
+    public init(action: DiscLookupAction, commandId: RitornelID<IDKinds.command>, drive: String, mediaRev: Int64, release: String? = nil, source: DiscLookupSource? = nil) {
+        self.action = action
+        self.commandId = commandId
+        self.drive = drive
+        self.mediaRev = mediaRev
+        self.release = release
+        self.source = source
+    }
+}
+
+public enum DiscLookupSource: String, Codable, Hashable, Sendable {
+    case musicbrainz = "musicbrainz"
+    case discogs = "discogs"
+}
+
+public struct DiscManualMetadata: Codable, Hashable, Sendable {
+    public var artist: String
+    public var barcode: String?
+    public var catalogNumber: String?
+    public var date: String?
+    public var discNumber: Int64?
+    public var discSubtitle: String?
+    public var discTotal: Int64?
+    public var genre: String?
+    public var label: String?
+    public var title: String
+    public var tracks: [DiscManualTrack]
+    public init(artist: String, barcode: String? = nil, catalogNumber: String? = nil, date: String? = nil, discNumber: Int64? = nil, discSubtitle: String? = nil, discTotal: Int64? = nil, genre: String? = nil, label: String? = nil, title: String, tracks: [DiscManualTrack]) {
+        self.artist = artist
+        self.barcode = barcode
+        self.catalogNumber = catalogNumber
+        self.date = date
+        self.discNumber = discNumber
+        self.discSubtitle = discSubtitle
+        self.discTotal = discTotal
+        self.genre = genre
+        self.label = label
+        self.title = title
+        self.tracks = tracks
+    }
+}
+
+public struct DiscManualTrack: Codable, Hashable, Sendable {
+    public var artist: String?
+    public var composer: String?
+    public var isrc: String?
+    public var number: Int64
+    public var title: String
+    public init(artist: String? = nil, composer: String? = nil, isrc: String? = nil, number: Int64, title: String) {
+        self.artist = artist
+        self.composer = composer
+        self.isrc = isrc
+        self.number = number
+        self.title = title
+    }
+}
+
+public enum DiscOutputFormat: String, Codable, Hashable, Sendable {
+    case flac = "flac"
+    case wav = "wav"
+}
+
+public enum DiscRipMode: String, Codable, Hashable, Sendable {
+    case secure = "secure"
+    case testAndCopy = "test_and_copy"
+    case burst = "burst"
+}
+
+public struct DiscRipParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var computeReplaygain: Bool?
+    public var deemphasize: Bool?
+    public var discId: String
+    public var drive: String
+    public var edition: String?
+    public var ejectAfterRip: Bool?
+    public var flacCompression: DiscFlacCompression?
+    public var gapMode: DiscGapMode?
+    public var manualMetadata: DiscManualMetadata?
+    public var mediaRev: Int64
+    public var offline: Bool?
+    public var outputFormat: DiscOutputFormat?
+    public var ripId: String?
+    public var ripMode: DiscRipMode?
+    public var strictEdges: Bool?
+    public var tracks: [Int64]?
+    public var writeCue: Bool?
+    public var writeLog: Bool?
+    public init(commandId: RitornelID<IDKinds.command>, computeReplaygain: Bool? = nil, deemphasize: Bool? = nil, discId: String, drive: String, edition: String? = nil, ejectAfterRip: Bool? = nil, flacCompression: DiscFlacCompression? = nil, gapMode: DiscGapMode? = nil, manualMetadata: DiscManualMetadata? = nil, mediaRev: Int64, offline: Bool? = nil, outputFormat: DiscOutputFormat? = nil, ripId: String? = nil, ripMode: DiscRipMode? = nil, strictEdges: Bool? = nil, tracks: [Int64]? = nil, writeCue: Bool? = nil, writeLog: Bool? = nil) {
+        self.commandId = commandId
+        self.computeReplaygain = computeReplaygain
+        self.deemphasize = deemphasize
+        self.discId = discId
+        self.drive = drive
+        self.edition = edition
+        self.ejectAfterRip = ejectAfterRip
+        self.flacCompression = flacCompression
+        self.gapMode = gapMode
+        self.manualMetadata = manualMetadata
+        self.mediaRev = mediaRev
+        self.offline = offline
+        self.outputFormat = outputFormat
+        self.ripId = ripId
+        self.ripMode = ripMode
+        self.strictEdges = strictEdges
+        self.tracks = tracks
+        self.writeCue = writeCue
+        self.writeLog = writeLog
+    }
+}
+
+public struct DiscSetProfileParams: Codable, Hashable, Sendable {
+    public var c2Mode: Patch<DiscC2Mode>
+    public var commandId: RitornelID<IDKinds.command>
+    public var defeatCache: Patch<Bool>
+    public var driveKey: String
+    public var gapMode: Patch<DiscGapMode>
+    public var overreadLeadIn: Patch<Bool>
+    public var overreadLeadOut: Patch<Bool>
+    public var readOffset: Patch<Int64>
+    public var reset: Bool?
+    public var ripMode: Patch<DiscRipMode>
+    public var speedLimit: Patch<Int64>
+    public init(c2Mode: Patch<DiscC2Mode> = .omit, commandId: RitornelID<IDKinds.command>, defeatCache: Patch<Bool> = .omit, driveKey: String, gapMode: Patch<DiscGapMode> = .omit, overreadLeadIn: Patch<Bool> = .omit, overreadLeadOut: Patch<Bool> = .omit, readOffset: Patch<Int64> = .omit, reset: Bool? = nil, ripMode: Patch<DiscRipMode> = .omit, speedLimit: Patch<Int64> = .omit) {
+        self.c2Mode = c2Mode
+        self.commandId = commandId
+        self.defeatCache = defeatCache
+        self.driveKey = driveKey
+        self.gapMode = gapMode
+        self.overreadLeadIn = overreadLeadIn
+        self.overreadLeadOut = overreadLeadOut
+        self.readOffset = readOffset
+        self.reset = reset
+        self.ripMode = ripMode
+        self.speedLimit = speedLimit
+    }
+}
+
+public struct DiscVerifyParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var offline: Bool?
+    public var releaseId: RitornelID<IDKinds.release>?
+    public var ripId: String?
+    public init(commandId: RitornelID<IDKinds.command>, offline: Bool? = nil, releaseId: RitornelID<IDKinds.release>? = nil, ripId: String? = nil) {
+        self.commandId = commandId
+        self.offline = offline
+        self.releaseId = releaseId
+        self.ripId = ripId
+    }
 }
 
 public struct DiscsParams: Codable, Hashable, Sendable {
@@ -3288,12 +3606,45 @@ public struct SetMediaTargetParams: Codable, Hashable, Sendable {
     }
 }
 
+public struct SetRippingSettingsParams: Codable, Hashable, Sendable {
+    public var autoLookup: Bool?
+    public var computeReplaygain: Bool?
+    public var deemphasize: Bool?
+    public var ejectAfterRip: Bool?
+    public var flacCompression: DiscFlacCompression?
+    public var gapMode: DiscGapMode?
+    public var namingTemplate: String?
+    public var outputDir: Patch<String>
+    public var outputFormat: DiscOutputFormat?
+    public var ripMode: DiscRipMode?
+    public var strictEdges: Bool?
+    public var writeCue: Bool?
+    public var writeLog: Bool?
+    public init(autoLookup: Bool? = nil, computeReplaygain: Bool? = nil, deemphasize: Bool? = nil, ejectAfterRip: Bool? = nil, flacCompression: DiscFlacCompression? = nil, gapMode: DiscGapMode? = nil, namingTemplate: String? = nil, outputDir: Patch<String> = .omit, outputFormat: DiscOutputFormat? = nil, ripMode: DiscRipMode? = nil, strictEdges: Bool? = nil, writeCue: Bool? = nil, writeLog: Bool? = nil) {
+        self.autoLookup = autoLookup
+        self.computeReplaygain = computeReplaygain
+        self.deemphasize = deemphasize
+        self.ejectAfterRip = ejectAfterRip
+        self.flacCompression = flacCompression
+        self.gapMode = gapMode
+        self.namingTemplate = namingTemplate
+        self.outputDir = outputDir
+        self.outputFormat = outputFormat
+        self.ripMode = ripMode
+        self.strictEdges = strictEdges
+        self.writeCue = writeCue
+        self.writeLog = writeLog
+    }
+}
+
 public struct SetServerSettingsParams: Codable, Hashable, Sendable {
     public var awake: Awake?
     public var commandId: RitornelID<IDKinds.command>
-    public init(awake: Awake? = nil, commandId: RitornelID<IDKinds.command>) {
+    public var ripping: SetRippingSettingsParams?
+    public init(awake: Awake? = nil, commandId: RitornelID<IDKinds.command>, ripping: SetRippingSettingsParams? = nil) {
         self.awake = awake
         self.commandId = commandId
+        self.ripping = ripping
     }
 }
 
@@ -3605,6 +3956,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
     case queue
     case devices
     case lookups
+    case discs
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -3617,6 +3969,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
         case "queue": self = .queue
         case "devices": self = .devices
         case "lookups": self = .lookups
+        case "discs": self = .discs
         default: self = .unrecognized(rawValue)
         }
     }
@@ -3631,6 +3984,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
         case .queue: return "queue"
         case .devices: return "devices"
         case .lookups: return "lookups"
+        case .discs: return "discs"
         case let .unrecognized(s): return s
         }
     }
@@ -5837,12 +6191,377 @@ public struct Disc: Codable, Hashable, Sendable {
     }
 }
 
+public struct DiscCover: Codable, Hashable, Sendable {
+    public var discId: String
+    public var edition: String?
+    public var hex: String
+    public var mediaRev: Int64?
+    public init(discId: String, edition: String? = nil, hex: String, mediaRev: Int64? = nil) {
+        self.discId = discId
+        self.edition = edition
+        self.hex = hex
+        self.mediaRev = mediaRev
+    }
+}
+
+public struct DiscDetail: Codable, Hashable, Sendable {
+    public var accurateRipId: String
+    public var accurateripStatus: DiscLookupState
+    public var barcode: String?
+    public var cddbId: String
+    public var ctdbStatus: DiscLookupState
+    public var ctdbTocid: String?
+    public var destinationDir: String?
+    public var discId: String
+    public var editions: [DiscEdition]
+    public var editionsTotal: Int64
+    public var hasCover: Bool
+    public var htoa: DiscTrackDetail?
+    public var inLibrary: Bool
+    public var knownRips: Int64
+    public var lastVerifyOk: Bool?
+    public var logAvailable: Bool
+    public var logBlake3: String?
+    public var manualMetadata: DiscManualMetadata?
+    public var mediaRev: Int64?
+    public var metadataStatus: DiscLookupState
+    public var nextEditionsCursor: String?
+    public var releaseId: RitornelID<IDKinds.release>?
+    public var selectedEdition: String?
+    public var submitUrl: String?
+    public var tracks: [DiscTrackDetail]
+    public init(accurateRipId: String, accurateripStatus: DiscLookupState, barcode: String? = nil, cddbId: String, ctdbStatus: DiscLookupState, ctdbTocid: String? = nil, destinationDir: String? = nil, discId: String, editions: [DiscEdition], editionsTotal: Int64, hasCover: Bool, htoa: DiscTrackDetail? = nil, inLibrary: Bool, knownRips: Int64, lastVerifyOk: Bool? = nil, logAvailable: Bool, logBlake3: String? = nil, manualMetadata: DiscManualMetadata? = nil, mediaRev: Int64? = nil, metadataStatus: DiscLookupState, nextEditionsCursor: String? = nil, releaseId: RitornelID<IDKinds.release>? = nil, selectedEdition: String? = nil, submitUrl: String? = nil, tracks: [DiscTrackDetail]) {
+        self.accurateRipId = accurateRipId
+        self.accurateripStatus = accurateripStatus
+        self.barcode = barcode
+        self.cddbId = cddbId
+        self.ctdbStatus = ctdbStatus
+        self.ctdbTocid = ctdbTocid
+        self.destinationDir = destinationDir
+        self.discId = discId
+        self.editions = editions
+        self.editionsTotal = editionsTotal
+        self.hasCover = hasCover
+        self.htoa = htoa
+        self.inLibrary = inLibrary
+        self.knownRips = knownRips
+        self.lastVerifyOk = lastVerifyOk
+        self.logAvailable = logAvailable
+        self.logBlake3 = logBlake3
+        self.manualMetadata = manualMetadata
+        self.mediaRev = mediaRev
+        self.metadataStatus = metadataStatus
+        self.nextEditionsCursor = nextEditionsCursor
+        self.releaseId = releaseId
+        self.selectedEdition = selectedEdition
+        self.submitUrl = submitUrl
+        self.tracks = tracks
+    }
+}
+
+public struct DiscDriveDetail: Codable, Hashable, Sendable {
+    public var disc: DiscDetail?
+    public var effectiveOptions: DiscEffectiveOptions
+    public var profile: DiscDriveProfile?
+    public var summary: DiscDriveSummary?
+    public var workspace: RecoverableRipSummary?
+    public init(disc: DiscDetail? = nil, effectiveOptions: DiscEffectiveOptions, profile: DiscDriveProfile? = nil, summary: DiscDriveSummary? = nil, workspace: RecoverableRipSummary? = nil) {
+        self.disc = disc
+        self.effectiveOptions = effectiveOptions
+        self.profile = profile
+        self.summary = summary
+        self.workspace = workspace
+    }
+}
+
+public struct DiscDriveProfile: Codable, Hashable, Sendable {
+    public var accurateStream: Bool?
+    public var c2EmpiricallyVerified: Bool?
+    public var c2Supported: Bool?
+    public var cacheSectors: Int64?
+    public var driveKey: String
+    public var keyDiscsVerified: Int64
+    public var maxSpeed: Int64?
+    public var measuredOffset: Int64?
+    public var offsetConfidence: Int64?
+    public var offsetSource: String?
+    public var overreadLeadIn: Bool?
+    public var overreadLeadOut: Bool?
+    public var overrideC2Mode: DiscC2Mode?
+    public var overrideDefeatCache: Bool?
+    public var overrideGapMode: DiscGapMode?
+    public var overrideOverreadLeadIn: Bool?
+    public var overrideOverreadLeadOut: Bool?
+    public var overrideReadOffset: Int64?
+    public var overrideRipMode: DiscRipMode?
+    public var overrideSpeedLimit: Int64?
+    public var product: String
+    public var revision: String
+    public var updatedAtMs: Int64?
+    public var vendor: String
+    public init(accurateStream: Bool? = nil, c2EmpiricallyVerified: Bool? = nil, c2Supported: Bool? = nil, cacheSectors: Int64? = nil, driveKey: String, keyDiscsVerified: Int64, maxSpeed: Int64? = nil, measuredOffset: Int64? = nil, offsetConfidence: Int64? = nil, offsetSource: String? = nil, overreadLeadIn: Bool? = nil, overreadLeadOut: Bool? = nil, overrideC2Mode: DiscC2Mode? = nil, overrideDefeatCache: Bool? = nil, overrideGapMode: DiscGapMode? = nil, overrideOverreadLeadIn: Bool? = nil, overrideOverreadLeadOut: Bool? = nil, overrideReadOffset: Int64? = nil, overrideRipMode: DiscRipMode? = nil, overrideSpeedLimit: Int64? = nil, product: String, revision: String, updatedAtMs: Int64? = nil, vendor: String) {
+        self.accurateStream = accurateStream
+        self.c2EmpiricallyVerified = c2EmpiricallyVerified
+        self.c2Supported = c2Supported
+        self.cacheSectors = cacheSectors
+        self.driveKey = driveKey
+        self.keyDiscsVerified = keyDiscsVerified
+        self.maxSpeed = maxSpeed
+        self.measuredOffset = measuredOffset
+        self.offsetConfidence = offsetConfidence
+        self.offsetSource = offsetSource
+        self.overreadLeadIn = overreadLeadIn
+        self.overreadLeadOut = overreadLeadOut
+        self.overrideC2Mode = overrideC2Mode
+        self.overrideDefeatCache = overrideDefeatCache
+        self.overrideGapMode = overrideGapMode
+        self.overrideOverreadLeadIn = overrideOverreadLeadIn
+        self.overrideOverreadLeadOut = overrideOverreadLeadOut
+        self.overrideReadOffset = overrideReadOffset
+        self.overrideRipMode = overrideRipMode
+        self.overrideSpeedLimit = overrideSpeedLimit
+        self.product = product
+        self.revision = revision
+        self.updatedAtMs = updatedAtMs
+        self.vendor = vendor
+    }
+}
+
+public enum DiscDriveState: RawRepresentable, Codable, Hashable, Sendable {
+    case empty
+    case identifying
+    case ready
+    case ripping
+    case adding
+    case savedUnimported
+    case added
+    case held
+    case interrupted
+    case calibrating
+    case failed
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "empty": self = .empty
+        case "identifying": self = .identifying
+        case "ready": self = .ready
+        case "ripping": self = .ripping
+        case "adding": self = .adding
+        case "saved_unimported": self = .savedUnimported
+        case "added": self = .added
+        case "held": self = .held
+        case "interrupted": self = .interrupted
+        case "calibrating": self = .calibrating
+        case "failed": self = .failed
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .empty: return "empty"
+        case .identifying: return "identifying"
+        case .ready: return "ready"
+        case .ripping: return "ripping"
+        case .adding: return "adding"
+        case .savedUnimported: return "saved_unimported"
+        case .added: return "added"
+        case .held: return "held"
+        case .interrupted: return "interrupted"
+        case .calibrating: return "calibrating"
+        case .failed: return "failed"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct DiscDriveSummary: Codable, Hashable, Sendable {
+    public var activeJobId: RitornelID<IDKinds.job>?
+    public var artist: String?
+    public var away: Bool
+    public var calibrated: Bool
+    public var discId: String?
+    public var drive: String
+    public var driveKey: String
+    public var edition: String?
+    public var hasCover: Bool
+    public var inLibrary: Bool
+    public var loaded: Bool
+    public var mediaRev: Int64
+    public var name: String
+    public var phase: DiscPhase?
+    public var problem: String?
+    public var product: String
+    public var progressPercent: Int64?
+    public var releaseId: RitornelID<IDKinds.release>?
+    public var remainingDurationMs: Int64?
+    public var revision: String
+    public var ripId: String?
+    public var speedX100: Int64?
+    public var state: DiscDriveState
+    public var title: String?
+    public var uncertainTracks: Int64
+    public var vendor: String
+    public init(activeJobId: RitornelID<IDKinds.job>? = nil, artist: String? = nil, away: Bool, calibrated: Bool, discId: String? = nil, drive: String, driveKey: String, edition: String? = nil, hasCover: Bool, inLibrary: Bool, loaded: Bool, mediaRev: Int64, name: String, phase: DiscPhase? = nil, problem: String? = nil, product: String, progressPercent: Int64? = nil, releaseId: RitornelID<IDKinds.release>? = nil, remainingDurationMs: Int64? = nil, revision: String, ripId: String? = nil, speedX100: Int64? = nil, state: DiscDriveState, title: String? = nil, uncertainTracks: Int64, vendor: String) {
+        self.activeJobId = activeJobId
+        self.artist = artist
+        self.away = away
+        self.calibrated = calibrated
+        self.discId = discId
+        self.drive = drive
+        self.driveKey = driveKey
+        self.edition = edition
+        self.hasCover = hasCover
+        self.inLibrary = inLibrary
+        self.loaded = loaded
+        self.mediaRev = mediaRev
+        self.name = name
+        self.phase = phase
+        self.problem = problem
+        self.product = product
+        self.progressPercent = progressPercent
+        self.releaseId = releaseId
+        self.remainingDurationMs = remainingDurationMs
+        self.revision = revision
+        self.ripId = ripId
+        self.speedX100 = speedX100
+        self.state = state
+        self.title = title
+        self.uncertainTracks = uncertainTracks
+        self.vendor = vendor
+    }
+}
+
+public struct DiscDrives: Codable, Hashable, Sendable {
+    public var bootId: RitornelID<IDKinds.boot>
+    public var drives: [DiscDriveSummary]
+    public var looking: Bool
+    public var nextCursor: String?
+    public var recoverableRips: [RecoverableRipSummary]
+    public var revision: Int64
+    public init(bootId: RitornelID<IDKinds.boot>, drives: [DiscDriveSummary], looking: Bool, nextCursor: String? = nil, recoverableRips: [RecoverableRipSummary], revision: Int64) {
+        self.bootId = bootId
+        self.drives = drives
+        self.looking = looking
+        self.nextCursor = nextCursor
+        self.recoverableRips = recoverableRips
+        self.revision = revision
+    }
+}
+
+public struct DiscEdition: Codable, Hashable, Sendable {
+    public var approximate: Bool
+    public var artist: String
+    public var barcode: String?
+    public var catalogNumber: String?
+    public var country: String?
+    public var date: String?
+    public var discNumber: Int64
+    public var discSubtitle: String?
+    public var discTotal: Int64
+    public var editionId: String
+    public var hasCover: Bool
+    public var label: String?
+    public var mediaFormat: String?
+    public var note: String?
+    public var packaging: String?
+    public var source: DiscMetadataSource
+    public var title: String
+    public var titles: [String]
+    public var trackArtists: [String]
+    public init(approximate: Bool, artist: String, barcode: String? = nil, catalogNumber: String? = nil, country: String? = nil, date: String? = nil, discNumber: Int64, discSubtitle: String? = nil, discTotal: Int64, editionId: String, hasCover: Bool, label: String? = nil, mediaFormat: String? = nil, note: String? = nil, packaging: String? = nil, source: DiscMetadataSource, title: String, titles: [String], trackArtists: [String]) {
+        self.approximate = approximate
+        self.artist = artist
+        self.barcode = barcode
+        self.catalogNumber = catalogNumber
+        self.country = country
+        self.date = date
+        self.discNumber = discNumber
+        self.discSubtitle = discSubtitle
+        self.discTotal = discTotal
+        self.editionId = editionId
+        self.hasCover = hasCover
+        self.label = label
+        self.mediaFormat = mediaFormat
+        self.note = note
+        self.packaging = packaging
+        self.source = source
+        self.title = title
+        self.titles = titles
+        self.trackArtists = trackArtists
+    }
+}
+
+public struct DiscEffectiveOptions: Codable, Hashable, Sendable {
+    public var c2Mode: DiscC2Mode
+    public var computeReplaygain: Bool
+    public var deemphasize: Bool
+    public var defeatCache: Bool
+    public var ejectAfterRip: Bool
+    public var flacCompression: DiscFlacCompression
+    public var gapMode: DiscGapMode
+    public var offsetSource: String
+    public var outputFormat: DiscOutputFormat
+    public var overreadLeadIn: Bool
+    public var overreadLeadOut: Bool
+    public var readOffset: Int64
+    public var ripMode: DiscRipMode
+    public var speedLimit: Int64?
+    public var strictEdges: Bool
+    public var writeCue: Bool
+    public var writeLog: Bool
+    public init(c2Mode: DiscC2Mode, computeReplaygain: Bool, deemphasize: Bool, defeatCache: Bool, ejectAfterRip: Bool, flacCompression: DiscFlacCompression, gapMode: DiscGapMode, offsetSource: String, outputFormat: DiscOutputFormat, overreadLeadIn: Bool, overreadLeadOut: Bool, readOffset: Int64, ripMode: DiscRipMode, speedLimit: Int64? = nil, strictEdges: Bool, writeCue: Bool, writeLog: Bool) {
+        self.c2Mode = c2Mode
+        self.computeReplaygain = computeReplaygain
+        self.deemphasize = deemphasize
+        self.defeatCache = defeatCache
+        self.ejectAfterRip = ejectAfterRip
+        self.flacCompression = flacCompression
+        self.gapMode = gapMode
+        self.offsetSource = offsetSource
+        self.outputFormat = outputFormat
+        self.overreadLeadIn = overreadLeadIn
+        self.overreadLeadOut = overreadLeadOut
+        self.readOffset = readOffset
+        self.ripMode = ripMode
+        self.speedLimit = speedLimit
+        self.strictEdges = strictEdges
+        self.writeCue = writeCue
+        self.writeLog = writeLog
+    }
+}
+
 public struct DiscFile: Codable, Hashable, Sendable {
     public var path: String
     public var position: Int64
     public init(path: String, position: Int64) {
         self.path = path
         self.position = position
+    }
+}
+
+public enum DiscFlagSource: String, Codable, Hashable, Sendable {
+    case `none` = "none"
+    case toc = "toc"
+    case subcode = "subcode"
+    case both = "both"
+}
+
+public struct DiscJobStarted: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var jobId: RitornelID<IDKinds.job>
+    public var libraryRevision: Int64?
+    public var projected: Bool?
+    public var ripId: String?
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, jobId: RitornelID<IDKinds.job>, libraryRevision: Int64? = nil, projected: Bool? = nil, ripId: String? = nil, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.jobId = jobId
+        self.libraryRevision = libraryRevision
+        self.projected = projected
+        self.ripId = ripId
+        self.status = status
     }
 }
 
@@ -5859,6 +6578,46 @@ public struct DiscList: Codable, Hashable, Sendable {
     }
 }
 
+public enum DiscLogIntegrity: RawRepresentable, Codable, Hashable, Sendable {
+    case valid
+    case invalid
+    case missingChecksum
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "valid": self = .valid
+        case "invalid": self = .invalid
+        case "missing_checksum": self = .missingChecksum
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .valid: return "valid"
+        case .invalid: return "invalid"
+        case .missingChecksum: return "missing_checksum"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct DiscLogPage: Codable, Hashable, Sendable {
+    public var blake3: String
+    public var integrity: DiscLogIntegrity
+    public var nextOffsetBytes: Int64?
+    public var offsetBytes: Int64
+    public var text: String
+    public var totalBytes: Int64
+    public init(blake3: String, integrity: DiscLogIntegrity, nextOffsetBytes: Int64? = nil, offsetBytes: Int64, text: String, totalBytes: Int64) {
+        self.blake3 = blake3
+        self.integrity = integrity
+        self.nextOffsetBytes = nextOffsetBytes
+        self.offsetBytes = offsetBytes
+        self.text = text
+        self.totalBytes = totalBytes
+    }
+}
+
 public struct DiscLookup: Codable, Hashable, Sendable {
     public var albums: [CatalogAlbum]
     public var discId: String
@@ -5869,6 +6628,234 @@ public struct DiscLookup: Codable, Hashable, Sendable {
         self.discId = discId
         self.failure = failure
         self.outcome = outcome
+    }
+}
+
+public enum DiscLookupState: RawRepresentable, Codable, Hashable, Sendable {
+    case notChecked
+    case matched
+    case notFound
+    case offline
+    case failed
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "not_checked": self = .notChecked
+        case "matched": self = .matched
+        case "not_found": self = .notFound
+        case "offline": self = .offline
+        case "failed": self = .failed
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .notChecked: return "not_checked"
+        case .matched: return "matched"
+        case .notFound: return "not_found"
+        case .offline: return "offline"
+        case .failed: return "failed"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public enum DiscMetadataSource: RawRepresentable, Codable, Hashable, Sendable {
+    case musicbrainz
+    case discogs
+    case cdText
+    case manual
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "musicbrainz": self = .musicbrainz
+        case "discogs": self = .discogs
+        case "cd_text": self = .cdText
+        case "manual": self = .manual
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .musicbrainz: return "musicbrainz"
+        case .discogs: return "discogs"
+        case .cdText: return "cd_text"
+        case .manual: return "manual"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public enum DiscPhase: RawRepresentable, Codable, Hashable, Sendable {
+    case reading
+    case readingAgain
+    case settling
+    case repairing
+    case encoding
+    case scanning
+    case calibrating
+    case verifying
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "reading": self = .reading
+        case "reading_again": self = .readingAgain
+        case "settling": self = .settling
+        case "repairing": self = .repairing
+        case "encoding": self = .encoding
+        case "scanning": self = .scanning
+        case "calibrating": self = .calibrating
+        case "verifying": self = .verifying
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .reading: return "reading"
+        case .readingAgain: return "reading_again"
+        case .settling: return "settling"
+        case .repairing: return "repairing"
+        case .encoding: return "encoding"
+        case .scanning: return "scanning"
+        case .calibrating: return "calibrating"
+        case .verifying: return "verifying"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct DiscProfileSet: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var libraryRevision: Int64?
+    public var profile: DiscDriveProfile?
+    public var projected: Bool?
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, profile: DiscDriveProfile? = nil, projected: Bool? = nil, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.libraryRevision = libraryRevision
+        self.profile = profile
+        self.projected = projected
+        self.status = status
+    }
+}
+
+public struct DiscTimeRange: Codable, Hashable, Sendable {
+    public var durationMs: Int64
+    public var positionMs: Int64
+    public init(durationMs: Int64, positionMs: Int64) {
+        self.durationMs = durationMs
+        self.positionMs = positionMs
+    }
+}
+
+public struct DiscTrackDetail: Codable, Hashable, Sendable {
+    public var accurateRipShift: Int64?
+    public var accurateRipTotal: Int64
+    public var accurateRipV1: Int64?
+    public var accurateRipV2: Int64?
+    public var copyPermitted: Bool
+    public var ctdb: Int64
+    public var ctdbTotal: Int64
+    public var damagedDurationMs: Int64
+    public var durationMs: Int64
+    public var fourChannel: Bool
+    public var hdcd: Bool
+    public var isData: Bool
+    public var isrc: String?
+    public var missingEdgeSamples: Int64
+    public var number: Int64
+    public var preEmphasis: Bool
+    public var preEmphasisSource: DiscFlagSource
+    public var pregapDurationMs: Int64
+    public var readDurationMs: Int64
+    public var repairedSamples: Int64
+    public var rereadSectors: Int64
+    public var state: DiscTrackState
+    public var suspiciousRanges: [DiscTimeRange]
+    public var suspiciousRangesTotal: Int64
+    public var testCopyInconclusive: Bool
+    public var testCopyVerified: Bool?
+    public var votedSectors: Int64
+    public init(accurateRipShift: Int64? = nil, accurateRipTotal: Int64, accurateRipV1: Int64? = nil, accurateRipV2: Int64? = nil, copyPermitted: Bool, ctdb: Int64, ctdbTotal: Int64, damagedDurationMs: Int64, durationMs: Int64, fourChannel: Bool, hdcd: Bool, isData: Bool, isrc: String? = nil, missingEdgeSamples: Int64, number: Int64, preEmphasis: Bool, preEmphasisSource: DiscFlagSource, pregapDurationMs: Int64, readDurationMs: Int64, repairedSamples: Int64, rereadSectors: Int64, state: DiscTrackState, suspiciousRanges: [DiscTimeRange], suspiciousRangesTotal: Int64, testCopyInconclusive: Bool, testCopyVerified: Bool? = nil, votedSectors: Int64) {
+        self.accurateRipShift = accurateRipShift
+        self.accurateRipTotal = accurateRipTotal
+        self.accurateRipV1 = accurateRipV1
+        self.accurateRipV2 = accurateRipV2
+        self.copyPermitted = copyPermitted
+        self.ctdb = ctdb
+        self.ctdbTotal = ctdbTotal
+        self.damagedDurationMs = damagedDurationMs
+        self.durationMs = durationMs
+        self.fourChannel = fourChannel
+        self.hdcd = hdcd
+        self.isData = isData
+        self.isrc = isrc
+        self.missingEdgeSamples = missingEdgeSamples
+        self.number = number
+        self.preEmphasis = preEmphasis
+        self.preEmphasisSource = preEmphasisSource
+        self.pregapDurationMs = pregapDurationMs
+        self.readDurationMs = readDurationMs
+        self.repairedSamples = repairedSamples
+        self.rereadSectors = rereadSectors
+        self.state = state
+        self.suspiciousRanges = suspiciousRanges
+        self.suspiciousRangesTotal = suspiciousRangesTotal
+        self.testCopyInconclusive = testCopyInconclusive
+        self.testCopyVerified = testCopyVerified
+        self.votedSectors = votedSectors
+    }
+}
+
+public enum DiscTrackState: RawRepresentable, Codable, Hashable, Sendable {
+    case waiting
+    case reading
+    case read
+    case verified
+    case consistent
+    case repaired
+    case uncertain
+    case skipped
+    case data
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "waiting": self = .waiting
+        case "reading": self = .reading
+        case "read": self = .read
+        case "verified": self = .verified
+        case "consistent": self = .consistent
+        case "repaired": self = .repaired
+        case "uncertain": self = .uncertain
+        case "skipped": self = .skipped
+        case "data": self = .data
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .waiting: return "waiting"
+        case .reading: return "reading"
+        case .read: return "read"
+        case .verified: return "verified"
+        case .consistent: return "consistent"
+        case .repaired: return "repaired"
+        case .uncertain: return "uncertain"
+        case .skipped: return "skipped"
+        case .data: return "data"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct DiscsEvent: Codable, Hashable, Sendable {
+    public var bootId: RitornelID<IDKinds.boot>
+    public var revision: Int64
+    public init(bootId: RitornelID<IDKinds.boot>, revision: Int64) {
+        self.bootId = bootId
+        self.revision = revision
     }
 }
 
@@ -6283,6 +7270,15 @@ public enum Event: Codable, Hashable, Sendable {
     }
     case devices(Devices)
     case lookups
+    public struct Discs: Codable, Hashable, Sendable {
+        public var bootId: RitornelID<IDKinds.boot>
+        public var revision: Int64
+        public init(bootId: RitornelID<IDKinds.boot>, revision: Int64) {
+            self.bootId = bootId
+            self.revision = revision
+        }
+    }
+    case discs(Discs)
     case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "topic" }
     public init(from decoder: Decoder) throws {
@@ -6297,6 +7293,7 @@ public enum Event: Codable, Hashable, Sendable {
         case "queue": self = .queue(try Queue(from: decoder))
         case "devices": self = .devices(try Devices(from: decoder))
         case "lookups": self = .lookups
+        case "discs": self = .discs(try Discs(from: decoder))
         default: self = .unrecognized(try [String: JSONValue](from: decoder))
         }
     }
@@ -6336,6 +7333,10 @@ public enum Event: Codable, Hashable, Sendable {
         case .lookups:
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("lookups", forKey: .tag)
+        case let .discs(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("discs", forKey: .tag)
         case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
@@ -8869,10 +9870,68 @@ public struct RecordingHistory: Codable, Hashable, Sendable {
     }
 }
 
+public struct RecoverableRipSummary: Codable, Hashable, Sendable {
+    public var artist: String?
+    public var destinationDir: String?
+    public var discId: String
+    public var driveKey: String
+    public var problem: String?
+    public var releaseId: RitornelID<IDKinds.release>?
+    public var ripId: String
+    public var state: DiscDriveState
+    public var title: String?
+    public var uncertainTracks: Int64
+    public var updatedAtMs: Int64
+    public init(artist: String? = nil, destinationDir: String? = nil, discId: String, driveKey: String, problem: String? = nil, releaseId: RitornelID<IDKinds.release>? = nil, ripId: String, state: DiscDriveState, title: String? = nil, uncertainTracks: Int64, updatedAtMs: Int64) {
+        self.artist = artist
+        self.destinationDir = destinationDir
+        self.discId = discId
+        self.driveKey = driveKey
+        self.problem = problem
+        self.releaseId = releaseId
+        self.ripId = ripId
+        self.state = state
+        self.title = title
+        self.uncertainTracks = uncertainTracks
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
 public enum ReplayGain: String, Codable, Hashable, Sendable {
     case off = "off"
     case track = "track"
     case album = "album"
+}
+
+public struct RippingSettings: Codable, Hashable, Sendable {
+    public var autoLookup: Setting_of_boolean
+    public var computeReplaygain: Setting_of_boolean
+    public var deemphasize: Setting_of_boolean
+    public var ejectAfterRip: Setting_of_boolean
+    public var flacCompression: Setting_of_DiscFlacCompression
+    public var gapMode: Setting_of_DiscGapMode
+    public var namingTemplate: Setting_of_string
+    public var outputDir: OptionalSetting
+    public var outputFormat: Setting_of_DiscOutputFormat
+    public var ripMode: Setting_of_DiscRipMode
+    public var strictEdges: Setting_of_boolean
+    public var writeCue: Setting_of_boolean
+    public var writeLog: Setting_of_boolean
+    public init(autoLookup: Setting_of_boolean, computeReplaygain: Setting_of_boolean, deemphasize: Setting_of_boolean, ejectAfterRip: Setting_of_boolean, flacCompression: Setting_of_DiscFlacCompression, gapMode: Setting_of_DiscGapMode, namingTemplate: Setting_of_string, outputDir: OptionalSetting, outputFormat: Setting_of_DiscOutputFormat, ripMode: Setting_of_DiscRipMode, strictEdges: Setting_of_boolean, writeCue: Setting_of_boolean, writeLog: Setting_of_boolean) {
+        self.autoLookup = autoLookup
+        self.computeReplaygain = computeReplaygain
+        self.deemphasize = deemphasize
+        self.ejectAfterRip = ejectAfterRip
+        self.flacCompression = flacCompression
+        self.gapMode = gapMode
+        self.namingTemplate = namingTemplate
+        self.outputDir = outputDir
+        self.outputFormat = outputFormat
+        self.ripMode = ripMode
+        self.strictEdges = strictEdges
+        self.writeCue = writeCue
+        self.writeLog = writeLog
+    }
 }
 
 public struct RpcError: Codable, Hashable, Sendable {
@@ -9032,14 +10091,16 @@ public struct ServerSettings: Codable, Hashable, Sendable {
     public var listen: Setting_of_ListenOn
     public var logLevel: Setting_of_LogLevel
     public var name: Setting_of_string
+    public var ripping: RippingSettings?
     public var transcode: TranscodeStatus?
-    public init(awake: Setting_of_Awake, backupDir: OptionalSetting, cacheBudgetBytes: Setting_of_uint64, listen: Setting_of_ListenOn, logLevel: Setting_of_LogLevel, name: Setting_of_string, transcode: TranscodeStatus? = nil) {
+    public init(awake: Setting_of_Awake, backupDir: OptionalSetting, cacheBudgetBytes: Setting_of_uint64, listen: Setting_of_ListenOn, logLevel: Setting_of_LogLevel, name: Setting_of_string, ripping: RippingSettings? = nil, transcode: TranscodeStatus? = nil) {
         self.awake = awake
         self.backupDir = backupDir
         self.cacheBudgetBytes = cacheBudgetBytes
         self.listen = listen
         self.logLevel = logLevel
         self.name = name
+        self.ripping = ripping
         self.transcode = transcode
     }
 }
@@ -9151,6 +10212,42 @@ public struct Setting_of_Awake: Codable, Hashable, Sendable {
     public var setBy: SetBy
     public var value: Awake
     public init(setBy: SetBy, value: Awake) {
+        self.setBy = setBy
+        self.value = value
+    }
+}
+
+public struct Setting_of_DiscFlacCompression: Codable, Hashable, Sendable {
+    public var setBy: SetBy
+    public var value: DiscFlacCompression
+    public init(setBy: SetBy, value: DiscFlacCompression) {
+        self.setBy = setBy
+        self.value = value
+    }
+}
+
+public struct Setting_of_DiscGapMode: Codable, Hashable, Sendable {
+    public var setBy: SetBy
+    public var value: DiscGapMode
+    public init(setBy: SetBy, value: DiscGapMode) {
+        self.setBy = setBy
+        self.value = value
+    }
+}
+
+public struct Setting_of_DiscOutputFormat: Codable, Hashable, Sendable {
+    public var setBy: SetBy
+    public var value: DiscOutputFormat
+    public init(setBy: SetBy, value: DiscOutputFormat) {
+        self.setBy = setBy
+        self.value = value
+    }
+}
+
+public struct Setting_of_DiscRipMode: Codable, Hashable, Sendable {
+    public var setBy: SetBy
+    public var value: DiscRipMode
+    public init(setBy: SetBy, value: DiscRipMode) {
         self.setBy = setBy
         self.value = value
     }

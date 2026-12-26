@@ -69,6 +69,7 @@ LINT_LEVELS = ("allow", "warn", "deny", "forbid")
 UNSAFE_CODE_MINIMUM = {
     "apps/desktop": "deny",
     "crates/ritornel-playback-alloc-test": "deny",
+    "crates/ritornel-cdrom": "allow",
     "crates/ritornel-windows": "allow",
 }
 

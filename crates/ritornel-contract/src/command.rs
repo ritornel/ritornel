@@ -104,6 +104,8 @@ macro_rules! impl_command_result {
 impl_command_result!(
     Answered,
     BackedUp,
+    DiscJobStarted,
+    DiscProfileSet,
     Dismissed,
     HistoryExported,
     HistoryRebuilt,

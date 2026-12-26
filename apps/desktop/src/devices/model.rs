@@ -33,6 +33,8 @@ use ritornel_contract::{
     SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
 };
 
+use tokio::task::JoinError;
+
 use super::words;
 use crate::link::{Link, LinkEvent};
 use crate::net::Net;
@@ -908,7 +910,7 @@ impl Devices {
                     cx.notify();
                 }
                 LinkEvent::Server(Event::Devices(event)) => devices.heard(event, cx),
-                LinkEvent::Server(_) => {}
+                LinkEvent::Server(_) | LinkEvent::Discs(_) => {}
             },
         );
         let net = link.read(cx).net();
@@ -944,6 +946,11 @@ impl Devices {
         &self.link
     }
 
+    #[cfg(test)]
+    pub(super) fn notices(&self) -> &Entity<Notices> {
+        &self.notices
+    }
+
     pub(crate) fn net(&self) -> Option<&Arc<Net>> {
         self.net.as_ref()
     }
@@ -966,7 +973,7 @@ impl Devices {
         self.open.as_ref().and_then(|open| open.detail.as_ref())
     }
 
-    /// Whether the server syncs devices. With no session, what was last
+    /// Whether the server offers devices or CD drives. With no session, what was last
     /// known of it: the tab does not come and go with the connection.
     pub(crate) fn offered(&self) -> bool {
         self.offered
@@ -1151,28 +1158,8 @@ impl Devices {
     }
 
     fn start_devices_topic(&mut self, net: &Net, initial: bool) {
-        let (tx, mut rx) = tokio::sync::watch::channel(initial);
         let client = Arc::clone(&net.client);
-        let worker_client = Arc::clone(&client);
-        net.rt().spawn(async move {
-            let mut subscribed = initial;
-            loop {
-                let want = *rx.borrow_and_update();
-                if want != subscribed {
-                    let ok = if want {
-                        worker_client.subscribe(&[Topic::Devices]).await.is_ok()
-                    } else {
-                        worker_client.unsubscribe(&[Topic::Devices]).await.is_ok()
-                    };
-                    if ok {
-                        subscribed = want;
-                    }
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
+        let tx = net.follow(Topic::Devices, initial);
         self.devices_topic = Some((client, tx));
     }
 
@@ -1225,7 +1212,7 @@ impl Devices {
 
     fn connected(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
         let devices = net.devices;
-        self.offered = devices;
+        self.offered = devices || net.discs;
         self.start_devices_topic(&net, devices);
         self.net = Some(net);
         self.doing.clear();
@@ -1249,7 +1236,7 @@ impl Devices {
     /// hub that is back is asked again.
     fn restated(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
         let before = self.net.replace(Arc::clone(&net));
-        self.offered = net.devices;
+        self.offered = net.devices || net.discs;
         let began = net.devices && before.as_ref().is_some_and(|before| !before.devices);
         let ended = !net.devices && before.as_ref().is_some_and(|before| before.devices);
         let back = before
@@ -2097,7 +2084,7 @@ impl Devices {
         cx: &mut Context<Self>,
         read: tokio::task::JoinHandle<T>,
         reading: impl Fn(&mut Self) -> Option<&mut Reading> + 'static,
-        apply: impl FnOnce(&mut Self, Result<T, tokio::task::JoinError>, &mut Context<Self>) + 'static,
+        apply: impl FnOnce(&mut Self, Result<T, JoinError>, &mut Context<Self>) + 'static,
         reread: fn(&mut Self, &mut Context<Self>),
     ) {
         if let Some(slot) = reading(self) {

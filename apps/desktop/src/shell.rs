@@ -24,7 +24,7 @@ use gpui::NavigationDirection::{self, Back as Previous, Forward as Next};
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
 use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
-use crate::devices::{Devices, DevicesPage};
+use crate::devices::{Devices, DevicesPage, Drives};
 use crate::frame::{self, Back, Find, Forward, LeanBack, ToggleUpNext};
 use crate::frost;
 #[cfg(test)]
@@ -396,6 +396,7 @@ pub(crate) struct Shell {
     places: Entity<crate::places::Places>,
     /// The devices music is synced to, followed whatever page is open.
     devices: Entity<Devices>,
+    drives: Entity<Drives>,
     /// App-lifetime navigation holder so closing and reopening the main window
     /// restores the page, visit history, and scroll positions.
     nav: Entity<Navigation>,
@@ -449,6 +450,8 @@ pub(crate) struct Shell {
     _player: Subscription,
     _notices: Subscription,
     _devices: Subscription,
+    _drives: Subscription,
+    _from_drive: Subscription,
     _nav: Subscription,
     #[cfg(test)]
     pub(crate) renders: usize,
@@ -462,6 +465,7 @@ pub(crate) struct AppState {
     pub(crate) notices: Entity<Notices>,
     pub(crate) places: Entity<crate::places::Places>,
     pub(crate) devices: Entity<Devices>,
+    drives: Entity<Drives>,
     pub(crate) nav: Entity<Navigation>,
 }
 
@@ -472,6 +476,7 @@ impl AppState {
         let places =
             cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
         let devices = cx.new(|cx| Devices::new(&link, notices.clone(), cx));
+        let drives = cx.new(|cx| Drives::new(&link, notices.clone(), cx));
         let nav = cx.new(|cx| Navigation::new(&link, cx));
         Self {
             link,
@@ -479,6 +484,7 @@ impl AppState {
             notices,
             places,
             devices,
+            drives,
             nav,
         }
     }
@@ -568,6 +574,7 @@ impl Shell {
             notices,
             places,
             devices,
+            drives,
             nav,
         } = state;
         let open = cx.subscribe_in(&wall, window, Self::on_open);
@@ -596,6 +603,14 @@ impl Shell {
         let noticed = cx.observe(&notices, |_, _, cx| cx.notify());
         // The tab's badge says what they ask for.
         let badged = cx.observe(&devices, |_, _, cx| cx.notify());
+        let drive_badge = cx.observe(&drives, |_, _, cx| cx.notify());
+        let from_drive = cx.subscribe_in(
+            &drives,
+            window,
+            |shell: &mut Self, _, row: &Arc<TileRow>, window, cx| {
+                shell.open_album(Arc::clone(row), None, None, window, cx);
+            },
+        );
         let nav_reset =
             cx.subscribe(
                 &nav,
@@ -706,6 +721,7 @@ impl Shell {
             notices,
             places,
             devices,
+            drives,
             nav,
             bar,
             search,
@@ -741,6 +757,8 @@ impl Shell {
             _player: heard,
             _notices: noticed,
             _devices: badged,
+            _drives: drive_badge,
+            _from_drive: from_drive,
             _nav: nav_reset,
             #[cfg(test)]
             renders: 0,
@@ -1386,7 +1404,7 @@ impl Shell {
             Tab::Devices => {
                 let devices = self.devices.clone();
                 let home = self.focus.clone();
-                Page::Devices(cx.new(|cx| DevicesPage::new(devices, home, cx)))
+                Page::Devices(cx.new(|cx| DevicesPage::new(devices, self.drives.clone(), home, cx)))
             }
             _ => Page::NotBuilt(tab),
         };
@@ -1939,7 +1957,8 @@ impl Shell {
             _ => None,
         };
         crate::debug(format_args!(
-            "fly {}: {} frames, longest gap {worst:.1} ms, {:.0} ms in all, from ({:.0}, {:.0}) {:.0} {}",
+            "fly {}: {} frames, longest gap {worst:.1} ms, {:.0} ms in all, from ({:.0}, \
+                {:.0}) {:.0} {}",
             if carry.back { "back" } else { "out" },
             carry.frames.len(),
             carry.started.elapsed().as_secs_f32() * 1000.,
@@ -3027,7 +3046,7 @@ impl Render for Shell {
                         frame::DevicesTab {
                             offered: devices_offered,
                             badge: devices_offered
-                                .then(|| self.devices.read(cx).badge())
+                                .then(|| self.drives.read(cx).badge(self.devices.read(cx).badge()))
                                 .flatten(),
                         },
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
@@ -3192,7 +3211,8 @@ mod fade_tests {
                     let (a_dev, b_dev) = (f32::from(a) * scale, f32::from(b) * scale);
                     assert!(
                         (a_dev - b_dev).abs() < 1e-3,
-                        "{what} at {width}x{height} @{scale}x: {a:?} ({a_dev} dp) vs {b:?} ({b_dev} dp)"
+                        "{what} at {width}x{height} @{scale}x: {a:?} ({a_dev} dp) vs {b:?} \
+                            ({b_dev} dp)"
                     );
                 };
 
@@ -3237,7 +3257,8 @@ mod fade_tests {
                             let span_dp = f32::from(last.bottom() - first.top()) * scale;
                             assert!(
                                 (span_dp - expected_reach).abs() < 1e-3,
-                                "{label} extent at {width}x{height} @{scale}x: {span_dp} dp vs {expected_reach} dp"
+                                "{label} extent at {width}x{height} @{scale}x: {span_dp} dp \
+                                    vs {expected_reach} dp"
                             );
                         }
                         for pair in bands.windows(2) {
@@ -3264,7 +3285,8 @@ mod fade_tests {
                             let span_dp = f32::from(last.right() - first.left()) * scale;
                             assert!(
                                 (span_dp - expected_reach).abs() < 1e-3,
-                                "{label} extent at {width}x{height} @{scale}x: {span_dp} dp vs {expected_reach} dp"
+                                "{label} extent at {width}x{height} @{scale}x: {span_dp} dp \
+                                    vs {expected_reach} dp"
                             );
                         }
                         for pair in bands.windows(2) {

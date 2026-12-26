@@ -22,6 +22,7 @@
     )
 )]
 
+mod details;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod platform;
@@ -39,6 +40,7 @@ use ritornel_source::{
     Evidence, ExternalId, Priority, ReleaseCredits,
 };
 
+pub use crate::details::read_release_details;
 pub use crate::reply::read_release;
 use crate::reply::{Pagination, read_editions, unexpected};
 pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};

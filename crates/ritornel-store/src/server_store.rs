@@ -26,6 +26,10 @@ const WATCH_SETTING: &str = "library.watch";
 /// from sleeping for its linked servers. Absent means the default.
 const AWAKE_SETTING: &str = "link.awake";
 
+/// The `server_setting` row that holds saved CD ripping defaults. Absent means
+/// defaults (or startup config).
+const RIPPING_SETTING: &str = "discs.ripping";
+
 /// The `server_setting` rows that say when this server last backed up, and
 /// when a backup last failed if none has worked since.
 const BACKUP_TAKEN: &str = "backup.last";
@@ -39,6 +43,13 @@ pub enum SettingChange {
     Watching(bool),
     /// When to keep the machine awake for linked servers.
     Awake(ritornel_contract::Awake),
+    /// Server settings (`awake` and/or `ripping`) updated atomically.
+    ServerSettings {
+        /// When to keep the machine awake for linked servers.
+        awake: Option<ritornel_contract::Awake>,
+        /// Ripping default overrides merged into `discs.ripping`.
+        ripping: Option<ritornel_contract::SetRippingSettingsParams>,
+    },
     /// Scrobbling to a service, on from now or off.
     Scrobbling {
         /// The service.
@@ -83,6 +94,81 @@ fn set_awake(connection: &Connection, awake: ritornel_contract::Awake) -> Result
         "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
         (AWAKE_SETTING, value),
+    )?;
+    Ok(())
+}
+
+fn read_ripping_settings(
+    connection: &Connection,
+) -> Result<ritornel_contract::SetRippingSettingsParams, Error> {
+    let value: Option<String> = connection
+        .query_row(
+            "SELECT value_json FROM server_setting WHERE key = ?1",
+            [RIPPING_SETTING],
+            sql_row::scalar,
+        )
+        .optional()?;
+    match value {
+        Some(value) => serde_json::from_str(&value)
+            .map_err(|_| Error::Invalid("the stored ripping settings cannot be read")),
+        None => Ok(ritornel_contract::SetRippingSettingsParams::default()),
+    }
+}
+
+fn patch_ripping_settings(
+    connection: &Connection,
+    patch: &ritornel_contract::SetRippingSettingsParams,
+) -> Result<(), Error> {
+    let mut stored = read_ripping_settings(connection)?;
+    match &patch.output_dir {
+        ritornel_contract::Patch::Omit => {}
+        ritornel_contract::Patch::Clear => stored.output_dir = ritornel_contract::Patch::Omit,
+        ritornel_contract::Patch::Set(dir) => {
+            stored.output_dir = ritornel_contract::Patch::Set(dir.clone());
+        }
+    }
+    if let Some(v) = patch.rip_mode {
+        stored.rip_mode = Some(v);
+    }
+    if let Some(v) = patch.output_format {
+        stored.output_format = Some(v);
+    }
+    if let Some(v) = patch.flac_compression {
+        stored.flac_compression = Some(v);
+    }
+    if let Some(v) = patch.gap_mode {
+        stored.gap_mode = Some(v);
+    }
+    if let Some(v) = patch.compute_replaygain {
+        stored.compute_replaygain = Some(v);
+    }
+    if let Some(v) = patch.deemphasize {
+        stored.deemphasize = Some(v);
+    }
+    if let Some(v) = patch.write_cue {
+        stored.write_cue = Some(v);
+    }
+    if let Some(v) = patch.write_log {
+        stored.write_log = Some(v);
+    }
+    if let Some(v) = patch.strict_edges {
+        stored.strict_edges = Some(v);
+    }
+    if let Some(v) = patch.auto_lookup {
+        stored.auto_lookup = Some(v);
+    }
+    if let Some(v) = patch.eject_after_rip {
+        stored.eject_after_rip = Some(v);
+    }
+    if let Some(v) = &patch.naming_template {
+        stored.naming_template = Some(v.clone());
+    }
+    let value = serde_json::to_string(&stored)
+        .map_err(|_| Error::Invalid("the ripping settings could not be written"))?;
+    connection.execute(
+        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+        (RIPPING_SETTING, value),
     )?;
     Ok(())
 }
@@ -466,10 +552,125 @@ impl ServerStore {
         })
     }
 
+    /// Saved CD ripping default overrides (`discs.ripping`), if any have been
+    /// set by `server.setSettings`.
+    pub fn ripping_settings(&self) -> Result<ritornel_contract::SetRippingSettingsParams, Error> {
+        self.reader.call(read_ripping_settings)
+    }
+
     /// Turns watching on or off, for this machine.
     pub fn set_watching(&self, on: bool) -> Result<(), Error> {
         self.writer
             .call(move |connection| set_watching(connection, on))
+    }
+
+    /// Checks an existing command receipt in `server.db`. Returns
+    /// `Ok(Some(result_json))` on identical replay,
+    /// `Err(Error::IdempotencyMismatch)` when the ID was used with different
+    /// parameters, or `Ok(None)` if no receipt exists yet.
+    pub fn command_receipt(&self, command: crate::Command) -> Result<Option<String>, Error> {
+        self.reader
+            .call(move |connection| crate::jobs::receipt(connection, &command))
+    }
+
+    /// Records a command receipt in `server.db` (idempotent on identical
+    /// replay, refusing conflicting parameters).
+    pub fn record_command_receipt(
+        &self,
+        command: crate::Command,
+        method: &'static str,
+        result_json: String,
+    ) -> Result<(), Error> {
+        self.transact(move |transaction, now_ms, _| {
+            if crate::jobs::receipt(transaction, &command)?.is_some() {
+                return Ok(());
+            }
+            crate::jobs::record_receipt(transaction, &command, method, &result_json, now_ms)
+        })
+    }
+
+    /// Reads an arbitrary JSON setting value from `server_setting`.
+    pub fn read_server_setting(&self, key: &'static str) -> Result<Option<String>, Error> {
+        self.reader.call(move |connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [key],
+                    sql_row::scalar,
+                )
+                .optional()?;
+            Ok(value)
+        })
+    }
+
+    /// Updates or deletes a `server_setting` entry atomically.
+    pub fn update_server_setting(
+        &self,
+        key: &'static str,
+        transform: impl FnOnce(Option<String>) -> Result<Option<String>, Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        self.transact(move |transaction, _, _| {
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [key],
+                    sql_row::scalar,
+                )
+                .optional()?;
+            match transform(current)? {
+                Some(next) => {
+                    transaction.execute(
+                        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                        (key, next),
+                    )?;
+                }
+                None => {
+                    transaction.execute("DELETE FROM server_setting WHERE key = ?1", [key])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically records a command receipt and updates a `server_setting`
+    /// outbox row in one SQLite transaction. Returns `Ok(Some(stored))` on
+    /// identical replay without modifying the setting, or `Ok(None)` after
+    /// committing both the receipt and setting update.
+    pub fn record_receipt_with_setting(
+        &self,
+        command: crate::Command,
+        method: &'static str,
+        result_json: String,
+        key: &'static str,
+        transform: impl FnOnce(Option<String>) -> Result<Option<String>, Error> + Send + 'static,
+    ) -> Result<Option<String>, Error> {
+        self.transact(move |transaction, now_ms, _| {
+            if let Some(stored) = crate::jobs::receipt(transaction, &command)? {
+                return Ok(Some(stored));
+            }
+            crate::jobs::record_receipt(transaction, &command, method, &result_json, now_ms)?;
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [key],
+                    sql_row::scalar,
+                )
+                .optional()?;
+            match transform(current)? {
+                Some(next) => {
+                    transaction.execute(
+                        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
+                         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                        (key, next),
+                    )?;
+                }
+                None => {
+                    transaction.execute("DELETE FROM server_setting WHERE key = ?1", [key])?;
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Carries out a command that changes a setting of this machine, once:
@@ -495,6 +696,15 @@ impl ServerStore {
             let found = match &change {
                 SettingChange::Watching(on) => set_watching(transaction, *on).map(|()| true)?,
                 SettingChange::Awake(awake) => set_awake(transaction, *awake).map(|()| true)?,
+                SettingChange::ServerSettings { awake, ripping } => {
+                    if let Some(awake) = awake {
+                        set_awake(transaction, *awake)?;
+                    }
+                    if let Some(ripping) = ripping {
+                        patch_ripping_settings(transaction, ripping)?;
+                    }
+                    true
+                }
                 SettingChange::Scrobbling { service, on, place } => {
                     if !crate::service_session::set_scrobbling(
                         transaction,

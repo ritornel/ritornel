@@ -351,7 +351,7 @@ fn mbids(value: &str) -> Vec<String> {
 
 /// A MusicBrainz ID as Ritornel keeps it, lower-case hex in the 8-4-4-4-12
 /// form, from one in either case. `None` for text not shaped like a UUID.
-pub(crate) fn mbid(text: &str) -> Option<String> {
+pub fn mbid(text: &str) -> Option<String> {
     let shaped = text.len() == 36
         && text.chars().enumerate().all(|(index, c)| {
             if matches!(index, 8 | 13 | 18 | 23) {

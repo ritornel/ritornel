@@ -18,7 +18,7 @@ use hyper::header::HOST;
 use hyper_util::rt::TokioIo;
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Client, EventReceiver};
-use ritornel_contract::methods::{MediaTokenCall, ServerStatus as ServerStatusCall};
+use ritornel_contract::methods::{DiscsList, MediaTokenCall, ServerStatus as ServerStatusCall};
 use ritornel_contract::{
     CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, ErrorReason, HelloParams, Id, LibraryId,
     MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic,
@@ -82,6 +82,8 @@ pub(crate) struct Net {
     pub players: bool,
     /// Whether it syncs portable players and folders (`devices.*`).
     pub devices: bool,
+    /// Whether it reads the CD drives of its machine (`discs.*`).
+    pub discs: bool,
     /// Whether this session may read the library, and on a satellite its
     /// hub's too.
     pub reads_library: bool,
@@ -108,6 +110,7 @@ fn allowed(descriptor: &Descriptor, permission: Permission) -> bool {
 struct Capabilities {
     players: bool,
     devices: bool,
+    discs: bool,
     reads_library: bool,
     changes_library: bool,
     manages_folders: bool,
@@ -128,9 +131,13 @@ impl Capabilities {
                 .as_deref()
                 .is_none_or(|hub| hub.iter().any(|flag| flag == capability::DEVICES));
         let devices = has_devices && reads_library;
+        // On a satellite they are its hub's, and it passes the calls on only if
+        // it knows them too.
+        let discs = reads_library && descriptor.can::<DiscsList>();
         Self {
             players,
             devices,
+            discs,
             reads_library,
             changes_library,
             manages_folders,
@@ -139,6 +146,35 @@ impl Capabilities {
 }
 
 impl Net {
+    /// Serialize changes so a late unsubscribe cannot undo a newer subscription.
+    pub(crate) fn follow(&self, topic: Topic, initial: bool) -> tokio::sync::watch::Sender<bool> {
+        let (tx, mut rx) = tokio::sync::watch::channel(initial);
+        let client = Arc::clone(&self.client);
+        self.rt().spawn(async move {
+            let mut subscribed = initial;
+            loop {
+                let want = *rx.borrow_and_update();
+                if want != subscribed {
+                    let ok = if want {
+                        client.subscribe(std::slice::from_ref(&topic)).await.is_ok()
+                    } else {
+                        client
+                            .unsubscribe(std::slice::from_ref(&topic))
+                            .await
+                            .is_ok()
+                    };
+                    if ok {
+                        subscribed = want;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+
     /// Opens a session with a server that has been found: says hello,
     /// subscribes to everything the app follows, and reads what the Library
     /// page needs to say. The events come back apart, to be read on a task
@@ -174,6 +210,9 @@ impl Net {
         if initial.devices {
             topics.push(Topic::Devices);
         }
+        if initial.discs {
+            topics.push(Topic::Discs);
+        }
         client.subscribe(&topics).await?;
         // `events.subscribe` can deliver a newer server snapshot directly into
         // `client.descriptor()` without emitting a separate `servers` event.
@@ -189,6 +228,11 @@ impl Net {
             add.push(Topic::Devices);
         } else if !caps.devices && initial.devices {
             remove.push(Topic::Devices);
+        }
+        if caps.discs && !initial.discs {
+            add.push(Topic::Discs);
+        } else if !caps.discs && initial.discs {
+            remove.push(Topic::Discs);
         }
         if !add.is_empty() {
             client.subscribe(&add).await?;
@@ -225,6 +269,7 @@ impl Net {
                 hub: status.as_ref().and_then(|status| status.hub.clone()),
                 players: caps.players,
                 devices: caps.devices,
+                discs: caps.discs,
                 reads_library: caps.reads_library,
                 changes_library: caps.changes_library,
                 manages_folders: caps.manages_folders,
@@ -239,6 +284,7 @@ impl Net {
             Capabilities {
                 players: self.players,
                 devices: self.devices,
+                discs: self.discs,
                 reads_library: self.reads_library,
                 changes_library: self.changes_library,
                 manages_folders: self.manages_folders,
@@ -255,6 +301,7 @@ impl Net {
                     caps.reads_library = self.reads_library;
                     caps.changes_library = self.changes_library;
                     caps.devices = caps.devices && caps.reads_library;
+                    caps.discs = caps.discs && caps.reads_library;
                 }
                 caps
             },
@@ -271,6 +318,7 @@ impl Net {
             hub: status.hub.clone(),
             players: caps.players,
             devices: caps.devices,
+            discs: caps.discs,
             reads_library: caps.reads_library,
             changes_library: caps.changes_library,
             manages_folders: caps.manages_folders,
@@ -298,6 +346,7 @@ impl Net {
             hub: None,
             players: false,
             devices: false,
+            discs: false,
             reads_library: true,
             changes_library: true,
             manages_folders: true,
@@ -332,6 +381,7 @@ impl Net {
             }),
             players: false,
             devices: false,
+            discs: false,
             reads_library: true,
             changes_library: true,
             manages_folders: true,

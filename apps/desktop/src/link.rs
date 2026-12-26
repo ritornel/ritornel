@@ -71,7 +71,8 @@ impl Why {
         match self {
             Self::NotRunning => (
                 "No server is running.",
-                "Ritornel plays from a server on this computer. Start one, and this window will find it.",
+                "Ritornel plays from a server on this computer. Start one, and this window \
+                    will find it.",
                 true,
             ),
             Self::Starting => (
@@ -152,6 +153,8 @@ pub(crate) enum LinkEvent {
     Away,
     /// Something the server sent.
     Server(Event),
+    /// Revision hint for the drive and rip snapshots.
+    Discs(ritornel_contract::DiscsEvent),
     /// The same session, with what the server now says of itself: its
     /// name, its role, and whether it holds a library.
     Restated(Arc<Net>),
@@ -562,8 +565,13 @@ impl Link {
                 }
                 if link
                     .update(cx, |link, cx| {
-                        let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
-                        cx.emit(LinkEvent::Server(event));
+                        let restated = matches!(
+                            &event, Event::Servers(changed) if changed.server.is_this_server
+                        );
+                        cx.emit(match event {
+                            Event::Discs(hint) => LinkEvent::Discs(hint),
+                            other => LinkEvent::Server(other),
+                        });
                         if restated {
                             link.restate(cx);
                         }

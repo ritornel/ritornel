@@ -61,13 +61,17 @@ pub(super) fn connect_by(detail: &DeviceDetail, clock: &Clock) -> Option<(Status
         (
             Status::Need,
             format!("Connect {name} by {}.", words::day(by, clock)),
-            "Last.fm takes plays for about two weeks. Any made on it since it was last read can be sent until then, and after that they go to your history only.".to_owned(),
+            "Last.fm takes plays for about two weeks. Any made on it since it was last read \
+                can be sent until then, and after that they go to your history only."
+                .to_owned(),
         )
     } else {
         (
             Status::Need,
             format!("{name} was due by {}.", words::day(by, clock)),
-            "Its oldest plays are now too old for Last.fm, and go to your history only. Connect it so that no more are.".to_owned(),
+            "Its oldest plays are now too old for Last.fm, and go to your history only. \
+                Connect it so that no more are."
+                .to_owned(),
         )
     })
 }
@@ -169,7 +173,8 @@ impl DevicesPage {
         if !scrobble_capable && import {
             view = view.child(
                 rows::line(
-                    "This player keeps play counts without times, so its plays go to your history and aren’t scrobbled.",
+                    "This player keeps play counts without times, so its plays go to your \
+                        history and aren’t scrobbled.",
                 )
                 .debug_selector(|| "counter-plays-note".into()),
             );
@@ -346,7 +351,9 @@ fn clock_off(detail: &DeviceDetail) -> Option<(Status, String, String)> {
         return Some((
             Status::Need,
             format!("Its clock is {by} {way}."),
-            "Set it on the player, so that plays have the right time. If it’s out by whole hours, check Play Log Clock in the ··· menu.".to_owned(),
+            "Set it on the player, so that plays have the right time. If it’s out by whole \
+                hours, check Play Log Clock in the ··· menu."
+                .to_owned(),
         ));
     }
     let held = detail.plays.as_ref().is_some_and(|plays| {

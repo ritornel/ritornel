@@ -136,6 +136,14 @@ for kind, deps in ((kind, table.get(kind, {})) for table in tables for kind in k
 # tests build on it.
 only("ritornel-windows")
 
+# Nor does what reads the machine's CD drives, which takes unsafe code too. The
+# ripper alone builds on it, and the server on the ripper.
+only("ritornel-cdrom")
+only("ritornel-rip", "ritornel-cdrom", "ritornel-domain", "ritornel-contract", "ritornel-musicbrainz", "ritornel-source")
+forbid("ritornel-rip", "rusqlite")
+forbid("ritornel-server", "ritornel-cdrom", direct=True)
+forbid("ritornel-engine", "ritornel-rip", "ritornel-cdrom")
+
 # Unshipped conformance and mixed-version test harness: never linked by shipped crates.
 forbid("ritornel-server", "ritornel-conformance-server")
 forbid("ritornel-engine", "ritornel-conformance-server")

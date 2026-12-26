@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 22;
+export const CONTRACT_VERSION = 23;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -44,6 +44,7 @@ export const CAPABILITIES = {
   devices: "devices",
   curationLookup: "curation.lookup",
   lastfm: "lastfm",
+  discs: "discs",
 } as const;
 
 /** A known capability flag from {@link CAPABILITIES}. */
@@ -57,6 +58,7 @@ export const CAPABILITY_INFO = {
   "devices": { since: 18, forwarded: true },
   "curation.lookup": { since: 18, forwarded: true },
   "lastfm": { since: 18, forwarded: true },
+  "discs": { since: 23, forwarded: true },
 } as const;
 
 /** The method of every event notification. */
@@ -227,10 +229,22 @@ export const METHODS = {
   "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
   "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
   "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
+  "discs.list": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.get": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.cover": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.log": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.lookup": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.rip": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.keep": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.discard": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.calibrate": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
+  "discs.setProfile": { kind: "command", needs: ["server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "refused", since: 23 },
+  "discs.verify": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "discs", onSatellite: "forward", since: 23 },
 } as const;
 
 /** Every topic a client can subscribe to. */
-export const TOPICS = ["servers", "players", "jobs", "library", "playback", "progress", "queue", "devices", "lookups"] as const;
+export const TOPICS = ["servers", "players", "jobs", "library", "playback", "progress", "queue", "devices", "lookups", "discs"] as const;
 
 /** The params and the result of each method. */
 export type MethodMap = {
@@ -363,6 +377,18 @@ export type MethodMap = {
   "devices.sync": { params: DeviceSyncParams; result: DeviceStarted };
   "devices.eject": { params: DeviceCommandParams; result: Receipt };
   "devices.forget": { params: DeviceCommandParams; result: Receipt };
+  "discs.list": { params: DiscListParams; result: DiscDrives };
+  "discs.get": { params: DiscGetParams; result: DiscDriveDetail };
+  "discs.cover": { params: DiscCoverParams; result: DiscCover };
+  "discs.log": { params: DiscLogParams; result: DiscLogPage };
+  "discs.lookup": { params: DiscLookupParams; result: DiscJobStarted };
+  "discs.rip": { params: DiscRipParams; result: DiscJobStarted };
+  "discs.keep": { params: DiscKeepParams; result: DiscJobStarted };
+  "discs.discard": { params: DiscDiscardParams; result: Receipt };
+  "discs.eject": { params: DiscEjectParams; result: Receipt };
+  "discs.calibrate": { params: DiscCalibrateParams; result: DiscJobStarted };
+  "discs.setProfile": { params: DiscSetProfileParams; result: DiscProfileSet };
+  "discs.verify": { params: DiscVerifyParams; result: DiscJobStarted };
 };
 
 /** The name of a method. */
@@ -382,6 +408,7 @@ export type EventMap = {
   "queue": Extract<Event, { topic: "queue" }>;
   "devices": Extract<Event, { topic: "devices" }>;
   "lookups": Extract<Event, { topic: "lookups" }>;
+  "discs": Extract<Event, { topic: "discs" }>;
 };
 
 /**
@@ -3763,6 +3790,157 @@ export type Disc = {
 };
 
 /**
+ * Use of drive-reported C2 errors.
+ */
+export type DiscC2Mode = "auto" | "force_on" | "force_off";
+
+/**
+ * A property of the drive to measure.
+ */
+export type DiscCalibrateCheck = "cache" | "accurate_stream" | "c2" | "offset";
+
+/**
+ * Measure the selected drive properties with the disc shown.
+ */
+export type DiscCalibrateParams = { commandId: `command_${string}`, drive: string, mediaRev: number, checks: Array<DiscCalibrateCheck>,
+};
+
+/**
+ * The front cover as a small JPEG.
+ */
+export type DiscCover = { discId: string, mediaRev?: number, edition?: string,
+  /**
+   * JPEG bytes in hexadecimal.
+   */
+  hex: string,
+};
+
+/**
+ * Request a cover using either `drive` with `mediaRev` or `ripId`, never both.
+ */
+export type DiscCoverParams = { drive?: string, mediaRev?: number, ripId?: string, edition?: string,
+};
+
+/**
+ * The disc, its possible editions and the evidence for each track.
+ */
+export type DiscDetail = {
+  /**
+   * Omitted when the requested rip has no disc in a drive.
+   */
+  mediaRev?: number, discId: string, accurateRipId: string, cddbId: string, ctdbTocid?: string, barcode?: string, inLibrary: boolean, releaseId?: `release_${string}`, knownRips: number, accurateripStatus: DiscLookupState, ctdbStatus: DiscLookupState, metadataStatus: DiscLookupState, hasCover: boolean, editions: Array<DiscEdition>, editionsTotal: number, nextEditionsCursor?: string, selectedEdition?: string, manualMetadata?: DiscManualMetadata, submitUrl?: string,
+  /**
+   * Hidden track one audio, when present.
+   */
+  htoa?: DiscTrackDetail, tracks: Array<DiscTrackDetail>,
+  /**
+   * Omitted unless the caller holds `folders:manage`.
+   */
+  destinationDir?: string, logAvailable: boolean, logBlake3?: string, lastVerifyOk?: boolean,
+};
+
+/**
+ * Discard a held workspace. Published files are never removed.
+ */
+export type DiscDiscardParams = { commandId: `command_${string}`, ripId: string,
+};
+
+/**
+ * One drive or saved workspace, with its resolved settings.
+ */
+export type DiscDriveDetail = {
+  /**
+   * Omitted when the requested rip has no attached drive.
+   */
+  summary?: DiscDriveSummary, profile?: DiscDriveProfile, effectiveOptions: DiscEffectiveOptions, disc?: DiscDetail, workspace?: RecoverableRipSummary,
+};
+
+/**
+ * Drive measurements and the overrides that take precedence over them.
+ */
+export type DiscDriveProfile = { driveKey: string, vendor: string, product: string, revision: string,
+  /**
+   * Read offset in stereo samples.
+   */
+  measuredOffset?: number, offsetSource?: string, offsetConfidence?: number, keyDiscsVerified: number, cacheSectors?: number, accurateStream?: boolean, c2Supported?: boolean, c2EmpiricallyVerified?: boolean, overreadLeadIn?: boolean, overreadLeadOut?: boolean, maxSpeed?: number, overrideReadOffset?: number, overrideC2Mode?: DiscC2Mode, overrideDefeatCache?: boolean, overrideOverreadLeadIn?: boolean, overrideOverreadLeadOut?: boolean, overrideSpeedLimit?: number, overrideGapMode?: DiscGapMode, overrideRipMode?: DiscRipMode, updatedAtMs?: number,
+};
+
+/**
+ * Current state of a drive or a recoverable rip.
+ */
+export type DiscDriveState = "empty" | "identifying" | "ready" | "ripping" | "adding" | "saved_unimported" | "added" | "held" | "interrupted" | "calibrating" | "failed" | (string & {});
+
+/**
+ * One drive as last seen by the hub.
+ */
+export type DiscDriveSummary = { drive: string, driveKey: string, name: string, vendor: string, product: string,
+  /**
+   * Firmware revision.
+   */
+  revision: string, state: DiscDriveState, away: boolean, loaded: boolean, calibrated: boolean, problem?: string,
+  /**
+   * Changes when the medium changes, even if another copy has the same disc ID.
+   */
+  mediaRev: number,
+  /**
+   * MusicBrainz DiscID.
+   */
+  discId?: string, title?: string, artist?: string, edition?: string, inLibrary: boolean, releaseId?: `release_${string}`, ripId?: string,
+  /**
+   * Follow with jobs.get or cancel with jobs.cancel.
+   */
+  activeJobId?: `job_${string}`, phase?: DiscPhase, progressPercent?: number,
+  /**
+   * Current multiple of CD playback speed, in hundredths.
+   */
+  speedX100?: number, remainingDurationMs?: number, uncertainTracks: number, hasCover: boolean,
+};
+
+/**
+ * The hub's drive snapshot and one page of recoverable rips.
+ */
+export type DiscDrives = { bootId: `boot_${string}`,
+  /**
+   * Compare with a discs event from the same boot.
+   */
+  revision: number,
+  /**
+   * Whether discovery is still in progress.
+   */
+  looking: boolean, drives: Array<DiscDriveSummary>, recoverableRips: Array<RecoverableRipSummary>, nextCursor?: string,
+};
+
+/**
+ * One candidate for the disc, in track order.
+ */
+export type DiscEdition = {
+  /**
+   * Opaque selection token to pass back as edition.
+   */
+  editionId: string, source: Open<DiscMetadataSource>, title: string, artist: string, date?: string, country?: string, label?: string, catalogNumber?: string, barcode?: string, mediaFormat?: string, discNumber: number, discTotal: number, discSubtitle?: string, packaging?: string, note?: string, hasCover: boolean, approximate: boolean, titles: Array<string>,
+  /**
+   * Empty for a single-artist release. Otherwise one artist per title, in order.
+   */
+  trackArtists: Array<string>,
+};
+
+/**
+ * The options in force for this drive or frozen for this rip.
+ */
+export type DiscEffectiveOptions = {
+  /**
+   * Read offset in stereo samples.
+   */
+  readOffset: number, offsetSource: string, ripMode: DiscRipMode, outputFormat: DiscOutputFormat, flacCompression: DiscFlacCompression, gapMode: DiscGapMode, c2Mode: DiscC2Mode, defeatCache: boolean, overreadLeadIn: boolean, overreadLeadOut: boolean, speedLimit?: number, computeReplaygain: boolean, deemphasize: boolean, writeCue: boolean, writeLog: boolean, strictEdges: boolean, ejectAfterRip: boolean,
+};
+
+/**
+ * Eject only if the drive still holds the medium shown.
+ */
+export type DiscEjectParams = { commandId: `command_${string}`, drive: string, mediaRev: number,
+};
+
+/**
  * One file at one position of a disc.
  */
 export type DiscFile = {
@@ -3775,6 +3953,78 @@ export type DiscFile = {
    * The file, by its path under its root.
    */
   path: string,
+};
+
+/**
+ * Compression effort for lossless FLAC encoding.
+ */
+export type DiscFlacCompression = "fast" | "standard" | "best";
+
+/**
+ * Where the pre-emphasis flag was found.
+ */
+export type DiscFlagSource = "none" | "toc" | "subcode" | "both";
+
+/**
+ * Where pregaps go in the output.
+ */
+export type DiscGapMode = "append" | "prepend" | "leave_out" | "single_file";
+
+/**
+ * Give exactly one of drive and ripId.
+ */
+export type DiscGetParams = { drive?: string, ripId?: string, editionsLimit?: number, editionsCursor?: string,
+};
+
+/**
+ * A job to follow with jobs.get or stop with jobs.cancel.
+ */
+export type DiscJobStarted = { jobId: `job_${string}`,
+  /**
+   * Present for rip and keep, and when verifying a particular rip.
+   */
+  ripId?: string,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The state the caller saw when deciding to keep a rip.
+ */
+export type DiscKeepExpectedState = "held" | "saved_unimported";
+
+/**
+ * Publish a held rip or retry the import of one already saved.
+ * When `expectedState` is `held`, supply at most one of `edition` and
+ * `manualMetadata`. For `saved_unimported`, the hub rejects either field.
+ */
+export type DiscKeepParams = { commandId: `command_${string}`, ripId: string,
+  /**
+   * Refuse if the workspace is no longer in this state.
+   */
+  expectedState: DiscKeepExpectedState, edition?: string, manualMetadata?: DiscManualMetadata,
 };
 
 /**
@@ -3800,6 +4050,45 @@ export type DiscList = {
 };
 
 /**
+ * Page through recoverable rips. Every page includes all current drives.
+ */
+export type DiscListParams = { limit?: number, cursor?: string,
+};
+
+/**
+ * Whether the checksum on the complete log matches its contents.
+ */
+export type DiscLogIntegrity = "valid" | "invalid" | "missing_checksum" | (string & {});
+
+/**
+ * A UTF-8 page and the integrity of the complete log.
+ */
+export type DiscLogPage = { offsetBytes: number, text: string, totalBytes: number,
+  /**
+   * Omitted on the last page.
+   */
+  nextOffsetBytes?: number,
+  /**
+   * Canonical digest of the whole log.
+   */
+  blake3: string, integrity: DiscLogIntegrity,
+};
+
+/**
+ * Read a page starting on a UTF-8 character boundary.
+ */
+export type DiscLogParams = { ripId: string,
+  /**
+   * Start at zero when omitted.
+   */
+  offsetBytes?: number,
+  /**
+   * At most MAX_DISC_LOG_PAGE_BYTES.
+   */
+  limitBytes?: number,
+};
+
+/**
  * One disc a lookup was about, and what its current reply says.
  */
 export type DiscLookup = {
@@ -3819,6 +4108,175 @@ export type DiscLookup = {
    * The albums its current reply names, if it has one.
    */
   albums: Array<CatalogAlbum>,
+};
+
+/**
+ * Which lookup to perform.
+ */
+export type DiscLookupAction = "identify" | "refresh" | "fuzzy" | "resolve_release";
+
+/**
+ * Look up the disc shown, or resolve a provider release.
+ */
+export type DiscLookupParams = { commandId: `command_${string}`, drive: string, mediaRev: number, action: DiscLookupAction,
+  /**
+   * MusicBrainz or Discogs for resolve_release.
+   */
+  source?: DiscLookupSource,
+  /**
+   * Release identifier in that source.
+   */
+  release?: string,
+};
+
+/**
+ * A service that can resolve a release by ID.
+ */
+export type DiscLookupSource = "musicbrainz" | "discogs";
+
+/**
+ * Outcome of asking one service about the disc.
+ */
+export type DiscLookupState = "not_checked" | "matched" | "not_found" | "offline" | "failed" | (string & {});
+
+/**
+ * Album and track details supplied by the listener.
+ */
+export type DiscManualMetadata = { title: string, artist: string, date?: string, discNumber?: number, discTotal?: number, discSubtitle?: string, genre?: string, label?: string, catalogNumber?: string, barcode?: string, tracks: Array<DiscManualTrack>,
+};
+
+/**
+ * Details supplied for a numbered track.
+ */
+export type DiscManualTrack = { number: number, title: string, artist?: string, composer?: string, isrc?: string,
+};
+
+/**
+ * Where an edition came from. New providers can supply editions.
+ */
+export type DiscMetadataSource = "musicbrainz" | "discogs" | "cd_text" | "manual" | (string & {});
+
+/**
+ * Audio file format.
+ */
+export type DiscOutputFormat = "flac" | "wav";
+
+/**
+ * Work in progress on a drive or rip.
+ */
+export type DiscPhase = "reading" | "reading_again" | "settling" | "repairing" | "encoding" | "scanning" | "calibrating" | "verifying" | (string & {});
+
+/**
+ * The saved drive profile, omitted after a reset.
+ */
+export type DiscProfileSet = { profile?: DiscDriveProfile,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * How the drive reads audio.
+ */
+export type DiscRipMode = "secure" | "test_and_copy" | "burst";
+
+/**
+ * Start a rip, or give a held rip ID to retry its uncertain tracks.
+ */
+export type DiscRipParams = { commandId: `command_${string}`, drive: string, mediaRev: number,
+  /**
+   * MusicBrainz DiscID of the disc shown.
+   */
+  discId: string,
+  /**
+   * A retry uses the original plan.
+   */
+  ripId?: string,
+  /**
+   * Select an offered edition. Mutually exclusive with `manualMetadata`.
+   */
+  edition?: string, manualMetadata?: DiscManualMetadata,
+  /**
+   * Physical track numbers for a partial rip. Omit for all audio tracks.
+   */
+  tracks?: Array<number>,
+  /**
+   * Suppress network lookups for this rip.
+   */
+  offline?: boolean, ripMode?: DiscRipMode, outputFormat?: DiscOutputFormat, flacCompression?: DiscFlacCompression, gapMode?: DiscGapMode, computeReplaygain?: boolean, deemphasize?: boolean, writeCue?: boolean, writeLog?: boolean, strictEdges?: boolean, ejectAfterRip?: boolean,
+};
+
+/**
+ * Set overrides for a physical drive. Null clears an override, omission keeps it.
+ */
+export type DiscSetProfileParams = { commandId: `command_${string}`, driveKey: string,
+  /**
+   * Remove the entire profile, including measurements. A reset cannot
+   * be combined with any override patch, even one that clears a value.
+   */
+  reset?: boolean, readOffset?: number | null, c2Mode?: DiscC2Mode | null, defeatCache?: boolean | null, overreadLeadIn?: boolean | null, overreadLeadOut?: boolean | null, speedLimit?: number | null, gapMode?: DiscGapMode | null, ripMode?: DiscRipMode | null,
+};
+
+/**
+ * An interval measured from the start of a track.
+ */
+export type DiscTimeRange = { positionMs: number, durationMs: number,
+};
+
+/**
+ * One track, with read progress and verification evidence.
+ */
+export type DiscTrackDetail = { number: number, isData: boolean, durationMs: number, readDurationMs: number, pregapDurationMs: number, state: DiscTrackState, preEmphasis: boolean, preEmphasisSource: DiscFlagSource, copyPermitted: boolean, fourChannel: boolean, hdcd: boolean, isrc?: string, accurateRipV1?: number, accurateRipV2?: number, accurateRipTotal: number, accurateRipShift?: number, ctdb: number, ctdbTotal: number, testCopyVerified?: boolean, testCopyInconclusive: boolean, rereadSectors: number, votedSectors: number, repairedSamples: number, missingEdgeSamples: number, damagedDurationMs: number,
+  /**
+   * At most MAX_SUSPICIOUS_RANGES_PER_TRACK intervals.
+   */
+  suspiciousRanges: Array<DiscTimeRange>,
+  /**
+   * Count before truncation.
+   */
+  suspiciousRangesTotal: number,
+};
+
+/**
+ * How far extraction and verification of one track have got.
+ */
+export type DiscTrackState = "waiting" | "reading" | "read" | "verified" | "consistent" | "repaired" | "uncertain" | "skipped" | "data" | (string & {});
+
+/**
+ * Verify exactly one saved rip or library release without changing its files.
+ */
+export type DiscVerifyParams = { commandId: `command_${string}`, ripId?: string, releaseId?: `release_${string}`,
+  /**
+   * Suppress network lookups. Defaults to false.
+   */
+  offline?: boolean,
+};
+
+/**
+ * A hint to refresh disc snapshots older than this revision on this boot.
+ */
+export type DiscsEvent = { bootId: `boot_${string}`, revision: number,
 };
 
 /**
@@ -4062,7 +4520,7 @@ export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "h
  *
  * The set is open, as the topics are where a server writes them.
  */
-export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent | { "topic": "lookups" };
+export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent | { "topic": "lookups" } | { "topic": "discs" } & DiscsEvent;
 
 /**
  * What a thing is called at an online service.
@@ -11509,6 +11967,16 @@ export type RecordingHistoryParams = {
 };
 
 /**
+ * A rip that can be resumed or imported without starting over.
+ */
+export type RecoverableRipSummary = { ripId: string, driveKey: string, discId: string, state: DiscDriveState, title?: string, artist?: string, updatedAtMs: number, uncertainTracks: number,
+  /**
+   * Omitted unless the caller holds `folders:manage`.
+   */
+  destinationDir?: string, releaseId?: `release_${string}`, problem?: string,
+};
+
+/**
  * Repeat. See "Queue and session" in docs/internals/playback.md.
  */
 export type Repeat = "off" | "all" | "one";
@@ -11600,6 +12068,16 @@ export type ReviewList = {
    * Each one, by cause and then by path.
    */
   reviews: Array<Review>,
+};
+
+/**
+ * The hub's defaults for new rips, with the source of each value.
+ */
+export type RippingSettings = {
+  /**
+   * Folder for new rips. Its path may be hidden from the caller.
+   */
+  outputDir: OptionalSetting, ripMode: Setting<DiscRipMode>, outputFormat: Setting<DiscOutputFormat>, flacCompression: Setting<DiscFlacCompression>, gapMode: Setting<DiscGapMode>, computeReplaygain: Setting<boolean>, deemphasize: Setting<boolean>, writeCue: Setting<boolean>, writeLog: Setting<boolean>, strictEdges: Setting<boolean>, autoLookup: Setting<boolean>, ejectAfterRip: Setting<boolean>, namingTemplate: Setting<string>,
 };
 
 /**
@@ -12019,11 +12497,15 @@ export type ServerRole = "unassigned" | "hub" | "satellite";
  * The result of `server.settings`: the settings of the server called,
  * a satellite's own on a satellite.
  *
- * Only `awake` is changed by a call. The rest are given as the server
+ * A call can change `awake` and `ripping`. The rest are given as the server
  * starts, by a flag, a `RITORNEL_*` variable or `config.toml`, and hold
  * until it starts again.
  */
 export type ServerSettings = {
+  /**
+   * Ripping defaults, when the server supports them.
+   */
+  ripping?: RippingSettings,
   /**
    * Encoder capabilities, effective profiles and cache usage on this server.
    */
@@ -12334,6 +12816,16 @@ export type SetMediaTargetParams = {
 };
 
 /**
+ * Changes to ripping defaults. Omit a field to keep its value.
+ */
+export type SetRippingSettingsParams = {
+  /**
+   * Send null to return to the default output folder.
+   */
+  outputDir?: string | null, ripMode?: DiscRipMode, outputFormat?: DiscOutputFormat, flacCompression?: DiscFlacCompression, gapMode?: DiscGapMode, computeReplaygain?: boolean, deemphasize?: boolean, writeCue?: boolean, writeLog?: boolean, strictEdges?: boolean, autoLookup?: boolean, ejectAfterRip?: boolean, namingTemplate?: string,
+};
+
+/**
  * The params of `server.setSettings`: the settings to change, each left
  * out to keep it as it is. At least one is given.
  */
@@ -12346,6 +12838,10 @@ export type SetServerSettingsParams = {
    * When to keep the machine awake from now on.
    */
   awake?: Awake,
+  /**
+   * Changes to the hub's ripping defaults.
+   */
+  ripping?: SetRippingSettingsParams,
 };
 
 /**
@@ -13729,7 +14225,7 @@ export type TokenRole = "owner" | "personal" | "satellite" | "guest" | "monitor"
  * The set is open where a server writes it: a client passes over a topic a
  * newer server adds. A server refuses one it does not know in params.
  */
-export type Topic = "servers" | "players" | "jobs" | "library" | "playback" | "progress" | "queue" | "devices" | "lookups";
+export type Topic = "servers" | "players" | "jobs" | "library" | "playback" | "progress" | "queue" | "devices" | "lookups" | "discs";
 
 /**
  * The params of `events.subscribe` and `events.unsubscribe`.
@@ -14422,7 +14918,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"23":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

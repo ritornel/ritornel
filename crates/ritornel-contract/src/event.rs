@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::PlayerId;
+use crate::{BootId, PlayerId};
 use crate::{
     DevicesEvent, Id, Job, Permission, PlaybackEvent, ProgressEvent, QueueEvent, ServerInfo,
 };
@@ -46,6 +46,9 @@ open_enum! { in_params
         /// again. Since contract 22.
         #[cfg_attr(test, schemars(extend("x-ritornel-since" = 22)))]
         Lookups = "lookups",
+        /// A drive or rip changed. Read the list or detail again.
+        #[cfg_attr(test, schemars(extend("x-ritornel-since" = 23)))]
+        Discs = "discs",
     }
 }
 
@@ -60,6 +63,7 @@ impl Topic {
     pub const fn since(&self) -> u32 {
         match self {
             Self::Lookups => 22,
+            Self::Discs => 23,
             Self::Unrecognized(_) => u32::MAX,
             _ => crate::MIN_CONTRACT_VERSION,
         }
@@ -75,7 +79,9 @@ impl Topic {
                 Permission::StatusRead,
             ],
             Self::Jobs => &[Permission::StatusRead],
-            Self::Library | Self::Devices | Self::Lookups => &[Permission::LibraryRead],
+            Self::Library | Self::Devices | Self::Lookups | Self::Discs => {
+                &[Permission::LibraryRead]
+            }
             Self::Playback | Self::Progress | Self::Queue => &[Permission::PlaybackControl],
             Self::Unrecognized(_) => &[],
         }
@@ -108,6 +114,8 @@ pub enum Event {
     Devices(Box<DevicesEvent>),
     /// A hint to read how far online lookups are again.
     Lookups,
+    /// A drive or rip changed.
+    Discs(DiscsEvent),
     /// An event on a topic this side does not know, from a newer server. It
     /// is read and never written.
     #[serde(other, skip_serializing)]
@@ -149,6 +157,7 @@ impl Event {
             Self::Queue(_) => Topic::Queue,
             Self::Devices(_) => Topic::Devices,
             Self::Lookups => Topic::Lookups,
+            Self::Discs(_) => Topic::Discs,
             Self::Unrecognized => Topic::Unrecognized(String::new()),
         }
     }
@@ -223,6 +232,15 @@ pub struct ServersEvent {
     /// On a satellite whose hub is reachable, the capability flags its hub advertises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_capabilities: Option<Vec<String>>,
+}
+
+/// A hint to refresh disc snapshots older than this revision on this boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DiscsEvent {
+    pub boot_id: BootId,
+    pub revision: u64,
 }
 
 /// What an event on the `jobs` topic carries.
@@ -322,6 +340,22 @@ mod tests {
             json!({ "topics": ["servers"] })
         );
         assert!(serde_json::from_value::<TopicsParams>(json!({ "topics": ["weather"] })).is_err());
+    }
+
+    #[test]
+    fn discs_event_identifies_the_snapshot() {
+        let boot_id = BootId::from_bytes([0x11; 16]);
+        let event = Event::Discs(DiscsEvent {
+            boot_id,
+            revision: 7,
+        });
+        let wire = json!({ "topic": "discs", "bootId": boot_id, "revision": 7 });
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);
+        assert_eq!(event.topic(), Topic::Discs);
+        assert_eq!(Topic::Discs.since(), 23);
+        assert_eq!(Topic::Discs.any_permission(), &[Permission::LibraryRead]);
+        assert!(!Topic::Discs.is_per_player());
     }
 
     #[test]

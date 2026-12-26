@@ -48,6 +48,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         log_level: args.log_level.clone(),
         listen: args.listen.clone(),
         backup_dir: args.backup_dir.clone(),
+        rips_dir: args.rips_dir.clone(),
         name: args.name.clone(),
         cache_budget: args.cache_budget.clone(),
         volume_curve: args.volume_curve.clone(),
@@ -124,6 +125,8 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         musicbrainz: settings.musicbrainz.clone(),
         log_level: Some(settings.log_level),
         origins: settings.origins,
+        #[cfg(feature = "discs")]
+        ripping: settings.ripping.clone(),
         #[cfg(feature = "portable-sync")]
         devices: crate::DevicesRun {
             // `--no-volumes` leaves the machine's own players and cards out.
@@ -134,6 +137,8 @@ pub(crate) fn configured(settings: &Settings) -> Run {
                 .then(|| Arc::new(crate::SystemMtp) as Arc<dyn crate::MtpHost>),
             ..crate::DevicesRun::default()
         },
+        #[cfg(feature = "discs")]
+        discs: Default::default(),
         scan: Default::default(),
         playback: Default::default(),
         lastfm: Default::default(),
@@ -142,6 +147,10 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
     };
+    #[cfg(feature = "discs")]
+    {
+        run.discs.folder = settings.rips_dir.clone();
+    }
     run.playback.volume_curve = settings.volume_curve;
     run.playback.media_session = !settings.no_media_session;
     run
@@ -290,6 +299,21 @@ fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
     run.lastfm.fail_after_batch =
         number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH").and_then(|n| u64::try_from(n).ok());
     run.computer_name = text("RITORNEL_TEST_COMPUTER_NAME");
+    #[cfg(feature = "discs")]
+    if let (Some(audio), Some(toc)) = (text("RITORNEL_TEST_DISC"), text("RITORNEL_TEST_DISC_TOC")) {
+        let words = |text: String| {
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        run.discs.image = Some(crate::Image {
+            audio: audio.into(),
+            toc: words(toc).iter().filter_map(|n| n.parse().ok()).collect(),
+            damage: text("RITORNEL_TEST_DISC_DAMAGE")
+                .map(words)
+                .unwrap_or_default(),
+        });
+    }
 }
 
 /// The Last.fm API key and secret, read from the environment as
