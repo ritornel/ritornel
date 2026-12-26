@@ -29,16 +29,27 @@ mod artists;
 mod changes;
 mod choices;
 mod looks;
+mod shapes;
 mod status;
+mod suggestions;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const BARCODE: &str = "700000000012";
 const JSON: [(&str, &str); 1] = [("Content-Type", "application/json")];
 
+/// How many pixels wide and high a picture is, unless a test says so. No cover of this
+/// size is small.
+const SIDE: u32 = 500;
+
 /// A PNG of this colour.
 fn png(colour: [u8; 3]) -> Vec<u8> {
+    png_of(colour, (SIDE, SIDE))
+}
+
+/// The same of this size.
+fn png_of(colour: [u8; 3], (width, height): (u32, u32)) -> Vec<u8> {
     let mut written = std::io::Cursor::new(Vec::new());
-    image::RgbImage::from_pixel(80, 80, image::Rgb(colour))
+    image::RgbImage::from_pixel(width, height, image::Rgb(colour))
         .write_to(&mut written, image::ImageFormat::Png)
         .unwrap();
     written.into_inner()
@@ -53,6 +64,10 @@ struct Fakes {
     fanarttv: Fake,
     theaudiodb: Fake,
     wikimedia: Fake,
+    /// What the settings change of how albums are identified.
+    identification: &'static str,
+    /// Whether they have covers looked for by suggested matches.
+    suggested_covers: bool,
 }
 
 /// The album number `n` of its own at MusicBrainz.
@@ -82,6 +97,8 @@ impl Fakes {
                 };
                 vec![key.to_owned()]
             }),
+            identification: "",
+            suggested_covers: false,
         };
         let nobody = r#"{"artists": null}"#;
         fakes
@@ -99,13 +116,21 @@ impl Fakes {
     /// Has the archive list these fronts under a path, each with a large copy of its
     /// own colour, or say that it has none.
     fn has_fronts(&self, path: &str, fronts: &[(&str, [u8; 3])]) {
+        let fronts = fronts
+            .iter()
+            .map(|(name, colour)| (*name, *colour, (SIDE, SIDE)));
+        self.has_fronts_of(path, &fronts.collect::<Vec<_>>());
+    }
+
+    /// The same, where each copy is of this size.
+    fn has_fronts_of(&self, path: &str, fronts: &[(&str, [u8; 3], (u32, u32))]) {
         if fronts.is_empty() {
             let page = "<p>No cover art found for release</p>";
             return self.archive.reply(path.to_owned(), 404, &[], page);
         }
-        let images = fronts.iter().map(|(name, colour)| {
+        let images = fronts.iter().map(|(name, colour, size)| {
             let copy = format!("{name}-1200.jpg");
-            self.archive.reply(copy, 200, &[], png(*colour));
+            self.archive.reply(copy, 200, &[], png_of(*colour, *size));
             json!({"id": name, "front": true, "types": ["Front"], "thumbnails": {},
                 "image": format!("{}{name}.png", self.archive.base_url())})
         });
@@ -171,6 +196,7 @@ impl Fakes {
         ArtworkRun {
             changes: PolicyChanges {
                 policy: policy.parse().unwrap(),
+                suggested_covers: self.suggested_covers,
                 ..PolicyChanges::default()
             },
             coverartarchive_url: Some(self.archive.base_url()),
@@ -205,7 +231,7 @@ impl Fakes {
 
     fn services(&self, lookups: Lookups, policy_of: &str) -> CoreServices {
         let asked = MusicBrainz::on_loopback(&self.musicbrainz.base_url()).unwrap();
-        let (catalogue, online) = services_over(asked, policy(""));
+        let (catalogue, online) = services_over(asked, policy(self.identification));
         let token = |_: &str| Some("SENTINEL".to_owned());
         let discogs = DiscogsRun {
             token: ritornel_discogs::Token::find(token, Path::new("")).ok(),
@@ -223,6 +249,7 @@ impl Fakes {
             artwork: ArtworkServices::new(lookups, &run, &Self::keys(), Some(pictures), links)
                 .unwrap(),
             artwork_policies: Some(run.policies().unwrap()),
+            suggested_covers: run.changes.suggested_covers,
             lookups: LookupRun::new(
                 lookups,
                 &MusicBrainzServer::default(),
@@ -230,7 +257,7 @@ impl Fakes {
                 &Self::keys(),
                 &Origins::default(),
             ),
-            policy: Some(policy("")),
+            policy: Some(policy(self.identification)),
             ..CoreServices::default()
         }
     }
@@ -310,7 +337,8 @@ impl Rig {
         self.core
             .with_stores(|stores| stores.server().requeue_jobs_of_other_runs(boot).unwrap());
         let worker = Worker::start(Arc::clone(&self.core), boot, ScanSettings::default());
-        let identifying = crate::identifying::run(Arc::clone(&self.core), policy(""));
+        let identifying =
+            crate::identifying::run(Arc::clone(&self.core), policy(self.fakes.identification));
         let tasks = vec![
             tokio::spawn(identifying),
             tokio::spawn(crate::crediting::run(Arc::clone(&self.core))),
@@ -390,7 +418,8 @@ impl Rig {
         let art = self.page(n).tile.image_id?;
         let jpeg = self.core.cover(art.into(), 64).await.ok()?;
         let picture = image::load_from_memory(&jpeg).unwrap().to_rgb8();
-        Some(picture.get_pixel(32, 32).0)
+        let (width, height) = picture.dimensions();
+        Some(picture.get_pixel(width / 2, height / 2).0)
     }
 
     fn status(&self) -> Value {

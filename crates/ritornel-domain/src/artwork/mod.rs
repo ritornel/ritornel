@@ -3,6 +3,7 @@
 //! [`ArtworkPolicy`]. See "Which cover comes first" in docs/internals/plugins.md.
 
 mod policy;
+mod search;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +12,7 @@ use std::cmp::Reverse;
 use serde::{Deserialize, Serialize};
 
 pub use self::policy::{ArtworkPolicy, Rule};
+use self::search::{Search, may_show};
 
 /// What a picture is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -114,6 +116,12 @@ impl KeyKind {
         self != Self::Names
     }
 
+    /// Whether it is one that the Cover Art Archive is asked by, and nobody else. Such a
+    /// key is no more than an ID of the match, so an album has it by a suggestion too.
+    pub fn is_of_archive(self) -> bool {
+        matches!(self, Self::Release | Self::ReleaseGroup)
+    }
+
     /// Whether what is found by it may be another edition's cover. That is only
     /// told, and changes nothing in the order.
     pub fn is_edition_unsure(self) -> bool {
@@ -140,10 +148,21 @@ pub struct Asked {
     pub key: Key,
     /// What its source said.
     pub answer: Answer,
+}
+
+impl Asked {
     /// How many pixels its first picture has that was not dropped, where that is
     /// known. It only counts between rules that are
     /// [tried together](ArtworkPolicy::next_step).
-    pub pixels: Option<u64>,
+    fn pixels(&self) -> Option<u64> {
+        let Answer::There(offers) = &self.answer else {
+            return None;
+        };
+        let mut offers = offers.iter();
+        let first = offers.find(|of| of.picture != Picture::Dropped)?;
+        let (width, height) = first.size?;
+        Some(u64::from(width) * u64::from(height))
+    }
 }
 
 /// What a source said when it was asked by a key.
@@ -154,7 +173,7 @@ pub enum Answer {
     /// It has these pictures, in its own order. A source that was asked and gave
     /// none is [`NotThere`](Self::NotThere), never an empty list here, which would
     /// not be asked again.
-    There(Vec<Picture>),
+    There(Vec<Offered>),
     /// It has none, as it said at this time.
     NotThere {
         /// When, in Unix milliseconds.
@@ -163,6 +182,16 @@ pub enum Answer {
     /// It could not say, and is not to be asked again yet. Once it may be, the
     /// key is [`Unasked`](Self::Unasked).
     NotNow,
+}
+
+/// A picture that a source told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offered {
+    /// How far its download is.
+    pub picture: Picture,
+    /// How many pixels wide and high it is, where that is known: as the source says, or as
+    /// it was when it was downloaded, also once its bytes are gone again.
+    pub size: Option<(u32, u32)>,
 }
 
 /// How far the download of an offered picture is.
@@ -208,9 +237,10 @@ struct Ranked<'k> {
     asked: &'k Asked,
 }
 
-/// The picture that is shown is the first in the order of those that are stored.
-/// The methods here take the keys of an album or an artist in any order, and pass
-/// over one that no rule that is on asks for.
+/// The picture that is shown is the first in the order of those that are stored, but for
+/// what [`next_step`](Self::next_step) says of the covers of albums. The methods here take
+/// the keys of an album or an artist in any order, and pass over one that no rule that is
+/// on asks for.
 impl ArtworkPolicy {
     /// Every offered picture in order: those of releases that are all cassettes
     /// last, then by the rule that found each, then as its source has them. Between
@@ -229,76 +259,82 @@ impl ArtworkPolicy {
         offers.collect()
     }
 
-    /// The picture to show, of those that are stored by now.
+    /// Whether a picture of this size may show without anybody picking it. The cover of an
+    /// album may not where it is far from square, as the scan of an unfolded sleeve is.
+    pub fn may_show(&self, size: Option<(u32, u32)>) -> bool {
+        may_show(self.role(), size)
+    }
+
+    /// The picture to show, of those that are stored by now: what
+    /// [`next_step`](Self::next_step) would come to without the others.
     pub fn automatic(&self, keys: &[Asked]) -> Option<At> {
-        let mut all = self.in_order(keys).into_iter();
-        all.find(|at| match keys.get(at.key).map(|asked| &asked.answer) {
-            Some(Answer::There(offers)) => offers.get(at.offer) == Some(&Picture::Stored),
-            _ => false,
-        })
+        self.search(keys, true, |_, _| false).unwrap_or_default()
     }
 
     /// The next step down the list of the keys, in the order of
-    /// [`in_order`](Self::in_order). It ends at the first picture that is stored,
-    /// and goes past a key only once that has nothing to give. So a service that
-    /// fails is waited for, and no later one is asked in its place. Of rules that are
-    /// tried together each has its first picture stored before it ends, as only then
-    /// it is known which is the larger.
+    /// [`in_order`](Self::in_order). It ends at the first picture that is stored and
+    /// [may show](Self::may_show), and goes past a key only once that has nothing to give.
+    /// So a service that fails is waited for, and no later one is asked in its place. Of
+    /// rules that are tried together each has its first picture stored before it ends, as
+    /// only then it is known which is the larger.
+    ///
+    /// The cover of an album has three exceptions, all in `search.rs`:
+    ///
+    /// - A small one does not end the search. That goes on until there is a large one, and
+    ///   comes to the largest that was found if there is none.
+    /// - A front of the Cover Art Archive that is not quite square gives way to a square
+    ///   one among the next few that the archive has by the same key.
+    /// - One whose size is known is judged by that before it is downloaded, which it is only
+    ///   if it is the one to show. So what the cache lost of the others stays lost.
     ///
     /// The key of a linked release is never to be [`Unasked`](Answer::Unasked):
     /// nobody can be asked by it. Its answer starts as what `ritornel-engine`'s
     /// `ArtworkKey::first_answer` says.
     pub fn next_step(&self, keys: &[Asked], now_ms: i64) -> NextStep {
-        let mut found = None;
-        for Ranked { rank, key, asked } in self.ordered(keys) {
-            if found.is_some_and(|(of, _)| of != rank) {
-                break;
-            }
-            match &asked.answer {
-                Answer::Unasked => return NextStep::Ask(key),
-                // Nobody was asked for the pictures of a linked release.
-                Answer::NotThere { at_ms }
-                    if asked.key.kind != KeyKind::LinkedRelease
-                        && self.is_outdated(*at_ms, now_ms) =>
-                {
-                    return NextStep::Ask(key);
-                }
-                Answer::NotThere { .. } => {}
-                Answer::NotNow => return NextStep::Wait,
-                Answer::There(offers) => match first_usable(key, offers) {
-                    Some(NextStep::Done(Some(at))) => {
-                        found.get_or_insert((rank, at));
-                    }
-                    Some(step) => return step,
-                    None => {}
-                },
-            }
-        }
-        NextStep::Done(found.map(|(_, at)| at))
+        let is_due = |none_at: Option<i64>| none_at.is_none_or(|at| self.is_outdated(at, now_ms));
+        let found = self.search(keys, false, |_, none_at| is_due(none_at));
+        found.map_or_else(|step| step, NextStep::Done)
     }
 
     /// When a source that had nothing is asked again first, of those that
     /// [`next_step`](Self::next_step) goes past on its way to the picture.
     pub fn asks_again_at(&self, keys: &[Asked]) -> Option<i64> {
-        let (mut found, mut again) = (None, Vec::new());
+        let mut again = Vec::new();
+        // What it comes to is not asked here.
+        let _ = self.search(keys, false, |_, none_at| {
+            again.extend(none_at.map(|at| self.outdated_at(at)));
+            none_at.is_none()
+        });
+        again.into_iter().min()
+    }
+
+    /// Goes down the list to the picture to show, or to the first step that `takes` ends it
+    /// with. It is given each step that would tell more, with when the source said that it
+    /// has nothing if it did, and the search goes on without those that it does not take.
+    /// `only_stored` says to come to nothing else.
+    fn search(
+        &self,
+        keys: &[Asked],
+        only_stored: bool,
+        takes: impl FnMut(NextStep, Option<i64>) -> bool,
+    ) -> Result<Option<At>, NextStep> {
+        let mut search = Search::new(self.role(), only_stored, takes);
+        let mut last = None;
         for Ranked { rank, key, asked } in self.ordered(keys) {
-            if found.is_some_and(|of| of != rank) {
+            if search.is_over() && last != Some(rank) {
                 break;
             }
+            last = Some(rank);
             match &asked.answer {
-                Answer::NotThere { at_ms } => {
-                    let is_asked = asked.key.kind != KeyKind::LinkedRelease;
-                    again.extend(is_asked.then(|| self.outdated_at(*at_ms)));
-                }
-                Answer::There(offers) => match first_usable(key, offers) {
-                    None => {}
-                    Some(NextStep::Done(_)) => found = Some(rank),
-                    Some(_) => break,
-                },
-                Answer::Unasked | Answer::NotNow => break,
+                Answer::Unasked => search.step(NextStep::Ask(key), None)?,
+                // Nobody was asked for the pictures of a linked release.
+                Answer::NotThere { .. } if asked.key.kind == KeyKind::LinkedRelease => {}
+                Answer::NotThere { at_ms } => search.step(NextStep::Ask(key), Some(*at_ms))?,
+                Answer::NotNow => search.step(NextStep::Wait, None)?,
+                Answer::There(offers) => search.go_through((key, &asked.key), offers)?,
             }
         }
-        again.into_iter().min()
+        search.end()
     }
 
     /// The keys that a rule asks for, each with its place in the list: by rule, but
@@ -317,21 +353,7 @@ impl ArtworkPolicy {
         });
         let mut ranked: Vec<_> = ranked.collect();
         // Stable, so that rules without a larger picture stay in their order.
-        ranked.sort_by_key(|of| (of.rank, Reverse(of.asked.pixels)));
+        ranked.sort_by_key(|of| (of.rank, Reverse(of.asked.pixels())));
         ranked
     }
-}
-
-/// What to do about the first picture of a key that was not dropped, if any.
-fn first_usable(key: usize, offers: &[Picture]) -> Option<NextStep> {
-    let mut offers = offers.iter().enumerate();
-    offers.find_map(|(offer, picture)| {
-        let at = At { key, offer };
-        match picture {
-            Picture::Pending => Some(NextStep::Download(at)),
-            Picture::Stored => Some(NextStep::Done(Some(at))),
-            Picture::Dropped => None,
-            Picture::NotNow => Some(NextStep::Wait),
-        }
-    })
 }

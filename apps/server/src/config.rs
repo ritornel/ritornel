@@ -1688,6 +1688,10 @@ mod tests {
             "artwork.policy in config.toml: there is no source `shop`"
         );
         assert!(refused("[artwork]\nbudget = 1").contains("unknown field `budget`"));
+        for wrong in ["1", "\"true\"", "[true]"] {
+            let error = refused(&format!("[artwork]\nsuggested_covers = {wrong}"));
+            assert!(error.contains("expected a boolean"), "{error}");
+        }
         // Each kind of picture has one of its own.
         assert_eq!(
             refused("[artwork.portrait_policy]\nitunes.names.on = false"),
@@ -1701,6 +1705,20 @@ mod tests {
             refused("[artwork.person_policy]\nfanarttv.artist.on = false"),
             "artwork.person_policy in config.toml: there is no source `fanarttv`"
         );
+    }
+
+    #[test]
+    fn covers_by_suggested_matches_are_off_unless_the_file_says_so() {
+        for (file, is_on) in [
+            ("", false),
+            ("[artwork]", false),
+            ("[artwork]\nsuggested_covers = false", false),
+            ("[artwork]\nsuggested_covers = true", true),
+        ] {
+            let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
+            let changes = resolved.unwrap().artwork.changes;
+            assert_eq!(changes.suggested_covers, is_on, "{file}");
+        }
     }
 
     /// The order the steps are tried in is a setting as any other.

@@ -391,12 +391,14 @@ impl Covers {
     /// shows no longer and can be downloaded again, and nothing takes the place of one
     /// that a listener picked. The library is written once for all of them. A pick whose
     /// picture is there and that the library names none for has it again, in another
-    /// write. Nothing is written where all is as it should be.
+    /// write. Before that, a cover goes that only a suggested match found, where this run
+    /// does not look for covers by those. Nothing is written where all is as it should be.
     pub fn reconcile_displayed_artwork(
         &self,
         library: &Catalog,
         servers: &ServerStore,
     ) -> Result<(), CoverError> {
+        library.settle_suggested_covers()?;
         let _changing = self.pictures.changing()?;
         let indexed: HashMap<ContentHash, u64> = servers.read(|connection| {
             let mut all =

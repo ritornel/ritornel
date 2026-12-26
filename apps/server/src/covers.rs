@@ -22,6 +22,9 @@ pub struct PolicyChanges {
     pub header_policy: toml::Table,
     /// And for the portraits of people that albums credit.
     pub person_policy: toml::Table,
+    /// Whether the Cover Art Archive is asked for the cover of an album that has only a
+    /// suggested match, by that. It may be the wrong album, so it is off by itself.
+    pub suggested_covers: bool,
 }
 
 /// How this run looks for pictures.

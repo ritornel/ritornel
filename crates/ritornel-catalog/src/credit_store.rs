@@ -12,13 +12,15 @@ use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-use crate::artwork_store::{PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits};
+use crate::artwork_store::{
+    CoverMatch, PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits,
+};
 use crate::library_store::Write;
 use crate::list::pages::{group_and_release, tracks_of};
 use crate::match_decisions::{by_hand, by_hand_about};
 use crate::match_row::{RowReader, found};
 use crate::resolver_task::rows;
-use crate::{Catalog, Error, Id, WriteRequest};
+use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest};
 
 /// What the writes here are recorded as.
 const METHOD: &str = "library.credit";
@@ -217,12 +219,22 @@ impl From<Summary> for MatchIds {
 /// neither is what a listener refused. A release that is no more, or became
 /// another, is not among them.
 pub(crate) fn matches(connection: &Connection) -> Result<BTreeMap<i64, MatchIds>, Error> {
+    let matches = cover_matches(connection, SuggestedCovers(false))?.into_iter();
+    Ok(matches.map(|(release, of)| (release, of.ids)).collect())
+}
+
+/// The same with what is only suggested, where covers are looked for by that.
+pub(crate) fn cover_matches(
+    connection: &Connection,
+    SuggestedCovers(by_suggestion): SuggestedCovers,
+) -> Result<BTreeMap<i64, CoverMatch>, Error> {
     let by_hand = by_hand(connection)?;
-    let mut matches: BTreeMap<i64, MatchIds> = BTreeMap::new();
-    for (release, ids) in rows(
+    let mut matches: BTreeMap<i64, CoverMatch> = BTreeMap::new();
+    for (release, is_suggested, ids) in rows(
         connection,
-        "SELECT release_id, edition_scheme, edition_value, album_scheme, album_value
-         FROM release_identification WHERE outcome = 'attached'",
+        "SELECT release_id, outcome = 'suggested' AS is_suggested,
+                edition_scheme, edition_value, album_scheme, album_value
+         FROM release_identification WHERE outcome IN ('attached', 'suggested')",
         |row| {
             let id = |scheme, value| -> rusqlite::Result<Option<Identifier>> {
                 let (scheme, value): (Option<_>, Option<_>) = (row.get(scheme)?, row.get(value)?);
@@ -234,18 +246,25 @@ pub(crate) fn matches(connection: &Connection) -> Result<BTreeMap<i64, MatchIds>
                 edition: id("edition_scheme", "edition_value")?,
                 album: id("album_scheme", "album_value")?,
             };
-            Ok((row.get("release_id")?, ids))
+            Ok((row.get("release_id")?, row.get("is_suggested")?, ids))
         },
     )? {
+        if is_suggested && !by_suggestion {
+            continue;
+        }
         let refused = by_hand.get(&release).map(|on| on.refused());
         let is_refused = |id: &Identifier| refused.as_ref().is_some_and(|of| of.contains(id));
         if !ids.edition.iter().chain(&ids.album).any(is_refused) {
-            matches.insert(release, ids);
+            matches.insert(release, CoverMatch { ids, is_suggested });
         }
     }
     for (release, on) in by_hand {
         if let Some(choice) = on.chosen {
-            matches.insert(release, choice.record.summary().into());
+            let chosen = CoverMatch {
+                ids: choice.record.summary().into(),
+                is_suggested: false,
+            };
+            matches.insert(release, chosen);
         }
     }
     let there: BTreeSet<i64> = rows(
@@ -255,7 +274,7 @@ pub(crate) fn matches(connection: &Connection) -> Result<BTreeMap<i64, MatchIds>
     )?
     .into_iter()
     .collect();
-    matches.retain(|release, ids| there.contains(release) && ids.to().is_some());
+    matches.retain(|release, of| there.contains(release) && of.ids.to().is_some());
     Ok(matches)
 }
 

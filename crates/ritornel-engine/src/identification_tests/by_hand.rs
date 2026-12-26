@@ -62,7 +62,7 @@ pub(super) fn seen(library: &LibraryStore, release: Id) -> String {
         .unwrap_or_default()
 }
 
-fn accept(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
+pub(super) fn accept(library: &LibraryStore, number: u8, of: Id, value: &str) -> Done {
     accept_as(library, number, (of, seen(library, of)), value)
 }
 

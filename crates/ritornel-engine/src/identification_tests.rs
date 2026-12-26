@@ -28,6 +28,7 @@ mod copies;
 mod credits;
 mod list_size;
 mod refused_covers;
+mod suggested_covers;
 
 const FOLDER: &str = "Moss Arcade/Tin Weather";
 
