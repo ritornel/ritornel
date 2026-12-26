@@ -203,7 +203,7 @@ async fn undone_match_does_not_keep_a_cover() {
         };
         rig.library.store_artwork_answer(answer.clone()).unwrap();
         let of = OfferId {
-            of: ArtworkOf::cover(release),
+            of: ArtworkOf::Cover(release),
             by: key,
             reference: "a".to_owned(),
         };

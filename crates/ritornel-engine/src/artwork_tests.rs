@@ -8,7 +8,9 @@ use ritornel_domain::artwork::KeyKind;
 use ritornel_domain::identify::Identifier;
 use ritornel_playback::Catalog as _;
 
-use crate::artwork::{ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId, SubjectState};
+use crate::artwork::{
+    ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId, PersonId, SubjectState,
+};
 use crate::covers::{CoverError, Covers, FetchedPicture};
 use crate::scan_tests::Rig;
 use crate::testing::{CountingEntropy, FixedClock};
@@ -60,7 +62,7 @@ pub(crate) fn by(kind: KeyKind) -> AskedBy {
 /// The release, as its covers are looked for by it now.
 pub(crate) fn subject(library: &LibraryStore, release: Id) -> SubjectState {
     library
-        .artwork_record(ArtworkOf::cover(release))
+        .artwork_record(ArtworkOf::Cover(release))
         .unwrap()
         .unwrap()
         .of
@@ -89,7 +91,7 @@ fn answer_by(library: &LibraryStore, release: Id, by: AskedBy, references: &[&st
 
 pub(crate) fn offer(release: Id, kind: KeyKind, reference: &str) -> OfferId {
     OfferId {
-        of: ArtworkOf::cover(release),
+        of: ArtworkOf::Cover(release),
         by: by(kind),
         reference: reference.to_owned(),
     }
@@ -113,7 +115,7 @@ pub(crate) fn store(rig: &Rig, covers: &Covers, of: &OfferId, picture: Vec<u8>) 
         .store_fetched_picture(
             &rig.library,
             &rig.server,
-            &subject(&rig.library, of.of.id),
+            &subject(&rig.library, of.of.library_id().unwrap()),
             of.clone(),
             &picture,
         )
@@ -333,7 +335,7 @@ fn credit_without_a_link_is_stored_and_shown() {
     assert!(rig.library.store_artwork_answer(answer).unwrap());
     let record = rig
         .library
-        .artwork_record(ArtworkOf::cover(release))
+        .artwork_record(ArtworkOf::Cover(release))
         .unwrap()
         .unwrap();
     assert_eq!(record.answers[0].offers[0].0.credit, credit);
@@ -710,4 +712,73 @@ fn pixel_hash_is_of_what_is_seen() {
         })?)
     });
     assert_eq!(counted.unwrap(), (3, 2));
+}
+
+/// Nobody in the library is that person, and what shows for them is kept as any picture
+/// that shows is.
+#[test]
+fn portrait_of_somebody_credited_is_kept_while_it_shows() {
+    let (rig, _) = albums(&["Low Tide"]);
+    let covers = covers(&rig).with_picture_budget(0);
+    let id = Id::from_bytes([7; 16]);
+    let people = [PersonId::MusicBrainz(id), PersonId::Discogs(72)];
+    let portraits = || {
+        let people = people.into_iter().collect();
+        let shown = rig
+            .library
+            .credits_snapshot(|at| at.portraits(&people, |_| true));
+        shown.unwrap().into_keys().collect::<Vec<_>>()
+    };
+    for (person, colour) in people.into_iter().zip([[200, 30, 30], [30, 200, 30]]) {
+        let of = ArtworkOf::Person(person);
+        let state = rig.library.artwork_record(of).unwrap().unwrap().of;
+        let by = by(KeyKind::LinkedArtist);
+        let offers = ["shown", "spare"].map(|reference| ArtworkOffer {
+            reference: reference.to_owned(),
+            address: format!("https://pictures.invalid/{reference}"),
+            size: None,
+            credit: None,
+        });
+        let answer = ArtworkAnswer {
+            of: state.clone(),
+            by: by.clone(),
+            cassette_only: false,
+            offers: offers.to_vec(),
+        };
+        assert!(rig.library.store_artwork_answer(answer).unwrap());
+        for (side, reference) in [(80, "shown"), (81, "spare")] {
+            let offer = OfferId {
+                of,
+                by: by.clone(),
+                reference: reference.to_owned(),
+            };
+            let picture = FetchedPicture::decode(png(side, colour)).unwrap();
+            let stored = covers.store_fetched_picture(
+                &rig.library,
+                &rig.server,
+                &state,
+                offer.clone(),
+                &picture,
+            );
+            assert!(stored.unwrap().is_some());
+            if reference == "shown" {
+                let shown = covers.show_fetched_picture(&rig.library, &rig.server, offer);
+                assert!(shown.unwrap());
+            }
+        }
+    }
+    assert_eq!(portraits(), people);
+    // There is room for what shows, and for what came last.
+    assert_eq!(files_in(&rig, "pictures"), 3);
+    std::fs::remove_dir_all(cache(&rig).join("pictures")).unwrap();
+    let covers = Covers::new(&cache(&rig)).unwrap();
+    covers
+        .reconcile_displayed_artwork(&rig.library, &rig.server)
+        .unwrap();
+    assert_eq!(portraits(), []);
+    let images = rig.library.read(|db| {
+        let count = "SELECT count(*) AS images FROM image";
+        Ok(db.query_row(count, [], |row| row.get::<_, i64>("images"))?)
+    });
+    assert_eq!(images.unwrap(), 0);
 }

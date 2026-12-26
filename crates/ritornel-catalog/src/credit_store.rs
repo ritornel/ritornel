@@ -12,6 +12,7 @@ use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::artwork_store::{PersonId, PersonPortraits, StoredLinks, hide_person, person_portraits};
 use crate::library_store::Write;
 use crate::list::pages::{group_and_release, tracks_of};
 use crate::match_decisions::{by_hand, by_hand_about};
@@ -286,6 +287,71 @@ fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
     })
 }
 
+/// One state of the library, as the credits of an album are read from it.
+#[derive(Debug)]
+pub struct CreditsSnapshot<'a> {
+    connection: &'a Connection,
+}
+
+impl CreditsSnapshot<'_> {
+    /// What the credits of an album are made from, or `None` when the library has
+    /// no such album. `sources` are the keys of those that count, and `links`
+    /// reads what a release links to.
+    pub fn evidence(
+        &self,
+        album: AlbumRef,
+        sources: &[&str],
+        links: impl Fn(&Document) -> Vec<Identifier>,
+    ) -> Result<Option<CreditEvidence>, Error> {
+        let connection = self.connection;
+        let Some((_, release)) = group_and_release(connection, album)? else {
+            return Ok(None);
+        };
+        let on = by_hand_about(connection, release)?;
+        let found = found(connection, release, &on)?;
+        let row = RowReader::new(connection)?.read(release, found, on)?;
+        let row = row.listed(connection, false)?;
+        let is_match = matches!(
+            row.outcome,
+            IdentificationOutcome::Attached | IdentificationOutcome::Chosen
+        );
+        let matched = row.matched.as_ref().filter(|_| is_match);
+        let matched = match matched.and_then(|of| of.id()) {
+            None => None,
+            Some(id) => {
+                let to = Identifier {
+                    scheme: id.scheme.clone(),
+                    value: id.value.clone(),
+                };
+                let title = row.release.as_ref().and_then(|shown| shown.title.clone());
+                let of = (row.release_id.into(), title);
+                Some(match_evidence(connection, to, of, sources, links)?)
+            }
+        };
+        let (library_revision, _) = list_catalog_revisions(connection)?;
+        Ok(Some(CreditEvidence {
+            release: row.release_id.into(),
+            tracks: tracks_of(connection, release)?
+                .into_iter()
+                .map(|(_, id, title)| (id, title))
+                .collect(),
+            identification: row,
+            matched,
+            library_revision,
+        }))
+    }
+
+    /// The portraits that show for these people. `may_have` says by what MusicBrainz
+    /// said that somebody is whether they may have one.
+    pub fn portraits(
+        &self,
+        people: &BTreeSet<PersonId>,
+        may_have: impl Fn(&StoredLinks) -> bool,
+    ) -> Result<PersonPortraits, Error> {
+        person_portraits(self.connection, people, may_have)
+    }
+}
+
 impl Catalog {
     /// The albums that credits are wanted of, and what there is of them.
     pub fn credited(&self) -> Result<Credited, Error> {
@@ -343,52 +409,23 @@ impl Catalog {
         })
     }
 
-    /// What the credits of an album are made from, or `None` when the library has
-    /// no such album. `sources` are the keys of those that count, and `links`
-    /// reads what a release links to.
+    /// Runs `work` on one state of the library, so that an album's credits and the
+    /// portraits in them belong to one revision.
+    pub fn credits_snapshot<T>(
+        &self,
+        work: impl FnOnce(&CreditsSnapshot<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.read_snapshot(|connection| work(&CreditsSnapshot { connection }))
+    }
+
+    /// [`CreditsSnapshot::evidence`], of the library as it is now.
     pub fn credit_evidence(
         &self,
         album: AlbumRef,
         sources: &[&str],
         links: impl Fn(&Document) -> Vec<Identifier>,
     ) -> Result<Option<CreditEvidence>, Error> {
-        self.read_snapshot(|connection| {
-            let Some((_, release)) = group_and_release(connection, album)? else {
-                return Ok(None);
-            };
-            let on = by_hand_about(connection, release)?;
-            let found = found(connection, release, &on)?;
-            let row = RowReader::new(connection)?.read(release, found, on)?;
-            let row = row.listed(connection, false)?;
-            let is_match = matches!(
-                row.outcome,
-                IdentificationOutcome::Attached | IdentificationOutcome::Chosen
-            );
-            let matched = row.matched.as_ref().filter(|_| is_match);
-            let matched = match matched.and_then(|of| of.id()) {
-                None => None,
-                Some(id) => {
-                    let to = Identifier {
-                        scheme: id.scheme.clone(),
-                        value: id.value.clone(),
-                    };
-                    let title = row.release.as_ref().and_then(|shown| shown.title.clone());
-                    let of = (row.release_id.into(), title);
-                    Some(match_evidence(connection, to, of, sources, links)?)
-                }
-            };
-            let (library_revision, _) = list_catalog_revisions(connection)?;
-            Ok(Some(CreditEvidence {
-                release: row.release_id.into(),
-                tracks: tracks_of(connection, release)?
-                    .into_iter()
-                    .map(|(_, id, title)| (id, title))
-                    .collect(),
-                identification: row,
-                matched,
-                library_revision,
-            }))
-        })
+        self.credits_snapshot(|at| at.evidence(album, sources, links))
     }
 
     /// Whether any release of the library is matched to this one.
@@ -414,51 +451,19 @@ impl Catalog {
         if documents.is_empty() {
             return Ok(());
         }
+        self.write_credits(move |write| write_documents(write, &documents, is_readable))
+    }
+
+    /// Stores what a source said that an artist is and links to. Where that is somebody
+    /// who may have no portrait, as `hides` says, theirs shows no longer.
+    pub fn store_artist_document(
+        &self,
+        document: Document,
+        hides: Option<PersonId>,
+    ) -> Result<(), Error> {
         self.write_credits(move |write| {
-            let connection = write.connection();
-            for document in &documents {
-                let of = &document.of;
-                let body = match &document.said {
-                    Said::Found(body) => Some(body),
-                    Said::Absent | Said::Unreadable => None,
-                };
-                if body.is_none() && is_found(connection, of, is_readable)? {
-                    connection
-                        .prepare_cached(
-                            "UPDATE credit_document
-                             SET asked_version = ?4, snapshot = ?5, rev = ?6
-                             WHERE source = ?1 AND scheme = ?2 AND value = ?3",
-                        )?
-                        .execute((
-                            &of.source,
-                            &of.id.scheme,
-                            &of.id.value,
-                            document.version,
-                            &document.snapshot,
-                            write.rev(),
-                        ))?;
-                    continue;
-                }
-                connection
-                    .prepare_cached(
-                        "INSERT OR REPLACE INTO credit_document
-                           (source, scheme, value, outcome, reader_version, asked_version,
-                            snapshot, fetched_at_ms, rev, document_zstd)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, zstd_compress(?9))",
-                    )?
-                    .execute((
-                        &of.source,
-                        &of.id.scheme,
-                        &of.id.value,
-                        document.said.outcome(),
-                        document.version,
-                        &document.snapshot,
-                        write.now_ms(),
-                        write.rev(),
-                        body,
-                    ))?;
-            }
-            Ok(())
+            write_documents(write, &[document], |_| true)?;
+            hides.map_or(Ok(()), |person| hide_person(write, person))
         })
     }
 
@@ -512,6 +517,58 @@ impl Catalog {
         })?;
         Ok(())
     }
+}
+
+/// Writes these documents: see [`Catalog::store_credit_documents`].
+fn write_documents(
+    write: &Write<'_>,
+    documents: &[Document],
+    is_readable: fn(&str) -> bool,
+) -> Result<(), Error> {
+    let connection = write.connection();
+    for document in documents {
+        let of = &document.of;
+        let body = match &document.said {
+            Said::Found(body) => Some(body),
+            Said::Absent | Said::Unreadable => None,
+        };
+        if body.is_none() && is_found(connection, of, is_readable)? {
+            connection
+                .prepare_cached(
+                    "UPDATE credit_document
+                     SET asked_version = ?4, snapshot = ?5, rev = ?6
+                     WHERE source = ?1 AND scheme = ?2 AND value = ?3",
+                )?
+                .execute((
+                    &of.source,
+                    &of.id.scheme,
+                    &of.id.value,
+                    document.version,
+                    &document.snapshot,
+                    write.rev(),
+                ))?;
+            continue;
+        }
+        connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO credit_document
+                   (source, scheme, value, outcome, reader_version, asked_version,
+                    snapshot, fetched_at_ms, rev, document_zstd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, zstd_compress(?9))",
+            )?
+            .execute((
+                &of.source,
+                &of.id.scheme,
+                &of.id.value,
+                document.said.outcome(),
+                document.version,
+                &document.snapshot,
+                write.now_ms(),
+                write.rev(),
+                body,
+            ))?;
+    }
+    Ok(())
 }
 
 /// Whether something that can still be read is stored about this.

@@ -61,7 +61,7 @@ fn choose(rig: &Rig, release: Id, choice: NewChoice) -> Result<(), Error> {
         command: None,
         client: None,
     };
-    let shown = (ArtworkOf::cover(release), choices(rig, release).seen);
+    let shown = (ArtworkOf::Cover(release), choices(rig, release).seen);
     let chosen = rig
         .library
         .choose_artwork(request, shown, choice, None, |_, _| String::new());
@@ -191,7 +191,7 @@ fn pick_shows_once_its_offer_is_downloaded() {
     choose(&rig, of, picked("back", None)).unwrap();
     assert_eq!(chosen(&rig), ["-"]);
     let missing = rig.library.missing_picks().unwrap();
-    assert_eq!((missing.len(), missing[0].of), (1, ArtworkOf::cover(of)));
+    assert_eq!((missing.len(), missing[0].of), (1, ArtworkOf::Cover(of)));
     let back = offer(of, KeyKind::Names, "back");
     let art = store(&rig, &covers, &back, png(90, [20, 200, 30]));
     assert_eq!(on_the_wall(&rig), art);
@@ -677,7 +677,7 @@ fn credit_without_a_link_stays_with_a_pick() {
     };
     assert!(rig.library.store_artwork_answer(answer).unwrap());
     let back = OfferId {
-        of: ArtworkOf::cover(of),
+        of: ArtworkOf::Cover(of),
         by,
         reference: "back".to_owned(),
     };

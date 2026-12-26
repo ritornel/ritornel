@@ -91,6 +91,13 @@
               "minimum": 0,
               "type": "integer"
             },
+            "portraitSources": {
+              "description": "Where the portraits in the sections come from, each once, in the order that the sections have them. A client prints them in one line. Omitted when there are none. Since contract 23.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtworkSource"
+              },
+              "type": "array"
+            },
             "providers": {
               "description": "The services, in the order they are asked. None without a match.",
               "items": {
@@ -2195,6 +2202,12 @@
         "CreditEntry": {
           "description": "Somebody under a heading.",
           "properties": {
+            "imageId": {
+              "description": "Their portrait, a square. Omitted when none is known yet, or they get none. Since contract 23.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
             "moreRoles": {
               "description": "How many more there are.",
               "format": "uint32",

@@ -10,7 +10,7 @@
 //! decision about which album its release is, what a service said about who made
 //! one, and a cover that was downloaded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -160,15 +160,15 @@ enum Cover {
     /// One that the listener picked before it was downloaded, and that turned out to be
     /// the picture in its folder.
     PickedFromFolder,
-    /// The automatic one, beside a portrait of the artist that was downloaded, and a
-    /// header that the listener picked.
+    /// The automatic one, beside a portrait of the artist that was downloaded, a header
+    /// that the listener picked, and the portraits of two people that an album credits.
     WithArtist,
 }
 
 /// Has this cover show for the only release of the stopped hub in `data_dir`.
 fn cover(data_dir: &Path, cover: Cover) {
     use ritornel_engine::artwork::{
-        ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRole, AskedBy, KeyKind, NewChoice, OfferId,
+        ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, KeyKind, NewChoice, OfferId, PersonId,
         PickedPicture,
     };
     use ritornel_engine::covers::{Covers, FetchedPicture};
@@ -178,7 +178,7 @@ fn cover(data_dir: &Path, cover: Cover) {
     let server = ServerStore::open(&path, clock.clone(), entropy.clone()).unwrap();
     let hub = server.identity().unwrap().unwrap().server_id;
     let library = LibraryStore::open(&data_dir.join("library.db"), hub, clock, entropy).unwrap();
-    let release = ArtworkOf::cover(library.identifiable().unwrap().unwrap().releases[0].0);
+    let release = ArtworkOf::Cover(library.identifiable().unwrap().unwrap().releases[0].0);
     let covers = Covers::new(&data_dir.join("cache")).unwrap();
     // Has a picture offered, and gives what names it.
     let offered = |of: ArtworkOf, kind: KeyKind| {
@@ -209,7 +209,7 @@ fn cover(data_dir: &Path, cover: Cover) {
         assert!(stored.unwrap().is_some());
     };
     let pick = |of: ArtworkOf, picture: Option<&FetchedPicture>| {
-        let subject = ritornel_contract::ArtworkTarget::from(of).into();
+        let subject = of.target().unwrap().into();
         let seen = library.artwork_choices(subject).unwrap().unwrap().seen;
         let picked = PickedPicture {
             source: "invented".to_owned(),
@@ -248,17 +248,28 @@ fn cover(data_dir: &Path, cover: Cover) {
     if cover == Cover::WithArtist {
         let artists = library.list_artists(&ListParams::default()).unwrap();
         let id = artists.items[0].artist_id.into();
-        let of = |role| ArtworkOf { role, id };
         // Each is a picture of its own, as crops are.
-        let cut = |made_by| {
+        let cut = |made_by: &str| {
             let whole = ritornel_engine::covers::decode(PICTURE).unwrap();
             FetchedPicture::cut_out(PICTURE, &whole, (9, 9), made_by).unwrap()
         };
-        let portrait = offered(of(ArtworkRole::Portrait), KeyKind::Names);
-        store(&portrait, &cut("portrait"));
-        let shown = covers.show_fetched_picture(&library, &server, portrait);
-        assert!(shown.unwrap());
-        let (header, picture) = (of(ArtworkRole::Header), cut("header"));
+        // Neither of the people is an artist of the library.
+        let people = [PersonId::MusicBrainz(id), PersonId::Discogs(72)];
+        let portraits = [
+            (ArtworkOf::Portrait(id), KeyKind::Names),
+            (ArtworkOf::Person(people[0]), KeyKind::Artist),
+            (ArtworkOf::Person(people[1]), KeyKind::LinkedArtist),
+        ];
+        for (of, kind) in portraits {
+            let portrait = offered(of, kind);
+            store(&portrait, &cut(&format!("portrait of {}", of.key())));
+            let shown = covers.show_fetched_picture(&library, &server, portrait);
+            assert!(shown.unwrap());
+        }
+        let people = BTreeSet::from(people);
+        let shown = library.credits_snapshot(|at| at.portraits(&people, |_| true));
+        assert_eq!(shown.unwrap().len(), 2);
+        let (header, picture) = (ArtworkOf::Header(id), cut("header"));
         store(&offered(header, KeyKind::Names), &picture);
         pick(header, Some(&picture));
     }
@@ -646,8 +657,9 @@ async fn restore_matches(shows: Cover) {
         assert_eq!(kept("image_id IS NOT NULL"), i64::from(is_in_folder));
         // What says which picture the picked cover is, is an offer of its own.
         let picks = usize::from(matches!(shows, Cover::Picked | Cover::WithArtist));
-        // Of the artist there are a portrait and a header besides.
-        let pictures = if has_artist { 3 } else { 1 };
+        // Of the artist there are a portrait and a header besides, and two portraits of
+        // people.
+        let pictures = if has_artist { 5 } else { 1 };
         let mut expected = BTreeMap::from([
             ("library.artwork_display", pictures),
             ("library.artwork_offer", pictures + picks),

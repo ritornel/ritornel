@@ -180,7 +180,13 @@
 # Letting a picked portrait without a face show by the pick alone, asking a hub only for
 # the image sizes that it advertises, and the smaller fixes of their review add 42.
 # Desktop artist headers, picture credits and choices add 250 lines.
-max_shipped_loc = 251471
+# Portraits of the people that an album credits add 454: subjects that are no part of
+# the library, what shows for them, and one state to read both from, in the catalogue
+# (175), the list of who is looked for once credits are read, and the setting, in the
+# server (91), which roles are a company's and the policy in the domain (89), who a
+# credit is and what fits on the page in the engine (76), the line of their sources in
+# ritornelctl (17), and the two fields (6).
+max_shipped_loc = 251925
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -322,7 +328,8 @@ shipped = true
 # Showing how far the covers are adds 28.
 # Listing and choosing the covers of an album adds 232.
 # The same for an artist's portrait and header, and their counts, adds 158.
-max_loc = 9907
+# Naming the sources of the portraits in an album's credits adds 17.
+max_loc = 9924
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -331,7 +338,8 @@ shipped = true
 # Choosing a cover adds 907: the look, the states, picked covers and the calls.
 # Portraits and headers of artists add 639: who is asked, the crops and the settings.
 # Their review adds 16: crops cut with no store held, and the hub's image sizes.
-max_loc = 48748
+# Portraits of credited people add 91: who is looked for, when, and the setting.
+max_loc = 48839
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -363,7 +371,8 @@ shipped = true
 # The types of the calls that choose a cover add 213.
 # Portraits and headers of artists, and where one comes from, add 31.
 # What a target is asked about by adds 11.
-max_loc = 10984
+# The portrait of a credit's entry, and where those of an album come from, add 6.
+max_loc = 10990
 
 [crates."crates/ritornel-crop"]
 baseline_loc = 0
@@ -412,7 +421,8 @@ shipped = true
 # download next add 246.
 # When a source that had nothing is asked again adds 24.
 # A policy for each kind of picture, and the larger of two first, add 90.
-max_loc = 13968
+# Which roles are a company's, who may have a portrait, and their policy add 89.
+max_loc = 14057
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -429,7 +439,9 @@ shipped = true
 # Choices of a cover, what shows by them, and one download for one picture add 874.
 # Artists as subjects, a choice by their ID and their page's pictures add 424.
 # The size and the face of a picked portrait add 15.
-max_loc = 18826
+# People who are credited as subjects, the portraits that show for them, and one state
+# of the library to read them and the credits from, add 175.
+max_loc = 19001
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -441,7 +453,8 @@ shipped = true
 # The tiles of the pictures that an album can show add 212.
 # A credit that may have no link takes 1.
 # What an artist is asked about by, and the stored form of their links, add 125.
-max_loc = 12835
+# Who a credit is, and the portraits that fit on the page, add 76.
+max_loc = 12911
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

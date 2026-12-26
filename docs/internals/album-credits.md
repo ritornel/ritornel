@@ -222,6 +222,8 @@ What an older reader could not find or read is so no last word while the service
 
 **The album that somebody looks at goes first.** While something about it can be asked right now, the call has the job ask that next (`Crediting::look_at`): before the releases that are left, and before the rest of another album's editions, once the request under way is done. The other album goes on afterwards, by a list of then. What decides is what is left to ask, and not the state: an album with a page that a new reader has yet to read again goes first too, and one that waits for its hour does not. There is one such album, the last that somebody looked at, and none once nothing is left of it.
 
+**Portraits.** An entry has the portrait of whoever it is about, where one is stored, and the call has the others looked for. Portraits take the room that the entries leave, so none is left out for a picture. Whom one is looked for is in ["People that an album credits" in `docs/internals/artwork.md`](artwork.md#people-that-an-album-credits). One that lands is told by the word `artwork`.
+
 **Clients are told** by a `library` event of the word `credits` (`tell` in `apps/server/src/crediting.rs`). The task keeps what clients know of each album: the last revision that changed any of its documents or its choice, and every state. Whatever differs is told, so a failure, a refused token, and an hour that begins or ends is told as a new document is, and so is an album that shares an edition with the one that was fetched. The word names no album, so whoever hears it reads the credits that they show again.
 
 - When the answer for the album that somebody looks at has changed, it is told at once.

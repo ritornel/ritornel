@@ -1,8 +1,8 @@
 # Artwork
 
-A picture that an online service has can stand in for one that an album's own files or an artist's picture folder lack. This guide covers how a hub finds covers, and portraits and headers of artists, how it crops the latter two, how a listener chooses another, what is stored of such pictures, where their bytes are kept, and what shows them. The task that looks for them is in `apps/server/src/artwork.rs`, the rows are in `crates/ritornel-catalog/src/artwork_store.rs`, the choices in `crates/ritornel-catalog/src/artwork_decisions.rs`, the crops in `apps/server/src/artwork/crop.rs` and the cache in `crates/ritornel-catalog/src/covers/pictures.rs`. Which services there are, how each is asked and which picture comes first is in ["Pictures" in `docs/internals/plugins.md`](plugins.md#pictures).
+A picture that an online service has can stand in for one that an album's own files or an artist's picture folder lack. This guide covers how a hub finds covers, portraits and headers of artists, and portraits of the people that an album credits, how it crops all but the covers, how a listener chooses another, what is stored of such pictures, where their bytes are kept, and what shows them. The task that looks for them is in `apps/server/src/artwork.rs`, the rows are in `crates/ritornel-catalog/src/artwork_store.rs`, the choices in `crates/ritornel-catalog/src/artwork_decisions.rs`, the crops in `apps/server/src/artwork/crop.rs` and the cache in `crates/ritornel-catalog/src/covers/pictures.rs`. Which services there are, how each is asked and which picture comes first is in ["Pictures" in `docs/internals/plugins.md`](plugins.md#pictures).
 
-A picture has one of three roles (`ArtworkRole`): the cover of an album, or the portrait or the header of an artist. All three share the task, the tables, the cache, the choices and the calls. What is said of covers below holds for the others too, but for ["Portraits and headers"](#portraits-and-headers).
+A picture has one of four roles (`ArtworkRole`): the cover of an album, the portrait or the header of an artist, or the portrait of somebody that an album credits. All share the task, the tables and the cache, and the first three also the choices and the calls. What is said of covers below holds for the others too, but for ["Portraits and headers"](#portraits-and-headers) and ["People that an album credits"](#people-that-an-album-credits).
 
 ## How pictures are fetched
 
@@ -39,6 +39,9 @@ larger_first = []
 
 [artwork.header_policy]
 theaudiodb.artist.on = false
+
+[artwork.person_policy]
+discogs.linked_artist.on = false
 ```
 
 ## Portraits and headers
@@ -69,6 +72,29 @@ The hub cuts both out of the picture as it was downloaded, at its full size and 
 - **Nobody is recognised.** The detector says where faces are. That is used for the crop and stored nowhere.
 
 A header is served up to 2,048 pixels wide, the largest of `IMAGE_SIZES`.
+
+## People that an album credits
+
+An entry of `albums.credits` has a portrait where one is known. It is found, cropped and kept as an artist's is. What differs:
+
+**Only once somebody reads the credits.** `albums.credits` attaches the portraits that are stored, read from the same state of the library as the credits (`Catalog::credits_snapshot`), and then has those looked for that are missing, for the people in its answer and nobody else (`look_for_people`). A start, a scan, a match and credits that arrive have nobody looked for. Whoever is wanted is a list in memory (`Artwork::people`), those of the album that was read last first, also where they were on it already. It has 256 people at most (`MAX_PEOPLE`), and those of the albums that were read longest ago are left out. They go before all other pictures of the background task, and after the ones that a listener picked. Somebody leaves the list once they have a portrait or nobody has one, and a service that failed is tried again after its hour for as long as the server runs. A restart forgets the list until the album is read again.
+
+**Who may have one** (`Entry::may_have_portrait` in the domain, `person_of` in `credit_page.rs`):
+
+- Somebody whom a service credits by an ID. A credit with only a name gets none, and neither does an ID that is malformed or stands for nobody in particular. Where such an ID is MusicBrainz's, a Discogs ID that the entry has by name does not take its place.
+- Not a company. An entry whose every role is a company's gets none, and nothing is asked about it (`is_company_role`): what was done at a place, as `Recorded At` and `Mastered At` say, what a label, a plant or whoever holds a right does, as in `Pressed By`, `Published By`, `Distribution` and `Copyright`, and whatever calls itself a company or a society, as `Management Company` and `Rights Society` do. Somebody who also has another role in the entry is not one.
+- Where they have a MusicBrainz ID, MusicBrainz is asked what they are, as for an artist, and one answer is for both. A person, a group, an orchestra or a choir gets a portrait whether it has a face or not. Any other kind gets none, and no picture is asked for. A portrait from before that was known, such as one that was found with MusicBrainz switched off, is not shown from then on, and its row goes with the answer (`Catalog::store_artist_document`), also where that was asked for about an artist of the library. Whoever has a portrait is not asked about for its sake.
+- Where nothing says what they are, only a picture with a face is a portrait: somebody whom only Discogs knows, whom MusicBrainz gives no kind, or with MusicBrainz switched off, whatever it said before.
+
+**By which ID.** The MusicBrainz ID where there is one, and else the Discogs ID of the credit (`PersonId`). It is the subject's key, with its scheme. Such a key names no row of the library, so albums share the portrait, and an artist of the library with the same MusicBrainz ID has rows of their own.
+
+**A pair by name is not followed.** The page may join an entry from MusicBrainz with one from Discogs because they have one name. That holds for the one album and proves nothing (["People" in `docs/internals/album-credits.md`](album-credits.md#people)), while a portrait is kept for every album. So Discogs is then asked by the ID that MusicBrainz links to, and not by the one on the page.
+
+**The order** is Wikimedia Commons, Discogs and TheAudioDB (["Which picture of an artist comes first" in `docs/internals/plugins.md`](plugins.md#which-picture-of-an-artist-comes-first)).
+
+**No choice, no chooser and no counts.** `artwork.offers` is not about them, and `lookups.status` counts none, as nobody is wanted before an album is read.
+
+**Credit.** `portraitSources` of the answer has where the portraits in it come from, each source with its line and link once, in the order of the page.
 
 ## The chooser
 
@@ -121,11 +147,11 @@ A choice is a row of `curation_decision` of the kind `cover_choice`, written as 
 
 ## What is stored
 
-Three tables in `library.db` have it. Each row goes by a subject: what the picture is of (`subject_kind`), its key, and its `entity`, which a rebuild of the catalog keeps. The kinds are an album's cover, an artist's portrait and header, and the portrait of somebody credited, who has no `entity`. The last has no code so far.
+Three tables in `library.db` have it. Each row goes by a subject: what the picture is of (`subject_kind`), its key, and its `entity`, which a rebuild of the catalog keeps. The kinds are an album's cover, an artist's portrait and header, and the portrait of somebody credited, who has no `entity` and goes by their ID at a service, such as `discogs:artist:72`.
 
 | Table | A row is | Goes when |
 |---|---|---|
-| `artwork_lookup` | What a source said when it was asked by one key: it has pictures, or none. A source that could not say has no row. An answer about an artist names their MusicBrainz ID as its match, and counts while they have that. | The match that the key came from is refused. Its offers go with it |
+| `artwork_lookup` | What a source said when it was asked by one key: it has pictures, or none. A source that could not say has no row. An answer about an artist names their MusicBrainz ID as its match, and counts while they have that. One about somebody credited names the ID that they go by. | The match that the key came from is refused. Its offers go with it |
 | `artwork_offer` | One picture of such an answer: its reference, address, credit, and how far its download is (`pending`, `stored` or `dropped`) | Its lookup goes, or a new answer to the same key is without it. That of a pick goes with its choice, or once the cache has lost the picture and no file has it |
 | `artwork_display` | The downloaded picture that shows for a subject, or that a listener chose what does (`override_own`) | No stored offer that counts has its picture any more, or the cache has lost the bytes. An override goes only with its choice |
 
@@ -171,7 +197,7 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 
 **A change of which cover shows is told as `InvalidationSet::ARTWORK`,** and to clients as the word `artwork` of the `library` event. It raises the library's revision and not that of its catalog, so albums are not identified again, and it wakes no device. What a service said to the background task, and a picture that is stored and does not show yet, are told to nobody. What it said to a listener who looks is told as `artwork_offers`, which raises no revision and wakes nothing in the server. The song that plays has its cover read again (`artwork::follow`), and a player tells its clients of that as a change of its state.
 
-**Where a cover comes from** is in `coverSource` of `albums.get`: the service, whether it may be another edition's, and the credit line with its link where the service asks for one. Those of an artist are in `portraitSource` and `headerSource` of `artists.get`.
+**Where a cover comes from** is in `coverSource` of `albums.get`: the service, whether it may be another edition's, and the credit line with its link where the service asks for one. Those of an artist are in `portraitSource` and `headerSource` of `artists.get`, and those of the people in an album's credits in `portraitSources` of `albums.credits`.
 
 ## Decisions
 
@@ -183,6 +209,7 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 - **A choice goes by files and by their art,** and not by the release, which a retag replaces. The later word counts: a picture that the listener puts beside the files after a pick is one.
 - **A choice for an artist goes by their ID alone.** A picture folder is filled by a tool as often as by a listener, so a picture that it puts there later does not replace what the listener picked here.
 - **The hub crops, and not the client.** Faces are found once, in the whole picture, and every client shows the same. A crop from the scaled copy would be too small for a large circle.
+- **People are looked for on demand.** An album credits dozens, and a library many thousands, most of whom nobody looks at.
 - **The faces are found in `apps/server`.** The catalog, which the iOS player is built with, has no model and no inference engine.
 - **A pick is for display.** Devices are sent the art of the files, whatever shows here.
 - **`seen` of a match leaves out the cover.** One may be downloaded while a listener looks at a match, and is no reason to refuse their decision (["What was seen" in `docs/internals/identification.md`](identification.md#what-was-seen)).
@@ -197,5 +224,7 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 - A service that serves other bytes for a picked picture is believed.
 - A crop that an earlier version of the rule cut stays until its picture is downloaded again.
 - A portrait that was dropped for want of a face, while nothing was known of the artist, stays dropped once MusicBrainz says what they are.
+- The portrait of somebody credited stays after the last album that credits them is gone, and counts as one that shows.
+- Somebody whom only Discogs knows and whose pictures there have no face has each of them downloaded once, to find that out.
 - An artist who became part of another keeps their rows under the old `entity`, where nothing reads them. A choice by MusicBrainz ID follows.
 - A pick that was made before its picture was downloaded, was replaced after its offer had gone and is put back is downloaded again, as its record does not say which bytes it was.

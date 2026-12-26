@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Identification, ReleaseId, TrackId};
+use crate::{ArtworkSource, Identification, ImageId, ReleaseId, TrackId};
 
 /// The most bytes that an [`AlbumCredits`] takes, as JSON. Entries that would
 /// make it larger are left out, from the last heading back, and counted.
@@ -118,6 +118,7 @@ pub struct CreditRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct CreditEntry {
     /// Their name. More than 200 characters are cut, and end in an ellipsis.
     pub name: String,
@@ -129,6 +130,10 @@ pub struct CreditEntry {
     pub roles: Vec<CreditRole>,
     /// How many more there are.
     pub more_roles: u32,
+    /// Their portrait, a square. Omitted when none is known yet, or they get none.
+    /// Since contract 23.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<ImageId>,
 }
 
 /// A heading with whoever is under it.
@@ -166,6 +171,12 @@ pub struct AlbumCredits {
     /// How many more entries there are under these headings and the ones after
     /// them, where the answer would have become too large.
     pub more_entries: u32,
+    /// Where the portraits in the sections come from, each once, in the order that
+    /// the sections have them. A client prints them in one line. Omitted when there
+    /// are none. Since contract 23.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtworkSource>>"))]
+    pub portrait_sources: Vec<ArtworkSource>,
     /// The library revision this was read at.
     pub library_revision: u64,
 }

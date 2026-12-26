@@ -1282,3 +1282,52 @@ fn release_can_be_an_edition_and_evidence_of_recordings() {
     let ida = &page.first[0].entries[1];
     assert_eq!((ida.name.as_str(), texts(ida)), ("Ida", vec!["Cello"]));
 }
+
+/// Whether each of those that these editions credit may have a portrait, by name.
+fn may_have_portraits(printed: &[&[Said]]) -> Vec<(String, bool)> {
+    let page = page_of(&editions(printed), None);
+    let entries = page
+        .first
+        .iter()
+        .chain(&page.later)
+        .flat_map(|of| &of.entries);
+    let mut found: Vec<_> = entries
+        .map(|of| (of.name.clone(), of.may_have_portrait()))
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn company_role_gives_no_portrait() {
+    let credits = [
+        ("recording", "Fern Rooms#1", "Recorded At", WHOLE),
+        ("mixing", "Fern Rooms#1", "Mixed At", WHOLE),
+        ("player", "Low Tide Discs#2", "Pressed By", WHOLE),
+        ("recording", "Ida#3", "Recorded By", WHOLE),
+        ("player", "Ida#3", "Cello", WHOLE),
+        ("writer", "[traditional]#4", "Composed By", WHOLE),
+        // Somebody who also played at their own studio is still somebody.
+        ("recording", "Bo#5", "Recorded At", WHOLE),
+        ("recording", "Bo#5", "Engineer", WHOLE),
+    ];
+    let expected = [
+        ("Bo", true),
+        ("Fern Rooms", false),
+        ("Ida", true),
+        ("Ida", true),
+        ("Low Tide Discs", false),
+        ("[traditional]", false),
+    ];
+    let expected = expected.map(|(name, may)| (name.to_owned(), may));
+    assert_eq!(may_have_portraits(&[&credits]), expected);
+}
+
+/// The page prints "Engineer" for them, as no role has enough votes.
+#[test]
+fn company_of_which_editions_disagree_gets_no_portrait() {
+    let printed = ["Recorded At", "Overdubbed At", "Edited At"];
+    let printed = printed.map(|role| [("recording", "Fern Rooms#1", role, WHOLE)]);
+    let found = may_have_portraits(&[&printed[0], &printed[1], &printed[2]]);
+    assert_eq!(found, [("Fern Rooms".to_owned(), false)]);
+}
