@@ -1,0 +1,20 @@
+[package]
+name = "ritornel-crop"
+description = "Finds the faces in a picture and says where to cut its portrait and header."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Runs the face detector in Rust alone, with no system library. Pinned exactly:
+# another version may move a score across a threshold.
+rten = { version = "=0.28.0", default-features = false, features = ["onnx_format"] }
+rten-tensor = "=0.28.0"
+
+[dev-dependencies]
+sha2 = "0.11.1"
+
+[lints]
+workspace = true
