@@ -320,7 +320,7 @@ fn subdir(handle: File) -> std::io::Result<OpenedSubdir> {
     Ok(OpenedSubdir { handle, id })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "discs"))]
 pub(crate) fn open_root_subdir(path: &Path) -> std::io::Result<OpenedSubdir> {
     subdir(open_root(path, false)?)
 }

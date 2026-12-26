@@ -37,6 +37,8 @@ mod data_dir;
 pub(crate) mod devices;
 #[cfg(feature = "discs")]
 mod discs;
+#[cfg(feature = "discs")]
+pub(crate) mod discs_store;
 mod dispatch;
 mod error;
 #[cfg(feature = "upnp")]
