@@ -72,7 +72,7 @@ fn expect_write(
 /// No backup has the pictures that were downloaded, so the first start names none
 /// of them any more, in one write before it serves anything. A cover that a listener
 /// picked keeps its row, without a picture, unless a file that is there or an artist's
-/// portrait is the same one. What says that the cache has it goes.
+/// portrait is the same one. What says which picture that is goes with the picture.
 fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usize>) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE in_a_file AS
@@ -84,7 +84,9 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
          SELECT image_id FROM artwork_display
          WHERE image_id IS NOT NULL
            AND (override_own=0 OR image_id NOT IN (SELECT image_id FROM in_a_file))
-         UNION SELECT image_id FROM artwork_offer WHERE image_id IS NOT NULL",
+         UNION SELECT image_id FROM artwork_offer
+         WHERE image_id IS NOT NULL
+           AND (key_kind<>'picked' OR image_id NOT IN (SELECT image_id FROM in_a_file))",
     )?;
     let any: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM downloaded)", [], |r| r.get(0))?;
     if any {
@@ -101,14 +103,24 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
             (stamp, rev),
         )?;
         counts.insert("artwork_display", gone + missing);
-        let held = db.execute("DELETE FROM artwork_offer WHERE key_kind='picked'", [])?;
+        let held = db.execute(
+            "DELETE FROM artwork_offer
+             WHERE key_kind='picked' AND image_id NOT IN (SELECT image_id FROM in_a_file)",
+            [],
+        )?;
         if held > 0 {
-            db.execute("DELETE FROM artwork_lookup WHERE key_kind='picked'", [])?;
+            db.execute(
+                "DELETE FROM artwork_lookup
+                 WHERE key_kind='picked'
+                   AND lookup_key NOT IN
+                     (SELECT lookup_key FROM artwork_offer WHERE key_kind='picked')",
+                [],
+            )?;
             counts.insert("artwork_lookup", held);
         }
         let offers = db.execute(
             "UPDATE artwork_offer SET status='pending',image_id=NULL,updated_at_ms=?1,rev=?2
-             WHERE status='stored'",
+             WHERE status='stored' AND key_kind<>'picked'",
             (stamp, rev),
         )?;
         counts.insert("artwork_offer", held + offers);

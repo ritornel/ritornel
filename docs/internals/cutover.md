@@ -110,8 +110,8 @@ The report counts the rows that differ for each allowance observed. All other co
 | `server.command_receipt` | A receipt may be missing if `ritornel_store::jobs::prune_receipts` could have deleted it at startup. Every retained receipt must match in full. |
 | `library.library_setting` | Each service account has one `scrobbling.held_until_import.<account>` row: created, or with its `sinceMs` and `rev` stamped again when the source already held one (its `takenAtMs` stays the earlier time). Any `scrobbling.restored.<account>` row is absent. |
 | `library.artwork_display` | Every row that names a picture is gone: no backup has the downloaded pictures. That of a cover that a listener picked stays, without its picture and with the time and revision of the write that did it, unless a file that is there or an artist's portrait is the same one. |
-| `library.artwork_lookup` | The row that says which picture the cache has for a cover that a listener picked is gone (`key_kind` is `picked`). |
-| `library.artwork_offer` | Each row that was `stored` is `pending`, without its picture and with the time and revision of the write that did it. That of a cover that a listener picked is gone with its lookup. |
+| `library.artwork_lookup` | The row that says which picture the cache has for a cover that a listener picked is gone (`key_kind` is `picked`), unless a file that is there or an artist's portrait is the same one. |
+| `library.artwork_offer` | Each row that was `stored` is `pending`, without its picture and with the time and revision of the write that did it. That of a cover that a listener picked is gone with its lookup, or stays with it as it was. |
 | `library.image` | A picture that only downloaded covers had is gone, also one that a listener picked. |
 | `library.library_meta` | `rev` is higher by 1 when the library named a downloaded picture, and by 1 when it has at least one service account. No other column changes. |
 | `library.library_revision` | One `history.deliver` row is added when the library has at least one service account, and after it one `library.artwork` row when it named a downloaded picture. |

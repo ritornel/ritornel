@@ -1297,8 +1297,16 @@
               "type": "string"
             },
             "target": {
-              "$ref": "#/$defs/fromServer/$defs/ArtworkTarget",
-              "description": "What this is about, which `artwork.look` and `artwork.choose` take."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/ArtworkTarget"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "description": "What this is about, which `artwork.look` and `artwork.choose` take. It is kept whole when it is one that this side cannot read, which neither call can be made for.",
+              "x-ritornel-enum-class": "open"
             },
             "tiles": {
               "description": "The pictures in order, that of the files first.",

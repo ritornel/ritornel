@@ -161,10 +161,10 @@ struct ContractChecks {
         let original = try read(JSONValue.self, text)
         precondition(encoded == original)
 
-        // What a later server answers holds a codec, an MP3 mode, a predicate,
-        // a rule's role and a job's target this client does not know. Each is
-        // kept whole in its place, the rest is read, and every answer is
-        // written back as it came.
+        // What a later server answers holds a kind of picture, a codec, an MP3
+        // mode, a predicate, a rule's role and a job's target this client does
+        // not know. Each is kept whole in its place, the rest is read, and every
+        // answer is written back as it came.
         let laterPath = "crates/ritornel-contract/src/tests/later-answers.json"
         let laterAnswers = try read([String: JSONValue].self, try String(contentsOfFile: laterPath, encoding: .utf8))
         func answer<T: Codable>(_ type: T.Type, _ method: String) throws -> T {
@@ -174,6 +174,8 @@ struct ContractChecks {
             precondition(written == sent, "\(method) is written back whole")
             return answered
         }
+        let offers = try answer(ArtworkOffers.self, "artwork.offers")
+        precondition(offers.target.value == nil)
         let device = try answer(DeviceDetail.self, "devices.get")
         precondition(device.settings.format.value == nil)
         precondition(device.rules.map { $0.value != nil } == [true, false, false])

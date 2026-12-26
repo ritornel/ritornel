@@ -4482,9 +4482,9 @@ public struct ArtworkOffers: Codable, Hashable, Sendable {
     public var libraryRevision: Int64
     public var pickState: ArtworkKeyState?
     public var seen: String
-    public var target: ArtworkTarget
+    public var target: OpenValue<ArtworkTarget>
     public var tiles: [ArtworkTile]
-    public init(decisionId: RitornelID<IDKinds.decision>? = nil, inForce: ArtworkInForce, keys: [ArtworkKeyProgress], libraryRevision: Int64, pickState: ArtworkKeyState? = nil, seen: String, target: ArtworkTarget, tiles: [ArtworkTile]) {
+    public init(decisionId: RitornelID<IDKinds.decision>? = nil, inForce: ArtworkInForce, keys: [ArtworkKeyProgress], libraryRevision: Int64, pickState: ArtworkKeyState? = nil, seen: String, target: OpenValue<ArtworkTarget>, tiles: [ArtworkTile]) {
         self.decisionId = decisionId
         self.inForce = inForce
         self.keys = keys

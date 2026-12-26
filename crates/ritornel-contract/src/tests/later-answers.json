@@ -1,4 +1,12 @@
 {
+  "artwork.offers": {
+    "inForce": "automatic",
+    "keys": [],
+    "libraryRevision": 5,
+    "seen": "s",
+    "target": { "artistId": "artist_61616161616161616161616161616161", "type": "artist_portrait" },
+    "tiles": []
+  },
   "devices.get": {
     "activity": "idle",
     "attention": { "level": "none", "reasons": [] },

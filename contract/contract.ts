@@ -1454,9 +1454,11 @@ export type ArtworkLookResult = {
  */
 export type ArtworkOffers = {
   /**
-   * What this is about, which `artwork.look` and `artwork.choose` take.
+   * What this is about, which `artwork.look` and `artwork.choose` take. It is kept
+   * whole when it is one that this side cannot read, which neither call can be made
+   * for.
    */
-  target: ArtworkTarget,
+  target: OpenValue<ArtworkTarget>,
   /**
    * Stands for all that a choice would rest on. `artwork.choose` takes it.
    */
@@ -14840,10 +14842,12 @@ export type YearSpan = {
  * `known` checks a value against.
  */
 export const OPEN_TAGS = {
+  ArtworkTarget: { "album_cover": {} },
   DeviceFormat: { "lossless": { hiRes: ["as_is", "cd"] }, "encode": { target: { "mp3": { mode: { "v0": {}, "v2": {}, "cbr": {} } }, "opus": { vbr: ["variable", "constrained", "hard_cbr"] } } } },
   JobTarget: { "server": {}, "source": {}, "service_account": {}, "import_run": {} },
   Target: { "mp3": { mode: { "v0": {}, "v2": {}, "cbr": {} } }, "opus": { vbr: ["variable", "constrained", "hard_cbr"] }, "flac": {} },
 } as const satisfies {
+  readonly ArtworkTarget: { readonly [K in ArtworkTarget["type"]]: object };
   readonly DeviceFormat: { readonly [K in DeviceFormat["type"]]: object };
   readonly JobTarget: { readonly [K in JobTarget["type"]]: object };
   readonly Target: { readonly [K in Target["type"]]: object };

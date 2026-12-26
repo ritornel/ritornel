@@ -97,7 +97,8 @@ impl Core {
         Ok(ArtworkOffers {
             target: ArtworkTarget::AlbumCover {
                 release_id: choices.record.of.release.into(),
-            },
+            }
+            .into(),
             seen: tiles.seen,
             tiles: tiles.tiles.into_iter().map(tile).collect(),
             keys: keys.collect(),
