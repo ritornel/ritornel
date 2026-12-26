@@ -31,9 +31,12 @@ pub(super) fn album_facts(album: &AlbumCandidate, local: u32) -> Div {
         .child(format!(" · {}", plural(album.editions.into(), "edition")))
 }
 
-pub(super) fn edition(of: &Comparison) -> String {
+pub(super) fn edition(of: &Comparison, current: bool) -> String {
     let album = &of.candidate;
-    let mut facts = vec![album.title.clone(), album.artist.clone()];
+    let mut facts = Vec::new();
+    if current {
+        facts.push("Current".into());
+    }
     facts.extend(album.year.map(|y| y.to_string()));
     facts.extend(album.country.clone());
     facts.extend(album.formats.iter().cloned());
@@ -41,6 +44,7 @@ pub(super) fn edition(of: &Comparison) -> String {
     if of.pressings > 1 {
         facts.push(plural(of.pressings.into(), "pressing"));
     }
+    facts.extend([album.title.clone(), album.artist.clone()]);
     facts.retain(|s| !s.is_empty());
     facts.join(" · ")
 }
@@ -112,7 +116,10 @@ fn cell(track: Option<&ComparedTrack>, row: &ComparedRow, absent: &'static str) 
             .child(track.title.clone()),
     )
     .child(
-        emphasis(track.length_ms.is_some() && row.length_differs)
+        emphasis(row.length_differs)
+            .flex_none()
+            .w(px(64.))
+            .text_right()
             .when(row.length_differs, |length| {
                 length.debug_selector(|| "different-length".into())
             })
@@ -134,7 +141,13 @@ pub(super) fn table(of: &Comparison, index: usize) -> Div {
     if of.rows.is_empty() {
         return title;
     }
-    let pair = || div().flex().gap(px(28.)).py(px(4.));
+    let pair = || {
+        div()
+            .flex()
+            .font_features(crate::bar::tabular())
+            .gap(px(28.))
+            .py(px(4.))
+    };
     let headings = pair()
         .flex_none()
         .text_size(px(theme::text::LABEL))
@@ -209,7 +222,8 @@ mod tests {
             "rows":[], "pressings":3
         }))?;
         assert_eq!(diagnosis(&of), "Track list not stored");
-        assert!(edition(&of).ends_with("2010 · FR · CD · 2 tracks · 3 pressings"));
+        assert!(edition(&of, false).starts_with("2010 · FR · CD · 2 tracks · 3 pressings"));
+        assert!(edition(&of, true).starts_with("Current · 2010 · FR · CD · 2 tracks"));
         let track = ComparedTrack {
             title: "Folding Glass".into(),
             disc: 1,

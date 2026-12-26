@@ -27,19 +27,19 @@ mod tracks;
 
 const ID: &str = "identify-sheet";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum View {
     Albums,
     Review,
-    Current,
-    Editions,
+    Current(ExternalId),
+    Editions(ExternalId),
 }
 
 pub(super) struct Sheet {
     pub(super) release: ReleaseId,
     pub(super) seen: String,
     listed: Vec<ExternalId>,
-    automatic: bool,
+    outcome: IdentificationOutcome,
     subtitle: String,
     count: u32,
     focus: FocusHandle,
@@ -60,6 +60,11 @@ impl Sheet {
         self.reading.is_none()
     }
 
+    #[cfg(test)]
+    pub(super) fn artist(&self) -> Entity<Field> {
+        self.artist.clone()
+    }
+
     fn selected(&self) -> Option<&Comparison> {
         self.editions.as_ref()?.comparisons.get(self.selected)
     }
@@ -69,8 +74,10 @@ impl Sheet {
         let candidate = &self.selected()?.candidate;
         let id = candidate.id()?;
         let listed = self.listed.contains(id);
-        let can_refuse =
-            listed && (self.view == View::Review || self.view == View::Current && self.automatic);
+        if listed && self.outcome == IdentificationOutcome::Chosen {
+            return None;
+        }
+        let can_refuse = listed && matches!(self.view, View::Review | View::Current(_));
         let mode = if listed {
             ChooseMode::Accept
         } else if self.view != View::Review && candidate.edition.is_some() {
@@ -108,7 +115,13 @@ impl Sheet {
                 sheet.reading = None;
                 match result {
                     Ok(answer) => apply(sheet, answer),
-                    Err(error) => sheet.error = Some(words::credits::identify_error(&error)),
+                    Err(error) => {
+                        sheet.error = Some(if sheet.view == View::Albums {
+                            words::credits::search_error(&error)
+                        } else {
+                            words::credits::identify_error(&error)
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -117,7 +130,7 @@ impl Sheet {
     }
 
     fn compared(&mut self, result: MatchComparisons) {
-        self.selected = if self.view == View::Current {
+        self.selected = if matches!(self.view, View::Current(_)) {
             result
                 .comparisons
                 .iter()
@@ -143,8 +156,8 @@ impl Album {
         let view = match row.state {
             Some(MatchState::Review) => View::Review,
             _ if !self.can_pick(release) => return,
-            Some(MatchState::Matched) if group.is_some() => View::Current,
-            Some(MatchState::Matched | MatchState::Unmatched) => View::Albums,
+            Some(MatchState::Matched) => group.map_or(View::Albums, View::Current),
+            Some(MatchState::Unmatched) => View::Albums,
             _ => return,
         };
         let Some(local) = &row.release else { return };
@@ -183,19 +196,20 @@ impl Album {
         });
         let focus = cx.focus_handle();
         let page = cx.weak_entity();
+        ritornel_ui::set_modal(Some(focus.clone()), window, cx);
         OverlayHost::open(
             ID,
             Some(focus.clone()),
             move |cx| {
                 let _ = page.update(cx, |page, cx| {
-                    page.identify = None;
+                    page.drop_identify(cx);
                     cx.notify();
                 });
             },
             window,
             cx,
         );
-        let mut sheet = Sheet {
+        self.identify = Some(Sheet {
             release,
             seen: row.seen.clone(),
             listed: row
@@ -204,7 +218,7 @@ impl Album {
                 .chain(&row.tied)
                 .filter_map(|of| of.id().cloned())
                 .collect(),
-            automatic: row.outcome == IdentificationOutcome::Attached,
+            outcome: row.outcome.clone(),
             subtitle,
             count,
             focus,
@@ -217,31 +231,29 @@ impl Album {
             selected: 0,
             reading: None,
             error: None,
-        };
-        if view == View::Review {
-            let params = IdentificationCompareParams {
-                release_id: release,
-            };
-            sheet.read::<IdentificationCompare>(&self.net, params, Sheet::compared, cx);
-        }
-        self.identify = Some(sheet);
-        if view == View::Albums {
-            if let Some(sheet) = &self.identify {
-                sheet
-                    .artist
-                    .update(cx, |field, cx| field.focus_all(window, cx));
+        });
+        self.load_view(window, cx);
+    }
+
+    pub(crate) fn identify_typing(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.identify.as_ref().is_some_and(|sheet| {
+            sheet.view == View::Albums
+                && (sheet.artist.read(cx).focused(window) || sheet.title.read(cx).focused(window))
+        })
+    }
+
+    pub(super) fn drop_identify(&mut self, cx: &mut gpui::App) {
+        if let Some(sheet) = self.identify.take() {
+            ritornel_ui::a11y::clear_modal(&sheet.focus, cx);
+            for field in [sheet.artist, sheet.title] {
+                field.update(cx, Field::clear_quiet);
             }
-            self.search_albums(false, cx);
-        } else if view == View::Current
-            && let Some(album) = group
-        {
-            self.editions(album, view, window, cx);
         }
     }
 
     fn close_identify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_identify(cx);
         OverlayHost::close(ID, true, window, cx);
-        self.identify = None;
         cx.notify();
     }
 
@@ -249,7 +261,7 @@ impl Album {
         let Some(sheet) = &mut self.identify else {
             return;
         };
-        if sheet.view != View::Albums || !self.net.changes_library || sheet.reading.is_some() {
+        if sheet.view != View::Albums || !self.net.changes_library {
             return;
         }
         let text =
@@ -263,33 +275,36 @@ impl Album {
         sheet.read::<IdentificationSearch>(
             &self.net,
             params,
-            |sheet, found| {
-                sheet.albums = Some(found);
-            },
+            |sheet, found| sheet.albums = Some(found),
             cx,
         );
     }
 
-    fn editions(
-        &mut self,
-        album: ExternalId,
-        view: View,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sheet) = &mut self.identify else {
             return;
         };
-        if !self.net.changes_library || sheet.reading.is_some() {
-            return;
-        }
-        sheet.view = view;
+        let release_id = sheet.release;
         window.focus(&sheet.focus, cx);
-        let params = IdentificationEditionsParams {
-            release_id: sheet.release,
-            album: album.into(),
-        };
-        sheet.read::<IdentificationEditions>(&self.net, params, Sheet::compared, cx);
+        match &sheet.view {
+            View::Albums => {
+                sheet
+                    .artist
+                    .update(cx, |field, cx| field.focus_all(window, cx));
+                self.search_albums(false, cx);
+            }
+            View::Review => {
+                let params = IdentificationCompareParams { release_id };
+                sheet.read::<IdentificationCompare>(&self.net, params, Sheet::compared, cx);
+            }
+            View::Current(album) | View::Editions(album) => {
+                let params = IdentificationEditionsParams {
+                    release_id,
+                    album: album.clone().into(),
+                };
+                sheet.read::<IdentificationEditions>(&self.net, params, Sheet::compared, cx);
+            }
+        }
     }
 
     fn back_to_albums(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -327,30 +342,35 @@ impl Album {
             return None;
         }
         let size = window.viewport_size();
-        let card = theme::card(theme::radius::CARD_LG)
-            .id(ID)
-            .debug_selector(|| ID.into())
-            .role(gpui::Role::Dialog)
-            .aria_label("Identify album")
-            .track_focus(&sheet.focus)
-            .on_key_down(cx.listener(|page, key: &gpui::KeyDownEvent, window, cx| {
-                if key.keystroke.key == "escape" {
-                    page.close_identify(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .w((size.width - px(48.)).min(px(880.)))
-            .max_h((size.height - px(64.)).min(px(760.)))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .p(px(24.))
-            .text_color(theme::dim())
-            .text_size(px(theme::text::CONTROL))
-            .child(sheet.header(cx))
-            .child(sheet.controls(self, window, cx))
-            .children(sheet.results(cx))
-            .children(sheet.footer(self, cx));
+        let card = ritornel_ui::within_modal(&sheet.focus, || {
+            theme::card(theme::radius::CARD_LG)
+                .id(ID)
+                .debug_selector(|| ID.into())
+                .role(gpui::Role::Dialog)
+                .aria_label("Identify album")
+                .track_focus(&sheet.focus)
+                .on_key_down(cx.listener(|page, key: &gpui::KeyDownEvent, window, cx| {
+                    if key.keystroke.key == "escape"
+                        && !key.keystroke.modifiers.modified()
+                        && !page.identify_typing(window, cx)
+                    {
+                        page.close_identify(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .w((size.width - px(48.)).min(px(880.)))
+                .max_h((size.height - px(64.)).min(px(760.)))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .p(px(24.))
+                .text_color(theme::dim())
+                .text_size(px(theme::text::CONTROL))
+                .child(sheet.header(cx))
+                .children(sheet.controls(self, window, cx))
+                .children(sheet.results(cx))
+                .children(sheet.footer(self, cx))
+        });
         let backdrop = div()
             .id("identify-backdrop")
             .w(size.width)
@@ -387,10 +407,10 @@ impl Sheet {
             )
     }
 
-    fn controls(&self, page: &Album, window: &Window, cx: &mut Context<Album>) -> Div {
+    fn controls(&self, page: &Album, window: &Window, cx: &mut Context<Album>) -> Option<Div> {
         let row = div().flex_none().flex().items_end().gap(px(12.));
         if self.view != View::Albums {
-            return row.when(page.net.changes_library, |row| {
+            return page.net.changes_library.then(|| {
                 row.child(
                     Button::new("back-albums", "‹ Albums", Role::Quiet)
                         .compact()
@@ -423,13 +443,14 @@ impl Sheet {
                     .child(field.clone()),
             )
         };
-        row.child(input("Artist", &self.artist))
-            .child(input("Album", &self.title))
-            .child(
-                Button::new("search-albums", "Search", Role::Primary)
-                    .busy(self.reading.is_some())
-                    .on_click(cx.listener(|page, _, _, cx| page.search_albums(true, cx))),
-            )
+        Some(
+            row.child(input("Artist", &self.artist))
+                .child(input("Album", &self.title))
+                .child(
+                    Button::new("search-albums", "Search", Role::Primary)
+                        .on_click(cx.listener(|page, _, _, cx| page.search_albums(true, cx))),
+                ),
+        )
     }
 
     fn results(&self, cx: &mut Context<Album>) -> Option<Div> {
@@ -437,8 +458,19 @@ impl Sheet {
             return Some(
                 div()
                     .debug_selector(|| "identify-error".into())
-                    .text_color(theme::fail_text())
-                    .child(error.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().text_color(theme::fail_text()).child(error.clone()))
+                    .when(self.view != View::Albums, |row| {
+                        row.child(
+                            Button::new("retry-identify", "Try again", Role::Secondary)
+                                .compact()
+                                .on_click(
+                                    cx.listener(|page, _, window, cx| page.load_view(window, cx)),
+                                ),
+                        )
+                    }),
             );
         }
         if self.reading.is_some() {
@@ -474,7 +506,19 @@ impl Sheet {
                         )
                         .child(tracks::album_facts(album, self.count))
                         .on_click(cx.listener(move |page, _, window, cx| {
-                            page.editions(group.clone(), View::Editions, window, cx);
+                            if let Some(sheet) = &mut page.identify
+                                && page.net.changes_library
+                                && sheet.albums.is_some()
+                                && sheet.view == View::Albums
+                            {
+                                for field in [&sheet.artist, &sheet.title] {
+                                    field.update(cx, |field, cx| {
+                                        field.fill(field.committed_text().clone(), cx);
+                                    });
+                                }
+                                sheet.view = View::Editions(group.clone());
+                                page.load_view(window, cx);
+                            }
                         })),
                 )
             });
@@ -494,7 +538,11 @@ impl Sheet {
             return Some(div().child("No editions found"));
         };
         let rows = editions.comparisons.iter().enumerate().map(|(i, of)| {
-            let facts = tracks::edition(of);
+            let current = matches!(
+                self.outcome,
+                IdentificationOutcome::Chosen | IdentificationOutcome::Attached
+            ) && of.candidate.id().is_some_and(|id| self.listed.contains(id));
+            let facts = tracks::edition(of, current);
             let active = i == self.selected;
             ritornel_ui::reveal_focus(
                 div()

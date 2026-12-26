@@ -197,7 +197,7 @@ impl Album {
             }
             let plays_only = match event {
                 LinkEvent::Connected(net) => {
-                    page.reset_revision_line();
+                    page.reset_revision_line(cx);
                     page.net = Arc::clone(net);
                     page.reset_picture_reads();
                     page.more_covers.reset_session();
@@ -212,7 +212,7 @@ impl Album {
                     if !back {
                         return;
                     }
-                    page.reset_revision_line();
+                    page.reset_revision_line(cx);
                     // Only those that failed: one read, or one the server
                     // has none of, is not asked for again.
                     page.large_read.retry_now();
@@ -296,10 +296,10 @@ impl Album {
         page
     }
 
-    fn reset_revision_line(&mut self) {
+    fn reset_revision_line(&mut self, cx: &mut gpui::App) {
         self.reading = None;
         self.credits.reconnected();
-        self.identify = None;
+        self.drop_identify(cx);
         self.revision = 0;
     }
 

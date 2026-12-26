@@ -541,7 +541,7 @@ impl Album {
             let answer = answer.unwrap_or_else(|join| Err(Error::Transport(join.to_string())));
             let _ = page.update(cx, |page, cx| {
                 page.credits.deciding = None;
-                page.identify = None;
+                page.drop_identify(cx);
                 match answer {
                     Ok(answer) => done(&mut page.credits, answer),
                     Err(error) => page.credits.trouble = trouble(&error),

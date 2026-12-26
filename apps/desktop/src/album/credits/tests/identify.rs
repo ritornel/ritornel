@@ -171,10 +171,12 @@ fn search_looks_up_edition_with_an_extra_file(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn back_from_change_is_only_navigation(cx: &mut TestAppContext) {
+    cx.update(crate::input::bind_keys);
     let mut open = Open::new(album("matched", "attached"), cx);
     open.plan("identification.editions", Ok(comparisons()));
     open.click("identify-album");
     open.wait_for("refuse-edition");
+    assert!(open.drawn("confirm-match"));
     assert_eq!(
         open.asked.of("identification.editions")[0]["album"]["value"],
         "a1"
@@ -372,4 +374,187 @@ fn retry_hint_rounds_up() {
     assert!(line.contains("permission") && !line.contains("library:write"));
     let line = words::identify_error(&Error::Transport("closed".into()));
     assert_eq!(line, crate::words::HUB_SILENT);
+}
+
+#[gpui::test]
+fn change_only_confirms_a_different_hand_pick(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("matched", "chosen"), cx);
+    open.plan("identification.editions", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("edition-1");
+    assert!(open.drawn("diagnosis-0"));
+    assert!(!open.drawn("confirm-match") && !open.drawn("refuse-edition"));
+    open.check_no_writes();
+    open.click("edition-1");
+    open.plan("identification.choose", Ok(done(decision(7))));
+    open.plan("albums.credits", Ok(album("matched", "chosen")));
+    open.click("confirm-match");
+    open.finished();
+    let sent = open.asked.of("identification.choose");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["named"]["value"], "c2");
+    assert_eq!(sent[0]["mode"], "look_up");
+}
+
+#[gpui::test]
+fn corrected_query_wins_over_a_late_initial_search(cx: &mut TestAppContext) {
+    let gate = Gate::on("identification.search", 0);
+    let mut open = Open::gated(album("unmatched", "nothing"), Some(&gate), cx);
+    open.plan("identification.search", Ok(json!({"albums":[]})));
+    open.click("identify-album");
+    until(open.cx, "initial search", |_| {
+        open.asked.of("identification.search").len() == 1
+    });
+    open.cx.simulate_input("Moss");
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    assert_eq!(open.asked.of("identification.search")[1]["artist"], "Moss");
+    gate.release_and_flush(&open.client, open.cx);
+    open.draw();
+    assert!(open.drawn("album-result-0"));
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn retry_repeats_the_failed_comparison(cx: &mut TestAppContext) {
+    for (state, outcome, method) in [
+        ("review", "tie", "identification.compare"),
+        ("matched", "attached", "identification.editions"),
+    ] {
+        let mut open = Open::new(album(state, outcome), cx);
+        open.plan(method, refused(ErrorCode::Unavailable, "offline"));
+        open.click("identify-album");
+        open.wait_for("retry-identify");
+        open.plan(method, Ok(comparisons()));
+        open.click("retry-identify");
+        open.wait_for("edition-1");
+        assert_eq!(open.asked.of(method)[0], open.asked.of(method)[1]);
+        open.check_no_writes();
+        open.click("close-identify");
+    }
+}
+
+#[gpui::test]
+fn artist_owns_shortcuts_and_composition_escape(cx: &mut TestAppContext) {
+    use crate::shell::{AppState, Page, Shell};
+    use crate::wall::Wall;
+    use gpui::AppContext as _;
+    use gpui::EntityInputHandler as _;
+
+    cx.update(crate::input::bind_keys);
+    let mut open = Open::new(album("unmatched", "nothing"), cx);
+    let shell = open.cx.update(|window, cx| {
+        let state = AppState::new(open.link.clone(), cx);
+        let wall = cx.new(|cx| Wall::new(state.link.clone(), state.player.clone(), cx));
+        cx.new(|cx| {
+            let mut shell = Shell::new(state, wall, window, cx);
+            shell.pages.go(Page::Album {
+                album: open.page.clone(),
+                events: None,
+            });
+            shell
+        })
+    });
+    open.plan("identification.search", Ok(results()));
+    open.click("identify-album");
+    open.wait_for("album-result-0");
+    assert!(
+        open.cx
+            .update(|window, cx| shell.read(cx).in_text_field(window, cx))
+    );
+    assert!(
+        !open
+            .cx
+            .update(|window, cx| ritornel_ui::modal_allows(&None, window, cx))
+    );
+    let artist = open.page.read_with(open.cx, |page, _| {
+        page.identify
+            .as_ref()
+            .unwrap_or_else(|| unreachable!())
+            .artist()
+    });
+    artist.update_in(open.cx, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "や", None, window, cx);
+    });
+    open.cx.simulate_keystrokes("escape");
+    open.draw();
+    assert!(open.drawn("identify-sheet"));
+    let _ = crate::platform::take_discard_marked_text_count();
+    open.plan("identification.editions", Ok(comparisons()));
+    open.click("album-result-0");
+    open.wait_for("edition-1");
+    assert!(crate::platform::take_discard_marked_text_count() > 0);
+    assert!(
+        !open
+            .cx
+            .update(|window, cx| shell.read(cx).in_text_field(window, cx))
+    );
+    open.cx.simulate_keystrokes("ctrl-escape");
+    open.draw();
+    assert!(open.drawn("identify-sheet"));
+    open.cx.simulate_keystrokes("escape");
+    open.draw();
+    assert!(!open.drawn("identify-sheet"));
+    assert!(
+        open.cx
+            .update(|window, cx| ritornel_ui::modal_allows(&None, window, cx))
+    );
+}
+
+#[gpui::test]
+fn dismissal_discards_preedit_and_releases_modal_scope(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let mut open = Open::new(album("unmatched", "nothing"), cx);
+    for external in [false, true] {
+        open.plan("identification.search", Ok(results()));
+        open.click("identify-album");
+        open.wait_for("album-result-0");
+        let artist = open.page.read_with(open.cx, |page, _| {
+            page.identify
+                .as_ref()
+                .unwrap_or_else(|| unreachable!())
+                .artist()
+        });
+        artist.update_in(open.cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "や", None, window, cx);
+        });
+        let _ = crate::platform::take_discard_marked_text_count();
+        if external {
+            open.cx
+                .update(|window, cx| ritornel_ui::OverlayHost::dismiss(window, cx));
+            open.draw();
+        } else {
+            open.click("close-identify");
+        }
+        assert!(!open.drawn("identify-sheet"));
+        assert!(crate::platform::take_discard_marked_text_count() > 0);
+        assert!(
+            open.cx
+                .update(|window, cx| ritornel_ui::modal_allows(&None, window, cx))
+        );
+    }
+}
+
+#[test]
+fn offline_service_and_invalid_choice_have_specific_errors() {
+    let unavailable = RpcError::new(ErrorCode::Unavailable, "MusicBrainz could not be asked");
+    let error = Error::Call(Box::new(unavailable.clone()));
+    assert_eq!(
+        words::identify_error(&error),
+        "MusicBrainz isn't answering."
+    );
+    let hub = Error::Call(Box::new(
+        unavailable.with_reason(ErrorReason::HubUnreachable),
+    ));
+    assert_eq!(words::identify_error(&hub), crate::words::HUB_SILENT);
+    let invalid = Error::Call(Box::new(RpcError::new(ErrorCode::Invalid, "invalid")));
+    assert_eq!(
+        words::search_error(&invalid),
+        "Check the artist and album names."
+    );
+    assert_eq!(
+        words::identify_error(&invalid),
+        "Check the selected edition."
+    );
 }

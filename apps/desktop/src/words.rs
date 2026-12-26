@@ -524,11 +524,21 @@ pub(crate) mod credits {
         (!said.is_empty()).then(|| said.join(" "))
     }
 
+    pub(crate) fn search_error(error: &Error) -> String {
+        if matches!(error, Error::Call(call) if call.kind() == ErrorCode::Invalid) {
+            return "Check the artist and album names.".into();
+        }
+        identify_error(error)
+    }
+
     pub(crate) fn identify_error(error: &Error) -> String {
-        let Error::Call(call) = error else {
-            return HUB_SILENT.into();
+        let call = match error {
+            Error::Call(call) => call,
+            Error::Transport(_) | Error::Timeout { .. } => return HUB_SILENT.into(),
+            _ => return "Couldn’t identify the album.".into(),
         };
         match call.reason() {
+            Some(ErrorReason::HubUnreachable) => HUB_SILENT.into(),
             Some(ErrorReason::LookupsOff) => "MusicBrainz lookups are off.".into(),
             Some(ErrorReason::NotBuilt) => "MusicBrainz lookups aren’t available.".into(),
             Some(ErrorReason::Busy) => {
@@ -543,8 +553,8 @@ pub(crate) mod credits {
                 );
                 format!("MusicBrainz is busy. {wait}")
             }
-            _ if call.kind() == ErrorCode::Invalid => "Check the artist and album names.".into(),
-            _ if call.kind() == ErrorCode::Unavailable => HUB_SILENT.into(),
+            _ if call.kind() == ErrorCode::Invalid => "Check the selected edition.".into(),
+            _ if call.kind() == ErrorCode::Unavailable => "MusicBrainz isn't answering.".into(),
             _ => failure("Couldn’t identify the album", error),
         }
     }

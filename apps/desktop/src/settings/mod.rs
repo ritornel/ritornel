@@ -175,6 +175,9 @@ pub(crate) fn open(section: Option<Section>, cx: &mut App) {
         return;
     }
     let model = model::new(link, quiet, cx);
+    model.update(cx, |model, cx| {
+        model.show_library(section == Section::Library, cx)
+    });
     cx.spawn(async move |cx| {
         let asked = Instant::now();
         while asked.elapsed() < SHOW_WITHIN && !cx.update(|cx| model.read(cx).ready(cx)) {

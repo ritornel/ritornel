@@ -34,6 +34,14 @@ pub fn set_modal(scope: Option<FocusHandle>, window: &Window, cx: &mut App) {
     }
 }
 
+/// Releases a modal dismissed outside a window update, without disturbing
+/// another modal that may have taken its place.
+pub fn clear_modal(scope: &FocusHandle, cx: &mut App) {
+    cx.default_global::<ModalState>()
+        .active
+        .retain(|(_, active)| active != scope);
+}
+
 /// Tags interactive controls built inside `f` as belonging to the modal rooted
 /// at `scope` so their AccessKit actions stay active while that modal is open.
 pub fn within_modal<R>(scope: &FocusHandle, f: impl FnOnce() -> R) -> R {

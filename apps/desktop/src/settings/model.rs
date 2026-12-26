@@ -112,6 +112,31 @@ impl Zones {
     }
 }
 
+/// Settings windows share the app connection. Order topic changes even when
+/// a window reopens before the previous unsubscribe has finished.
+#[derive(Default)]
+struct LookupTopic(Option<tokio::task::JoinHandle<()>>);
+impl gpui::Global for LookupTopic {}
+
+fn follow_lookups(net: &Net, open: bool, cx: &mut gpui::App) -> tokio::sync::oneshot::Receiver<()> {
+    let topic = cx.default_global::<LookupTopic>();
+    let previous = topic.0.take();
+    let client = net.client.clone();
+    let (done, ready) = tokio::sync::oneshot::channel();
+    topic.0 = Some(net.rt().spawn(async move {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        if open {
+            let _ = client.subscribe(&[Topic::Lookups]).await;
+        } else {
+            let _ = client.unsubscribe(&[Topic::Lookups]).await;
+        }
+        let _ = done.send(());
+    }));
+    ready
+}
+
 pub(crate) struct Model {
     link: Entity<Link>,
     /// The music folders, or `None` until read.
@@ -121,6 +146,7 @@ pub(crate) struct Model {
     sources_read: u64,
     pub lookups: Option<LookupsStatus>,
     library_open: bool,
+    following: Option<Arc<Net>>,
     lookup_read: Option<Task<()>>,
     lookup_again: bool,
     _matches: Subscription,
@@ -335,7 +361,7 @@ impl Model {
     pub(crate) fn new(link: Entity<Link>, quiet: bool, cx: &mut Context<Self>) -> Self {
         let matches = cx.subscribe(&link, |model: &mut Self, _, hint: &CreditsChanged, cx| {
             if hint.identification.is_some() {
-                model.read_lookups(false, cx);
+                model.read_lookups(cx);
             }
         });
         let followed = cx.subscribe(&link, |model, _, event: &LinkEvent, cx| match event {
@@ -364,11 +390,11 @@ impl Model {
                 model.adding = None;
                 cx.notify();
             }
-            LinkEvent::Server(Event::Lookups) => model.read_lookups(false, cx),
+            LinkEvent::Server(Event::Lookups) => model.read_lookups(cx),
             LinkEvent::Server(Event::Library(event))
                 if event.changed.contains(&LibraryChange::Identification) =>
             {
-                model.read_lookups(false, cx);
+                model.read_lookups(cx);
             }
             LinkEvent::Server(Event::Jobs(event)) => model.heard_job(event.job.clone(), cx),
             LinkEvent::Server(_) => cx.notify(),
@@ -402,6 +428,7 @@ impl Model {
             sources: None,
             scans: HashMap::new(),
             library_open: false,
+            following: None,
             lookups: None,
             lookup_read: None,
             lookup_again: false,
@@ -428,6 +455,7 @@ impl Model {
             _link: followed,
             _date: typed,
         };
+        cx.on_release(|model, cx| model.stop_lookups(cx)).detach();
         model.read_all(cx);
         model
     }
@@ -452,7 +480,10 @@ impl Model {
 
     /// Whether what the window is first fitted to has been read.
     pub(crate) fn ready(&self, cx: &gpui::App) -> bool {
-        self.net(cx).is_some() && self.sources.is_some() && self.lastfm.is_some()
+        self.net(cx).is_some()
+            && self.sources.is_some()
+            && self.lastfm.is_some()
+            && self.lookup_read.is_none()
     }
 
     pub(crate) fn read_all(&mut self, cx: &mut Context<Self>) {
@@ -461,45 +492,75 @@ impl Model {
         self.read_lastfm(cx);
         self.read_zones(cx);
         self.read_status(cx);
-        self.read_lookups(true, cx);
+        if self.library_open {
+            self.read_lookups(cx);
+        }
     }
 
     pub(super) fn show_library(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.library_open == open {
+            return;
+        }
         self.library_open = open;
-        self.read_lookups(true, cx);
+        if open {
+            self.read_lookups(cx);
+        } else {
+            self.stop_lookups(cx);
+        }
+    }
+
+    fn stop_lookups(&mut self, cx: &mut gpui::App) {
+        self.lookup_read = None;
+        self.lookup_again = false;
+        if let Some(net) = self.following.take() {
+            drop(follow_lookups(&net, false, cx));
+        }
     }
 
     /// Subscribe before the first snapshot. Collapse hints during a read
     /// into one follow-up, even while the job reports every few files.
-    fn read_lookups(&mut self, subscribe: bool, cx: &mut Context<Self>) {
-        let Some(net) = self.net(cx) else { return };
-        if !self.library_open || !net.holds || !net.client.can::<LookupsStatusCall>() {
-            self.lookups = None;
-            self.lookup_read = None;
+    fn read_lookups(&mut self, cx: &mut Context<Self>) {
+        if !self.library_open {
             return;
         }
-        if !subscribe && self.lookup_read.is_some() {
+        let Some(net) = self.net(cx) else { return };
+        if !net.holds || !net.client.can::<LookupsStatusCall>() {
+            self.lookups = None;
+            self.stop_lookups(cx);
+            return;
+        }
+        if self.lookup_read.is_some() {
             self.lookup_again = true;
             return;
         }
         self.lookup_again = false;
+        let subscribed = self.following.is_none().then(|| {
+            self.following = Some(net.clone());
+            follow_lookups(&net, true, cx)
+        });
         let client = net.client.clone();
         let read = net.rt().spawn(async move {
-            if subscribe {
-                let _ = client.subscribe(&[Topic::Lookups]).await;
+            if let Some(ready) = subscribed {
+                let _ = ready.await;
             }
             client.call::<LookupsStatusCall>(&NoParams {}).await
         });
         self.lookup_read = Some(cx.spawn(async move |model, cx| {
             let answer = read.await;
             let _ = model.update(cx, |model, cx| {
+                if model
+                    .net(cx)
+                    .is_none_or(|current| !current.same_session(&net))
+                {
+                    return;
+                }
                 model.lookup_read = None;
                 if let Ok(Ok(status)) = answer {
                     model.lookups = Some(status);
                     cx.notify();
                 }
                 if model.lookup_again {
-                    model.read_lookups(false, cx);
+                    model.read_lookups(cx);
                 }
             });
         }));
@@ -695,6 +756,7 @@ impl Model {
     /// it stands for the next server if a read of it fails or is late.
     fn forget_reads(&mut self) {
         self.lookups = None;
+        self.following = None;
         self.lookup_read = None;
         self.sources = None;
         self.pictures = None;
@@ -703,9 +765,7 @@ impl Model {
     }
 
     fn heard_job(&mut self, job: Job, cx: &mut Context<Self>) {
-        if job.kind == "identify" {
-            self.read_lookups(false, cx);
-        } else if let Some(source) = scanned(&job) {
+        if let Some(source) = scanned(&job) {
             let prior = self.scans.get(&source);
             let new_job = prior.is_none_or(|kept| kept.job_id != job.job_id);
             let tied = prior.is_some_and(|kept| new_job && kept.created_at_ms == job.created_at_ms);
@@ -1806,6 +1866,7 @@ mod tests {
                         None,
                     ))),
                     "events.subscribe" => Ok(json!({"topics":["lookups"]})),
+                    "events.unsubscribe" => Ok(json!({"topics":[]})),
                     "lookups.status" => Ok(lookup_status()),
                     "sources.setWatching" => {
                         let params = request
@@ -2061,12 +2122,31 @@ mod tests {
             status.identification.activity.state = LookupState::Running;
             status.identification.outstanding = Some(1003);
             assert_eq!(line(&status), "Looking up albums · 1,003 to go");
+            status.identification.outstanding = Some(0);
+            assert_eq!(line(&status), "Looking up albums…");
             status.identification.activity.state = LookupState::Waiting;
-            assert_eq!(line(&status), "MusicBrainz not answering");
+            status.identification.outstanding = Some(1);
             status.identification.activity.next_at_ms = Some(3_660_000);
             assert_eq!(
                 line(&status),
-                "MusicBrainz not answering · next try at 01:01"
+                "1,002 matched · 7 need review · 10 unmatched · next try at 1:01"
+            );
+            let mut clock = test_clock();
+            clock.style.hour12 = true;
+            status.identification.decisions = serde_json::from_value(json!([
+                {"outcome":"suggested", "count":1}
+            ]))?;
+            assert_eq!(
+                words::lookups(&status, &clock),
+                "0 matched · 1 needs review · 1,018 unmatched · next try at 1:01 AM"
+            );
+            status.services = serde_json::from_value(json!([{
+                "key":"musicbrainz", "name":"MusicBrainz", "on":{"value":true,"setBy":"default"},
+                "paceMs":1000, "url":{"setBy":"default"}, "resting":{"endsAtMs":3660000}
+            }]))?;
+            assert_eq!(
+                line(&status),
+                "MusicBrainz not answering · next try at 1:01"
             );
             status.identification.activity.state = LookupState::Off;
             assert_eq!(line(&status), "Off");
@@ -2121,7 +2201,20 @@ mod tests {
                 model.update(cx, |m, cx| m.show_library(false, cx));
                 link.update(cx, |_, cx| cx.emit(LinkEvent::Server(Event::Lookups)));
                 wait_until(cx, "closed section", settled);
+                assert_eq!(fake.asked("lookups.status"), if supported { 3 } else { 0 });
+                assert_eq!(model.read_with(cx, |m, _| m.lookups.is_some()), supported);
+                model.update(cx, |m, cx| m.show_library(true, cx));
+                wait_until(cx, "reopen Library", settled);
+                assert_eq!(fake.asked("events.unsubscribe"), usize::from(supported));
+                assert_eq!(
+                    fake.asked("events.subscribe"),
+                    if supported { 2 } else { 0 }
+                );
                 assert_eq!(fake.asked("lookups.status"), if supported { 4 } else { 0 });
+                cx.update(|_| drop(model));
+                wait_until(cx, "Settings closed", |_| {
+                    fake.asked("events.unsubscribe") == if supported { 2 } else { 0 }
+                });
             }
         }
 
