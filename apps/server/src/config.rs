@@ -429,7 +429,7 @@ struct File {
     #[serde(default)]
     identification: IdentificationFile,
     #[serde(default)]
-    artwork: ArtworkFile,
+    artwork: crate::covers::PolicyChanges,
     #[serde(default)]
     musicbrainz: MusicBrainzFile,
 }
@@ -456,21 +456,6 @@ struct IdentificationFile {
     /// test, and one for each step by its kind.
     #[serde(default)]
     policy: toml::Table,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ArtworkFile {
-    /// What differs from the shipped policy: its days, its order, and a table for
-    /// each source, by what it is asked by.
-    #[serde(default)]
-    policy: toml::Table,
-    /// The same for the portraits of artists.
-    #[serde(default)]
-    portrait_policy: toml::Table,
-    /// And for their headers.
-    #[serde(default)]
-    header_policy: toml::Table,
 }
 
 /// Each value is of any type here, so that one of a wrong type is refused by
@@ -856,12 +841,7 @@ fn resolve(
     };
     // One that cannot be used is refused before anything is opened.
     identification.policy()?;
-    let ArtworkFile {
-        policy,
-        portrait_policy,
-        header_policy,
-    } = file.artwork;
-    let artwork = crate::ArtworkRun::new(policy, portrait_policy, header_policy);
+    let artwork = crate::ArtworkRun::new(file.artwork);
     artwork.policies()?;
     Ok(Settings {
         external_players: file
@@ -1716,6 +1696,10 @@ mod tests {
         assert_eq!(
             refused("[artwork.header_policy]\ndiscogs.linked_artist.on = false"),
             "artwork.header_policy in config.toml: there is no source `discogs`"
+        );
+        assert_eq!(
+            refused("[artwork.person_policy]\nfanarttv.artist.on = false"),
+            "artwork.person_policy in config.toml: there is no source `fanarttv`"
         );
     }
 

@@ -14,6 +14,7 @@ fn shipped(role: ArtworkRole) -> &'static str {
         ArtworkRole::Cover => include_str!("covers.toml"),
         ArtworkRole::Portrait => include_str!("portraits.toml"),
         ArtworkRole::Header => include_str!("headers.toml"),
+        ArtworkRole::Person => include_str!("people.toml"),
     }
 }
 
@@ -231,6 +232,12 @@ mod tests {
         assert_eq!(rules(ArtworkRole::Header), headers);
         let portraits = [&headers[..], &["discogs.linked_artist"]].concat();
         assert_eq!(rules(ArtworkRole::Portrait), portraits);
+        let people = [
+            "wikimedia.wikidata",
+            "discogs.linked_artist",
+            "theaudiodb.artist",
+        ];
+        assert_eq!(rules(ArtworkRole::Person), people);
     }
 
     #[test]

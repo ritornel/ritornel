@@ -6,6 +6,8 @@ use image::{DynamicImage, Rgb, RgbImage};
 use super::*;
 use crate::dispatch::corrections::tests::aiff;
 
+mod people;
+
 const ARTIST: &str = "0000000a-0000-4000-8000-000000000000";
 const PLAIN: [u8; 3] = [70, 90, 120];
 
@@ -78,13 +80,18 @@ fn write_by(music: &Path, album: &str, artist: &str, mbid: Option<&str>) {
 impl Fakes {
     /// Has MusicBrainz say what this artist is, with links to these.
     fn is_a(&self, kind: Value, wikidata: Option<&str>, discogs: Option<u64>) {
+        self.knows(ARTIST, kind, wikidata, discogs);
+    }
+
+    /// The same of the artist with this ID.
+    fn knows(&self, id: &str, kind: Value, wikidata: Option<&str>, discogs: Option<u64>) {
         let link = |kind: &str, to: String| json!({"type": kind, "url": {"resource": to}});
         let wikidata = wikidata.map(|id| format!("https://www.wikidata.org/wiki/{id}"));
         let discogs = discogs.map(|id| format!("https://www.discogs.com/artist/{id}"));
         let links = wikidata.map(|to| link("wikidata", to)).into_iter();
         let links: Vec<_> = links.chain(discogs.map(|to| link("discogs", to))).collect();
-        let artist = json!({"id": ARTIST, "type": kind, "relations": links});
-        self.musicbrainz.reply(ARTIST, 200, &artist.to_string());
+        let artist = json!({"id": id, "type": kind, "relations": links});
+        self.musicbrainz.reply(id, 200, &artist.to_string());
     }
 
     /// Has Fanart.tv list these portraits and headers.

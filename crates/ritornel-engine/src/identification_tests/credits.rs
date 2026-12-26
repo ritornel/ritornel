@@ -477,10 +477,11 @@ async fn album_credits_cost() {
                 track_ids: Vec::new(),
                 sections: Vec::new(),
                 more_entries: 0,
+                portrait_sources: Vec::new(),
                 library_revision: evidence.library_revision,
             };
             let tracks = evidence.tracks.iter().map(|(id, _)| (*id).into());
-            fill(&mut answer, tracks.collect(), page).unwrap();
+            fill(&mut answer, tracks.collect(), page, &Default::default()).unwrap();
             let made = began.elapsed();
             let entries: usize = answer.sections.iter().map(|of| of.entries.len()).sum();
             let more = answer.more_entries;

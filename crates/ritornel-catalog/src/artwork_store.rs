@@ -1,11 +1,12 @@
 //! Pictures from online services, as `library.db` stores them: what each source
 //! said when it was asked, the pictures it offered, and which of them shows for an
-//! album or an artist. The server asks the sources, and [`Covers`](crate::covers::Covers) has the
-//! bytes. See docs/internals/artwork.md.
+//! album, an artist or somebody credited. The server asks the sources, and
+//! [`Covers`](crate::covers::Covers) has the bytes. See docs/internals/artwork.md.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 
-use ritornel_contract::{ArtworkSubject, ArtworkTarget};
+use ritornel_contract::{ArtworkSource, ArtworkSubject, ArtworkTarget};
 use ritornel_domain::artwork::{ArtworkRole, KeyKind, Picture};
 use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope};
@@ -29,53 +30,108 @@ pub(crate) type ContentHash = [u8; 32];
 /// The scheme of an artist's MusicBrainz ID.
 pub const ARTIST: &str = "musicbrainz:artist";
 
+/// The scheme of an artist's ID at Discogs.
+pub const DISCOGS_ARTIST: &str = "discogs:artist";
+
 /// The source that says what an artist is and links to.
 const LINKS_FROM: &str = "musicbrainz";
 
-/// What a picture is of: an album, by its release, or an artist.
+/// Somebody that an album credits, by one ID at a service. They are no part of the
+/// library, whether it has an artist of that ID or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArtworkOf {
-    /// What the picture is for.
-    pub role: ArtworkRole,
-    /// The release or the artist.
-    pub id: Id,
+pub enum PersonId {
+    /// Their MusicBrainz ID.
+    MusicBrainz(Id),
+    /// Their number at Discogs, where nobody else knows them.
+    Discogs(u64),
+}
+
+impl PersonId {
+    /// The ID, as a service has it.
+    fn identifier(self) -> Identifier {
+        let (scheme, value) = match self {
+            Self::MusicBrainz(id) => (ARTIST, id.to_string()),
+            Self::Discogs(number) => (DISCOGS_ARTIST, number.to_string()),
+        };
+        Identifier {
+            scheme: scheme.to_owned(),
+            value,
+        }
+    }
+}
+
+/// With its scheme, which is what their pictures are stored by.
+impl fmt::Display for PersonId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Identifier { scheme, value } = self.identifier();
+        write!(f, "{scheme}:{value}")
+    }
+}
+
+/// What a picture is of, and what it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArtworkOf {
+    /// The cover of a release.
+    Cover(Id),
+    /// The portrait of an artist of the library.
+    Portrait(Id),
+    /// The header of an artist of the library.
+    Header(Id),
+    /// The portrait of somebody credited.
+    Person(PersonId),
 }
 
 impl ArtworkOf {
-    /// The cover of a release.
-    pub fn cover(release: Id) -> Self {
-        Self {
-            role: ArtworkRole::Cover,
-            id: release,
+    /// What the picture is for.
+    pub fn role(self) -> ArtworkRole {
+        match self {
+            Self::Cover(_) => ArtworkRole::Cover,
+            Self::Portrait(_) => ArtworkRole::Portrait,
+            Self::Header(_) => ArtworkRole::Header,
+            Self::Person(_) => ArtworkRole::Person,
+        }
+    }
+
+    /// The release or the artist, unless this is of somebody credited.
+    pub fn library_id(self) -> Option<Id> {
+        match self {
+            Self::Cover(id) | Self::Portrait(id) | Self::Header(id) => Some(id),
+            Self::Person(_) => None,
+        }
+    }
+
+    /// What its rows are stored by: the public ID, or that of somebody credited with
+    /// its scheme.
+    pub fn key(self) -> String {
+        match self {
+            Self::Cover(id) | Self::Portrait(id) | Self::Header(id) => id.to_string(),
+            Self::Person(person) => person.to_string(),
+        }
+    }
+
+    /// What a listener chooses a picture for. None is chosen for somebody credited.
+    pub fn target(self) -> Option<ArtworkTarget> {
+        match self {
+            Self::Cover(id) => Some(ArtworkTarget::AlbumCover {
+                release_id: id.into(),
+            }),
+            Self::Portrait(id) => Some(ArtworkTarget::ArtistPortrait {
+                artist_id: id.into(),
+            }),
+            Self::Header(id) => Some(ArtworkTarget::ArtistHeader {
+                artist_id: id.into(),
+            }),
+            Self::Person(_) => None,
         }
     }
 }
 
 impl From<ArtworkTarget> for ArtworkOf {
     fn from(target: ArtworkTarget) -> Self {
-        let (role, id) = match target {
-            ArtworkTarget::AlbumCover { release_id } => (ArtworkRole::Cover, release_id.into()),
-            ArtworkTarget::ArtistPortrait { artist_id } => {
-                (ArtworkRole::Portrait, artist_id.into())
-            }
-            ArtworkTarget::ArtistHeader { artist_id } => (ArtworkRole::Header, artist_id.into()),
-        };
-        Self { role, id }
-    }
-}
-
-impl From<ArtworkOf> for ArtworkTarget {
-    fn from(ArtworkOf { role, id }: ArtworkOf) -> Self {
-        match role {
-            ArtworkRole::Cover => Self::AlbumCover {
-                release_id: id.into(),
-            },
-            ArtworkRole::Portrait => Self::ArtistPortrait {
-                artist_id: id.into(),
-            },
-            ArtworkRole::Header => Self::ArtistHeader {
-                artist_id: id.into(),
-            },
+        match target {
+            ArtworkTarget::AlbumCover { release_id } => Self::Cover(release_id.into()),
+            ArtworkTarget::ArtistPortrait { artist_id } => Self::Portrait(artist_id.into()),
+            ArtworkTarget::ArtistHeader { artist_id } => Self::Header(artist_id.into()),
         }
     }
 }
@@ -96,15 +152,19 @@ impl SubjectRow {
         }
     }
 
+    /// Somebody credited has none.
     pub(crate) fn find(connection: &Connection, of: ArtworkOf) -> Result<Self, Error> {
-        let id = match of.role {
-            ArtworkRole::Cover => release_row(connection, of.id)?,
-            ArtworkRole::Portrait | ArtworkRole::Header => {
-                canonical_id(connection, "artist", of.id)?
-                    .ok_or(Error::NotFound("no such artist"))?
-            }
+        let no_such = || Error::NotFound("no such artist");
+        let id = of.library_id().ok_or_else(no_such)?;
+        let id = if of.role() == ArtworkRole::Cover {
+            release_row(connection, id)?
+        } else {
+            canonical_id(connection, "artist", id)?.ok_or_else(no_such)?
         };
-        Ok(Self { role: of.role, id })
+        Ok(Self {
+            role: of.role(),
+            id,
+        })
     }
 
     /// What `artwork.offers` is asked about, if the library has it.
@@ -126,10 +186,13 @@ impl SubjectRow {
 
     /// What it is, by its public ID.
     pub(crate) fn of(self, connection: &Connection) -> Result<ArtworkOf, Error> {
-        Ok(ArtworkOf {
-            role: self.role,
-            id: public_id(connection, self.id)?,
-        })
+        let id = public_id(connection, self.id)?;
+        match self.role {
+            ArtworkRole::Cover => Ok(ArtworkOf::Cover(id)),
+            ArtworkRole::Portrait => Ok(ArtworkOf::Portrait(id)),
+            ArtworkRole::Header => Ok(ArtworkOf::Header(id)),
+            ArtworkRole::Person => Err(Error::Corrupt("somebody credited has a row")),
+        }
     }
 
     /// The picture that it has of its own: the art of an album's files, or the
@@ -141,13 +204,46 @@ impl SubjectRow {
                 "SELECT image_id AS image FROM artist_image
                  WHERE artist_id = ?1 AND kind = 'portrait'"
             }
-            ArtworkRole::Header => return Ok(None),
+            ArtworkRole::Header | ArtworkRole::Person => return Ok(None),
         };
         let own = connection
             .prepare_cached(sql)?
             .query_row([self.id], |row| row.get("image"))
             .optional()?;
         Ok(own.flatten())
+    }
+}
+
+/// The portraits of people who are credited, each with where it comes from.
+pub type PersonPortraits = BTreeMap<PersonId, (Id, ArtworkSource)>;
+
+/// What the rows about the pictures of a subject have for it.
+struct Stored {
+    role: &'static str,
+    /// Its public ID, or that of somebody credited with its scheme.
+    key: String,
+    /// The row of what the library has.
+    entity: Option<i64>,
+}
+
+impl Stored {
+    fn find(connection: &Connection, of: ArtworkOf) -> Result<Self, Error> {
+        if of.library_id().is_some() {
+            return Self::of_row(connection, SubjectRow::find(connection, of)?);
+        }
+        Ok(Self {
+            role: of.role().name(),
+            key: of.key(),
+            entity: None,
+        })
+    }
+
+    fn of_row(connection: &Connection, subject: SubjectRow) -> Result<Self, Error> {
+        Ok(Self {
+            role: subject.role.name(),
+            key: public_id(connection, subject.id)?.to_string(),
+            entity: Some(subject.id),
+        })
     }
 }
 
@@ -248,14 +344,14 @@ pub enum KnownBy {
         /// Its match in force. It has no ID where there is none.
         matched: MatchIds,
     },
-    /// An artist, by their MusicBrainz ID if they have one. They are never looked
-    /// for by name.
+    /// An artist, by their MusicBrainz ID if they have one, or somebody credited, by
+    /// the ID that they are kept by. They are never looked for by name.
     Artist(Option<Identifier>),
 }
 
 impl SubjectState {
-    /// The ID at a service that it goes by: what an album is matched to, or the
-    /// MusicBrainz ID of an artist.
+    /// The ID at a service that it goes by: what an album is matched to, or that of an
+    /// artist or of somebody credited.
     pub fn matched(&self) -> Option<&Identifier> {
         match &self.known_by {
             KnownBy::Album { matched, .. } => matched.to(),
@@ -332,7 +428,7 @@ fn album(connection: &Connection, release: i64, matched: MatchIds) -> Result<Sub
         )?
         .query_row([release], |row| {
             Ok(SubjectState {
-                of: ArtworkOf::cover(Id::from_bytes(row.get("public_uuid")?)),
+                of: ArtworkOf::Cover(Id::from_bytes(row.get("public_uuid")?)),
                 known_by: KnownBy::Album {
                     artist: row.get("artist")?,
                     title: row.get("title")?,
@@ -360,23 +456,32 @@ pub(crate) fn state_now(
     })
 }
 
+/// The same by what it is. Somebody credited is only what their ID says.
+fn state_of(connection: &Connection, of: ArtworkOf) -> Result<SubjectState, Error> {
+    let ArtworkOf::Person(person) = of else {
+        return state_now(connection, SubjectRow::find(connection, of)?);
+    };
+    Ok(SubjectState {
+        of,
+        known_by: KnownBy::Artist(Some(person.identifier())),
+        has_own_art: false,
+    })
+}
+
 /// Whether a subject still is all that it was when a source was asked for pictures of
 /// it, or a picture was asked for: it has got no picture of its own since, and it has
 /// the same names and match. What a listener chose meanwhile changes none of that.
 fn is_still(connection: &Connection, state: &SubjectState) -> Result<bool, Error> {
-    match SubjectRow::find(connection, state.of) {
-        Ok(row) => Ok(state_now(connection, row)? == *state),
+    match state_of(connection, state.of) {
+        Ok(now) => Ok(now == *state),
         Err(Error::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-/// All that is stored of the pictures of the subject of this row.
-pub(crate) fn record(
-    connection: &Connection,
-    subject: SubjectRow,
-    of: SubjectState,
-) -> Result<ArtworkRecord, Error> {
+/// All that is stored of the pictures of this subject, as it is now.
+pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<ArtworkRecord, Error> {
+    let stored_by = (of.of.role().name(), of.of.key());
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
@@ -386,7 +491,7 @@ pub(crate) fn record(
          WHERE l.subject_kind = ?1 AND l.subject_key = ?2
          ORDER BY l.source, l.key_kind, l.lookup_key, o.source_order",
     )?;
-    let mut stored = stored.query((subject.role.name(), of.of.id.to_string()))?;
+    let mut stored = stored.query((stored_by.0, &stored_by.1))?;
     while let Some(row) = stored.next()? {
         let kind: String = row.get("key_kind")?;
         // A pick's, or one of a later version, which asks by what this one does not.
@@ -427,9 +532,9 @@ pub(crate) fn record(
     let display = connection
         .prepare_cached(
             "SELECT override_own, source, reference FROM artwork_display
-             WHERE subject_kind = ?1 AND entity_id = ?2",
+             WHERE subject_kind = ?1 AND subject_key = ?2",
         )?
-        .query_row((subject.role.name(), subject.id), |row| {
+        .query_row(stored_by, |row| {
             let shown: (Option<_>, Option<_>) = (row.get("source")?, row.get("reference")?);
             Ok((row.get("override_own")?, shown.0.zip(shown.1)))
         })
@@ -456,25 +561,43 @@ pub(crate) fn record(
 /// and [`Covers`](crate::covers::Covers) knows whether its bytes are held.
 pub(crate) fn settle(write: &Write<'_>, subject: SubjectRow) -> Result<(), Error> {
     let connection = write.connection();
-    let (edition, album) = match subject.role {
-        ArtworkRole::Cover => match_in_force(connection, subject.id)?
-            .map(|of| (of.edition, of.album))
-            .unwrap_or_default(),
-        ArtworkRole::Portrait | ArtworkRole::Header => (artist_mbid(connection, subject.id)?, None),
+    let goes_by = if subject.role == ArtworkRole::Cover {
+        match_in_force(connection, subject.id)?.map(MatchIds::from)
+    } else {
+        artist_mbid(connection, subject.id)?.map(by_id)
     };
+    let of = Stored::of_row(connection, subject)?;
+    settle_by(write, &of, goes_by.unwrap_or_default())
+}
+
+/// Whoever goes by one ID, in the form of a match.
+fn by_id(id: Identifier) -> MatchIds {
+    MatchIds {
+        edition: Some(id),
+        album: None,
+    }
+}
+
+/// The same for what goes by these IDs now.
+fn settle_by(
+    write: &Write<'_>,
+    of: &Stored,
+    MatchIds { edition, album }: MatchIds,
+) -> Result<(), Error> {
+    let connection = write.connection();
     let (edition_scheme, edition) = edition.map(|id| (id.scheme, id.value)).unzip();
     let (album_scheme, album) = album.map(|id| (id.scheme, id.value)).unzip();
     let offers = format!(
         "FROM artwork_offer o
          JOIN artwork_lookup l USING (subject_kind, subject_key, source, key_kind, lookup_key)
-         WHERE o.subject_kind = d.subject_kind AND o.entity_id = d.entity_id
+         WHERE o.subject_kind = d.subject_kind AND o.subject_key = d.subject_key
            AND o.key_kind <> '{PICKED}'
            AND (o.image_id, o.source, o.reference) = (d.image_id, d.source, d.reference)
            AND (l.match_scheme IS NULL OR (l.match_scheme, l.match_value) IN (
              VALUES (:edition_scheme, :edition), (:album_scheme, :album)))"
     );
     let said = format!("(SELECT min(o.edition_unsure), o.credit_line, o.credit_url {offers})");
-    let shows = "d.subject_kind = :kind AND d.entity_id = :entity
+    let shows = "d.subject_kind = :kind AND d.subject_key = :key
            AND d.image_id IS NOT NULL AND d.override_own = 0";
     let cleared = connection.execute(
         &format!(
@@ -482,7 +605,7 @@ pub(crate) fn settle(write: &Write<'_>, subject: SubjectRow) -> Result<(), Error
              WHERE {shows} AND NOT EXISTS (SELECT 1 {offers})"
         ),
         named_params! {
-            ":kind": subject.role.name(), ":entity": subject.id,
+            ":kind": of.role, ":key": of.key,
             ":edition_scheme": edition_scheme, ":edition": edition,
             ":album_scheme": album_scheme, ":album": album,
         },
@@ -494,7 +617,7 @@ pub(crate) fn settle(write: &Write<'_>, subject: SubjectRow) -> Result<(), Error
              WHERE {shows} AND (edition_unsure, credit_line, credit_url) IS NOT {said}"
         ),
         named_params! {
-            ":kind": subject.role.name(), ":entity": subject.id,
+            ":kind": of.role, ":key": of.key,
             ":edition_scheme": edition_scheme, ":edition": edition,
             ":album_scheme": album_scheme, ":album": album, ":rev": write.rev(),
         },
@@ -561,17 +684,17 @@ pub(crate) fn offer_row(
     of: &OfferId,
     status: &str,
 ) -> Result<Option<i64>, Error> {
-    let subject = SubjectRow::find(connection, of.of)?;
+    let subject = Stored::find(connection, of.of)?;
     let row = connection
         .prepare_cached(
             "SELECT rowid AS row FROM artwork_offer
-             WHERE subject_kind = ?1 AND entity_id = ?2 AND source = ?3
+             WHERE subject_kind = ?1 AND subject_key = ?2 AND source = ?3
                AND key_kind = ?4 AND lookup_key = ?5 AND reference = ?6 AND status = ?7",
         )?
         .query_row(
             (
-                subject.role.name(),
-                subject.id,
+                subject.role,
+                subject.key,
                 &of.by.source,
                 of.by.kind.name(),
                 &of.by.value,
@@ -628,8 +751,8 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
 /// both keeps its picture.
 fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> {
     let (connection, rev, now) = (write.connection(), write.rev(), write.now_ms());
-    let row = SubjectRow::find(connection, answer.of.of)?;
-    let (role, subject) = (row.role.name(), public_id(connection, row.id)?.to_string());
+    let of = Stored::find(connection, answer.of.of)?;
+    let (role, subject) = (of.role, &of.key);
     let by = &answer.by;
     let kind = by.kind.name();
     // By the release where there is one, also for what its album found: a refusal
@@ -652,7 +775,7 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
            match_value = excluded.match_value, asked_at_ms = excluded.asked_at_ms,
            rev = excluded.rev",
         (
-            role, &subject, row.id, &by.source, kind, &by.value, outcome, scheme, value, now, rev,
+            role, subject, of.entity, &by.source, kind, &by.value, outcome, scheme, value, now, rev,
         ),
     )?;
     let mut offered = connection.prepare_cached(
@@ -674,7 +797,7 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
         let (width, height) = offer.size.unzip();
         let (line, url) = offer.credit.clone().unzip();
         offered.execute(named_params! {
-            ":role": role, ":subject": subject, ":entity": row.id, ":source": by.source,
+            ":role": role, ":subject": subject, ":entity": of.entity, ":source": by.source,
             ":kind": kind,
             ":key": by.value, ":reference": offer.reference, ":order": order,
             ":address": offer.address, ":width": width, ":height": height, ":line": line,
@@ -693,7 +816,7 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
            AND (s.key_kind <> ?6 OR s.subject_kind = 'album_cover')
            AND (s.subject_kind, s.subject_key, s.source, s.reference, s.address)
              = (o.subject_kind, o.subject_key, o.source, o.reference, o.address)",
-        (role, &subject, &by.source, kind, &by.value, PICKED),
+        (role, subject, &by.source, kind, &by.value, PICKED),
     )?;
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
     let mut images = BTreeSet::new();
@@ -705,11 +828,15 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
          RETURNING image_id",
     )?;
     let references = serde_json::to_string(&references)?;
-    let of = (role, &subject, &by.source, kind, &by.value, &references);
-    for image in gone.query_map(of, |row| row.get::<_, Option<i64>>("image_id"))? {
+    let gone_from = (role, subject, &by.source, kind, &by.value, &references);
+    for image in gone.query_map(gone_from, |row| row.get::<_, Option<i64>>("image_id"))? {
         images.extend(image?);
     }
-    settle(write, row)?;
+    let goes_by = match &answer.of.known_by {
+        KnownBy::Album { matched, .. } => matched.clone(),
+        KnownBy::Artist(id) => id.clone().map(by_id).unwrap_or_default(),
+    };
+    settle_by(write, &of, goes_by)?;
     prune(connection, &images)?;
     Ok(())
 }
@@ -734,6 +861,52 @@ fn links(
         })
         .optional()?;
     Ok(links)
+}
+
+/// The portraits that show for these people, with where each comes from. That of somebody
+/// who may have none, by what MusicBrainz said that they are, is left out.
+pub(crate) fn person_portraits(
+    connection: &Connection,
+    people: &BTreeSet<PersonId>,
+    may_have: impl Fn(&StoredLinks) -> bool,
+) -> Result<PersonPortraits, Error> {
+    let mut one = connection.prepare_cached(
+        "SELECT p.public_uuid, d.source, d.credit_line, d.credit_url
+         FROM artwork_display d JOIN image p ON p.id = d.image_id
+         WHERE d.subject_kind = 'person_portrait' AND d.subject_key = ?1",
+    )?;
+    let mut portraits = BTreeMap::new();
+    for person in people {
+        let shown = one.query_row([person.to_string()], |row| {
+            let source = ArtworkSource {
+                source: row.get("source")?,
+                credit: row.get("credit_line")?,
+                credit_url: row.get("credit_url")?,
+            };
+            Ok((Id::from_bytes(row.get("public_uuid")?), source))
+        });
+        let Some(shown) = shown.optional()? else {
+            continue;
+        };
+        let links = links(connection, LINKS_FROM, &person.identifier())?;
+        if links.as_ref().is_none_or(&may_have) {
+            portraits.insert(*person, shown);
+        }
+    }
+    Ok(portraits)
+}
+
+/// Has no portrait show for somebody credited.
+pub(crate) fn hide_person(write: &Write<'_>, person: PersonId) -> Result<(), Error> {
+    let hidden = write.connection().execute(
+        "DELETE FROM artwork_display
+         WHERE subject_kind = 'person_portrait' AND subject_key = ?1",
+        [person.to_string()],
+    )?;
+    if hidden > 0 {
+        write.touch(InvalidationSet::ARTWORK);
+    }
+    Ok(())
 }
 
 /// The artists that a picture is wanted for: see [`Catalog::artwork_wanted`].
@@ -783,15 +956,19 @@ impl Catalog {
     /// What a picture is wanted for in this role, with what is stored of each: the
     /// most played first, and of those played alike the one that came into the
     /// library last. Those that have a picture of their own, or that a listener said
-    /// what shows for, are left out, and so are artists without a MusicBrainz ID.
+    /// what shows for, are left out, and so are artists without a MusicBrainz ID. Nobody
+    /// is wanted for being credited.
     pub fn artwork_wanted(&self, role: ArtworkRole) -> Result<Vec<ArtworkRecord>, Error> {
         self.read_snapshot(|connection| {
             let mut records = Vec::new();
+            if role == ArtworkRole::Person {
+                return Ok(records);
+            }
             if role != ArtworkRole::Cover {
                 for id in artists_wanted(connection, role)? {
                     let subject = SubjectRow { role, id };
                     let state = state_now(connection, subject)?;
-                    let record = record(connection, subject, state)?;
+                    let record = record(connection, state)?;
                     // One who has lost it may still show what was found by it.
                     if record.of.matched().is_some() || record.shown.is_some() {
                         records.push(record);
@@ -813,23 +990,19 @@ impl Catalog {
             )?;
             for id in wanted {
                 let of = album(connection, id, matches.remove(&id).unwrap_or_default())?;
-                records.push(record(connection, SubjectRow::cover(id), of)?);
+                records.push(record(connection, of)?);
             }
             Ok(records)
         })
     }
 
-    /// One album or artist, with what is stored of its pictures for this role. `None`
-    /// when there is no such one.
+    /// One album, artist or person, with what is stored of its pictures for this role.
+    /// `None` when there is no such album or artist.
     pub fn artwork_record(&self, of: ArtworkOf) -> Result<Option<ArtworkRecord>, Error> {
-        self.read_snapshot(|connection| {
-            let subject = match SubjectRow::find(connection, of) {
-                Ok(subject) => subject,
-                Err(Error::NotFound(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            let of = state_now(connection, subject)?;
-            record(connection, subject, of).map(Some)
+        self.read_snapshot(|connection| match state_of(connection, of) {
+            Ok(of) => record(connection, of).map(Some),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
         })
     }
 
@@ -882,12 +1055,12 @@ impl Catalog {
     ) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
-            let subject = SubjectRow::find(connection, of)?;
+            let subject = Stored::find(connection, of)?;
             let hidden = connection.execute(
                 "DELETE FROM artwork_display
-                 WHERE subject_kind = ?1 AND entity_id = ?2 AND override_own = 0
+                 WHERE subject_kind = ?1 AND subject_key = ?2 AND override_own = 0
                    AND source = ?3 AND reference = ?4",
-                (subject.role.name(), subject.id, &source, &reference),
+                (subject.role, subject.key, &source, &reference),
             )?;
             if hidden == 0 {
                 return Ok(None);

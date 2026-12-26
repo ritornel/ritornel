@@ -1,6 +1,7 @@
 //! Arranges the merged credits of an album as its page shows them: under
 //! headings, one entry for each person, with what they did in words.
 
+mod company;
 mod roles;
 mod words;
 
@@ -71,6 +72,9 @@ pub struct Entry {
     pub same_name: bool,
     /// Whether they stand for nobody in particular.
     pub placeholder: bool,
+    /// Whether all that they did is what a company does, as the studio does that an
+    /// album was recorded at.
+    pub is_company: bool,
     /// The releases whose credits put them here, and told what they did.
     pub releases: BTreeSet<Identifier>,
 }
@@ -89,6 +93,14 @@ pub struct EntryRole {
     /// Whether nobody says what they did, and this is only the word for the
     /// class.
     pub implied: bool,
+}
+
+impl Entry {
+    /// Whether they may have a portrait: they are somebody in particular, and not only
+    /// credited as a company is.
+    pub fn may_have_portrait(&self) -> bool {
+        !self.placeholder && !self.is_company
+    }
 }
 
 impl Heading {
@@ -152,6 +164,11 @@ pub fn arrange(
             let labels = labels(&behind, words);
             let releases: Vec<Identifier> = behind.releases(&labels).collect();
             let assists = !labels.is_empty() && labels.iter().all(|of| of.assists);
+            let is_company = if labels.is_empty() {
+                behind.is_company()
+            } else {
+                labels.iter().all(|of| of.is_company)
+            };
             let heading = if heading == SOUND && assists {
                 Heading::Assistants
             } else {
@@ -183,6 +200,7 @@ pub fn arrange(
                     None => entry.roles.push(role),
                 }
             }
+            entry.is_company &= is_company;
             entry.releases.extend(releases);
             entry.tracks.extend(tracks);
         }
@@ -217,6 +235,7 @@ fn entry_of(of: &Credited) -> Entry {
         tracks: BTreeSet::new(),
         same_name: of.same_name,
         placeholder: of.placeholder,
+        is_company: true,
         releases: BTreeSet::new(),
     }
 }

@@ -260,6 +260,7 @@ What a hub sends by itself, and to whom:
 | Fanart.tv, TheAudioDB | The MusicBrainz ID of an artist, and the key that the service is asked with | Artists | `fanarttv`, `theaudiodb` |
 | Wikidata, Wikimedia Commons | The Wikidata item that MusicBrainz links an artist to, and the names of its files | Artists for whom the two before have too little | `wikimedia` |
 | Discogs | The Discogs number that MusicBrainz links an artist to, with the token | Artists without a portrait by then | `discogs` |
+| MusicBrainz, Wikidata, Wikimedia Commons, Discogs, TheAudioDB | The same IDs of the people that an album credits, or the Discogs number in the credit | Those whose credits a client reads | As above |
 
 When a listener has the covers of one album looked for (`artwork.look`), what the rows of the Cover Art Archive and iTunes say is sent holds for that album whether it has art or not, and whatever was found before (["The chooser" in `docs/internals/artwork.md`](artwork.md#the-chooser)).
 

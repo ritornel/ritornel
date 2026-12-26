@@ -1,4 +1,4 @@
-//! What the pictures of an album or an artist are looked for by, from what the
+//! What the pictures of an album, an artist or somebody credited are looked for by, from what the
 //! library and the credits have stored of them. It asks nobody itself. See "Which cover comes
 //! first" in docs/internals/plugins.md.
 
@@ -8,8 +8,8 @@ pub use ritornel_catalog::artwork_decisions::{
     ArtworkChoices, ChosenPicture, MissingPick, NewChoice, PickedPicture, StoredPicture,
 };
 pub use ritornel_catalog::artwork_store::{
-    ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, KnownBy, OfferId,
-    StoredAnswer, StoredLinks, SubjectState,
+    ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, DISCOGS_ARTIST,
+    KnownBy, OfferId, PersonId, StoredAnswer, StoredLinks, SubjectState,
 };
 pub use ritornel_domain::artwork::{
     Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Picture, Rule,
@@ -69,11 +69,12 @@ impl LinkedRelease {
     }
 }
 
-/// An artist, as far as pictures of them are looked for.
+/// An artist or somebody credited, as far as pictures of them are looked for.
 #[derive(Debug, Clone, Default)]
 pub struct ArtistInput<'a> {
-    /// Their MusicBrainz ID. Without one nobody is asked.
-    pub mbid: Option<&'a Identifier>,
+    /// Their MusicBrainz ID, or that at Discogs of somebody credited whom only Discogs
+    /// knows. Without one nobody is asked.
+    pub id: Option<&'a Identifier>,
     /// What MusicBrainz said of them. `None` while that is not known.
     pub links: Option<&'a SubjectLinks>,
 }
@@ -155,7 +156,7 @@ fn stored_value(by: &PictureKey) -> String {
 pub fn kind_for(role: ArtworkRole) -> PictureKind {
     match role {
         ArtworkRole::Cover => PictureKind::AlbumCover,
-        ArtworkRole::Portrait => PictureKind::ArtistPortrait,
+        ArtworkRole::Portrait | ArtworkRole::Person => PictureKind::ArtistPortrait,
         ArtworkRole::Header => PictureKind::ArtistHeader,
     }
 }
@@ -269,14 +270,18 @@ fn key_at(
 
 impl LookedFor for ArtistInput<'_> {
     fn by(&self, kind: KeyKind, _source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)> {
-        let mbid = external(self.mbid?).mbid_of(ARTIST)?;
+        let id = external(self.id?);
+        if id.scheme == DISCOGS_ARTIST {
+            return (kind == KeyKind::LinkedArtist).then_some((PictureKey::Id(id), None));
+        }
+        let mbid = id.mbid_of(ARTIST)?;
         if is_placeholder(&mbid) {
             return None;
         }
         let (scheme, value) = match kind {
             KeyKind::Artist => (ARTIST, mbid),
             KeyKind::Wikidata => ("wikidata", self.links?.wikidata.clone()?),
-            KeyKind::LinkedArtist => ("discogs:artist", self.links?.discogs.clone()?),
+            KeyKind::LinkedArtist => (DISCOGS_ARTIST, self.links?.discogs.clone()?),
             KeyKind::Release
             | KeyKind::ReleaseGroup
             | KeyKind::Barcode
@@ -290,7 +295,7 @@ impl LookedFor for ArtistInput<'_> {
     fn still_has(&self, by: &AskedBy) -> bool {
         match self.by(by.kind, &by.source) {
             Some((key, _)) => stored_value(&key) == by.value,
-            None => self.mbid.is_some() && self.links.is_none() && by.kind != KeyKind::Artist,
+            None => self.id.is_some() && self.links.is_none() && by.kind != KeyKind::Artist,
         }
     }
 }
@@ -864,7 +869,7 @@ mod tests {
         };
         let lower = "0000000a-0000-4000-8000-000000000000";
         let mut artist = ArtistInput {
-            mbid: Some(&mbid),
+            id: Some(&mbid),
             links: Some(&links),
         };
         assert_eq!(by(&artist), [lower, lower, "Q42", "72"]);
@@ -881,10 +886,19 @@ mod tests {
         assert_eq!(by(&ArtistInput::default()), [""; 0]);
         for nobody in ["89ad4ac3-39f7-470e-963a-56509c546377", "no ID"] {
             let nobody = ArtistInput {
-                mbid: Some(&id(ARTIST, nobody)),
+                id: Some(&id(ARTIST, nobody)),
                 links: Some(&links),
             };
             assert_eq!(by(&nobody), [""; 0]);
         }
+        let at_discogs = id(DISCOGS_ARTIST, "72");
+        let mut credited = ArtistInput {
+            id: Some(&at_discogs),
+            links: None,
+        };
+        assert_eq!(by(&credited), ["72"]);
+        // It is their own ID, whatever anybody links to.
+        credited.links = Some(&links);
+        assert_eq!(by(&credited), ["72"]);
     }
 }

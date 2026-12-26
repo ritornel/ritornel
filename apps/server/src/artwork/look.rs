@@ -163,7 +163,7 @@ pub(super) fn left(
     let offers = stored.map(|answer| &answer.offers[..]).unwrap_or_default();
     if !tried.contains(&Tried::Key(by)) {
         if let Some(told) = &key.told {
-            let told = stored_offers(wanted.of().role, told);
+            let told = stored_offers(wanted.of().role(), told);
             if !told.iter().eq(offers.iter().map(|(offer, _)| offer)) {
                 return Some(Step::Keep(key.clone()));
             }
@@ -199,7 +199,7 @@ fn ahead(
     (of, source): (ArtworkOf, &str),
     tried: &HashSet<Tried>,
 ) -> Result<Option<Ahead>, Error> {
-    let of_source = services.by_key(of.role, source).cloned();
+    let of_source = services.by_key(of.role(), source).cloned();
     let mut picks = library.missing_picks()?.into_iter();
     let pick = picks.find(|pick| pick.of == of && pick.picked.source == source);
     let pick = pick.filter(|pick| !tried.contains(&Tried::pick(pick)));
@@ -218,7 +218,7 @@ fn ahead(
     {
         return Ok(Some(Ahead::Step(Box::new((wanted, Step::Learn(from, id))))));
     }
-    let policy = services.policies.of(of.role);
+    let policy = services.policies.of(of.role());
     let keys = artwork_keys(&*wanted.input(), policy, of_source.as_slice());
     let step = keys
         .iter()
@@ -411,7 +411,7 @@ mod tests {
     /// on, and what failed is asked for again.
     #[test]
     fn lane_that_is_looked_at_again_does_not_end() {
-        let of = ArtworkOf::cover(ritornel_engine::Id::from_bytes([7; 16]));
+        let of = ArtworkOf::Cover(ritornel_engine::Id::from_bytes([7; 16]));
         let looks = Looks::default();
         let (lane, count) = ((of, "tin"), looks.count());
         looks.begin(of, vec!["tin"]);

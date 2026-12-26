@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{Basis, Identifier, Role};
 use super::EntryRole;
+use super::company::is_company_role;
 use super::words::{Kind, Mark, Marks, Rank, Terms, Words};
 
 /// The listener's tracks, by place from 0.
@@ -33,6 +34,14 @@ pub(super) struct Behind<'a> {
 }
 
 impl Behind<'_> {
+    /// Whether whatever credited them has only a company's roles, also where no role of
+    /// theirs is printed because the editions disagree.
+    pub(super) fn is_company(&self) -> bool {
+        let said = self.editions.iter().chain(&self.recordings);
+        let mut roles = said.flat_map(|said| &said.roles).peekable();
+        roles.peek().is_some() && roles.all(|(role, _)| is_company_role(&role.name))
+    }
+
     /// The releases that these labels are from. The evidence of recordings counts
     /// where it credited them, or named what the editions left open.
     pub(super) fn releases(&self, labels: &[Label]) -> impl Iterator<Item = Identifier> {
@@ -53,6 +62,8 @@ pub(super) struct Label {
     pub(super) rank: Rank,
     /// Whether it is an assistant's work.
     pub(super) assists: bool,
+    /// Whether only a company has this role.
+    pub(super) is_company: bool,
 }
 
 /// A role as one source has it. Roles of two sources are two roles, also when
@@ -115,6 +126,7 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
         let worded = word(task);
         if worded.kind != Kind::Presence || !marks.is_empty() {
             let (rank, assists) = (worded.rank(marks), marks.contains(&Mark::Assistant));
+            let is_company = task.1.first().is_some_and(|role| is_company_role(role));
             let alike = printed
                 .entry(worded.label(marks))
                 .or_insert_with(|| Printed {
@@ -123,6 +135,7 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
                     basis: BTreeSet::new(),
                     rank,
                     assists,
+                    is_company,
                 });
             alike.variants.insert(variant);
             alike.tracks.extend(tracks);
@@ -131,6 +144,7 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
             // with a mark.
             alike.rank = alike.rank.min(rank);
             alike.assists &= assists;
+            alike.is_company &= is_company;
         }
     }
 
@@ -174,6 +188,7 @@ pub(super) fn labels(behind: &Behind<'_>, words: &Words) -> Vec<Label> {
             },
             rank: of.rank,
             assists: of.assists,
+            is_company: of.is_company,
         })
     });
     labels.collect()
@@ -296,6 +311,7 @@ struct Printed<'s, 'a> {
     basis: BTreeSet<Basis>,
     rank: Rank,
     assists: bool,
+    is_company: bool,
 }
 
 impl Printed<'_, '_> {

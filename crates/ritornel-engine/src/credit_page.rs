@@ -4,20 +4,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ritornel_catalog::artwork_store::{ARTIST, DISCOGS_ARTIST, PersonId, PersonPortraits};
 pub use ritornel_catalog::credit_store::{CreditEvidence, MatchEvidence};
 use ritornel_contract::{
-    AlbumCredits, CreditEntry, CreditHeading, CreditRole, CreditSection, MAX_CREDITS_BYTES,
-    MAX_ENTRY_ROLES, TrackId, TrackSpan,
+    AlbumCredits, CreditEntry, CreditHeading, CreditRole, CreditSection, ImageId,
+    MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackId, TrackSpan,
 };
-pub use ritornel_domain::credits::Words;
-use ritornel_domain::credits::{Entry, EntryRole, Heading, Page, Release, Section, arrange, merge};
+use ritornel_domain::credits::{Entry, EntryRole, Heading, Key, Release, Section, arrange, merge};
+pub use ritornel_domain::credits::{Page, Words};
 use ritornel_domain::identify::{Identifier, Policy, shortened};
-use ritornel_source::ReleaseCredits;
+use ritornel_source::{ReleaseCredits, is_placeholder};
 use serde::Serialize;
 
 use crate::album_credits::{identifier, release};
 use crate::credit_sources::{
-    Document, Linked, MOST_EDITIONS, Matched, Said, Stored, Subject, credits_in,
+    Document, Linked, MOST_EDITIONS, Matched, Said, Stored, Subject, credits_in, external,
 };
 
 /// What counts in an album's credits, as the services said it.
@@ -148,23 +149,72 @@ impl Counted {
     }
 }
 
+/// Whom to show a portrait of beside an entry: somebody in particular with an ID, who
+/// is not only credited as a company is.
+///
+/// Where a source has them at MusicBrainz and another at Discogs, it is the MusicBrainz
+/// ID alone. That both are one person is only taken from their name, for this album
+/// ([`Credited::keys`](ritornel_domain::credits::Credited::keys)), and a picture is kept
+/// for all albums. Their ID at Discogs is then the one that MusicBrainz links to. That
+/// holds where the MusicBrainz ID is none that can be used as well: they get none then.
+fn person_of(entry: &Entry) -> Option<PersonId> {
+    if !entry.may_have_portrait() {
+        return None;
+    }
+    let ids = || {
+        entry.keys.iter().filter_map(|key| match key {
+            Key::Id(id) => Some(external(id)),
+            Key::Name(_) => None,
+        })
+    };
+    if let Some(id) = ids().find(|id| id.scheme == ARTIST) {
+        let mbid = id.mbid_of(ARTIST).filter(|mbid| !is_placeholder(mbid))?;
+        return mbid.parse().ok().map(PersonId::MusicBrainz);
+    }
+    let mut at_discogs = ids().filter(|id| id.scheme == DISCOGS_ARTIST);
+    let number = at_discogs.next()?.value;
+    let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+    let number = number.parse().ok().filter(|number| *number > 0);
+    number.filter(|_| is_number).map(PersonId::Discogs)
+}
+
+/// Everybody on a page who may have a portrait.
+pub fn people_on(page: &Page) -> BTreeSet<PersonId> {
+    let sections = page.first.iter().chain(&page.later);
+    let entries = sections.flat_map(|of| &of.entries);
+    entries.filter_map(person_of).collect()
+}
+
+/// What went into an answer.
+#[derive(Debug, Default)]
+pub struct Filled {
+    /// The releases that the entries in it are from.
+    pub from: BTreeSet<Identifier>,
+    /// Whoever in it may have a portrait and has none yet, each once, in order.
+    pub without_portrait: Vec<PersonId>,
+}
+
 /// Puts a page into the answer, which has neither tracks nor sections yet, as
-/// far as it fits. Gives the releases that the entries in it are from.
+/// far as it fits. Portraits have the room that the entries leave.
 pub fn fill(
     answer: &mut AlbumCredits,
     tracks: Vec<TrackId>,
     page: Page,
-) -> Result<BTreeSet<Identifier>, crate::Error> {
-    fill_to(answer, tracks, page, MAX_CREDITS_BYTES)
+    portraits: &PersonPortraits,
+) -> Result<Filled, crate::Error> {
+    fill_to(answer, tracks, page, portraits, MAX_CREDITS_BYTES)
 }
 
 fn fill_to(
     answer: &mut AlbumCredits,
     tracks: Vec<TrackId>,
     page: Page,
+    portraits: &PersonPortraits,
     most: usize,
-) -> Result<BTreeSet<Identifier>, crate::Error> {
-    let mut from = BTreeSet::new();
+) -> Result<Filled, crate::Error> {
+    let mut filled = Filled::default();
+    // Who each entry in the answer is, in order.
+    let mut people = Vec::new();
     let first = page.first.into_iter().map(|section| (section, false));
     let secondary = page.later.into_iter().map(|section| (section, true));
     let sections: Vec<_> = first.chain(secondary).collect();
@@ -174,7 +224,7 @@ fn fill_to(
     let with_tracks = bytes(answer)? + bytes(&tracks)? + 10;
     let Some(mut left) = most.checked_sub(with_tracks) else {
         answer.more_entries = count(all);
-        return Ok(from);
+        return Ok(filled);
     };
     let mut listed = 0;
     for (Section { heading, entries }, secondary) in sections {
@@ -185,7 +235,7 @@ fn fill_to(
         };
         let mut heading = bytes(&section)? + 1;
         for of in entries {
-            let releases = of.releases.clone();
+            let (releases, person) = (of.releases.clone(), person_of(&of));
             let entry = entry(of);
             let more = std::mem::take(&mut heading) + bytes(&entry)? + 1;
             // No smaller one after the first that is too much takes its place.
@@ -194,7 +244,8 @@ fn fill_to(
                 break;
             }
             section.entries.push(entry);
-            from.extend(releases);
+            people.push(person);
+            filled.from.extend(releases);
         }
         listed += section.entries.len();
         if !section.entries.is_empty() {
@@ -208,8 +259,43 @@ fn fill_to(
     if listed > 0 {
         answer.track_ids = tracks;
     }
-    Ok(from)
+    let entries = answer.sections.iter_mut().flat_map(|of| &mut of.entries);
+    for (entry, person) in entries.zip(people) {
+        let Some(person) = person else { continue };
+        let Some((art, source)) = portraits.get(&person) else {
+            if !filled.without_portrait.contains(&person) {
+                filled.without_portrait.push(person);
+            }
+            continue;
+        };
+        let art = ImageId::from(*art);
+        let sources = &mut answer.portrait_sources;
+        let is_new = !sources.contains(source);
+        let mut more = IMAGE_FIELD.len() + bytes(&art)?;
+        if is_new {
+            more += bytes(source)? + 1;
+            more += if sources.is_empty() {
+                SOURCES_FIELD.len()
+            } else {
+                0
+            };
+        }
+        // One that does not fit is left out, and the entry stays.
+        let Some(rest) = left.checked_sub(more) else {
+            continue;
+        };
+        left = rest;
+        entry.image_id = Some(art);
+        sources.extend(is_new.then(|| source.clone()));
+    }
+    Ok(filled)
 }
+
+/// What a portrait adds to an entry besides its ID.
+const IMAGE_FIELD: &str = r#","imageId":"#;
+
+/// What the first source of a portrait adds to the answer besides itself.
+const SOURCES_FIELD: &str = r#","portraitSources":[]"#;
 
 /// How many bytes this takes on the wire.
 fn bytes(of: &impl Serialize) -> Result<usize, crate::Error> {
@@ -228,6 +314,7 @@ fn entry(of: Entry) -> CreditEntry {
             .map(role)
             .collect(),
         more_roles: count(more_roles),
+        image_id: None,
     }
 }
 
@@ -271,7 +358,7 @@ fn count(many: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_domain::credits::Key;
+    use ritornel_contract::ArtworkSource;
 
     use super::*;
     use crate::Id;
@@ -293,6 +380,7 @@ mod tests {
             tracks,
             same_name: false,
             placeholder: false,
+            is_company: false,
             releases: BTreeSet::from([release_of(number)]),
         }
     }
@@ -335,9 +423,10 @@ mod tests {
                 "moreDormantChoices": 0, "refusals": [], "moreRefusals": 0},
         });
         let mut answer: AlbumCredits = serde_json::from_value(answer).unwrap();
-        let from = fill_to(&mut answer, track_ids(tracks), page, most).unwrap();
+        let none = PersonPortraits::new();
+        let filled = fill_to(&mut answer, track_ids(tracks), page, &none, most).unwrap();
         assert!(bytes(&answer).unwrap() <= most);
-        (answer, from.len())
+        (answer, filled.from.len())
     }
 
     /// How many entries each section has, and how many more there are.
@@ -420,5 +509,125 @@ mod tests {
         let answer = filled(whole(), 20_000, MAX_CREDITS_BYTES);
         assert_eq!(listed(&answer), (Vec::new(), 8));
         assert_eq!(answer.track_ids, []);
+    }
+
+    /// Somebody with these IDs.
+    fn known(ids: &[(&str, &str)]) -> Entry {
+        let id = |(scheme, value): &(&str, &str)| {
+            Key::Id(Identifier {
+                scheme: (*scheme).to_owned(),
+                value: (*value).to_owned(),
+            })
+        };
+        Entry {
+            keys: ids.iter().map(id).collect(),
+            ..person(1, "Ada Quill", 1)
+        }
+    }
+
+    const MBID: &str = "0000000a-0000-4000-8000-000000000000";
+
+    fn musicbrainz(id: &str) -> PersonId {
+        PersonId::MusicBrainz(id.parse().unwrap())
+    }
+
+    #[test]
+    fn person_goes_by_a_whole_id_alone() {
+        let mbid = Some(musicbrainz(MBID));
+        let discogs = Some(PersonId::Discogs(72));
+        let upper = MBID.to_uppercase();
+        for (ids, is) in [
+            (&[(ARTIST, MBID)][..], mbid),
+            (&[(ARTIST, upper.as_str())], mbid),
+            (&[(DISCOGS_ARTIST, "72")], discogs),
+            // Nobody but their name says that the second is theirs.
+            (&[(DISCOGS_ARTIST, "72"), (ARTIST, MBID)], mbid),
+            (&[(ARTIST, "89ad4ac3-39f7-470e-963a-56509c546377")], None),
+            (&[(ARTIST, "no ID")], None),
+            (&[(DISCOGS_ARTIST, "72"), (ARTIST, "no ID")], None),
+            (&[(ARTIST, "")], None),
+            (&[(DISCOGS_ARTIST, "0")], None),
+            (&[(DISCOGS_ARTIST, "+72")], None),
+            (&[(DISCOGS_ARTIST, "7 2")], None),
+            (&[("discogs:label", "72")], None),
+            (&[], None),
+        ] {
+            assert_eq!(person_of(&known(ids)), is, "{ids:?}");
+        }
+        let entry = known(&[(ARTIST, MBID)]);
+        let company = Entry {
+            is_company: true,
+            ..entry.clone()
+        };
+        let nobody = Entry {
+            placeholder: true,
+            ..entry
+        };
+        assert_eq!((person_of(&company), person_of(&nobody)), (None, None));
+        assert_eq!(person_of(&person(1, "Ada Quill", 1)), None);
+    }
+
+    fn at_discogs(number: usize) -> Entry {
+        Entry {
+            keys: known(&[(DISCOGS_ARTIST, &number.to_string())]).keys,
+            ..person(number, "Ada Quill", 1)
+        }
+    }
+
+    /// The portraits of these people, those of odd numbers from one source.
+    fn portraits(people: std::ops::Range<u64>) -> PersonPortraits {
+        let portrait = |number: u64| {
+            let source = if number % 2 == 1 { 1 } else { number };
+            let source = ArtworkSource {
+                source: "tin".to_owned(),
+                credit: Some("Data by Tin".to_owned()),
+                credit_url: Some(format!("https://tin.example/{source}")),
+            };
+            let art = Id::from_bytes(u128::from(number).to_be_bytes());
+            (PersonId::Discogs(number), (art, source))
+        };
+        people.map(portrait).collect()
+    }
+
+    #[test]
+    fn portrait_goes_to_each_entry_of_a_person() {
+        let people = || (1..=4).map(at_discogs).collect();
+        let mut answer = filled(page(Vec::new(), Vec::new()), 9, MAX_CREDITS_BYTES);
+        let page = page(people(), people());
+        assert_eq!(people_on(&page).len(), 4);
+        let portraits = portraits(1..4);
+        let filled = fill(&mut answer, track_ids(9), page, &portraits).unwrap();
+        // Once, though they are under two headings.
+        assert_eq!(filled.without_portrait, [PersonId::Discogs(4)]);
+        for section in &answer.sections {
+            let shown = section.entries.iter().map(|of| of.image_id);
+            let of = |number| Some(portraits[&PersonId::Discogs(number)].0.into());
+            let expected = [of(1), of(2), of(3), None];
+            assert_eq!(shown.collect::<Vec<_>>(), expected);
+        }
+        let links = answer.portrait_sources.iter();
+        let links: Vec<_> = links.map(|of| of.credit_url.as_deref().unwrap()).collect();
+        assert_eq!(links, ["https://tin.example/1", "https://tin.example/2"]);
+    }
+
+    /// No entry is left out for a portrait, and what is there is within the limit.
+    #[test]
+    fn portraits_have_the_room_that_entries_leave() {
+        let people = || page((1..=6).map(at_discogs).collect(), Vec::new());
+        let without = |most| filled(people(), 9, most);
+        let whole = bytes(&without(usize::MAX)).unwrap();
+        let portraits = portraits(1..7);
+        let mut counts = BTreeSet::new();
+        for most in (whole - 200)..(whole + 1_000) {
+            let mut answer = filled(page(Vec::new(), Vec::new()), 9, usize::MAX);
+            fill_to(&mut answer, track_ids(9), people(), &portraits, most).unwrap();
+            assert!(bytes(&answer).unwrap() <= most, "{most}");
+            assert_eq!(listed(&answer), listed(&without(most)), "{most}");
+            let entries = answer.sections.iter().flat_map(|of| &of.entries);
+            let shown = entries.filter(|of| of.image_id.is_some()).count();
+            assert_eq!(shown == 0, answer.portrait_sources.is_empty(), "{most}");
+            counts.insert(shown);
+        }
+        assert_eq!((counts.first(), counts.last()), (Some(&0), Some(&6)));
     }
 }

@@ -51,7 +51,7 @@ pub(crate) fn chooser(
             &shipped
         }
     };
-    let policy = policies.of(wanted.of().role);
+    let policy = policies.of(wanted.of().role());
     let downloaded = choices.pictures.values().map(|picture| picture.hash);
     let pixels = core.covers().pixel_hashes(server, downloaded)?;
     let tiles = tiles(&*wanted.input(), policy, &choices, &pixels);
@@ -82,11 +82,11 @@ fn keys(
 ) -> Vec<(String, KeyKind, ArtworkKeyState)> {
     let input = wanted.input();
     let services = core.services.artwork.as_ref();
-    let sources = services.map(|of| of.sources_for(wanted.of().role));
+    let sources = services.map(|of| of.sources_for(wanted.of().role()));
     let open = artwork_keys(&*input, policy, sources.unwrap_or_default());
     // Nobody is asked for a picture of an artist before that is known.
     let learns = learns(core, wanted);
-    let role = wanted.of().role;
+    let role = wanted.of().role();
     let state = |rule: Rule<'_>| {
         if let Some(state) = &learns {
             return Some(state.clone());
@@ -145,7 +145,7 @@ fn state_of(
     }
     let tried = lock(&artwork.tried).get(&(wanted.of(), by)).copied();
     let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > Instant::now());
-    match in_the_way(core, (wanted.of().role, source), is_taken) {
+    match in_the_way(core, (wanted.of().role(), source), is_taken) {
         Some(state) => state,
         None if is_waiting => State::NotNow,
         None => State::NotAsked,
@@ -220,7 +220,7 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     if tried.is_some_and(|tried| tried.is_gone) {
         return ArtworkKeyState::NotThere;
     }
-    if let Some(state) = in_the_way(core, (pick.of.role, source), true) {
+    if let Some(state) = in_the_way(core, (pick.of.role(), source), true) {
         return state;
     }
     let services = core.services.artwork.as_ref();

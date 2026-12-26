@@ -24,11 +24,17 @@ pub enum ArtworkRole {
     /// An artist, across the top of their page.
     #[serde(rename = "artist_header")]
     Header,
+    /// Somebody that an album credits, in a circle.
+    #[serde(rename = "person_portrait")]
+    Person,
 }
 
 impl ArtworkRole {
     /// Each of them.
-    pub const ALL: [Self; 3] = [Self::Cover, Self::Portrait, Self::Header];
+    pub const ALL: [Self; 4] = [Self::Cover, Self::Portrait, Self::Header, Self::Person];
+
+    /// Those of what the library has. Whoever is only credited is no part of it.
+    pub const OF_LIBRARY: [Self; 3] = [Self::Cover, Self::Portrait, Self::Header];
 
     /// What it is stored by.
     pub fn name(self) -> &'static str {
@@ -36,6 +42,7 @@ impl ArtworkRole {
             Self::Cover => "album_cover",
             Self::Portrait => "artist_portrait",
             Self::Header => "artist_header",
+            Self::Person => "person_portrait",
         }
     }
 
@@ -65,7 +72,8 @@ pub enum KeyKind {
     Artist,
     /// The Wikidata item that MusicBrainz links the artist to.
     Wikidata,
-    /// The artist at another service that MusicBrainz links to.
+    /// The artist at another service, whom MusicBrainz links to or a credit there
+    /// names.
     LinkedArtist,
 }
 

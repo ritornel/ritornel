@@ -211,14 +211,14 @@ What is stored of the answers, and where the pictures are kept, is in [`docs/int
 
 #### Which picture of an artist comes first
 
-Portraits and headers have a policy each, of the same form (`artwork/portraits.toml` and `artwork/headers.toml`), which `[artwork.portrait_policy]` and `[artwork.header_policy]` change. Every rule asks by an ID.
+Portraits, headers and the portraits of people that an album credits have a policy each, of the same form (`artwork/portraits.toml`, `artwork/headers.toml` and `artwork/people.toml`), which `[artwork.portrait_policy]`, `[artwork.header_policy]` and `[artwork.person_policy]` change. Every rule asks by an ID.
 
-| Rule | Asked by | Portrait | Header |
-|---|---|---|---|
-| `fanarttv.artist` | The artist's MusicBrainz ID | First, with the next | First |
-| `theaudiodb.artist` | The same | First, with the one before | Second |
-| `wikimedia.wikidata` | The Wikidata item that MusicBrainz links to | Second | Third |
-| `discogs.linked_artist` | The Discogs artist that MusicBrainz links to | Last | Never, as it has none |
+| Rule | Asked by | Portrait | Header | Somebody credited |
+|---|---|---|---|---|
+| `fanarttv.artist` | The artist's MusicBrainz ID | First, with the next | First | Never |
+| `theaudiodb.artist` | The same | First, with the one before | Second | Last |
+| `wikimedia.wikidata` | The Wikidata item that MusicBrainz links to | Second | Third | First |
+| `discogs.linked_artist` | The Discogs artist that MusicBrainz links to, or that a credit names whom only Discogs knows | Last | Never, as it has none | Second |
 
 - **Rules in `larger_first` that stand next to each other are tried together.** The first picture of each is downloaded, and the one with more pixels goes first. Where neither has more, the order of the rules decides.
 - **The rest is as for covers:** a failure is waited for, a picture that cannot be used gives way to the next, and a source that had nothing is asked again after `not_there_days`.

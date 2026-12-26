@@ -566,7 +566,7 @@ pub struct ArtworkChoices {
 
 /// The same for the subject of this row, read in one transaction.
 fn choices(connection: &Connection, subject: SubjectRow) -> Result<ArtworkChoices, Error> {
-    let record = record(connection, subject, state_now(connection, subject)?)?;
+    let record = record(connection, state_now(connection, subject)?)?;
     let mut pictures = HashMap::new();
     let mut stored = connection.prepare_cached(
         "SELECT o.source, o.key_kind, o.lookup_key, o.reference,
