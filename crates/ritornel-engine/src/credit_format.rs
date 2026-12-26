@@ -156,6 +156,17 @@ pub(crate) fn read(body: &str) -> Option<ReleaseCredits> {
     }
 }
 
+/// Read just the release artists in one pass, skipping tracks and other credits.
+pub(crate) fn read_artists(body: &str) -> Option<impl Iterator<Item = source::Contributor>> {
+    #[derive(Deserialize)]
+    struct ReleaseArtists {
+        artists: Vec<Person>,
+    }
+    let release: Envelope<ReleaseArtists> = serde_json::from_str(body).ok()?;
+    (release.format == FORMAT && release.kind == RELEASE)
+        .then(|| release.body.artists.into_iter().map(Into::into))
+}
+
 /// Whether [`read`] takes it.
 pub(crate) fn is_readable(body: &str) -> bool {
     read(body).is_some()
@@ -485,6 +496,10 @@ mod tests {
         assert_eq!(FORMAT, 1);
         assert_eq!(write(&whole()).unwrap(), STORED);
         assert_eq!(read(STORED), Some(whole()));
+        assert_eq!(
+            read_artists(STORED).unwrap().collect::<Vec<_>>(),
+            whole().artists
+        );
     }
 
     /// One that was stored without the details has none.
@@ -549,6 +564,7 @@ mod tests {
             "",
         ] {
             assert!(!is_readable(body), "{body}");
+            assert!(read_artists(body).is_none(), "{body}");
         }
     }
 }

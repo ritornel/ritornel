@@ -1851,7 +1851,12 @@ mod tests {
         )
         .unwrap();
         server.claim_library(store.library_id()).unwrap();
-        let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false));
+        let artists = crate::artist_ids::ArtistReader {
+            is_mbid: |_| false,
+            is_placeholder: |_| false,
+            read: |_| vec![],
+        };
+        let library = Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false), artists);
         library
             .add_source(
                 WriteRequest {

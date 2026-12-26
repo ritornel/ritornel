@@ -16,6 +16,16 @@ use self::names::{
 pub use self::policy::{Discs, FileIdentifier, Limits, Outcome, Policy, PolicyError, Step};
 use self::policy::{Representative, Thresholds};
 
+/// Whether an artist's name stands for nobody in particular.
+pub fn is_placeholder_artist(name: &str) -> bool {
+    let name = key(name);
+    is_various(&name)
+        || matches!(
+            name.as_str(),
+            "" | "unknownartist" | "unknown" | "traditional" | "anonymous" | "noartist"
+        )
+}
+
 /// What a thing is called at a service: a scheme, such as
 /// `musicbrainz:release`, and the ID in it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

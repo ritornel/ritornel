@@ -66,6 +66,10 @@ pub(crate) fn at(fake: &FakeMusicBrainz) -> String {
 
 /// Writes an album of three files that names this release at MusicBrainz.
 pub(crate) fn write_tagged(music: &Path, album: &str, release: &str) {
+    write_tagged_by(music, album, release, "Fern Depot");
+}
+
+pub(crate) fn write_tagged_by(music: &Path, album: &str, release: &str, artist: &str) {
     let folder = music.join(album);
     std::fs::create_dir_all(&folder).unwrap();
     let id = format!("MusicBrainz Album Id\0{release}");
@@ -73,7 +77,7 @@ pub(crate) fn write_tagged(music: &Path, album: &str, release: &str) {
         let track = number.to_string();
         let tags = [
             ("TIT2", "A Song"),
-            ("TPE1", "Fern Depot"),
+            ("TPE1", artist),
             ("TALB", album),
             ("TRCK", track.as_str()),
             ("TXXX", &id),

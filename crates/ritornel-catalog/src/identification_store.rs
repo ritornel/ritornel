@@ -17,14 +17,14 @@ use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::artwork_store::{SubjectRow, settle};
+use crate::artwork_store::{SubjectRow, settle, settle_artists};
 use crate::identification::{Evidence, EvidenceHashes, Releases, public_id};
 use crate::library_store::Write;
 use crate::match_decisions::{ByHand, as_seen, by_hand};
 use crate::match_row::{RowReader, found, is_refused, outcome};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
 use crate::stored_match::StoredMatch;
-use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest};
+use crate::{ArtworkRules, Catalog, Error, Id, WriteRequest};
 
 /// What the writes here are recorded as.
 const METHOD: &str = "library.identify";
@@ -289,21 +289,23 @@ pub(crate) fn forget(connection: &Connection, release: i64) -> Result<(), Error>
 }
 
 /// Clears the covers of these releases that only a match not in force any more found.
-fn settle_covers<'a>(
+fn settle_artwork<'a>(
     write: &Write<'_>,
     releases: impl IntoIterator<Item = &'a Id>,
-    by_suggestion: SuggestedCovers,
+    rules: ArtworkRules,
 ) -> Result<(), Error> {
     let mut rows = write
         .connection()
         .prepare("SELECT id FROM entity WHERE public_uuid = ?1")?;
+    let mut changed = Vec::new();
     for release in releases {
         let row = rows.query_row([release.as_bytes()], |row| row.get("id"));
         if let Some(row) = row.optional()? {
-            settle(write, SubjectRow::cover(row), by_suggestion)?;
+            settle(write, SubjectRow::cover(row), rules)?;
+            changed.push(row);
         }
     }
-    Ok(())
+    settle_artists(write, changed, rules)
 }
 
 fn external(of: Identifier) -> ExternalId {
@@ -545,7 +547,7 @@ impl Catalog {
         demoted: Vec<Id>,
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
-        let by_suggestion = self.suggested_covers;
+        let rules = self.artwork;
         self.write_decisions(at, move |write| {
             let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
@@ -563,7 +565,7 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
-            settle_covers(write, demoted.iter().chain(&withdrawn), by_suggestion)
+            settle_artwork(write, demoted.iter().chain(&withdrawn), rules)
         })
     }
 
@@ -576,7 +578,7 @@ impl Catalog {
         at: Mark,
         decisions: Arc<BTreeMap<Id, StoredDecision>>,
     ) -> Result<bool, Error> {
-        let by_suggestion = self.suggested_covers;
+        let rules = self.artwork;
         self.write_decisions(at, move |write| {
             let (connection, now_ms, rev) = (write.connection(), write.now_ms(), write.rev());
             let mut insert = connection.prepare(
@@ -617,7 +619,7 @@ impl Catalog {
                     rev
                 ])?;
             }
-            settle_covers(write, decisions.keys(), by_suggestion)
+            settle_artwork(write, decisions.keys(), rules)
         })
     }
 

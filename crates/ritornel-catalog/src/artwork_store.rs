@@ -12,7 +12,7 @@ use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
-use crate::artwork_decisions::project_choices;
+use crate::artwork_decisions::{awaits_offer, has_artist_choice, project_choices};
 use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
 use crate::credit_store::{MatchIds, cover_matches};
 use crate::curation_store::release_row;
@@ -22,7 +22,7 @@ use crate::list::pages::group_and_release;
 use crate::list::{canonical_id, discography};
 use crate::match_row::cover_match;
 use crate::resolver_task::rows;
-use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest};
+use crate::{ArtworkRules, Catalog, Error, Id, WriteRequest};
 
 /// The BLAKE3 hash of a picture's bytes: its `image.content_hash`.
 pub(crate) type ContentHash = [u8; 32];
@@ -261,29 +261,6 @@ impl Stored {
     }
 }
 
-/// The MusicBrainz ID of the artist of this row: their own, or else that of an
-/// artist who became part of them.
-pub(crate) fn artist_mbid(
-    connection: &Connection,
-    artist: i64,
-) -> Result<Option<Identifier>, Error> {
-    let value = connection
-        .prepare_cached(
-            "SELECT key_value FROM artist_key
-             WHERE key_kind = 'mbid' AND artist_id IN (
-               SELECT ?1 UNION ALL
-               SELECT entity_id FROM entity_successor
-               WHERE successor_id = ?1 AND kind = 'artist')
-             ORDER BY artist_id <> ?1, id LIMIT 1",
-        )?
-        .query_row([artist], |row| row.get("key_value"))
-        .optional()?;
-    Ok(value.map(|value| Identifier {
-        scheme: ARTIST.to_owned(),
-        value,
-    }))
-}
-
 /// What a source was asked by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AskedBy {
@@ -520,15 +497,15 @@ fn album(
 pub(crate) fn state_now(
     connection: &Connection,
     subject: SubjectRow,
-    by_suggestion: SuggestedCovers,
+    rules: ArtworkRules,
 ) -> Result<SubjectState, Error> {
     if subject.role == ArtworkRole::Cover {
-        let matched = cover_match(connection, subject.id, by_suggestion)?;
+        let matched = cover_match(connection, subject.id, rules.suggested)?;
         return album(connection, subject.id, matched);
     }
     Ok(SubjectState {
         of: subject.of(connection)?,
-        known_by: KnownBy::Artist(artist_mbid(connection, subject.id)?),
+        known_by: KnownBy::Artist(rules.artists.artist_mbid(connection, subject.id)?),
         own_art: subject.own_art(connection)?,
     })
 }
@@ -537,11 +514,11 @@ pub(crate) fn state_now(
 fn state_of(
     connection: &Connection,
     of: ArtworkOf,
-    by_suggestion: SuggestedCovers,
+    rules: ArtworkRules,
 ) -> Result<SubjectState, Error> {
     let ArtworkOf::Person(person) = of else {
         let subject = SubjectRow::find(connection, of)?;
-        return state_now(connection, subject, by_suggestion);
+        return state_now(connection, subject, rules);
     };
     Ok(SubjectState {
         of,
@@ -557,9 +534,9 @@ fn state_of(
 fn is_still(
     connection: &Connection,
     state: &SubjectState,
-    by_suggestion: SuggestedCovers,
+    rules: ArtworkRules,
 ) -> Result<bool, Error> {
-    match state_of(connection, state.of, by_suggestion) {
+    match state_of(connection, state.of, rules) {
         Ok(now) => Ok(now == *state),
         Err(Error::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
@@ -568,6 +545,18 @@ fn is_still(
 
 /// All that is stored of the pictures of this subject, as it is now.
 pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<ArtworkRecord, Error> {
+    let links = match &of.known_by {
+        KnownBy::Artist(Some(id)) => links(connection, id)?,
+        KnownBy::Album { .. } | KnownBy::Artist(None) => None,
+    };
+    record_with_links(connection, of, links)
+}
+
+fn record_with_links(
+    connection: &Connection,
+    of: SubjectState,
+    links: Option<StoredLinks>,
+) -> Result<ArtworkRecord, Error> {
     let stored_by = (of.of.role().name(), of.of.key());
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
@@ -643,10 +632,6 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
         })
         .optional()?;
     let (is_chosen, shown) = display.unwrap_or_default();
-    let links = match &of.known_by {
-        KnownBy::Artist(Some(id)) => links(connection, LINKS_FROM, id)?,
-        KnownBy::Album { .. } | KnownBy::Artist(None) => None,
-    };
     Ok(ArtworkRecord {
         links,
         of,
@@ -654,6 +639,56 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
         shown,
         is_chosen,
     })
+}
+
+/// A match supplies the album's cover and may identify its album artists.
+pub(crate) fn settle_release(
+    write: &Write<'_>,
+    release: i64,
+    rules: ArtworkRules,
+) -> Result<(), Error> {
+    settle(write, SubjectRow::cover(release), rules)?;
+    settle_artists(write, [release], rules)
+}
+
+/// Recheck both roles in the transaction that changed a match or its credits.
+/// Without a display or a listener choice there is nothing to write.
+pub(crate) fn settle_artists(
+    write: &Write<'_>,
+    releases: impl IntoIterator<Item = i64>,
+    rules: ArtworkRules,
+) -> Result<(), Error> {
+    let db = write.connection();
+    let mut parts = db.prepare_cached(
+        "SELECT coalesce(s.successor_id, p.artist_id) AS artist
+         FROM release r JOIN artist_credit_name p ON p.artist_credit_id = r.display_artist_credit_id
+         LEFT JOIN entity_successor s ON s.entity_id = p.artist_id
+         WHERE r.id = ?1",
+    )?;
+    let mut artists = BTreeSet::new();
+    for release in releases {
+        for id in parts.query_map([release], |row| row.get::<_, i64>("artist"))? {
+            artists.insert(id?);
+        }
+    }
+    if artists.is_empty() {
+        return Ok(());
+    }
+    let mut displayed = db.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM artwork_display
+         WHERE entity_id = ?1 AND override_own = 0 AND subject_kind = ?2) AS shown",
+    )?;
+    for id in artists {
+        for role in [ArtworkRole::Portrait, ArtworkRole::Header] {
+            if displayed.query_row((id, role.name()), |row| row.get("shown"))? {
+                settle(write, SubjectRow { role, id }, rules)?;
+            }
+        }
+    }
+    if has_artist_choice(db)? {
+        project_choices(write, rules.artists)?;
+    }
+    Ok(())
 }
 
 /// Clears what shows for a subject where no source offers it any more, and
@@ -665,13 +700,13 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
 pub(crate) fn settle(
     write: &Write<'_>,
     subject: SubjectRow,
-    by_suggestion: SuggestedCovers,
+    rules: ArtworkRules,
 ) -> Result<(), Error> {
     let connection = write.connection();
     let goes_by = if subject.role == ArtworkRole::Cover {
-        cover_match(connection, subject.id, by_suggestion)?
+        cover_match(connection, subject.id, rules.suggested)?
     } else {
-        let id = artist_mbid(connection, subject.id)?;
+        let id = rules.artists.artist_mbid(connection, subject.id)?;
         id.map(by_id).unwrap_or_default()
     };
     let of = Stored::of_row(connection, subject)?;
@@ -811,7 +846,7 @@ pub(crate) fn forget_found_by<'a>(
     write: &Write<'_>,
     release: i64,
     refused: impl Iterator<Item = &'a Identifier>,
-    by_suggestion: SuggestedCovers,
+    rules: ArtworkRules,
 ) -> Result<(), Error> {
     let connection = write.connection();
     let mut images = BTreeSet::new();
@@ -833,7 +868,7 @@ pub(crate) fn forget_found_by<'a>(
             of,
         )?;
     }
-    settle(write, SubjectRow::cover(release), by_suggestion)?;
+    settle_release(write, release, rules)?;
     prune(connection, &images)?;
     Ok(())
 }
@@ -871,10 +906,10 @@ pub(crate) fn offer_row(
 /// when the picture was asked for.
 fn waiting_row(
     connection: &Connection,
-    (state, by_suggestion): (&SubjectState, SuggestedCovers),
+    (state, rules): (&SubjectState, ArtworkRules),
     of: &OfferId,
 ) -> Result<Option<i64>, Error> {
-    if !is_still(connection, state, by_suggestion)? {
+    if !is_still(connection, state, rules)? {
         return Ok(None);
     }
     offer_row(connection, of, "pending")
@@ -1036,26 +1071,32 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
     Ok(())
 }
 
-/// What this source said that the artist with this ID is and links to.
-fn links(
+/// The links of one or many artists, once per distinct ID.
+fn artist_links(
     connection: &Connection,
-    source: &str,
-    artist: &Identifier,
-) -> Result<Option<StoredLinks>, Error> {
-    let links = connection
-        .prepare_cached(
-            "SELECT CAST(zstd_decompress(document_zstd) AS TEXT) AS body, fetched_at_ms
-             FROM credit_document
-             WHERE source = ?1 AND scheme = ?2 AND value = ?3 AND outcome = 'found'",
-        )?
-        .query_row((source, &artist.scheme, &artist.value), |row| {
-            Ok(StoredLinks {
-                body: row.get("body")?,
-                asked_at_ms: row.get("fetched_at_ms")?,
-            })
-        })
-        .optional()?;
-    Ok(links)
+    scheme: &str,
+    ids: &[&str],
+) -> Result<BTreeMap<String, StoredLinks>, Error> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut stored = connection.prepare_cached(
+        "SELECT value, CAST(zstd_decompress(document_zstd) AS TEXT) AS body, fetched_at_ms
+         FROM credit_document WHERE source = ?1 AND scheme = ?2 AND outcome = 'found'
+           AND value IN (SELECT value FROM json_each(?3))",
+    )?;
+    let rows = stored.query_map((LINKS_FROM, scheme, serde_json::to_string(ids)?), |row| {
+        let links = StoredLinks {
+            body: row.get("body")?,
+            asked_at_ms: row.get("fetched_at_ms")?,
+        };
+        Ok((row.get("value")?, links))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn links(connection: &Connection, id: &Identifier) -> Result<Option<StoredLinks>, Error> {
+    Ok(artist_links(connection, &id.scheme, &[&id.value])?.remove(&id.value))
 }
 
 /// The portraits that show for these people, with where each comes from. That of somebody
@@ -1083,7 +1124,7 @@ pub(crate) fn person_portraits(
         let Some(shown) = shown.optional()? else {
             continue;
         };
-        let links = links(connection, LINKS_FROM, &person.identifier())?;
+        let links = links(connection, &person.identifier())?;
         if links.as_ref().is_none_or(&may_have) {
             portraits.insert(*person, shown);
         }
@@ -1160,10 +1201,23 @@ impl Catalog {
                 return Ok(records);
             }
             if role != ArtworkRole::Cover {
-                for id in artists_wanted(connection, role)? {
+                let mut mbids = self.artwork.artists.all(connection)?;
+                let wanted = artists_wanted(connection, role)?;
+                let ids: Vec<_> = wanted
+                    .iter()
+                    .filter_map(|id| mbids.get(id))
+                    .map(|id| id.value.as_str())
+                    .collect();
+                let links = artist_links(connection, ARTIST, &ids)?;
+                for id in wanted {
                     let subject = SubjectRow { role, id };
-                    let state = state_now(connection, subject, self.suggested_covers)?;
-                    let record = record(connection, state)?;
+                    let state = SubjectState {
+                        of: subject.of(connection)?,
+                        known_by: KnownBy::Artist(mbids.remove(&id)),
+                        own_art: OwnArt::None,
+                    };
+                    let linked = state.matched().and_then(|id| links.get(&id.value));
+                    let record = record_with_links(connection, state, linked.cloned())?;
                     // One who has lost it may still show what was found by it.
                     if record.of.matched().is_some() || record.shown.is_some() {
                         records.push(record);
@@ -1171,7 +1225,7 @@ impl Catalog {
                 }
                 return Ok(records);
             }
-            let mut matches = cover_matches(connection, self.suggested_covers)?;
+            let mut matches = cover_matches(connection, self.artwork.suggested)?;
             let wanted: Vec<i64> = rows(
                 connection,
                 concat!(
@@ -1197,7 +1251,7 @@ impl Catalog {
     /// One album, artist or person, with what is stored of its pictures for this role.
     /// `None` when there is no such album or artist.
     pub fn artwork_record(&self, of: ArtworkOf) -> Result<Option<ArtworkRecord>, Error> {
-        let state = |connection: &_| state_of(connection, of, self.suggested_covers);
+        let state = |connection: &_| state_of(connection, of, self.artwork);
         self.read_snapshot(|connection| match state(connection) {
             Ok(of) => record(connection, of).map(Some),
             Err(Error::NotFound(_)) => Ok(None),
@@ -1214,9 +1268,9 @@ impl Catalog {
                 "a picture's key comes from a match, and there is none",
             ));
         }
-        let by_suggestion = self.suggested_covers;
+        let rules = self.artwork;
         let stored = self.write_artwork(move |write| {
-            if !is_still(write.connection(), &answer.of, by_suggestion)? {
+            if !is_still(write.connection(), &answer.of, rules)? {
                 return Ok(None);
             }
             write_answer(write, &answer)?;
@@ -1229,7 +1283,7 @@ impl Catalog {
     /// covers by those, as the one before may not have or did. Nothing is written where all
     /// is as it should be.
     pub(crate) fn settle_suggested_covers(&self) -> Result<(), Error> {
-        let by_suggestion = self.suggested_covers;
+        let rules = self.artwork;
         let settled = self.write_artwork(move |write| {
             let connection = write.connection();
             let before = connection.total_changes();
@@ -1242,7 +1296,7 @@ impl Catalog {
                 |row| row.get("release_id"),
             )?;
             for release in suggested {
-                settle(write, SubjectRow::cover(release), by_suggestion)?;
+                settle(write, SubjectRow::cover(release), rules)?;
             }
             Ok((connection.total_changes() > before).then(String::new))
         });
@@ -1253,10 +1307,10 @@ impl Catalog {
     /// every other of the same picture, unless its subject is anything else by now
     /// than when the picture was asked for.
     pub fn drop_offer(&self, state: SubjectState, of: OfferId) -> Result<(), Error> {
-        let by_suggestion = self.suggested_covers;
+        let rules = self.artwork;
         self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = waiting_row(connection, (&state, by_suggestion), &of)? else {
+            let Some(offer) = waiting_row(connection, (&state, rules), &of)? else {
                 return Ok(None);
             };
             connection.execute(
@@ -1311,10 +1365,10 @@ impl Catalog {
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, Error> {
         let picture = (picture.cut_from(), picture.facts().clone());
-        let by_suggestion = self.suggested_covers;
+        let rules = self.artwork;
         let art = self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = waiting_row(connection, (&state, by_suggestion), &of)? else {
+            let Some(offer) = waiting_row(connection, (&state, rules), &of)? else {
                 return Ok(None);
             };
             let (cut_from, picture) = picture;
@@ -1332,7 +1386,9 @@ impl Catalog {
                 (offer, write.now_ms(), write.rev(), image, width, height),
             )?;
             // The listener may have picked it before it was downloaded.
-            project_choices(write)?;
+            if awaits_offer(connection, &of)? {
+                project_choices(write, rules.artists)?;
+            }
             Ok(Some(image_id(connection, image)?.to_string()))
         })?;
         art.map(|art| art.parse().map_err(|_| Error::Corrupt("a picture's ID")))
@@ -1343,12 +1399,29 @@ impl Catalog {
     /// not without one. Says whether it shows. Nothing is written where it did already.
     pub(crate) fn show_offer(&self, of: OfferId) -> Result<bool, Error> {
         let offer = of.clone();
+        let rules = self.artwork;
         self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = offer_row(connection, &offer, "stored")? else {
+            let Some(row) = offer_row(connection, &offer, "stored")? else {
                 return Ok(None);
             };
-            Ok(show(write, offer)?.then(String::new))
+            // The artist may have lost this ID after the download, before display.
+            if matches!(offer.of, ArtworkOf::Portrait(_) | ArtworkOf::Header(_)) {
+                let state = state_of(connection, offer.of, rules)?;
+                let mbid = state.matched().map(|id| &id.value);
+                let current = connection.query_row(
+                    "SELECT l.match_value IS NULL OR l.match_value = ?2 AS current
+                     FROM artwork_offer o JOIN artwork_lookup l
+                       USING (subject_kind, subject_key, source, key_kind, lookup_key)
+                     WHERE o.rowid = ?1",
+                    (row, mbid),
+                    |row| row.get::<_, Option<bool>>("current"),
+                )?;
+                if current != Some(true) {
+                    return Ok(None);
+                }
+            }
+            Ok(show(write, row)?.then(String::new))
         })?;
         self.read(|connection| {
             let Some(offer) = offer_row(connection, &of, "stored")? else {
@@ -1371,6 +1444,7 @@ impl Catalog {
     /// unless a file of the library has the same one to serve: the pick keeps it, as
     /// its record may not say which bytes it is. What sources said stays.
     pub(crate) fn forget_pictures(&self, lost: Vec<ContentHash>) -> Result<(), Error> {
+        let rules = self.artwork;
         self.write_artwork(move |write| {
             let connection = write.connection();
             let before = connection.total_changes();
@@ -1407,7 +1481,7 @@ impl Catalog {
                 )?;
                 images.insert(image);
             }
-            project_choices(write)?;
+            project_choices(write, rules.artists)?;
             prune(connection, &images)?;
             // Also where only the choices had something to write.
             Ok((connection.total_changes() > before).then(String::new))
