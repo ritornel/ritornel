@@ -341,7 +341,8 @@ impl PictureSource for Discogs {
             // It has no other name for one.
             reference: picture.address.clone(),
             address: picture.address.clone(),
-            size: Some((picture.width, picture.height)),
+            size: (picture.width > 0 && picture.height > 0)
+                .then_some((picture.width, picture.height)),
             credit: page(id).map(|link| PictureCredit {
                 line: CREDIT_LINE.to_owned(),
                 link,

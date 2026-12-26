@@ -132,11 +132,11 @@
 # 107: taking the copies of a track as one in the catalogue (42), telling copies
 # and the numbers of each file, names of symbols alone and a renamed sheet of an
 # enhanced CD in the domain (47), and the own names of artists in the engine (18).
-# Offers of covers from the Cover Art Archive, iTunes and Discogs add 641: the
-# trait, its types and the bounded download in the plugin boundary (175), the
-# archive in MusicBrainz's crate (141), a crate for iTunes (234), Discogs's
-# offers from what it said already (53), and the switches in the server (38).
-max_shipped_loc = 242025
+# Offers of covers from the Cover Art Archive, iTunes and Discogs add 682: the
+# trait, its types and the bounded download in the plugin boundary (204), the
+# archive in MusicBrainz's crate (150), a crate for iTunes (236), Discogs's
+# offers from what it said already (54), and the switches in the server (38).
+max_shipped_loc = 242066
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -378,8 +378,8 @@ shipped = true
 # How it words its roles is a file, and adds 1.
 # The album that a release is of adds 4.
 # Its key and its name add 2, and which IDs are of its releases 3.
-# The Cover Art Archive, with a client of its own, adds 141.
-max_loc = 1145
+# The Cover Art Archive, with a client of its own, adds 150.
+max_loc = 1154
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -398,14 +398,14 @@ shipped = true
 # The address of its pages adds 8.
 # Its key and its name add 2, and which IDs are of its releases 3.
 # Its pace as a constant of its own adds 1.
-# Offering the picture of a release that it told of before adds 53.
-max_loc = 969
+# Offering the picture of a release that it told of before adds 54.
+max_loc = 970
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
 shipped = true
 # Two requests, the reader of their reply, and which names agree.
-max_loc = 234
+max_loc = 236
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -432,8 +432,8 @@ shipped = true
 # The album that a release is of adds 1.
 # Telling the failures that last adds 32.
 # The trait and types for offers of pictures add 60, and downloading one from
-# the hosts that hold them, with what a service does that others do not, 115.
-max_loc = 1119
+# the hosts that hold them, with what a service does that others do not, 144.
+max_loc = 1148
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

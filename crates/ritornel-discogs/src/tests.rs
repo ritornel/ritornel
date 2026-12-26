@@ -456,6 +456,20 @@ async fn main_picture_is_offered_without_a_request() {
 }
 
 #[tokio::test]
+async fn picture_without_a_size_is_offered_without_one() {
+    let discogs = discogs(&FakeDiscogs::start());
+    let id = ExternalId::new(RELEASE, MOSS.to_string());
+    let mut release = with_pictures(&id, &[("front", true)]);
+    for (width, height) in [(0, 0), (600, 0), (0, 590)] {
+        let picture = &mut release.details.pictures[0];
+        (picture.width, picture.height) = (width, height);
+        let offers = discogs.offers_in(&release);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].size, None, "{width} by {height}");
+    }
+}
+
+#[tokio::test]
 async fn release_of_another_service_is_offered_nothing() {
     let discogs = discogs(&FakeDiscogs::start());
     for scheme in [MASTER, "musicbrainz:release"] {

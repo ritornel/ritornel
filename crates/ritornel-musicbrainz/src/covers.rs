@@ -10,7 +10,6 @@ use ritornel_source::{
     Priority,
 };
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::release::{RELEASE, RELEASE_GROUP, is_mbid};
 
@@ -99,17 +98,25 @@ struct List {
     images: Vec<Image>,
 }
 
+/// The archive's number for a picture, or the same as text.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ImageId {
+    Number(u64),
+    Text(String),
+}
+
 #[derive(Deserialize)]
 struct Image {
-    /// A number, or the same as text.
-    id: Value,
+    id: ImageId,
     /// Whether it is the one front that the archive shows for the release.
     front: bool,
     /// Such as `Front`, `Back` or `Booklet`. One picture may be several.
     types: Vec<String>,
     /// The picture as it was uploaded.
     image: String,
-    /// Smaller copies, by their longest side.
+    /// Smaller copies, by their longest side. A list may have only the names
+    /// from before those: `large` is of 500 pixels.
     thumbnails: BTreeMap<String, String>,
 }
 
@@ -134,9 +141,10 @@ impl Image {
 
     fn offer(self, key: &PictureKey) -> PictureOffer {
         // An upload may be of any size and kind. Its copies are JPEGs.
-        let copy = ["1200", "500"]
+        let copy = ["1200", "500", "large"]
             .iter()
-            .find_map(|side| self.thumbnails.get(*side));
+            .filter_map(|side| self.thumbnails.get(*side))
+            .find(|address| !address.is_empty());
         let address = copy.unwrap_or(&self.image);
         // It lists its addresses without the `s`, and answers with it.
         let address = match address.strip_prefix("http://coverartarchive.org/") {
@@ -146,7 +154,10 @@ impl Image {
         PictureOffer {
             kind: PictureKind::AlbumCover,
             found_by: key.clone(),
-            reference: self.id.as_str().map_or(self.id.to_string(), str::to_owned),
+            reference: match self.id {
+                ImageId::Number(id) => id.to_string(),
+                ImageId::Text(id) => id,
+            },
             address,
             size: None,
             credit: None,
@@ -189,7 +200,7 @@ mod tests {
     use ritornel_source::ExternalId;
     use ritornel_source::Priority::Interactive;
     use ritornel_source::fake::Fake;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -252,6 +263,32 @@ mod tests {
                 offer("14", "14.png"),
             ];
             assert_eq!(offers, expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn largest_copy_that_has_an_address_is_offered() {
+        for (copies, expected) in [
+            (json!({"1200": "a", "500": "b", "large": "c"}), "a"),
+            (json!({"1200": "", "500": "b", "large": "c"}), "b"),
+            (json!({"250": "d", "small": "d", "large": "c"}), "c"),
+            (json!({"1200": "", "500": "", "large": ""}), "whole"),
+            (json!({"250": "d", "small": "d"}), "whole"),
+        ] {
+            let mut image = image(json!(12), true, &["Front"], &[]);
+            image["image"] = "whole".into();
+            image["thumbnails"] = copies.clone();
+            let offers = read_covers(&list(&[image]), &key(RELEASE)).unwrap();
+            assert_eq!(offers[0].address, expected, "{copies}");
+        }
+    }
+
+    #[test]
+    fn picture_without_a_number_is_a_failure() {
+        for id in [json!(null), json!([]), json!({}), json!(true), json!(-1)] {
+            let image = image(id.clone(), true, &["Front"], &["1200"]);
+            let failed = read_covers(&list(&[image]), &key(RELEASE)).unwrap_err();
+            assert!(failed.is_unreadable(), "{id}");
         }
     }
 

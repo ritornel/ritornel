@@ -1,6 +1,7 @@
 //! Whether two services write the same name.
 
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// The words by which a bracket names an edition of an album. `version` is not
 /// one: an instrumental version is another album, and a deluxe one says so.
@@ -23,8 +24,8 @@ pub(crate) fn same_name(one: &str, other: &str) -> bool {
     !one.is_empty() && one == bare(other)
 }
 
-/// Whether two titles are the same name, whatever edition a bracket
-/// at the end of either names.
+/// Whether two titles are the same name, whatever editions the brackets
+/// at the end of either name.
 pub(crate) fn same_title(one: &str, other: &str) -> bool {
     same_name(without_edition(one), without_edition(other))
 }
@@ -40,25 +41,29 @@ fn bare(name: &str) -> String {
     bare
 }
 
-/// A title without the bracket at its end, if that names an edition and
-/// something is before it.
+/// A title without the brackets at its end that name an edition, as long as
+/// something is before them.
 fn without_edition(title: &str) -> &str {
-    let title = title.trim();
-    let open = match title.chars().next_back() {
-        Some(')') => '(',
-        Some(']') => '[',
-        _ => return title,
-    };
-    let Some((before, note)) = title.rsplit_once(open) else {
-        return title;
-    };
-    let mut words = note.split(|char: char| !char.is_alphanumeric());
-    let names_one = words.any(|word| EDITIONS.contains(&&*word.to_lowercase()));
-    match before.trim_end() {
-        "" => title,
-        before if names_one => before,
-        _ => title,
+    let mut title = title.trim();
+    while let Some(before) = before_edition(title) {
+        title = before;
     }
+    title
+}
+
+/// What is before the bracket at the end of a title, if that names an edition.
+fn before_edition(title: &str) -> Option<&str> {
+    let open = match title.chars().next_back()? {
+        ')' => '(',
+        ']' => '[',
+        _ => return None,
+    };
+    let (before, note) = title.rsplit_once(open)?;
+    let before = before.trim_end();
+    // An accent may be a character of its own, inside a word.
+    let mut words = note.split(|char| !char::is_alphanumeric(char) && !is_combining_mark(char));
+    let names_one = words.any(|word| EDITIONS.contains(&&*bare(word)));
+    (names_one && !before.is_empty()).then_some(before)
 }
 
 #[cfg(test)]
@@ -108,6 +113,10 @@ mod tests {
             "Low Tide (10th Anniversary)",
             "Low Tide (Bonus Track Version) ",
             "Low Tide (EXPANDED)",
+            "Low Tide (Édition Deluxe)",
+            "Low Tide (E\u{301}dition limitée)",
+            "Low Tide (Deluxe Edition) [Explicit]",
+            "Low Tide [2011 Remaster] (Deluxe) [Clean]",
         ] {
             assert!(same_title(title, "Low Tide"), "{title}");
             assert!(same_title("Low Tide", title), "{title}");
@@ -119,6 +128,7 @@ mod tests {
             "Low Tide (Instrumental Version)",
             "Low Tide (Deluxe Edition) Two",
             "Low Tide (Deluxe Edition) [Live]",
+            "Low Tide (Live) (Deluxe Edition) [Explicit]",
             "Low Tide Deluxe Edition)",
             "Low Tide (Expeditions)",
             "Low (Deluxe) Tide",
@@ -129,5 +139,6 @@ mod tests {
         // All that there is to a title is its title.
         assert!(same_title("(Bonus)", "Bonus"));
         assert!(!same_title("(Bonus)", "(Deluxe)"));
+        assert!(same_title("(Bonus) [Deluxe]", "Bonus"));
     }
 }

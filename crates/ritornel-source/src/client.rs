@@ -40,7 +40,7 @@ const BUSY_ATTEMPTS: usize = 5;
 const FAILED_ATTEMPTS: usize = 2;
 
 /// How many redirects one request follows.
-const MOST_HOPS: usize = 2;
+const MOST_HOPS: usize = 4;
 
 /// The most bytes a picture may have.
 const MOST_PICTURE_BYTES: usize = 20 * 1024 * 1024;
@@ -373,6 +373,11 @@ impl Client {
             }
             _ => return Err(Failure::Final(self.failed(&format!("failed ({status})")))),
         }
+        // No picture is there, whatever the page says that came instead.
+        if status == 404 && wanted == Wanted::Picture {
+            let body = Vec::new();
+            return Ok(Answer { status, body });
+        }
         let name = self.name;
         let unusable = |what: &str| Failure::Final(Error::source(format!("{name}'s reply {what}")));
         let unreadable =
@@ -385,6 +390,11 @@ impl Client {
         }
         let gzip = gzipped(headers)
             .ok_or_else(|| unusable("was in an encoding that it was not asked for"))?;
+        // Where the reply says its size, nothing of one too large is read.
+        let size = response.content_length();
+        if size.is_some_and(|size| size > max_bytes as u64) {
+            return Err(unreadable("was too large"));
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -433,8 +443,8 @@ impl Lookup<'_> {
     /// for more than five minutes. The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
     /// reply in time) is sent twice, after a rest of the same kind. A redirect
-    /// within the service is followed, twice at most, by a request with as many
-    /// attempts of its own, so up to 15 are sent for one lookup. Anything else
+    /// within the service is followed, 4 times at most, by a request with as many
+    /// attempts of its own, so up to 25 are sent for one lookup. Anything else
     /// is a failure at once. A listener's last request never starts later than
     /// 20 seconds after the first was asked for, whatever it waited for.
     pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
@@ -500,7 +510,11 @@ fn is_same_service(to: &Url, from: &Url) -> bool {
 /// own port.
 fn is_on(url: &Url, hosts: &[&str]) -> bool {
     let is_host = |host: &str| {
-        let below = |of: &&str| host.strip_suffix(of).is_some_and(|sub| sub.ends_with('.'));
+        // Each name before it has to be one: `.pictures.example` is no host.
+        let below = |of: &&str| {
+            let sub = host.strip_suffix(of).and_then(|sub| sub.strip_suffix('.'));
+            sub.is_some_and(|sub| sub.split('.').all(|name| !name.is_empty()))
+        };
         hosts.iter().any(|of| host == *of || below(of))
     };
     is_plain(url)
@@ -714,17 +728,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn third_redirect_is_not_followed() {
+    async fn fifth_redirect_is_not_followed() {
         let fake = fake();
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
-        for (from, to) in [("1", "2"), ("2", "3"), ("3", "4")] {
+        for (from, to) in [("1", "2"), ("2", "3"), ("3", "4"), ("4", "5"), ("5", "6")] {
             fake.reply(from.to_owned(), 301, &[("Location", to)], "");
         }
         let json = [("Content-Type", "application/json")];
-        fake.reply("4".to_owned(), 200, &json, "1");
+        fake.reply("6".to_owned(), 200, &json, "1");
         let failed = get(&client, "1").await.unwrap_err();
         assert_eq!(failed.to_string(), "Tin Weather redirected too often");
-        assert_eq!(fake.seen().len(), 3);
+        assert_eq!(fake.seen().len(), 5);
         assert_eq!(get(&client, "2").await.unwrap().body, "1");
     }
 
@@ -959,6 +973,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_in_place_of_a_picture_is_not_read() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        fake.reply("gone".to_owned(), 404, &[], "<p>Gone</p>");
+        // The page itself never comes.
+        let _held = fake.cut("gone");
+        let gone = download(&client, &format!("{}gone", fake.base_url())).await;
+        assert_eq!(gone, Ok(None));
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
     async fn picture_is_asked_of_the_hosts_that_hold_them_alone() {
         let (fake, elsewhere) = (fake(), fake());
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
@@ -994,6 +1020,10 @@ mod tests {
             "https://pictures.example.other.example/front",
             "https://notpictures.example/front",
             "https://pictures.example./front",
+            "https://.pictures.example/front",
+            "https://..pictures.example/front",
+            "https://.a.pictures.example/front",
+            "https://a..pictures.example/front",
             "https://tin.example/front",
             "https://127.0.0.1/front",
             "blob:https://pictures.example/front",
@@ -1044,6 +1074,37 @@ mod tests {
         large.push(0);
         fake.reply("large".to_owned(), 200, &[], &large);
         let refused = download(&client, &address).await.unwrap_err();
+        assert_eq!(refused.to_string(), "Tin Weather's reply was too large");
+    }
+
+    #[tokio::test]
+    async fn reply_that_says_it_is_too_large_is_not_read() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let json = [("Content-Type", "application/json")];
+        fake.reply("over".to_owned(), 200, &json, "1".repeat(1025));
+        // Its body never comes.
+        let _held = fake.cut("over");
+        let refused = get(&client, "over").await.unwrap_err();
+        assert_eq!(refused.to_string(), "Tin Weather's reply was too large");
+        assert!(refused.is_unreadable());
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reply_that_does_not_say_its_size_is_no_larger_than_allowed() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Transfer-Encoding", "chunked"),
+        ];
+        for (path, bytes) in [("most", 1024), ("over", 1025)] {
+            let body = format!("{bytes:x}\r\n{}\r\n0\r\n\r\n", "1".repeat(bytes));
+            fake.reply(path.to_owned(), 200, &headers, body);
+        }
+        assert_eq!(get(&client, "most").await.unwrap().body.len(), 1024);
+        let refused = get(&client, "over").await.unwrap_err();
         assert_eq!(refused.to_string(), "Tin Weather's reply was too large");
     }
 
