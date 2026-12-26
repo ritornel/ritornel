@@ -1,9 +1,12 @@
 //! A drive that is not there: a disc held in memory, read with the faults
 //! asked for.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+
+use ritornel_cdrom::DriveCaps;
 
 use crate::drive::{Block, C2_BYTES, Drive, Extras, Fault, Model, Order};
 use crate::toc::{DiscToc, Entry, SECTOR_BYTES, SECTOR_SAMPLES};
@@ -33,21 +36,40 @@ pub struct SimDrive {
     model: Model,
     toc: DiscToc,
     /// The disc as mastered.
-    audio: Vec<u32>,
+    pub audio: Vec<u32>,
     offset: i32,
     extras: Extras,
     pub damage: Vec<Damage>,
     /// The read, counted from 0, at which the drive goes away, and how many
     /// times it is looked for in vain.
     pub leaves_at: Option<(u32, u32)>,
+    /// Sectors it can read before sector 0 (negative LBAs into lead-in).
+    pub before_start: u32,
     /// Sectors it can read past the end of the disc, if it comes up to them
     /// one at a time and nothing is asked for beside the audio.
     pub past_end: u32,
     /// The sector after the last read, and how many were read so in a row.
-    steps: (u32, u32),
+    steps: (i32, u32),
     /// Sectors it keeps, handing them back as it first read them.
     pub cache: usize,
-    cached: Vec<(u32, Vec<u8>)>,
+    cached: Vec<(i32, Vec<u8>)>,
+    /// Optional explicit hint returned by `Drive::measure_cache_hint`.
+    pub cache_hint: Option<u32>,
+    /// Optional advertised drive capabilities.
+    pub caps: Option<DriveCaps>,
+    /// Optional raw CD-Text payload.
+    pub cd_text_data: Option<Vec<u8>>,
+    /// Optional MMC Media Catalog Number fallback.
+    pub mcn_code: Option<String>,
+    /// Optional MMC per-track ISRC fallbacks.
+    pub isrc_codes: BTreeMap<u8, String>,
+    /// Optional physical drive ID.
+    pub stable_id: Option<String>,
+    /// Sample-offset jitter introduced on alternating reads (for testing
+    /// `check_accurate_stream`).
+    pub jitter: i32,
+    /// History of speeds requested via `set_speed`.
+    pub speed_history: Vec<Option<u16>>,
     gone: u32,
     pub reads: u32,
     pub sectors: u32,
@@ -133,10 +155,19 @@ impl SimDrive {
             extras,
             damage: Vec::new(),
             leaves_at: None,
+            before_start: 0,
             past_end: 0,
             steps: (0, 0),
             cache: 0,
             cached: Vec::new(),
+            cache_hint: None,
+            caps: None,
+            cd_text_data: None,
+            mcn_code: None,
+            isrc_codes: BTreeMap::new(),
+            stable_id: None,
+            jitter: 0,
+            speed_history: Vec::new(),
             gone: 0,
             reads: 0,
             sectors: 0,
@@ -151,9 +182,10 @@ impl SimDrive {
         self.random
     }
 
-    /// One sector with its error pointers, as the head reads it now.
-    fn sector(&mut self, sector: u32) -> Vec<u8> {
-        let from = i64::from(sector) * SECTOR_SAMPLES as i64 - i64::from(self.offset);
+    /// One sector (signed LBA) with its error pointers, as the head reads it now.
+    fn sector_signed(&mut self, sector: i32, read_jitter: i32) -> Vec<u8> {
+        let from = i64::from(sector) * SECTOR_SAMPLES as i64 - i64::from(self.offset)
+            + i64::from(read_jitter);
         let mut bytes: Vec<u8> = (from..from + SECTOR_SAMPLES as i64)
             .flat_map(|at| {
                 usize::try_from(at)
@@ -165,13 +197,16 @@ impl SimDrive {
             })
             .collect();
         bytes.resize(SECTOR_BYTES + C2_BYTES, 0);
+        let Ok(unsigned_sector) = u32::try_from(sector) else {
+            return bytes;
+        };
         for damage in self.damage.clone() {
             match damage {
                 Damage::Flaky {
                     sectors,
                     share,
                     flagged,
-                } if sectors.contains(&sector) => {
+                } if sectors.contains(&unsigned_sector) => {
                     let limit = (share * u32::MAX as f32) as u32;
                     for byte in 0..SECTOR_BYTES {
                         if self.random() < limit {
@@ -185,9 +220,9 @@ impl SimDrive {
                         }
                     }
                 }
-                Damage::Lies(sectors) if sectors.contains(&sector) => {
+                Damage::Lies(sectors) if sectors.contains(&unsigned_sector) => {
                     for (at, value) in bytes.iter_mut().take(SECTOR_BYTES).enumerate() {
-                        *value ^= (at as u32 * 31 + sector) as u8;
+                        *value ^= (at as u32 * 31 + unsigned_sector) as u8;
                     }
                 }
                 _ => {}
@@ -214,6 +249,12 @@ impl Drive for SimDrive {
     }
 
     fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        let sector = i32::try_from(sector)
+            .map_err(|_| Fault::Refused("sector outside signed LBA range".to_owned()))?;
+        self.read_signed(sector, count, extras)
+    }
+
+    fn read_signed(&mut self, sector: i32, count: u32, extras: Extras) -> Result<Block, Fault> {
         if self.gone > 0 {
             return Err(Fault::Gone);
         }
@@ -226,8 +267,19 @@ impl Drive for SimDrive {
             self.cached.clear();
             return Err(Fault::Gone);
         }
-        let asked = sector..sector + count;
-        let over = |s: &Range<u32>| s.start < asked.end && asked.start < s.end;
+        let end = sector.saturating_add(count as i32);
+        if sector < 0 {
+            let need_before = sector.unsigned_abs();
+            if self.before_start == 0 {
+                return Err(Fault::Unsupported);
+            }
+            if need_before > self.before_start || extras != Extras::default() {
+                return Err(Fault::Unreadable);
+            }
+        }
+        let asked_start = sector.max(0) as u32;
+        let asked_end = end.max(0) as u32;
+        let over = |s: &Range<u32>| s.start < asked_end && asked_start < s.end;
         let gone = self.damage.iter().find_map(|damage| match damage {
             Damage::Deadly(s) if over(s) => Some(1),
             Damage::Gone(s) if over(s) => Some(u32::MAX),
@@ -240,25 +292,36 @@ impl Drive for SimDrive {
         let dead = |damage: &Damage| matches!(damage, Damage::Dead(s) if over(s));
         let dead = self.damage.iter().any(dead);
         self.steps = match self.steps {
-            _ if count != 1 || extras != Extras::default() => (asked.end, 0),
-            (next, steps) if next == sector => (asked.end, steps + 1),
-            _ => (asked.end, 1),
+            _ if count != 1 || extras != Extras::default() => (end, 0),
+            (next, steps) if next == sector => (end, steps + 1),
+            _ => (end, 1),
         };
-        let past = asked.end.saturating_sub(self.toc.lead_out);
+        let past = asked_end.saturating_sub(self.toc.lead_out);
         if dead || past > self.past_end || (past > 0 && self.steps.1 < 5) {
             return Err(Fault::Unreadable);
         }
+        let read_jitter = if self.jitter != 0 && self.reads.is_multiple_of(2) {
+            self.jitter
+        } else {
+            0
+        };
         let mut bytes = Vec::new();
-        for sector in asked {
+        for s in sector..end {
             self.sectors += 1;
-            let held = self.cached.iter().find(|(had, _)| *had == sector);
+            let held = if read_jitter == 0 {
+                self.cached.iter().find(|(had, _)| *had == s)
+            } else {
+                None
+            };
             let read = match held {
                 Some((_, read)) => read.clone(),
                 None => {
-                    let read = self.sector(sector);
-                    self.cached.push((sector, read.clone()));
-                    let over = self.cached.len().saturating_sub(self.cache);
-                    self.cached.drain(..over);
+                    let read = self.sector_signed(s, read_jitter);
+                    if self.cache > 0 {
+                        self.cached.push((s, read.clone()));
+                        let over = self.cached.len().saturating_sub(self.cache);
+                        self.cached.drain(..over);
+                    }
                     read
                 }
             };
@@ -268,7 +331,10 @@ impl Drive for SimDrive {
                 bytes.extend(c2);
             }
             if extras.subcode {
-                bytes.extend(self.subcode(sector));
+                let sub = u32::try_from(s)
+                    .map(|u| self.subcode(u))
+                    .unwrap_or([0; crate::subcode::SUBCODE_BYTES]);
+                bytes.extend(sub);
             }
         }
         Ok(Block {
@@ -278,7 +344,33 @@ impl Drive for SimDrive {
         })
     }
 
-    fn set_speed(&mut self, _times: Option<u16>) {}
+    fn capabilities(&self) -> Option<DriveCaps> {
+        self.caps
+    }
+
+    fn cd_text(&mut self) -> Result<Option<Vec<u8>>, Fault> {
+        Ok(self.cd_text_data.clone())
+    }
+
+    fn mcn(&mut self) -> Result<Option<String>, Fault> {
+        Ok(self.mcn_code.clone())
+    }
+
+    fn isrc(&mut self, track: u8) -> Result<Option<String>, Fault> {
+        Ok(self.isrc_codes.get(&track).cloned())
+    }
+
+    fn physical_id(&self) -> Option<String> {
+        self.stable_id.clone()
+    }
+
+    fn measure_cache_hint(&self) -> Option<u32> {
+        self.cache_hint.or(Some(self.cache as u32))
+    }
+
+    fn set_speed(&mut self, times: Option<u16>) {
+        self.speed_history.push(times);
+    }
 
     fn reopen(&mut self) -> Result<(), Fault> {
         self.gone = self.gone.saturating_sub(1);

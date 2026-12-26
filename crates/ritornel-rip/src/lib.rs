@@ -18,6 +18,7 @@
 
 pub mod accuraterip;
 pub mod album;
+pub mod calibrate;
 pub mod cdtext;
 pub mod ctdb;
 pub mod deemphasis;

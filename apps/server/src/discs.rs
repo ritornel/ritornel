@@ -713,7 +713,7 @@ impl Discs {
                 disc.edition.clone_from(&job.disc.edition);
             }
             match outcome {
-                Ok(rip) if !stopped && rip.tracks.iter().all(extract::Track::sure) => {
+                Ok(rip) if !stopped && rip.sure() => {
                     slot.judge(&rip);
                     slot.state = DiscDriveState::Adding;
                     return Some(rip);

@@ -11,6 +11,8 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::toc::{AccurateRipId, SECTOR_SAMPLES};
 
 /// The sectors at each end of a disc that no sum covers, since many drives
@@ -22,8 +24,11 @@ const PROBE_SECTOR: usize = 450;
 /// be checked: just under what the ends leave out.
 pub const REACH: usize = EDGE - 1;
 
+/// Parsed AccurateRip database reply: one [`Pressing`] per block.
+pub type Reply = Vec<Pressing>;
+
 /// What the database holds for one track of one pressing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     /// How many people's rips gave this sum.
     pub confidence: u8,
@@ -32,30 +37,43 @@ pub struct Entry {
 }
 
 /// One pressing the database knows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pressing {
     pub tracks: Vec<Entry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sums {
     pub v1: u32,
     pub v2: u32,
 }
 
 /// A track found in the database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Match {
+    /// Combined matching confidence (deduplicated when v1 and v2 hashes coincide).
     pub confidence: u32,
-    /// Which sum agreed.
+    /// Highest sum version that agreed (2 if v2 matched, otherwise 1).
     pub version: u8,
     /// How many samples this disc's audio is behind the pressing's: 0 for the
     /// same pressing, or one with the same shift.
     pub shift: i32,
+    /// Confidence of entries matching the v1 sum.
+    pub v1_confidence: u32,
+    /// Confidence of entries matching the v2 sum.
+    pub v2_confidence: u32,
+    /// Total confidence across all pressings in the DB reply for this track.
+    pub total_submissions: u32,
+    /// Whether the v1 checksum matched.
+    pub matched_v1: bool,
+    /// Whether the v2 checksum matched.
+    pub matched_v2: bool,
+    /// The actual checksum that matched (at `shift` for cross-pressing).
+    pub matched_crc: u32,
 }
 
 /// Where a track lies on its disc, which decides what its sums leave out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub first: bool,
     pub last: bool,
@@ -77,7 +95,7 @@ pub fn url(id: AccurateRipId) -> String {
 
 /// Reads a reply: one block for each pressing. A block for another disc, or
 /// one cut short, ends it.
-pub fn parse(reply: &[u8], id: AccurateRipId) -> Vec<Pressing> {
+pub fn parse(reply: &[u8], id: AccurateRipId) -> Reply {
     let mut pressings = Vec::new();
     let mut rest = reply;
     while let Some((head, body)) = rest.split_first_chunk::<13>() {
@@ -195,24 +213,51 @@ pub fn shifts(track: &[u32], number: usize, pressings: &[Pressing]) -> Vec<i32> 
 /// The best match of a track's sums, taken at one shift, among the pressings.
 /// Entries with the same sum are the same audio, and their counts add up.
 pub fn find(sums: Sums, number: usize, shift: i32, pressings: &[Pressing]) -> Option<Match> {
+    // A silent track sums to 0, which is also what an empty entry holds.
+    if sums.v1 == 0 && sums.v2 == 0 {
+        return None;
+    }
     let of = |sum: u32| -> u32 {
         pressings
             .iter()
             .filter_map(|pressing| pressing.tracks.get(number))
             .filter(|entry| entry.sum == sum)
-            .map(|entry| u32::from(entry.confidence))
-            .sum()
+            .fold(0_u32, |acc, entry| {
+                acc.saturating_add(u32::from(entry.confidence))
+            })
     };
-    // A silent track sums to 0, which is also what an empty entry holds.
-    if sums.v1 == 0 && sums.v2 == 0 {
+    let total_submissions = pressings
+        .iter()
+        .filter_map(|pressing| pressing.tracks.get(number))
+        .fold(0_u32, |acc, entry| {
+            acc.saturating_add(u32::from(entry.confidence))
+        });
+    let (v1_confidence, v2_confidence) = (of(sums.v1), of(sums.v2));
+    let matched_v1 = v1_confidence > 0;
+    let matched_v2 = v2_confidence > 0;
+    if !matched_v1 && !matched_v2 {
         return None;
     }
-    let (v1, v2) = (of(sums.v1), of(sums.v2));
-    let version = if v2 > 0 { 2 } else { 1 };
-    (v1 + v2 > 0).then_some(Match {
-        confidence: if sums.v1 == sums.v2 { v1 } else { v1 + v2 },
+    let confidence = if sums.v1 == sums.v2 {
+        v1_confidence
+    } else {
+        v1_confidence.saturating_add(v2_confidence)
+    };
+    let (version, matched_crc) = if matched_v2 {
+        (2, sums.v2)
+    } else {
+        (1, sums.v1)
+    };
+    Some(Match {
+        confidence,
         version,
         shift,
+        v1_confidence,
+        v2_confidence,
+        total_submissions,
+        matched_v1,
+        matched_v2,
+        matched_crc,
     })
 }
 
@@ -280,9 +325,10 @@ mod tests {
         let from = (REACH as i32 + shift) as usize;
         let other = &around[from..from + length];
         let probe = &other[PROBE_SECTOR * SECTOR_SAMPLES..][..SECTOR_SAMPLES];
+        let other_sums = sums(other, MIDDLE);
         let entry = Entry {
             confidence: 7,
-            sum: sums(other, MIDDLE).v2,
+            sum: other_sums.v2,
             probe: sums(probe, MIDDLE).v1,
         };
         let pressings = [Pressing {
@@ -292,13 +338,78 @@ mod tests {
         let own = sums(&around[REACH..REACH + length], MIDDLE);
         assert_eq!(find(own, 0, 0, &pressings), None);
         assert_eq!(
-            find(sums(other, MIDDLE), 0, shift, &pressings),
+            find(other_sums, 0, shift, &pressings),
             Some(Match {
                 confidence: 7,
                 version: 2,
-                shift
+                shift,
+                v1_confidence: 0,
+                v2_confidence: 7,
+                total_submissions: 7,
+                matched_v1: false,
+                matched_v2: true,
+                matched_crc: other_sums.v2,
             })
         );
+    }
+
+    #[test]
+    fn separated_v1_and_v2_confidence_and_no_double_counting_when_equal() {
+        let pressings = [
+            Pressing {
+                tracks: vec![Entry {
+                    confidence: 5,
+                    sum: 0x1111_1111,
+                    probe: 1,
+                }],
+            },
+            Pressing {
+                tracks: vec![Entry {
+                    confidence: 12,
+                    sum: 0x2222_2222,
+                    probe: 1,
+                }],
+            },
+            Pressing {
+                tracks: vec![Entry {
+                    confidence: 3,
+                    sum: 0x9999_9999,
+                    probe: 1,
+                }],
+            },
+        ];
+        let both = find(
+            Sums {
+                v1: 0x1111_1111,
+                v2: 0x2222_2222,
+            },
+            0,
+            0,
+            &pressings,
+        )
+        .unwrap();
+        assert_eq!(both.v1_confidence, 5);
+        assert_eq!(both.v2_confidence, 12);
+        assert_eq!(both.confidence, 17);
+        assert_eq!(both.total_submissions, 20);
+        assert!(both.matched_v1 && both.matched_v2);
+        assert_eq!(both.version, 2);
+        assert_eq!(both.matched_crc, 0x2222_2222);
+
+        // When v1 == v2, confidence must NOT be double-counted.
+        let equal = find(
+            Sums {
+                v1: 0x1111_1111,
+                v2: 0x1111_1111,
+            },
+            0,
+            0,
+            &pressings,
+        )
+        .unwrap();
+        assert_eq!(equal.confidence, 5);
+        assert_eq!(equal.v1_confidence, 5);
+        assert_eq!(equal.v2_confidence, 5);
     }
 
     #[test]

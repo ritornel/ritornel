@@ -4,9 +4,10 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ritornel_cdrom::{Beside, Disc, Failed};
+use ritornel_cdrom::{Beside, Disc, DriveCaps, Failed};
 
-use crate::drive::{Block, Drive, Extras, Fault, Model, Order};
+use crate::drive::{Block, C2_BYTES, Drive, Extras, Fault, Model, Order};
+use crate::subcode::{self, SUBCODE_BYTES};
 use crate::toc::DiscToc;
 
 /// A drive, and the name of the disc in it, which [`toc`] and [`eject`] take.
@@ -53,6 +54,7 @@ fn fault(failed: Failed) -> Fault {
         Failed::Unreadable => Fault::Unreadable,
         Failed::Gone => Fault::Gone,
         Failed::Denied => Fault::Denied,
+        Failed::Unsupported => Fault::Unsupported,
         Failed::Other(error) => Fault::Refused(error.to_string()),
     }
 }
@@ -106,42 +108,73 @@ fn when_ready<T>(
     }
 }
 
-/// A disc open for reading, and the claim to it.
+/// A disc open for reading, its lock claim, and physical drive metadata.
 #[derive(Debug)]
 struct Opened {
     disc: Disc,
     _claim: Option<File>,
+    physical_id: Option<String>,
+    caps: Option<DriveCaps>,
 }
 
 /// Opens this disc in whichever drive of this model it is in: one that went
 /// away may be back under another name, and there may be two of a kind.
-fn find(model: &Model, toc: &DiscToc) -> Result<Opened, Fault> {
-    let names = drives(&[])
+/// Prefers matching `preferred_id` (`stable_id` or `serial`) when available,
+/// and keeps checking remaining drives if one is already in use.
+fn find(model: &Model, toc: &DiscToc, preferred_id: Option<&str>) -> Result<Opened, Fault> {
+    let mut candidates: Vec<(bool, Option<String>, String)> = ritornel_cdrom::drives(&[])
         .into_iter()
-        .filter(|drive| drive.model == *model)
-        .filter_map(|drive| drive.disc);
-    first_open(names.map(|name| {
+        .filter(|found| {
+            found.vendor == model.vendor
+                && found.product == model.product
+                && found.revision == model.revision
+        })
+        .filter_map(|found| {
+            let disc = found.disc?;
+            let id = found.stable_id.or(found.serial);
+            let preferred = preferred_id.is_some() && id.as_deref() == preferred_id;
+            Some((preferred, id, disc))
+        })
+        .collect();
+    // Try the same physical drive first when reconnecting.
+    candidates.sort_by_key(|(preferred, _, _)| std::cmp::Reverse(*preferred));
+    first_open(candidates.into_iter().map(|(_, physical_id, name)| {
         let disc = Disc::open(&name).map_err(fault)?;
         if table(&disc)? != *toc {
             return Err(Fault::AnotherDisc);
         }
         let _claim = claim(&std::env::temp_dir(), &name)?;
-        Ok(Opened { disc, _claim })
+        let caps = disc.capabilities().ok().flatten();
+        Ok(Opened {
+            disc,
+            _claim,
+            physical_id,
+            caps,
+        })
     }))
 }
 
-/// The first that opens. With none, a drive that could not be looked into says
-/// more than one that has another disc, since it may have this one.
+/// The first that opens. Keeps checking other matching drives when one returns
+/// `InUse` (so a second identical drive with another copy of the disc is still
+/// found). When none opens, `InUse` and access/hardware errors outweigh
+/// `AnotherDisc`.
 fn first_open<T>(tried: impl Iterator<Item = Result<T, Fault>>) -> Result<T, Fault> {
     let mut why = None;
+    let mut in_use = false;
     for one in tried {
         match one {
-            Ok(_) | Err(Fault::InUse) => return one,
+            Ok(opened) => return Ok(opened),
+            Err(Fault::InUse) => {
+                in_use = true;
+            }
             Err(Fault::AnotherDisc) => {
                 why.get_or_insert(Fault::AnotherDisc);
             }
             Err(fault) => why = Some(fault),
         }
+    }
+    if in_use {
+        return Err(Fault::InUse);
     }
     Err(why.unwrap_or(Fault::Gone))
 }
@@ -166,25 +199,179 @@ fn claim(folder: &Path, disc: &str) -> Result<Option<File>, Fault> {
     }
 }
 
+/// Result of probing a drive's supported extras and ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeResult {
+    pub extras: Extras,
+    pub order: Order,
+    /// Drive supports C2-only and subcode-only independently, but not in a
+    /// single combined read.
+    pub separate_subcode: bool,
+}
+
+/// Candidate `(sector, count)` spans spread across the disc's audio tracks so
+/// a scratch at the start of Track 1 never prevents probing or ripping.
+fn probe_candidates(toc: &DiscToc) -> Vec<(u32, u32)> {
+    const SAMPLE: u32 = 16;
+    let audio = toc.audio();
+    if audio.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut push = |start: u32, end: u32| {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            return;
+        }
+        let count = len.min(SAMPLE);
+        if !candidates.contains(&(start, count)) {
+            candidates.push((start, count));
+        }
+    };
+    if let Some((first, end)) = audio.first().copied() {
+        let offset = 150.min((end - first.start).saturating_sub(SAMPLE));
+        push(first.start + offset, end);
+        let mid = first.start + (end - first.start) / 2;
+        push(mid, end);
+        push(first.start, end);
+    }
+    if audio.len() >= 2 {
+        let mid_idx = audio.len() / 2;
+        if let Some((mid_entry, mid_end)) = audio.get(mid_idx).copied() {
+            let at = mid_entry.start + (mid_end - mid_entry.start) / 3;
+            push(at, mid_end);
+        }
+        if let Some((last, last_end)) = audio.last().copied() {
+            let at = last.start + (last_end - last.start) / 2;
+            push(at, last_end);
+        }
+    }
+    // Single-sector fallbacks if multi-sector reads fail across scratches.
+    let mut singles = Vec::new();
+    for &(sector, count) in &candidates {
+        if count > 1 {
+            singles.push((sector, 1));
+        }
+    }
+    candidates.extend(singles);
+    candidates
+}
+
+/// Minimal interface for probing drive extras across fallback sectors.
+pub(crate) trait ProbeTarget {
+    fn probe_read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault>;
+    fn probe_reopen(&mut self) -> Result<(), Fault>;
+}
+
+/// Probes drive extras across fallback sectors and tests C2 and raw subchannel
+/// Q independently when a combined read fails or has ambiguous layout.
+pub(crate) fn probe_extras(
+    toc: &DiscToc,
+    target: &mut dyn ProbeTarget,
+) -> Result<ProbeResult, Fault> {
+    let candidates = probe_candidates(toc);
+    if candidates.is_empty() {
+        return Err(Fault::Refused("the disc holds no audio".to_owned()));
+    }
+    // Find at least one readable anchor span across the disc.
+    let mut anchor = None;
+    let mut last_err = Fault::Unreadable;
+    for &(sector, count) in &candidates {
+        match target.probe_read(sector, count, Extras::default()) {
+            Ok(_) => {
+                anchor = Some((sector, count));
+                break;
+            }
+            Err(Fault::Gone) => {
+                target.probe_reopen()?;
+                last_err = Fault::Gone;
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    let (at, count) = anchor.ok_or(last_err)?;
+
+    let mut try_read = |extras: Extras| -> Result<Option<Block>, Fault> {
+        match target.probe_read(at, count, extras) {
+            Ok(block) => Ok(Some(block)),
+            // Some systems report Gone on an unsupported read mode.
+            Err(Fault::Gone) => {
+                target.probe_reopen()?;
+                Ok(None)
+            }
+            Err(_) => Ok(None),
+        }
+    };
+
+    // 1. Try combined C2 + subchannel Q first.
+    if let Some(block) = try_read(Extras {
+        c2: true,
+        subcode: true,
+    })? && let Some(order) = block.find_order()
+    {
+        return Ok(ProbeResult {
+            extras: Extras {
+                c2: true,
+                subcode: true,
+            },
+            order,
+            separate_subcode: false,
+        });
+    }
+
+    // 2. Probe C2 and raw subchannel Q independently so a drive supporting
+    // both separately still yields both C2 and Q/MCN/ISRC.
+    let c2_ok = try_read(Extras {
+        c2: true,
+        subcode: false,
+    })?
+    .is_some();
+    let subcode_ok = try_read(Extras {
+        c2: false,
+        subcode: true,
+    })?
+    .is_some_and(|block| {
+        block
+            .sectors()
+            .any(|sector| sector.subcode.and_then(subcode::decode).is_some())
+    });
+
+    Ok(ProbeResult {
+        extras: Extras {
+            c2: c2_ok,
+            subcode: subcode_ok,
+        },
+        order: Order::C2First,
+        separate_subcode: c2_ok && subcode_ok,
+    })
+}
+
 #[derive(Debug)]
 struct RealDrive {
     model: Model,
     /// The disc's, which it is known by.
     toc: DiscToc,
+    /// Physical drive identifier preferred on reconnect.
+    physical_id: Option<String>,
     /// `None` while the drive is away.
     opened: Option<Opened>,
     extras: Extras,
     order: Order,
+    separate_subcode: bool,
 }
 
 impl RealDrive {
     fn open(model: Model, toc: DiscToc) -> Result<Self, Fault> {
+        let opened = find(&model, &toc, None)?;
+        let physical_id = opened.physical_id.clone();
         let mut drive = Self {
-            opened: Some(find(&model, &toc)?),
+            opened: Some(opened),
+            physical_id,
             model,
             toc,
             extras: Extras::default(),
             order: Order::C2First,
+            separate_subcode: false,
         };
         drive.learn()?;
         Ok(drive)
@@ -197,37 +384,45 @@ impl RealDrive {
             .ok_or(Fault::Gone)
     }
 
-    /// Finds out what this drive reads beside the audio, by asking it a
-    /// little way into the disc's first audio track.
-    fn learn(&mut self) -> Result<(), Fault> {
-        const SAMPLE: u32 = 16;
-        let Some((first, end)) = self.toc.audio().first().copied() else {
-            return Err(Fault::Refused("the disc holds no audio".to_owned()));
+    fn raw_read(&self, sector: i32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        let beside = Beside {
+            c2: extras.c2,
+            subchannel: extras.subcode,
         };
-        let at = first.start + 150.min((end - first.start).saturating_sub(SAMPLE));
-        // The disc may still be coming up to speed.
-        self.read(at, SAMPLE, Extras::default())?;
-        for (c2, subcode) in [(true, true), (true, false), (false, true)] {
-            let extras = Extras { c2, subcode };
-            let block = match self.read(at, SAMPLE, extras) {
-                Ok(block) => block,
-                // Some systems say this of a read that they cannot do.
-                Err(Fault::Gone) => {
-                    self.reopen()?;
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            // With both, only a subchannel that checks says which is which.
-            if extras.c2 && extras.subcode {
-                let Some(order) = block.find_order() else {
-                    continue;
-                };
-                self.order = order;
-            }
-            self.extras = extras;
-            break;
-        }
+        Ok(Block {
+            bytes: self
+                .disc()?
+                .read_signed(sector, count, beside)
+                .map_err(fault)?,
+            extras,
+            order: self.order,
+        })
+    }
+
+    /// Finds out what this drive reads beside the audio, probing fallback
+    /// sectors if Track 1's start is unreadable and probing C2 and Q
+    /// independently when combined reads fail.
+    fn learn(&mut self) -> Result<(), Fault> {
+        let toc = self.toc.clone();
+        let probed = probe_extras(&toc, self)?;
+        self.extras = probed.extras;
+        self.order = probed.order;
+        self.separate_subcode = probed.separate_subcode;
+        Ok(())
+    }
+}
+
+impl ProbeTarget for RealDrive {
+    fn probe_read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        let sector = i32::try_from(sector)
+            .map_err(|_| Fault::Refused("sector outside signed LBA range".to_owned()))?;
+        self.raw_read(sector, count, extras)
+    }
+
+    fn probe_reopen(&mut self) -> Result<(), Fault> {
+        self.opened = None;
+        let reopened = find(&self.model, &self.toc, self.physical_id.as_deref())?;
+        self.opened = Some(reopened);
         Ok(())
     }
 }
@@ -246,15 +441,70 @@ impl Drive for RealDrive {
     }
 
     fn read(&mut self, sector: u32, count: u32, extras: Extras) -> Result<Block, Fault> {
-        let beside = Beside {
-            c2: extras.c2,
-            subchannel: extras.subcode,
-        };
-        Ok(Block {
-            bytes: self.disc()?.read(sector, count, beside).map_err(fault)?,
-            extras,
-            order: self.order,
-        })
+        let sector = i32::try_from(sector)
+            .map_err(|_| Fault::Refused("sector outside signed LBA range".to_owned()))?;
+        self.read_signed(sector, count, extras)
+    }
+
+    fn read_signed(&mut self, sector: i32, count: u32, extras: Extras) -> Result<Block, Fault> {
+        if extras.c2 && extras.subcode && self.separate_subcode {
+            let c2_block = self.raw_read(
+                sector,
+                count,
+                Extras {
+                    c2: true,
+                    subcode: false,
+                },
+            )?;
+            let sub_block = self.raw_read(
+                sector,
+                count,
+                Extras {
+                    c2: false,
+                    subcode: true,
+                },
+            )?;
+            let mut bytes = Vec::with_capacity(count as usize * extras.sector_bytes());
+            for (c2_sec, sub_sec) in c2_block.sectors().zip(sub_block.sectors()) {
+                bytes.extend_from_slice(c2_sec.audio);
+                if let Some(c2) = c2_sec.c2 {
+                    bytes.extend_from_slice(c2);
+                } else {
+                    bytes.extend([0; C2_BYTES]);
+                }
+                if let Some(sub) = sub_sec.subcode {
+                    bytes.extend_from_slice(sub);
+                } else {
+                    bytes.extend([0; SUBCODE_BYTES]);
+                }
+            }
+            return Ok(Block {
+                bytes,
+                extras,
+                order: Order::C2First,
+            });
+        }
+        self.raw_read(sector, count, extras)
+    }
+
+    fn capabilities(&self) -> Option<DriveCaps> {
+        self.opened.as_ref().and_then(|opened| opened.caps)
+    }
+
+    fn cd_text(&mut self) -> Result<Option<Vec<u8>>, Fault> {
+        self.disc()?.cd_text().map_err(fault)
+    }
+
+    fn mcn(&mut self) -> Result<Option<String>, Fault> {
+        self.disc()?.media_catalog_number().map_err(fault)
+    }
+
+    fn isrc(&mut self, track: u8) -> Result<Option<String>, Fault> {
+        self.disc()?.track_isrc(track).map_err(fault)
+    }
+
+    fn physical_id(&self) -> Option<String> {
+        self.physical_id.clone()
     }
 
     fn set_speed(&mut self, times: Option<u16>) {
@@ -265,7 +515,13 @@ impl Drive for RealDrive {
     fn reopen(&mut self) -> Result<(), Fault> {
         // The system cannot clear away a drive that is still held open.
         self.opened = None;
-        self.opened = Some(find(&self.model, &self.toc)?);
+        let reopened = find(&self.model, &self.toc, self.physical_id.as_deref())?;
+        if self.physical_id.is_none() {
+            self.physical_id.clone_from(&reopened.physical_id);
+        }
+        self.opened = Some(reopened);
+        // Re-verify extras and byte order after reconnect.
+        self.learn()?;
         Ok(())
     }
 }
@@ -273,6 +529,7 @@ impl Drive for RealDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::toc::{Entry, SECTOR_BYTES};
 
     /// Opens a drive that says these in turn, and then opens. Gives what came
     /// of it and how often it was tried.
@@ -303,6 +560,90 @@ mod tests {
         assert_eq!(why(&[other.clone(), denied]), Some(Fault::Denied));
         assert_eq!(why(&[other]), Some(Fault::AnotherDisc));
         assert_eq!(why(&[]), Some(Fault::Gone));
+    }
+
+    #[test]
+    fn in_use_drive_does_not_block_second_matching_drive() {
+        let res = first_open([Err(Fault::InUse), Ok("second-drive")].into_iter());
+        assert_eq!(res, Ok("second-drive"));
+        let err = first_open([Err(Fault::InUse), Err(Fault::AnotherDisc)].into_iter()
+            as std::array::IntoIter<Result<(), Fault>, 2>);
+        assert_eq!(err, Err(Fault::InUse));
+    }
+
+    #[test]
+    fn probe_falls_back_past_scratched_track_one_start_and_probes_c2_and_q_separately() {
+        let toc = DiscToc::checked(
+            vec![
+                Entry {
+                    number: 1,
+                    start: 0,
+                    data: false,
+                    pre_emphasis: false,
+                },
+                Entry {
+                    number: 2,
+                    start: 600,
+                    data: false,
+                    pre_emphasis: false,
+                },
+            ],
+            1200,
+        )
+        .unwrap();
+
+        struct MockProbe;
+        impl ProbeTarget for MockProbe {
+            fn probe_read(
+                &mut self,
+                sector: u32,
+                count: u32,
+                extras: Extras,
+            ) -> Result<Block, Fault> {
+                // Scratch covers the beginning of Track 1 (sectors 0..200).
+                if sector < 200 {
+                    return Err(Fault::Unreadable);
+                }
+                // Combined C2+subcode is rejected by this drive, while C2-only
+                // and subcode-only both succeed independently!
+                if extras.c2 && extras.subcode {
+                    return Err(Fault::Unsupported);
+                }
+                let mut bytes = Vec::new();
+                for s in sector..sector + count {
+                    bytes.extend([0x11; SECTOR_BYTES]);
+                    if extras.c2 {
+                        bytes.extend([0; C2_BYTES]);
+                    }
+                    if extras.subcode {
+                        bytes.extend(subcode::position(1, 1, s));
+                    }
+                }
+                Ok(Block {
+                    bytes,
+                    extras,
+                    order: Order::C2First,
+                })
+            }
+
+            fn probe_reopen(&mut self) -> Result<(), Fault> {
+                Ok(())
+            }
+        }
+
+        let probed = probe_extras(&toc, &mut MockProbe).unwrap();
+
+        assert_eq!(
+            probed,
+            ProbeResult {
+                extras: Extras {
+                    c2: true,
+                    subcode: true,
+                },
+                order: Order::C2First,
+                separate_subcode: true,
+            }
+        );
     }
 
     #[test]
