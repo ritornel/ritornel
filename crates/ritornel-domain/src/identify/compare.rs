@@ -102,14 +102,16 @@ impl Sides<'_> {
     }
 
     /// The pairs of a release that does not fit, without the hidden files and
-    /// tracks: one that only one side has would move all the others.
+    /// tracks: one that only one side has would move all the others. As many files
+    /// as tracks go by their order alike, whatever discs they are on.
     fn nearest(&self) -> Pairs {
         let (files, tracks) = (self.files_where(false), self.tracks_where(false));
-        if files.len() == tracks.len() {
-            return files.into_iter().zip(tracks).collect();
-        }
-        let by_order = self.by_order(&files, &tracks);
         let by_number = self.by_number(&files, &tracks);
+        let by_order = if files.len() == tracks.len() {
+            files.into_iter().zip(tracks).collect()
+        } else {
+            self.by_order(&files, &tracks)
+        };
         if self.agreeing(&by_number) > self.agreeing(&by_order) {
             by_number
         } else {
@@ -147,31 +149,27 @@ impl Sides<'_> {
     }
 
     /// Pairs each file with the track of its number, so that one that is missing
-    /// moves no other. Nothing is paired where two files have one number.
+    /// moves no other. Of the files that have one number, the most like its track
+    /// is paired, and the others are left alone.
     fn by_number(&self, files: &[usize], tracks: &[usize]) -> Pairs {
         let has_discs = self.has_discs();
-        let mut numbered = BTreeMap::new();
-        for (nth, track) in (1..).zip(tracks) {
-            let place = self.tracks.get(*track).filter(|_| has_discs);
-            let place = place.map_or((1, nth), |of| (of.disc, of.number));
-            numbered.insert(place, *track);
-        }
-        let mut pairs = BTreeMap::new();
+        let place = |of: &Place| (if has_discs { of.disc } else { 1 }, of.number);
+        let mut numbered: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         for file in files {
-            let Some(place) = self.files.get(*file) else {
-                continue;
-            };
-            let disc = if has_discs { place.disc } else { 1 };
-            if let Some(track) = numbered.get(&(disc, place.number))
-                && pairs.insert(*track, *file).is_some()
-            {
-                return Vec::new();
-            }
+            let at = self.files.get(*file).map(place);
+            numbered.entry(at).or_default().push(*file);
         }
-        pairs
-            .into_iter()
-            .map(|(track, file)| (file, track))
-            .collect()
+        let pairs = (1..).zip(tracks).filter_map(|(nth, track)| {
+            let at = self.tracks.get(*track).filter(|_| has_discs);
+            let of_number = numbered.remove(&Some(at.map_or((1, nth), place)))?;
+            let unlike = |file: &usize| {
+                let row = self.row(Some(*file), Some(*track));
+                let far = row.length_delta_ms.map_or(u64::MAX, i64::unsigned_abs);
+                (row.title_differs, far)
+            };
+            Some((of_number.into_iter().min_by_key(unlike)?, *track))
+        });
+        pairs.collect()
     }
 
     /// How many of these pairs have one title, and how many one length.
