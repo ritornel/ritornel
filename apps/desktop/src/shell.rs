@@ -392,6 +392,7 @@ pub(crate) struct Shell {
     pub player: Entity<Player>,
     /// What the window says for a moment, over the player bar.
     notices: Entity<Notices>,
+    pub(crate) artwork: Entity<crate::artwork::Artwork>,
     /// Where the music plays, and the bar's picker of places.
     places: Entity<crate::places::Places>,
     /// The devices music is synced to, followed whatever page is open.
@@ -460,6 +461,7 @@ pub(crate) struct AppState {
     pub(crate) link: Entity<Link>,
     pub(crate) player: Entity<Player>,
     pub(crate) notices: Entity<Notices>,
+    artwork: Entity<crate::artwork::Artwork>,
     pub(crate) places: Entity<crate::places::Places>,
     pub(crate) devices: Entity<Devices>,
     pub(crate) nav: Entity<Navigation>,
@@ -468,6 +470,7 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn new(link: Entity<Link>, cx: &mut gpui::App) -> Self {
         let notices = cx.new(|_| Notices::default());
+        let artwork = cx.new(|cx| crate::artwork::Artwork::new(link.clone(), notices.clone(), cx));
         let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
         let places =
             cx.new(|cx| crate::places::Places::new(&link, player.clone(), notices.clone(), cx));
@@ -477,6 +480,7 @@ impl AppState {
             link,
             player,
             notices,
+            artwork,
             places,
             devices,
             nav,
@@ -500,6 +504,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&state.artwork, |_, _, cx| cx.notify()).detach();
         let slot = ScrubSlot::default();
         let shell = cx.new(|cx| Shell::new(state, wall, window, cx));
         let scrub = shell.update(cx, |shell, cx| shell.host_scrub(slot.clone(), cx));
@@ -517,8 +522,10 @@ impl Render for MainWindow {
         crate::script::frame();
         crate::covers::flush_dropped(window, cx);
         let full = gpui::StyleRefinement::default().size_full();
-        let focus = self.shell.read(cx).focus.clone();
-        div()
+        let shell = self.shell.read(cx);
+        let focus = shell.focus.clone();
+        let chooser = shell.artwork.read(cx).chooser();
+        let main = div()
             .id("shell")
             .track_focus(&focus)
             .key_context("Ritornel")
@@ -551,7 +558,9 @@ impl Render for MainWindow {
             .on_key_down(window.listener_for(&self.shell, Shell::window_key))
             .child(self.shell.clone().cached(full))
             .child(scrub_overlay(self.scrub.clone(), self.slot.clone()))
-            .children(crate::sandbox::line(cx))
+            .children(crate::sandbox::line(cx));
+        // A sibling of the shortcut scope so the modal owns the keys.
+        div().relative().size_full().child(main).children(chooser)
     }
 }
 
@@ -566,6 +575,7 @@ impl Shell {
             link,
             player,
             notices,
+            artwork,
             places,
             devices,
             nav,
@@ -704,6 +714,7 @@ impl Shell {
             history,
             player,
             notices,
+            artwork,
             places,
             devices,
             nav,
@@ -765,6 +776,7 @@ impl Shell {
     /// Cleans up window-local state and parks navigation when the main window
     /// closes (`MainWindow::on_release`).
     fn close_window(&mut self, cx: &mut gpui::App) {
+        self.artwork.update(cx, |artwork, _| artwork.close_window());
         self.release_carry(cx);
         self.tints.clear();
         // Reset window-local panel state so a reopened window starts fresh
@@ -2978,7 +2990,13 @@ impl Render for Shell {
             .read(cx)
             .shown()
             .filter(|notice| !(launch_frame.presentation.suppress_hub_toast && notice.hub_away))
-            .map(|notice| crate::bar::toast(notice, width, still, window));
+            .map(|notice| {
+                let above = notice.undo.is_some()
+                    && self
+                        .album_page()
+                        .is_some_and(|album| album.read(cx).tracks_under_notice(height));
+                crate::bar::toast(notice, above, width, still, window)
+            });
         let devices_offered = matches!(self.link.read(cx).state, crate::link::State::Connected(_))
             && self.devices.read(cx).offered()
             && !devices_dimmed;

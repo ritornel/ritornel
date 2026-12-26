@@ -1267,6 +1267,7 @@ fn risen(shown: f32, still: bool) -> (f32, f32) {
 /// centred, after its mark if it has one, that comes up a short hop.
 pub(crate) fn toast(
     notice: &Notice,
+    above_tracks: bool,
     width: f32,
     still: bool,
     window: &mut Window,
@@ -1278,13 +1279,29 @@ pub(crate) fn toast(
     let (hop, opacity) = risen(shown, still);
     let pill = match notice.mark {
         Some(mark) => crate::marks::said_on_ink(mark, notice.text.clone()),
-        None => div().truncate().child(notice.text.clone()),
+        None => div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::XL))
+            .child(div().min_w_0().truncate().child(notice.text.clone()))
+            .children(notice.undo.clone().map(|undo| {
+                div()
+                    .id("notice-undo")
+                    .debug_selector(|| "notice-undo".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .keyboard_button("Undo", theme::focus_ring())
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| undo(cx))
+                    .child("Undo")
+            })),
     };
     div()
         .absolute()
         .left_0()
         .w(px(width))
-        .bottom(px(TOAST - hop))
+        .when(above_tracks, |t| t.top(px(crate::upnext::TOP + hop)))
+        .when(!above_tracks, |t| t.bottom(px(TOAST - hop)))
         .flex()
         .justify_center()
         .child(
@@ -1444,7 +1461,7 @@ mod tests {
                 div()
                     .size_full()
                     .relative()
-                    .child(toast(&self.0, width, true, window))
+                    .child(toast(&self.0, false, width, true, window))
             }
         }
         let mut drawn = |mark: Option<crate::marks::Mark>| {
@@ -1453,6 +1470,7 @@ mod tests {
                     text: "That did not work".into(),
                     mark,
                     hub_away: false,
+                    undo: None,
                     since: Instant::now(),
                 })
             });
