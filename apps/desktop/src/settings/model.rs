@@ -2462,6 +2462,44 @@ mod tests {
             (settings, model, cx)
         }
 
+        #[gpui::test]
+        fn about_links_artist_picture_sources(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            let (_, _, cx) = lastfm_window(&fake, cx);
+            let tab = cx
+                .debug_bounds("settings-tab-about")
+                .unwrap_or_else(|| unreachable!());
+            cx.simulate_click(tab.center(), gpui::Modifiers::none());
+            assert!(cx.refresh().is_ok());
+            let notice = "Ritornel is not affiliated with, sponsored by or endorsed by Discogs.";
+            assert!(cx.debug_bounds(notice).is_some());
+            for (name, url) in [
+                ("Fanart.tv", "https://fanart.tv"),
+                ("TheAudioDB", "https://www.theaudiodb.com"),
+            ] {
+                let button = cx
+                    .debug_bounds(name)
+                    .unwrap_or_else(|| unreachable!("missing {name}"));
+                cx.simulate_click(button.center(), gpui::Modifiers::none());
+                assert_eq!(cx.opened_url().as_deref(), Some(url));
+            }
+            let activate = |cx: &mut gpui::VisualTestContext| {
+                cx.simulate_keystrokes("space");
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("space").unwrap_or_else(|_| unreachable!()),
+                });
+            };
+            cx.simulate_keystrokes("shift-tab shift-tab");
+            activate(cx);
+            assert_eq!(cx.opened_url().as_deref(), Some("https://fanart.tv"));
+            cx.simulate_keystrokes("tab");
+            activate(cx);
+            assert_eq!(
+                cx.opened_url().as_deref(),
+                Some("https://www.theaudiodb.com")
+            );
+        }
+
         /// The Settings window on its Last.fm section, on `fake`'s zones,
         /// with the form for a zone open and its date field clicked into.
         fn date_clicked_into<'a>(

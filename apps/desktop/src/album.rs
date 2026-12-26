@@ -1064,42 +1064,6 @@ fn ease(start: Instant, ms: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
-fn web_url(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://"))
-        && url
-            .parse::<hyper::Uri>()
-            .is_ok_and(|uri| uri.host().is_some_and(|h| !h.is_empty()))
-}
-
-pub(crate) fn cover_credit(
-    source: &ritornel_contract::CoverSource,
-) -> Option<impl IntoElement + use<>> {
-    let credit = source
-        .credit
-        .as_ref()
-        .filter(|text| !text.trim().is_empty())?;
-    let url = source.credit_url.clone().filter(|s| web_url(s));
-    Some(
-        div()
-            .id("cover-credit")
-            .self_start()
-            .max_w_full()
-            .debug_selector(|| "cover-credit".into())
-            .mt(px(4.))
-            .h(px(18.))
-            .truncate()
-            .text_size(px(theme::text::LABEL))
-            .text_color(theme::faint())
-            .when_some(url, |line, url| {
-                line.cursor_pointer()
-                    .keyboard_button(credit.clone(), theme::focus_ring())
-                    .hover(|s| s.underline().text_color(theme::ink()))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-            })
-            .child(credit.clone()),
-    )
-}
-
 impl Render for Album {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (width, viewport) = viewport_of(window);
@@ -1226,7 +1190,7 @@ impl Render for Album {
         let credit = page
             .as_ref()
             .and_then(|p| p.cover_source.as_ref())
-            .and_then(cover_credit);
+            .and_then(crate::artwork::credit::cover);
         let gap = if credit.is_some() { 8. } else { 30. };
         let cover_box = div()
             .w(px(side))
@@ -1352,7 +1316,8 @@ impl Render for Album {
             playable: page.as_ref().is_some_and(|page| !page.tracks.is_empty()),
             backdrop: self.banner_blur.clone(),
             color: theme::deep(page.as_ref().and_then(|page| page.dominant_color)),
-            artist: false,
+            artist: None,
+            header: None,
             expects_portrait: false,
             portrait: None,
             picture: (1., 1.),
@@ -1727,22 +1692,6 @@ mod tests {
                             == Some("Local Change 11")
                 })
         });
-    }
-
-    #[test]
-    fn credit_links_require_a_web_address() {
-        for link in ["https://example.org/release/1", "http://example.org/"] {
-            assert!(web_url(link));
-        }
-        for link in [
-            "file:///album",
-            "javascript:void(0)",
-            "https://",
-            "http:///path",
-            "",
-        ] {
-            assert!(!web_url(link));
-        }
     }
 
     #[gpui::test]

@@ -44,7 +44,7 @@ const COMPRESSED_BUDGET: usize = 32 * 1024 * 1024;
 /// A cover that arrives while its tile is on screen comes up over this.
 pub(crate) const FADE: Duration = crate::theme::motion::dur(crate::theme::motion::FAST_MS);
 
-/// Whether an event says that another downloaded cover shows for some album. What
+/// Whether an event says the artwork of an album or artist changed. What
 /// the server had no picture for before, it may have one for now.
 pub(crate) fn have_changed(event: &LibraryEvent) -> bool {
     event.changed.contains(&LibraryChange::Artwork)
@@ -682,7 +682,7 @@ pub(crate) fn squared(image: image::DynamicImage, down: f32) -> image::DynamicIm
 }
 
 /// Where a picture is cut square for its tile (`squared`).
-const TILE_DOWN: f32 = 0.3;
+pub(crate) const TILE_DOWN: f32 = 0.3;
 
 /// The size to ask for again when a picture fetched at `bucket`, `jpeg`, is
 /// not square and so too short once cut square for a slot `px` pixels: the
@@ -1018,7 +1018,7 @@ pub(crate) struct ImageCache {
 }
 
 impl ImageCache {
-    /// The chooser shows the entire scan, even when it is not square.
+    /// Headers and chooser tiles keep the entire picture, even when it is not square.
     pub(crate) fn scans() -> Self {
         Self {
             uncropped: true,
@@ -2301,6 +2301,18 @@ mod shape_tests {
 
     fn green(pixel: Option<[u8; 4]>) -> bool {
         matches!(pixel, Some([b, g, r, _]) if g > 200 && r < 60 && b < 60)
+    }
+
+    #[test]
+    fn wide_images_use_only_the_advertised_buckets() {
+        use crate::net::bucket_in;
+        use ritornel_contract::IMAGE_SIZES;
+
+        let legacy = IMAGE_SIZES.strip_suffix(&[2048]).unwrap_or_default();
+        for (pixels, bucket) in [(760, 768), (1024, 1024), (1025, 2048), (3400, 2048)] {
+            assert_eq!(bucket_in(IMAGE_SIZES, pixels), bucket);
+            assert_eq!(bucket_in(legacy, pixels), bucket.min(1024));
+        }
     }
 
     #[test]
