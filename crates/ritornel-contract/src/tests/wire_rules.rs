@@ -106,6 +106,8 @@ const DURATIONS: &[&str] = &[
 const ID_EXCEPTIONS: &[Exception] = &[
     foreign("AnsweredLayout.discId", MUSICBRAINZ_DISC_ID),
     foreign("AnsweredReply.discId", MUSICBRAINZ_DISC_ID),
+    misread("ArtworkChoice.tileId", TILE),
+    misread("ArtworkTile.tileId", TILE),
     foreign("Disc.discId", MUSICBRAINZ_DISC_ID),
     foreign("DiscLookup.discId", MUSICBRAINZ_DISC_ID),
     misread("LibraryStats.filesWithMusicbrainzId", "a count of files"),
@@ -113,6 +115,7 @@ const ID_EXCEPTIONS: &[Exception] = &[
 ];
 
 const MUSICBRAINZ_DISC_ID: &str = "MusicBrainz DiscID";
+const TILE: &str = "a word that names one tile among those of its album";
 
 /// Enums tagged by something other than `type` that are no event.
 const TAG_EXCEPTIONS: &[Exception] = &[];
@@ -1078,8 +1081,14 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         AlbumRef,
         AnswerVerb,
         ArtistLocateTarget,
+        ArtworkChoice,
+        ArtworkInForce,
+        ArtworkKeyState,
         ArtworkKind,
         ArtworkState,
+        ArtworkSubject,
+        ArtworkTarget,
+        ArtworkTileKind,
         AutoTrigger,
         Awake,
         BackupReason,

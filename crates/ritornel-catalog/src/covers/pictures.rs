@@ -14,7 +14,8 @@ use tracing::warn;
 
 use super::{CoverError, Covers, NewImage, color_of, decode, pack_color};
 use crate::artwork_store::{ContentHash, CoverSubject, OfferId};
-use crate::{Catalog, ServerStore};
+use crate::cover_decisions::MissingPick;
+use crate::{Catalog, Error, ServerStore};
 
 /// How many bytes of pictures that no release shows are kept, unless
 /// [`Covers::with_picture_budget`] says otherwise.
@@ -128,10 +129,9 @@ impl Covers {
     }
 
     /// Keeps the picture of an offer, and gives its ID. Room is made by letting go
-    /// of the pictures that were used longest ago. One that shows never goes, and
-    /// neither does one of `wanted`, by its hash. `None` when the offer is not
-    /// waiting for a picture any more, or the `album` is anything else by now than
-    /// when it was asked for.
+    /// of the pictures that were used longest ago. One that shows or that a listener
+    /// picked never goes. `None` when the offer is not waiting for a picture any more,
+    /// or the `album` is anything else by now than when it was asked for.
     pub fn store_fetched_picture(
         &self,
         library: &Catalog,
@@ -139,7 +139,75 @@ impl Covers {
         album: &CoverSubject,
         offer: OfferId,
         picture: &FetchedPicture,
-        wanted: &HashSet<ContentHash>,
+    ) -> Result<Option<Id>, CoverError> {
+        self.store_picture(library, servers, picture, || {
+            library.store_offered_picture(album.clone(), offer, picture)
+        })
+    }
+
+    /// The same for a picture that a listener picked, which shows from then on. `None`
+    /// when it is not what is chosen any more.
+    pub fn store_picked_picture(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+        pick: &MissingPick,
+        picture: &FetchedPicture,
+    ) -> Result<Option<Id>, CoverError> {
+        self.store_picture(library, servers, picture, || {
+            library.store_picked_picture(pick, picture.facts())
+        })
+    }
+
+    /// Has the picks that stand keep their pictures where the cache has them all the
+    /// same, and those in force show: one that was put back once nothing else in the
+    /// library had its picture. One that waits has it for when it is in force.
+    pub fn show_held_picks(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+    ) -> Result<(), CoverError> {
+        let _using = self.pictures.using()?;
+        self.project_picks(library, servers)
+    }
+
+    /// The same, with [`Pictures::using`] or [`Pictures::changing`] held.
+    fn project_picks(&self, library: &Catalog, servers: &ServerStore) -> Result<(), CoverError> {
+        let mut found = HashMap::new();
+        for (choice, hash) in library.unheld_picks()? {
+            if !self.holds(servers, &hash)? {
+                continue;
+            }
+            let facts = servers.read(|connection| {
+                let facts = connection.query_row(
+                    "SELECT mime_type, width, height, size_bytes FROM picture_cache
+                     WHERE content_hash = ?1",
+                    [hash],
+                    |row| {
+                        Ok(NewImage {
+                            hash,
+                            mime: row.get("mime_type")?,
+                            width: row.get("width")?,
+                            height: row.get("height")?,
+                            bytes: row.get("size_bytes")?,
+                            color: None,
+                        })
+                    },
+                )?;
+                Ok(facts)
+            })?;
+            found.insert(choice, facts);
+        }
+        Ok(library.project_cover_choices(found)?)
+    }
+
+    /// Keeps a picture, which the library is told of by `name`.
+    fn store_picture(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+        picture: &FetchedPicture,
+        name: impl FnOnce() -> Result<Option<Id>, Error>,
     ) -> Result<Option<Id>, CoverError> {
         let _changing = self.pictures.changing()?;
         let hash = picture.content_hash();
@@ -167,12 +235,12 @@ impl Covers {
             Ok(())
         })?;
         // The library names a picture only once it is held.
-        let art = library.store_offered_picture(album.clone(), offer, picture)?;
+        let art = name()?;
         if let Some(art) = art {
             // A grey picture has no colour to store in the library.
             self.store_color(art, picture.color);
         }
-        let keeps = |of: &ContentHash| (art.is_some() && *of == hash) || wanted.contains(of);
+        let keeps = |of: &ContentHash| art.is_some() && *of == hash;
         if let Err(error) = self.evict(library, servers, keeps) {
             warn!(%error, "no room was made in the picture cache");
         }
@@ -191,17 +259,58 @@ impl Covers {
         let Some(hash) = library.offered_picture(&offer)? else {
             return Ok(false);
         };
+        let shown = self.while_held(library, servers, &[hash], || library.show_offer(offer))?;
+        Ok(shown.unwrap_or(false))
+    }
+
+    /// Runs `work`, a write that may have these pictures show, while none of them can
+    /// be removed. `None`, and nothing is run, when the cache has lost one, which the
+    /// library does not name from then on.
+    pub fn while_held<T>(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+        pictures: &[ContentHash],
+        work: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<Option<T>, CoverError> {
+        let lost = || -> Result<Vec<ContentHash>, CoverError> {
+            let mut lost = Vec::new();
+            for hash in pictures {
+                if !self.holds(servers, hash)? {
+                    lost.push(*hash);
+                }
+            }
+            Ok(lost)
+        };
         {
             let _using = self.pictures.using()?;
-            if self.holds(servers, &hash)? {
-                return Ok(library.show_offer(offer)?);
+            if lost()?.is_empty() {
+                return Ok(Some(work()?));
             }
         }
         let _changing = self.pictures.changing()?;
-        if !self.holds(servers, &hash)? {
-            self.let_go(library, servers, vec![hash])?;
-        }
-        Ok(false)
+        self.let_go(library, servers, lost()?)?;
+        Ok(None)
+    }
+
+    /// The hashes of the size and the pixels of these pictures, of those that the
+    /// cache has. The same picture has the same from every source.
+    pub fn pixel_hashes(
+        &self,
+        servers: &ServerStore,
+        pictures: impl IntoIterator<Item = ContentHash>,
+    ) -> Result<HashMap<ContentHash, ContentHash>, CoverError> {
+        let hashes = servers.read(|connection| {
+            let mut one = connection
+                .prepare_cached("SELECT pixel_hash FROM picture_cache WHERE content_hash = ?1")?;
+            let mut hashes = HashMap::new();
+            for hash in pictures {
+                let pixels = one.query_row([hash], |row| row.get("pixel_hash"));
+                hashes.extend(pixels.optional()?.map(|pixels| (hash, pixels)));
+            }
+            Ok(hashes)
+        })?;
+        Ok(hashes)
     }
 
     /// Whether a picture has a row, and a file as long as that says.
@@ -219,8 +328,10 @@ impl Covers {
 
     /// Checks every downloaded picture that the library names against the cache,
     /// before the hub serves any. One whose bytes are gone, as after a restore,
-    /// shows no longer and can be downloaded again. The library is written once
-    /// for all of them, and not at all when none is gone.
+    /// shows no longer and can be downloaded again, and nothing takes the place of one
+    /// that a listener picked. The library is written once for all of them. A pick whose
+    /// picture is there and that the library names none for has it again, in another
+    /// write. Nothing is written where all is as it should be.
     pub fn reconcile_displayed_artwork(
         &self,
         library: &Catalog,
@@ -256,7 +367,8 @@ impl Covers {
         let mut lost = library.fetched_pictures(true)?;
         lost.extend(indexed.into_keys());
         lost.retain(|hash| !held.contains(hash));
-        self.let_go(library, servers, lost.into_iter().collect())
+        self.let_go(library, servers, lost.into_iter().collect())?;
+        self.project_picks(library, servers)
     }
 
     /// The bytes of the picture `art`, if it was downloaded and is held. When the

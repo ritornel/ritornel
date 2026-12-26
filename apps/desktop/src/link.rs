@@ -557,7 +557,7 @@ impl Link {
                         continue;
                     }
                 };
-                if is_of_matches_alone(&event) {
+                if is_of_lookups_alone(&event) {
                     continue;
                 }
                 if link
@@ -595,15 +595,16 @@ impl Link {
 }
 
 /// Whether an event says only that an album was matched, or a match decided
-/// about, or that its credits changed, which nothing in this app shows. A
-/// library whose albums are being looked up sends one every half a minute.
-fn is_of_matches_alone(event: &Event) -> bool {
-    let is_of_matches =
-        |of: &LibraryChange| matches!(of, LibraryChange::Identification | LibraryChange::Credits);
+/// about, that its credits changed, or the covers that it can show, which nothing
+/// in this app shows. A library whose albums are being looked up sends one every
+/// half a minute.
+fn is_of_lookups_alone(event: &Event) -> bool {
+    use LibraryChange::{ArtworkOffers, Credits, Identification};
+    let is_of_lookups = |of: &LibraryChange| matches!(of, Identification | Credits | ArtworkOffers);
     let Event::Library(event) = event else {
         return false;
     };
-    !event.changed.is_empty() && event.changed.iter().all(is_of_matches)
+    !event.changed.is_empty() && event.changed.iter().all(is_of_lookups)
 }
 
 pub(crate) type ServerStop = Shared<BoxFuture<'static, ()>>;
@@ -819,6 +820,25 @@ mod launch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chooser that a listener has open sends many in a row, and no page here shows
+    /// what they are about.
+    #[test]
+    fn events_of_lookups_alone_are_passed_over() {
+        use LibraryChange::{Artwork, ArtworkOffers, Credits, Identification};
+        let is_passed_over = |changed: &[LibraryChange]| {
+            let event = ritornel_contract::LibraryEvent {
+                library_revision: 1,
+                catalog_revision: 1,
+                changed: changed.to_vec(),
+            };
+            is_of_lookups_alone(&Event::Library(event))
+        };
+        assert!(is_passed_over(&[ArtworkOffers]));
+        assert!(is_passed_over(&[Identification, Credits, ArtworkOffers]));
+        assert!(!is_passed_over(&[ArtworkOffers, Artwork]));
+        assert!(!is_passed_over(&[]));
+    }
 
     #[gpui::test]
     fn quit_keeps_dispatching_until_owned_server_exits(cx: &mut gpui::TestAppContext) {

@@ -946,6 +946,27 @@ methods! {
     IdentificationUndo: "identification.undo", Command, needs: [LibraryWrite],
     IdentificationUndoParams => MatchUndone, on_satellite: Forward, since: 21;
 
+    /// `artwork.offers`: the pictures that an album can show as its cover, who has
+    /// each, which shows, and how far each service is that has more.
+    ArtworkOffersCall: "artwork.offers", Query, needs: [LibraryRead],
+    ArtworkOffersParams => ArtworkOffers, on_satellite: Forward, since: 23;
+
+    /// `artwork.look`: has every service asked now that has not said which covers
+    /// it has for a release, ahead of all else that is looked for, and each picture
+    /// downloaded. It answers at once. Called again meanwhile, it has only what
+    /// failed tried once more.
+    ArtworkLook: "artwork.look", Command, needs: [LibraryWrite],
+    ArtworkLookParams => ArtworkLookResult, on_satellite: Forward, since: 23;
+
+    /// `artwork.choose`: a release shows this picture from now on, or none, or what
+    /// it shows without a choice. No device is sent another picture for it.
+    ArtworkChoose: "artwork.choose", Command, needs: [LibraryWrite],
+    ArtworkChooseParams => ArtworkChosen, on_satellite: Forward, since: 23;
+
+    /// `artwork.undo`: takes back what `artwork.choose` did.
+    ArtworkUndo: "artwork.undo", Command, needs: [LibraryWrite],
+    ArtworkUndoParams => Receipt, on_satellite: Forward, since: 23;
+
     /// `lookups.status`: how far the hub's online lookups are, which services
     /// it asks, and what is in the way of any. It starts no lookup.
     LookupsStatusCall: "lookups.status", Query, needs: [LibraryRead],
@@ -1201,6 +1222,10 @@ mod tests {
                 "identification.choose",
                 "identification.refuse",
                 "identification.undo",
+                "artwork.offers",
+                "artwork.look",
+                "artwork.choose",
+                "artwork.undo",
                 "lookups.status",
                 "ops.db",
                 "ops.table",

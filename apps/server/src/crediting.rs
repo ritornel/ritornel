@@ -490,11 +490,16 @@ fn is_refusal(source: &dyn CreditSource, error: &SourceError) -> bool {
 /// The albums, and what is known of what is stored about them.
 pub(crate) fn read(core: &Core, library: &LibraryStore) -> Result<(Credited, Stored), Error> {
     let mut read = library.credited()?;
-    let mut asked = std::mem::take(&mut read.documents);
+    let asked = std::mem::take(&mut read.documents);
+    Ok((read, known(core, asked)))
+}
+
+/// What is known of these documents.
+pub(crate) fn known(core: &Core, mut asked: BTreeMap<Subject, Asked>) -> Stored {
     let damaged = lock(&core.crediting().damaged);
     asked.retain(|of, _| !damaged.contains(of));
     let refuted = lock(&core.crediting().refuted).clone();
-    Ok((read, Stored { asked, refuted }))
+    Stored { asked, refuted }
 }
 
 /// The last word of these documents together.

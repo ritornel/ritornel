@@ -275,6 +275,10 @@ public enum MethodName: String, CaseIterable, Sendable {
     case artistsGet = "artists.get"
     case artistsList = "artists.list"
     case artistsLocate = "artists.locate"
+    case artworkChoose = "artwork.choose"
+    case artworkLook = "artwork.look"
+    case artworkOffers = "artwork.offers"
+    case artworkUndo = "artwork.undo"
     case curationAnswer = "curation.answer"
     case curationAnswers = "curation.answers"
     case curationApply = "curation.apply"
@@ -455,6 +459,10 @@ public let METHODS: [MethodName: MethodInfo] = [
     .artistsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .artistsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .artistsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .artworkChoose: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
+    .artworkLook: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
+    .artworkOffers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
+    .artworkUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
     .curationAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .curationAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .curationApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -810,6 +818,132 @@ public struct ArtistsLocateParams: Codable, Hashable, Sendable {
         self.sort = sort
         self.target = target
         self.text = text
+    }
+}
+
+public enum ArtworkChoice: Codable, Hashable, Sendable {
+    public struct Tile: Codable, Hashable, Sendable {
+        public var tileId: String
+        public init(tileId: String) {
+            self.tileId = tileId
+        }
+    }
+    case tile(Tile)
+    case `none`
+    case automatic
+    private enum Keys: String, CodingKey { case tag = "type" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "tile": self = .tile(try Tile(from: decoder))
+        case "none": self = .`none`
+        case "automatic": self = .automatic
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .tile(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("tile", forKey: .tag)
+        case .`none`:
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("none", forKey: .tag)
+        case .automatic:
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("automatic", forKey: .tag)
+        }
+    }
+}
+
+public struct ArtworkChooseParams: Codable, Hashable, Sendable {
+    public var choice: ArtworkChoice
+    public var commandId: RitornelID<IDKinds.command>
+    public var seen: String
+    public var target: ArtworkTarget
+    public init(choice: ArtworkChoice, commandId: RitornelID<IDKinds.command>, seen: String, target: ArtworkTarget) {
+        self.choice = choice
+        self.commandId = commandId
+        self.seen = seen
+        self.target = target
+    }
+}
+
+public struct ArtworkLookParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var target: ArtworkTarget
+    public init(commandId: RitornelID<IDKinds.command>, target: ArtworkTarget) {
+        self.commandId = commandId
+        self.target = target
+    }
+}
+
+public struct ArtworkOffersParams: Codable, Hashable, Sendable {
+    public var subject: ArtworkSubject
+    public init(subject: ArtworkSubject) {
+        self.subject = subject
+    }
+}
+
+public enum ArtworkSubject: Codable, Hashable, Sendable {
+    public struct AlbumCover: Codable, Hashable, Sendable {
+        public var album: AlbumRef
+        public init(album: AlbumRef) {
+            self.album = album
+        }
+    }
+    case albumCover(AlbumCover)
+    private enum Keys: String, CodingKey { case tag = "type" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "album_cover": self = .albumCover(try AlbumCover(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .albumCover(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("album_cover", forKey: .tag)
+        }
+    }
+}
+
+public enum ArtworkTarget: Codable, Hashable, Sendable {
+    public struct AlbumCover: Codable, Hashable, Sendable {
+        public var releaseId: RitornelID<IDKinds.release>
+        public init(releaseId: RitornelID<IDKinds.release>) {
+            self.releaseId = releaseId
+        }
+    }
+    case albumCover(AlbumCover)
+    private enum Keys: String, CodingKey { case tag = "type" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "album_cover": self = .albumCover(try AlbumCover(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .albumCover(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("album_cover", forKey: .tag)
+        }
+    }
+}
+
+public struct ArtworkUndoParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var decisionId: RitornelID<IDKinds.decision>
+    public init(commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>) {
+        self.commandId = commandId
+        self.decisionId = decisionId
     }
 }
 
@@ -4200,6 +4334,100 @@ public struct ArtistRow: Codable, Hashable, Sendable {
     }
 }
 
+public struct ArtworkChosen: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var decisionId: RitornelID<IDKinds.decision>
+    public var libraryRevision: Int64?
+    public var projected: Bool?
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, decisionId: RitornelID<IDKinds.decision>, libraryRevision: Int64? = nil, projected: Bool? = nil, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.decisionId = decisionId
+        self.libraryRevision = libraryRevision
+        self.projected = projected
+        self.status = status
+    }
+}
+
+public enum ArtworkInForce: RawRepresentable, Codable, Hashable, Sendable {
+    case own
+    case automatic
+    case picked
+    case `none`
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "own": self = .own
+        case "automatic": self = .automatic
+        case "picked": self = .picked
+        case "none": self = .`none`
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .own: return "own"
+        case .automatic: return "automatic"
+        case .picked: return "picked"
+        case .`none`: return "none"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct ArtworkKeyProgress: Codable, Hashable, Sendable {
+    public var askedBy: String
+    public var name: String
+    public var source: String
+    public var state: ArtworkKeyState
+    public init(askedBy: String, name: String, source: String, state: ArtworkKeyState) {
+        self.askedBy = askedBy
+        self.name = name
+        self.source = source
+        self.state = state
+    }
+}
+
+public enum ArtworkKeyState: RawRepresentable, Codable, Hashable, Sendable {
+    case notAsked
+    case asking
+    case there
+    case notThere
+    case notNow
+    case off
+    case noToken
+    case tokenRefused
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "not_asked": self = .notAsked
+        case "asking": self = .asking
+        case "there": self = .there
+        case "not_there": self = .notThere
+        case "not_now": self = .notNow
+        case "off": self = .off
+        case "no_token": self = .noToken
+        case "token_refused": self = .tokenRefused
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .notAsked: return "not_asked"
+        case .asking: return "asking"
+        case .there: return "there"
+        case .notThere: return "not_there"
+        case .notNow: return "not_now"
+        case .off: return "off"
+        case .noToken: return "no_token"
+        case .tokenRefused: return "token_refused"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
 public enum ArtworkKind: RawRepresentable, Codable, Hashable, Sendable {
     case cover
     case unrecognized(String)
@@ -4227,6 +4455,44 @@ public struct ArtworkKindProgress: Codable, Hashable, Sendable {
         self.outstanding = outstanding
         self.states = states
         self.subjects = subjects
+    }
+}
+
+public struct ArtworkLookResult: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var libraryRevision: Int64?
+    public var looking: Bool
+    public var projected: Bool?
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, looking: Bool, projected: Bool? = nil, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.libraryRevision = libraryRevision
+        self.looking = looking
+        self.projected = projected
+        self.status = status
+    }
+}
+
+public struct ArtworkOffers: Codable, Hashable, Sendable {
+    public var decisionId: RitornelID<IDKinds.decision>?
+    public var inForce: ArtworkInForce
+    public var keys: [ArtworkKeyProgress]
+    public var libraryRevision: Int64
+    public var pickState: ArtworkKeyState?
+    public var seen: String
+    public var target: OpenValue<ArtworkTarget>
+    public var tiles: [ArtworkTile]
+    public init(decisionId: RitornelID<IDKinds.decision>? = nil, inForce: ArtworkInForce, keys: [ArtworkKeyProgress], libraryRevision: Int64, pickState: ArtworkKeyState? = nil, seen: String, target: OpenValue<ArtworkTarget>, tiles: [ArtworkTile]) {
+        self.decisionId = decisionId
+        self.inForce = inForce
+        self.keys = keys
+        self.libraryRevision = libraryRevision
+        self.pickState = pickState
+        self.seen = seen
+        self.target = target
+        self.tiles = tiles
     }
 }
 
@@ -4276,6 +4542,64 @@ public struct ArtworkStateCount: Codable, Hashable, Sendable {
     public init(count: Int64, state: ArtworkState) {
         self.count = count
         self.state = state
+    }
+}
+
+public struct ArtworkTile: Codable, Hashable, Sendable {
+    public var cassetteOnly: Bool
+    public var height: Int64?
+    public var imageId: RitornelID<IDKinds.image>?
+    public var isAutomatic: Bool
+    public var isChosen: Bool
+    public var kind: ArtworkTileKind
+    public var sources: [ArtworkTileSource]
+    public var tileId: String
+    public var width: Int64?
+    public init(cassetteOnly: Bool, height: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, isAutomatic: Bool, isChosen: Bool, kind: ArtworkTileKind, sources: [ArtworkTileSource], tileId: String, width: Int64? = nil) {
+        self.cassetteOnly = cassetteOnly
+        self.height = height
+        self.imageId = imageId
+        self.isAutomatic = isAutomatic
+        self.isChosen = isChosen
+        self.kind = kind
+        self.sources = sources
+        self.tileId = tileId
+        self.width = width
+    }
+}
+
+public enum ArtworkTileKind: RawRepresentable, Codable, Hashable, Sendable {
+    case own
+    case found
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "own": self = .own
+        case "found": self = .found
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .own: return "own"
+        case .found: return "found"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct ArtworkTileSource: Codable, Hashable, Sendable {
+    public var credit: String?
+    public var creditUrl: String?
+    public var editionUnsure: Bool
+    public var key: String
+    public var name: String
+    public init(credit: String? = nil, creditUrl: String? = nil, editionUnsure: Bool, key: String, name: String) {
+        self.credit = credit
+        self.creditUrl = creditUrl
+        self.editionUnsure = editionUnsure
+        self.key = key
+        self.name = name
     }
 }
 
@@ -7764,6 +8088,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
     case identification
     case credits
     case artwork
+    case artworkOffers
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -7774,6 +8099,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case "identification": self = .identification
         case "credits": self = .credits
         case "artwork": self = .artwork
+        case "artwork_offers": self = .artworkOffers
         default: self = .unrecognized(rawValue)
         }
     }
@@ -7786,6 +8112,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case .identification: return "identification"
         case .credits: return "credits"
         case .artwork: return "artwork"
+        case .artworkOffers: return "artwork_offers"
         case let .unrecognized(s): return s
         }
     }

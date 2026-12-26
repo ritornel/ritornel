@@ -156,7 +156,13 @@
 # when a source is asked again in the domain (24), the replica's table and the word
 # for the change in the store (8), and the two services' own descriptions (4).
 # Reading the playing song again in one place takes 4 from playback.
-max_shipped_loc = 244761
+# Choosing an album's cover adds 2,463: the look at one album ahead of all else, how
+# far each service is, the download of a picked cover and the four calls in the
+# server (907), the choices in the ledger, what shows by them and what a choice
+# rests on in the catalogue (874), one tile for each picture in the engine (212),
+# the types of the calls (213), the commands in ritornelctl (232), and what runs at
+# the end of a catalog projection in the store (25).
+max_shipped_loc = 247224
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -218,7 +224,9 @@ max_replica_virtual_tables = 1
 # Contract 20 adds seven History reads.
 # Contract 21 adds four identification calls and `albums.credits`.
 # Contract 22 adds `lookups.status`.
-max_rpcs = 129
+# Contract 23 adds `artwork.offers`, `artwork.look`, `artwork.choose` and
+# `artwork.undo`.
+max_rpcs = 133
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
@@ -228,9 +236,9 @@ max_rpcs = 129
 # Contract 21 adds the sixteen types of its identification calls and the nine of
 # `albums.credits`.
 # Contract 22 adds the eleven types of `lookups.status`.
-# Contract 23 adds the five types of the artwork stage of `lookups.status` and
-# `CoverSource`.
-max_wire_types = 581
+# Contract 23 adds the five types of the artwork stage of `lookups.status`,
+# `CoverSource`, and the sixteen of the calls that choose a cover.
+max_wire_types = 597
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -286,13 +294,15 @@ shipped = true
 # Showing who made an album adds 176.
 # Showing how far the online lookups are adds 135.
 # Showing how far the covers are adds 28.
-max_loc = 9517
+# Listing and choosing the covers of an album adds 232.
+max_loc = 9749
 
 [crates."apps/server"]
 baseline_loc = 37911
 shipped = true
 # Fetching covers adds 905 (46281 -> 47186), which takes the rest of the allowance.
-max_loc = 47186
+# Choosing a cover adds 907: the look, the states, picked covers and the calls.
+max_loc = 48093
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -321,7 +331,8 @@ shipped = true
 # The types of `albums.credits` add 97.
 # The types of `lookups.status` and the version that each topic came with add 128.
 # The artwork stage, where a cover comes from, and the word for its change add 63.
-max_loc = 10729
+# The types of the calls that choose a cover add 213.
+max_loc = 10942
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
@@ -376,7 +387,8 @@ shipped = true
 # Which albums a cover is wanted for, the check of a late answer or picture,
 # hiding a cover, also when its match is undone or replaced, where one comes from,
 # and which releases are still to be identified add 286.
-max_loc = 17513
+# Choices of a cover, what shows by them, and one download for one picture add 874.
+max_loc = 18387
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -385,7 +397,8 @@ shipped = true
 # Handing on the types that covers are stored by adds 2.
 # What an album still is that a cover was found by, and what is stored of an offer,
 # add 54, and the covers of a service that is not asked any more 29.
-max_loc = 12499
+# The tiles of the pictures that an album can show add 212.
+max_loc = 12711
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -486,7 +499,8 @@ max_loc = 1161
 baseline_loc = 0
 shipped = true
 # Set to the count: the replica's covers and the word for their change add 8.
-max_loc = 7252
+# The hook at the end of a catalog projection adds 25.
+max_loc = 7277
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0

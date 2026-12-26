@@ -150,10 +150,24 @@ fn decide(data_dir: &Path) {
     library.store_credit_choice(to, source, choice).unwrap();
 }
 
-/// Has a downloaded cover show for the only release of the stopped hub in
-/// `data_dir`, whose files have none.
-fn cover(data_dir: &Path) {
-    use ritornel_engine::artwork::{AskedBy, CoverAnswer, CoverOffer, KeyKind, OfferId};
+/// What the only release of the hub shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cover {
+    /// The one that was downloaded, as its files have none.
+    Automatic,
+    /// The same, as the listener picked it.
+    Picked,
+    /// One that the listener picked before it was downloaded, and that turned out to be
+    /// the picture in its folder.
+    PickedFromFolder,
+}
+
+/// Has this cover show for the only release of the stopped hub in `data_dir`.
+fn cover(data_dir: &Path, cover: Cover) {
+    use ritornel_contract::AlbumRef;
+    use ritornel_engine::artwork::{
+        AskedBy, CoverAnswer, CoverChoice, CoverOffer, KeyKind, OfferId, PickedCover,
+    };
     use ritornel_engine::covers::{Covers, FetchedPicture};
 
     let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
@@ -180,20 +194,53 @@ fn cover(data_dir: &Path) {
         offers: vec![offer],
     };
     library.store_cover_answer(answer).unwrap();
+    let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
+    let pick = |hash: Option<String>| {
+        let of = AlbumRef::Release { id: release.into() };
+        let seen = library.cover_choices(of).unwrap().unwrap().seen;
+        let picked = PickedCover {
+            source: "invented".to_owned(),
+            asset: "front".to_owned(),
+            address: "https://pictures.invalid/front".to_owned(),
+            credit: None,
+            link: None,
+            hash,
+            width: None,
+            height: None,
+            found_by: None,
+            edition_unsure: true,
+        };
+        let request = WriteRequest {
+            method: "test.pick",
+            command: None,
+            client: None,
+        };
+        let (seen, choice) = ((release, seen), CoverChoice::Picture(picked));
+        let chosen = library.choose_cover(request, seen, choice, None, |_, _| String::new());
+        chosen.unwrap();
+    };
+    if cover == Cover::PickedFromFolder {
+        pick(None);
+    }
     let front = OfferId {
         release,
         by,
         reference: "front".to_owned(),
     };
     let covers = Covers::new(&data_dir.join("cache")).unwrap();
-    let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
-    let wanted = std::collections::HashSet::new();
     let album = library.cover_record(release).unwrap().unwrap().of;
     let of = front.clone();
-    let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture, &wanted);
+    let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture);
     assert!(stored.unwrap().is_some());
-    let shown = covers.show_fetched_cover(&library, &server, front);
-    assert!(shown.unwrap());
+    if cover != Cover::PickedFromFolder {
+        let shown = covers.show_fetched_cover(&library, &server, front);
+        assert!(shown.unwrap());
+    }
+    if cover == Cover::Picked {
+        pick(Some(ritornel_contract::hex::encode(
+            &picture.content_hash(),
+        )));
+    }
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
@@ -338,6 +385,22 @@ async fn backup(client: &Client) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_demand_restore_matches_documented_allowances() {
+    restore_matches(Cover::Automatic).await;
+}
+
+/// The choice stands, and its row has no picture until it is downloaded again.
+#[tokio::test]
+async fn restored_pick_matches_documented_allowances() {
+    restore_matches(Cover::Picked).await;
+}
+
+/// Its row keeps the picture, though the choice does not say which bytes that is.
+#[tokio::test]
+async fn restored_pick_shows_from_a_file() {
+    restore_matches(Cover::PickedFromFolder).await;
+}
+
+async fn restore_matches(shows: Cover) {
     bounded(async {
         let scratch = Scratch::new("ritornel-restore-diff-");
         let source_dir = scratch.0.join("source");
@@ -348,6 +411,10 @@ async fn on_demand_restore_matches_documented_allowances() {
         // Long enough for a play to count and be sent.
         tone::write_aiff(&folder.join("01.aiff"), "Paper Kites", "1", 440.0, 40);
         tone::write_aiff(&folder.join("02.aiff"), "River Stones", "2", 660.0, 40);
+        let is_in_folder = shows == Cover::PickedFromFolder;
+        if is_in_folder {
+            std::fs::write(folder.join("cover.png"), PICTURE).unwrap();
+        }
 
         // An account signed in once and signed out: the hub keeps it.
         let former = FakeLastfm::start("former", vec![]);
@@ -465,7 +532,7 @@ async fn on_demand_restore_matches_documented_allowances() {
             )
             .unwrap();
         drop(library);
-        cover(&source_dir);
+        cover(&source_dir, shows);
         decide(&source_dir);
 
         // The idle hub, with no Last.fm credentials, backed up and stopped.
@@ -528,7 +595,7 @@ async fn on_demand_restore_matches_documented_allowances() {
             .unwrap();
         hello(&client).await;
         let albums = client.call::<AlbumsList>(&ListParams::default()).await;
-        assert_eq!(albums.unwrap().items[0].image_id, None);
+        assert_eq!(albums.unwrap().items[0].image_id.is_some(), is_in_folder);
         let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
         let watch = status.watch.unwrap();
         assert!(watch.enabled);
@@ -541,9 +608,20 @@ async fn on_demand_restore_matches_documented_allowances() {
 
         let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
-        let expected = [
+        let kept = |what: &str| {
+            let kept = format!("SELECT count(*) FROM artwork_display WHERE {what}");
+            count(&read_only(&restored_dir.join("library.db")), &kept)
+        };
+        assert_eq!(
+            kept("override_own = 1"),
+            i64::from(shows != Cover::Automatic)
+        );
+        assert_eq!(kept("image_id IS NOT NULL"), i64::from(is_in_folder));
+        // What says which picture the picked cover is, is an offer of its own.
+        let picks = usize::from(shows == Cover::Picked);
+        let mut expected = BTreeMap::from([
             ("library.artwork_display", 1),
-            ("library.artwork_offer", 1),
+            ("library.artwork_offer", 1 + picks),
             ("library.image", 1),
             ("library.library_meta", 1),
             ("library.library_revision", 2),
@@ -552,13 +630,18 @@ async fn on_demand_restore_matches_documented_allowances() {
             ("server.server_setting", 2),
             ("server.service_session", 1),
             ("server.session", 2),
-        ];
+        ]);
+        expected.extend((picks > 0).then_some(("library.artwork_lookup", picks)));
+        if is_in_folder {
+            expected
+                .retain(|table, _| !["library.artwork_display", "library.image"].contains(table));
+        }
         let observed: BTreeMap<_, _> = report
             .allowed()
             .iter()
             .map(|(k, &v)| (k.as_str(), v))
             .collect();
-        assert_eq!(observed, BTreeMap::from(expected));
+        assert_eq!(observed, expected);
 
         // Both history and catalog projections have rows to compare.
         let source = read_only(&library_db);

@@ -5,29 +5,42 @@
 //! has no job: what is left to do is worked out from the library each time, each
 //! answer is stored as it comes, and `lookups.status` says how far it is.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ritornel_contract::{ArtworkKind, ArtworkKindProgress, ArtworkState, ArtworkStateCount};
+use ritornel_contract::{
+    AlbumRef, ArtworkKind, ArtworkKindProgress, ArtworkState, ArtworkStateCount,
+};
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, AskedBy, At, CoverAnswer, CoverKey, CoverOffer, CoverPolicy,
-    CoverRecord, LinkedRelease, MatchedAlbum, NextStep, OfferId, Picture, StoredAnswer, cover_keys,
-    kept_keys, stored_offers,
+    CoverRecord, LinkedRelease, MatchedAlbum, MissingPick, NextStep, OfferId, Picture,
+    StoredAnswer, cover_keys, kept_keys, stored_offers,
 };
 use ritornel_engine::covers::{CoverError, FetchedPicture};
+use ritornel_engine::credit_page::links_in;
 use ritornel_engine::credit_sources::{Credited, Matched, Stored, Subject, credits_in};
 use ritornel_engine::{Error, Id, LibraryStore, ServerStore};
-use ritornel_source::{Download, Error as SourceError, PictureSource, Priority, ReleaseCredits};
-use tokio::sync::watch;
+use ritornel_source::{
+    Download, Error as SourceError, ExternalId, PictureKey, PictureKind, PictureOffer,
+    PictureSource, Priority, ReleaseCredits,
+};
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::covers::{ArtworkRun, cover_sources};
-use crate::crediting::{note_answer, read, turn};
+use crate::crediting::{known, note_answer, read, turn};
+use crate::dispatch::album_credits::SERVICES;
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{Doing, Handover, RETRY_AFTER};
 use crate::{ConfigError, Lookups};
+
+mod chooser;
+mod look;
+
+pub(crate) use chooser::{Chooser, chooser};
+pub(crate) use look::{looks, start_look};
 
 /// Who is asked for covers, and in which order.
 #[derive(Debug, Clone)]
@@ -78,12 +91,26 @@ pub(crate) struct Artwork {
     /// is tried again within the hour, so that a picture that cannot be kept is
     /// not downloaded over and over.
     tried: Mutex<HashMap<(Id, AskedBy), Instant>>,
+    /// The same for the picture of a cover that a listener picked, by the ID of that
+    /// choice.
+    picks: Mutex<HashMap<Id, PickTried>>,
+    /// The albums that a listener has every service asked about.
+    looks: look::Looks,
     /// What is stored of releases at services, by the revision it was read at.
     read: Mutex<BTreeMap<Subject, Kept>>,
 }
 
 /// A stored release, or that it cannot be read, and the revision of what was read.
 type Kept = (i64, Option<Arc<ReleaseCredits>>);
+
+/// When a picked cover was downloaded last, or not.
+#[derive(Debug, Clone, Copy)]
+struct PickTried {
+    at: Instant,
+    /// Whether its address has no picture any more. It is not asked for again in this
+    /// run, unless a listener looks at the album's covers.
+    is_gone: bool,
+}
 
 impl Artwork {
     /// Has the cover of this release looked for first.
@@ -347,6 +374,33 @@ struct Releases<'a> {
     unidentified: Option<BTreeSet<Id>>,
 }
 
+/// The album of this record, whether a cover is wanted for it or not. `None` when it
+/// is not one any more.
+fn one(core: &Core, library: &LibraryStore, record: CoverRecord) -> Result<Option<Album>, Error> {
+    let album = AlbumRef::Release {
+        id: record.of.release.into(),
+    };
+    let sources: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
+    let Some(evidence) = library.credit_evidence(album, &sources, links_in)? else {
+        return Ok(None);
+    };
+    let (mut asked, mut albums) = (BTreeMap::new(), BTreeMap::new());
+    if let Some(matched) = evidence.matched {
+        let documents = matched.documents.into_iter();
+        asked.extend(documents.map(|(of, (_, asked))| (of, asked)));
+        albums.insert(matched.album.to.clone(), matched.album);
+    }
+    let releases = Releases {
+        core,
+        library,
+        stored: known(core, asked),
+        albums,
+        sources: sources.into_iter().map(str::to_owned).collect(),
+        unidentified: Some(BTreeSet::new()),
+    };
+    releases.album(record).map(Some)
+}
+
 impl<'a> Releases<'a> {
     /// These, and the albums that a cover is wanted for.
     fn read(core: &'a Core, library: &'a LibraryStore) -> Result<(Self, Vec<CoverRecord>), Error> {
@@ -493,6 +547,8 @@ pub(crate) fn tally(core: &Core, library: &LibraryStore) -> Result<ArtworkKindPr
 /// What there is to do.
 #[derive(Debug, Default)]
 struct Plan {
+    /// The picked covers that can be downloaded now, which go before all else.
+    picks: Vec<MissingPick>,
     /// The albums that something can be done for now, the one that somebody looks
     /// at first.
     now: Vec<Album>,
@@ -510,10 +566,22 @@ fn plan(core: &Core, services: &CoverServices) -> Result<Plan, Error> {
     }
     let now = Instant::now();
     lock(&core.artwork().tried).retain(|_, at| *at + RETRY_AFTER > now);
-    let survey = core.with_library(|_, library| survey(core, library, services));
+    let survey = core.with_library(|_, library| {
+        Ok::<_, Error>((library.missing_picks()?, survey(core, library, services)?))
+    });
+    let (picks, albums) = survey.transpose()?.unwrap_or_default();
     let mut plan = Plan::default();
+    for pick in picks {
+        match pick_opens(core, services, &pick, now) {
+            Some(at) if at > now => {
+                plan.asks_at = Some(plan.asks_at.map_or(at, |of| of.min(at)));
+            }
+            Some(_) => plan.picks.push(pick),
+            None => {}
+        }
+    }
     let mut asks_again_ms: Option<i64> = None;
-    for (album, outlook) in survey.transpose()?.unwrap_or_default() {
+    for (album, outlook) in albums {
         match outlook.next {
             Next::Do(_) => plan.now.push(album),
             Next::Until(at) => plan.asks_at = Some(plan.asks_at.map_or(at, |of| of.min(at))),
@@ -535,6 +603,23 @@ fn plan(core: &Core, services: &CoverServices) -> Result<Plan, Error> {
     Ok(plan)
 }
 
+/// When a picked cover can be downloaded. `None` when it never can in this run.
+fn pick_opens(
+    core: &Core,
+    services: &CoverServices,
+    pick: &MissingPick,
+    now: Instant,
+) -> Option<Instant> {
+    let source = services.by_key(&pick.picked.source)?;
+    let opens = lock(&core.crediting().trouble).opens(now, source.description().key)?;
+    let tried = lock(&core.artwork().picks).get(&pick.decision).copied();
+    match tried {
+        Some(tried) if tried.is_gone => None,
+        Some(tried) => Some(opens.max(tried.at + RETRY_AFTER)),
+        None => Some(opens),
+    }
+}
+
 /// Runs until the server stops, or not at all where nobody may be asked.
 pub(crate) async fn run(core: Arc<Core>) {
     let Some(services) = core.services.covers.clone() else {
@@ -543,7 +628,17 @@ pub(crate) async fn run(core: Arc<Core>) {
     let services = Arc::new(services);
     let mut stop = core.shutdown_signal();
     let mut wakes = core.artwork().wakes.subscribe();
+    let mut looks = core.artwork().looks.count();
     while !*stop.borrow() {
+        // A listener who looks at covers goes first.
+        if *looks.borrow() > 0 {
+            core.artwork().handover.does(&core, Doing::Asking);
+        }
+        tokio::select! {
+            biased;
+            () = stopped(&mut stop) => return,
+            _ = looks.wait_for(|looks| *looks == 0) => {}
+        }
         wakes.borrow_and_update();
         let planned = {
             let services = Arc::clone(&services);
@@ -551,18 +646,23 @@ pub(crate) async fn run(core: Arc<Core>) {
         };
         let handover = &core.artwork().handover;
         let next = match planned {
-            Some(Ok(plan)) if plan.now.is_empty() => {
+            Some(Ok(plan)) if plan.now.is_empty() && plan.picks.is_empty() => {
                 handover.does(&core, plan.asks_at);
                 Ok(plan.asks_at.into_iter().chain(plan.asks_again).min())
             }
             Some(Ok(plan)) => {
                 handover.does(&core, Doing::Asking);
-                let pass = Pass {
+                let asking = Asking {
                     core: &core,
                     services: &services,
-                    wakes: &wakes,
+                    priority: Priority::Background,
                 };
-                match pass.run(plan.now).await {
+                let pass = Pass {
+                    asking,
+                    wakes: &wakes,
+                    looks: &looks,
+                };
+                match pass.run(plan).await {
                     Ok(()) => continue,
                     Err(error) => Err(Some(error)),
                 }
@@ -609,31 +709,52 @@ pub(crate) async fn follow(core: Arc<Core>) {
     }
 }
 
-/// One way through the albums that something can be done for.
+/// One way through what can be done now.
 struct Pass<'a> {
-    core: &'a Arc<Core>,
-    services: &'a CoverServices,
-    /// Says when the task was woken since they were worked out.
+    asking: Asking<'a>,
+    /// Says when the task was woken since that was worked out.
     wakes: &'a watch::Receiver<u64>,
+    /// The same for a listener who looks at covers.
+    looks: &'a watch::Receiver<usize>,
 }
 
 impl Pass<'_> {
-    /// Does all that can be done for each, until the task is woken. At least one
-    /// step is made, so that it gets on however often it is.
-    async fn run(&self, albums: Vec<Album>) -> Result<(), Error> {
-        let stop = self.core.shutdown_signal();
-        for mut album in albums {
-            while let Next::Do(step) = album.next(self.core, self.services) {
-                self.take(&album, *step).await?;
-                self.core.lookup_hints().counted();
-                if *stop.borrow() || self.wakes.has_changed().unwrap_or(true) {
+    /// Does all that can be done, until the task is woken or a listener looks. At
+    /// least one step is made otherwise, so that it gets on however often it is
+    /// woken.
+    async fn run(&self, plan: Plan) -> Result<(), Error> {
+        let Asking { core, services, .. } = self.asking;
+        for pick in plan.picks {
+            let Some(_turn) = self.turn(&pick.picked.source).await else {
+                return Ok(());
+            };
+            self.asking.fetch_pick(pick).await?;
+            if self.is_over() {
+                return Ok(());
+            }
+        }
+        for mut album in plan.now {
+            while let Next::Do(step) = album.next(core, services) {
+                let _turn = match step.service() {
+                    None => None,
+                    Some(service) => match self.turn(service).await {
+                        None => return Ok(()),
+                        turn => turn,
+                    },
+                };
+                self.asking.take(&album, *step).await?;
+                core.lookup_hints().counted();
+                if self.is_over() {
                     return Ok(());
                 }
                 let release = album.record.of.release;
-                let record = self.library(move |_, _, library| library.cover_record(release));
-                match record.await?.flatten() {
-                    Some(record) if record.of == album.record.of => album.record = record,
-                    // It is worked out again what it is looked for by.
+                let record =
+                    move |_: &Core, _: &_, library: &LibraryStore| library.cover_record(release);
+                match self.asking.library(record).await?.flatten() {
+                    Some(record) if record.of == album.record.of && !record.is_chosen => {
+                        album.record = record;
+                    }
+                    // It is worked out again what it is looked for by, if it is.
                     _ => return Ok(()),
                 }
             }
@@ -641,6 +762,39 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// The turn to ask a service, unless a listener looked at covers meanwhile, who
+    /// may have asked the same.
+    async fn turn(&self, source: &str) -> Option<OwnedMutexGuard<()>> {
+        let turn = self.asking.turn(source).await?;
+        (!self.looks.has_changed().unwrap_or(true)).then_some(turn)
+    }
+
+    fn is_over(&self) -> bool {
+        *self.asking.core.shutdown_signal().borrow()
+            || self.wakes.has_changed().unwrap_or(true)
+            || self.looks.has_changed().unwrap_or(true)
+    }
+}
+
+impl Step {
+    /// The service that is asked, if one is.
+    fn service(&self) -> Option<&str> {
+        match self {
+            Self::Ask(key) | Self::Download(key, _) => Some(&key.key.source),
+            Self::Keep(_) | Self::Show(_) | Self::Hide(_) => None,
+        }
+    }
+}
+
+/// Asks the services for covers, and stores what comes of it.
+#[derive(Clone, Copy)]
+struct Asking<'a> {
+    core: &'a Arc<Core>,
+    services: &'a CoverServices,
+    priority: Priority,
+}
+
+impl Asking<'_> {
     /// Runs `work` on the server's store and on the library, off the async workers.
     /// `None` once the server is stopping.
     async fn library<T: Send + 'static>(
@@ -653,6 +807,20 @@ impl Pass<'_> {
         done.await.flatten().transpose()
     }
 
+    /// Waits for the turn to ask a source. It is kept until the answer is stored, so
+    /// that whoever is next sees it. `None` when the server stops, or the source is
+    /// not to be asked by then.
+    async fn turn(&self, source: &str) -> Option<OwnedMutexGuard<()>> {
+        let service = self.services.by_key(source)?.description().key;
+        let mut stop = self.core.shutdown_signal();
+        tokio::select! {
+            biased;
+            () = stopped(&mut stop) => None,
+            turn = turn(self.core, service) => turn,
+        }
+    }
+
+    /// Makes a step. One that [asks a service](Step::service) needs its turn.
     async fn take(&self, album: &Album, step: Step) -> Result<(), Error> {
         let of = album.record.of.clone();
         match step {
@@ -660,9 +828,8 @@ impl Pass<'_> {
                 let Some(source) = self.services.by_key(&key.key.source) else {
                     return Ok(());
                 };
-                let said = source.offers(&key.by, Priority::Background);
-                let said = self.request(source, said).await;
-                match said {
+                let said = source.offers(&key.by, self.priority);
+                match self.request(source, said).await {
                     Some(Ok(offers)) => {
                         let tried = (of.release, key.asked_by());
                         lock(&self.core.artwork().tried).remove(&tried);
@@ -698,21 +865,20 @@ impl Pass<'_> {
         }
     }
 
-    /// Asks a source once it is this task's turn, and counts whether it says anything.
-    /// `None` when the server stops, or the source is not to be asked by then.
+    /// Asks a source, and counts whether it says anything. `None` when the server
+    /// stops.
     async fn request<T>(
         &self,
         source: &Arc<dyn PictureSource>,
         said: impl Future<Output = Result<T, SourceError>>,
     ) -> Option<Result<T, SourceError>> {
         let mut stop = self.core.shutdown_signal();
-        let service = source.description().key;
-        let said = async { Some((turn(self.core, service).await?, said.await)) };
-        let (_turn, said) = tokio::select! {
+        let said = tokio::select! {
             biased;
             () = stopped(&mut stop) => return None,
-            said = said => said?,
+            said = said => said,
         };
+        let service = source.description().key;
         // None of them is sent a credential for a picture.
         if let Some(why) = note_answer(self.core, service, false, &said) {
             warn!(service, error = %why, "a service is not asked for covers for an hour");
@@ -737,20 +903,28 @@ impl Pass<'_> {
         store.await.map(drop)
     }
 
-    async fn download(&self, album: &Album, key: CoverKey, offer: CoverOffer) -> Result<(), Error> {
-        let of = album.record.of.clone();
-        let Some(source) = self.services.by_key(&key.key.source) else {
-            return Ok(());
-        };
-        let picture = key.picture(&offer);
+    /// Downloads a picture. `Some(Ok(None))` is one that can never be used.
+    async fn fetch(
+        &self,
+        source: &Arc<dyn PictureSource>,
+        picture: &PictureOffer,
+    ) -> Option<Result<Option<Download>, SourceError>> {
         let said = async {
-            match source.download(&picture, Priority::Background).await {
+            match source.download(picture, self.priority).await {
                 // It is there, and too large to be of use.
                 Err(error) if error.is_unreadable() => Ok(None),
                 said => said,
             }
         };
-        let file = match self.request(source, said).await {
+        self.request(source, said).await
+    }
+
+    async fn download(&self, album: &Album, key: CoverKey, offer: CoverOffer) -> Result<(), Error> {
+        let of = album.record.of.clone();
+        let Some(source) = self.services.by_key(&key.key.source) else {
+            return Ok(());
+        };
+        let file = match self.fetch(source, &key.picture(&offer)).await {
             None => return Ok(()),
             Some(Err(error)) => {
                 self.has_failed(of.release, &key, &error);
@@ -769,8 +943,8 @@ impl Pass<'_> {
                 library.drop_cover_offer(of, id)?;
                 return Ok(Ok(false));
             };
-            let (covers, wanted) = (core.covers(), HashSet::new());
-            let stored = covers.store_fetched_picture(library, server, &of, id, &picture, &wanted);
+            let covers = core.covers();
+            let stored = covers.store_fetched_picture(library, server, &of, id, &picture);
             usable(stored.map(|_| true))
         });
         let stored = stored.await?.unwrap_or(Ok(true));
@@ -781,6 +955,51 @@ impl Pass<'_> {
         if stored.unwrap_or(true) {
             self.note_tried(album.record.of.release, key.asked_by());
         }
+        Ok(())
+    }
+
+    /// Downloads a cover that a listener picked, by what the choice says of it, and
+    /// has it show. It needs the turn of its source.
+    async fn fetch_pick(&self, pick: MissingPick) -> Result<(), Error> {
+        let Some(source) = self.services.by_key(&pick.picked.source) else {
+            return Ok(());
+        };
+        let picture = PictureOffer {
+            kind: PictureKind::AlbumCover,
+            // What found it may be gone, and says nothing of where it is.
+            found_by: PictureKey::Id(ExternalId::new(&pick.picked.source, &pick.picked.asset)),
+            reference: pick.picked.asset.clone(),
+            address: pick.picked.address.clone(),
+            size: None,
+            credit: None,
+        };
+        let (release, decision) = (pick.release, pick.decision);
+        let is_gone = match self.fetch(source, &picture).await {
+            None => return Ok(()),
+            Some(Err(error)) => {
+                debug!(%release, %error, "a picked cover was not fetched");
+                false
+            }
+            Some(Ok(file)) => {
+                let stored = self.library(move |core, server, library| {
+                    let Some(picture) = file.and_then(decoded) else {
+                        return Ok(Ok(false));
+                    };
+                    let covers = core.covers();
+                    let stored = covers.store_picked_picture(library, server, &pick, &picture);
+                    usable(stored.map(|_| true))
+                });
+                match stored.await?.unwrap_or(Ok(true)) {
+                    Ok(is_picture) => !is_picture,
+                    Err(error) => {
+                        warn!(%error, "a picked cover could not be kept");
+                        false
+                    }
+                }
+            }
+        };
+        let at = Instant::now();
+        lock(&self.core.artwork().picks).insert(decision, PickTried { at, is_gone });
         Ok(())
     }
 

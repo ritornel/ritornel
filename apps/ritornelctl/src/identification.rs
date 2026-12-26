@@ -220,7 +220,7 @@ pub(crate) fn refuse_with(release: ReleaseId, id: &ExternalId, server: &ServerAr
 }
 
 /// What has a command ask the server that this one asked.
-fn on_same(server: &ServerArgs) -> String {
+pub(crate) fn on_same(server: &ServerArgs) -> String {
     let dir = server.data_dir.as_ref();
     dir.map_or_else(String::new, |dir| {
         format!(" --data-dir {}", argument(&dir.display().to_string()))

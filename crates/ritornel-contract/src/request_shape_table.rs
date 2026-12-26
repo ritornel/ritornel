@@ -8,6 +8,9 @@ fn method_shape(method: &str) -> &'static Shape {
         "albums.locate" => &ALBUMS_LOCATE_PARAMS,
         "artists.list" => &LIST_PARAMS,
         "artists.locate" => &ARTISTS_LOCATE_PARAMS,
+        "artwork.choose" => &ARTWORK_CHOOSE_PARAMS,
+        "artwork.look" => &ARTWORK_LOOK_PARAMS,
+        "artwork.offers" => &ARTWORK_OFFERS_PARAMS,
         "curation.apply" => &CURATION_APPLY_PARAMS,
         "curation.preview" => &PREVIEW_PARAMS,
         "devices.resolve" => &RESOLVE_DEVICE_PARAMS,
@@ -72,6 +75,29 @@ static ARTISTS_LOCATE_PARAMS: Shape = Object(&[
 ]);
 
 static ARTIST_LOCATE_TARGET: Shape = Tagged("type", &[]);
+
+static ARTWORK_CHOICE: Shape = Tagged("type", &[]);
+
+static ARTWORK_CHOOSE_PARAMS: Shape = Object(&[
+    ("choice", &ARTWORK_CHOICE),
+    ("target", &ARTWORK_TARGET),
+]);
+
+static ARTWORK_LOOK_PARAMS: Shape = Object(&[
+    ("target", &ARTWORK_TARGET),
+]);
+
+static ARTWORK_OFFERS_PARAMS: Shape = Object(&[
+    ("subject", &ARTWORK_SUBJECT),
+]);
+
+static ARTWORK_SUBJECT: Shape = Tagged("type", &[
+    ("album_cover", &Object(&[
+        ("album", &ALBUM_REF),
+    ])),
+]);
+
+static ARTWORK_TARGET: Shape = Tagged("type", &[]);
 
 static AWAKE: Shape = Tagged("type", &[]);
 

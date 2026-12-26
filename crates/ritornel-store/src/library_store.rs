@@ -265,6 +265,10 @@ pub type CommitHook = Arc<dyn Fn(Committed) + Send + Sync>;
 pub type HistoryInputHook =
     Arc<dyn Fn(&Write<'_>, Option<&HistoryInputs>) -> Result<(), Error> + Send + Sync>;
 
+/// Runs inside the transaction of every catalog projection, once what it changed is
+/// written: for what goes by the files and the art that a release has now.
+pub type ProjectedHook = fn(&Write<'_>) -> Result<(), Error>;
+
 /// What `library_meta` says: which library this is, which server may write
 /// it, and how far it has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -663,6 +667,7 @@ pub struct LibraryStore {
     on_commit: HookSlot<CommitHook>,
     /// Run inside a write transaction when `history_input_revision` advances.
     on_history_input_change: HookSlot<HistoryInputHook>,
+    on_catalog_projected: HookSlot<ProjectedHook>,
     /// Tracks narrow vs arbitrary write revisions for incremental resolver sync.
     write_revs: Arc<WriteRevs>,
     /// Set while this process rebuilds derived history.
@@ -1251,6 +1256,7 @@ impl LibraryStore {
             hub,
             on_commit: HookSlot::default(),
             on_history_input_change: HookSlot::default(),
+            on_catalog_projected: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
             history_rebuild: AtomicBool::new(false),
             search_cache: Arc::new(SearchCacheSlot::attached(
@@ -1321,6 +1327,7 @@ impl LibraryStore {
             hub: server_id,
             on_commit: HookSlot::default(),
             on_history_input_change: HookSlot::default(),
+            on_catalog_projected: HookSlot::default(),
             write_revs: Arc::new(WriteRevs::default()),
             history_rebuild: AtomicBool::new(false),
             search_cache: Arc::new(SearchCacheSlot::attached(
@@ -1539,9 +1546,10 @@ impl LibraryStore {
     ///    table (including `library_meta`), `derived_history`, `PRAGMA`,
     ///    `ATTACH`, and DDL, and runs `project`.
     /// 3. Removes the authorizer, applies the returned [`CatalogDurableDelta`],
-    ///    advances `library_meta.projected_catalog_revision` to
-    ///    `expected_catalog_revision`, runs [`HistoryInputHook`] when marked,
-    ///    logs `library_revision`, and commits.
+    ///    runs [`ProjectedHook`], advances
+    ///    `library_meta.projected_catalog_revision` to `expected_catalog_revision`,
+    ///    runs [`HistoryInputHook`] when marked, logs `library_revision`, and
+    ///    commits.
     pub fn commit_catalog_projection<T, F>(
         &self,
         request: WriteRequest,
@@ -1569,6 +1577,9 @@ impl LibraryStore {
         let on_history_input_change = self
             .on_history_input_change
             .get("history input hook lock poisoned")?;
+        let on_catalog_projected = self
+            .on_catalog_projected
+            .get("projected hook lock poisoned")?;
         self.writer.call(move |connection| {
             let tx = ImmediateTx::begin(connection)?;
             if let Some(cancel) = cancel {
@@ -1619,6 +1630,21 @@ impl LibraryStore {
             };
 
             let moved_recordings = apply_catalog_durable_delta(tx.conn, rev, &delta)?;
+            if let Some(hook) = on_catalog_projected {
+                let write = Write {
+                    connection: tx.conn,
+                    rev,
+                    now_ms,
+                    entropy: &*entropy,
+                    touched: Cell::new(delta.touched),
+                    catalog_changed: Cell::new(false),
+                    projected_catalog_changed: Cell::new(false),
+                    history_input_changed: Cell::new(false),
+                    search_dirty: Cell::new(false),
+                };
+                hook(&write)?;
+                delta.touched = write.touched.get();
+            }
             let pending_portrait = write_revs.pending_portrait_rev.load(Ordering::Acquire);
             if pending_portrait != 0 && pending_portrait <= current_catalog_rev as u64 {
                 delta.touched |= InvalidationSet::PORTRAITS;
@@ -1837,6 +1863,12 @@ impl LibraryStore {
     /// advances `history_input_revision`. A second hook replaces the first.
     pub fn on_history_input_change(&self, hook: HistoryInputHook) {
         self.on_history_input_change.set(hook, "history_input");
+    }
+
+    /// Installs `hook` to run at the end of every catalog projection. A second hook
+    /// replaces the first.
+    pub fn on_catalog_projected(&self, hook: ProjectedHook) {
+        self.on_catalog_projected.set(hook, "catalog_projected");
     }
 
     /// Whether adding a music folder needs to check it against portable devices.
