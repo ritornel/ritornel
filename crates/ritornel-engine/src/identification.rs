@@ -242,17 +242,20 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
 /// would look up that release again and no other: their one release ID is what
 /// it was found by, and the step still attaches what that names. It has to be
 /// the first step, as one before it may find another album by the new names. So
-/// may one after it, by the files' discs, unless the match fits exactly. The
-/// files are known to have the identifiers that they had then.
+/// may one after it, by the files' discs, unless the match fits exactly. It has
+/// to do so too where another policy found it: before version 7 what a release
+/// says of itself was stored among its album's notes, which the looser test
+/// excuses. The files are known to have the identifiers that they had then.
 fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> bool {
     let found_by = policy.steps().next().filter(|step| {
         matches!(step, Step::FileIdentifier(_)) && decision.step.as_deref() == Some(step.name())
     });
     let named: BTreeSet<&Identifier> = files.identifiers.iter().flatten().collect();
+    let may_be_loose = decision.versions.policy == policy.recorded_version() && !any_disc(files);
     let is_exact = |of| identify::fit(&files.album, of, policy.limits()).is_ok();
     found_by.is_some_and(|step| step.outcome() == Outcome::Attach)
         && named.len() == 1
-        && (!any_disc(files) || decision.matched.as_ref().is_some_and(is_exact))
+        && (may_be_loose || decision.matched.as_ref().is_some_and(is_exact))
 }
 
 /// Tries the steps of `policy` in order, up to the first that finds one album

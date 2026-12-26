@@ -135,13 +135,13 @@
 # Showing who made an album on its page adds 924, all in the desktop: 911 in the
 # app, and 13 for the accessible name of a shared button and whether what it
 # opens is open.
-# Letting an ID attach a release that fits less than exactly adds 283: the tiers,
-# their order, the looser test and tracks numbered 0 in the domain (227), a better
-# match of a later step and what an upgraded policy keeps in the engine (29),
+# Letting an ID attach a release that fits less than exactly adds 290: the tiers,
+# their order, the looser test and tracks numbered 0 in the domain (233), a better
+# match of a later step and what an upgraded policy keeps in the engine (30),
 # which files are numbered 0 and what is stored of a match in the catalogue (19),
 # the 0 of an MP4 file in the audio reader (7), and a release's disambiguation
 # apart from its album's notes in the sources (1).
-max_shipped_loc = 242591
+max_shipped_loc = 242598
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -341,8 +341,8 @@ shipped = true
 # 47.
 # How well a release fits, the order of those that do, the looser test for one
 # that an ID names, the media of a set that are the files' discs, and tracks
-# numbered 0 add 227.
-max_loc = 13835
+# numbered 0 add 233.
+max_loc = 13841
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -360,9 +360,9 @@ max_loc = 16452
 baseline_loc = 52670
 shipped = true
 # Keeping a looser match until a later step has a better one, and what the policy
-# before found through an upgrade, and a release's disambiguation, add 29
-# (12290 -> 12319).
-max_loc = 12319
+# before found through an upgrade, and a release's disambiguation, add 30
+# (12290 -> 12320).
+max_loc = 12320
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

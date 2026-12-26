@@ -396,8 +396,8 @@ impl Policy {
     /// Whether a match or a tie that was decided under the policy of this
     /// recorded version stands as if this one had decided it. That is so of the
     /// policy as shipped and the version before it: what fitted then fits
-    /// exactly now, but for kinds of version that were not read then, and only a
-    /// release that fitted nothing may fare better.
+    /// exactly now, but for kinds of version that were not read then or that two
+    /// titles differ by, and only a release that fitted nothing may fare better.
     pub fn keeps_matches_of(&self, recorded: &str) -> bool {
         recorded == SHIPPED_BEFORE && SHIPPED_POLICY.as_ref() == Some(self)
     }

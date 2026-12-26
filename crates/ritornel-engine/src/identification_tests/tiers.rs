@@ -299,6 +299,40 @@ async fn upgraded_policy_excuses_no_other_change() {
     }
 }
 
+/// Before the upgrade a match had what its release says of itself among the
+/// album's notes, which the looser test excuses. So it stands as it is, and not
+/// once the files say another version.
+#[tokio::test]
+async fn retag_does_not_leave_a_match_whose_note_may_be_the_releases_own() {
+    let shipped = Policy::shipped().unwrap();
+    let mut fake = tagged(&FIRST).1;
+    fake.discs.clear();
+    fake.releases[0].disambiguation = Some("acoustic re-recording".to_owned());
+    for (policy, expected) in [(BEFORE, DEMOTED), ("", WITHDRAWN)] {
+        let mut rig = Rig::new();
+        named_by(&mut rig, &[TAG; 3], "Tin Weather (Acoustic)");
+        let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
+        assert_eq!(decision.outcome, DecisionOutcome::Attached);
+        if !policy.is_empty() {
+            decision.versions.policy = policy.to_owned();
+            let matched = decision.matched.as_mut().unwrap();
+            matched.version_notes.extend(matched.disambiguation.take());
+        }
+        store(&rig, decision.clone());
+        assert_eq!(fate_by(&rig, &shipped, READER), SETTLED, "{policy:?}");
+        assert_eq!(settle(&rig, &shipped), Some(decision), "{policy:?}");
+
+        named_by(&mut rig, &[TAG; 3], "Tin Weather");
+        assert_eq!(fate_by(&rig, &shipped, READER), expected, "{policy:?}");
+        let left = settle(&rig, &shipped).map(|of| of.outcome);
+        let suggested = (expected == DEMOTED).then_some(DecisionOutcome::Suggested);
+        assert_eq!(left, suggested, "{policy:?}");
+        // The lookup then finds that the release is another version.
+        let found = by(&shipped, &only(&rig), &fake).await.unwrap();
+        assert_eq!(found, nothing(Some("file_identifier"), Misfit::Version));
+    }
+}
+
 /// A policy of the listener's own is another one after the upgrade.
 #[tokio::test]
 async fn upgrade_of_a_changed_policy_counts_as_any_other() {

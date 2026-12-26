@@ -243,6 +243,38 @@ fn version_of_a_track_is_another_title() {
     assert_eq!(by_id(&files(4), &marked), Err(Misfit::Titles));
 }
 
+/// An instrumental and an a cappella are both as long as their song.
+#[test]
+fn versions_that_differ_are_two_tracks_of_one_length() {
+    let long = "Lanterns Over The Harbour In The Last Hour Before Sunrise";
+    let sides = |ours: &str, theirs: &str| {
+        let (mut album, mut candidate) = (files(2), release(2));
+        album.files[0].title = "Prologue".to_owned();
+        candidate.tracks[0].title = "Prologue".to_owned();
+        album.files[1].title = format!("{long}{ours}");
+        candidate.tracks[1].title = format!("{long}{theirs}");
+        album.files[1].length_ms = Some(140_000);
+        candidate.tracks[1].length_ms = Some(140_000);
+        (album, candidate)
+    };
+    for (ours, theirs, expected) in [
+        (" (Instrumental)", " (A Cappella)", Err(Misfit::Titles)),
+        (" (A Cappella)", " (Instrumental)", Err(Misfit::Titles)),
+        // One side only leaves it out, or a part of it.
+        (" (Instrumental)", "", Ok(())),
+        ("", " (A Cappella)", Ok(())),
+        (" (Live)", " (Live Acoustic)", Ok(())),
+    ] {
+        let (album, mut candidate) = sides(ours, theirs);
+        let fits = |tier| expected.map(|()| tier);
+        let found = by_id(&album, &candidate);
+        assert_eq!(found, fits(Fit::Exact), "{ours} / {theirs}");
+        candidate.tracks[0].length_ms = None;
+        let found = by_id(&album, &candidate);
+        assert_eq!(found, fits(Fit::Near), "{ours} / {theirs}");
+    }
+}
+
 #[test]
 fn same_placeholders_match_in_their_places() {
     for (ours, theirs, expected) in [

@@ -816,19 +816,21 @@ impl Said {
         let theirs: Vec<Title> = theirs.enumerate().map(Title::new).collect();
         // A live take has the title of the song, more or less. Where only one
         // side says which it is, the track's own length has to tell, as it does
-        // in the strict test.
+        // in the strict test. Where each says another, no length makes them one:
+        // an instrumental is as long as its song.
         let is_version = |a: &Title, b: &Title| {
             let unsaid = |of: &Title, other: &Title, album: &BTreeSet<_>| {
                 let mut kinds = of.versions.iter();
                 kinds.any(|kind| !other.versions.contains(kind) && !album.contains(kind))
             };
+            let (ours, theirs) = (unsaid(a, b, &said), unsaid(b, a, &self.versions));
             let apart = a.length_ms.zip(b.length_ms).map(|(a, b)| a.abs_diff(b));
-            apart.is_none_or(|apart| apart > fit.length_tolerance_ms)
-                && (unsaid(b, a, &self.versions) || unsaid(a, b, &said))
+            let is_far = apart.is_none_or(|apart| apart > fit.length_tolerance_ms);
+            ours && theirs || limits.named && is_far && (ours || theirs)
         };
         let matching = in_order(&ours, &theirs, |a, b| {
             let same = same_title(&a.key, &b.key, fit);
-            same && !(limits.named && is_version(a, b)) || limits.named && a.is_same_placeholder(b)
+            same && !is_version(a, b) || limits.named && a.is_same_placeholder(b)
         });
         if (matching as f64) / (compared.len() as f64) < fit.titles {
             return Err(Misfit::Titles);

@@ -161,7 +161,7 @@ pub(super) fn versions(name: &str) -> BTreeSet<&'static str> {
             "remix" | "remixes" | "remixed" => Some("remix"),
             "karaoke" | "tribute" => Some("karaoke"),
             "instrumental" | "instrumentals" => Some("instrumental"),
-            "acapella" | "cappella" => Some("a cappella"),
+            "acapella" | "acappella" | "cappella" => Some("a cappella"),
             _ => None,
         })
         .collect()
@@ -279,7 +279,9 @@ mod tests {
         assert_eq!(found("Unplugged Demos"), ["acoustic", "demo"]);
         assert_eq!(found("REMIXED: a Tribute"), ["karaoke", "remix"]);
         assert_eq!(found("Tin Weather (Instrumentals)"), ["instrumental"]);
-        assert_eq!(found("Tin Weather (A Cappella)"), ["a cappella"]);
+        for word in ["A Cappella", "Acapella", "Acappella"] {
+            assert_eq!(found(word), ["a cappella"], "{word}");
+        }
         for word in ["remix", "Remixes", "remixed"] {
             assert_eq!(found(word), ["remix"], "{word}");
         }

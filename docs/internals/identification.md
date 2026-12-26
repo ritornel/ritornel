@@ -110,7 +110,7 @@ All of these must hold for an `Exact` fit, with the shipped thresholds:
 | Every file and every track of the release has a known length, hidden tracks too. | `UnknownLength` |
 | There are as many tracks as files, and at least one. | `TrackCount` |
 | Each file is within 3 seconds of its track. | `Lengths` |
-| At least 9 in 10 titles match, in order. | `Titles` |
+| At least 9 in 10 titles match, in order. Two that each say a kind of version that the other side does not, such as `(Instrumental)` and `(A Cappella)`, never do. | `Titles` |
 | An artist's name is at least 0.8 alike. | `Artist` |
 | The album's name is at least 0.8 alike to the release's title or its album's. | `Album` |
 | The files' names for the album say the same kinds of version (live, acoustic, demo, remix, karaoke, instrumental or a cappella) as the release does in its titles, its disambiguation and its version notes, or neither says any. | `Version` |
@@ -123,7 +123,7 @@ All of these must hold for an `Exact` fit, with the shipped thresholds:
 | Lengths | A file may be 8 seconds from its track. The last track of three or more may be of any length, for the silence and the hidden track that some pressings end with. |
 | Placeholders | Two placeholders in the same place match when they are the same, but for zeros before a number: `[untitled]` and `Untitled`, or `Track 01` and `Track 1`. An empty title matches nothing still. |
 | Versions | A kind that only the version notes say need not be in the files' names, as the notes are of the album as a whole: MusicBrainz's are its release group's secondary types. The lengths then have to tell, so each track compared, the last one too, must have a known length within the 8 seconds. A kind that a title or the disambiguation of the release says must be in the files' names, and a kind that the files say must be somewhere on the release. |
-| Titles | These are stricter here. A track's title that says a kind of version, such as `(Live)`, does not match one that does not, unless the other side says it of the album, or the two lengths are known and within 3 seconds. |
+| Titles | These are stricter here. A track's title that says a kind of version, such as `(Live)`, does not match one that does not, unless the other side says it of the album, or the two lengths are known and within 3 seconds. The lengths tell only what one side leaves out. |
 | Hidden files | When the files still do not fit, those numbered 0 (`File::hidden`) and the release's hidden tracks are left out of the comparison. It is a `Near` when the release lists at least as many hidden tracks, and a `Part` when it does not. |
 
 **`rank` puts releases in order** for whoever has to choose among them: by the tier, then those that do not fit by what came nearest, then by the earliest known year and the lowest identifier. A step picks among its best tier by it, and a tie lists its releases so.
@@ -186,7 +186,7 @@ The table is apart from what the listener decides ("Decisions by hand" below) an
 
 A withdrawn decision is deleted. The release is pending in every case, so the next job looks it up afresh and stores what it finds. A demoted match is pending until then, also when the change is undone. Another reader of a service's replies makes a release pending as well, and leaves its decision as it is.
 
-**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step is the first of the policy's and still attaches, and the release still fits by the limits in force. A release that fits less than exactly has to have no disc beside it as well, because `disc_id` would then be tried too and might find a better one. The ID is the one it was looked up by, or the decision would be withdrawn. A file's release tag is read as its first ID. Nothing is asked for this, and it holds with lookups off.
+**A match by the files' own ID stands through a new tag.** Another search would look up that ID and no other, find the same release, and attach it. So a match that `file_identifier` made stays attached when the files all together carry exactly one release ID, the step is the first of the policy's and still attaches, and the release still fits by the limits in force. A release that fits less than exactly has to have no disc beside it as well, because `disc_id` would then be tried too and might find a better one. It has to have been found by the policy in force too, as a match from before version 7 has what its release says of itself among the notes that the looser test excuses. The ID is the one it was looked up by, or the decision would be withdrawn. A file's release tag is read as its first ID. Nothing is asked for this, and it holds with lookups off.
 
 **Every other match has a cost.** With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, though most would be attached again. The check cannot spare them. A second album that did not fit the old name may fit the new one, and then the files are a tie. Only the release that was found is stored, and none that was rejected, so only a search can tell.
 
@@ -311,7 +311,7 @@ pace_ms = 0
 
 - **Lookups are on by default.** Without them a hub finds nothing out, and what is sent names discs and releases, not files. The configuration file is the one place that says otherwise, so what a server does can be read there.
 - **An ID attaches, and lengths alone suggest.** A release that the files or their disc name and that fits is seldom wrong, and a listener can refuse it. Many albums have discs of about the same lengths, so a match by a table of contents is left to the listener, as is any that may not be the only one. The policy can change either.
-- **A change of the shipped policy has every album looked up once more,** unless what the one before it found is known to stand. Its version is recorded with each decision. Version 7 only adds looser tiers below the test of version 6, so looking up again what that attached would cost requests and change nothing.
+- **A change of the shipped policy has every album looked up once more,** unless what the one before it found is known to stand. Its version is recorded with each decision. Version 7 adds looser tiers below the test of version 6, and is stricter only about a few kinds of version. So looking up again what that attached would cost requests and change next to nothing.
 - **A rule can change without a new policy version.** Comparing artists by their own names and titles of symbols did. A new version would find the albums that only such a rule kept from a match, but it would also search again for every album that has one. Another release may fit by its artist's own name now, and make a tie of a match that is right. So what is stored stays as it is, matches and failures alike, until the album's evidence, the policy or a reader version changes.
 - **What a listener decides is in the ledger.** It cannot be made again from a service, so it is kept as their other answers are, and never where the background writes.
 - **A choice waits rather than follow part of its files.** A listener who chose an album for ten files has not said what five of them are. A refusal is the other way round: files that are not of an album are not of it in any company.
@@ -347,7 +347,7 @@ pace_ms = 0
 - A release that is chosen is not compared again when its files' tags change.
 - Each look reads every file's tags, also when one album has changed, and so does each start of the server once there is a decision or lookups are on.
 - A decision is withdrawn whenever a rip log or CUE sheet gives the files another table of contents, also when both are of the same album. With lookups off it does not come back.
-- With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, unless the files name the release by their one ID.
+- With lookups off, or while MusicBrainz cannot be reached, a new tag or a changed policy leaves former attachments as suggestions until the next lookup, unless the files name the release by their one ID. A match that another policy made also has to fit them exactly.
 - Audio that is replaced by other audio is not noticed when the names, tags, lengths and disc layout stay the same.
 - A server from before all this does not start with an `[identification]` section in `config.toml`, nor with a library that has the table. Going back to one takes the section out, and the copy of the library from before the migration.
 - What the files say is their tags, with the album's name, artist, release ID and numbering that a correction confirmed by the listener gives them. A name that was edited in the library alone is not used.

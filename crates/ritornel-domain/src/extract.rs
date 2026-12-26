@@ -501,10 +501,16 @@ fn from_file_name(path: &str) -> (Option<u32>, Option<String>) {
 }
 
 /// Whether a file's name begins with its track's number, and that is not 0. The
-/// first number of `1-00` is its disc's.
+/// first number of `1-00` or `1.00` is its disc's, but that of `03 0 Degrees` is
+/// the track's.
 fn is_numbered_in_name(path: &str) -> bool {
-    let (number, title) = from_file_name(path);
-    let after = title.as_deref().and_then(leading_number);
+    let (number, _) = from_file_name(path);
+    let name = path.rsplit('/').next().unwrap_or(path).trim_start();
+    let after = name
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .strip_prefix(['-', '.'])
+        .filter(|after| after.starts_with(|c: char| c.is_ascii_digit()))
+        .and_then(leading_number);
     number.is_some_and(|number| number > 0) && after != Some(0)
 }
 
@@ -1091,10 +1097,15 @@ mod tests {
         for (name, expected) in [
             ("00 Tin Overture.flac", Some(0)),
             ("1-00 Tin Overture.flac", Some(0)),
+            ("1.00 Tin Overture.flac", Some(0)),
             ("1979.flac", Some(0)),
             // As a tagger has it that writes 0 for want of a number.
             ("03 Relay.flac", Some(3)),
             ("1-03 Relay.flac", Some(1)),
+            // The title may begin with a 0 of its own.
+            ("03 0 Degrees.flac", Some(3)),
+            ("03 - 0 Degrees.flac", Some(3)),
+            ("03. 0 Degrees.flac", Some(3)),
         ] {
             let found = track(name, vec![tag("TRACKNUMBER", "0")]);
             assert_eq!(found, expected, "{name}");
