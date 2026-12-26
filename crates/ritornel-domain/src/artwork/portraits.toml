@@ -1,0 +1,34 @@
+# Where the portrait of an artist is looked for who has none in a picture folder.
+# The rules are tried in order, and the first picture that can be had is the
+# portrait. Each goes by an ID, and nobody is asked by an artist's name.
+
+# How many days until a source that had nothing is asked again.
+not_there_days = 30
+
+# Rules that stand next to each other and are both named here are tried together:
+# the larger picture of the two is the portrait, and the first where neither is
+# larger.
+larger_first = ["fanarttv.artist", "theaudiodb.artist"]
+
+# By the artist's MusicBrainz ID.
+[[rule]]
+source = "fanarttv"
+key = "artist"
+on = true
+
+[[rule]]
+source = "theaudiodb"
+key = "artist"
+on = true
+
+# By the Wikidata item that MusicBrainz links the artist to.
+[[rule]]
+source = "wikimedia"
+key = "wikidata"
+on = true
+
+# By the artist at Discogs that MusicBrainz links to.
+[[rule]]
+source = "discogs"
+key = "linked_artist"
+on = true

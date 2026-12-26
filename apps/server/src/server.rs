@@ -397,8 +397,21 @@ impl Server {
             .map(|online| online.credits(discogs, lookups));
         #[cfg(not(feature = "musicbrainz"))]
         let credits = None;
-        let covers = ArtworkServices::new(lookups, &run.artwork, of_pictures)?;
-        let lookups = LookupRun::new(lookups, &run.musicbrainz, &run.discogs, &run.origins);
+        let links = online.as_ref().filter(|_| run.lookups.musicbrainz);
+        let artwork = ArtworkServices::new(
+            lookups,
+            &run.artwork,
+            &run.artist_keys,
+            of_pictures,
+            links.map(crate::identifying::Online::subjects),
+        )?;
+        let lookups = LookupRun::new(
+            lookups,
+            &run.musicbrainz,
+            &run.discogs,
+            &run.artist_keys,
+            &run.origins,
+        );
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -421,8 +434,8 @@ impl Server {
                 catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
                 online: online.filter(|_| enabled && run.lookups.musicbrainz),
                 credits,
-                covers,
-                cover_policy: Some(run.artwork.policy()?),
+                artwork,
+                artwork_policies: Some(run.artwork.policies()?),
                 lookups,
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),

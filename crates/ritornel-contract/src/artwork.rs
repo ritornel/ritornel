@@ -1,24 +1,24 @@
-//! Choosing the cover of one album: `artwork.offers`, `artwork.look`,
-//! `artwork.choose` and `artwork.undo`. See "Choosing a cover" in
+//! Choosing the cover of one album, or a picture of one artist: `artwork.offers`, `artwork.look`,
+//! `artwork.choose` and `artwork.undo`. See "Choosing a picture" in
 //! docs/internals/contract.md.
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumRef, CommandId, DecisionId, ImageId, OpenValue, Receipt, ReleaseId};
+use crate::{AlbumRef, ArtistId, CommandId, DecisionId, ImageId, OpenValue, Receipt, ReleaseId};
 
 open_enum! {
-    /// Which cover an album shows, and why.
+    /// Which picture an album or an artist shows, and why.
     ///
     /// The set is open: a client shows a word a newer server adds as it came.
     pub enum ArtworkInForce {
-        /// The art that its files have.
+        /// The art that its files have, or the artist's portrait in a picture folder.
         Own = "own",
-        /// The first that was found, if any was, as its files have none.
+        /// The first that was found, if any was, as there is none of its own.
         Automatic = "automatic",
         /// The one that the listener picked. It shows none while `pickState` is
         /// there.
         Picked = "picked",
-        /// None, as the listener says, not even the files' own.
+        /// None, as the listener says, not even its own.
         None = "none",
     }
 }
@@ -28,7 +28,8 @@ open_enum! {
     ///
     /// The set is open: a client shows a word a newer server adds as it came.
     pub enum ArtworkTileKind {
-        /// The art that the album's files have.
+        /// The art that the album's files have, or the artist's portrait in a picture
+        /// folder.
         Own = "own",
         /// A picture that services have.
         Found = "found",
@@ -82,7 +83,7 @@ pub struct ArtworkTileSource {
     pub credit_url: Option<String>,
 }
 
-/// One picture that an album can show. The same picture from two services is one.
+/// One picture that an album or an artist can show. The same picture from two services is one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -93,8 +94,8 @@ pub struct ArtworkTile {
     /// What it is.
     #[cfg_attr(test, ts(as = "crate::open::Open<ArtworkTileKind>"))]
     pub kind: ArtworkTileKind,
-    /// The services that have it, the one that stands for it first. None for the
-    /// files' own.
+    /// The services that have it, the one that stands for it first. None for its
+    /// own.
     pub sources: Vec<ArtworkTileSource>,
     /// The picture. It is left out until it was downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,13 +108,13 @@ pub struct ArtworkTile {
     pub height: Option<u32>,
     /// Whether it was found by a release that is all cassettes.
     pub cassette_only: bool,
-    /// Whether it is what the album shows without a choice.
+    /// Whether it is what shows without a choice.
     pub is_automatic: bool,
     /// Whether the listener picked it.
     pub is_chosen: bool,
 }
 
-/// One thing that a service can be asked by for an album's covers.
+/// One thing that a service can be asked by for these pictures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +146,16 @@ pub enum ArtworkSubject {
         #[serde(deserialize_with = "crate::list::strict_album_ref")]
         album: AlbumRef,
     },
+    /// The portrait of an artist.
+    ArtistPortrait {
+        /// The artist.
+        artist_id: ArtistId,
+    },
+    /// The wide picture across an artist's page.
+    ArtistHeader {
+        /// The artist.
+        artist_id: ArtistId,
+    },
 }
 
 /// The one thing that a choice is made for: a kind of picture, and whose.
@@ -161,6 +172,16 @@ pub enum ArtworkTarget {
     AlbumCover {
         /// The release of the library.
         release_id: ReleaseId,
+    },
+    /// The portrait of an artist.
+    ArtistPortrait {
+        /// The artist.
+        artist_id: ArtistId,
+    },
+    /// The wide picture across an artist's page.
+    ArtistHeader {
+        /// The artist.
+        artist_id: ArtistId,
     },
 }
 
@@ -185,7 +206,7 @@ pub struct ArtworkOffers {
     pub target: OpenValue<ArtworkTarget>,
     /// Stands for all that a choice would rest on. `artwork.choose` takes it.
     pub seen: String,
-    /// The pictures in order, that of the files first.
+    /// The pictures in order, its own first.
     pub tiles: Vec<ArtworkTile>,
     /// Who can be asked, and by what.
     pub keys: Vec<ArtworkKeyProgress>,
@@ -228,7 +249,7 @@ pub struct ArtworkLookResult {
     pub looking: bool,
 }
 
-/// What `artwork.choose` has an album show.
+/// What `artwork.choose` has an album or an artist show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(
@@ -238,12 +259,12 @@ pub struct ArtworkLookResult {
     deny_unknown_fields
 )]
 pub enum ArtworkChoice {
-    /// The picture of a tile. That of the files is what shows without a choice.
+    /// The picture of a tile. Its own is what shows without a choice.
     Tile {
         /// Its `tileId`.
         tile_id: String,
     },
-    /// None, not even that of the files.
+    /// None, not even its own.
     None {},
     /// What shows without a choice.
     Automatic {},
@@ -285,7 +306,7 @@ pub struct ArtworkUndoParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// What to take back, as `artwork.choose` gave it. When another choice was made
-    /// for any of the same files since, nothing is undone, and the answer is
+    /// for any of the same files, or the same picture of the artist, since, nothing is undone, and the answer is
     /// `plan_stale`.
     pub decision_id: DecisionId,
 }

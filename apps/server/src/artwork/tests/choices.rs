@@ -2,7 +2,7 @@
 
 use ritornel_contract::{ErrorCode, RpcError};
 use ritornel_engine::WriteRequest;
-use ritornel_engine::artwork::{CoverChoice, PickedCover};
+use ritornel_engine::artwork::{NewChoice, PickedPicture};
 
 use super::*;
 
@@ -64,7 +64,7 @@ impl Rig {
 
     /// Picks the second cover of the archive, as a record may have it that another
     /// version wrote.
-    fn picks_as(&self, change: impl Fn(&mut PickedCover)) -> Value {
+    fn picks_as(&self, change: impl Fn(&mut PickedPicture)) -> Value {
         let album = serde_json::from_value(self.tile(1)["ref"].clone()).unwrap();
         let picked = self.core.with_library(|server, library| {
             let found = chooser(&self.core, server, library, album);
@@ -81,7 +81,7 @@ impl Rig {
             };
             let seen = (choices.record.of.release, choices.seen);
             let finish = |_, _| String::new();
-            library.choose_cover(request, seen, CoverChoice::Picture(pick), None, finish)
+            library.choose_cover(request, seen, NewChoice::Picture(pick), None, finish)
         });
         picked.unwrap().unwrap();
         self.chooser(1)["decisionId"].clone()
@@ -546,7 +546,7 @@ async fn pick_without_an_address_shows_from_the_cache() {
 
 /// The cache has lost the picture of such a pick. The choice stands with its credit, and
 /// only the listener goes back to another.
-async fn stands_without_its_picture(change: impl Fn(&mut PickedCover), key: &str, name: &str) {
+async fn stands_without_its_picture(change: impl Fn(&mut PickedPicture), key: &str, name: &str) {
     let mut rig = choosing().await;
     let decision = rig.picks_as(change);
     rig.refuse();
@@ -591,14 +591,14 @@ async fn stands_without_its_picture(change: impl Fn(&mut PickedCover), key: &str
 
 #[tokio::test]
 async fn pick_without_an_address_stands_without_its_picture() {
-    let nowhere = |pick: &mut PickedCover| pick.address = None;
+    let nowhere = |pick: &mut PickedPicture| pick.address = None;
     stands_without_its_picture(nowhere, "coverartarchive", "Cover Art Archive").await;
 }
 
 /// This version does not have the service, which is no switch that is off.
 #[tokio::test]
 async fn pick_of_an_unknown_source_stands_without_its_picture() {
-    let retired = |pick: &mut PickedCover| pick.source = "retired".to_owned();
+    let retired = |pick: &mut PickedPicture| pick.source = "retired".to_owned();
     stands_without_its_picture(retired, "retired", "retired").await;
 }
 

@@ -1,16 +1,51 @@
-//! Which cover is shown for an album that has no art of its own, and what is to
-//! be asked or downloaded next to find it. The order is in a [`ArtworkPolicy`].
-//! See "Which cover comes first" in docs/internals/plugins.md.
+//! Which picture is shown for an album or an artist that has none of its own, and
+//! what is to be asked or downloaded next to find it. The order is in an
+//! [`ArtworkPolicy`]. See "Which cover comes first" in docs/internals/plugins.md.
 
 mod policy;
 #[cfg(test)]
 mod tests;
 
-use serde::Deserialize;
+use std::cmp::Reverse;
+
+use serde::{Deserialize, Serialize};
 
 pub use self::policy::{ArtworkPolicy, Rule};
 
-/// What a source is asked by for the covers of an album.
+/// What a picture is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ArtworkRole {
+    /// The cover of an album.
+    #[serde(rename = "album_cover")]
+    Cover,
+    /// An artist, in a circle.
+    #[serde(rename = "artist_portrait")]
+    Portrait,
+    /// An artist, across the top of their page.
+    #[serde(rename = "artist_header")]
+    Header,
+}
+
+impl ArtworkRole {
+    /// Each of them.
+    pub const ALL: [Self; 3] = [Self::Cover, Self::Portrait, Self::Header];
+
+    /// What it is stored by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cover => "album_cover",
+            Self::Portrait => "artist_portrait",
+            Self::Header => "artist_header",
+        }
+    }
+
+    /// The one of this name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.name() == name)
+    }
+}
+
+/// What a source is asked by for the pictures of an album or an artist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyKind {
@@ -26,9 +61,26 @@ pub enum KeyKind {
     /// to be the same album. Its pictures came with its credits, so nobody is
     /// asked for them.
     LinkedRelease,
+    /// The artist, by their MusicBrainz ID.
+    Artist,
+    /// The Wikidata item that MusicBrainz links the artist to.
+    Wikidata,
+    /// The artist at another service that MusicBrainz links to.
+    LinkedArtist,
 }
 
 impl KeyKind {
+    const ALL: [Self; 8] = [
+        Self::Release,
+        Self::ReleaseGroup,
+        Self::Barcode,
+        Self::Names,
+        Self::LinkedRelease,
+        Self::Artist,
+        Self::Wikidata,
+        Self::LinkedArtist,
+    ];
+
     /// Its name in the policy file.
     pub fn name(self) -> &'static str {
         match self {
@@ -37,22 +89,19 @@ impl KeyKind {
             Self::Barcode => "barcode",
             Self::Names => "names",
             Self::LinkedRelease => "linked_release",
+            Self::Artist => "artist",
+            Self::Wikidata => "wikidata",
+            Self::LinkedArtist => "linked_artist",
         }
     }
 
     /// The one of this name.
     pub fn from_name(name: &str) -> Option<Self> {
-        let all = [
-            Self::Release,
-            Self::ReleaseGroup,
-            Self::Barcode,
-            Self::Names,
-            Self::LinkedRelease,
-        ];
-        all.into_iter().find(|kind| kind.name() == name)
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 
-    /// Whether what is found by it goes when the match is refused.
+    /// Whether what is found by it goes with the match, which for an artist is their
+    /// MusicBrainz ID.
     pub fn depends_on_match(self) -> bool {
         self != Self::Names
     }
@@ -64,7 +113,7 @@ impl KeyKind {
     }
 }
 
-/// One way to look for the covers of an album.
+/// One way to look for a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Key {
     /// The key of the source.
@@ -76,13 +125,17 @@ pub struct Key {
     pub cassette_only: bool,
 }
 
-/// A key of an album, and what is known by it.
+/// A key, and what is known by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
     /// The key.
     pub key: Key,
     /// What its source said.
     pub answer: Answer,
+    /// How many pixels its first picture has that was not dropped, where that is
+    /// known. It only counts between rules that are
+    /// [tried together](ArtworkPolicy::next_step).
+    pub pixels: Option<u64>,
 }
 
 /// What a source said when it was asked by a key.
@@ -118,7 +171,7 @@ pub enum Picture {
     NotNow,
 }
 
-/// One picture among those of an album's keys.
+/// One picture among those of the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct At {
     /// The place of its key in the list that was given.
@@ -127,7 +180,7 @@ pub struct At {
     pub offer: usize,
 }
 
-/// What is to be done next to find an album's cover.
+/// What is to be done next to find a picture to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextStep {
     /// Ask by the key at this place in the list that was given.
@@ -136,28 +189,39 @@ pub enum NextStep {
     Download(At),
     /// Nothing until a service can be tried again.
     Wait,
-    /// Nothing more. This is the cover, if there is one.
+    /// Nothing more. This is the picture, if there is one.
     Done(Option<At>),
 }
 
-/// The cover that is shown is the first in the order of those that are stored.
-/// The methods here take an album's keys in any order, and pass over one that no
-/// rule that is on asks for.
+/// A key where a rule has it. Keys of one rank are tried together.
+struct Ranked<'k> {
+    rank: (bool, usize),
+    key: usize,
+    asked: &'k Asked,
+}
+
+/// The picture that is shown is the first in the order of those that are stored.
+/// The methods here take the keys of an album or an artist in any order, and pass
+/// over one that no rule that is on asks for.
 impl ArtworkPolicy {
     /// Every offered picture in order: those of releases that are all cassettes
-    /// last, then by the rule that found each, then as its source has them.
+    /// last, then by the rule that found each, then as its source has them. Between
+    /// rules that are tried together the larger picture goes first.
     pub fn in_order(&self, keys: &[Asked]) -> Vec<At> {
-        let offers = self.ordered(keys).flat_map(|(key, asked)| {
-            let count = match &asked.answer {
-                Answer::There(offers) => offers.len(),
-                Answer::Unasked | Answer::NotThere { .. } | Answer::NotNow => 0,
-            };
-            (0..count).map(move |offer| At { key, offer })
-        });
+        let offers = self
+            .ordered(keys)
+            .into_iter()
+            .flat_map(|Ranked { key, asked, .. }| {
+                let count = match &asked.answer {
+                    Answer::There(offers) => offers.len(),
+                    Answer::Unasked | Answer::NotThere { .. } | Answer::NotNow => 0,
+                };
+                (0..count).map(move |offer| At { key, offer })
+            });
         offers.collect()
     }
 
-    /// The cover to show, of the pictures that are stored by now.
+    /// The picture to show, of those that are stored by now.
     pub fn automatic(&self, keys: &[Asked]) -> Option<At> {
         let mut all = self.in_order(keys).into_iter();
         all.find(|at| match keys.get(at.key).map(|asked| &asked.answer) {
@@ -166,16 +230,22 @@ impl ArtworkPolicy {
         })
     }
 
-    /// The next step down the list of an album's keys, in the order of
-    /// [`in_order`](Self::in_order). It ends at the first cover that is stored,
+    /// The next step down the list of the keys, in the order of
+    /// [`in_order`](Self::in_order). It ends at the first picture that is stored,
     /// and goes past a key only once that has nothing to give. So a service that
-    /// fails is waited for, and no later one is asked in its place.
+    /// fails is waited for, and no later one is asked in its place. Of rules that are
+    /// tried together each has its first picture stored before it ends, as only then
+    /// it is known which is the larger.
     ///
     /// The key of a linked release is never to be [`Unasked`](Answer::Unasked):
     /// nobody can be asked by it. Its answer starts as what `ritornel-engine`'s
     /// `ArtworkKey::first_answer` says.
     pub fn next_step(&self, keys: &[Asked], now_ms: i64) -> NextStep {
-        for (key, asked) in self.ordered(keys) {
+        let mut found = None;
+        for Ranked { rank, key, asked } in self.ordered(keys) {
+            if found.is_some_and(|(of, _)| of != rank) {
+                break;
+            }
             match &asked.answer {
                 Answer::Unasked => return NextStep::Ask(key),
                 // Nobody was asked for the pictures of a linked release.
@@ -187,42 +257,60 @@ impl ArtworkPolicy {
                 }
                 Answer::NotThere { .. } => {}
                 Answer::NotNow => return NextStep::Wait,
-                Answer::There(offers) => {
-                    if let Some(step) = first_usable(key, offers) {
-                        return step;
+                Answer::There(offers) => match first_usable(key, offers) {
+                    Some(NextStep::Done(Some(at))) => {
+                        found.get_or_insert((rank, at));
                     }
-                }
+                    Some(step) => return step,
+                    None => {}
+                },
             }
         }
-        NextStep::Done(None)
+        NextStep::Done(found.map(|(_, at)| at))
     }
 
     /// When a source that had nothing is asked again first, of those that
-    /// [`next_step`](Self::next_step) goes past on its way to the cover.
+    /// [`next_step`](Self::next_step) goes past on its way to the picture.
     pub fn asks_again_at(&self, keys: &[Asked]) -> Option<i64> {
-        let passed = self.ordered(keys).map(|(key, asked)| match &asked.answer {
-            Answer::NotThere { at_ms } => {
-                let is_asked = asked.key.kind != KeyKind::LinkedRelease;
-                Some(is_asked.then(|| self.outdated_at(*at_ms)))
+        let (mut found, mut again) = (None, Vec::new());
+        for Ranked { rank, key, asked } in self.ordered(keys) {
+            if found.is_some_and(|of| of != rank) {
+                break;
             }
-            Answer::There(offers) if first_usable(key, offers).is_none() => Some(None),
-            Answer::Unasked | Answer::There(_) | Answer::NotNow => None,
-        });
-        passed.map_while(|of| of).flatten().min()
+            match &asked.answer {
+                Answer::NotThere { at_ms } => {
+                    let is_asked = asked.key.kind != KeyKind::LinkedRelease;
+                    again.extend(is_asked.then(|| self.outdated_at(*at_ms)));
+                }
+                Answer::There(offers) => match first_usable(key, offers) {
+                    None => {}
+                    Some(NextStep::Done(_)) => found = Some(rank),
+                    Some(_) => break,
+                },
+                Answer::Unasked | Answer::NotNow => break,
+            }
+        }
+        again.into_iter().min()
     }
 
-    /// The keys that a rule asks for, each with its place in the list: by rule,
-    /// but those of releases that are all cassettes after all others.
-    fn ordered<'k>(&self, keys: &'k [Asked]) -> impl Iterator<Item = (usize, &'k Asked)> {
-        let by_rule = self.rules().flat_map(|rule| {
+    /// The keys that a rule asks for, each with its place in the list: by rule, but
+    /// those of releases that are all cassettes after all others.
+    fn ordered<'k>(&self, keys: &'k [Asked]) -> Vec<Ranked<'k>> {
+        let ranked = self.ranked_rules().flat_map(|(rank, rule)| {
             let keys = keys.iter().enumerate();
-            keys.filter(move |(_, Asked { key, .. })| {
+            let of_rule = keys.filter(move |(_, Asked { key, .. })| {
                 (key.source.as_str(), key.kind) == (rule.source, rule.kind)
+            });
+            of_rule.map(move |(key, asked)| Ranked {
+                rank: (asked.key.cassette_only, rank),
+                key,
+                asked,
             })
         });
-        let (last, first): (Vec<_>, Vec<_>) =
-            by_rule.partition(|(_, asked)| asked.key.cassette_only);
-        first.into_iter().chain(last)
+        let mut ranked: Vec<_> = ranked.collect();
+        // Stable, so that rules without a larger picture stay in their order.
+        ranked.sort_by_key(|of| (of.rank, Reverse(of.asked.pixels)));
+        ranked
     }
 }
 

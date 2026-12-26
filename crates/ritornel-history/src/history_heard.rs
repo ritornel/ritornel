@@ -1891,12 +1891,19 @@ pub(crate) const DATED_ARTISTS_RANGE: &str = concat!(
 /// artist's own records.
 const ARTIST_SHELF_APPEARS_ON: i64 = 1000;
 
-/// Batched portrait lookup for a page of canonical library `artist.id`s.
-pub(crate) const ARTIST_PORTRAITS_BY_IDS: &str = "SELECT ap.artist_id AS aid, \
+/// Batched portrait lookup for a page of canonical library `artist.id`s, as
+/// `artists.list` has them. One that a listener wants none for has a row without a
+/// picture.
+pub(crate) const ARTIST_PORTRAITS_BY_IDS: &str = "SELECT a.id AS aid, \
     p.public_uuid AS img_uuid, p.dominant_color AS color \
-    FROM artist_image ap \
-    JOIN image p ON p.id = ap.image_id \
-    WHERE ap.artist_id IN (SELECT value FROM json_each(?1)) AND ap.kind = 'portrait'";
+    FROM artist a \
+    LEFT JOIN artwork_display ad \
+      ON ad.subject_kind = 'artist_portrait' AND ad.entity_id = a.id \
+    LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait' \
+    LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id \
+      ELSE coalesce(ap.image_id, ad.image_id) END \
+    WHERE a.id IN (SELECT value FROM json_each(?1)) \
+      AND (p.id IS NOT NULL OR ad.override_own = 1)";
 
 /// Batched fallback cover lookup for library `artist.id`s without a portrait,
 /// matching `artists.list` (earliest listed own record with a cover).
@@ -1952,9 +1959,14 @@ pub(crate) fn load_artist_images(
     let json = serde_json::to_string(artist_ids)?;
     let mut stmt = connection.prepare_cached(ARTIST_PORTRAITS_BY_IDS)?;
     let mut rows = stmt.query([json])?;
+    let mut without = HashSet::new();
     while let Some(row) = rows.next()? {
         let aid: i64 = row.get("aid")?;
-        let image_id: ImageId = Id::from_bytes(row.get("img_uuid")?).into();
+        let Some(image) = row.get("img_uuid")? else {
+            without.insert(aid);
+            continue;
+        };
+        let image_id: ImageId = Id::from_bytes(image).into();
         let dominant_color = decode_dominant_color(row.get("color")?);
         out.insert(
             aid,
@@ -1968,7 +1980,7 @@ pub(crate) fn load_artist_images(
     let missing: Vec<i64> = artist_ids
         .iter()
         .copied()
-        .filter(|id| !out.contains_key(id))
+        .filter(|id| !out.contains_key(id) && !without.contains(id))
         .collect();
     if !missing.is_empty() {
         debug_assert_eq!(ARTIST_SHELF_APPEARS_ON, 1000);

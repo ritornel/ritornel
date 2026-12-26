@@ -254,6 +254,12 @@ pub struct Lookups {
     /// Whether it is asked by an album's artist and title too, and not by its
     /// barcode alone.
     pub itunes_names: bool,
+    /// Whether Fanart.tv is asked for pictures of artists.
+    pub fanarttv: bool,
+    /// Whether TheAudioDB is.
+    pub theaudiodb: bool,
+    /// Whether Wikimedia Commons is, and Wikidata for the names of its files.
+    pub wikimedia: bool,
 }
 
 /// A run that read no settings looks nothing up by itself.
@@ -266,6 +272,9 @@ impl Default for Lookups {
             coverartarchive: true,
             itunes: true,
             itunes_names: true,
+            fanarttv: true,
+            theaudiodb: true,
+            wikimedia: true,
         }
     }
 }
@@ -368,6 +377,12 @@ pub struct Origins {
     pub lookups_itunes: Option<Origin>,
     /// Its switch for the search by names.
     pub lookups_itunes_names: Option<Origin>,
+    /// The switch of Fanart.tv.
+    pub lookups_fanarttv: Option<Origin>,
+    /// The switch of TheAudioDB.
+    pub lookups_theaudiodb: Option<Origin>,
+    /// The switch of Wikimedia Commons.
+    pub lookups_wikimedia: Option<Origin>,
     /// The address of the MusicBrainz server.
     pub musicbrainz_url: Option<Origin>,
 }
@@ -429,6 +444,9 @@ struct LookupsFile {
     coverartarchive: Option<bool>,
     itunes: Option<bool>,
     itunes_names: Option<bool>,
+    fanarttv: Option<bool>,
+    theaudiodb: Option<bool>,
+    wikimedia: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -447,6 +465,12 @@ struct ArtworkFile {
     /// each source, by what it is asked by.
     #[serde(default)]
     policy: toml::Table,
+    /// The same for the portraits of artists.
+    #[serde(default)]
+    portrait_policy: toml::Table,
+    /// And for their headers.
+    #[serde(default)]
+    header_policy: toml::Table,
 }
 
 /// Each value is of any type here, so that one of a wrong type is refused by
@@ -812,6 +836,9 @@ fn resolve(
     origins.lookups_coverartarchive = in_file(file.lookups.coverartarchive.is_some());
     origins.lookups_itunes = in_file(file.lookups.itunes.is_some());
     origins.lookups_itunes_names = in_file(file.lookups.itunes_names.is_some());
+    origins.lookups_fanarttv = in_file(file.lookups.fanarttv.is_some());
+    origins.lookups_theaudiodb = in_file(file.lookups.theaudiodb.is_some());
+    origins.lookups_wikimedia = in_file(file.lookups.wikimedia.is_some());
     origins.musicbrainz_url = in_file(file.musicbrainz.url.is_some());
     let lookups = Lookups {
         enabled: file.lookups.enabled.unwrap_or(true) && !no_lookups,
@@ -820,14 +847,22 @@ fn resolve(
         coverartarchive: file.lookups.coverartarchive.unwrap_or(true),
         itunes: file.lookups.itunes.unwrap_or(true),
         itunes_names: file.lookups.itunes_names.unwrap_or(true),
+        fanarttv: file.lookups.fanarttv.unwrap_or(true),
+        theaudiodb: file.lookups.theaudiodb.unwrap_or(true),
+        wikimedia: file.lookups.wikimedia.unwrap_or(true),
     };
     let identification = Identification {
         policy: file.identification.policy,
     };
     // One that cannot be used is refused before anything is opened.
     identification.policy()?;
-    let artwork = crate::ArtworkRun::new(file.artwork.policy);
-    artwork.policy()?;
+    let artwork = crate::ArtworkRun {
+        policy: file.artwork.policy,
+        portrait_policy: file.artwork.portrait_policy,
+        header_policy: file.artwork.header_policy,
+        ..crate::ArtworkRun::default()
+    };
+    artwork.policies()?;
     Ok(Settings {
         external_players: file
             .external_players
@@ -1654,13 +1689,13 @@ mod tests {
 
     #[test]
     fn cover_policy_is_read_from_the_file() {
-        use ritornel_engine::artwork::ArtworkPolicy;
+        use ritornel_engine::artwork::{ArtworkPolicy, ArtworkRole};
 
         let read = |file: &str| {
             let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
-            resolved.map(|settings| settings.artwork.policy().unwrap())
+            resolved.map(|settings| settings.artwork.policies().unwrap().cover)
         };
-        let shipped = ArtworkPolicy::shipped().unwrap();
+        let shipped = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
         for file in ["", "[artwork]", "[artwork.policy]"] {
             assert_eq!(read(file).unwrap(), shipped);
         }
@@ -1673,6 +1708,15 @@ mod tests {
             "artwork.policy in config.toml: there is no source `shop`"
         );
         assert!(refused("[artwork]\nbudget = 1").contains("unknown field `budget`"));
+        // Each kind of picture has one of its own.
+        assert_eq!(
+            refused("[artwork.portrait_policy]\nitunes.names.on = false"),
+            "artwork.portrait_policy in config.toml: there is no source `itunes`"
+        );
+        assert_eq!(
+            refused("[artwork.header_policy]\ndiscogs.linked_artist.on = false"),
+            "artwork.header_policy in config.toml: there is no source `discogs`"
+        );
     }
 
     /// The order the steps are tried in is a setting as any other.
@@ -1699,16 +1743,22 @@ mod tests {
             coverartarchive: true,
             itunes: true,
             itunes_names: true,
+            fanarttv: true,
+            theaudiodb: true,
+            wikimedia: true,
         };
         assert_eq!(read("").unwrap(), on);
         type Switch = fn(&mut Lookups) -> &mut bool;
-        let switches: [(&str, Switch); 6] = [
+        let switches: [(&str, Switch); 9] = [
             ("enabled", |all| &mut all.enabled),
             ("musicbrainz", |all| &mut all.musicbrainz),
             ("discogs", |all| &mut all.discogs),
             ("coverartarchive", |all| &mut all.coverartarchive),
             ("itunes", |all| &mut all.itunes),
             ("itunes_names", |all| &mut all.itunes_names),
+            ("fanarttv", |all| &mut all.fanarttv),
+            ("theaudiodb", |all| &mut all.theaudiodb),
+            ("wikimedia", |all| &mut all.wikimedia),
         ];
         for (name, switch) in switches {
             assert_eq!(read(&format!("{name} = true")).unwrap(), on, "{name}");

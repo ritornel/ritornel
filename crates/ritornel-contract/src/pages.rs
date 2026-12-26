@@ -2,7 +2,7 @@
 //! and "Method summary" in docs/internals/contract.md.
 //!
 //! - `artists.get` takes an [`ArtistGetParams`] and returns an
-//!   [`ArtistPage`]: the artist's row and the colour of their picture.
+//!   [`ArtistPage`]: the artist's row, the colour of their picture and their header.
 //!   Their records are a list, read through `albums.list` filtered
 //!   [`Predicate::WithArtist`](crate::Predicate) and ordered
 //!   [`SortKey::Discography`](crate::SortKey), whose sections are the
@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{AlbumRef, AlbumTile, ArtistRow, Quality, Shelf, TrackRow};
-use crate::{ArtistId, ReleaseGroupId, ReleaseId};
+use crate::{ArtistId, ImageId, ReleaseGroupId, ReleaseId};
 
 /// The colour a picture is mostly made of: the hue it has most of,
 /// counting each pixel by how coloured it is, and how strong the colour
@@ -44,8 +44,24 @@ pub struct ArtistGetParams {
     pub artist_id: ArtistId,
 }
 
+/// Where a picture comes from that an online service has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct ArtworkSource {
+    /// The service, by the `key` of its [`LookupService`](crate::LookupService).
+    pub source: String,
+    /// The line to show with it, where the service asks for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
+    /// The page that this line links to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_url: Option<String>,
+}
+
 /// The result of `artists.get`: one artist, as the Artists list has them,
-/// and the colour of their picture.
+/// the colour of their picture, and the wide picture across their page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +74,18 @@ pub struct ArtistPage {
     /// to grey.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dominant_color: Option<DominantColor>,
+    /// The picture to show across the top of their page, three times as wide as it
+    /// is high. Omitted when there is none, and the page is then drawn from their
+    /// `imageId`. Since contract 23, as are the next two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_image_id: Option<ImageId>,
+    /// Where their portrait comes from, when an online service has it. Omitted for
+    /// one of a picture folder, and when they have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_source: Option<ArtworkSource>,
+    /// Where their header comes from. Omitted when they have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_source: Option<ArtworkSource>,
     /// The library revision this was read at.
     pub library_revision: u64,
     /// The projected catalog revision this was read at.
@@ -184,6 +212,29 @@ mod tests {
 
     use super::*;
     use crate::Id;
+
+    #[test]
+    fn artist_page_leaves_out_what_there_is_none_of() {
+        let id = |byte: u8| Id::from_bytes([byte; 16]);
+        let bare = json!({
+            "artistId": ArtistId::from(id(1)), "albumCount": 0, "trackCount": 0,
+            "portrait": false, "libraryRevision": 9, "catalogRevision": 8,
+        });
+        let mut page: ArtistPage = serde_json::from_value(bare.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&page).unwrap(), bare);
+        page.header_image_id = Some(id(2).into());
+        page.header_source = Some(ArtworkSource {
+            source: "fanarttv".to_owned(),
+            credit: Some("Fanart.tv".to_owned()),
+            credit_url: None,
+        });
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire["headerImageId"], json!(ImageId::from(id(2))));
+        let source = json!({"source": "fanarttv", "credit": "Fanart.tv"});
+        assert_eq!(wire["headerSource"], source);
+        assert!(wire.get("portraitSource").is_none());
+        assert_eq!(serde_json::from_value::<ArtistPage>(wire).unwrap(), page);
+    }
 
     #[test]
     fn an_album_page_is_its_tile_with_its_parts() {

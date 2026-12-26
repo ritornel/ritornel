@@ -8,7 +8,7 @@ use ritornel_domain::artwork::{KeyKind, Picture};
 use ritornel_domain::identify::Identifier;
 use ritornel_playback::Catalog as _;
 
-use crate::artwork::{ArtworkAnswer, ArtworkOffer, AskedBy, OfferId, SubjectState};
+use crate::artwork::{ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId, SubjectState};
 use crate::covers::{CoverError, Covers, FetchedPicture};
 use crate::scan_tests::Rig;
 use crate::testing::{CountingEntropy, FixedClock};
@@ -48,7 +48,7 @@ pub(crate) fn by(kind: KeyKind) -> AskedBy {
     let source = match kind {
         KeyKind::Release | KeyKind::ReleaseGroup => "coverartarchive",
         KeyKind::Barcode | KeyKind::Names => "itunes",
-        KeyKind::LinkedRelease => "discogs",
+        _ => "discogs",
     };
     AskedBy {
         source: source.to_owned(),
@@ -59,7 +59,11 @@ pub(crate) fn by(kind: KeyKind) -> AskedBy {
 
 /// The release, as its covers are looked for by it now.
 pub(crate) fn subject(library: &LibraryStore, release: Id) -> SubjectState {
-    library.artwork_record(release).unwrap().unwrap().of
+    library
+        .artwork_record(ArtworkOf::cover(release))
+        .unwrap()
+        .unwrap()
+        .of
 }
 
 /// Stores that the source has these pictures.
@@ -85,7 +89,7 @@ fn answer_by(library: &LibraryStore, release: Id, by: AskedBy, references: &[&st
 
 pub(crate) fn offer(release: Id, kind: KeyKind, reference: &str) -> OfferId {
     OfferId {
-        release,
+        of: ArtworkOf::cover(release),
         by: by(kind),
         reference: reference.to_owned(),
     }
@@ -109,7 +113,7 @@ pub(crate) fn store(rig: &Rig, covers: &Covers, of: &OfferId, picture: Vec<u8>) 
         .store_fetched_picture(
             &rig.library,
             &rig.server,
-            &subject(&rig.library, of.release),
+            &subject(&rig.library, of.of.id),
             of.clone(),
             &picture,
         )
@@ -315,7 +319,7 @@ fn new_answer_takes_the_place_of_the_old() {
 fn credit_without_a_link_is_stored_and_shown() {
     let (rig, release) = album();
     let credit = Some(("Moss".to_owned(), None));
-    let answer = CoverAnswer {
+    let answer = ArtworkAnswer {
         of: subject(&rig.library, release),
         by: by(KeyKind::Names),
         cassette_only: false,
@@ -327,7 +331,11 @@ fn credit_without_a_link_is_stored_and_shown() {
         }],
     };
     assert!(rig.library.store_artwork_answer(answer).unwrap());
-    let record = rig.library.artwork_record(release).unwrap().unwrap();
+    let record = rig
+        .library
+        .artwork_record(ArtworkOf::cover(release))
+        .unwrap()
+        .unwrap();
     assert_eq!(record.answers[0].offers[0].0.credit, credit);
     let front = offer(release, KeyKind::Names, "front");
     show(&rig, &covers(&rig), &front, png(80, [200, 30, 30]));
@@ -461,13 +469,13 @@ fn offer_without_an_address_takes_no_picture() {
         ..by(KeyKind::Names)
     };
     for value in ["a", "b"] {
-        let front = CoverOffer {
+        let front = ArtworkOffer {
             reference: "front".to_owned(),
             address: None,
             size: None,
             credit: None,
         };
-        let answer = CoverAnswer {
+        let answer = ArtworkAnswer {
             of: subject(&rig.library, release),
             by: names(value),
             cassette_only: false,

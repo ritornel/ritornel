@@ -1,4 +1,4 @@
-//! The covers that a listener chooses from, one tile for each picture. See "The
+//! The pictures that a listener chooses from, one tile for each picture. See "The
 //! chooser" in docs/internals/artwork.md.
 
 use std::collections::HashMap;
@@ -6,17 +6,17 @@ use std::collections::HashMap;
 use ritornel_contract::hex;
 
 use crate::artwork::{
-    AlbumCoverInput, Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked,
-    AskedBy, At, OfferId, PickedPicture, Picture, StoredPicture,
+    Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, At, LookedFor,
+    OfferId, PickedPicture, Picture, StoredPicture, first_pixels,
 };
 
-/// The ID of the tile that is the files' own art.
+/// The ID of the tile that is the subject's own picture.
 const OWN: &str = "own";
 
-/// The ID of the tile of a picked cover that no source offers any more.
+/// The ID of the tile of a picked picture that no source offers any more.
 const PICKED: &str = "picked";
 
-/// One picture that an album can show.
+/// One picture that an album or an artist can show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
     /// Names it in a choice. The same picture keeps it for as long as the same offer
@@ -24,7 +24,7 @@ pub struct Tile {
     pub id: String,
     /// The picture, unless it is still to be downloaded.
     pub picture: Option<StoredPicture>,
-    /// What picking it keeps, or `None` for the files' own art.
+    /// What picking it keeps, or `None` for the subject's own picture.
     pub pick: Option<PickedPicture>,
     /// Who has it, each source once.
     pub sources: Vec<TileSource>,
@@ -49,13 +49,13 @@ pub struct TileSource {
     pub credit_url: Option<String>,
 }
 
-/// The tiles of an album.
+/// The tiles of an album or an artist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tiles {
-    /// They, in order: the files' own art, then what was found in the order of the
-    /// policy, then a picked cover that is not among it.
+    /// They, in order: its own picture, then what was found in the order of the
+    /// policy, then a picked one that is not among it.
     pub tiles: Vec<Tile>,
-    /// The offer that shows without a choice, where the files have no art.
+    /// The offer that shows without a choice, where it has no picture of its own.
     pub automatic: Option<OfferId>,
     /// Stands for all that the listener is shown, and for what the choices rest on.
     pub seen: String,
@@ -111,28 +111,29 @@ impl Offered<'_> {
     }
 }
 
-/// The tiles of an album, from what is stored of it. `pixels` has the hash of the
+/// The tiles of an album or an artist, from what is stored of it. `pixels` has the hash of the
 /// pixels of each downloaded picture, by that of its bytes: pictures that are the same
 /// are one tile, which the first of them in the order stands for. What was found by
-/// anything that the album is no more is left out, as are offers without a picture.
+/// anything that it is no more is left out, as are offers without a picture.
 pub fn tiles(
-    album: &AlbumCoverInput<'_>,
+    subject: &dyn LookedFor,
     policy: &ArtworkPolicy,
     choices: &ArtworkChoices,
     pixels: &HashMap<[u8; 32], [u8; 32]>,
 ) -> Tiles {
-    let release = choices.record.of.release;
-    let keys: Vec<ArtworkKey> = policy.rules().filter_map(|of| album.key_of(of)).collect();
+    let keys: Vec<ArtworkKey> = policy.rules().filter_map(|of| subject.key_of(of)).collect();
     let stored = |by: &AskedBy| {
         let mut answers = choices.record.answers.iter();
         answers.find(|answer| answer.by == *by)
     };
     let asked = keys.iter().map(|key| {
-        let offers = stored(&key.asked_by()).map(|answer| &answer.offers);
+        let answer = stored(&key.asked_by());
+        let offers = answer.map(|answer| &answer.offers);
         let pictures = offers.into_iter().flatten().map(|(_, picture)| *picture);
         Asked {
             key: key.key.clone(),
             answer: Answer::There(pictures.collect()),
+            pixels: answer.and_then(first_pixels),
         }
     });
     let asked: Vec<Asked> = asked.collect();
@@ -237,7 +238,7 @@ pub fn tiles(
         }
     }
     let automatic = automatic.and_then(offered).map(|of| OfferId {
-        release,
+        of: choices.record.of.of,
         by: of.by,
         reference: of.offer.reference.clone(),
     });
@@ -256,7 +257,8 @@ mod tests {
     use super::*;
     use crate::Id;
     use crate::artwork::{
-        ArtworkRecord, ChosenPicture, KeyKind, MatchedAlbum, StoredAnswer, SubjectState,
+        AlbumCoverInput, ArtworkOf, ArtworkRecord, ArtworkRole, ChosenPicture, KeyKind, KnownBy,
+        MatchedAlbum, StoredAnswer, SubjectState,
     };
 
     /// What names an offer: who has it, by which key, and its own name for it.
@@ -368,12 +370,11 @@ mod tests {
         let choices = ArtworkChoices {
             record: ArtworkRecord {
                 of: SubjectState {
-                    release: Id::from_bytes([1; 16]),
-                    artist: album.artist.to_owned(),
-                    title: album.title.to_owned(),
-                    matched: Default::default(),
+                    of: ArtworkOf::cover(Id::from_bytes([1; 16])),
+                    known_by: KnownBy::Artist(None),
                     has_own_art: false,
                 },
+                links: None,
                 answers,
                 shown: None,
                 is_chosen: picked.is_some(),
@@ -390,7 +391,7 @@ mod tests {
         };
         tiles(
             &album,
-            &ArtworkPolicy::shipped().unwrap(),
+            &ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap(),
             &choices,
             &pixels,
         )

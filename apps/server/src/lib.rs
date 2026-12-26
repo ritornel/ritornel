@@ -89,7 +89,7 @@ pub use config::{
     ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
     TranscodeConfig,
 };
-pub use covers::ArtworkRun;
+pub use covers::{ArtistKeys, ArtworkRun};
 pub use crediting::DiscogsRun;
 pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]

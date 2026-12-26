@@ -93,6 +93,11 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
     {
         jobs.discogs = discogs(env, held.dir().root());
     }
+    #[cfg(feature = "artist-pictures")]
+    {
+        let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
+        jobs.artist_keys = crate::ArtistKeys::find(text, held.dir().root());
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     apply_test_hooks(&mut jobs, env);
     jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
@@ -139,6 +144,7 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         playback: Default::default(),
         lastfm: Default::default(),
         discogs: Default::default(),
+        artist_keys: Default::default(),
         computer_name: None,
         #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
@@ -295,6 +301,9 @@ pub(crate) fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
         number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH").and_then(|n| u64::try_from(n).ok());
     run.artwork.coverartarchive_url = text("RITORNEL_TEST_COVERARTARCHIVE_URL");
     run.artwork.itunes_url = text("RITORNEL_TEST_ITUNES_URL");
+    run.artwork.fanarttv_url = text("RITORNEL_TEST_FANARTTV_URL");
+    run.artwork.theaudiodb_url = text("RITORNEL_TEST_THEAUDIODB_URL");
+    run.artwork.wikimedia_url = text("RITORNEL_TEST_WIKIMEDIA_URL");
     run.computer_name = text("RITORNEL_TEST_COMPUTER_NAME");
 }
 
