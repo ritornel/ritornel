@@ -922,11 +922,40 @@ impl DevicesPage {
                         }))
                 })
                 .child(
-                    rows::Row::new(edition.title.clone())
-                        .lead(radio)
-                        .sub(Some(facts.join(" · ")))
-                        .about(barcode.unwrap_or_else(|| "No barcode".to_owned()))
-                        .draw(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .min_h(px(42.))
+                        .child(div().flex_none().w(px(20.)).child(radio))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.5))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(550.))
+                                        .child(edition.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .line_height(px(16.))
+                                        .text_color(theme::dim())
+                                        .child(facts.join(" · ")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .text_color(theme::dim())
+                                .child(barcode.unwrap_or_else(|| "No barcode".to_owned())),
+                        ),
                 )
         }))
     }
