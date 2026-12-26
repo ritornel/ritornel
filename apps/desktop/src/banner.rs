@@ -46,7 +46,9 @@ pub(crate) struct Banner {
     /// Whether there is anything to play yet.
     pub playable: bool,
     /// On artist pages the way back leads to the collection.
-    pub artist: bool,
+    pub artist: Option<ritornel_contract::ArtistId>,
+    /// A wide photograph cut by the hub. The blur fills in until it arrives.
+    pub header: Option<Arc<RenderImage>>,
     /// The picture blurred, or a record's soft colour blurred, and when it came.
     pub backdrop: Option<(Arc<RenderImage>, Instant)>,
     /// The deep colour under the picture while it comes.
@@ -195,6 +197,8 @@ impl Banner {
         cx: &mut Context<V>,
     ) -> (AnyElement, bool) {
         let mut animating = false;
+        let artist = self.artist.is_some();
+        let round_portrait = self.header.is_some();
         let p = (top / SLIDE).clamp(0., 1.);
         let layout = Layout::at(p, cx.reduce_motion());
         // Counter the artwork's travel, leaving elastic overscroll alone.
@@ -211,17 +215,38 @@ impl Banner {
             .top(px(-top.min(SLIDE)))
             .w(px(width))
             .h(px(HEIGHT))
-            .overflow_hidden();
+            .overflow_hidden()
+            .when_some(self.artist, |banner, id| {
+                banner.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    crate::menu::artist_pictures(id, event.position, window, cx);
+                })
+            });
         // Dark album pages carry the same wash through the header and rows.
         // Portraits and the light appearance need a dark ground for the text.
-        if self.artist || !theme::dark() {
+        if artist || !theme::dark() {
             banner = on_dark(banner);
             if let Some(color) = self.color {
                 banner = banner
                     .child(div().absolute().size_full().bg(color))
                     .children(frost::piece(frost::Fill::Solid(color), 1.));
             }
-            if let Some((picture, at)) = &self.backdrop {
+            let mut left = theme::scrim::banner_left();
+            if let Some(header) = self.header {
+                // A bright sky can run all the way behind the counts.
+                left.1.a = 0.20;
+                let opacity = self.picture.0;
+                banner = banner
+                    .child(
+                        img(header.clone())
+                            .debug_selector(|| "artist-header".into())
+                            .absolute()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(opacity),
+                    )
+                    .children(frost::piece(frost::Fill::Picture(header), opacity));
+            } else if let Some((picture, at)) = &self.backdrop {
                 // The blur's box runs 60 points past each edge; the picture
                 // covers it, at the centre across and 30% down. Arriving at an
                 // artist it comes up and eases into place from a little larger,
@@ -241,6 +266,7 @@ impl Banner {
                 banner = banner
                     .child(
                         img(Arc::clone(picture))
+                            .debug_selector(|| "banner-blur".into())
                             .absolute()
                             .left(px(x))
                             .top(px(y))
@@ -266,7 +292,6 @@ impl Banner {
                 )
             };
             let scrim = theme::scrim::dim();
-            let left = theme::scrim::banner_left();
             let bottom = theme::scrim::banner_bottom();
             banner = banner
                 .children(frost::piece(frost::Fill::Solid(scrim), 1.))
@@ -287,9 +312,8 @@ impl Banner {
                 )));
         }
 
-        // An artist's portrait stands clear at the right, its left edge
-        // melting into the blur of itself (`melted`), and fades as the strip
-        // comes. Gone, it is not drawn at all.
+        // The portrait fades as the strip comes. Its mask travels with it
+        // between the wall and the banner.
         if let Some((portrait, at)) = &self.portrait {
             let (shown, going) = came(*at, theme::motion::SLOW_MS);
             animating |= going;
@@ -300,6 +324,7 @@ impl Banner {
                         .absolute()
                         .top_0()
                         .right_0()
+                        .debug_selector(|| "banner-portrait".into())
                         .w(px(portrait_wide(width)))
                         .h_full()
                         .opacity(opacity)
@@ -308,6 +333,20 @@ impl Banner {
                                 .size_full()
                                 .object_fit(ObjectFit::Fill),
                         )
+                        .when(round_portrait, |box_| {
+                            let width = portrait_wide(width);
+                            let side = width.min(ROUND_SIDE);
+                            box_.child(
+                                div()
+                                    .absolute()
+                                    .left(px((width - side) / 2.))
+                                    .top(px((HEIGHT - side) / 2.))
+                                    .size(px(side))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme::on_media::art_edge()),
+                            )
+                        })
                         .children(frost::piece(
                             frost::Fill::Picture(Arc::clone(portrait)),
                             opacity,
@@ -324,7 +363,7 @@ impl Banner {
             full
         };
         let words_right = column + (full - column) * ((p - 0.8) / 0.2).max(0.);
-        if !self.artist {
+        if !artist {
             banner = banner.child(
                 div()
                     .absolute()
@@ -349,7 +388,7 @@ impl Banner {
         let credit = fit(&self.up_label, room - reserve, window, |name| {
             tracked(
                 name,
-                if self.artist { 16. } else { 20. },
+                if artist { 16. } else { 20. },
                 layout.up_height,
                 FontWeight(550.),
                 ink,
@@ -362,7 +401,7 @@ impl Banner {
             .id("banner-up")
             .debug_selector(|| "banner-up".into())
             .absolute()
-            .left(px(left - if self.artist { 5. } else { 3. }))
+            .left(px(left - if artist { 5. } else { 3. }))
             .top(px(offset + layout.up))
             .h(px(layout.up_height))
             .px(px(3.))
@@ -371,7 +410,7 @@ impl Banner {
             .items_center()
             .gap(px(2.))
             .hover(|style| style.bg(fill))
-            .when(self.artist, |link| link.child(icon("back", 14., dim)))
+            .when(artist, |link| link.child(icon("back", 14., dim)))
             .keyboard_button(self.up_label, ink)
             .child(credit)
             .active(theme::pressed)
@@ -497,6 +536,37 @@ fn placed(iw: f32, ih: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
     ((w - dw) * 0.5, (h - dh) * 0.3, dw, dh)
 }
 
+const ROUND_SIDE: f32 = HEIGHT - 40.;
+
+/// Over a separate photograph the portrait stays round. Keep the transparent
+/// margin in the image so the same box and mask travel to and from the wall.
+pub(crate) fn round(source: &RgbaImage, w: u32, h: u32) -> RenderImage {
+    let side = ((h as f32 * ROUND_SIDE / HEIGHT).round() as u32)
+        .min(w)
+        .max(1);
+    let crop = source.width().min(source.height());
+    let square = image::imageops::crop_imm(
+        source,
+        (source.width() - crop) / 2,
+        ((source.height() - crop) as f32 * crate::covers::TILE_DOWN).round() as u32,
+        crop,
+        crop,
+    );
+    let mut face =
+        image::imageops::resize(&*square, side, side, image::imageops::FilterType::Triangle);
+    let radius = side as f32 / 2.;
+    for (x, y, pixel) in face.enumerate_pixels_mut() {
+        let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+        pixel.0.swap(0, 2);
+        pixel.0[3] = (255. * (radius + 0.5 - distance).clamp(0., 1.)).round() as u8;
+    }
+    let mut out = RgbaImage::new(w.max(1), h.max(1));
+    let left = (w.saturating_sub(side) / 2).into();
+    let top = (h.saturating_sub(side) / 2).into();
+    image::imageops::replace(&mut out, &face, left, top);
+    RenderImage::new(vec![image::Frame::new(out)])
+}
+
 /// An artist's portrait as its box in the banner shows it, `w` by `h`
 /// device pixels: cropped as [`placed`] places it, and its left edge melting
 /// to nothing, the mask's ramp made its alpha. GPUI has no mask, so the
@@ -544,14 +614,15 @@ pub(crate) fn melted(source: &RgbaImage, w: u32, h: u32) -> RenderImage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A banner alone, scrolled `top` points, and what its pills played.
     #[derive(Default)]
-    struct Scrolled {
+    pub(crate) struct Scrolled {
         top: f32,
         played: Vec<Doing>,
+        header: Option<Arc<RenderImage>>,
         disabled: bool,
     }
 
@@ -564,7 +635,8 @@ mod tests {
                 facts: "31 albums and 9 other records · 413 songs".into(),
                 up_label: "Invented Artist".into(),
                 playable: !self.disabled,
-                artist: true,
+                artist: Some(ritornel_contract::Id::from_bytes([1; 16]).into()),
+                header: self.header.clone(),
                 backdrop: None,
                 color: None,
                 expects_portrait: true,
@@ -580,6 +652,59 @@ mod tests {
             let width = f32::from(window.viewport_size().width);
             let (banner, _) = banner.render(self.top, width, 40., 40., &actions, window, cx);
             div().relative().size_full().child(banner)
+        }
+    }
+
+    #[gpui::test]
+    fn photograph_stays_flush_through_collapse(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled {
+            header: Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+                RgbaImage::from_pixel(300, 100, image::Rgba([255; 4])),
+            )]))),
+            ..Default::default()
+        });
+        for width in [600., 1100., 2000., 2600.] {
+            cx.simulate_resize(gpui::size(px(width), px(640.)));
+            for top in [0., 22.5, 101.25, SLIDE, SLIDE + 100., 0.] {
+                view.update(cx, |v, cx| {
+                    v.top = top;
+                    cx.notify();
+                });
+                assert!(cx.refresh().is_ok());
+                let banner = cx.debug_bounds("banner").unwrap_or_default();
+                assert_eq!(cx.debug_bounds("artist-header"), Some(banner));
+                assert_eq!(banner.size.width, px(width));
+                let bottom = HEIGHT - top.min(SLIDE);
+                assert!((f32::from(banner.bottom()) - bottom).abs() <= 0.5);
+                for id in ["banner-play", "banner-title", "banner-up"] {
+                    let bounds = cx.debug_bounds(id).unwrap_or_else(|| unreachable!());
+                    assert!(bounds.top() >= px(0.) && bounds.bottom() <= banner.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tall_portrait_matches_the_wall_crop() {
+        let source = RgbaImage::from_fn(100, 200, |_, y| image::Rgba([0, y as u8, 0, 255]));
+        let image = round(&source, 100, 214);
+        let bytes = image.as_bytes(0).unwrap_or_default();
+        // The 100-pixel crop starts at row 30, so its centre is row 80.
+        assert_eq!(bytes.get((107 * 100 + 50) * 4 + 1), Some(&80));
+    }
+
+    #[test]
+    fn round_portrait_keeps_its_margin_in_the_travelling_image() {
+        let source = RgbaImage::from_pixel(128, 128, image::Rgba([255, 0, 0, 255]));
+        let image = round(&source, 380, 214);
+        let bytes = image.as_bytes(0).unwrap_or_default();
+        let pixel = |x: usize, y: usize| {
+            let start = (380 * y + x) * 4;
+            bytes.get(start..start + 4).unwrap_or_default()
+        };
+        assert_eq!(pixel(190, 107), [0, 0, 255, 255]);
+        for (x, y) in [(190, 19), (190, 194), (102, 107), (277, 107), (120, 40)] {
+            assert_eq!(pixel(x, y).last(), Some(&0));
         }
     }
 

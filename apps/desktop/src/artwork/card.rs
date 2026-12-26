@@ -16,12 +16,19 @@ const GAP: f32 = space::XXL;
 struct Grid {
     columns: usize,
     width: f32,
-    side: f32,
+    well: gpui::Size<f32>,
 }
 
 impl Grid {
-    fn new(width: f32, count: usize) -> Self {
-        let (columns, card) = if count <= 1 || width < 640. {
+    fn new(width: f32, count: usize, subject: ArtworkSubject) -> Self {
+        let wide = matches!(subject, ArtworkSubject::ArtistHeader { .. });
+        let (columns, card) = if wide {
+            if count <= 1 || width < 968. {
+                (1, 744.)
+            } else {
+                (2, 936.)
+            }
+        } else if count <= 1 || width < 640. {
             (1, 400_f32)
         } else if count == 2 || width < 968. {
             (2, 744.)
@@ -33,14 +40,14 @@ impl Grid {
         Self {
             columns,
             width,
-            side,
+            well: gpui::size(side, if wide { side / 3. } else { side }),
         }
     }
 }
 
-fn sources(tile: &ArtworkTile) -> String {
+fn sources(tile: &ArtworkTile, labels: Labels) -> String {
     if tile.kind == ArtworkTileKind::Own {
-        return "Files".into();
+        return labels.own.into();
     }
     tile.sources
         .iter()
@@ -93,7 +100,7 @@ impl Chooser {
         &self,
         tile: &ArtworkTile,
         manual: bool,
-        side: f32,
+        well: gpui::Size<f32>,
         pixels: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -103,7 +110,7 @@ impl Chooser {
             tile.is_automatic
         };
         let automatic = manual && tile.is_automatic;
-        let source = sources(tile);
+        let source = sources(tile, self.labels);
         let caption = details(tile);
         let id = tile.tile_id.clone();
         let own = tile.kind == ArtworkTileKind::Own;
@@ -135,9 +142,11 @@ impl Chooser {
         } else {
             theme::on_media::art_edge()
         };
-        let well = div()
+        let picture_well = div()
             .relative()
-            .size(px(side))
+            .debug_selector(|| "picture-well".into())
+            .w(px(well.width))
+            .h(px(well.height))
             .rounded(px(radius::CARD_SM))
             .overflow_hidden()
             .bg(theme::fill())
@@ -176,13 +185,13 @@ impl Chooser {
             .id(group.clone())
             .group(group)
             .debug_selector(move || format!("picture-{id}"))
-            .w(px(side))
+            .w(px(well.width))
             .flex_none()
             .flex()
             .flex_col()
             .on_click(move |_, window, cx| activate(window, cx))
             .cursor_pointer()
-            .child(well)
+            .child(picture_well)
             .child(
                 div()
                     .mt(px(space::MD))
@@ -260,9 +269,9 @@ impl Chooser {
         let offers = self.offers.as_ref();
         let tiles = offers.map_or(&[][..], |o| o.tiles.as_slice());
         let manual = offers.is_some_and(chosen);
-        let layout = Grid::new(size.width.into(), tiles.len());
+        let layout = Grid::new(size.width.into(), tiles.len(), self.subject);
         let pixels = self.net.as_ref().map_or(0, |net| {
-            let pixels = net.bucket((layout.side * window.scale_factor()).ceil() as u32);
+            let pixels = net.bucket((layout.well.width * window.scale_factor()).ceil() as u32);
             self.pictures.set_sizes(&[pixels]);
             for id in tiles.iter().filter_map(|t| t.image_id) {
                 self.pictures
@@ -313,7 +322,7 @@ impl Chooser {
             .children(tiles.chunks(layout.columns).map(|row| {
                 div().flex().flex_none().gap(px(GAP)).children(
                     row.iter()
-                        .map(|t| self.tile(t, manual, layout.side, pixels, cx)),
+                        .map(|t| self.tile(t, manual, layout.well, pixels, cx)),
                 )
             }));
         let scroll = self.scroll.clone();

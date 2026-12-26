@@ -179,7 +179,8 @@
 # the history (10).
 # Letting a picked portrait without a face show by the pick alone, asking a hub only for
 # the image sizes that it advertises, and the smaller fixes of their review add 42.
-max_shipped_loc = 251221
+# Desktop artist headers, picture credits and choices add 250 lines.
+max_shipped_loc = 251471
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -295,7 +296,8 @@ shipped = true
 # Marking the app when it runs on a development sandbox adds 63.
 # Reading covers again once others were downloaded adds 69.
 # Choosing a cover, undoing the choice and crediting its source add 1,064.
-max_loc = 61555
+# Artist headers, picture credits and choices add 250.
+max_loc = 61805
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
