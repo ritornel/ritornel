@@ -28,8 +28,13 @@ pub(crate) fn same_name(one: &str, other: &str) -> bool {
 }
 
 /// Whether two artists have the same name, where one may be written as it is sorted,
-/// such as `Quill, Ada`. A name with more commas is a list, and is taken as it is.
+/// such as `Quill, Ada`. A name with more commas is a list. It is taken as it is, and so
+/// is what it is compared to.
 pub(crate) fn same_artist(one: &str, other: &str) -> bool {
+    let is_list = |name: &str| name.matches(',').count() > 1;
+    if is_list(one) || is_list(other) {
+        return same_name(one, other);
+    }
     same_name(one, other)
         || match (unsorted(one), unsorted(other)) {
             (Some(one), None) => same_name(&one, other),
@@ -64,7 +69,7 @@ fn bare(name: &str) -> String {
 fn unsorted(name: &str) -> Option<String> {
     let (last, first) = name.split_once(',')?;
     let (last, first) = (last.trim(), first.trim());
-    let is_sorted = !last.is_empty() && !first.is_empty() && !first.contains(',');
+    let is_sorted = !last.is_empty() && !first.is_empty();
     is_sorted.then(|| format!("{first} {last}"))
 }
 
@@ -248,6 +253,7 @@ mod tests {
             ("Quill, Ada", "Ada, Quill"),
             ("Quill, Ada, Wren", "Ada Wren Quill"),
             ("Quill, Ada, Wren", "Wren Ada Quill"),
+            ("Quill, Ada, Wren", "Wren, Quill Ada"),
             ("Quill,", "Ada Quill"),
             (", Ada", "Ada Quill"),
             (",", ""),

@@ -95,8 +95,9 @@ impl CoverArtArchive {
     /// word that one is not there leads to the next: while the archive is down, the
     /// largest is waited for.
     async fn largest(&self, address: &str, priority: Priority) -> Result<Option<Download>, Error> {
+        let mut lookup = self.client.join(priority);
         for address in candidates(address) {
-            let picture = self.client.join(priority).picture(&address).await?;
+            let picture = lookup.picture(&address).await?;
             if picture.is_some() {
                 return Ok(picture);
             }
@@ -105,8 +106,15 @@ impl CoverArtArchive {
     }
 }
 
-/// An address without its extension, and that with its dot.
+/// An address without what may follow the name of its file.
+fn without_query(address: &str) -> &str {
+    let end = address.find(['?', '#']).unwrap_or(address.len());
+    address.get(..end).unwrap_or(address)
+}
+
+/// An address without its extension, and that with its dot, both without a query.
 fn split(address: &str) -> (&str, &str) {
+    let address = without_query(address);
     let dot = address.rfind('.');
     let split = dot.and_then(|dot| address.split_at_checked(dot));
     split
@@ -128,7 +136,7 @@ fn stem(address: &str) -> &str {
 fn candidates(address: &str) -> Vec<String> {
     let stem = stem(address);
     let mut all = vec![format!("{stem}-1200.jpg"), format!("{stem}-500.jpg")];
-    if !all.iter().any(|copy| copy == address) {
+    if !all.iter().any(|copy| copy == without_query(address)) {
         all.push(address.to_owned());
     }
     all
@@ -167,13 +175,15 @@ struct Image {
     /// Such as `Front`, `Back` or `Booklet`. One picture may be several.
     types: Vec<String>,
     /// The picture as it was uploaded.
+    #[serde(default)]
     image: String,
     /// The copies that the archive lists, by their longest side or by a name.
+    #[serde(default)]
     thumbnails: BTreeMap<String, String>,
 }
 
 /// Reads the fronts among the pictures of a release or a release group, in the
-/// archive's order. It uses no network and no clock.
+/// archive's order. One without any address is left out. It uses no network and no clock.
 fn read_covers(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error> {
     // Only where it went wrong: serde's own message quotes the reply.
     let list: List = serde_json::from_str(body).map_err(|error| {
@@ -183,7 +193,7 @@ fn read_covers(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error>
         ))
     })?;
     let fronts = list.images.into_iter().filter(Image::is_front);
-    Ok(fronts.map(|image| image.offer(key)).collect())
+    Ok(fronts.filter_map(|image| image.offer(key)).collect())
 }
 
 impl Image {
@@ -191,20 +201,20 @@ impl Image {
         self.front || self.types.iter().any(|of| of == "Front")
     }
 
-    fn offer(self, key: &PictureKey) -> PictureOffer {
-        let copies = ["1200", "500", "large"].iter();
+    /// `None` where neither the upload nor a copy has an address.
+    fn offer(self, key: &PictureKey) -> Option<PictureOffer> {
+        let copies = ["1200", "500", "large", "250", "small"].iter();
         let copies = copies.filter_map(|side| self.thumbnails.get(*side));
         let mut addresses = std::iter::once(&self.image).chain(copies);
-        let address = addresses.find(|address| !address.is_empty());
-        let address = address.map(String::as_str).unwrap_or_default();
+        let address = addresses.find(|address| !without_query(address).is_empty())?;
         // It lists its addresses without the `s`, and answers with it.
         let (base, path) = match address.strip_prefix("http://coverartarchive.org/") {
             Some(path) => (BASE_URL, path),
-            None => ("", address),
+            None => ("", address.as_str()),
         };
         // That of the upload, also where only a copy is listed: see `needs_refresh`.
         let address = format!("{base}{}{}", stem(path), split(path).1);
-        PictureOffer {
+        Some(PictureOffer {
             kind: PictureKind::AlbumCover,
             found_by: key.clone(),
             reference: match self.id {
@@ -214,7 +224,7 @@ impl Image {
             address,
             size: None,
             credit: None,
-        }
+        })
     }
 }
 
@@ -337,7 +347,8 @@ mod tests {
             ("", json!({"large": "a/1-large.jpg"}), "a/1.jpg"),
             ("a/1-500-500.jpg", json!({}), "a/1.jpg"),
             ("a.b/1", json!({}), "a.b/1"),
-            ("", json!({}), ""),
+            ("a/1.png?v=3.2", json!({}), "a/1.png"),
+            ("a/1-500.jpg?v=3.2#a.b", json!({}), "a/1.jpg"),
         ] {
             let mut image = image(json!(12), true, &["Front"], &[]);
             image["image"] = upload.into();
@@ -348,6 +359,30 @@ mod tests {
             for is_dropped in [false, true] {
                 assert!(!archive.needs_refresh(address, is_dropped), "{address}");
             }
+        }
+    }
+
+    #[test]
+    fn upload_that_is_not_listed_is_known_by_its_copies() {
+        for (copies, expected) in [
+            (Some(json!({"500": "a/12-500.jpg"})), Some("a/12.jpg")),
+            (Some(json!({"250": "a/12-250.jpg"})), Some("a/12.jpg")),
+            (Some(json!({"small": "a/12-small.jpg"})), Some("a/12.jpg")),
+            (Some(json!({"250": "", "small": ""})), None),
+            (Some(json!({})), None),
+            (None, None),
+        ] {
+            let mut broken = image(json!(12), true, &["Front"], &[]);
+            let fields = broken.as_object_mut().unwrap();
+            fields.remove("image");
+            fields.remove("thumbnails");
+            fields.extend(copies.map(|copies| ("thumbnails".to_owned(), copies)));
+            // What is wrong with one says nothing of the others.
+            let whole = image(json!(13), true, &["Front"], &[]);
+            let offers = read_covers(&list(&[broken, whole]), &key(RELEASE)).unwrap();
+            let first = (offers.len() == 2).then(|| offers[0].address.as_str());
+            assert_eq!(first, expected);
+            assert_eq!(offers.last().unwrap().reference, "13");
         }
     }
 
@@ -363,6 +398,9 @@ mod tests {
             ("12.jpg", false, false),
             ("12.png", false, false),
             ("1200.jpg", false, false),
+            ("12.png?v=3.2", false, false),
+            ("12-500.jpg?v=3.2", true, true),
+            ("12-1200.jpg#a.b", false, true),
         ] {
             let address = format!("https://coverartarchive.org/release/{ID}/{file}");
             let again = [false, true].map(|of| archive.needs_refresh(&address, of));
@@ -418,6 +456,8 @@ mod tests {
             ("12-500.jpg", "/12-1200.jpg /12-500.jpg"),
             ("12-large.jpg", "/12-1200.jpg /12-500.jpg /12-large.jpg"),
             ("12.jpg", "/12-1200.jpg /12-500.jpg /12.jpg"),
+            ("12.png?v=3.2", "/12-1200.jpg /12-500.jpg /12.png?v=3.2"),
+            ("12-500.jpg?v=3.2", "/12-1200.jpg /12-500.jpg"),
         ] {
             let found = download(address, &[]).await;
             assert_eq!(found, (Ok(false), asked.to_owned()), "{address}");

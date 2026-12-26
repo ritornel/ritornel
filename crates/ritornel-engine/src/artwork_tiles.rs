@@ -7,7 +7,7 @@ use ritornel_contract::hex;
 
 use crate::artwork::{
     Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, At, LookedFor,
-    OfferId, PickedPicture, Picture, StoredPicture, first_pixels,
+    OfferId, PickedPicture, Picture, StoredOffer, StoredPicture, first_pixels,
 };
 
 /// The ID of the tile that is the subject's own picture.
@@ -129,7 +129,7 @@ pub fn tiles(
     let asked = keys.iter().map(|key| {
         let answer = stored(&key.asked_by());
         let offers = answer.map(|answer| &answer.offers);
-        let pictures = offers.into_iter().flatten().map(|(_, picture)| *picture);
+        let pictures = offers.into_iter().flatten().map(|of| of.picture);
         Asked {
             key: key.key.clone(),
             answer: Answer::There(pictures.collect()),
@@ -140,7 +140,7 @@ pub fn tiles(
     let offered = |At { key, offer }: At| {
         let key = keys.get(key)?;
         let by = key.asked_by();
-        let (offer, picture) = stored(&by)?.offers.get(offer)?;
+        let StoredOffer { offer, picture, .. } = stored(&by)?.offers.get(offer)?;
         let of = (by, offer.reference.clone());
         let stored = choices.pictures.get(&of);
         (*picture != Picture::Dropped).then_some(Offered {
@@ -341,17 +341,21 @@ mod tests {
                 size: None,
                 credit: None,
             };
-            let state = stored.map_or(Picture::Pending, |_| Picture::Stored);
+            let offer = StoredOffer {
+                offer,
+                picture: stored.map_or(Picture::Pending, |_| Picture::Stored),
+                image: stored.map(|(bytes, _)| picture(bytes).art),
+            };
             if let Some((bytes, seen_as)) = *stored {
-                pictures.insert((by(*kind), offer.reference.clone()), picture(bytes));
+                pictures.insert((by(*kind), (*reference).to_owned()), picture(bytes));
                 pixels.insert([bytes; 32], [seen_as; 32]);
             }
             match answers.iter_mut().find(|answer| answer.by == by(*kind)) {
-                Some(answer) => answer.offers.push((offer, state)),
+                Some(answer) => answer.offers.push(offer),
                 None => answers.push(StoredAnswer {
                     by: by(*kind),
                     asked_at_ms: 0,
-                    offers: vec![(offer, state)],
+                    offers: vec![offer],
                 }),
             }
         }

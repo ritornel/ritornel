@@ -776,13 +776,13 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
     let now = Instant::now();
     for source in &services.sources {
         let first = left.now.len();
+        let key = key_of(&**source);
         for album in &albums {
             if !services.is_left(&**source, album, &stored) {
                 continue;
             }
-            match trouble.opens_for(now, key_of(&**source), &album.to) {
+            match trouble.opens_for(now, key, &album.to) {
                 Some(at) if at <= now => {
-                    let key = key_of(&**source);
                     left.is_new |= !trouble.out.contains(key)
                         && !trouble.failed.contains_key(&(key, album.to.clone()));
                     left.now.push((Arc::clone(source), album.clone()));
@@ -794,8 +794,8 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
         // Stable, so the most played come first among those that are alike.
         let has_pictures = gives_editions(&**source);
         if let Some(of_source) = left.now.get_mut(first..) {
-            of_source.sort_by_key(|(source, album)| {
-                let failed = trouble.failed.get(&(key_of(&**source), album.to.clone()));
+            of_source.sort_by_key(|(_, album)| {
+                let failed = trouble.failed.get(&(key, album.to.clone()));
                 let is_covered = has_pictures && !artless.contains(&album.to);
                 (failed.is_some(), is_covered, failed.copied())
             });
