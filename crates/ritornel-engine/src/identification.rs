@@ -191,7 +191,7 @@ pub fn check(
     };
     for (release, evidence) in read.releases {
         if let Some(decision) = read.decisions.remove(&release) {
-            let now = evidence.hashes()?;
+            let now = evidence.hashes_for(&decision.versions.policy)?;
             let is_read = reader.is_none_or(|reader| reader == decision.versions.reader)
                 && !(policy.keeps_matches_of(&decision.versions.policy)
                     && lacks_media(&decision, &evidence));
@@ -737,7 +737,7 @@ pub async fn named(
     let said = documents(key, service.credit_description(), id, release.as_ref());
     let named = release.map(|release| {
         let named = candidate(&release, service.page(&release.edition));
-        let misfit = identify::fit_on_discs(&evidence.album, &named, policy.limits()).err();
+        let misfit = identify::fit(&evidence.album, &named, policy.limits_by_numbers()).err();
         (named, misfit)
     });
     Ok((said, named))

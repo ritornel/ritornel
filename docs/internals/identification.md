@@ -25,7 +25,7 @@ A release can have several files on one track of the library, as when an album i
 
 **It is all or nothing.** When the copies of any one track differ, or have no track number, every file of the release counts alone. Nothing then says which copy the album has, so none is picked, and the release fits only an album with as many tracks as files.
 
-**A copy that agrees and says nothing new changes no decision,** whether it is added or removed. Copies agree by what is compared, though, and `describing_hash` is of the words and lengths as they are. So when the first copy goes and the next one has another capital letter or is 40 ms longer, the hash is another. The check then treats that as any new tag ("When a decision stands" below): a match made by the files' one release ID stays attached, and any other is a suggestion until the next lookup makes it again. A copy that brings a release ID, a name of the album or a disc of its own changes the evidence as well. What a listener is shown, chooses for and refuses is about every file all the same.
+**A copy that agrees and says nothing new changes no decision,** whether it is added or removed. Copies agree by what is compared, though, and `describing_hash` is of the words, lengths and disc numbers as they are. So when the first copy goes and the next one has another capital letter, is 40 ms longer or names a disc where the first did not, the hash is another. The check then treats that as any new tag ("When a decision stands" below): a match made by the files' one release ID stays attached, and any other is a suggestion until the next lookup makes it again. A copy that brings a release ID, a name of the album or a disc of its own changes the evidence as well. What a listener is shown, chooses for and refuses is about every file all the same.
 
 ### Where the search ends
 
@@ -76,7 +76,7 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 1. One request searches MusicBrainz for releases with both names (`AlbumSource::search_releases`). The reply has no tracks, so nothing is decided by it.
 2. `albums_found` groups the releases by album and orders the albums: those whose artist and title are alike enough to pass the fit test, then those with an edition of as many tracks as there are files, then the most alike, and then in the order of the service.
 3. The editions of the first three that are alike enough are asked for, with a request for each (`AlbumSource::album_releases`). So an album costs four requests at most: `max_albums` can be set lower, and no higher than 3.
-4. The rules are those of `toc`: only an `Exact` fit counts, each known disc must be a medium of the release, pressings are grouped by album, and two albums are a tie. Beside them, the files' own disc numbers have to go with the media (`fit_on_discs`), as they do for an edition that a listener lists or names ("The candidate picker" below).
+4. The rules are those of `toc`: only an `Exact` fit counts, each known disc must be a medium of the release, pressings are grouped by album, and two albums are a tie. Beside them, the files' own disc numbers have to go with the media (`Policy::limits_by_numbers`), as they do for an edition that a listener lists or names ("The candidate picker" below).
 
 **What is found so is only ever suggested.** Albums share names, a search gives the likeliest and not all, and one request gives 25 editions of an album at most. So a match by `search` is never complete, and the step has no `outcome` to set. A policy that names one is an error, which stops the start of a server.
 
@@ -171,7 +171,7 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 
 - **Pairs are those of the fit test.** Where the release does not fit, the numbered files and tracks are paired in order or by their numbers, whichever makes more titles and lengths agree. So a missing file moves none of the others. A file that the release has no place for is alone in its row, and so is a track that no file holds.
 - **Hidden files** go beside the hidden tracks of their disc, where the release lists any, and are alone where it does not. In a release that does not fit they are set apart before the others are paired, also when there are as many files as tracks: a hidden file that the release does not list would otherwise move every other by one.
-- **Discs.** `Candidate::media` has how many of the tracks are on each medium. A part of a set keeps a 0 for each medium that is not the files', so the place of a medium says which disc it is. Without it, every track is on disc 1, and files on several discs are paired with them in order. The files have their own disc and track numbers (`File::disc`, `File::number`), which are no evidence and are in no hash.
+- **Discs.** `Candidate::media` has how many of the tracks are on each medium. A part of a set keeps a 0 for each medium that is not the files', so the place of a medium says which disc it is. Without it, every track is on disc 1, and files on several discs are paired with them in order. The files have their own disc and track numbers (`File::disc`, `File::number`), of which the disc is in `describing_hash` and the number in no hash.
 - **A title differs** by the rule that the fit test goes by. The same words, or the same placeholder, never do.
 - **A length differs** when file and track are further apart than the limits in force allow: 3 seconds, or 8 for a match by an ID. This is said of each row by itself. So the last track of a release that an ID names may be marked although the release fits, as the fit test lets that one be of any length. When either length is not known there is no difference to tell, and none is claimed.
 
@@ -192,7 +192,7 @@ An album that was only looked up by its discs or its names and fitted nothing ha
 A listener who looks for another album goes in two steps, each one request to MusicBrainz before all background work:
 
 1. **The album.** `identification.search` searches by the names in the files, or by those that the listener gives, and orders the albums as the `search` step does (`albums_found`).
-2. **The edition.** `identification.editions` lists the editions of an album, each compared with the files by the strict test. `rank` orders them, so one that fits goes first and one whose lengths are not known last. Where every file says which disc it is on, an edition that is divided otherwise has the reason `discs` (`fit_on_discs`). `identification.choose` and the `search` step go by the same test. When there are as many files as tracks with the hidden ones, all of them are counted on each disc, and only the numbered ones otherwise. Editions with the same track list are one, by the best of them: the same titles as names are compared, the same lengths in whole seconds, on the same media. The first 15 are given, and the others counted.
+2. **The edition.** `identification.editions` lists the editions of an album, each compared with the files by the strict test. `rank` orders them, so one that fits goes first and one whose lengths are not known last. Where every file says which disc it is on, an edition that is divided otherwise has the reason `discs` (`Policy::limits_by_numbers`). `identification.choose` and the `search` step go by the same test, and so do the check and the comparison of a match that the step found. When there are as many files as tracks with the hidden ones, all of them are counted on each disc, and only the numbered ones otherwise. Editions with the same track list are one, by the best of them: the same titles as names are compared, the same lengths in whole seconds, on the same media. The first 15 are given, and the others counted.
 
 **An answer is 512 KiB at most** (`MOST_BYTES`), that of `identification.compare` too. It ends before the first comparison that would make it larger, and counts that and the rest. A comparison that is too large by itself, as of an edition of a thousand tracks with long titles, is given with its `misfit` and without any `rows`: a part of them would look like the whole.
 
@@ -211,7 +211,7 @@ A listener who looks for another album goes in two steps, each one request to Mu
 | `basis_json` | The check: the `Candidate`, without the identifiers that the columns have. `identification.list` shows a match by it (`Candidate::summary`), and `identification.compare` its tracks. Only Rust reads into it. |
 | `tied_json` | `identification.list`, for a tie: the few words that tell each that fits from the others (`Summary`). |
 | `identifying_hash` | The check: a hash of what the release was looked up by, which is the identifiers its files carry and its discs with their tables of contents, and of the releases and albums that were refused for its files. |
-| `describing_hash` | The check: a hash of what was compared, which is the names, titles, artists and lengths. It is all zeros in a match that was demoted, so that nothing equals it. |
+| `describing_hash` | The check: a hash of what was compared, which is the names, titles, artists and lengths, and the disc of each file. Policies before version 8 had no discs in it, so what one of them decided is checked by the hash without them (`Evidence::hashes_for`). It is all zeros in a match that was demoted, so that nothing equals it. |
 | `policy_version`, `reader_version` | The check, to look the release up again under another policy or another reader of a service's replies. |
 | `decided_at_ms` | `identification.list`. |
 
@@ -248,7 +248,7 @@ A lookup that failed leaves a release undecided, so it is `looking` until one is
 | The listener chose the release's album | It is withdrawn, and nothing is looked up. |
 | The step that made it is off, or no longer tries the scheme of the identifier it was found by | It is withdrawn. |
 | The release that was found no longer fits the files | It is withdrawn. |
-| It is a tie or nothing, and names, titles, artists or lengths have changed | It is withdrawn. |
+| It is a tie or nothing, and names, titles, artists, lengths or disc numbers have changed | It is withdrawn. |
 | Anything else has changed, and the match is of the one release ID that the files name | It stays attached. |
 | It is a tie, and the evidence or the policy is another in any way | It is withdrawn. Nothing is kept that its releases could be compared by. |
 | Anything else has changed | A match is demoted: it is a suggestion from then on. Nothing stays nothing. |

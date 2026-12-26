@@ -66,9 +66,6 @@ pub struct Discs<'a> {
     min_files: usize,
     outcome: Outcome,
     pub(super) representative: Representative,
-    /// Whether a release has to be divided among its discs as the files' own
-    /// numbers say: nothing else tells of one that is found by its names.
-    pub(super) by_numbers: bool,
     limits: Limits<'a>,
 }
 
@@ -80,6 +77,9 @@ pub struct Limits<'a> {
     pub(super) fit: &'a Thresholds,
     /// Whether an ID names the release.
     pub(super) named: bool,
+    /// Whether a release has to be divided among its media as the files' own disc
+    /// numbers say: one that is divided otherwise may have the same tracks.
+    pub(super) by_numbers: bool,
 }
 
 impl Limits<'_> {
@@ -389,7 +389,6 @@ impl Policy {
                 min_files: step.min_files,
                 outcome: step.outcome,
                 representative: step.representative,
-                by_numbers: false,
                 limits: named,
             })),
             StepSettings::Toc(step) => step.on.then_some(Step::Toc {
@@ -397,7 +396,6 @@ impl Policy {
                     min_files: step.min_files,
                     outcome: step.outcome,
                     representative: step.representative,
-                    by_numbers: false,
                     limits: self.limits(),
                 },
                 only_without_candidate: step.only_without_candidate,
@@ -407,8 +405,7 @@ impl Policy {
                     min_files: step.min_files,
                     outcome: Outcome::Ask,
                     representative: step.representative,
-                    by_numbers: true,
-                    limits: self.limits(),
+                    limits: self.limits_by_numbers(),
                 },
                 max_albums: step.max_albums,
             }),
@@ -421,6 +418,16 @@ impl Policy {
         Limits {
             fit: &self.0.fit,
             named: false,
+            by_numbers: false,
+        }
+    }
+
+    /// The same, of one that no disc of the files names either: it is found by its
+    /// names, or picked by the listener.
+    pub fn limits_by_numbers(&self) -> Limits<'_> {
+        Limits {
+            by_numbers: true,
+            ..self.limits()
         }
     }
 

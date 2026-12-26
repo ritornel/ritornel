@@ -40,8 +40,7 @@ pub struct Album {
     pub names: Vec<String>,
     /// The album artists, in the same order.
     pub artists: Vec<String>,
-    /// The files in playing order, which is all that their disc and track
-    /// numbers decide here.
+    /// The files in playing order.
     pub files: Vec<File>,
 }
 
@@ -58,12 +57,13 @@ pub struct File {
     /// only where it is so, so that other albums keep their evidence hashes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
-    /// The disc and the track number that it is resolved by, where it has
-    /// them. They say only which track it is [beside](compare()), and are no
-    /// evidence, so they are not written with it.
+    /// The disc that it is resolved by, where it has one. Policies before version 8
+    /// did not compare it, so it is not written here: the evidence is hashed with
+    /// it apart.
     #[serde(skip)]
     pub disc: Option<u32>,
-    /// See `disc`.
+    /// The track number, in the same way. It says only which track it is
+    /// [beside](compare()), and is no evidence.
     #[serde(skip)]
     pub number: Option<u32>,
 }
@@ -527,19 +527,12 @@ impl<'a> DiscSearch<'a> {
         match self.editions.entry(id) {
             Entry::Occupied(had) if !had.get().told.agrees(&told) => Err(Unusable),
             Entry::Occupied(had) => Ok(had.into_mut()),
-            Entry::Vacant(new) => {
-                let test = if self.step.by_numbers {
-                    fitted_on_discs
-                } else {
-                    fitted
-                };
-                Ok(new.insert(Edition {
-                    whole: test(self.album, &told, self.step.limits()),
-                    told,
-                    discs: BTreeSet::new(),
-                    alone: BTreeSet::new(),
-                }))
-            }
+            Entry::Vacant(new) => Ok(new.insert(Edition {
+                whole: fitted(self.album, &told, self.step.limits()),
+                told,
+                discs: BTreeSet::new(),
+                alone: BTreeSet::new(),
+            })),
         }
     }
 
@@ -693,27 +686,6 @@ pub fn fit(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<F
     fitted(album, candidate, limits).map(|found| found.fit)
 }
 
-/// How well a release fits, as [`fit`] says, for one that no disc of the files
-/// names. The files' own disc numbers then have to go with its media: one that is
-/// divided among other discs may have the same tracks.
-pub fn fit_on_discs(
-    album: &Album,
-    candidate: &Candidate,
-    limits: Limits<'_>,
-) -> Result<Fit, Misfit> {
-    fitted_on_discs(album, candidate, limits).map(|found| found.fit)
-}
-
-fn fitted_on_discs(
-    album: &Album,
-    candidate: &Candidate,
-    limits: Limits<'_>,
-) -> Result<Fitted, Misfit> {
-    let found = fitted(album, candidate, limits)?;
-    let has_discs = candidate.has_discs_of(album);
-    has_discs.then_some(found).ok_or(Misfit::Discs)
-}
-
 /// A release that fits.
 #[derive(Debug)]
 struct Fitted {
@@ -723,6 +695,16 @@ struct Fitted {
 }
 
 fn fitted(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<Fitted, Misfit> {
+    let found = fitted_by_tracks(album, candidate, limits)?;
+    let has_discs = !limits.by_numbers || candidate.has_discs_of(album);
+    has_discs.then_some(found).ok_or(Misfit::Discs)
+}
+
+fn fitted_by_tracks(
+    album: &Album,
+    candidate: &Candidate,
+    limits: Limits<'_>,
+) -> Result<Fitted, Misfit> {
     let as_fit = |fit| move |pairs| Fitted { fit, pairs };
     let strict = Limits {
         named: false,

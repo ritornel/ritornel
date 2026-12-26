@@ -388,3 +388,65 @@ async fn suggestion_by_name_is_stored_as_incomplete() {
     let off = Policy::effective(&"search.on = false".parse().unwrap()).unwrap();
     assert_eq!(fate_by(&rig, &off, READER), WITHDRAWN);
 }
+
+/// An album without an ID or a log, whose files say that they are on these discs.
+fn put_on_discs(rig: &mut Rig, discs: [&str; 3]) {
+    for ((number, song), disc) in (1..).zip(FIRST).zip(discs) {
+        let track = number.to_string();
+        let tags = [
+            ("TIT2", song.0),
+            ("TPE1", "Moss Arcade"),
+            ("TALB", "Tin Weather"),
+            ("TRCK", &track),
+            ("TPOS", disc),
+        ];
+        let bytes = aiff(song.1, 10 + number, &tags);
+        write(rig, &format!("{FOLDER}/{number}.aiff"), &bytes);
+    }
+    rig.scan();
+}
+
+/// What `identification.compare` says against the match that is held.
+fn held_misfit(rig: &Rig, policy: &Policy) -> Option<String> {
+    let id = rig.library.identifiable().unwrap().unwrap().releases[0].0;
+    let held = rig.library.held_matches(id).unwrap();
+    let found = crate::match_candidates::held(held, policy, |_| None);
+    found.comparisons[0].misfit.clone()
+}
+
+/// The check, the comparison and a new search all go by the discs alike.
+#[tokio::test]
+async fn suggestion_is_withdrawn_once_the_files_are_on_other_discs() {
+    let mut rig = Rig::new();
+    put_on_discs(&mut rig, ["1", "1", "1"]);
+    let policy = Policy::shipped().unwrap();
+    let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let decision = decided_by(&policy, &only(&rig), &fake).await;
+    assert_eq!(decision.outcome, DecisionOutcome::Suggested);
+    store(&rig, decision);
+    assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
+    assert_eq!(held_misfit(&rig, &policy), None);
+
+    put_on_discs(&mut rig, ["1", "1", "2"]);
+    assert_eq!(held_misfit(&rig, &policy).as_deref(), Some("discs"));
+    assert_eq!(fate_by(&rig, &policy, READER), WITHDRAWN);
+    let again = by(&policy, &only(&rig), &fake).await.unwrap();
+    assert_eq!(again, nothing(Some("search"), Misfit::Discs));
+}
+
+#[tokio::test]
+async fn album_that_fitted_nothing_is_due_once_its_discs_are_put_right() {
+    let mut rig = Rig::new();
+    put_on_discs(&mut rig, ["1", "1", "2"]);
+    let policy = Policy::shipped().unwrap();
+    let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
+    let decision = decided_by(&policy, &only(&rig), &fake).await;
+    assert_eq!(decision.reason.as_deref(), Some("discs"));
+    store(&rig, decision);
+    assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
+
+    put_on_discs(&mut rig, ["1", "1", "1"]);
+    assert_eq!(fate_by(&rig, &policy, READER), WITHDRAWN);
+    let again = by(&policy, &only(&rig), &fake).await.unwrap();
+    assert_eq!(suggested(again), suggests("search", "g", "1"));
+}

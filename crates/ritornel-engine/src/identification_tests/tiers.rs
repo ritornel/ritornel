@@ -236,6 +236,12 @@ async fn retag_leaves_a_loose_match_that_the_files_name_without_a_disc() {
     }
 }
 
+/// The decision as the policy of this version stored it.
+fn made_by(version: &str, decision: &mut StoredDecision, evidence: &Evidence) {
+    decision.versions.policy = version.to_owned();
+    decision.evidence = evidence.hashes_for(version).unwrap();
+}
+
 /// One decision of each kind, as the policy of this version made it.
 async fn decided_under(version: &str) -> Vec<(DecisionOutcome, Rig, StoredDecision)> {
     let shipped = Policy::shipped().unwrap();
@@ -253,7 +259,7 @@ async fn decided_under(version: &str) -> Vec<(DecisionOutcome, Rig, StoredDecisi
     ] {
         let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
         assert_eq!(decision.outcome, outcome);
-        decision.versions.policy = version.to_owned();
+        made_by(version, &mut decision, &only(&rig));
         store(&rig, decision.clone());
         all.push((outcome, rig, decision));
     }
@@ -320,7 +326,7 @@ async fn retag_does_not_leave_a_match_whose_note_may_be_the_releases_own() {
         let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
         assert_eq!(decision.outcome, DecisionOutcome::Attached);
         if !policy.is_empty() {
-            decision.versions.policy = policy.to_owned();
+            made_by(policy, &mut decision, &only(&rig));
             let matched = decision.matched.as_mut().unwrap();
             matched.version_notes.extend(matched.disambiguation.take());
         }
@@ -382,7 +388,7 @@ async fn upgraded_policy_looks_up_a_match_of_several_discs() {
         assert_eq!(now.matched.as_ref().unwrap().media, [3, 3]);
         let mut then = now.clone();
         then.matched.as_mut().unwrap().media.clear();
-        version.clone_into(&mut then.versions.policy);
+        made_by(version, &mut then, &only(&rig));
         store(&rig, then.clone());
         assert_eq!(fate_by(&rig, &shipped, READER), DUE, "{version}");
         assert_eq!(settle(&rig, &shipped), Some(then), "{version}");
@@ -402,7 +408,7 @@ async fn upgraded_policy_looks_up_a_part_of_a_set() {
     // The place of its medium says which disc of the set it is.
     assert_eq!(decision.matched.as_ref().unwrap().media, [0, 3]);
     decision.matched.as_mut().unwrap().media.clear();
-    LAST.clone_into(&mut decision.versions.policy);
+    made_by(LAST, &mut decision, &only(&rig));
     store(&rig, decision);
     assert_eq!(fate_by(&rig, &shipped, READER), DUE);
 }

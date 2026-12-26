@@ -20,6 +20,10 @@ use crate::{Error, Id};
 /// The scheme of the release IDs that files are tagged with.
 const RELEASE: &str = "musicbrainz:release";
 
+/// The first version of the policy whose decisions are stored with a hash of the
+/// files' discs. What those before it settled still stands by the hash they had.
+const DISCS_HASHED_SINCE: u32 = 8;
+
 /// What one release of the library is identified by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evidence {
@@ -42,7 +46,7 @@ pub struct EvidenceHashes {
     /// Of the identifiers and the discs, which are looked up, and of what was
     /// refused, which is passed over.
     pub identifying: [u8; 32],
-    /// Of the names, titles, artists and lengths, which are compared.
+    /// Of the names, titles, artists, lengths and discs, which are compared.
     pub describing: [u8; 32],
 }
 
@@ -50,11 +54,26 @@ impl Evidence {
     /// The hashes that a decision is stored with, to tell what has changed
     /// since.
     pub fn hashes(&self) -> Result<EvidenceHashes, Error> {
+        let on: Vec<Option<u32>> = self.album.files.iter().map(|file| file.disc).collect();
+        self.hashed_with(&(&self.album, on))
+    }
+
+    /// The hashes to compare those of a decision with that a policy of this
+    /// recorded version made, which begins with its number and a hyphen.
+    pub fn hashes_for(&self, policy: &str) -> Result<EvidenceHashes, Error> {
+        let number = policy.split('-').next().and_then(|of| of.parse().ok());
+        if number.is_some_and(|number: u32| number < DISCS_HASHED_SINCE) {
+            return self.hashed_with(&self.album);
+        }
+        self.hashes()
+    }
+
+    fn hashed_with(&self, describing: &impl Serialize) -> Result<EvidenceHashes, Error> {
         let hash = |json: Vec<u8>| *blake3::hash(&json).as_bytes();
         let identifying = (&self.identifiers, &self.discs, &self.refused);
         Ok(EvidenceHashes {
             identifying: hash(serde_json::to_vec(&identifying)?),
-            describing: hash(serde_json::to_vec(&self.album)?),
+            describing: hash(serde_json::to_vec(describing)?),
         })
     }
 }

@@ -366,9 +366,10 @@ fn hidden_track_left_out_moves_no_disc() {
     assert!(!set.has_discs_of(&on(&[1, 2, 2, 2])));
     assert!(set.has_discs_of(&on(&[1, 1, 1, 2, 2])));
     let limits = policy("");
-    let limits = limits.limits();
-    let split = fit_on_discs(&on(&[1, 2, 2, 2]), &set, limits);
-    assert_eq!(split, Err(Misfit::Discs));
-    let whole = fit_on_discs(&on(&[1, 1, 2, 2]), &set, limits);
-    assert_eq!(whole, Ok(Fit::Exact));
+    let split = on(&[1, 2, 2, 2]);
+    assert_eq!(fit(&split, &set, limits.limits()), Ok(Fit::Exact));
+    let limits = limits.limits_by_numbers();
+    assert_eq!(fit(&split, &set, limits), Err(Misfit::Discs));
+    assert_eq!(compare(&split, &set, limits).misfit, Some(Misfit::Discs));
+    assert_eq!(fit(&on(&[1, 1, 2, 2]), &set, limits), Ok(Fit::Exact));
 }

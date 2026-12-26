@@ -14,7 +14,7 @@ use ritornel_contract::{
 };
 use ritornel_domain::identify::{
     Album, Candidate, Compared, Fit, Identifier, Misfit, Place, Policy, Row, SearchTerms, Step,
-    Summary, TrackList, albums_found, compare, fit, fit_on_discs, rank, shortened,
+    Summary, TrackList, albums_found, compare, fit, rank, shortened,
 };
 use ritornel_source::{AlbumSource, Error, Priority};
 use serde::Serialize;
@@ -141,7 +141,9 @@ pub fn held(
     // listener names is.
     let step = |is: &dyn Fn(Step<'_>) -> bool| policy.steps().find(|step| is(*step));
     let found_by = step(&|step| of.step.as_deref() == Some(step.name()));
-    let limits = found_by.as_ref().map_or(policy.limits(), Step::limits);
+    let limits = found_by
+        .as_ref()
+        .map_or(policy.limits_by_numbers(), Step::limits);
     let by_id = step(&|step| matches!(step, Step::FileIdentifier(_)));
     let by_id = by_id.as_ref().map_or(policy.limits(), Step::limits);
     let beside = |release: Candidate, limits| {
@@ -263,7 +265,7 @@ pub async fn editions(
     let releases = releases.map(|of| disc_candidate(of, source.page(&of.edition)));
     let mut tested: Vec<(Candidate, Result<Fit, Misfit>)> = releases
         .map(|release| {
-            let found = fit_on_discs(files, &release, policy.limits());
+            let found = fit(files, &release, policy.limits_by_numbers());
             (release, found)
         })
         .collect();
@@ -271,7 +273,7 @@ pub async fn editions(
     let mut places: BTreeMap<TrackList, usize> = BTreeMap::new();
     let mut all: Vec<Beside> = Vec::new();
     let mut unlike = 0;
-    for (release, found) in tested {
+    for (release, _) in tested {
         let place = *places.entry(release.track_list()).or_insert_with(|| {
             unlike += 1;
             unlike - 1
@@ -279,8 +281,7 @@ pub async fn editions(
         if let Some(twin) = all.get_mut(place) {
             twin.pressings += 1;
         } else if place == all.len() && all.len() < MOST_EDITIONS {
-            let mut compared = compare(files, &release, policy.limits());
-            compared.misfit = found.err();
+            let compared = compare(files, &release, policy.limits_by_numbers());
             all.push(Beside::one(release.summary(), Some((release, compared))));
         }
     }

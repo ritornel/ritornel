@@ -28,8 +28,7 @@ const READER_VERSION: u32 = 1;
 
 /// The parts of the reply that are read. A field that always comes with
 /// [`DISC_INCLUDES`](crate::DISC_INCLUDES) is required, so that a reply
-/// without it is a failure and never a release that says less. Only the notes of a
-/// release and of its album may be left out, which is as if they were empty.
+/// without it is a failure and never a release that says less.
 #[derive(Deserialize)]
 struct Disc {
     id: String,
@@ -46,44 +45,41 @@ struct Close {
     releases: Vec<Release>,
 }
 
-/// A release as every list of releases has it. `M` is how that has a disc of it.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) struct Release<M = DiscMedium> {
-    id: String,
-    title: String,
+pub(crate) struct Release {
+    pub id: String,
+    pub title: String,
     /// What tells it from others of its title, or empty.
-    #[serde(default)]
-    disambiguation: String,
-    artist_credit: Vec<ArtistCredit>,
+    pub disambiguation: String,
+    pub artist_credit: Vec<ArtistCredit>,
     /// Neither comes for a release that MusicBrainz has no date or place of.
-    country: Option<String>,
-    date: Option<String>,
-    release_group: ReleaseGroup,
-    media: Vec<M>,
+    pub country: Option<String>,
+    pub date: Option<String>,
+    pub release_group: ReleaseGroup,
+    pub media: Vec<DiscMedium>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct ReleaseGroup {
-    id: String,
-    title: String,
+pub(crate) struct ReleaseGroup {
+    pub id: String,
+    pub title: String,
     /// Such as `Live` or `Remix`, beside `Album` or `Single`.
-    #[serde(default)]
-    secondary_types: Vec<String>,
-    artist_credit: Vec<ArtistCredit>,
+    pub secondary_types: Vec<String>,
+    pub artist_credit: Vec<ArtistCredit>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct DiscMedium {
     /// The discs it is known to be: pressings of one medium may differ.
-    discs: Vec<DiscId>,
+    pub discs: Vec<DiscId>,
     #[serde(flatten)]
-    medium: Medium,
+    pub medium: Medium,
 }
 
 #[derive(Deserialize)]
-struct DiscId {
+pub(crate) struct DiscId {
     id: String,
 }
 
@@ -101,7 +97,7 @@ pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error
     let read = disc
         .releases
         .into_iter()
-        .map(|release| release.read(|of| (&of.medium, of.is(disc_id))));
+        .map(|release| release.read(Some(disc_id)));
     read.collect()
 }
 
@@ -110,10 +106,7 @@ pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error
 /// With none close there is a page of none, and no 404.
 pub fn read_close(reply: &Reply) -> Result<(usize, usize, Vec<DiscRelease>), Error> {
     let close: Close = parsed(reply)?;
-    let read = close
-        .releases
-        .into_iter()
-        .map(|release| release.read(|of| (&of.medium, false)));
+    let read = close.releases.into_iter().map(|release| release.read(None));
     let releases = read.collect::<Result<_, _>>()?;
     Ok((close.release_count, close.release_offset, releases))
 }
@@ -137,12 +130,10 @@ pub(crate) fn unexpected(what: impl fmt::Display) -> Error {
     ))
 }
 
-impl<M> Release<M> {
-    /// The release. `medium` gives the tracks of a disc of it, and whether it is
-    /// the disc that was asked about.
-    pub(crate) fn read(self, medium: impl Fn(&M) -> (&Medium, bool)) -> Result<DiscRelease, Error> {
-        let media: Vec<(&Medium, bool)> = self.media.iter().map(medium).collect();
-        if !media.iter().all(|(of, _)| of.is_whole()) {
+impl Release {
+    /// The release, named by this disc ID or else by something other than one.
+    pub(crate) fn read(self, disc_id: Option<&str>) -> Result<DiscRelease, Error> {
+        if !self.media.iter().all(|of| of.medium.is_whole()) {
             return Err(unexpected("a disc without all its tracks"));
         }
         // One that is not MusicBrainz's fails the whole reply, as the others
@@ -161,24 +152,21 @@ impl<M> Release<M> {
             artists: contributors(&self.artist_credit),
             album_artists: contributors(&group.artist_credit),
             pressing: Pressing::new(
-                media.iter().filter_map(|(of, _)| of.format.clone()),
+                self.media.iter().filter_map(|of| of.medium.format.clone()),
                 self.country,
                 self.date.as_deref().and_then(Pressing::year_of),
             ),
-            media: media
-                .iter()
-                .map(|(of, is_disc)| ritornel_source::Medium {
-                    is_disc: *is_disc,
-                    tracks: of.read(),
-                })
-                .collect(),
+            media: self.media.iter().map(|of| of.read(disc_id)).collect(),
         })
     }
 }
 
 impl DiscMedium {
-    fn is(&self, disc_id: &str) -> bool {
-        self.discs.iter().any(|disc| disc.id == disc_id)
+    fn read(&self, disc_id: Option<&str>) -> ritornel_source::Medium {
+        ritornel_source::Medium {
+            is_disc: disc_id.is_some_and(|id| self.discs.iter().any(|disc| disc.id == id)),
+            tracks: self.medium.read(),
+        }
     }
 }
 
@@ -479,7 +467,7 @@ mod tests {
         let mut short = boxed();
         short["releases"][0]["media"][1]["track-count"] = json!(3);
         assert!(why(&short).ends_with("a disc without all its tracks"));
-        for field in ["release-group", "artist-credit", "media"] {
+        for field in ["disambiguation", "release-group", "artist-credit", "media"] {
             let mut without = boxed();
             let release = without["releases"][0].as_object_mut().unwrap();
             release.remove(field).unwrap();
@@ -493,6 +481,32 @@ mod tests {
         }
         // And it never repeats the reply.
         assert!(!why(&json!({"id": DISC, "releases": "Low Sun"})).contains("Low Sun"));
+    }
+
+    /// They may say that a release is another version, so without them it could be
+    /// attached unseen.
+    #[test]
+    fn notes_may_be_empty_and_not_missing() {
+        let mut empty = boxed();
+        empty["release-count"] = json!(1);
+        empty["release-offset"] = json!(0);
+        empty["releases"][0]["disambiguation"] = json!("");
+        empty["releases"][0]["release-group"]["secondary-types"] = json!([]);
+        let by_both = |reply: &Value| {
+            let body = reply.to_string();
+            let by_contents = read_close(&Reply { status: 200, body });
+            [read_as(200, &reply.to_string()), by_contents.map(|of| of.2)]
+        };
+        assert!(by_both(&empty).iter().all(Result::is_ok));
+        for (of, field) in [
+            ("/releases/0", "disambiguation"),
+            ("/releases/0/release-group", "secondary-types"),
+        ] {
+            let mut without = empty.clone();
+            let of = without.pointer_mut(of).unwrap().as_object_mut().unwrap();
+            of.remove(field).unwrap();
+            assert!(by_both(&without).iter().all(Result::is_err), "{field}");
+        }
     }
 
     async fn asked(fake: &FakeMusicBrainz) -> Result<Vec<DiscRelease>, Error> {

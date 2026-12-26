@@ -9,8 +9,8 @@ use ritornel_source::{
 use serde::Deserialize;
 use url::form_urlencoded::byte_serialize;
 
-use crate::disc::{Release, parsed, unexpected};
-use crate::release::{Artist, Medium, RELEASE, RELEASE_GROUP, identity, page};
+use crate::disc::{DiscMedium, Release, ReleaseGroup, parsed, unexpected};
+use crate::release::{Artist, ArtistCredit, Medium, RELEASE, RELEASE_GROUP, identity, page};
 use crate::{MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found};
 
 /// What a list of releases asks to be included, for all that an edition is
@@ -71,7 +71,59 @@ struct FoundMedium {
 #[serde(rename_all = "kebab-case")]
 struct Album {
     release_count: usize,
-    releases: Vec<Release<Medium>>,
+    releases: Vec<Edition>,
+}
+
+/// A release of the group. Unlike in a disc's reply, by which an album may be
+/// attached, its notes and those of its album may be left out, which is as if they
+/// were empty. Its media come without the discs that they are.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Edition {
+    id: String,
+    title: String,
+    #[serde(default)]
+    disambiguation: String,
+    artist_credit: Vec<ArtistCredit>,
+    country: Option<String>,
+    date: Option<String>,
+    release_group: EditionGroup,
+    media: Vec<Medium>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct EditionGroup {
+    id: String,
+    title: String,
+    #[serde(default)]
+    secondary_types: Vec<String>,
+    artist_credit: Vec<ArtistCredit>,
+}
+
+impl From<Edition> for Release {
+    fn from(edition: Edition) -> Self {
+        let group = edition.release_group;
+        let media = edition.media.into_iter().map(|medium| DiscMedium {
+            discs: Vec::new(),
+            medium,
+        });
+        Self {
+            id: edition.id,
+            title: edition.title,
+            disambiguation: edition.disambiguation,
+            artist_credit: edition.artist_credit,
+            country: edition.country,
+            date: edition.date,
+            release_group: ReleaseGroup {
+                id: group.id,
+                title: group.title,
+                secondary_types: group.secondary_types,
+                artist_credit: group.artist_credit,
+            },
+            media: media.collect(),
+        }
+    }
 }
 
 /// Reads the reply to a search. A release without a release group is left out,
@@ -90,7 +142,7 @@ pub fn read_album(reply: &Reply) -> Result<Option<AlbumReleases>, Error> {
     }
     let album: Album = parsed(reply)?;
     let releases = album.releases.into_iter();
-    let releases = releases.map(|release| release.read(|medium| (medium, false)));
+    let releases = releases.map(|edition| Release::from(edition).read(None));
     let releases = releases.collect::<Result<Vec<DiscRelease>, _>>()?;
     Ok(Some(AlbumReleases {
         count: album.release_count.max(releases.len()),
