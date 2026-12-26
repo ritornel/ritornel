@@ -30,6 +30,7 @@ mod lastfm;
 mod library;
 mod link;
 mod logs;
+mod lookups;
 mod playback;
 mod players;
 mod scan;

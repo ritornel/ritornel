@@ -14,6 +14,7 @@ use ritornel_engine::{
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::dispatch::{Core, lock, stopped};
@@ -39,11 +40,34 @@ const WRITE_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// scan or a projection that has ended.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_millis(200);
 
+/// Which job there is one of at a time.
+const DEDUPE_KEY: &str = "library";
+
+/// What a task that asks services does, besides a job. That is in the table of
+/// jobs from when it is queued.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doing {
+    /// It waits for something to change.
+    #[default]
+    Nothing,
+    /// It tries again what failed, with no job.
+    Asking,
+    /// It asks again by itself then.
+    WaitingUntil(Instant),
+}
+
+impl From<Option<Instant>> for Doing {
+    fn from(asks_at: Option<Instant>) -> Self {
+        asks_at.map_or(Self::Nothing, Self::WaitingUntil)
+    }
+}
+
 /// Wakes a task that asks services, and hands it the jobs that the worker
 /// claims for it.
 #[derive(Debug, Default)]
 pub(crate) struct Handover {
     pub(crate) wake: Notify,
+    doing: Mutex<Doing>,
     /// The job the worker claimed, until the task takes it.
     claimed: Mutex<Option<(Job, Arc<AtomicBool>)>>,
 }
@@ -59,6 +83,24 @@ impl Handover {
     pub(crate) fn take(&self) -> Option<(Job, Arc<AtomicBool>)> {
         lock(&self.claimed).take()
     }
+
+    pub(crate) fn doing(&self) -> Doing {
+        *lock(&self.doing)
+    }
+
+    /// Notes what the task does from now on, and tells clients of a change.
+    pub(crate) fn does(&self, core: &Core, doing: impl Into<Doing>) {
+        let doing = doing.into();
+        let before = std::mem::replace(&mut *lock(&self.doing), doing);
+        if before != doing {
+            core.lookups_changed();
+        }
+    }
+}
+
+/// Whether a job of this kind is queued or running.
+pub(crate) fn has_job(server: &ServerStore, kind: &str) -> Result<bool, Error> {
+    Ok(server.active_job(kind, DEDUPE_KEY)?.is_some())
 }
 
 /// Queues a job of this kind, unless one is queued or running.
@@ -70,7 +112,7 @@ pub(crate) fn start_job(core: &Core, kind: &'static str) -> Result<(), Error> {
         };
         let new = NewJob {
             kind,
-            dedupe_key: "library".to_owned(),
+            dedupe_key: DEDUPE_KEY.to_owned(),
             target: core.server_id(),
             target_kind: "server",
             params_json: "{}".to_owned(),
@@ -80,9 +122,11 @@ pub(crate) fn start_job(core: &Core, kind: &'static str) -> Result<(), Error> {
         if created {
             core.publish_stored_job(stores, &job);
         }
-        Ok::<_, Error>(())
+        Ok::<_, Error>(created)
     });
-    started.transpose()?;
+    if started.transpose()? == Some(true) {
+        core.lookups_changed();
+    }
     core.jobs().wake();
     Ok(())
 }
@@ -176,6 +220,7 @@ pub(crate) async fn finish(
         server.finish_job(row, job_state, why.clone()).map(Some)
     })
     .await;
+    core.lookups_changed();
 }
 
 /// Writes part of a job's end, again and again until it is written or the

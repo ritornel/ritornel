@@ -203,7 +203,7 @@ Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM
 
 ### Settings
 
-`server.settings` (`ritornelctl settings`) returns typed server settings (`name`, `awake`, `cacheBudgetBytes`, `listen`, `logLevel`, `backupDir`) with their `SetBy` provenance (`default`, `file`, `environment`, `flag`, `call`). Only `awake` is mutable via `server.setSettings` (committed with its receipt via `ServerStore::change_once`). Satellites answer `server.settings`/`server.setSettings` locally and both are blocked from link sessions. `library.settings` / `library.setSettings` follow the same shape for hub-owned library settings (currently `lookups`; forwarded by satellites).
+`server.settings` (`ritornelctl settings`) returns typed server settings (`name`, `awake`, `cacheBudgetBytes`, `listen`, `logLevel`, `backupDir`) with their `SetBy` provenance (`default`, `file`, `environment`, `flag`, `call`). Only `awake` is mutable via `server.setSettings` (committed with its receipt via `ServerStore::change_once`). Satellites answer `server.settings`/`server.setSettings` locally and both are blocked from link sessions. `library.settings` / `library.setSettings` follow the same shape for hub-owned library settings (currently `lookups`; forwarded by satellites). What the hub looks up by itself (`[lookups]` and `[musicbrainz]` in `config.toml`) is not among either: `lookups.status` gives it with the same provenance ([`docs/internals/contract.md`](contract.md), "Lookups status").
 
 ### Runtime and log diagnostics
 

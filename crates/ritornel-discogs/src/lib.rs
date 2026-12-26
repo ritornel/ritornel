@@ -44,7 +44,7 @@ use crate::reply::{Pagination, read_editions, unexpected};
 pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};
 
 /// Where Discogs's web service is.
-const BASE_URL: &str = "https://api.discogs.com/";
+pub const BASE_URL: &str = "https://api.discogs.com/";
 
 /// How its roles are worded on an album's page, for the domain's `Words`.
 pub const ROLE_WORDS: &str = include_str!("words.toml");
@@ -60,16 +60,19 @@ pub const NAME: &str = "Discogs";
 const MASTER: &str = "discogs:master";
 const ARTIST: &str = "discogs:artist";
 
-/// Discogs, and just under the 60 requests that it takes in any minute from
-/// one credential. At one a second, a request that arrives a little sooner
-/// after the last than it was sent would be the 61st. Its count starts again
-/// after a minute without a request, so that is the longest it is left alone
-/// for unasked
+/// The least time between the starts of two requests, for just under the 60 that
+/// Discogs takes in any minute from one credential. At one a second, a request
+/// that arrives a little sooner after the last than it was sent would be the
+/// 61st.
+pub const PACE: Duration = Duration::from_millis(1_100);
+
+/// Discogs. Its count of requests starts again after a minute without one, so
+/// that is the longest it is left alone for unasked
 /// (<https://www.discogs.com/developers#page:home,header:home-rate-limiting>).
 const DESCRIPTION: Description = Description {
     key: KEY,
     name: NAME,
-    pace: Duration::from_millis(1_100),
+    pace: PACE,
     concurrency: 1,
     backoff: &[
         Duration::from_secs(15),

@@ -17,12 +17,12 @@ use ritornel_source::ExternalId;
 use super::pages::not_found;
 use super::playback::refused;
 use super::{Core, Stores};
-use crate::crediting::progress_of;
+use crate::crediting::Glance;
 
 /// What is known of a service without asking it.
-struct Known {
-    key: &'static str,
-    name: &'static str,
+pub(super) struct Known {
+    pub(super) key: &'static str,
+    pub(super) name: &'static str,
     /// The address of its page about a release of its own.
     page: fn(&ExternalId) -> Option<String>,
     /// Whether an ID is of a release of its own.
@@ -32,7 +32,7 @@ struct Known {
 /// The services, in the order they are asked: the one of recordings, and then
 /// those of editions. A build without them asks nobody, and names nobody.
 #[cfg(feature = "musicbrainz")]
-const SERVICES: &[Known] = &[
+pub(super) const SERVICES: &[Known] = &[
     Known {
         key: ritornel_musicbrainz::KEY,
         name: ritornel_musicbrainz::NAME,
@@ -48,7 +48,7 @@ const SERVICES: &[Known] = &[
     },
 ];
 #[cfg(not(feature = "musicbrainz"))]
-const SERVICES: &[Known] = &[];
+pub(super) const SERVICES: &[Known] = &[];
 
 /// The files that say how the services word their roles.
 #[cfg(feature = "musicbrainz")]
@@ -129,7 +129,8 @@ impl Core {
     fn providers(&self, album: &Matched, counted: &Counted) -> Vec<CreditProvider> {
         let editions = SERVICES.get(1..).unwrap_or_default().iter();
         let editions: Vec<&str> = editions.map(|known| known.key).collect();
-        let progress = progress_of(self, &editions, album, &counted.stored, &counted.links());
+        let progress =
+            Glance::new(self, &counted.stored).progress_of(&editions, album, &counted.links());
         self.crediting().are_damaged(counted.damaged.clone());
         self.crediting().are_refuted(counted.stored.refuted.clone());
         if progress.is_due() {

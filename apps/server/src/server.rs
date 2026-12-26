@@ -22,7 +22,7 @@ use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
 #[cfg(feature = "transcode")]
 use crate::dispatch::Transcodes;
-use crate::dispatch::{Core, CoreServices, LocalMediaKey, OpenedStores};
+use crate::dispatch::{Core, CoreServices, LocalMediaKey, LookupRun, OpenedStores};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
@@ -384,6 +384,11 @@ impl Server {
         });
         #[cfg(not(feature = "musicbrainz"))]
         let credits = None;
+        let lookups = crate::Lookups {
+            enabled,
+            ..run.lookups
+        };
+        let lookups = LookupRun::new(lookups, &run.musicbrainz, &run.discogs, &run.origins);
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -406,6 +411,7 @@ impl Server {
                 catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
                 online: online.filter(|_| enabled && run.lookups.musicbrainz),
                 credits,
+                lookups,
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
@@ -461,6 +467,7 @@ impl Server {
         background.spawn(crate::search_warm::run(Arc::clone(&core)));
         background.spawn(crate::identifying::run(Arc::clone(&core), policy));
         background.spawn(crate::crediting::run(Arc::clone(&core)));
+        background.spawn(crate::lookup_hints::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(

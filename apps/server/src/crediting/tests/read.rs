@@ -472,7 +472,8 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
             .with_library(|_, library| {
                 let left = left(&rig.core, library).unwrap().0;
                 let (read, there) = super::super::read(&rig.core, library).unwrap();
-                let told = progress_of(&rig.core, &["discogs"], &read.albums[0], &there, &[]);
+                let glance = Glance::new(&rig.core, &there);
+                let told = glance.progress_of(&["discogs"], &read.albums[0], &[]);
                 (!left.now.is_empty(), told.states())
             })
             .unwrap();

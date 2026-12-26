@@ -25,6 +25,7 @@ const ALBUM: &str = "Tin Weather";
 const ASK: &str = "file_identifier.outcome = \"ask\"\ndisc_id.outcome = \"ask\"";
 
 mod by_hand;
+mod status;
 
 /// How long a test waits for what it checks.
 const WAIT: Duration = Duration::from_secs(60);

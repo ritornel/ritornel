@@ -16,6 +16,7 @@ open_enum! {
     /// What came of asking a service who made an album.
     ///
     /// The set is open: a client shows a word a newer server adds as it came.
+    #[derive(PartialOrd, Ord)]
     pub enum CreditState {
         /// What it said counts in the credits. It may be asked again, and that
         /// stays until something else takes its place.

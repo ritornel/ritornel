@@ -53,6 +53,7 @@ mod link;
 mod listener;
 mod lock;
 mod logs;
+mod lookup_hints;
 mod lookup_job;
 mod masters;
 mod media;

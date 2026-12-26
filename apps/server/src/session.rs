@@ -147,6 +147,7 @@ fn key(event: &Event) -> String {
         Event::Jobs(event) => event.job.job_id.to_string(),
         // The library, the player and the queue are one resource each.
         Event::Players
+        | Event::Lookups
         | Event::Library(_)
         | Event::Playback(_)
         | Event::Progress(_)

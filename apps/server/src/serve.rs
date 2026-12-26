@@ -310,16 +310,17 @@ fn lastfm_credentials(env: Env<'_>) -> Option<ritornel_lastfm::ApiCredentials> {
 pub(crate) fn discogs(env: Env<'_>, data_dir: &std::path::Path) -> crate::DiscogsRun {
     use ritornel_discogs::{NoToken, Token};
     let env = |name: &str| env(name).and_then(|value| value.into_string().ok());
-    let token = match Token::find(env, data_dir) {
-        Ok(token) => Some(token),
-        Err(NoToken::Missing) => None,
+    let (token, token_is_unusable) = match Token::find(env, data_dir) {
+        Ok(token) => (Some(token), false),
+        Err(NoToken::Missing) => (None, false),
         Err(why @ NoToken::Unusable(_)) => {
             tracing::warn!(%why, "credits are fetched without Discogs");
-            None
+            (None, true)
         }
     };
     crate::DiscogsRun {
         token,
+        token_is_unusable,
         #[cfg(any(test, feature = "test-hooks"))]
         base_url: env("RITORNEL_TEST_DISCOGS_URL"),
     }

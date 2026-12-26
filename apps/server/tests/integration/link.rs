@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage,
-    LinkObservation, LinkPing, LinkStatusCall, PlaybackGet, PlaybackPause, PlaybackPlay,
-    QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd,
-    TracksList,
+    LinkObservation, LinkPing, LinkStatusCall, LookupsStatusCall, PlaybackGet, PlaybackPause,
+    PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
+    SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, ImageId, InviteLink,
@@ -109,10 +109,14 @@ async fn scan(scratch: &Scratch, hub: &mut Client) {
 }
 
 async fn scan_folder(hub: &mut Client, folder: &Path) {
+    scan_named(hub, "music", folder).await;
+}
+
+async fn scan_named(hub: &mut Client, name: &str, folder: &Path) {
     let source = hub
         .call::<SourcesAdd>(&SourcesAddParams {
             command_id: key().into(),
-            name: "music".to_owned(),
+            name: name.to_owned(),
             path: folder.to_str().unwrap().to_owned(),
         })
         .await
@@ -984,6 +988,44 @@ async fn the_hubs_library_events_reach_a_satellites_client() {
                 break;
             }
         }
+    })
+    .await;
+}
+
+/// A satellite's link never holds `folders:manage`, whoever its client is.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookups_are_read_through_a_satellite_without_the_addresses() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (_hub, mut hub_client, _desk, mut desk_client) = linked(&scratch).await;
+        let no_params = NoParams {};
+        let at_hub = hub_client
+            .call::<LookupsStatusCall>(&no_params)
+            .await
+            .unwrap();
+        let mut at_desk = desk_client
+            .call::<LookupsStatusCall>(&no_params)
+            .await
+            .unwrap();
+        assert!(at_hub.identification.releases > 0);
+        for (here, there) in at_desk.services.iter_mut().zip(&at_hub.services) {
+            assert_eq!(here.url.value, None);
+            assert_eq!(here.url.set_by, there.url.set_by);
+            assert!(there.url.value.is_some());
+            here.url.clone_from(&there.url);
+        }
+        assert_eq!(at_desk, at_hub);
+
+        desk_client.subscribe(&[Topic::Lookups]).await.unwrap();
+        let more = scratch.0.0.join("more");
+        std::fs::create_dir(&more).unwrap();
+        std::fs::copy(
+            album(&scratch.0).join("Tin Weather/01.flac"),
+            more.join("01.flac"),
+        )
+        .unwrap();
+        scan_named(&mut hub_client, "more", &more).await;
+        while desk_client.next_event().await.unwrap().unwrap() != Event::Lookups {}
     })
     .await;
 }

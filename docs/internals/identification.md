@@ -225,6 +225,8 @@ Only when lookups are on and there is new work does it start a job, of the kind 
 
 Any other job that asks a service in the background follows the same rule: a row for new work, and none for trying again.
 
+**How far it is** is told by `lookups.status`, also between jobs and while the task tries again without one ([`docs/internals/contract.md`](contract.md), "Lookups status"). Each check keeps the pending releases with the hashes of their evidence for it, so that the call reads no tags.
+
 **What an interrupted job loses.** A job that is cancelled (`jobs.cancel`), and one that the server stops, store what was decided before that. A crash loses the decisions since the last store, which are made again. Nothing is stored about the job's progress but its counters, and the next run of the server takes the job up again. When the end of a job cannot be written, the task tries again each minute (`WRITE_AGAIN_AFTER`) until it is, or the server stops: a job that is still running would keep every other from starting.
 
 ## Online lookups

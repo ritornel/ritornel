@@ -46,8 +46,21 @@ mod media;
 
 /// The topics whose events come from the hub. The rest are this server's
 /// own: its player, its queue, and its status.
-pub(crate) const HUB_TOPICS: [Topic; 4] =
-    [Topic::Library, Topic::Jobs, Topic::Players, Topic::Devices];
+pub(crate) const HUB_TOPICS: [Topic; 5] = [
+    Topic::Library,
+    Topic::Jobs,
+    Topic::Players,
+    Topic::Devices,
+    Topic::Lookups,
+];
+
+/// Whether the hub at the other end of this connection knows a topic. One that
+/// does not would refuse every topic of the call.
+fn knows(client: &Client, topic: &Topic) -> bool {
+    let hub = client.descriptor();
+    let version = hub.map_or(MIN_CONTRACT_VERSION, |hub| hub.server.contract_version);
+    topic.since() <= version
+}
 
 /// Whether the hub answers, as the satellite last found.
 #[derive(Debug, Clone, Default)]
@@ -912,8 +925,12 @@ impl Uplink {
         if matches!(subscribe, Subscribe::OnConnect) {
             return Ok(client);
         }
-        for (player, topics) in followed(session) {
+        for (player, mut topics) in followed(session) {
             if matches!(subscribe, Subscribe::Player(selected) if selected != player) {
+                continue;
+            }
+            topics.retain(|topic| knows(&client, topic));
+            if topics.is_empty() {
                 continue;
             }
             let params = topics_params(player, topics);
@@ -1024,7 +1041,7 @@ impl Uplink {
         topics: &[Topic],
     ) {
         let _updating = session.upstream.lock().await;
-        let topics: Vec<_> = topics
+        let mut topics: Vec<_> = topics
             .iter()
             .filter(|t| player.is_some() || HUB_TOPICS.contains(t))
             .collect();
@@ -1037,6 +1054,10 @@ impl Uplink {
         let Some(client) = lock(&self.sessions).get(&session.id()).cloned() else {
             return;
         };
+        topics.retain(|topic| knows(&client, topic));
+        if topics.is_empty() {
+            return;
+        }
         let params = topics_params(player, topics.into_iter().cloned());
         if let (Err(error), _) = self.ask_async(&client, "events.unsubscribe", params).await {
             warn!(%error, "the hub's events could not be unsubscribed from");
@@ -1169,7 +1190,8 @@ fn topics_params(player: Option<Id>, topics: impl IntoIterator<Item = Topic>) ->
     })
 }
 
-/// Of `topics`, those the hub is asked for: its library, job, player and device events.
+/// The topics of a session that its hub sends, whether or not the hub it has now
+/// knows them all.
 fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
     let mut groups = session.subscriptions();
     if let Some(local) = groups.get_mut(&None) {
@@ -1802,7 +1824,7 @@ mod relay_tests {
 
     use ritornel_client::Client;
     use ritornel_contract::{EVENT_METHOD, Frame, Id, Notification};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio::sync::mpsc;
 
     use super::{Cut, relay};
@@ -1962,6 +1984,131 @@ mod relay_tests {
             assert_eq!(params["topics"], json!(["library"]));
             assert!(params.get("playerId").is_none(), "{method} sent {params}");
         }
+    }
+
+    /// A hub that speaks contract 21, by what it answers and by what it refuses.
+    /// Hands on what it is asked, and sends a library event once it is
+    /// subscribed to.
+    async fn hub_of_contract_21() -> (Client, std::sync::mpsc::Receiver<(String, Value)>) {
+        use ritornel_contract::{ErrorCode, Response, RpcError};
+
+        let hello = json!({
+            "name": "desk", "kind": "satellite", "version": "1",
+            "contractVersion": ritornel_contract::CONTRACT_VERSION,
+            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
+        });
+        let (core, scratch) = crate::testing::core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let request = ritornel_contract::Request {
+            id: ritornel_contract::RequestId::Number(1),
+            method: "server.hello".to_owned(),
+            params: Some(hello.clone()),
+        };
+        let Some(Frame::Response(greeting)) = core.dispatch(&session, Frame::Request(request))
+        else {
+            panic!("a request gets a response");
+        };
+        let mut descriptor = greeting.outcome.unwrap();
+        descriptor["contractVersion"] = json!(21);
+
+        let (to_hub, mut from_client) = mpsc::channel::<String>(8);
+        let (to_client, from_hub) = mpsc::channel::<String>(8);
+        let (asked, heard) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            let _scratch = scratch;
+            while let Some(raw) = from_client.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
+                    continue;
+                };
+                let params = request.params.unwrap_or_default();
+                let topics = params["topics"].as_array().cloned().unwrap_or_default();
+                let outcome = if request.method == "server.hello" {
+                    Ok(descriptor.clone())
+                } else if topics.contains(&json!("lookups")) {
+                    Err(RpcError::new(ErrorCode::Invalid, "unknown topic"))
+                } else {
+                    Ok(json!({ "topics": topics }))
+                };
+                let follows = request.method == "events.subscribe" && outcome.is_ok();
+                let _ = asked.send((request.method, params));
+                let reply = Frame::Response(Response {
+                    id: Some(request.id),
+                    outcome,
+                });
+                to_client.send(reply.encode()).await.unwrap();
+                if follows && topics.contains(&json!("library")) {
+                    let event = Frame::Notification(Notification {
+                        method: EVENT_METHOD.to_owned(),
+                        params: Some(json!({"topic": "library", "libraryRevision": 4,
+                            "catalogRevision": 4, "changed": ["stats"]})),
+                    });
+                    to_client.send(event.encode()).await.unwrap();
+                }
+            }
+        });
+        let client = Client::over_memory(to_hub, from_hub);
+        client
+            .hello(&serde_json::from_value(hello).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(heard.recv().unwrap().0, "server.hello");
+        (client, heard)
+    }
+
+    /// A hub refuses a call for a topic that it does not know, and every other
+    /// topic with it.
+    #[tokio::test]
+    async fn hub_is_not_asked_for_a_topic_it_does_not_know() {
+        use ritornel_contract::Topic;
+
+        let (mut client, heard) = hub_of_contract_21().await;
+        let events = client.take_events();
+        let client = Arc::new(client);
+        let uplink = super::wait_tests::uplink();
+        let session = Arc::new(crate::session::Session::new(1, SessionGrant::OWNER));
+        let topics = [
+            Topic::Library,
+            Topic::Jobs,
+            Topic::Players,
+            Topic::Devices,
+            Topic::Lookups,
+        ];
+        session.subscribe(&topics);
+        super::lock(&uplink.sessions).insert(session.id(), Arc::clone(&client));
+        tokio::spawn(relay(
+            events,
+            uplink.link.hub,
+            Arc::downgrade(&session),
+            Arc::downgrade(&client),
+            Arc::clone(&uplink.sessions),
+            Arc::clone(&uplink.cut),
+        ));
+
+        uplink.subscribe_async(&session, None).await;
+        let known = json!(["library", "jobs", "players", "devices"]);
+        let sorted = |topics: &serde_json::Value| {
+            let mut topics: Vec<String> = serde_json::from_value(topics.clone()).unwrap();
+            topics.sort();
+            topics
+        };
+        let (method, params) = heard.recv().unwrap();
+        assert_eq!(method, "events.subscribe");
+        assert_eq!(sorted(&params["topics"]), sorted(&known));
+        let event = tokio::time::timeout(Duration::from_secs(60), session.next());
+        let event = event.await.expect("the hub's event arrives").unwrap();
+        assert!(event.encode().contains("\"library\""), "{event:?}");
+
+        // Alone, it is not worth a call.
+        uplink
+            .unsubscribe_async(&session, None, &[Topic::Lookups])
+            .await;
+        uplink.unsubscribe_async(&session, None, &topics).await;
+        let (method, params) = heard.recv().unwrap();
+        assert_eq!(method, "events.unsubscribe");
+        assert_eq!(sorted(&params["topics"]), sorted(&known));
+        // The session is subscribed on the next connection, which may be to a
+        // newer hub.
+        assert!(session.subscriptions()[&None].contains(&Topic::Lookups));
     }
 
     #[tokio::test]

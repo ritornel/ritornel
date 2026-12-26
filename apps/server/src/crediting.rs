@@ -10,13 +10,14 @@
 //! `albums.credits` reads what is stored (`dispatch/album_credits.rs`), and has
 //! the album that somebody looks at fetched first.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use ritornel_contract::{CreditState, ReleaseId};
+use ritornel_contract::{CreditState, CreditStateCount, CreditsProgress, ReleaseId};
 use ritornel_engine::album_credits::identifier;
 use ritornel_engine::credit_sources::{
     Asked, Choice, Credited, Document, Linked, MOST_EDITIONS, Matched, Said, Stored, Subject,
@@ -33,7 +34,8 @@ use tracing::{debug, warn};
 
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{
-    End, Handover, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of, carried, finish, start_job,
+    Doing, End, Handover, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of, carried, finish,
+    start_job,
 };
 use progress::{AlbumProgress, Reach, Side, Word};
 
@@ -63,6 +65,9 @@ pub struct DiscogsRun {
     /// The listener's own token. Without one Discogs is not asked.
     #[cfg(feature = "discogs")]
     pub token: Option<ritornel_discogs::Token>,
+    /// Whether they gave one that cannot be used.
+    #[cfg(feature = "discogs")]
+    pub token_is_unusable: bool,
     /// For tests: a loopback address to send everything to, with no pause
     /// between requests.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -90,6 +95,19 @@ impl DiscogsRun {
                 warn!(%error, "Discogs cannot be asked");
                 None
             }
+        }
+    }
+}
+
+#[cfg(feature = "discogs")]
+impl DiscogsRun {
+    /// What there is to ask it with as the server starts.
+    pub(crate) fn token_state(&self) -> ritornel_contract::LookupToken {
+        use ritornel_contract::LookupToken;
+        match (&self.token, self.token_is_unusable) {
+            (Some(_), _) => LookupToken::Set,
+            (None, true) => LookupToken::Unusable,
+            (None, false) => LookupToken::None,
         }
     }
 }
@@ -191,6 +209,12 @@ impl CreditServices {
             off,
             policy,
         }
+    }
+
+    /// Whether every source that there is to ask is switched off.
+    pub(crate) fn is_off(&self) -> bool {
+        let mut sources = self.sources.iter();
+        sources.all(|source| self.off.contains(key_of(&**source)))
     }
 
     /// Interrupts what is asked of the sources that nothing else asks.
@@ -423,84 +447,174 @@ fn word_of<'a>(said: impl IntoIterator<Item = &'a Asked>) -> Word {
     word
 }
 
-/// How far each source is with an album, by the documents about it: the one that
-/// is asked about its release, and these sources of editions. `links` is what
-/// its release names. One of those that could not be read may be why no edition
-/// was found.
-pub(crate) fn progress_of(
-    core: &Core,
-    editions: &[&str],
-    album: &Matched,
-    there: &Stored,
-    links: &[Identifier],
-) -> AlbumProgress {
-    let services = core.services.credits.as_ref();
-    let of_release = services.and_then(|services| services.of_release(&album.to));
-    let word_of_release = match of_release {
-        Some(source) => there.asked.get(&subject(source, &album.to)).copied(),
-        // Whatever was asked while there was one to ask.
-        None => {
-            let mut asked = there.asked.iter().filter(|(of, _)| of.id == album.to);
-            asked.next().map(|(_, asked)| *asked)
+/// What is the same for every album that is looked at in one go.
+pub(crate) struct Glance<'a> {
+    services: Option<&'a CreditServices>,
+    there: &'a Stored,
+    now: Instant,
+    trouble: MutexGuard<'a, Trouble>,
+    /// What is stored about each release, whoever said it, for one that no
+    /// service is asked about any more.
+    by_id: OnceCell<BTreeMap<&'a Identifier, &'a Asked>>,
+}
+
+impl<'a> Glance<'a> {
+    pub(crate) fn new(core: &'a Core, there: &'a Stored) -> Self {
+        Self {
+            services: core.services.credits.as_ref(),
+            there,
+            now: Instant::now(),
+            trouble: lock(&core.crediting().trouble),
+            by_id: OnceCell::new(),
         }
-    };
-    let word_of_editions = |source: &str| {
-        let choice = there.usable(album, source)?;
-        let said = |id: &Identifier| {
-            let source = source.to_owned();
-            there.asked.get(&Subject {
-                source,
-                id: id.clone(),
-            })
-        };
-        Some(match word_of(choice.documents.iter().filter_map(said)) {
-            Word::Absent if links.iter().filter_map(said).any(|of| of.is_unreadable) => {
-                Word::Unreadable
+    }
+
+    /// Whatever was asked about a release while there was a service to ask.
+    fn asked_once(&self, release: &Identifier) -> Option<&'a Asked> {
+        let by_id = self.by_id.get_or_init(|| {
+            let mut by_id = BTreeMap::new();
+            for (of, asked) in &self.there.asked {
+                by_id.entry(&of.id).or_insert(asked);
             }
-            word => word,
-        })
-    };
-    let now = Instant::now();
-    let trouble = lock(&core.crediting().trouble);
-    // `without` is what it is when there is no such source to ask.
-    let reach =
-        |key: &str, source: Option<&dyn CreditSource>, without: Reach| match (services, source) {
+            by_id
+        });
+        by_id.get(release).copied()
+    }
+
+    /// Whether a source may be asked about an album. `without` is what it is when
+    /// there is no such source to ask.
+    fn reach(
+        &self,
+        key: &str,
+        source: Option<&dyn CreditSource>,
+        album: &Matched,
+        without: Reach,
+    ) -> Reach {
+        match (self.services, source) {
             (None, _) => Reach::Off,
             (Some(services), _) if services.off.contains(key) => Reach::Off,
             (_, None) => without,
-            (_, Some(source)) => match trouble.opens_for(now, key_of(source), &album.to) {
-                None => Reach::Refused,
-                Some(at) if at > now => Reach::Later,
-                Some(_) => Reach::Now,
-            },
-        };
-    let is_release_left = services.zip(of_release);
-    let is_release_left =
-        is_release_left.is_some_and(|(services, source)| services.is_left(source, album, there));
-    let editions = editions.iter().map(|key| {
-        let source = services.and_then(|services| services.by_key(key));
-        // Nothing is left to ask about an album that no release is known of.
-        let asked = services.zip(source).filter(|_| of_release.is_some());
-        let is_left = asked.is_some_and(|(services, source)| {
-            let basis = services.basis(source, album, there);
-            let is_chosen = services.is_chosen(source, album, there, basis.as_ref());
-            !services.off.contains(*key) && !is_chosen
-        });
-        Side {
-            word: word_of_editions(key).unwrap_or(Word::None),
-            is_left,
-            reach: reach(key, source, Reach::NoToken),
+            (_, Some(source)) => {
+                let opens = self.trouble.opens_for(self.now, key_of(source), &album.to);
+                match opens {
+                    None => Reach::Refused,
+                    Some(at) if at > self.now => Reach::Later,
+                    Some(_) => Reach::Now,
+                }
+            }
         }
-    });
-    let key_of_release = of_release.map(key_of).unwrap_or_default();
-    AlbumProgress {
-        editions: editions.collect(),
-        releases: Side {
-            word: word_of_release.map_or(Word::None, |of| word_of([&of])),
-            is_left: is_release_left,
-            reach: reach(key_of_release, of_release, Reach::Now),
-        },
     }
+
+    /// How far each source is with an album, by the documents about it: the one
+    /// that is asked about its release, and these sources of editions. `links` is
+    /// what its release names. One of those that could not be read may be why no
+    /// edition was found.
+    pub(crate) fn progress_of(
+        &self,
+        editions: &[&str],
+        album: &Matched,
+        links: &[Identifier],
+    ) -> AlbumProgress {
+        let (services, there) = (self.services, self.there);
+        let of_release = services.and_then(|services| services.of_release(&album.to));
+        let word_of_release = match of_release {
+            Some(source) => there.asked.get(&subject(source, &album.to)),
+            None => self.asked_once(&album.to),
+        };
+        let word_of_editions = |source: &str| {
+            let choice = there.usable(album, source)?;
+            let said = |id: &Identifier| {
+                let source = source.to_owned();
+                there.asked.get(&Subject {
+                    source,
+                    id: id.clone(),
+                })
+            };
+            Some(match word_of(choice.documents.iter().filter_map(said)) {
+                Word::Absent if links.iter().filter_map(said).any(|of| of.is_unreadable) => {
+                    Word::Unreadable
+                }
+                word => word,
+            })
+        };
+        let is_release_left = services.zip(of_release);
+        let is_release_left = is_release_left
+            .is_some_and(|(services, source)| services.is_left(source, album, there));
+        let editions = editions.iter().map(|key| {
+            let source = services.and_then(|services| services.by_key(key));
+            // Nothing is left to ask about an album that no release is known of.
+            let asked = services.zip(source).filter(|_| of_release.is_some());
+            let is_left = asked.is_some_and(|(services, source)| {
+                let basis = services.basis(source, album, there);
+                let is_chosen = services.is_chosen(source, album, there, basis.as_ref());
+                !services.off.contains(*key) && !is_chosen
+            });
+            Side {
+                word: word_of_editions(key).unwrap_or(Word::None),
+                is_left,
+                reach: self.reach(key, source, album, Reach::NoToken),
+            }
+        });
+        let key_of_release = of_release.map(key_of).unwrap_or_default();
+        AlbumProgress {
+            editions: editions.collect(),
+            releases: Side {
+                word: word_of_release.map_or(Word::None, |of| word_of([of])),
+                is_left: is_release_left,
+                reach: self.reach(key_of_release, of_release, album, Reach::Now),
+            },
+        }
+    }
+}
+
+/// How far the services are with all albums together.
+pub(crate) struct Tally {
+    pub(crate) albums: u32,
+    /// Each service that was asked for, in that order.
+    pub(crate) services: Vec<CreditsProgress>,
+    /// Those that refused the listener's credential.
+    pub(crate) denied: BTreeSet<Key>,
+    /// Until when each is left alone that is.
+    pub(crate) rests: BTreeMap<Key, Instant>,
+}
+
+/// Counts the albums by how far these services are with each: the one that is
+/// asked about releases, and then those of editions. It changes nothing that the
+/// task goes by, and opens no document.
+pub(crate) fn tally(core: &Core, library: &LibraryStore, keys: &[Key]) -> Result<Tally, Error> {
+    let (read, there) = read(core, library)?;
+    let glance = Glance::new(core, &there);
+    let editions = keys.get(1..).unwrap_or_default();
+    let mut states: Vec<BTreeMap<CreditState, u32>> = vec![BTreeMap::new(); keys.len()];
+    let mut outstanding = vec![0; keys.len()];
+    let mut albums = 0;
+    for album in &read.albums {
+        let progress = glance.progress_of(editions, album, &[]);
+        albums += 1;
+        for (states, state) in states.iter_mut().zip(progress.states()) {
+            *states.entry(state).or_default() += 1;
+        }
+        for (outstanding, is_left) in outstanding.iter_mut().zip(progress.outstanding()) {
+            *outstanding += u32::from(is_left);
+        }
+    }
+    let services = keys.iter().zip(states).zip(outstanding);
+    let services = services.map(|((key, states), outstanding)| CreditsProgress {
+        key: (*key).to_owned(),
+        states: states
+            .into_iter()
+            .map(|(state, count)| CreditStateCount { state, count })
+            .collect(),
+        outstanding,
+    });
+    let mut rests = glance.trouble.rests.clone();
+    rests.retain(|_, until| *until > glance.now);
+    Ok(Tally {
+        albums,
+        services: services.collect(),
+        denied: glance.trouble.denied.clone(),
+        rests,
+    })
 }
 
 /// Tells clients when any album's answer is another than they know, or this
@@ -515,11 +629,14 @@ fn tell(
     let (read, there) = read(core, library)?;
     let services = core.services.credits.iter();
     let editions: Vec<Key> = services.flat_map(CreditServices::of_editions).collect();
-    let answers = read.albums.into_iter().map(|album| {
-        let states = progress_of(core, &editions, &album, &there, &[]).states();
-        (album.to, (album.rev, states))
-    });
-    let answers: BTreeMap<Identifier, Answer> = answers.collect();
+    let answers: BTreeMap<Identifier, Answer> = {
+        let glance = Glance::new(core, &there);
+        let answers = read.albums.into_iter().map(|album| {
+            let states = glance.progress_of(&editions, &album, &[]).states();
+            (album.to, (album.rev, states))
+        });
+        answers.collect()
+    };
     let mut known = lock(&core.crediting().known);
     let is_new = match (&known.answers, only) {
         // Nothing was fetched before the first look, so clients know that.
@@ -559,6 +676,19 @@ struct Left {
     is_new: bool,
     /// When there is more to ask, if nothing changes.
     again: Option<Instant>,
+}
+
+impl Left {
+    /// When something is asked next by itself, with no job before `hold` is over.
+    /// `hold` alone is no reason to ask.
+    fn asks_at(&self, hold: Option<Instant>) -> Option<Instant> {
+        if self.now.is_empty() {
+            self.again
+                .map(|again| hold.map_or(again, |hold| again.max(hold)))
+        } else {
+            hold.or(self.again)
+        }
+    }
 }
 
 /// Works out what is left to fetch.
@@ -620,20 +750,24 @@ pub(crate) async fn run(core: Arc<Core>) {
             continue;
         }
         hold = hold.filter(|at| *at > Instant::now());
-        let again = match core.run_in_flight(move |core| look(core, hold)).await {
+        let handover = &core.crediting().handover;
+        let (again, asks_at) = match core.run_in_flight(move |core| look(core, hold)).await {
             Some(Ok(Next::TryAgain)) => {
+                handover.does(&core, Doing::Asking);
                 hold = try_again(&core).await;
+                handover.does(&core, hold);
                 continue;
             }
-            Some(Ok(Next::Look(again))) => again,
+            Some(Ok(Next::Look { again, asks_at })) => (again, asks_at),
             failed => {
                 if let Some(Err(error)) = failed {
                     warn!(%error, "credits cannot be fetched now");
                 }
                 hold = hold.or(Some(Instant::now() + RETRY_AFTER));
-                hold
+                (hold, hold)
             }
         };
+        handover.does(&core, asks_at);
         tokio::select! {
             biased;
             () = stopped(&mut stop) => return,
@@ -647,7 +781,12 @@ pub(crate) async fn run(core: Arc<Core>) {
 /// What the task does next.
 enum Next {
     /// Look again at this time, or once it is woken.
-    Look(Option<Instant>),
+    Look {
+        again: Option<Instant>,
+        /// When that is to ask something, and not only to tell clients what has
+        /// changed.
+        asks_at: Option<Instant>,
+    },
     /// Try again what failed, without a job.
     TryAgain,
 }
@@ -655,15 +794,19 @@ enum Next {
 /// Tells clients what has changed, and looks at what there is to fetch now.
 /// Starts a job if any of it is new. Nothing is fetched before `hold` is over.
 fn look(core: &Core, hold: Option<Instant>) -> Result<Next, Error> {
+    let nothing = Next::Look {
+        again: None,
+        asks_at: None,
+    };
     if core.services.credits.is_none() {
-        return Ok(Next::Look(None));
+        return Ok(nothing);
     }
     let found = core.with_library(|_, library| {
         let tell_at = tell(core, library, None)?;
         Ok::<_, Error>((tell_at, left(core, library)?.0))
     });
     let Some((tell_at, left)) = found.transpose()? else {
-        return Ok(Next::Look(None));
+        return Ok(nothing);
     };
     if hold.is_none() && left.is_new {
         start_job(core, JOB)?;
@@ -671,7 +814,10 @@ fn look(core: &Core, hold: Option<Instant>) -> Result<Next, Error> {
         return Ok(Next::TryAgain);
     }
     let times = left.again.into_iter().chain(hold).chain(tell_at);
-    Ok(Next::Look(times.min()))
+    Ok(Next::Look {
+        again: times.min(),
+        asks_at: left.asks_at(hold),
+    })
 }
 
 /// Tries again what failed. An outage that lasts would otherwise leave a job for
@@ -692,6 +838,8 @@ async fn try_again(core: &Arc<Core>) -> Option<Instant> {
 /// Runs a claimed job to its end. Returns until when no other is to start.
 async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>) -> Option<Instant> {
     let cancel = cancel_of(core, job.id, shutdown).await?;
+    // What comes after the job is known once the library is looked at again.
+    core.crediting().handover.does(core, Doing::Nothing);
     let mut failed = Vec::new();
     let end = match (cancel, core.services.credits.clone()) {
         (Err(failed), _) => End::Failed(failed.to_string()),
@@ -859,6 +1007,10 @@ impl Pass {
                 true
             }
         };
+        // What is stored of it is no change of the library.
+        if is_over {
+            self.running.core.lookup_hints().counted();
+        }
         if let Some(why) = to_list.pop() {
             let release = ReleaseId::from(album.release).to_string();
             let title = album.title.as_deref().unwrap_or_default();
@@ -1138,8 +1290,18 @@ impl Pass {
                 return Err(Cut::Later);
             }
         };
-        let outage = self.trouble().count(source, &said);
-        self.outage = outage.or_else(|| self.outage.take());
+        let (outage, rests_until) = {
+            let mut trouble = self.trouble();
+            let outage = trouble.count(source, &said);
+            (outage, trouble.rests.get(key_of(source)).copied())
+        };
+        if outage.is_some() {
+            self.running.core.lookups_changed();
+            if let Some(until) = rests_until {
+                self.running.core.lookup_hints().rests_until(until);
+            }
+            self.outage = outage;
+        }
         match said {
             // That is said once, and is no failure of the album's.
             Err(error) if is_refusal(source, &error) => Err(Cut::Later),

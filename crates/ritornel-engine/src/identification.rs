@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
 pub use ritornel_catalog::identification_store::{
-    DecisionOutcome, Identifiable, Mark, StoredDecision, Versions, matched,
+    DecisionOutcome, Identifiable, IdentificationCounts, Mark, PendingEvidence, StoredDecision,
+    Versions, matched,
 };
 pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{

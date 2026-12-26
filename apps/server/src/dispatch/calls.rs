@@ -707,6 +707,9 @@ impl Core {
             .map_err(stored)?
             .ok_or_else(Self::no_job)?;
         self.publish_stored_job(stores, &asked);
+        if [crate::identifying::JOB, crate::crediting::JOB].contains(&&*found.kind) {
+            self.lookups_changed();
+        }
         #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
             if asked.state == JobState::Canceled {

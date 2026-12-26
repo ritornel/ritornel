@@ -344,6 +344,14 @@ pub struct Origins {
     pub name: Option<Origin>,
     /// The cache budget.
     pub cache_budget: Option<Origin>,
+    /// Whether the hub looks anything up by itself.
+    pub lookups_enabled: Option<Origin>,
+    /// The switch of MusicBrainz.
+    pub lookups_musicbrainz: Option<Origin>,
+    /// The switch of Discogs.
+    pub lookups_discogs: Option<Origin>,
+    /// The address of the MusicBrainz server.
+    pub musicbrainz_url: Option<Origin>,
 }
 
 /// The settings given on the command line.
@@ -763,6 +771,15 @@ fn resolve(
         NO_MEDIA_SESSION_VAR,
     )?;
     let no_lookups = switch(flags.no_lookups, env(NO_LOOKUPS_VAR), NO_LOOKUPS_VAR)?;
+    let in_file = |is_there: bool| is_there.then_some(Origin::File);
+    origins.lookups_enabled = match (flags.no_lookups, no_lookups) {
+        (true, _) => Some(Origin::Flag),
+        (false, true) => Some(Origin::Environment),
+        (false, false) => in_file(file.lookups.enabled.is_some()),
+    };
+    origins.lookups_musicbrainz = in_file(file.lookups.musicbrainz.is_some());
+    origins.lookups_discogs = in_file(file.lookups.discogs.is_some());
+    origins.musicbrainz_url = in_file(file.musicbrainz.url.is_some());
     let lookups = Lookups {
         enabled: file.lookups.enabled.unwrap_or(true) && !no_lookups,
         musicbrainz: file.lookups.musicbrainz.unwrap_or(true),
@@ -1847,6 +1864,50 @@ mod tests {
                 ..Origins::default()
             }
         );
+    }
+
+    #[test]
+    fn lookups_keep_where_each_was_given() {
+        let origins = |no_lookups, vars: &[(&str, &str)], file| {
+            let flags = Flags {
+                no_lookups,
+                ..Flags::default()
+            };
+            let settings = resolve(Path::new(ROOT), &flags, &env(vars), Some(file));
+            let settings = settings.unwrap();
+            (settings.lookups.enabled, settings.origins)
+        };
+        let set = "[lookups]\nenabled = true\nmusicbrainz = true\ndiscogs = false\n";
+        let off = [(NO_LOOKUPS_VAR, "1")];
+        for (no_lookups, vars, file, enabled, origin) in [
+            (false, &[][..], "", true, None),
+            (false, &[][..], set, true, Some(Origin::File)),
+            (false, &off[..], set, false, Some(Origin::Environment)),
+            (true, &off[..], set, false, Some(Origin::Flag)),
+            // It turns nothing off, and so gives nothing.
+            (false, &[(NO_LOOKUPS_VAR, "0")][..], "", true, None),
+        ] {
+            let (is_enabled, origins) = origins(no_lookups, vars, file);
+            assert_eq!((is_enabled, origins.lookups_enabled), (enabled, origin));
+            let in_file = (!file.is_empty()).then_some(Origin::File);
+            assert_eq!(origins.lookups_musicbrainz, in_file);
+            assert_eq!(origins.lookups_discogs, in_file);
+        }
+    }
+
+    #[cfg(feature = "musicbrainz")]
+    #[test]
+    fn musicbrainz_address_keeps_that_the_file_gave_it() {
+        for (file, origin) in [
+            ("[musicbrainz]\npace_ms = 2000\n", None),
+            (
+                "[musicbrainz]\nurl = \"https://mirror.example/ws/2\"\n",
+                Some(Origin::File),
+            ),
+        ] {
+            let settings = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(file));
+            assert_eq!(settings.unwrap().origins.musicbrainz_url, origin);
+        }
     }
 
     fn resolved_volume_curve(

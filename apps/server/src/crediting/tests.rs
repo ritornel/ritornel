@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::config::Lookups;
-use crate::dispatch::CoreServices;
+use crate::config::{Lookups, MusicBrainzServer, Origins};
 use crate::dispatch::corrections::services_over;
 use crate::dispatch::corrections::tests::scanned_with;
+use crate::dispatch::{CoreServices, LookupRun};
 use crate::identifying::tests::{
     fitting_release, policy, release_id, reopened, until, write_tagged,
 };
@@ -27,6 +27,7 @@ use crate::testing::Scratch;
 
 mod read;
 mod state;
+mod status;
 mod wiring;
 
 /// Discogs's master of the album number `n`, and its editions.
@@ -105,6 +106,10 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
     let (catalogue, online) = services_over(asked, policy(""));
     let token = Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
     let discogs = Discogs::new(&token, Some(&discogs.base_url())).unwrap();
+    let discogs_run = DiscogsRun {
+        token: (with != With::NoToken).then_some(token),
+        ..DiscogsRun::default()
+    };
     let discogs = Arc::new(discogs) as Arc<dyn CreditSource>;
     let lookups = Lookups {
         enabled: with != With::NoLookups,
@@ -116,6 +121,12 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         catalogue: Some(catalogue),
         online: (lookups.enabled && lookups.musicbrainz).then_some(online),
         credits: lookups.enabled.then_some(credits),
+        lookups: LookupRun::new(
+            lookups,
+            &MusicBrainzServer::default(),
+            &discogs_run,
+            &Origins::default(),
+        ),
         policy: Some(policy("")),
         ..CoreServices::default()
     }
@@ -165,6 +176,7 @@ impl Rig {
         let tasks = vec![
             tokio::spawn(identifying),
             tokio::spawn(run(Arc::clone(&self.core))),
+            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
         ];
         self.running = Some((worker.unwrap(), tasks));
     }

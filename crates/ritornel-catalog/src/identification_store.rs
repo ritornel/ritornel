@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ritornel_contract::{
-    DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationList,
-    IdentificationListParams, MAX_IDENTIFICATIONS, MatchedRelease, ReleaseId,
+    DEFAULT_IDENTIFICATIONS, DecisionCount, ExternalId, Identification, IdentificationList,
+    IdentificationListParams, IdentificationOutcome, MAX_IDENTIFICATIONS, MatchedRelease,
+    ReleaseId,
 };
 use ritornel_domain::identify::{Candidate, Identifier, Summary};
 use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
@@ -18,7 +19,7 @@ use serde::Serialize;
 
 use crate::identification::{Evidence, EvidenceHashes, Releases, public_id};
 use crate::match_decisions::{as_seen, by_hand};
-use crate::match_row::{RowReader, found, outcome};
+use crate::match_row::{RowReader, found, is_refused, outcome};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
 use crate::stored_match::StoredMatch;
 use crate::{Catalog, Error, Id, WriteRequest};
@@ -123,6 +124,24 @@ pub struct Identifiable {
     /// joined to another or undone, or a listener chose their album.
     pub gone: Vec<Id>,
 }
+
+/// The releases of the library by what is decided about them, as one read of it
+/// found them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct IdentificationCounts {
+    /// All of them: those undecided, and each count of `decisions`.
+    pub releases: u32,
+    /// Those that nothing is decided about.
+    pub undecided: u32,
+    /// The others, by what `identification.list` shows on their rows.
+    pub decisions: Vec<DecisionCount>,
+    /// Those that are still to be identified, where that was asked.
+    pub outstanding: Option<u32>,
+}
+
+/// The releases that a check found to identify, with what each was identified by
+/// then.
+pub type PendingEvidence = BTreeMap<Id, EvidenceHashes>;
 
 /// How far the library has come, or `None` while the catalog has yet to show
 /// the last change to it.
@@ -312,7 +331,8 @@ impl Catalog {
                 let found = found(connection, row, &on)?;
                 let is_decided = found.is_some() || !on.is_empty();
                 let wanted = params.outcome.as_ref();
-                let is_wanted = wanted.is_none_or(|of| *of == outcome(found.as_ref(), &on));
+                let shown = outcome(found.as_ref().map(|(found, _)| found), &on);
+                let is_wanted = wanted.is_none_or(|of| *of == shown);
                 // Told before its files are read, for a list of what is rare.
                 if !is_wanted || (!is_decided && only.is_none()) {
                     continue;
@@ -335,6 +355,63 @@ impl Catalog {
                 next_release_id,
                 identifications,
             })
+        })
+    }
+
+    /// Counts the releases by what is decided about them. Of those `pending` at
+    /// the last check, the ones count as outstanding that are releases still,
+    /// have no album chosen by hand, and have no decision since that was made of
+    /// the same evidence with these versions. No file's tags are read for it.
+    pub fn identification_counts(
+        &self,
+        pending: Option<(&PendingEvidence, &Versions)>,
+    ) -> Result<IdentificationCounts, Error> {
+        self.read_snapshot(|connection| {
+            let releases: Vec<(i64, Id)> = rows(
+                connection,
+                "SELECT id, public_uuid FROM release r
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
+                |row| Ok((row.get("id")?, Id::from_bytes(row.get("public_uuid")?))),
+            )?;
+            let mut by_hand = by_hand(connection)?;
+            let mut decisions = decisions(connection)?;
+            let mut counts = IdentificationCounts::default();
+            let mut decided = BTreeMap::<_, u32>::new();
+            let mut outstanding = 0;
+            for (row, release) in releases {
+                let on = by_hand.remove(&row).unwrap_or_default();
+                let found = decisions.remove(&release);
+                let found = found.filter(|found| !is_refused(found, &on));
+                let is_left = pending.is_some_and(|(pending, versions)| {
+                    let stands = |now| {
+                        let mut found = found.iter();
+                        found.any(|of| of.evidence == now && of.versions == *versions)
+                    };
+                    pending.get(&release).is_some_and(|now| !stands(*now))
+                });
+                outstanding += u32::from(is_left && on.chosen.is_none());
+                counts.releases += 1;
+                match outcome(found.as_ref(), &on) {
+                    IdentificationOutcome::Pending => counts.undecided += 1,
+                    outcome => {
+                        let found = found.filter(|_| on.chosen.is_none());
+                        let why = found.map(|found| (found.step, found.reason));
+                        *decided
+                            .entry((outcome, why.unwrap_or_default()))
+                            .or_default() += 1;
+                    }
+                }
+            }
+            let decided = decided.into_iter();
+            let decided = decided.map(|((outcome, (step, reason)), count)| DecisionCount {
+                outcome,
+                step,
+                reason,
+                count,
+            });
+            counts.decisions = decided.collect();
+            counts.outstanding = pending.map(|_| outstanding);
+            Ok(counts)
         })
     }
 
