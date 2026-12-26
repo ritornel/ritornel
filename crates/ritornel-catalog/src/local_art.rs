@@ -1,4 +1,4 @@
-//! Folder covers, in order of preference. The walk supplies regular files
+//! Folder covers, in order of preference. The walk supplies candidate files
 //! and their metadata. Only names selected here need to be opened.
 
 use std::collections::BTreeMap;
@@ -18,26 +18,73 @@ enum Match {
 }
 
 fn standard(stem: &str) -> bool {
-    ["cover", "folder", "front"].contains(&stem)
+    ["cover", "folder", "front"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn standard_sibling(name: &str) -> bool {
+    !name.contains('/')
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| standard(stem))
+}
+
+/// Only the original three sibling names allow a link to the final file.
+/// The scan and subsequent requests for the bytes use the same rule.
+pub(crate) fn read(root: &Path, rel: &str, name: &str, cap: u64) -> std::io::Result<Vec<u8>> {
+    if !standard_sibling(name) {
+        return crate::artist_pictures::read_inside(root, rel, cap);
+    }
+    let bytes = crate::walk::read_under(root, rel, cap)?;
+    if bytes.len() as u64 > cap {
+        return Err(ritornel_audio::platform::refused("larger than it may be"));
+    }
+    Ok(bytes)
+}
+
+fn disc_folder(name: &str) -> bool {
+    let marker = name.split_once(" - ").map_or(name, |(disc, _)| disc);
+    if disc_marker(marker).is_some() {
+        return true;
+    }
+    let Some((prefix, number)) = marker.split_once(' ') else {
+        return false;
+    };
+    matches!(prefix.to_ascii_lowercase().as_str(), "cd" | "disc" | "disk")
+        && matches!(
+            number.to_ascii_lowercase().as_str(),
+            "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten"
+        )
 }
 
 fn classify(stem: &str, album: &str) -> Option<Match> {
     if standard(stem) {
         return Some(Match::Standard);
     }
+    let mut words = String::new();
+    let mut lower = false;
+    for c in stem.chars() {
+        if lower && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        words.push(c.to_ascii_lowercase());
+        lower = c.is_ascii_lowercase();
+    }
     let mut front = false;
     let mut after_album = false;
-    for word in stem
+    for word in words
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
     {
-        match word.trim_end_matches(|c: char| c.is_ascii_digit()) {
-            "thumb" | "thumbnail" | "back" | "rear" | "disc" | "disk" | "cd" | "tray"
-            | "inside" | "inlay" | "booklet" | "spine" | "obi" | "insert" | "matrix" | "label"
-            | "sticker" | "inner" => return None,
-            _ => {}
-        }
+        let word = word.trim_matches(|c: char| c.is_ascii_digit());
         match word {
+            "thumb" | "thumbs" | "thumbnail" | "thumbnails" | "back" | "backside" | "rear"
+            | "disc" | "discs" | "disk" | "disks" | "cd" | "tray" | "trays" | "inside"
+            | "inlay" | "inlays" | "booklet" | "booklets" | "spine" | "spines" | "obi"
+            | "insert" | "inserts" | "matrix" | "label" | "sticker" | "stickers" | "inner" => {
+                return None;
+            }
             "front" | "cover" | "albumart" => front = true,
             "art" if after_album => front = true,
             _ => {}
@@ -71,15 +118,16 @@ pub(crate) struct Candidate {
     pub name: String,
     pub file: Seen,
     order: (bool, Match, bool),
+    link: bool,
 }
 
 pub(crate) type Images = BTreeMap<String, Vec<Candidate>>;
 
 /// Index direct images and one level of Artwork, then let disc folders
 /// inherit from that index only. Nested discs never inherit twice.
-pub(crate) fn index(root: &Path, files: &[Seen], images: Vec<Seen>) -> Images {
+pub(crate) fn index(root: &Path, files: &[Seen], images: Vec<(Seen, bool)>) -> Images {
     let mut local = Images::new();
-    for file in images {
+    for (file, link) in images {
         let folder = folder_of(&file.path);
         let name = file_name(&file.path);
         let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -94,7 +142,7 @@ pub(crate) fn index(root: &Path, files: &[Seen], images: Vec<Seen>) -> Images {
             } else {
                 file_name(album)
             };
-            if let Some(kind) = classify(&stem.to_ascii_lowercase(), title) {
+            if let Some(kind) = classify(stem, title) {
                 local.entry(album.to_owned()).or_default().push(Candidate {
                     name: if artwork {
                         format!("{}/{name}", file_name(folder))
@@ -103,11 +151,12 @@ pub(crate) fn index(root: &Path, files: &[Seen], images: Vec<Seen>) -> Images {
                     },
                     file: file.clone(),
                     order: (artwork, kind, later),
+                    link,
                 });
             }
         };
         add(folder, false);
-        if file_name(folder).eq_ignore_ascii_case("artwork") {
+        if !link && file_name(folder).eq_ignore_ascii_case("artwork") {
             add(folder_of(folder), true);
         }
     }
@@ -117,14 +166,20 @@ pub(crate) fn index(root: &Path, files: &[Seen], images: Vec<Seen>) -> Images {
     let mut discs = Images::new();
     for folder in files.iter().map(|file| folder_of(&file.path)) {
         if !discs.contains_key(folder)
-            && disc_marker(file_name(folder)).is_some()
+            && disc_folder(file_name(folder))
             && let Some(parent) = local.get(folder_of(folder))
         {
             let mut own = local.get(folder).cloned().unwrap_or_default();
-            own.extend(parent.iter().cloned().map(|mut candidate| {
-                candidate.name.insert_str(0, "../");
-                candidate
-            }));
+            own.extend(
+                parent
+                    .iter()
+                    .filter(|c| !c.link)
+                    .cloned()
+                    .map(|mut candidate| {
+                        candidate.name.insert_str(0, "../");
+                        candidate
+                    }),
+            );
             discs.insert(folder.to_owned(), own);
         }
     }
@@ -135,11 +190,7 @@ pub(crate) fn index(root: &Path, files: &[Seen], images: Vec<Seen>) -> Images {
 /// Keep even rejected candidates' file stamps in the payload so unchanged
 /// audio folders need no reads. Only eligible files get revision_image rows.
 pub(crate) fn eligible(image: &FolderImage) -> bool {
-    if image
-        .name
-        .rsplit_once('.')
-        .is_some_and(|(stem, _)| standard(&stem.to_ascii_lowercase()))
-    {
+    if standard_sibling(&image.name) {
         return true;
     }
     let (Some(w), Some(h)) = (image.picture.width, image.picture.height) else {
@@ -155,7 +206,9 @@ pub(crate) fn path(audio: &str, name: &str) -> Option<String> {
     let folder = folder_of(audio);
     let (base, name) = match name.strip_prefix("../") {
         Some(rest) => {
-            disc_marker(file_name(folder))?;
+            if !disc_folder(file_name(folder)) {
+                return None;
+            }
             (folder_of(folder), rest)
         }
         None => (folder, name),
@@ -189,16 +242,14 @@ mod tests {
         ] {
             assert!(extension(name));
             let stem = name.split_once('.').unwrap().0;
-            assert_eq!(
-                classify(&stem.to_ascii_lowercase(), ""),
-                Some(Match::Standard)
-            );
+            assert_eq!(classify(stem, ""), Some(Match::Standard));
         }
         for name in ["cover.txt", "cover", "cover.tiff", "cover.jpg.bak"] {
             assert!(!extension(name));
         }
         for name in [
             "01_front",
+            "FrontCover",
             "a.cover",
             "album art",
             "albumart",
@@ -225,6 +276,20 @@ mod tests {
     #[test]
     fn negative_words_override_both_front_and_album_matches() {
         for word in [
+            "BackCover",
+            "02back",
+            "2cd",
+            "backside",
+            "thumbs",
+            "thumbnails",
+            "discs",
+            "disks",
+            "booklets",
+            "inlays",
+            "trays",
+            "spines",
+            "inserts",
+            "stickers",
             "thumb",
             "thumbnail",
             "back",
@@ -255,7 +320,7 @@ mod tests {
 
     #[test]
     fn only_one_disc_level_and_one_artwork_level_resolve() {
-        for disc in ["CD1", "cd 2", "Disc 1", "Disk 2"] {
+        for disc in ["CD1", "cd 2", "Disc 1", "Disk 2", "CD1 - Live", "Disc One"] {
             let audio = format!("A/{disc}/song.flac");
             assert_eq!(path(&audio, "../cover.jpg").as_deref(), Some("A/cover.jpg"));
             assert_eq!(

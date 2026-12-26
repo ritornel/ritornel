@@ -3219,3 +3219,148 @@ fn cover_only_step_resumes_cleanly_after_crash_between_commit_and_checkpoint() {
         "44"
     );
 }
+
+/// A scan before version 2 recorded the PNG header without decoding the pixels.
+fn seed_unchecked_cover(rig: &mut Rig, source: &Source, fixture: &str) -> PathBuf {
+    use ritornel_domain::payload::FolderImage;
+
+    let root = rig.scratch.path().join(&source.name);
+    rig.put_at(&root.join("01.flac"), fixture);
+    let cover = root.join("cover.png");
+    let png = test_png(400, 400);
+    let header = &png[..33];
+    std::fs::write(&cover, header).unwrap();
+    let image = FolderImage {
+        name: "cover.png".to_owned(),
+        mtime_ms: crate::walk::mtime_ms(&cover.metadata().unwrap()),
+        picture: ritornel_audio::picture(header, None),
+    };
+    let mut payload = crate::media::read_file(&root, "01.flac", 0, 0, vec![image]);
+    payload.v = 1;
+    rig.library
+        .record(
+            WriteRequest {
+                method: "scan.step",
+                command: None,
+                client: None,
+            },
+            source.row,
+            vec![crate::scan_store::RecordOp::New(payload)],
+            String::new(),
+        )
+        .unwrap();
+    cover
+}
+
+const PAYLOAD_V: &str = "SELECT json_extract(CAST(zstd_decompress(sr.payload_zstd) AS TEXT), '$.v')
+     FROM source_item si JOIN source_item_revision sr ON sr.id = si.current_revision_id
+     ORDER BY si.id";
+
+#[test]
+fn unavailable_cover_defers_upgrade_until_checked() {
+    let mut rig = Rig::new();
+    let main = rig.main.clone();
+    let cover = seed_unchecked_cover(&mut rig, &main, "b.flac");
+    rig.library.catch_up_catalog().unwrap();
+    let displayed = "SELECT count(display_image_id) FROM release";
+    assert_eq!(rig.one(displayed), "1");
+    let revision = rig.revision();
+    let Some(blocked) = UnreadableFile::block(&cover) else {
+        return;
+    };
+    let scan = rig.scan();
+    assert_eq!((scan.changed, scan.unchanged, scan.bytes_read), (0, 1, 0));
+    assert_eq!(rig.revision(), revision);
+    assert_eq!(rig.one(PAYLOAD_V), "1");
+    assert_eq!(rig.one(displayed), "1");
+
+    drop(blocked);
+    let scan = rig.scan();
+    assert_eq!((scan.changed, scan.bytes_read), (1, 0));
+    assert_eq!(rig.one(displayed), "0");
+    assert_eq!(rig.one(PAYLOAD_V), "2");
+    assert_eq!(rig.scan().unchanged, 1);
+}
+
+#[test]
+fn unchecked_cover_survives_other_edits_without_claiming_an_upgrade() {
+    let mut rig = Rig::new();
+    let main = rig.main.clone();
+    let cover = seed_unchecked_cover(&mut rig, &main, "b.flac");
+    rig.library.catch_up_catalog().unwrap();
+    let Some(blocked) = UnreadableFile::block(&cover) else {
+        return;
+    };
+    std::fs::write(rig.root().join("front.png"), test_png(8, 8)).unwrap();
+    assert_eq!(rig.scan().changed, 1);
+    assert_eq!(rig.one(PAYLOAD_V), "1");
+    rig.stamp(&rig.root().join("01.flac"));
+    assert_eq!(rig.scan().changed, 1);
+    assert_eq!(rig.one(PAYLOAD_V), "1");
+    std::fs::rename(rig.root().join("01.flac"), rig.root().join("02.flac")).unwrap();
+    assert_eq!(rig.scan().moved, 1);
+    assert_eq!(rig.one(PAYLOAD_V), "1");
+    drop(blocked);
+    assert_eq!(rig.scan().changed, 1);
+    assert_eq!(rig.one(PAYLOAD_V), "2");
+    assert_eq!(
+        rig.one("SELECT width FROM image JOIN release ON image.id = display_image_id"),
+        "8"
+    );
+}
+
+#[test]
+fn shared_image_correction_reaches_unscanned_source() {
+    let mut rig = Rig::new();
+    let main = rig.main.clone();
+    let other = rig.add_root("other");
+    seed_unchecked_cover(&mut rig, &main, "b.flac");
+    seed_unchecked_cover(&mut rig, &other, "b.compilation.flac");
+    rig.library.catch_up_catalog().unwrap();
+    let displayed = "SELECT count(*), count(display_image_id), count(DISTINCT display_image_id)
+                     FROM release";
+    assert_eq!(rig.one(displayed), "2|2|1");
+    let rehydrates = rig.library.resident_rehydrate_count();
+    assert_eq!(rig.scan().changed, 1);
+    assert_eq!(rig.library.resident_rehydrate_count(), rehydrates);
+    assert_eq!(rig.rows(PAYLOAD_V), ["2", "1"]);
+    assert_eq!(rig.one(displayed), "2|0|0");
+}
+
+#[test]
+fn sibling_discs_read_parent_cover_once_per_scan() {
+    let mut rig = Rig::new();
+    rig.put("CD1/01.flac", "b.flac");
+    rig.put("CD2/02.flac", "a.retagged.flac");
+    let path = rig.root().join("cover.png");
+    std::fs::write(&path, test_png(320, 320)).unwrap();
+    let Some(blocked) = UnreadableFile::block(&path) else {
+        return;
+    };
+    for batch_files in [2, 1] {
+        let settings = ScanSettings {
+            batch_files,
+            ..ScanSettings::default()
+        };
+        rig.try_scan(&rig.main.clone(), settings).unwrap();
+        let job = rig.server.jobs(1).unwrap().remove(0).id;
+        let skipped: i64 = rig
+            .server
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM job_item
+                 WHERE job_id = ?1 AND item_ref = 'cover.png' AND state = 'skipped'",
+                    [job],
+                    ritornel_store::sql_row::scalar,
+                )?)
+            })
+            .unwrap();
+        assert_eq!(skipped, 1);
+    }
+    drop(blocked);
+    assert_eq!(rig.scan().changed, 2);
+    assert_eq!(
+        rig.rows("SELECT file_name FROM revision_image"),
+        ["../cover.png"; 2]
+    );
+}

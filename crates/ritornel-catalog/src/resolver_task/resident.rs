@@ -168,16 +168,26 @@ fn load_items(
     cached_facts: Option<&HashMap<i64, (i64, String)>>,
     pending_facts: &mut Vec<FactsUpsert>,
 ) -> Result<Vec<Item>, Error> {
-    let mut item_stmt = connection.prepare_cached(
+    // An image correction can change the cover of another source. Reload
+    // all candidates of each affected item so the next best one can win.
+    const ITEMS: &str = "si.item_kind = 'file' AND (
+        ?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1 OR (
+            si.retired_at_ms IS NULL AND si.current_revision_id IN (
+                SELECT ri.revision_id FROM revision_image ri
+                JOIN image i ON i.id = ri.image_id WHERE i.rev > ?1
+            )
+        )
+    )";
+    let mut item_stmt = connection.prepare_cached(&format!(
         "SELECT si.id, si.source_id, si.provider_key, si.current_revision_id,
                 sr.audio_asset_id, coalesce(aa.lossless, 0),
                 si.retired_at_ms IS NOT NULL, si.first_seen_at_ms
          FROM source_item si
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
          LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-         WHERE si.item_kind = 'file' AND (?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)
-         ORDER BY si.first_seen_at_ms, si.id",
-    )?;
+         WHERE {ITEMS}
+         ORDER BY si.first_seen_at_ms, si.id"
+    ))?;
     let raw_items: Vec<_> = item_stmt
         .query_map([since], |row| {
             Ok((
@@ -198,18 +208,18 @@ fn load_items(
     }
 
     let mut covers: HashMap<SourceItemKey, (u8, ImageKey)> = HashMap::new();
-    let mut cover_stmt = connection.prepare_cached(
+    let types = crate::media::COVER_TYPES;
+    let mut cover_stmt = connection.prepare_cached(&format!(
         "SELECT si.id, rp.image_id, rp.source_kind = 'embedded', rp.picture_type
          FROM revision_image rp
          JOIN image img ON img.id = rp.image_id
          JOIN source_item si ON si.current_revision_id = rp.revision_id
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
-         WHERE si.item_kind = 'file' AND (?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)
+         WHERE {ITEMS}
            AND img.size_bytes > 0 AND img.width > 0 AND img.height > 0
-           AND lower(img.mime_type) IN ('image/jpeg', 'image/jpg', 'image/png',
-                                        'image/gif', 'image/webp', 'image/bmp')
-         ORDER BY si.id, rp.position",
-    )?;
+           AND lower(img.mime_type) IN ({types})
+         ORDER BY si.id, rp.position"
+    ))?;
     for row in cover_stmt.query_map([since], |row| {
         Ok((
             SourceItemKey::from_raw(row.get(0)?),
