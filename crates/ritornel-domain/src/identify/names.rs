@@ -19,6 +19,22 @@ pub(super) fn plain(text: &str) -> String {
     letters(&spaced.collect::<String>())
 }
 
+/// A name by [`plain`], or by its symbols where it has nothing else, as `!`
+/// and `…` do. Only a name of nothing but spaces is empty.
+pub(super) fn key(text: &str) -> String {
+    let plain = plain(text);
+    if !plain.is_empty() {
+        return plain;
+    }
+    let symbols = without_number(text).nfkd();
+    symbols.filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether a name, as [`key`] has it, has no letter or digit.
+pub(super) fn is_symbols(key: &str) -> bool {
+    !key.chars().any(|c| c != '_' && in_word(c))
+}
+
 /// The letters, digits and underscores of a text, without accents, capitals
 /// or a "the" before other words, and with "&" as "and".
 pub(crate) fn letters(text: &str) -> String {
@@ -113,7 +129,12 @@ pub(super) fn tidy(album: &str) -> String {
         name = notes.disc.replace_all(&name, " ").into_owned();
     }
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    name.trim_matches([' ', '-', '_', '.']).to_owned()
+    // Symbols are all that such a name is, as in `...!`.
+    if is_symbols(&key(&name)) {
+        return name;
+    }
+    // At its start they may be a name too, as in `... (Deluxe)`.
+    name.trim_end_matches([' ', '-', '_', '.']).to_owned()
 }
 
 /// A name without a note in brackets at its end, unless that is all of it.
@@ -195,6 +216,22 @@ mod tests {
     }
 
     #[test]
+    fn names_of_symbols_alone_keep_them() {
+        for (name, expected) in [
+            ("!", "!"),
+            (" ? ! ", "?!"),
+            ("…", "..."),
+            ("! (2)", "!"),
+            ("Relay!", "relay"),
+            ("", ""),
+            (" \t", ""),
+        ] {
+            assert_eq!(key(name), expected, "{name}");
+            assert_eq!(is_symbols(&key(name)), name != "Relay!", "{name}");
+        }
+    }
+
+    #[test]
     fn album_names_are_tidied() {
         Notes::new().unwrap();
         for (name, expected) in [
@@ -206,6 +243,13 @@ mod tests {
             ("Tin  Weather - CD1", "Tin Weather"),
             ("Tin Weather, Disk Two", "Tin Weather"),
             ("Tin Weather Discography", "Tin Weather Discography"),
+            ("Tin Weather (Deluxe) - CD1", "Tin Weather (Deluxe)"),
+            ("... [FLAC]", "..."),
+            ("...!", "...!"),
+            ("!...", "!..."),
+            ("... (Deluxe)", "... (Deluxe)"),
+            ("... (Deluxe) - [FLAC]", "... (Deluxe)"),
+            ("[FLAC]", ""),
         ] {
             assert_eq!(tidy(name), expected, "{name}");
         }
@@ -217,6 +261,7 @@ mod tests {
             ("Tin Weather (Deluxe) ", "Tin Weather"),
             ("Tin Weather (Deluxe) [Remaster]", "Tin Weather (Deluxe)"),
             ("Tin (Weather) Vane", "Tin (Weather) Vane"),
+            ("... (Deluxe)", "..."),
             ("(Untitled)", "(Untitled)"),
             ("Tin Weather)", "Tin Weather)"),
         ] {

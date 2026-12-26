@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use self::names::{
-    in_order, is_placeholder, is_various, likeness, plain, tidy, versions, without_note,
+    in_order, is_placeholder, is_symbols, is_various, key, likeness, plain, tidy, versions,
+    without_note,
 };
 pub use self::policy::{Discs, FileIdentifier, Limits, Outcome, Policy, PolicyError, Step};
 use self::policy::{Representative, Thresholds};
@@ -46,6 +47,24 @@ pub struct File {
     pub artist: String,
     /// How long its audio is.
     pub length_ms: Option<u64>,
+}
+
+/// How far apart the lengths of two copies of one track may be: what encoders
+/// add to the ends of a file, and less than two masters of it differ by.
+const COPIES_WITHIN_MS: u64 = 100;
+
+/// Whether files that are all of one track of the library say the same of it,
+/// in all that is compared, so that any of them can stand for the others.
+/// Those without a length do not.
+pub fn are_copies(files: &[File]) -> bool {
+    let said = |file: &File| (title_key(&file.title), key(&file.artist));
+    let same = files.windows(2).all(|pair| match pair {
+        [a, b] => said(a) == said(b),
+        _ => true,
+    });
+    let lengths: Option<Vec<u64>> = files.iter().map(|file| file.length_ms).collect();
+    let apart = lengths.and_then(|all| Some(all.iter().max()? - all.iter().min()?));
+    same && apart.is_some_and(|apart| apart <= COPIES_WITHIN_MS)
 }
 
 /// An album as a service describes it: one release of it, or the album alone
@@ -542,11 +561,11 @@ struct Said {
 
 impl Said {
     fn new(album: &Album, limits: &Thresholds) -> Self {
-        let meant = |name: &&str| !is_placeholder(&plain(name));
-        let first = |names: &[String]| -> Vec<String> {
-            let names = names.iter().map(|name| name.trim()).filter(meant);
-            names.take(limits.names).map(str::to_owned).collect()
-        };
+        let meant = |name: &str| !is_placeholder(&plain(name));
+        let names = album.names.iter().map(|name| name.trim());
+        let names = names.filter(|name| !is_placeholder(&key(name)));
+        let album_artists = album.artists.iter().map(|name| name.trim());
+        let album_artists = album_artists.filter(|name| meant(name));
 
         let mut credited: Vec<(&str, usize)> = Vec::new();
         for file in &album.files {
@@ -563,7 +582,7 @@ impl Said {
         let various = album.artists.iter().any(|name| is_various(&plain(name)))
             || people > limits.various_over && people > album.files.len() / limits.various_files;
 
-        let mut artists: Vec<String> = first(&album.artists).iter().map(|of| plain(of)).collect();
+        let mut artists: Vec<String> = album_artists.take(limits.names).map(plain).collect();
         artists.extend(track_artists.iter().take(limits.names).cloned());
         Self {
             lengths: album.files.iter().map(|file| file.length_ms).collect(),
@@ -572,7 +591,7 @@ impl Said {
                 .iter()
                 .map(|file| title_key(&file.title))
                 .collect(),
-            names: first(&album.names).iter().map(|name| tidy(name)).collect(),
+            names: names.take(limits.names).map(tidy).collect(),
             versions: album.names.iter().flat_map(|name| versions(name)).collect(),
             artists,
             various,
@@ -610,9 +629,9 @@ impl Said {
             return Err(Misfit::Artist);
         }
 
-        let keys = |names: &[&str]| -> Vec<String> { names.iter().map(|of| plain(of)).collect() };
+        let keys = |names: &[&str]| -> Vec<String> { names.iter().map(|of| key(of)).collect() };
         let bare = |names: &[&str]| -> Vec<String> {
-            names.iter().map(|of| plain(without_note(of))).collect()
+            names.iter().map(|of| key(without_note(of))).collect()
         };
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
         let mut titles = vec![candidate.title.as_str()];
@@ -633,10 +652,10 @@ impl Said {
     }
 }
 
-/// A title by [`plain`], or nothing for a placeholder, numbered or not, which
+/// A title by [`key`], or nothing for a placeholder, numbered or not, which
 /// says nothing about the track.
 fn title_key(title: &str) -> String {
-    let title = plain(title);
+    let title = key(title);
     let unnumbered = title.trim_matches(|c: char| c.is_ascii_digit());
     if !unnumbered.is_empty() && is_placeholder(unnumbered) {
         return String::new();
@@ -648,7 +667,8 @@ fn title_key(title: &str) -> String {
 fn same_title(a: &str, b: &str, limits: &Thresholds) -> bool {
     let shorter = a.chars().count().min(b.chars().count());
     let part = shorter > limits.contained_title_over && (a.contains(b) || b.contains(a));
-    part || likeness_of(a, b) >= limits.title
+    let worded = !is_symbols(a) && !is_symbols(b);
+    worded && part || likeness_of(a, b) >= limits.title
 }
 
 /// The best likeness of any of `ours` to any of `theirs`.
@@ -657,10 +677,11 @@ fn alike(ours: &[String], theirs: &[String]) -> f64 {
     pairs.map(|(a, b)| likeness_of(a, b)).fold(0.0, f64::max)
 }
 
-/// How alike two names are, by [`plain`]. An empty one is like nothing.
+/// How alike two names are, by [`key`]. An empty one is like nothing, and one
+/// of symbols alone only like itself.
 fn likeness_of(a: &str, b: &str) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
+    if is_symbols(a) || is_symbols(b) {
+        return if a == b && !a.is_empty() { 1.0 } else { 0.0 };
     }
     likeness(a, b)
 }

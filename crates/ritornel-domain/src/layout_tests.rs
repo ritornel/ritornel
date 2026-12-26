@@ -444,6 +444,68 @@ fn a_cue_sheet_of_renamed_files_is_matched_by_track_number() {
 }
 
 #[test]
+fn titles_end_names_from_the_start_of_a_word() {
+    for (name, title) in [
+        ("One.wav", "One"),
+        ("01 One.wav", "One"),
+        ("01 - One.wav", "one"),
+        ("01_One.wav", "One"),
+        ("Someone - 01 - What's One.wav", "What’s One"),
+        ("01.\u{c9}t\u{e9}.wav", "E\u{301}te\u{301}"),
+    ] {
+        assert!(ends_in(stem(name), title), "{name} / {title}");
+    }
+    for (name, title) in [
+        ("Stone.wav", "One"),
+        ("Train.wav", "Rain"),
+        ("Heart.wav", "Art"),
+        // An accent apart from its letter does not end the word.
+        ("Re\u{301}one.wav", "One"),
+        ("One.wav", ""),
+        ("One.wav", "!"),
+    ] {
+        assert!(!ends_in(stem(name), title), "{name} / {title}");
+    }
+}
+
+/// The CDDB ID of an enhanced CD covers its data track, so the titles say
+/// whose sheet it is, as they do where none is printed.
+#[test]
+fn renamed_cue_of_an_enhanced_cd_goes_by_its_titles() {
+    let files = spec_files();
+    let sheet = |cddb: &str, data: &str| {
+        let mut text = format!("REM DISCID {cddb}\n");
+        for n in 1..=6 {
+            text.push_str(&format!(
+                "FILE \"Someone - {n:02} - Track {n}.wav\" WAVE\n  \
+                 TRACK {n:02} AUDIO\n    INDEX 01 00:00:00\n"
+            ));
+        }
+        text + data
+    };
+    let found = |files: &[AudioFile], text: &str| {
+        one("a", files.to_vec(), vec![("a", sidecar(1, "a.cue", text))])
+    };
+    let last = files.last().unwrap().sectors.unwrap();
+    let (m, s, f) = (last / 75 / 60, last / 75 % 60, last % 75);
+    let data = format!("  TRACK 07 MODE1/2352\n    INDEX 00 {m:02}:{s:02}:{f:02}\n");
+    let enhanced = sheet("5a04f807", &data);
+    let layouts = found(&files, &enhanced);
+    assert_eq!(layouts.len(), 1);
+    assert_eq!(layouts[0].found, vec![(Method::RenamedCue, rev_key(1))]);
+    assert_eq!(layouts[0].disc_id, SPEC_ID);
+    assert!(!layouts[0].provisional);
+    // A count of another disc, and one that no data track explains.
+    assert!(found(&files, &sheet("5a04f808", &data)).is_empty());
+    assert!(found(&files, &sheet("5a04f807", "")).is_empty());
+    let mut wrong = files;
+    for file in &mut wrong {
+        file.title = Some("Something Else".to_owned());
+    }
+    assert!(found(&wrong, &enhanced).is_empty());
+}
+
+#[test]
 fn lengths_in_order_count_when_a_printed_accuraterip_id_agrees() {
     let files = spec_files();
     let bounds: Vec<u64> = SPEC_STARTS.iter().copied().chain([SPEC_LEAD_OUT]).collect();

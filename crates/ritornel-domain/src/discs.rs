@@ -18,9 +18,10 @@
 //! the release key, the collision rule and the disc shown all see the same
 //! numbers. A disc the tags give, other than 1, is never overridden.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::extract::{Facts, parse_date};
+use crate::key::SourceItemKey;
 use crate::library::Library;
 use crate::normalize::normalize;
 use crate::resolve::Policy;
@@ -163,6 +164,17 @@ fn disc_of_folder(name: &str) -> Option<i64> {
 /// then leave as it is.
 fn holds(item: &crate::library::Item, field: &str) -> bool {
     item.held.contains(&field)
+}
+
+/// The disc and the track number that each file is resolved by: those of its
+/// tags with their corrections, or a disc that its album's title or its folder
+/// implies. Files that share a track of the library may differ in them.
+pub fn file_numbers(library: &Library) -> HashMap<SourceItemKey, (Option<i64>, Option<i64>)> {
+    let implied = apply(library, &Policy::current());
+    let items = implied.as_ref().unwrap_or(library).items.iter();
+    items
+        .map(|item| (item.id, (item.facts.disc, item.facts.track)))
+        .collect()
 }
 
 /// The library with the disc numbers the switches imply, or `None` when

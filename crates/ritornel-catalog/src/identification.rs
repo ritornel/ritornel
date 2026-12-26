@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use ritornel_domain::Facts;
-use ritornel_domain::identify::{Album, File, Identifier};
+use ritornel_domain::identify::{Album, File, Identifier, are_copies};
 use ritornel_domain::layout::Toc;
+use ritornel_domain::{Facts, SourceItemKey, file_numbers};
 use ritornel_store::{cold, migrate, sqlite};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -23,9 +23,10 @@ const RELEASE: &str = "musicbrainz:release";
 /// What one release of the library is identified by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evidence {
-    /// What its files say, in playing order.
+    /// What its files say, in playing order. Copies of one track that agree
+    /// are one file here.
     pub album: Album,
-    /// The identifiers that each of those files carries.
+    /// The identifiers that each of those files carries, or any copy of it.
     pub identifiers: Vec<Vec<Identifier>>,
     /// The discs that are known, in the order their files are played in.
     pub discs: Vec<Disc>,
@@ -68,12 +69,18 @@ pub struct Disc {
     pub tocs: Vec<Toc>,
 }
 
+/// The files that count as one: the copies of a track, or a file alone.
+type Copies = Vec<i64>;
+
+/// The disc and the track number of each file, by [`file_numbers`].
+type Numbers = HashMap<SourceItemKey, (Option<i64>, Option<i64>)>;
+
 /// The library's releases with what each is identified by, as one read of
 /// the library found them.
 #[derive(Debug)]
 pub struct Releases {
     /// The files of each release that are there, in playing order.
-    files: BTreeMap<Id, Vec<i64>>,
+    files: BTreeMap<Id, Vec<Copies>>,
     /// The releases that have a track without a file that is there. What the
     /// others say is not what the album is, so nothing is looked up by it.
     incomplete: BTreeSet<Id>,
@@ -96,7 +103,7 @@ impl Releases {
 
     /// Reads them on `connection`, which writes nothing.
     pub fn read(connection: &Connection) -> Result<Self, Error> {
-        let mut files: BTreeMap<Id, Vec<i64>> = BTreeMap::new();
+        let mut files: BTreeMap<Id, Vec<Track>> = BTreeMap::new();
         // Another file of a track may be there when one is missing, as after
         // an album was ripped again.
         let mut tracks: BTreeMap<(Id, i64), bool> = BTreeMap::new();
@@ -124,7 +131,14 @@ impl Releases {
         )? {
             *tracks.entry((release, track)).or_default() |= is_there;
             if is_there {
-                files.entry(release).or_default().push(file);
+                let tracks = files.entry(release).or_default();
+                match tracks.last_mut().filter(|last| last.id == track) {
+                    Some(last) => last.files.push(file),
+                    None => tracks.push(Track {
+                        id: track,
+                        files: vec![file],
+                    }),
+                }
             }
         }
         let incomplete = tracks.into_iter().filter(|(_, is_there)| !is_there);
@@ -135,9 +149,15 @@ impl Releases {
         }
         // With the corrections made to the files' tags.
         let (library, _) = load_in(connection)?;
+        let numbers = file_numbers(&library);
         let items = library.items.into_iter();
+        let facts: HashMap<i64, Facts> = items.map(|item| (item.id.raw(), item.facts)).collect();
+        let files = files.into_iter();
+        let files = files
+            .map(|(release, tracks)| (release, copies(tracks, &facts, &numbers)))
+            .collect();
         Ok(Self {
-            facts: items.map(|item| (item.id.raw(), item.facts)).collect(),
+            facts,
             discs: discs(&files, &read_discs(connection)?),
             files,
             incomplete,
@@ -167,23 +187,22 @@ impl Releases {
     /// What the files of a release say that are there, also when it misses
     /// others.
     pub(crate) fn evidence_there(&self, release: Id) -> Option<Evidence> {
-        let items = self.files.get(&release)?;
-        let nothing = Facts::default();
-        let facts: Vec<&Facts> = items
-            .iter()
-            .map(|item| self.facts.get(item).unwrap_or(&nothing))
-            .collect();
+        let files = self.files.get(&release)?;
+        let all = || files.iter().flatten().filter_map(|id| self.facts.get(id));
+        let first = files.iter().filter_map(|copies| copies.first());
         let album = Album {
-            names: most_first(facts.iter().filter_map(|of| of.album.clone())),
-            artists: most_first(facts.iter().map(|of| together(&of.album_artist))),
-            files: facts.iter().map(|of| file(of)).collect(),
+            names: most_first(all().filter_map(|of| of.album.clone())),
+            artists: most_first(all().map(|of| together(&of.album_artist))),
+            files: first.map(|id| file(*id, &self.facts)).collect(),
         };
-        let identifiers = facts.iter().map(|of| {
-            let release = of.release_mbid.iter().map(|value| Identifier {
+        let identifiers = files.iter().map(|copies| {
+            let facts = copies.iter().filter_map(|id| self.facts.get(id));
+            let named: BTreeSet<_> = facts.filter_map(|of| of.release_mbid.as_ref()).collect();
+            let named = named.into_iter().map(|value| Identifier {
                 scheme: RELEASE.to_owned(),
                 value: value.clone(),
             });
-            release.collect()
+            named.collect()
         });
         Some(Evidence {
             identifiers: identifiers.collect(),
@@ -206,7 +225,45 @@ pub(crate) fn public_id(connection: &Connection, entity: i64) -> Result<Id, Erro
     Ok(Id::from_bytes(id))
 }
 
-fn file(facts: &Facts) -> File {
+/// A track of a release, with those of its files that are there.
+struct Track {
+    id: i64,
+    files: Vec<i64>,
+}
+
+/// The files of a release that count as one, in playing order: those of each
+/// track, when they agree on every track that has several. Otherwise nothing
+/// says which of them the album has, so each counts alone.
+///
+/// Files that sound alike may be on one track of the library and still be two
+/// tracks of the album. So copies must have the same `numbers` now, whatever
+/// the library shows for the track, and a track number among them. A file that
+/// names no disc is on the first.
+fn copies(tracks: Vec<Track>, facts: &HashMap<i64, Facts>, numbers: &Numbers) -> Vec<Copies> {
+    let agree = tracks.iter().all(|track| {
+        if track.files.len() == 1 {
+            return true;
+        }
+        let on = track.files.iter().map(|id| {
+            let (disc, track) = *numbers.get(&SourceItemKey::from_raw(*id))?;
+            Some((disc.unwrap_or(1), track?))
+        });
+        let places: HashSet<_> = on.collect();
+        let said = track.files.iter().map(|id| file(*id, facts));
+        places.len() == 1 && !places.contains(&None) && are_copies(&said.collect::<Vec<_>>())
+    });
+    let files = tracks.into_iter().map(|track| track.files);
+    if agree {
+        return files.collect();
+    }
+    files.flatten().map(|file| vec![file]).collect()
+}
+
+/// What this file says.
+fn file(id: i64, facts: &HashMap<i64, Facts>) -> File {
+    let Some(facts) = facts.get(&id) else {
+        return File::default();
+    };
     let title = facts.title.as_ref().or(facts.title_inferred.as_ref());
     File {
         title: title.cloned().unwrap_or_default(),
@@ -237,18 +294,16 @@ fn most_first(names: impl Iterator<Item = String>) -> Vec<String> {
 /// one of its files. One that may not be the disc's, or that is of a single
 /// file with the whole disc in it, is left out.
 ///
-/// Layouts of the very same files, in the same order, are of one disc. Two that
-/// share files in any other way cannot both be right, so a release with such a
-/// pair has no known disc. Nor is one that has its files in another order than
-/// they are played in a disc of the release.
-fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, Vec<Disc>> {
+/// Layouts of the very same files, or of copies of them, in the same order, are
+/// of one disc. Two that share files in any other way cannot both be right, so
+/// a release with such a pair has no known disc. Nor is one that has its files
+/// in another order than they are played in a disc of the release.
+fn discs(files: &BTreeMap<Id, Vec<Copies>>, layouts: &[InRamDisc]) -> HashMap<Id, Vec<Disc>> {
     let mut places: HashMap<i64, (Id, usize)> = HashMap::new();
     for (release, files) in files {
-        places.extend(
-            (0..)
-                .zip(files)
-                .map(|(place, file)| (*file, (*release, place))),
-        );
+        for (place, copies) in (0..).zip(files) {
+            places.extend(copies.iter().map(|file| (*file, (*release, place))));
+        }
     }
     // By their files, in the order of the disc.
     let mut found: HashMap<Id, BTreeMap<Vec<usize>, Vec<Toc>>> = HashMap::new();
@@ -268,10 +323,15 @@ fn discs(files: &BTreeMap<Id, Vec<i64>>, layouts: &[InRamDisc]) -> HashMap<Id, V
         };
         let files: Vec<usize> = on.iter().map(|(_, place)| *place).collect();
         let discs = found.entry(*release).or_default();
-        discs.entry(files).or_default().push(Toc {
+        let toc = Toc {
             starts: layout.offsets.clone(),
             lead_out: layout.lead_out,
-        });
+        };
+        // Two copies may each have a log of the one disc.
+        let tocs = discs.entry(files).or_default();
+        if !tocs.contains(&toc) {
+            tocs.push(toc);
+        }
     }
     found.retain(|_, discs| {
         let mut taken = HashSet::new();

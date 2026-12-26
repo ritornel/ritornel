@@ -615,11 +615,33 @@ fn music(tracks: &[Track]) -> Vec<CandidateTrack> {
     tracks.collect()
 }
 
-/// The names of a release's artists, and of its album's.
+/// The names of a release's artists, and of its album's: as they are credited,
+/// and then their own where those are others.
 fn all_names(artists: &[Contributor], album_artists: &[Contributor]) -> Vec<String> {
     let mut all = names(artists);
     all.extend(names(album_artists));
+    for credited in [artists, album_artists] {
+        for own in names(&by_own_name(credited)) {
+            if !all.contains(&own) {
+                all.push(own);
+            }
+        }
+    }
     all
+}
+
+/// The artists, each credited by their own name. What a source calls nobody in
+/// particular is no name of an artist, so such a one stays as credited.
+fn by_own_name(artists: &[Contributor]) -> Vec<Contributor> {
+    let mut artists = artists.to_vec();
+    for artist in &mut artists {
+        if let Some(own) = artist.own_name.take()
+            && !artist.placeholder
+        {
+            artist.name = own;
+        }
+    }
+    artists
 }
 
 /// Each artist's name, and that of them all, as one tag would have them.
@@ -738,6 +760,29 @@ mod tests {
                 "Fern Depot",
                 "Moss Arcade & Fern Depot",
                 "The Moss Arcade"
+            ]
+        );
+    }
+
+    /// Files may have the name an artist goes by, or the one printed there.
+    #[test]
+    fn own_names_follow_the_credited_ones() {
+        let credited = |name: &str, own: &str| Contributor {
+            own_name: Some(own.to_owned()),
+            ..artist(name)
+        };
+        let mut release = release();
+        release.artists[0] = credited("Moss Arcade", "Moss Arcade Ensemble");
+        release.album_artists = vec![credited("M. Arcade", "Moss Arcade Ensemble")];
+        assert_eq!(
+            candidate(&release, None).artists,
+            [
+                "Moss Arcade",
+                "Fern Depot",
+                "Moss Arcade & Fern Depot",
+                "M. Arcade",
+                "Moss Arcade Ensemble",
+                "Moss Arcade Ensemble & Fern Depot",
             ]
         );
     }

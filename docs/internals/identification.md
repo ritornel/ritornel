@@ -18,6 +18,14 @@ library ──► Releases::evidence ──► identify (engine), step by step:
 4. When the files alone do not say enough to tell a release by (there are too few, or one has no known length), nothing is asked.
 5. When no release is found, the reason tells whether one was asked for (`NoCandidate`) or no step had anything to look up (`NoEvidence`). An identifier that no provider takes is not looked up.
 
+### Copies of a track
+
+A release can have several files on one track of the library, as when an album is there as a rip and as a download. They are taken for one file when they agree: the same disc and track number, the same title and the same artist, as those are compared, and lengths within 100 ms of each other (`are_copies`). The numbers are each file's own (`file_numbers`): what its tags say now, with their corrections, or the disc that its album's title or its folder implies. A file without a disc number counts as on disc 1. The number that the library shows for the track is not enough, because a file that is tagged as another disc or track and scanned again may stay on the track it was on. That file has the title, artist and length of the first copy in the library and the release IDs of all of them. The names and artists of the album are counted over every copy. A disc is known when a layout places a copy of each of its tracks, and the logs beside two copies are of one disc.
+
+**It is all or nothing.** When the copies of any one track differ, or have no track number, every file of the release counts alone. Nothing then says which copy the album has, so none is picked, and the release fits only an album with as many tracks as files.
+
+**A copy that agrees and says nothing new changes no decision,** whether it is added or removed. Copies agree by what is compared, though, and `describing_hash` is of the words and lengths as they are. So when the first copy goes and the next one has another capital letter or is 40 ms longer, the hash is another. The check then treats that as any new tag ("When a decision stands" below): a match made by the files' one release ID stays attached, and any other is a suggestion until the next lookup makes it again. A copy that brings a release ID, a name of the album or a disc of its own changes the evidence as well. What a listener is shown, chooses for and refuses is about every file all the same.
+
 ### Where the search ends
 
 A match is complete when every release that a provider might have named was looked at. It is not complete when another that may fit as well was left out. A step's answer decides whether the next one is tried:
@@ -36,7 +44,7 @@ The policy's `outcome` has no part in this. It only says what a complete match i
 
 ### By disc
 
-A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files in the same order. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share files in any other way contradict each other, and the step then has no disc to go by for that release. A layout that has the files in another order than the release plays them is no disc of it either.
+A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files, or of copies of them, in the same order. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share files in any other way contradict each other, and the step then has no disc to go by for that release. A layout that has the files in another order than the release plays them is no disc of it either.
 
 `DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
@@ -92,12 +100,13 @@ An unknown step or setting, a value of the wrong type or form, or a number out o
 
 The steps add `NoEvidence`, when there is nothing to look a release up by, `TooFewFiles`, when an album has fewer than 3 files and only its discs could tell which it is, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `Refused`, when the listener refused a release that was named. When nothing fits, the reason is that of what came nearest. Releases that fit and cannot be told apart are no misfit but a tie (`Unmatched::Tie`), which carries up to ten of them (`MOST_TIED`): each that fits by identifier, or one for each album by disc.
 
-- **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s".
+- **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s". A title of a track or an album that has no letter or digit, such as `!`, is compared by its symbols, and is like nothing but the same ones.
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side.
 - **Album names** from the files are compared without what taggers add (a format or a year in brackets, a disc number). The release's titles are compared as they are. Both are compared again without a note in brackets at the end, which counts for a little less.
 - **Versions** are read from every name that the files give the album, as it is written. A note such as `(Live 2021)` is not compared as part of the name, and still says that the record is live.
 - **A release** fits as a whole. Its tracks on every disc are compared with all the files.
 - **Hidden tracks** before a disc's first are compared when there are as many files as tracks with them, and left out otherwise.
+- **An artist** is compared by the name that the release credits and by their own name at the service, where that is another.
 - **Various artists** on the release fit files whose album artist says so, or that name more than 2 track artists and more than one for every 3 files.
 
 A fit rests on the `Candidate`, which is what the service said. It is stored, and `fit` makes the same test again when tags or the policy change, without the service. That shows whether the release may still be found, and not that it is the only one that fits.
@@ -135,7 +144,7 @@ The table is apart from what the listener decides ("Decisions by hand" below) an
 
 | What it finds | What becomes of the decision |
 |---|---|
-| Another release ID in the tags, a rip log or CUE sheet that gives another table of contents, files added or gone, or a refusal made or undone | It is withdrawn, however well it still fits. |
+| Another release ID in the tags, a rip log or CUE sheet that gives another table of contents, files added or gone other than copies that add nothing, or a refusal made or undone | It is withdrawn, however well it still fits. |
 | The listener chose the release's album | It is withdrawn, and nothing is looked up. |
 | The step that made it is off, or no longer tries the scheme of the identifier it was found by | It is withdrawn. |
 | The release that was found no longer fits the files | It is withdrawn. |
@@ -272,6 +281,7 @@ pace_ms = 0
 - **Lookups are on by default.** Without them a hub finds nothing out, and what is sent names discs and releases, not files. The configuration file is the one place that says otherwise, so what a server does can be read there.
 - **An ID attaches, and lengths alone suggest.** A release that the files or their disc name and that fits is seldom wrong, and a listener can refuse it. Many albums have discs of about the same lengths, so a match by a table of contents is left to the listener, as is any that may not be the only one. The policy can change either.
 - **A change of the shipped policy has every album looked up once more.** Its version is recorded with each decision.
+- **A rule can change without a new policy version.** Comparing artists by their own names and titles of symbols did. A new version would find the albums that only such a rule kept from a match, but it would also search again for every album that has one. Another release may fit by its artist's own name now, and make a tie of a match that is right. So what is stored stays as it is, matches and failures alike, until the album's evidence, the policy or a reader version changes.
 - **What a listener decides is in the ledger.** It cannot be made again from a service, so it is kept as their other answers are, and never where the background writes.
 - **A choice waits rather than follow part of its files.** A listener who chose an album for ten files has not said what five of them are. A refusal is the other way round: files that are not of an album are not of it in any company.
 - **A decision is data that can be replaced.** It is what a service said and a rule decided, not what the listener did, so it is never written where their answers are.
@@ -319,7 +329,11 @@ pace_ms = 0
 - Two pressings of one album that the files' tags both name are a tie, as `file_identifier` does not group releases by album.
 - One file that holds a whole disc is not split into tracks by the scan, so its release has too few files.
 - Files without an album tag are on no release of the library, so nothing is looked up for them.
-- An album with two copies of a track in one release has more files than tracks.
+- An album with two copies of a track that differ in disc or track number, title, artist or length, or that have no track number, has more files than tracks.
+- A copy without a disc number and one that says disc 1 are taken as one only where the library has them on one track. It puts new files that differ so on two tracks, and the album then has more files than tracks.
+- Two lossless copies of a track in one folder leave its rip log without a file for each track, so the disc is not known. Copies in folders of their own do not.
+- Two copies whose logs divide the tracks into discs in different ways leave their album without known discs.
+- An artist whose name has no letter or digit is like no other, not even itself.
 - A release without a rip log or CUE sheet is not looked up by its files' lengths. That would take a table of contents made up from them, which is good to a few sectors and never gives a disc ID, and a rule for which files are one disc.
 - A disc for which MusicBrainz counts 25 close releases or more, as for much-released albums, only suggests an album by its table of contents.
 - A set of which only some discs are known by their IDs is not looked up by its tables of contents.

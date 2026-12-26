@@ -47,7 +47,7 @@ fn id_in(done: Result<Written, StoreError>) -> Done {
 }
 
 /// What a client is given for a release now, to send with a decision about it.
-fn seen(library: &LibraryStore, release: Id) -> String {
+pub(super) fn seen(library: &LibraryStore, release: Id) -> String {
     let params = IdentificationListParams {
         release_id: Some(release.into()),
         ..Default::default()
