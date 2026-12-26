@@ -280,17 +280,34 @@ mod steps {
 
     #[test]
     fn cassette_waits_until_no_other_key_has_a_cover() {
-        let mut keys = cassette_album([one(Pending), Unasked, Unasked, Unasked, Unasked]);
-        for key in [1, 2, 3] {
+        let mut keys = cassette_album([(); 5].map(|()| Unasked));
+        for key in [1, 3] {
             assert_eq!(next(&keys), NextStep::Ask(key));
             keys[key].answer = NONE;
         }
         keys[4].answer = one(Pending);
         assert_eq!(next(&keys), NextStep::Download(at(4, 0)));
         keys[4].answer = one(Dropped);
-        assert_eq!(next(&keys), NextStep::Download(at(0, 0)));
-        keys[0].answer = one(Stored);
-        assert_eq!(next(&keys), done(0, 0));
+        assert_eq!(next(&keys), NextStep::Ask(0));
+        keys[0].answer = NONE;
+        assert_eq!(next(&keys), NextStep::Ask(2));
+        keys[2].answer = one(Pending);
+        assert_eq!(next(&keys), NextStep::Download(at(2, 0)));
+        keys[2].answer = one(Stored);
+        assert_eq!(next(&keys), done(2, 0));
+    }
+
+    #[test]
+    fn other_cover_ends_the_search_whatever_a_cassette_has() {
+        let outdated = NotThere {
+            at_ms: NOW - DAYS_30,
+        };
+        for of in [Unasked, outdated, NotNow, one(Pending), one(Stored)] {
+            let mut keys = cassette_album([of.clone(), one(Stored), of, NONE, NONE]);
+            assert_eq!(next(&keys), done(1, 0), "{keys:?}");
+            keys[1].answer = one(Pending);
+            assert_eq!(next(&keys), NextStep::Download(at(1, 0)), "{keys:?}");
+        }
     }
 
     #[test]
@@ -305,9 +322,9 @@ mod steps {
 
     #[test]
     fn cassette_does_not_stand_in_for_a_failure() {
-        for held in [Pending, Stored] {
+        for held in [Unasked, one(Pending), one(Stored)] {
             for failed in [NotNow, one(Picture::NotNow)] {
-                let keys = cassette_album([one(held), NONE, NONE, failed, NONE]);
+                let keys = cassette_album([held.clone(), NONE, NONE, failed, NONE]);
                 assert_eq!(next(&keys), NextStep::Wait, "{keys:?}");
             }
         }

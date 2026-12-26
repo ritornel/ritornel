@@ -136,10 +136,10 @@
 # trait, its types and the bounded download in the plugin boundary (217), the
 # archive in MusicBrainz's crate (151), a crate for iTunes (237), Discogs's
 # offers from what it said already (55), and the switches in the server (38).
-# Which cover comes first adds 365: the order as a policy and the next step down
-# it in the domain (248), and what an album's covers are looked for by in the
-# engine (117).
-max_shipped_loc = 242447
+# Which cover comes first adds 370: the order as a policy and the next step down
+# it in the domain (246), and what an album's covers are looked for by in the
+# engine (124).
+max_shipped_loc = 242452
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -331,8 +331,8 @@ shipped = true
 # of symbols alone, and the sheet of an enhanced CD whose files were renamed add
 # 47.
 # The order that covers are looked for in, as a policy, and what to ask or
-# download next add 248.
-max_loc = 13856
+# download next add 246.
+max_loc = 13854
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -347,8 +347,8 @@ max_loc = 16433
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
-# What an album's covers are looked for by adds 117 (12290 -> 12407).
-max_loc = 12407
+# What an album's covers are looked for by adds 124 (12290 -> 12414).
+max_loc = 12414
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

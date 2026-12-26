@@ -59,8 +59,8 @@ pub struct Key {
     pub source: String,
     /// What it is asked by.
     pub kind: KeyKind,
-    /// Whether it names a release that is all cassettes. Its covers come after
-    /// those of every other key, as they are cut for another shape.
+    /// Whether it names a release that is all cassettes. It comes after every
+    /// other key, as its covers are cut for another shape.
     pub cassette_only: bool,
 }
 
@@ -78,7 +78,9 @@ pub struct Asked {
 pub enum Answer {
     /// It was not asked yet.
     Unasked,
-    /// It has these pictures, in its own order.
+    /// It has these pictures, in its own order. A source that was asked and gave
+    /// none is [`NotThere`](Self::NotThere), never an empty list here, which would
+    /// not be asked again.
     There(Vec<Picture>),
     /// It has none, as it said at this time.
     NotThere {
@@ -133,11 +135,7 @@ impl CoverPolicy {
     /// Every offered picture in order: those of releases that are all cassettes
     /// last, then by the rule that found each, then as its source has them.
     pub fn in_order(&self, keys: &[Asked]) -> Vec<At> {
-        let (last, first): (Vec<_>, Vec<_>) = self
-            .by_rule(keys)
-            .partition(|(_, asked)| asked.key.cassette_only);
-        let keys = first.into_iter().chain(last);
-        let offers = keys.flat_map(|(key, asked)| {
+        let offers = self.ordered(keys).flat_map(|(key, asked)| {
             let count = match &asked.answer {
                 Answer::There(offers) => offers.len(),
                 Answer::Unasked | Answer::NotThere { .. } | Answer::NotNow => 0,
@@ -156,15 +154,16 @@ impl CoverPolicy {
         })
     }
 
-    /// The next step down the list of an album's keys. It ends at the first cover
-    /// that is stored, and goes past a key only once that has nothing to give. So
-    /// a service that fails is waited for, and no later one is asked in its place.
+    /// The next step down the list of an album's keys, in the order of
+    /// [`in_order`](Self::in_order). It ends at the first cover that is stored,
+    /// and goes past a key only once that has nothing to give. So a service that
+    /// fails is waited for, and no later one is asked in its place.
     ///
-    /// Covers of a release that is all cassettes are held back until every other
-    /// key has nothing to give.
+    /// The key of a linked release is never to be [`Unasked`](Answer::Unasked):
+    /// nobody can be asked by it. Its answer starts as what `ritornel-engine`'s
+    /// `CoverKey::first_answer` says.
     pub fn next_step(&self, keys: &[Asked], now_ms: i64) -> NextStep {
-        let mut held_back = Vec::new();
-        for (key, asked) in self.by_rule(keys) {
+        for (key, asked) in self.ordered(keys) {
             match &asked.answer {
                 Answer::Unasked => return NextStep::Ask(key),
                 // Nobody was asked for the pictures of a linked release.
@@ -176,7 +175,6 @@ impl CoverPolicy {
                 }
                 Answer::NotThere { .. } => {}
                 Answer::NotNow => return NextStep::Wait,
-                Answer::There(offers) if asked.key.cassette_only => held_back.push((key, offers)),
                 Answer::There(offers) => {
                     if let Some(step) = first_usable(key, offers) {
                         return step;
@@ -184,19 +182,21 @@ impl CoverPolicy {
                 }
             }
         }
-        let mut held_back = held_back.into_iter();
-        let step = held_back.find_map(|(key, offers)| first_usable(key, offers));
-        step.unwrap_or(NextStep::Done(None))
+        NextStep::Done(None)
     }
 
-    /// The keys by the rules that ask for them, each with its place in the list.
-    fn by_rule<'k>(&self, keys: &'k [Asked]) -> impl Iterator<Item = (usize, &'k Asked)> {
-        self.rules().flat_map(move |rule| {
+    /// The keys that a rule asks for, each with its place in the list: by rule,
+    /// but those of releases that are all cassettes after all others.
+    fn ordered<'k>(&self, keys: &'k [Asked]) -> impl Iterator<Item = (usize, &'k Asked)> {
+        let by_rule = self.rules().flat_map(|rule| {
             let keys = keys.iter().enumerate();
             keys.filter(move |(_, Asked { key, .. })| {
                 (key.source.as_str(), key.kind) == (rule.source, rule.kind)
             })
-        })
+        });
+        let (last, first): (Vec<_>, Vec<_>) =
+            by_rule.partition(|(_, asked)| asked.key.cassette_only);
+        first.into_iter().chain(last)
     }
 }
 

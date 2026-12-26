@@ -112,6 +112,9 @@ impl Settings {
         let Value::Table(changes) = changes else {
             return Err(PolicyError(format!("there is no setting `{source}`")));
         };
+        if !self.rules.iter().any(|rule| rule.source == source) {
+            return Err(PolicyError(format!("there is no source `{source}`")));
+        }
         for (key, changes) in changes {
             let name = format!("{source}.{key}");
             let Some(rule) = self.rules.iter_mut().find(|rule| rule.name() == name) else {
@@ -227,7 +230,9 @@ mod tests {
             ("version = 2", "no setting `version`"),
             ("itunes = false", "no setting `itunes`"),
             ("[[rule]]\non = false", "no setting `rule`"),
-            ("shop.names.on = false", "no rule `shop.names`"),
+            ("[shop]", "no source `shop`"),
+            ("typo = {}", "no source `typo`"),
+            ("shop.names.on = false", "no source `shop`"),
             ("itunes.release.on = false", "no rule `itunes.release`"),
             ("itunes.on = false", "no rule `itunes.on`"),
             ("itunes.names = false", "`itunes.names` takes `on` alone"),

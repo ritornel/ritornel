@@ -27,7 +27,8 @@ pub struct AlbumCoverInput<'a> {
 pub struct MatchedAlbum<'a> {
     /// The release, unless it is matched to an album alone.
     pub edition: Option<&'a Identifier>,
-    /// The album that this is an edition of.
+    /// The album that this is an edition of. Where it is not given, it is the one
+    /// that the stored release names.
     pub album: Option<&'a Identifier>,
     /// What is stored of the release, if anything is.
     pub release: Option<&'a ReleaseCredits>,
@@ -49,8 +50,11 @@ impl LinkedRelease {
     /// edition that is chosen from a list of the album's is not: nothing says
     /// that it is the release that the album is matched to.
     pub fn of(choice: &Choice, document: &Document) -> Option<Self> {
-        let is_linked = choice.linked.as_ref() == Some(&document.of.id);
-        let release = credits_in(document).filter(|_| is_linked)?;
+        // Reading a document is work, so this comes first.
+        if choice.linked.as_ref() != Some(&document.of.id) {
+            return None;
+        }
+        let release = credits_in(document)?;
         Some(Self {
             source: document.of.source.clone(),
             release,
@@ -108,7 +112,12 @@ impl AlbumCoverInput<'_> {
                 (PictureKey::Id(external(id)), matched?.release, None)
             }
             // Its covers may be of any edition.
-            KeyKind::ReleaseGroup => (PictureKey::Id(external(matched?.album?)), None, None),
+            KeyKind::ReleaseGroup => {
+                let matched = matched?;
+                let stored = || matched.release?.album.clone();
+                let id = matched.album.map(external).or_else(stored)?;
+                (PictureKey::Id(id), None, None)
+            }
             // It is the barcode of that one release, so a cassette's finds the
             // cover of a cassette.
             KeyKind::Barcode => {
@@ -422,6 +431,27 @@ mod tests {
         let album_alone = of(|of| (of.edition, of.release) = (None, None));
         assert_eq!(album_alone, ["release_group", "names"]);
         assert_eq!(of(|of| of.album = None), ["release", "barcode", "names"]);
+    }
+
+    #[test]
+    fn release_group_can_come_from_the_stored_release() {
+        let mut release = matched(&cd());
+        release.album = Some(ExternalId::new("musicbrainz:release-group", "3"));
+        let given = id("musicbrainz:release-group", "2");
+        for (album, value) in [(None, "3"), (Some(&given), "2")] {
+            let input = AlbumCoverInput {
+                matched: Some(MatchedAlbum {
+                    album,
+                    release: Some(&release),
+                    ..MatchedAlbum::default()
+                }),
+                ..AlbumCoverInput::default()
+            };
+            let keys = cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources());
+            assert_eq!(names(&keys), ["release_group", "barcode"]);
+            let by = ExternalId::new("musicbrainz:release-group", value);
+            assert_eq!(keys[0].by, PictureKey::Id(by));
+        }
     }
 
     #[test]
