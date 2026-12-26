@@ -23,6 +23,7 @@ use crate::identification::{
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
 
+mod artist_pictures;
 mod by_hand;
 mod copies;
 mod credits;

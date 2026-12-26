@@ -111,6 +111,7 @@ impl LibraryStore {
             inner,
             |store, cancel| ritornel_history::History::new(store).match_library_with(cancel),
             ritornel_history::find_names_again,
+            crate::credit_sources::ARTISTS,
         ))
     }
 

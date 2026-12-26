@@ -203,7 +203,10 @@
 # choice to keep the small one, in the catalogue (96), which own cover is small and gives way
 # to what in the domain (25), and what those take in the engine (4), the server (4), the
 # history (7), playback (5) and the desktop's chooser (1).
-max_shipped_loc = 252876
+# Finding artist pictures by release credits adds 409 lines. The catalog resolves
+# IDs in batches and updates displays and choices (379), the engine reads the stored
+# credits (26), and the server wakes the artwork task (4).
+max_shipped_loc = 253285
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -363,7 +366,8 @@ shipped = true
 # Trying each picture of a key by itself, having a cover show while a larger one is waited
 # for, hiding one that may not show, and the setting for suggested matches add 46.
 # Looking past a small cover of the files, and choosing to keep it, add 4.
-max_loc = 48907
+# Waking artist lookups when release credits arrive adds 4.
+max_loc = 48911
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -476,7 +480,9 @@ shipped = true
 # setting at start, and the size that an offer keeps, add 149.
 # Wanting a cover where the files have only a small one, choosing to keep that, and having
 # no small or misshapen one show in its place, add 96.
-max_loc = 19584
+# Resolving artist IDs from release credits, batching document reads, and following
+# the IDs in choices and automatic pictures in the same transaction add 379.
+max_loc = 19963
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -491,7 +497,8 @@ shipped = true
 # Who a credit is, and the portraits that fit on the page, add 76.
 # The keys that a suggested match has, and the size of each offer for the policy, add 11.
 # The tile of a small cover of the files adds 4.
-max_loc = 12926
+# Supplying release artists and ID validation to the catalog adds 26.
+max_loc = 12952
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

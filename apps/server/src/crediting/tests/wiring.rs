@@ -73,6 +73,13 @@ struct Asked {
     jobs: Vec<String>,
 }
 
+/// The release is looked up for credits. Its artist has no pictures to ask for.
+fn describe(musicbrainz: &FakeMusicBrainz, first: u64) {
+    let mut release = described(1, &[format!("release/{first}")]);
+    release["artist-credit"][0]["artist"]["id"] = json!("125ec42a-7229-4250-afc5-e057484327fe");
+    musicbrainz.release(&release_id(1), &release);
+}
+
 /// Stops a server while it waits for Discogs, and runs another on the same
 /// data, with `file` in its `config.toml`. Both have a token. It ends once all
 /// that is `wanted` of the two was asked, or once a job was cancelled.
@@ -83,8 +90,7 @@ async fn asked_by_the_next(file: &str, no_lookups: bool, wanted: (usize, usize))
     write_tagged(&music, "Album 1", &release_id(1));
     let (musicbrainz, discogs) = (FakeMusicBrainz::start(), FakeDiscogs::start());
     let first = edition(1, 1);
-    let links = [format!("release/{first}")];
-    musicbrainz.release(&release_id(1), &described(1, &links));
+    describe(&musicbrainz, first);
     let held = discogs.hold(first);
     let config = |more: &str| {
         let config = format!("{more}{}", at(&musicbrainz));
@@ -195,8 +201,7 @@ async fn token_is_read_from_its_file_at_each_start() {
     write_tagged(&music, "Album 1", &release_id(1));
     let (musicbrainz, discogs) = (FakeMusicBrainz::start(), FakeDiscogs::start());
     let first = edition(1, 1);
-    let links = [format!("release/{first}")];
-    musicbrainz.release(&release_id(1), &described(1, &links));
+    describe(&musicbrainz, first);
     std::fs::write(data.join("config.toml"), at(&musicbrainz)).unwrap();
     // As its owner alone may read it.
     let write_token = |token: &str| {

@@ -21,6 +21,8 @@ impl Fakes {
     fn credits(&self, n: u32, recorded: &[Said<'_>], printed: &[Said<'_>]) {
         let first = edition(n.into(), 1);
         let mut release = described(n, &[format!("release/{first}")]);
+        // Keep background album-artist requests out of the counts for people.
+        release["artist-credit"][0]["artist"]["id"] = json!("125ec42a-7229-4250-afc5-e057484327fe");
         let by = |(kind, id, name): &Said<'_>| {
             json!({"type": kind, "target-type": "artist", "direction": "backward",
                 "attributes": [], "attribute-credits": {}, "attribute-values": {},

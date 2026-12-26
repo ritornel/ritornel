@@ -14,6 +14,7 @@ macro_rules! test_helper {
     };
 }
 
+pub mod artist_ids;
 pub mod artist_pictures;
 pub mod artwork_decisions;
 pub mod artwork_store;
@@ -55,7 +56,13 @@ pub struct Catalog {
     inner: Arc<ritornel_store::LibraryStore>,
     match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
     find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
-    suggested_covers: SuggestedCovers,
+    artwork: ArtworkRules,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArtworkRules {
+    suggested: SuggestedCovers,
+    artists: artist_ids::ArtistReader,
 }
 
 /// Whether an album that has only a suggested match has its covers looked for by that.
@@ -69,8 +76,11 @@ impl Catalog {
         store: ritornel_store::LibraryStore,
         match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
         find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
+        artists: artist_ids::ArtistReader,
     ) -> Self {
-        store.on_catalog_projected(artwork_decisions::project_shown);
+        store.on_catalog_projected(Arc::new(move |write| {
+            artwork_decisions::project_shown(write, artists)
+        }));
         let inner = Arc::new(store);
         let resolver = resolver_task::ResolverHandle::start(Arc::clone(&inner));
         Self {
@@ -78,7 +88,10 @@ impl Catalog {
             inner,
             match_imports,
             find_names_again,
-            suggested_covers: SuggestedCovers::default(),
+            artwork: ArtworkRules {
+                suggested: SuggestedCovers::default(),
+                artists,
+            },
         }
     }
 
@@ -86,7 +99,7 @@ impl Catalog {
     /// All that says which match a cover goes by asks here.
     #[must_use]
     pub fn with_suggested_covers(mut self, is_on: bool) -> Self {
-        self.suggested_covers = SuggestedCovers(is_on);
+        self.artwork.suggested = SuggestedCovers(is_on);
         self
     }
 

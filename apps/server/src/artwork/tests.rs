@@ -1049,7 +1049,8 @@ async fn refused_match_takes_its_cover_with_it() {
     rig.told();
     rig.refuse();
     assert_eq!(rig.page(1).tile.image_id, None);
-    let by_match = "SELECT key_kind FROM artwork_lookup WHERE match_scheme IS NOT NULL";
+    let by_match = "SELECT key_kind FROM artwork_lookup
+                    WHERE subject_kind = 'album_cover' AND match_scheme IS NOT NULL";
     assert_eq!(rig.rows(by_match), [""; 0]);
     let told = rig.told();
     assert_eq!(
@@ -1078,7 +1079,8 @@ async fn late_answer_of_a_refused_match_is_not_stored() {
     drop(held);
     rig.settled().await;
     assert_eq!(rig.source(1), None);
-    assert_eq!(rig.rows("SELECT key_kind FROM artwork_lookup"), ["names"]);
+    let covers = "SELECT key_kind FROM artwork_lookup WHERE subject_kind = 'album_cover'";
+    assert_eq!(rig.rows(covers), ["names"]);
     assert_eq!(rig.fakes.asked_archive().len(), 1);
     rig.stop().await;
 }

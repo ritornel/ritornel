@@ -1049,3 +1049,45 @@ mod choices {
         rig.stop().await;
     }
 }
+
+#[tokio::test]
+async fn release_credits_wake_both_artist_lookups() {
+    let fakes = Fakes::start();
+    let mut release = described(1, &[]);
+    let artist = &mut release["artist-credit"][0]["artist"];
+    artist["id"] = json!("125ec42a-7229-4250-afc5-e057484327fe");
+    fakes.musicbrainz.release(&release_id(1), &release);
+    fakes.is_a(json!("Group"), None, None);
+    fakes.has_fanart(
+        &[square(300, RED)],
+        &[png_of(RgbImage::from_pixel(1200, 400, Rgb(GREEN)))],
+    );
+    let mut rig = Rig::started(1, fakes);
+    rig.settled().await;
+    assert_eq!(
+        rig.rows("SELECT outcome FROM release_identification"),
+        ["attached"]
+    );
+    assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
+    let wakes = rig.core.artwork().wakes.subscribe();
+    release["artist-credit"][0]["artist"]["id"] = json!(ARTIST);
+    crate::crediting::tests::store_release(&rig.core, release).await;
+    assert!(wakes.has_changed().unwrap());
+    rig.settled().await;
+    assert!(is_near(rig.middle().await, RED));
+    assert_eq!(rig.sizes("artist_header"), ["1200 x 400"]);
+    let kinds = rig.status()["kinds"].clone();
+    for kind in &kinds.as_array().unwrap()[1..] {
+        assert_eq!(kind["subjects"], 1);
+        assert_eq!(kind["states"], json!([{"state":"fetched","count":1}]));
+    }
+    let kind = "artist_portrait";
+    let offers = rig.looked_at(kind).await;
+    let tile = &offers["tiles"][0]["tileId"];
+    let decision = rig.chooses_for(kind, json!({"type":"tile","tileId":tile}));
+    assert_eq!(rig.artist_offers(kind)["inForce"], "picked");
+    rig.undoes_choice(&decision);
+    assert_eq!(rig.artist_offers(kind)["inForce"], "automatic");
+    assert!(is_near(rig.middle().await, RED));
+    rig.stop().await;
+}
