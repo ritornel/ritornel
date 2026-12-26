@@ -9,7 +9,7 @@ pub use ritornel_catalog::artwork_decisions::{
 };
 pub use ritornel_catalog::artwork_store::{
     ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, DISCOGS_ARTIST,
-    KnownBy, OfferId, PersonId, StoredAnswer, StoredLinks, SubjectState,
+    KnownBy, OfferId, PersonId, ShownPicture, StoredAnswer, StoredLinks, StoredOffer, SubjectState,
 };
 pub use ritornel_domain::artwork::{
     Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Picture, Rule,
@@ -188,8 +188,8 @@ pub fn stored_offers(role: ArtworkRole, offers: &[PictureOffer]) -> Vec<ArtworkO
 /// is known.
 pub fn first_pixels(answer: &StoredAnswer) -> Option<u64> {
     let mut offers = answer.offers.iter();
-    let (offer, _) = offers.find(|(_, picture)| *picture != Picture::Dropped)?;
-    let (width, height) = offer.size?;
+    let first = offers.find(|of| of.picture != Picture::Dropped)?;
+    let (width, height) = first.offer.size?;
     Some(u64::from(width) * u64::from(height))
 }
 
@@ -225,7 +225,7 @@ pub fn kept_keys(
     let keys = left.filter_map(|rule| {
         let key = subject.key_of(rule)?;
         let stored = answers.iter().find(|of| of.by == key.asked_by())?;
-        let mut pictures = stored.offers.iter().map(|(_, picture)| *picture);
+        let mut pictures = stored.offers.iter().map(|of| of.picture);
         pictures.any(|of| of == Picture::Stored).then_some(key)
     });
     keys.collect()

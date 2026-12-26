@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{
     ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OfferId, PICKED, StoredAnswer,
-    SubjectRow, artist_mbid, offer_row, prune, record, show, state_now,
+    StoredOffer, SubjectRow, artist_mbid, offer_row, prune, record, show, state_now,
 };
 use crate::covers::{FetchedPicture, HAS_A_FILE, NewImage, image_id, image_row};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, withdraw};
@@ -612,7 +612,7 @@ fn choices(connection: &Connection, subject: SubjectRow) -> Result<ArtworkChoice
     }
     let mut offers = Vec::new();
     for StoredAnswer { by, offers: of, .. } in &record.answers {
-        for (offer, picture) in of {
+        for StoredOffer { offer, picture, .. } in of {
             let stored = pictures.get(&(by.clone(), offer.reference.clone()));
             offers.push((
                 (&by.source, by.kind.name(), &by.value),

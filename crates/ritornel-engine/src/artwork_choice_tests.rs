@@ -616,7 +616,7 @@ fn pick_keeps_a_picture_that_came_after_it() {
     // Neither is it offered again.
     let found = choices(&rig, of);
     let offers = found.record.answers.iter().flat_map(|of| &of.offers);
-    let offers: Vec<_> = offers.map(|(offer, _)| &*offer.reference).collect();
+    let offers: Vec<_> = offers.map(|of| &*of.offer.reference).collect();
     assert_eq!(offers, ["front"]);
     let pictures = found.pictures.into_keys().map(|(_, reference)| reference);
     assert_eq!(pictures.collect::<Vec<_>>(), ["front"]);

@@ -774,6 +774,77 @@ async fn cover_from_a_small_copy_is_replaced_by_the_large_one() {
     rig.stop().await;
 }
 
+/// The album of the release was found to have the same small copy, which shows until the
+/// large one is there. That may turn out to be the same picture, and what the other key
+/// finds may be as sure to be of the edition.
+#[tokio::test]
+async fn large_copy_replaces_one_that_two_keys_found() {
+    for (colour, is_unsure) in [(GREEN, true), (RED, true), (GREEN, false)] {
+        let mut rig = read_before("-500", "stored").await;
+        let library = rig.scratch.path().join("data/library.db");
+        let db = rusqlite::Connection::open(library).unwrap();
+        for n in 1..=2 {
+            let (release, group) = (release_id(n), group_id(n));
+            for table in ["artwork_lookup", "artwork_offer"] {
+                db.execute_batch(&format!(
+                    "CREATE TEMP TABLE same AS SELECT * FROM {table} WHERE lookup_key = '{release}';
+                     UPDATE same SET key_kind = 'release_group', lookup_key = '{group}';
+                     INSERT INTO {table} SELECT * FROM same;
+                     DROP TABLE same;"
+                ))
+                .unwrap();
+            }
+            let copy = format!("{n}-1200.jpg");
+            rig.fakes.archive.reply(copy, 200, &[], png(colour));
+        }
+        db.execute_batch(&format!(
+            "UPDATE artwork_offer SET edition_unsure = {is_unsure}
+             WHERE key_kind = 'release_group'"
+        ))
+        .unwrap();
+        drop(db);
+        rig.start();
+        until("downloaded", || {
+            let stored = "SELECT address FROM artwork_offer
+                          WHERE key_kind = 'release' AND status = 'stored'";
+            let stored = rig.rows(stored);
+            stored.len() == 2 && stored.iter().all(|of| of.ends_with(".png"))
+        })
+        .await;
+        rig.settled().await;
+        for n in 1..=2 {
+            assert!(is_near(rig.colour(n).await, colour));
+            assert!(!rig.page(n).cover_source.unwrap().edition_unsure);
+        }
+        rig.stop().await;
+    }
+}
+
+/// Only the first front that can be used shows, so how the others are stored is nothing
+/// to ask the archive about.
+#[tokio::test]
+async fn older_offer_after_the_cover_is_not_asked_for_again() {
+    for (copy, status) in [("-500", "pending"), ("-1200", "dropped")] {
+        let mut rig = read_before("-1200", "stored").await;
+        let library = rig.scratch.path().join("data/library.db");
+        let db = rusqlite::Connection::open(library).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TEMP TABLE other AS SELECT * FROM artwork_offer;
+             UPDATE other SET reference = 'other', source_order = 1, status = '{status}',
+               image_id = NULL, address = replace(address, '-1200.jpg', '0{copy}.jpg');
+             INSERT INTO artwork_offer SELECT * FROM other;"
+        ))
+        .unwrap();
+        drop(db);
+        let asked = rig.fakes.asked_archive();
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.fakes.asked_archive(), asked, "{copy} {status}");
+        assert!(is_near(rig.colour(1).await, RED));
+        rig.stop().await;
+    }
+}
+
 /// Its list had a copy that was not there, and said nothing of the upload.
 #[tokio::test]
 async fn dropped_copy_gives_way_to_the_upload() {

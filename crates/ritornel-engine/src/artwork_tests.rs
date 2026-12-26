@@ -340,10 +340,20 @@ fn offer_with_another_address_is_downloaded_again() {
         cassette_only: false,
         offers: vec![moved("front"), stays],
     };
+    let shown = || {
+        let record = rig.library.artwork_record(ArtworkOf::Cover(release));
+        record.unwrap().unwrap().shown.unwrap()
+    };
+    let small = shown();
+    assert_eq!(small.image, art);
     assert!(rig.library.store_artwork_answer(answer.clone()).unwrap());
     let offers = "SELECT reference, status, image_id IS NULL FROM artwork_offer
                   ORDER BY source_order";
     assert_eq!(rig.rows(offers), ["front|pending|1", "back|stored|0"]);
+    // Nor is the size of the smaller one that of the larger.
+    let sizes = "SELECT reference, coalesce(width, 0), coalesce(height, 0) FROM artwork_offer
+                 ORDER BY source_order";
+    assert_eq!(rig.rows(sizes), ["front|0|0", "back|600|600"]);
     assert_eq!(on_the_wall(&rig), None);
     // Nothing else has the smaller one.
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
@@ -355,6 +365,12 @@ fn offer_with_another_address_is_downloaded_again() {
     assert!(rig.library.store_artwork_answer(answer).unwrap());
     assert_eq!(rig.rows(offers), ["front|stored|0", "back|stored|0"]);
     assert_eq!(on_the_wall(&rig), Some(larger));
+    // What was to hide the smaller one leaves this, which has the same name.
+    let hide = |shown| rig.library.hide_artwork(ArtworkOf::Cover(release), shown);
+    hide(small).unwrap();
+    assert_eq!(on_the_wall(&rig), Some(larger));
+    hide(shown()).unwrap();
+    assert_eq!(on_the_wall(&rig), None);
 }
 
 #[test]
@@ -378,7 +394,7 @@ fn credit_without_a_link_is_stored_and_shown() {
         .artwork_record(ArtworkOf::Cover(release))
         .unwrap()
         .unwrap();
-    assert_eq!(record.answers[0].offers[0].0.credit, credit);
+    assert_eq!(record.answers[0].offers[0].offer.credit, credit);
     let front = offer(release, KeyKind::Names, "front");
     show(&rig, &covers(&rig), &front, png(80, [200, 30, 30]));
     let album = AlbumRef::Release { id: release.into() };
