@@ -158,9 +158,9 @@ pub fn external(id: &Identifier) -> ExternalId {
 }
 
 /// Whether `other`, which `release` is linked to at another service, is the
-/// same album: by the test that some files have to pass to be of a release,
-/// with `other` in the place of the files. A length that either does not give
-/// says nothing against it.
+/// same album: by the strict test that some files have to pass to be of a
+/// release that no ID names, with `other` in the place of the files. A length
+/// that either does not give says nothing against it.
 ///
 /// The files themselves are not compared. What is fetched belongs to the
 /// release and not to one copy of it, and a copy may miss a track today.
@@ -175,6 +175,7 @@ pub fn is_same_album(
         title: track.title,
         artist: String::new(),
         length_ms: track.length_ms,
+        hidden: false,
     });
     let mut album = Album {
         names: vec![other.title],
@@ -197,7 +198,7 @@ pub fn is_same_album(
     for length in lengths {
         length.get_or_insert(1);
     }
-    fit(&album, &release, policy.limits())
+    fit(&album, &release, policy.limits()).map(drop)
 }
 
 /// All the editions of an album, those most like `like` first, which are those
@@ -301,6 +302,7 @@ mod tests {
             title: title.to_owned(),
             album_title: None,
             version_notes: Vec::new(),
+            disambiguation: None,
             artists: vec![artist.clone()],
             album_artists: vec![artist],
             pressing: Pressing::default(),

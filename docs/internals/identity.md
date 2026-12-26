@@ -43,9 +43,11 @@ On the hub, `apps/server/src/watch.rs` watches all music roots and artist pictur
 
 ## Extraction and normalization
 
-### Tag extraction (`extract.rs`, `EXTRACTOR_VERSION = 5`)
+### Tag extraction (`extract.rs`, `EXTRACTOR_VERSION = 6`)
 
 `extract` is a pure function converting a stored `Payload` into `Claim` records cached in `source_item_facts` (`claims_json`, `has_mbid`, and `has_original_date_year`, keyed by `revision_id` and `extractor_version`) across Vorbis comments (FLAC/Ogg), ID3v2 (including ID3v2.2 three-letter frames), ID3v1, APEv2, and MP4 atoms (including freeform `----` atoms as `<mean>:<name>`). When a file carries multiple tag blocks, each field is taken from the highest-priority block that supplies it (container-native first, ID3v2/APE next, ID3v1 last). Missing title tags fall back to `Source::Inferred` from the filename at lower precedence than `Source::FileTags`. Each value of a multi-valued tag is its own claim, in the file's order, so the artist lists Picard and beets write beside the credit as written (`ARTISTS` and `ALBUMARTISTS`, as `TXXX` frames in ID3v2 and freeform atoms in MP4) read as `Facts::artists` and `Facts::album_artists`, one name per value. These lists and the artist and album artist MBIDs keep every value in its place, a repeated one too, and are read from the one tag name their block holds first, so names and MBIDs pair by position (`extract::listed`). White space and NUL terminators around a tag value are trimmed, so a value of nothing else is no value.
+
+**A track may be numbered 0,** as one hidden before its disc's first is. The number of a disc, and either total, is 1 at least. A track number of 0 is left out when a total is given and is 0 too, or when the file's name begins with another number (`03 Relay.flac`), as some taggers write 0 for want of one. The name `1-00 Tin Overture.flac` begins with its disc's number and does not count against it. The reader of MP4 files leaves a 0 out of `trkn`, so an atom with a total alone is kept as `0/12`. A track number that a listener corrects is 1 at least, or none.
 
 ### Name normalization (`normalize.rs`, `NORMALIZER_VERSION = 3`)
 

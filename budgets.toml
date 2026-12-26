@@ -135,7 +135,13 @@
 # Showing who made an album on its page adds 924, all in the desktop: 911 in the
 # app, and 13 for the accessible name of a shared button and whether what it
 # opens is open.
-max_shipped_loc = 242308
+# Letting an ID attach a release that fits less than exactly adds 290: the tiers,
+# their order, the looser test and tracks numbered 0 in the domain (233), a better
+# match of a later step and what an upgraded policy keeps in the engine (30),
+# which files are numbered 0 and what is stored of a match in the catalogue (19),
+# the 0 of an MP4 file in the audio reader (7), and a release's disambiguation
+# apart from its album's notes in the sources (1).
+max_shipped_loc = 242598
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -333,7 +339,10 @@ shipped = true
 # Telling copies of a track, the disc and track number that each file has, names
 # of symbols alone, and the sheet of an enhanced CD whose files were renamed add
 # 47.
-max_loc = 13608
+# How well a release fits, the order of those that do, the looser test for one
+# that an ID names, the media of a set that are the files' discs, and tracks
+# numbered 0 add 233.
+max_loc = 13841
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -343,12 +352,17 @@ shipped = true
 # Reading what an album's credits are made from adds 194.
 # Counting the releases by what is decided about them adds 65.
 # Identifying the copies of a track as one adds 42.
-max_loc = 16433
+# Telling the files that are numbered 0, and storing a release's disambiguation
+# and the track count of a whole set, add 19.
+max_loc = 16452
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
-max_loc = 12300
+# Keeping a looser match until a later step has a better one, and what the policy
+# before found through an upgrade, and a release's disambiguation, add 30
+# (12290 -> 12320).
+max_loc = 12320
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -403,7 +417,8 @@ shipped = true
 # The address of its pages adds 8.
 # Its key and its name add 2, and which IDs are of its releases 3.
 # Its pace as a constant of its own adds 1.
-max_loc = 916
+# The disambiguation that it does not have adds 1.
+max_loc = 917
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -429,7 +444,8 @@ shipped = true
 # service adds 20.
 # The album that a release is of adds 1.
 # Telling the failures that last adds 32.
-max_loc = 944
+# A release's disambiguation, apart from its album's notes, adds 2.
+max_loc = 946
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

@@ -27,10 +27,14 @@ pub(crate) struct StoredMatch {
     album_title: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     version_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disambiguation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     artists: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tracks: Vec<StoredTrack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edition_track_count: Option<usize>,
 }
 
 /// A [`CandidateTrack`].
@@ -58,8 +62,10 @@ impl From<&Candidate> for StoredMatch {
             link,
             album_title,
             version_notes,
+            disambiguation,
             artists,
             tracks,
+            edition_track_count,
         } = of.clone();
         let tracks = tracks.into_iter().map(|track| {
             let CandidateTrack {
@@ -82,8 +88,10 @@ impl From<&Candidate> for StoredMatch {
             link,
             album_title,
             version_notes,
+            disambiguation,
             artists,
             tracks: tracks.collect(),
+            edition_track_count,
         }
     }
 }
@@ -111,8 +119,10 @@ impl StoredMatch {
             link: self.link,
             album_title: self.album_title,
             version_notes: self.version_notes,
+            disambiguation: self.disambiguation,
             artists: self.artists,
             tracks: tracks.collect(),
+            edition_track_count: self.edition_track_count,
         }
     }
 }
@@ -147,12 +157,14 @@ mod tests {
             link: Some("https://tin.example/2".to_owned()),
             album_title: Some("Tin Weather Nights".to_owned()),
             version_notes: texts(&["Live"]),
+            disambiguation: None,
             artists: texts(&["Moss Arcade"]),
             tracks: vec![
                 track("Static", Some(4_000), true),
                 track("Rain Desk", Some(180_000), false),
                 track("Relay", None, false),
             ],
+            edition_track_count: None,
         }
     }
 
@@ -189,6 +201,23 @@ mod tests {
             let read: StoredMatch = serde_json::from_str(json).unwrap();
             assert_eq!(read.candidate(of.edition.clone(), of.album.clone()), of);
         }
+    }
+
+    /// Rows without them have neither.
+    #[test]
+    fn note_and_whole_count_are_kept_where_there_are_any() {
+        let part = Candidate {
+            disambiguation: Some("demo tape".to_owned()),
+            edition_track_count: Some(6),
+            ..release()
+        };
+        let json = serde_json::to_string(&StoredMatch::from(&part)).unwrap();
+        assert!(json.contains(r#""disambiguation":"demo tape","#), "{json}");
+        assert!(json.ends_with(r#""editionTrackCount":6}"#), "{json}");
+        let read: StoredMatch = serde_json::from_str(&json).unwrap();
+        let read = read.candidate(part.edition.clone(), part.album.clone());
+        assert_eq!(read.summary().track_count, 6);
+        assert_eq!(read, part);
     }
 
     #[test]

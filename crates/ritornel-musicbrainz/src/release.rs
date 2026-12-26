@@ -269,8 +269,6 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
     }
 
     let group = &release.release_group;
-    let mut version_notes = group.secondary_types.clone();
-    version_notes.extend(Some(release.disambiguation).filter(|note| !note.is_empty()));
     let mut links = Vec::new();
     for relation in release.relations.iter().chain(&group.relations) {
         if let Target::Url { url } = &relation.target
@@ -291,7 +289,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         album_title: Some(&group.title)
             .filter(|title| **title != release.title)
             .cloned(),
-        version_notes,
+        version_notes: group.secondary_types.clone(),
+        disambiguation: Some(release.disambiguation).filter(|note| !note.is_empty()),
         title: release.title,
         artists: contributors(&release.artist_credit),
         album_artists: contributors(&group.artist_credit),
@@ -805,12 +804,14 @@ mod tests {
         let album = ExternalId::new("musicbrainz:release-group", mbid(2));
         assert_eq!(plain.album, Some(album));
         assert_eq!(plain.version_notes, [""; 0]);
+        assert_eq!(plain.disambiguation, None);
         noted["disambiguation"] = json!("rough mixes");
         noted["release-group"]["secondary-types"] = json!(["Live", "Remix"]);
         noted["release-group"]["title"] = noted["title"].clone();
         let read = read(&noted);
         assert_eq!(read.album_title, None);
-        assert_eq!(read.version_notes, ["Live", "Remix", "rough mixes"]);
+        assert_eq!(read.version_notes, ["Live", "Remix"]);
+        assert_eq!(read.disambiguation.as_deref(), Some("rough mixes"));
     }
 
     #[test]

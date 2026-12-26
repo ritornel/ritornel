@@ -184,6 +184,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
         // Discogs says of a version is in the title.
         album_title: None,
         version_notes: Vec::new(),
+        disambiguation: None,
         album_artists: artists.clone(),
         artists,
         pressing: Pressing::new(formats, release.country, year),

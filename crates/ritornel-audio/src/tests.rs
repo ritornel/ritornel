@@ -208,6 +208,18 @@ fn an_mp4_track_number_equal_to_the_total_keeps_both_fields() {
 }
 
 #[test]
+fn mp4_track_number_of_0_keeps_its_total_apart() {
+    let mut bytes = include_bytes!("../../../fixtures/audio/a.m4a").to_vec();
+    let trkn = bytes.windows(4).position(|w| w == b"trkn").unwrap();
+    bytes[trkn + 22..trkn + 26].copy_from_slice(&[0, 0, 0, 12]);
+    let mut format = probe(Box::new(Cursor::new(bytes)), &Hint::new()).unwrap();
+    let mut tags = metadata(format.as_mut()).0;
+    tags.retain(|tag| tag.key == "trkn");
+    let values: Vec<_> = tags.into_iter().flat_map(|tag| tag.values).collect();
+    assert_eq!(values, ["0/12"]);
+}
+
+#[test]
 fn credits_dates_work_and_lyrics_survive_id3_reading() {
     let keys = [
         "TCOM", "TEXT", "TPE3", "TPE4", "TPUB", "TDOR", "TDRC", "TDRL", "TSRC", "TSST", "GRP1",
