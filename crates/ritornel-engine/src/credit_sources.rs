@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use ritornel_catalog::artist_ids::{ArtistReader, CreditedArtist};
 pub use ritornel_catalog::credit_store::{
     Asked, Choice, Credited, Document, Matched, Said, Subject,
 };
@@ -82,6 +83,32 @@ pub fn credits_in(document: &Document) -> Option<ReleaseCredits> {
         Said::Absent | Said::Unreadable => None,
     }
 }
+
+/// The catalog can read the release artists without depending on a source.
+pub(crate) const ARTISTS: ArtistReader = ArtistReader {
+    valid: |id| ritornel_source::is_mbid(id) && !ritornel_source::is_placeholder(id),
+    read: |body| {
+        let Some(release) = read(body) else {
+            return Vec::new();
+        };
+        release
+            .artists
+            .into_iter()
+            .map(|artist| {
+                let mbid = artist
+                    .ids
+                    .iter()
+                    .find_map(|id| id.mbid_of(crate::artwork::ARTIST));
+                CreditedArtist {
+                    name: artist.name,
+                    own_name: artist.own_name,
+                    mbid: mbid
+                        .filter(|id| !artist.placeholder && !ritornel_source::is_placeholder(id)),
+                }
+            })
+            .collect()
+    },
+};
 
 /// What is known of what is stored, for as many albums as are looked at.
 #[derive(Debug, Default)]

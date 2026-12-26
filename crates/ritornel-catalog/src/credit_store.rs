@@ -35,6 +35,13 @@ pub struct Subject {
     pub id: Identifier,
 }
 
+impl Subject {
+    /// Whether these credits can identify the artists of a matched release.
+    pub fn is_musicbrainz_release(&self) -> bool {
+        self.source == "musicbrainz" && self.id.scheme == crate::artist_ids::RELEASE
+    }
+}
+
 /// What a source said about one release, or that it can say nothing about an
 /// album.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,7 +494,24 @@ impl Catalog {
         if documents.is_empty() {
             return Ok(());
         }
-        self.write_credits(move |write| write_documents(write, &documents, is_readable))
+        let rules = self.artwork;
+        self.write_credits(move |write| {
+            write_documents(write, &documents, is_readable)?;
+            let changed: BTreeSet<_> = documents
+                .iter()
+                .map(|doc| &doc.of)
+                .filter(|of| of.is_musicbrainz_release())
+                .map(|of| &of.id)
+                .collect();
+            if !changed.is_empty() {
+                let matched = matches(write.connection())?;
+                let releases = matched.into_iter().filter_map(|(row, ids)| {
+                    changed.contains(ids.edition.as_ref()?).then_some(row)
+                });
+                crate::artwork_store::settle_artists(write, releases, rules)?;
+            }
+            Ok(())
+        })
     }
 
     /// Stores what a source said that an artist is and links to. Where that is somebody
@@ -619,7 +643,7 @@ fn is_found(
 
 /// The text of a document. One that is damaged has none, which no reader takes
 /// for a document: that is no failure of the database.
-fn unpacked(packed: Vec<u8>) -> String {
+pub(crate) fn unpacked(packed: Vec<u8>) -> String {
     let text = cold::decode(&packed).ok();
     let text = text.and_then(|text| String::from_utf8(text).ok());
     text.unwrap_or_default()

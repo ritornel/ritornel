@@ -267,7 +267,7 @@ pub type HistoryInputHook =
 
 /// Runs inside the transaction of every catalog projection, once what it changed is
 /// written: for what goes by the files and the art that a release has now.
-pub type ProjectedHook = fn(&Write<'_>) -> Result<(), Error>;
+pub type ProjectedHook = Arc<dyn Fn(&Write<'_>) -> Result<(), Error> + Send + Sync>;
 
 /// What `library_meta` says: which library this is, which server may write
 /// it, and how far it has come.
