@@ -12,15 +12,17 @@ Three tables in `library.db` have it. Each row goes by a subject: what the pictu
 |---|---|---|
 | `artwork_lookup` | What a source said when it was asked by one key: it has pictures, or none. A source that could not say has no row. | The match that the key came from is refused. Its offers go with it |
 | `artwork_offer` | One picture of such an answer: its reference, address, credit, and how far its download is (`pending`, `stored` or `dropped`) | Its lookup goes, or a new answer to the same key is without it |
-| `artwork_display` | The downloaded picture that shows for a subject, or that none is to (`override_own`) | No stored offer has its picture any more, or the cache has lost the bytes |
+| `artwork_display` | The downloaded picture that shows for a subject, or that none is to (`override_own`) | No stored offer that counts has its picture any more, or the cache has lost the bytes |
 
 What is wanted and what shows are apart. The first two say what there is to download, and are the same whatever the cache holds. A row of `artwork_display` names a picture only once the cache has a file of the right length for it (`Covers::show_fetched_cover`), and showing what shows already writes nothing.
 
-**An override** (`override_own = 1`) goes before the album's own art: with a picture it is a listener's pick, and without one the album shows none. A cover that is found leaves it as it is. Nothing writes an override yet.
+**An override** (`override_own = 1`) goes before the album's own art: with a picture it is a listener's pick, and without one the album shows none. A cover that is found leaves it as it is, and so do a new answer and a refused match. Nothing writes an override yet.
 
 A picture that was downloaded has an `image` row, as any other has, with its colour. `image.content_hash` is the BLAKE3 of the bytes, so a picture that a file has too is one row. The row goes with the last file, portrait, offer or display that has it.
 
 **A refused match takes its covers with it.** `Catalog::refuse_match` deletes the lookups and offers that were found by the refused release or its album, in the transaction of the refusal. When the cover that shows was one of them, none shows. A picture that the names had found as well stays, and from then on may be another edition's.
+
+**An offer that a match found counts only while that match is in force:** the one a listener chose, or else the one that was attached and not refused (`match_in_force`). Undoing a match leaves its rows, and they neither keep a cover nor give it their credit when a refusal or a new answer settles what shows.
 
 **Nothing takes the place of a cover that goes.** That holds for a refused match and for a new answer that is without it. The rows do not say which cover comes next, which is for `CoverPolicy`, nor whether its bytes are held, which is for the cache.
 

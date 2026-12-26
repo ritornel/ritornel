@@ -14,6 +14,7 @@ use crate::covers::{FetchedPicture, image_row};
 use crate::curation_store::release_row;
 use crate::identification::public_id;
 use crate::library_store::Write;
+use crate::match_row::match_in_force;
 use crate::{Catalog, Error, Id, WriteRequest};
 
 /// The BLAKE3 hash of a picture's bytes: its `image.content_hash`.
@@ -72,36 +73,38 @@ pub struct OfferId {
     pub reference: String,
 }
 
-/// Which offers a cover that shows may go by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FoundBy {
-    Any,
-    /// A match was refused, so none is in force that a cover could come from.
-    Names,
-}
-
 /// Clears what shows for a release where no stored offer has it any more, and
-/// else says of it what those that do say. Nothing takes its place here:
+/// else says of it what those that do say. An offer that was found by a match
+/// counts only while that match is in force, and what a listener picked is left as
+/// it is. Nothing takes the place of a cover here:
 /// [`CoverPolicy`](ritornel_domain::artwork::CoverPolicy) picks the next cover,
 /// and [`Covers`](crate::covers::Covers) knows whether its bytes are held. Says
 /// whether anything changed.
-fn settle(write: &Write<'_>, release: i64, by: FoundBy) -> Result<bool, Error> {
+fn settle(write: &Write<'_>, release: i64) -> Result<bool, Error> {
+    let connection = write.connection();
+    let (edition, album) = match_in_force(connection, release)?
+        .map(|of| (of.edition, of.album))
+        .unwrap_or_default();
+    let (edition_scheme, edition) = edition.map(|id| (id.scheme, id.value)).unzip();
+    let (album_scheme, album) = album.map(|id| (id.scheme, id.value)).unzip();
     let offers = "FROM artwork_offer o
          JOIN artwork_lookup l USING (subject_kind, subject_key, source, key_kind, lookup_key)
          WHERE o.subject_kind = d.subject_kind AND o.entity_id = d.entity_id
            AND (o.image_id, o.source, o.reference) = (d.image_id, d.source, d.reference)
-           AND (:any OR l.match_scheme IS NULL)";
+           AND (l.match_scheme IS NULL OR (l.match_scheme, l.match_value) IN (
+             VALUES (:edition_scheme, :edition), (:album_scheme, :album)))";
     let said = format!("(SELECT min(o.edition_unsure), o.credit_line, o.credit_url {offers})");
     let shows = "d.subject_kind = 'album_cover' AND d.entity_id = :release
-           AND d.image_id IS NOT NULL";
-    let connection = write.connection();
-    let any = by == FoundBy::Any;
+           AND d.image_id IS NOT NULL AND d.override_own = 0";
     let cleared = connection.execute(
         &format!(
             "DELETE FROM artwork_display AS d
              WHERE {shows} AND NOT EXISTS (SELECT 1 {offers})"
         ),
-        named_params! { ":release": release, ":any": any },
+        named_params! {
+            ":release": release, ":edition_scheme": edition_scheme, ":edition": edition,
+            ":album_scheme": album_scheme, ":album": album,
+        },
     )?;
     let updated = connection.execute(
         &format!(
@@ -109,7 +112,10 @@ fn settle(write: &Write<'_>, release: i64, by: FoundBy) -> Result<bool, Error> {
              SET (edition_unsure, credit_line, credit_url) = {said}, rev = :rev
              WHERE {shows} AND (edition_unsure, credit_line, credit_url) IS NOT {said}"
         ),
-        named_params! { ":release": release, ":any": any, ":rev": write.rev() },
+        named_params! {
+            ":release": release, ":edition_scheme": edition_scheme, ":edition": edition,
+            ":album_scheme": album_scheme, ":album": album, ":rev": write.rev(),
+        },
     )?;
     Ok(cleared + updated > 0)
 }
@@ -159,7 +165,7 @@ pub(crate) fn forget_found_by<'a>(
             of,
         )?;
     }
-    if settle(write, release, FoundBy::Names)? || gone > 0 {
+    if settle(write, release)? || gone > 0 {
         write.touch(InvalidationSet::ARTWORK);
     }
     prune(connection, &images)
@@ -256,7 +262,7 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
     for image in gone.query_map(of, |row| row.get::<_, Option<i64>>("image_id"))? {
         images.extend(image?);
     }
-    settle(write, release, FoundBy::Any)?;
+    settle(write, release)?;
     prune(connection, &images)
 }
 

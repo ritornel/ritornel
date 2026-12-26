@@ -139,13 +139,13 @@
 # Which cover comes first adds 370: the order as a policy and the next step down
 # it in the domain (246), and what an album's covers are looked for by in the
 # engine (124).
-# Storing covers, caching their pictures and showing them adds 824: the lookups,
+# Storing covers, caching their pictures and showing them adds 843: the lookups,
 # the offers and what shows in the library, and the cache with its limit and the
-# check at start (775 in the catalogue, which now writes every `image` row in one
+# check at start (794 in the catalogue, which now writes every `image` row in one
 # place), the migrations and the bit for a change in the store (11), the joins of
 # the history (23) and of playback (8), the check in the server (5), and the types
 # handed on by the engine (2).
-max_shipped_loc = 243276
+max_shipped_loc = 243295
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -352,8 +352,8 @@ shipped = true
 # Reading what an album's credits are made from adds 194.
 # Counting the releases by what is decided about them adds 65.
 # Identifying the copies of a track as one adds 42.
-# Storing covers from online services and caching their pictures adds 775.
-max_loc = 17208
+# Storing covers from online services and caching their pictures adds 794.
+max_loc = 17227
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

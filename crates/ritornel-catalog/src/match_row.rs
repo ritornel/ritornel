@@ -16,8 +16,8 @@ use serde::Serialize;
 
 use crate::curation_store::corrected_files;
 use crate::identification::public_id;
-use crate::identification_store::{StoredDecision, decision_about, matched};
-use crate::match_decisions::{ByHand, Standing};
+use crate::identification_store::{DecisionOutcome, StoredDecision, decision_about, matched};
+use crate::match_decisions::{ByHand, Standing, by_hand_about};
 use crate::resolver_task::unsigned;
 use crate::{Error, Id};
 
@@ -445,6 +445,21 @@ pub(crate) fn outcome(found: Option<&StoredDecision>, on: &ByHand) -> Identifica
 pub(crate) fn found(connection: &Connection, release: i64, on: &ByHand) -> Result<Found, Error> {
     let found = decision_about(connection, release)?;
     Ok(found.filter(|(found, _)| !is_refused(found, on)))
+}
+
+/// What the release of this row is matched to: what a listener chose, or else what
+/// was attached and not refused. A suggestion is no match.
+pub(crate) fn match_in_force(
+    connection: &Connection,
+    release: i64,
+) -> Result<Option<Summary>, Error> {
+    let on = by_hand_about(connection, release)?;
+    if let Some(choice) = &on.chosen {
+        return Ok(Some(choice.record.summary()));
+    }
+    let found = found(connection, release, &on)?.map(|(found, _)| found);
+    let attached = found.filter(|found| found.outcome == DecisionOutcome::Attached);
+    Ok(attached.and_then(|found| found.matched.map(|of| of.summary())))
 }
 
 /// Whether the listener refused what was found, or the album of it.

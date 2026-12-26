@@ -177,6 +177,80 @@ async fn cover_of_an_undone_match_does_not_come_back() {
     }
 }
 
+/// An undone match, the one in force and the names all found the picture that
+/// shows. The undone one neither keeps it nor has its credit shown.
+#[tokio::test]
+async fn undone_match_does_not_keep_a_cover() {
+    let (rig, release) = attached_match().await;
+    let covers = covers(&rig);
+    let found = |kind, matched: Option<&str>, credit: &str| {
+        let key = AskedBy {
+            value: format!("the key of {credit}"),
+            ..by(kind)
+        };
+        let answer = CoverAnswer {
+            release,
+            by: key.clone(),
+            matched: matched.map(|value| id(MUSICBRAINZ, value)),
+            cassette_only: false,
+            offers: vec![CoverOffer {
+                reference: "a".to_owned(),
+                address: "https://pictures.invalid/a".to_owned(),
+                size: None,
+                credit: Some((credit.to_owned(), "https://pictures.invalid".to_owned())),
+            }],
+        };
+        rig.library.store_cover_answer(answer.clone()).unwrap();
+        let of = OfferId {
+            release,
+            by: key,
+            reference: "a".to_owned(),
+        };
+        show(&rig, &covers, &of, png(80, [200, 30, 30]));
+        answer
+    };
+    let shown = || rig.rows("SELECT credit_line, edition_unsure FROM artwork_display");
+    let undone = by_hand::choose(&rig.library, 1, release, "2").unwrap();
+    found(KeyKind::Barcode, Some("2"), "undone");
+    by_hand::undo(&rig.library, 2, undone).unwrap();
+    by_hand::choose(&rig.library, 3, release, "1").unwrap();
+    let names = found(KeyKind::Names, None, "names");
+    found(KeyKind::Barcode, Some("1"), "accepted");
+    assert_eq!(shown(), ["accepted|0"]);
+    refuse(&rig, release);
+    assert_eq!(shown(), ["names|1"]);
+    let empty = CoverAnswer {
+        offers: Vec::new(),
+        ..names
+    };
+    rig.library.store_cover_answer(empty).unwrap();
+    assert_eq!(shown(), [""; 0]);
+    assert_eq!(on_the_wall(&rig), None);
+}
+
+/// Nothing found or refused says anything of a cover that the listener picked.
+#[tokio::test]
+async fn picked_cover_stays_as_it_is() {
+    let (rig, release) = attached_match().await;
+    let covers = covers(&rig);
+    offered(&rig, release, &[(KeyKind::Barcode, "a")]);
+    let front = offer(release, KeyKind::Barcode, "a");
+    let art = show(&rig, &covers, &front, png(80, [200, 30, 30]));
+    let pick = "UPDATE artwork_display SET override_own = 1, credit_line = 'picked'";
+    crate::invent::testing::tamper(&rig.library, pick);
+    let shown = || rig.rows("SELECT * FROM artwork_display");
+    let picked = shown();
+    // Offered with another credit, not offered, and of a refused match.
+    offered(&rig, release, &[(KeyKind::Barcode, "a")]);
+    assert_eq!(shown(), picked);
+    let matched = Some(id(MUSICBRAINZ, "1"));
+    answer(&rig.library, release, KeyKind::Barcode, matched, &[]);
+    assert_eq!(shown(), picked);
+    refuse(&rig, release);
+    assert_eq!(shown(), picked);
+    assert_eq!(on_the_wall(&rig), Some(art));
+}
+
 /// It was on its way when the match was refused.
 #[tokio::test]
 async fn late_picture_of_a_refused_match_is_not_stored() {
