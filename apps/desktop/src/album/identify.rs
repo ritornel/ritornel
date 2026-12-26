@@ -130,6 +130,24 @@ impl Sheet {
     }
 
     fn compared(&mut self, result: MatchComparisons) {
+        if let Some(loaded) = &mut self.editions {
+            // The hub groups pressings within each page. Keep the first occurrence
+            // of each edition across pages so the selected row never moves.
+            for next in result.comparisons {
+                if let Some(id) = &next.candidate.edition
+                    && loaded
+                        .comparisons
+                        .iter()
+                        .any(|of| of.candidate.edition.as_ref() == Some(id))
+                {
+                    continue;
+                }
+                loaded.comparisons.push(next);
+            }
+            loaded.more = result.more;
+            loaded.next_offset = result.next_offset;
+            return;
+        }
         self.selected = if matches!(self.view, View::Current(_)) {
             result
                 .comparisons
@@ -297,15 +315,34 @@ impl Album {
                 let params = IdentificationCompareParams { release_id };
                 sheet.read::<IdentificationCompare>(&self.net, params, Sheet::compared, cx);
             }
-            View::Current(album) | View::Editions(album) => {
-                let params = IdentificationEditionsParams {
-                    release_id,
-                    album: album.clone().into(),
-                    offset: None,
-                };
-                sheet.read::<IdentificationEditions>(&self.net, params, Sheet::compared, cx);
-            }
+            View::Current(_) | View::Editions(_) => self.load_editions(cx),
         }
+    }
+
+    fn load_editions(&mut self, cx: &mut Context<Self>) {
+        if self.deciding() || !self.net.changes_library {
+            return;
+        }
+        let Some(sheet) = &mut self.identify else {
+            return;
+        };
+        let (View::Current(album) | View::Editions(album)) = &sheet.view else {
+            return;
+        };
+        if sheet.reading.is_some() {
+            return;
+        }
+        let offset = match &sheet.editions {
+            None => None, // Older hubs reject even an explicit zero.
+            Some(loaded) if loaded.next_offset.is_some() => loaded.next_offset,
+            Some(_) => return,
+        };
+        let params = IdentificationEditionsParams {
+            release_id: sheet.release,
+            album: album.clone().into(),
+            offset,
+        };
+        sheet.read::<IdentificationEditions>(&self.net, params, Sheet::compared, cx);
     }
 
     fn back_to_albums(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -369,7 +406,7 @@ impl Album {
                 .text_size(px(theme::text::CONTROL))
                 .child(sheet.header(cx))
                 .children(sheet.controls(self, window, cx))
-                .children(sheet.results(cx))
+                .children(sheet.results(self, cx))
                 .children(sheet.footer(self, cx))
         });
         let backdrop = div()
@@ -454,7 +491,10 @@ impl Sheet {
         )
     }
 
-    fn results(&self, cx: &mut Context<Album>) -> Option<Div> {
+    fn results(&self, page: &Album, cx: &mut Context<Album>) -> Option<Div> {
+        if let Some(editions) = &self.editions {
+            return Some(self.edition_list(editions, page.deciding(), cx));
+        }
         if let Some(error) = &self.error {
             return Some(
                 div()
@@ -534,10 +574,15 @@ impl Sheet {
                 ),
             );
         }
-        let editions = self.editions.as_ref()?;
-        let Some(selected) = self.selected() else {
-            return Some(div().child("No editions found"));
-        };
+        None
+    }
+
+    fn edition_list(
+        &self,
+        editions: &MatchComparisons,
+        deciding: bool,
+        cx: &mut Context<Album>,
+    ) -> Div {
         let rows = editions.comparisons.iter().enumerate().map(|(i, of)| {
             let current = matches!(
                 self.outcome,
@@ -570,27 +615,61 @@ impl Sheet {
             )
         });
         let more = (editions.more > 0).then(|| {
-            let more = words::plural(editions.more.into(), "more edition");
-            div().px(px(10.)).child(format!("{more} on MusicBrainz"))
+            let count = words::plural(editions.more.into(), "more edition");
+            div().px(px(10.)).child(format!("{count} on MusicBrainz"))
         });
-        Some(
-            div()
+        let paged = editions.next_offset.is_some() && self.view != View::Review;
+        let mut list = div()
+            .id("edition-list")
+            .debug_selector(|| "edition-list".into())
+            .flex_none()
+            .max_h(px(132.))
+            .overflow_y_scroll()
+            .children(rows);
+        let mut body = div().flex().flex_col().min_h_0().gap(px(12.));
+        if paged {
+            let label = if self.error.is_some() {
+                "Try again"
+            } else {
+                "Load more editions"
+            };
+            let button = Button::new("more-editions", label, Role::Quiet)
+                .compact()
+                .busy(self.reading.is_some())
+                .disabled(deciding)
+                .on_click(cx.listener(|page, _, _, cx| page.load_editions(cx)));
+            let note = self.error.as_ref().map(|why| {
+                div()
+                    .debug_selector(|| "edition-error".into())
+                    .text_color(theme::fail_text())
+                    .child(why.clone())
+            });
+            let controls = div()
+                .flex_none()
                 .flex()
-                .flex_col()
-                .min_h_0()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .id("edition-list")
-                        .debug_selector(|| "edition-list".into())
-                        .flex_none()
-                        .max_h(px(132.))
-                        .overflow_y_scroll()
-                        .children(rows)
-                        .children(more),
-                )
-                .child(tracks::table(selected, self.selected)),
-        )
+                .items_center()
+                .gap(px(8.))
+                .child(button)
+                .children(note.or(more));
+            body = body.child(list).child(controls);
+        } else {
+            list = list.children(more);
+            body = body.child(list);
+        }
+        let lookup = words::credits::lookup(editions);
+        if let Some(note) = lookup {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "lookup-note".into())
+                    .child(note),
+            );
+        }
+        match self.selected() {
+            Some(selected) => body.child(tracks::table(selected, self.selected, editions)),
+            None if !paged => body.child("No editions found"),
+            None => body,
+        }
     }
 
     fn footer(&self, page: &Album, cx: &mut Context<Album>) -> Option<Div> {

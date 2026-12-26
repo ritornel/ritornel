@@ -9,7 +9,7 @@ use gpui::{
     Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px,
 };
-use ritornel_contract::{AlbumCandidate, ComparedRow, ComparedTrack, Comparison};
+use ritornel_contract::{AlbumCandidate, ComparedRow, ComparedTrack, Comparison, MatchComparisons};
 
 pub(super) fn album_facts(album: &AlbumCandidate, local: u32) -> Div {
     let mut facts = vec![album.artist.clone()];
@@ -130,7 +130,8 @@ fn cell(track: Option<&ComparedTrack>, row: &ComparedRow, absent: &'static str) 
     )
 }
 
-pub(super) fn table(of: &Comparison, index: usize) -> Div {
+pub(super) fn table(of: &Comparison, index: usize, result: &MatchComparisons) -> Div {
+    let details = words::credits::comparison_details(result, &of.candidate);
     let diagnosis = diagnosis(of);
     let title = div()
         .flex_none()
@@ -138,7 +139,7 @@ pub(super) fn table(of: &Comparison, index: usize) -> Div {
         .font_weight(theme::text::WEIGHT_MEDIUM)
         .debug_selector(move || format!("diagnosis-{index}"))
         .child(diagnosis);
-    if of.rows.is_empty() {
+    if of.rows.is_empty() && details.is_none() {
         return title;
     }
     let pair = || {
@@ -148,13 +149,14 @@ pub(super) fn table(of: &Comparison, index: usize) -> Div {
             .gap(px(28.))
             .py(px(4.))
     };
+    let (local, theirs) = details.unwrap_or_else(|| ("Your files".into(), "MusicBrainz".into()));
     let headings = pair()
         .flex_none()
         .text_size(px(theme::text::LABEL))
         .border_b_1()
         .border_color(theme::line())
-        .child(div().flex_1().child("Your files"))
-        .child(div().flex_1().child("MusicBrainz"));
+        .child(div().flex_1().min_w_0().truncate().child(local))
+        .child(div().flex_1().min_w_0().truncate().child(theirs));
     let discs = |row: &ComparedRow| {
         (
             row.local.as_ref().map(|t| t.disc),
