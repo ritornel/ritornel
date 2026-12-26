@@ -158,9 +158,8 @@ pub fn external(id: &Identifier) -> ExternalId {
 }
 
 /// Whether `other`, which `release` is linked to at another service, is the
-/// same album: by the strict test that some files have to pass to be of a
-/// release that no ID names, with `other` in the place of the files. A length
-/// that either does not give says nothing against it.
+/// same album. Only lengths have the tolerance of an ID. A length that either
+/// does not give says nothing against it.
 ///
 /// The files themselves are not compared. What is fetched belongs to the
 /// release and not to one copy of it, and a copy may miss a track today.
@@ -198,7 +197,7 @@ pub fn is_same_album(
     for length in lengths {
         length.get_or_insert(1);
     }
-    fit(&album, &release, policy.limits()).map(drop)
+    fit(&album, &release, policy.link_limits()).map(drop)
 }
 
 /// All the editions of an album, those most like `like` first, which are those
@@ -397,6 +396,47 @@ mod tests {
             let theirs = release("2", "Tin Weather", &theirs);
             assert_eq!(is_same_album(&ours, &theirs, &policy), Ok(()));
         }
+    }
+
+    #[test]
+    fn direct_link_relaxes_only_lengths() {
+        let policy = Policy::shipped().unwrap();
+        let ours = release("1", "Tin Weather", &LENGTHS);
+        let mut linked = release("2", "Tin Weather", &LENGTHS);
+        let test = |other: &ReleaseCredits| is_same_album(&ours, other, &policy);
+        linked.tracks[0].length = Some(Duration::from_millis(185_300));
+        assert_eq!(test(&linked), Ok(()));
+        linked.tracks[2].length = Some(Duration::from_secs(160));
+        assert_eq!(test(&linked), Ok(()));
+        let mut long = linked.clone();
+        long.tracks[0].length = Some(Duration::from_secs(190));
+        assert_eq!(test(&long), Err(Misfit::Lengths));
+        let mut short = linked.clone();
+        short.tracks.pop();
+        assert_eq!(test(&short), Err(Misfit::TrackCount));
+        let mut other = linked.clone();
+        other.tracks[0].title = "Signal Lantern".to_owned();
+        assert_eq!(test(&other), Err(Misfit::Titles));
+        for note in ["Live", "Acoustic", "Remix"] {
+            linked.title = format!("Tin Weather ({note})");
+            assert_eq!(test(&linked), Err(Misfit::Version), "{note}");
+        }
+        for note in ["Live", "Acoustic", "Remix", "Instrumental", "A Cappella"] {
+            let mark = |track: &mut Track, seconds| {
+                track.title.push_str(&format!(" ({note})"));
+                *track.length.as_mut().unwrap() += Duration::from_secs(seconds);
+            };
+            let mut all = release("2", "Tin Weather", &LENGTHS);
+            for track in &mut all.tracks {
+                mark(track, 7);
+            }
+            assert_eq!(test(&all), Err(Misfit::Titles), "{note}");
+            let mut last = release("2", "Tin Weather", &LENGTHS);
+            mark(last.tracks.last_mut().unwrap(), 900);
+            assert_eq!(test(&last), Err(Misfit::Titles), "{note}");
+        }
+        linked.title = "Copper Hours".to_owned();
+        assert_eq!(test(&linked), Err(Misfit::Album));
     }
 
     /// A hidden track counts when the other release lists it too.

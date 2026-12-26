@@ -11,13 +11,12 @@ use toml::{Table, Value};
 /// The policy as shipped.
 const SHIPPED: &str = include_str!("policy.toml");
 
+const VERSION_7: &str = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
+
 /// The recorded versions of the policies shipped before whose matches the shipped
 /// one [keeps](Policy::keeps_matches_of). Whoever raises `version` decides
 /// whether that still holds.
-const SHIPPED_BEFORE: [&str; 2] = [
-    "6-539dd2bb2d3c9af63699866a28a262b1c55825e6",
-    "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf",
-];
+const SHIPPED_BEFORE: [&str; 2] = ["6-539dd2bb2d3c9af63699866a28a262b1c55825e6", VERSION_7];
 
 /// The policy as shipped, read once. `None` only if it cannot be used, which the
 /// tests would show.
@@ -77,6 +76,8 @@ pub struct Limits<'a> {
     pub(super) fit: &'a Thresholds,
     /// Whether an ID names the release.
     pub(super) named: bool,
+    /// A direct link between releases allows only the length differences of an ID.
+    pub(super) linked: bool,
     /// Whether a release has to be divided among its media as the files' own disc
     /// numbers say: one that is divided otherwise may have the same tracks.
     pub(super) by_numbers: bool,
@@ -86,7 +87,7 @@ impl Limits<'_> {
     /// How far a file's length may be from its track's.
     pub(super) fn length_tolerance_ms(self) -> u64 {
         let strict = self.fit.length_tolerance_ms;
-        if self.named {
+        if self.named || self.linked {
             return strict.max(self.fit.named.length_tolerance_ms);
         }
         strict
@@ -94,7 +95,7 @@ impl Limits<'_> {
 
     /// Whether the last of so many tracks may be of any length.
     pub(super) fn frees_last_of(self, tracks: usize) -> bool {
-        self.named && tracks >= self.fit.named.free_last_length_from
+        (self.named || self.linked) && tracks >= self.fit.named.free_last_length_from
     }
 }
 
@@ -418,12 +419,22 @@ impl Policy {
         Limits {
             fit: &self.0.fit,
             named: false,
+            linked: false,
             by_numbers: false,
         }
     }
 
-    /// The same, of one that no disc of the files names either: it is found by its
-    /// names, or picked by the listener.
+    /// For two editions linked directly across services. Pressings can differ
+    /// in length, but a link alone excuses no difference in names or versions.
+    pub fn link_limits(&self) -> Limits<'_> {
+        Limits {
+            linked: true,
+            ..self.limits()
+        }
+    }
+
+    /// Strict limits, including disc numbers, for a release found by name or
+    /// picked by the listener.
     pub fn limits_by_numbers(&self) -> Limits<'_> {
         Limits {
             by_numbers: true,
@@ -442,6 +453,11 @@ impl Policy {
         let digest = Sha1::digest(settings);
         let digits = digest.iter().map(|byte| format!("{byte:02x}"));
         format!("{}-{}", self.0.version, digits.collect::<String>())
+    }
+
+    /// Version 8 adds only a name search, which skips existing suggestions.
+    pub fn keeps_toc_suggestion_of(&self, recorded: &str) -> bool {
+        recorded == VERSION_7 && self.keeps_matches_of(recorded)
     }
 
     /// Whether a match that was attached or a tie that was found under the policy

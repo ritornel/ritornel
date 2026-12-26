@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 
-use self::limiter::{Limiter, Place, Turn};
+use self::limiter::{Limiter, Place, Turn, Zone};
 use crate::{Description, Error, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
@@ -62,6 +62,7 @@ enum Failure {
     Final(Error),
     /// It may have one later.
     Retryable {
+        zone: Zone,
         message: String,
         /// How often it is worth sending in all.
         attempts: usize,
@@ -172,7 +173,15 @@ impl Client {
     pub fn join(&self, priority: Priority) -> Lookup<'_> {
         Lookup {
             client: self,
-            place: self.limiter.join(priority),
+            place: self.limiter.join(priority, Zone::Global),
+        }
+    }
+
+    /// Queues a search, subject to both the service and its search quota.
+    pub fn join_search(&self, priority: Priority) -> Lookup<'_> {
+        Lookup {
+            client: self,
+            place: self.limiter.join(priority, Zone::Search),
         }
     }
 
@@ -209,10 +218,10 @@ impl Client {
         let mut url = self.below(path)?;
         let mut why = format!("{} is busy: ask again later", self.name);
         let (mut sent, mut hops) = (0, 0);
-        while let Some(turn) = place.turn(latest).await {
+        while let Some(mut turn) = place.turn(latest).await {
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
-            // every later request back before the turn is given up.
+            // later requests in its zone back before the turn is given up.
             match self.fetch(&turn, &url, max_bytes).await {
                 Ok(reply) => {
                     turn.answered();
@@ -228,11 +237,12 @@ impl Client {
                     (url, hops, sent) = (to, hops + 1, 0);
                 }
                 Err(Failure::Retryable {
+                    zone,
                     message,
                     attempts,
                     advice,
                 }) => {
-                    turn.refused(advice);
+                    turn.refused(zone, advice);
                     why = message;
                     if sent >= attempts {
                         break;
@@ -240,7 +250,7 @@ impl Client {
                 }
             }
         }
-        let rest = Some(self.limiter.rests()).filter(|rest| !rest.is_zero());
+        let rest = Some(self.limiter.rests(place.zone)).filter(|rest| !rest.is_zero());
         Err(Error::busy(why, rest))
     }
 
@@ -258,6 +268,7 @@ impl Client {
             Failure::Retryable {
                 message: format!("{} did not answer in time", self.name),
                 attempts: FAILED_ATTEMPTS,
+                zone: Zone::Global,
                 advice: None,
             }
         };
@@ -272,9 +283,14 @@ impl Client {
         let status = response.status().as_u16();
         let headers = response.headers();
         let advice = advice(headers);
+        let zone = match headers.get("x-ratelimit-zone").map(HeaderValue::as_bytes) {
+            Some(b"search") => Zone::Search,
+            None => turn.zone(),
+            _ => Zone::Global,
+        };
         // Before the body is read: that may fail, or never end.
         if none_remain(headers) {
-            turn.spent(advice);
+            turn.spent(zone, advice);
         }
         if matches!(status, 301 | 302 | 307 | 308)
             && let Some(to) = moved(url, headers)
@@ -288,6 +304,7 @@ impl Client {
                 return Err(Failure::Retryable {
                     message: format!("{} is busy ({status}{limit}): ask again later", self.name),
                     attempts: BUSY_ATTEMPTS,
+                    zone,
                     advice,
                 });
             }
@@ -295,6 +312,7 @@ impl Client {
                 return Err(Failure::Retryable {
                     message: format!("{} failed ({status})", self.name),
                     attempts: FAILED_ATTEMPTS,
+                    zone: Zone::Global,
                     advice,
                 });
             }
@@ -318,6 +336,12 @@ impl Client {
         let unusable = |what: &str| Failure::Final(Error::source(format!("{name}'s reply {what}")));
         let unreadable =
             |what: &str| Failure::Final(Error::unreadable(format!("{name}'s reply {what}")));
+        let too_large = || {
+            Failure::Final(Error {
+                lasting: Some(crate::Lasting::TooLarge),
+                ..Error::source(format!("{name}'s reply was too large"))
+            })
+        };
         if !json {
             return Err(unusable(&format!("({status}) was not JSON")));
         }
@@ -330,7 +354,7 @@ impl Client {
             .map_err(|error| no_reply(&error, "cut its reply off"))?
         {
             if bytes.len() + chunk.len() > max_bytes {
-                return Err(unreadable("was too large"));
+                return Err(too_large());
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -343,7 +367,7 @@ impl Client {
                 .read_to_end(&mut plain)
                 .map_err(|_| unusable("could not be decompressed"))?;
             if plain.len() > max_bytes {
-                return Err(unreadable("was too large"));
+                return Err(too_large());
             }
             bytes = plain;
         }
@@ -364,7 +388,7 @@ impl Lookup<'_> {
     /// JSON, with status 200 or 404, of `max_bytes` at most, as it is sent
     /// and once it is decompressed.
     ///
-    /// A service that is busy (429 or 503) holds every later request back for
+    /// A busy service (429 or 503) holds later requests in its zone back for
     /// as long as it asks, or longer each time if it does not say, and never
     /// for more than five minutes. The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
@@ -538,6 +562,7 @@ mod tests {
         }
         assert_eq!(get(&client, "most").await.unwrap().body.len(), 1024);
         let failed = get(&client, "over").await.unwrap_err();
+        assert!(failed.is_too_large() && failed.is_unreadable());
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
     }
 
@@ -812,6 +837,7 @@ mod tests {
         assert_eq!(get(&client, "most").await.unwrap().body, "1".repeat(1024));
         assert_eq!(fake.seen()[0].accept_encoding, "gzip");
         let failed = get(&client, "over").await.unwrap_err();
+        assert!(failed.is_too_large() && failed.is_unreadable());
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
     }
 

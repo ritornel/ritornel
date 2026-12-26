@@ -240,8 +240,10 @@ mod tests {
         };
         let none = json!({"release-count": 0, "release-offset": 0, "releases": []});
         fake.reply("-", 200, &none.to_string());
-        let unknown = said("search", "nothing", json!("no_candidate"));
+        // An empty name search adds nothing to the earlier TOC result.
+        let unknown = said("toc", "nothing", json!("no_candidate"));
         assert_eq!(only(identified(&data, &fake)), unknown);
+        assert!(fake.seen().last().unwrap().path.contains("?query="));
 
         let mut tie = reply();
         let mut other = tie["releases"][0].clone();
@@ -329,6 +331,13 @@ mod tests {
         let pressings: Vec<Value> = pressings.collect();
         let close = json!({"release-count": 25, "release-offset": 0, "releases": pressings});
         fake.reply("-", 200, &close.to_string());
+        // The full page calls for a probe. Its reply exceeds the remaining
+        // share of the 16 MiB allowance, leaving the first page incomplete.
+        let end = json!({"release-count": 25, "release-offset": 25, "releases": []});
+        let end = end.to_string();
+        let mut padded = " ".repeat(16 * 1024 * 1024 - end.len());
+        padded.push_str(&end);
+        fake.reply_page("-", 25, 200, &padded);
         let line = only(identified(&data, &fake));
         assert_eq!(
             (&line["step"], &line["outcome"]),

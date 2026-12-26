@@ -523,8 +523,10 @@ fn one_medium_of_a_set_is_a_part_of_it() {
 
 #[test]
 fn medium_that_is_not_the_files_is_no_part() {
-    // The ID is of the other medium, or of none.
-    for is_disc in [&[1][..], &[], &[7]] {
+    // The ID names a medium of the right size, but its tracks are different.
+    let other = set(("1", "a"), &[4, 4], 0, &[1]);
+    assert_eq!(part_by(&[(ALL, &[other])]), Err(Misfit::Lengths.into()));
+    for is_disc in [&[][..], &[7]] {
         let named = set(("1", "a"), &[4, 4], 0, is_disc);
         let found = part_by(&[(ALL, &[named])]);
         assert_eq!(found, Err(Misfit::TrackCount.into()), "{is_disc:?}");
@@ -532,11 +534,28 @@ fn medium_that_is_not_the_files_is_no_part() {
     let mut other = set(("1", "a"), &[4, 3], 0, &[0]);
     other.0.title = "Copper Hours".to_owned();
     let found = part_by(&[(ALL, &[other])]);
-    assert_eq!(found, Err(Misfit::TrackCount.into()));
+    assert_eq!(found, Err(Misfit::Album.into()));
+    let mut renamed = set(("1", "a"), &[4, 3], 0, &[0]);
+    renamed.0.tracks[1].title = "Signal Lantern".to_owned();
+    assert_eq!(part_by(&[(ALL, &[renamed])]), Err(Misfit::Titles.into()));
     // A table of contents names no medium.
     let (told, _) = set(("1", "a"), &[4, 3], 0, &[0]);
     let found = part_by(&[(ALL, &[(told, None)])]);
     assert_eq!(found, Err(Misfit::TrackCount.into()));
+}
+
+#[test]
+fn missing_disc_keeps_track_count_when_any_named_medium_fits() {
+    for media in [[0, 1], [1, 0]] {
+        let named = |places: &[usize]| set(("1", "a"), &[2, 2, 3], 0, places);
+        // One ID can name both media, or two layouts can name one each.
+        let together = [named(&media)];
+        let apart = media.map(|place| named(&[place]));
+        for releases in [&together[..], &apart[..]] {
+            let found = part_by(&[(&[0, 1], releases), (&[2, 3], &[])]);
+            assert_eq!(found, Err(Misfit::TrackCount.into()), "{media:?}");
+        }
+    }
 }
 
 #[test]
@@ -559,9 +578,11 @@ fn discs_of_a_part_hold_every_file_in_order() {
     let misfit = Err(Misfit::TrackCount.into());
     // Two files are on no known disc.
     assert_eq!(part_by(&[(first, &one)]), misfit);
-    // Nor is the second disc known, or it is the first again.
+    // Nor is the second disc known.
     assert_eq!(part_by(&[(first, &one), (second, &[])]), misfit);
-    assert_eq!(part_by(&[(first, &one), (second, &one)]), misfit);
+    // If its ID names the first medium again, the lengths disagree.
+    let repeated = part_by(&[(first, &one), (second, &one)]);
+    assert_eq!(repeated, Err(Misfit::Lengths.into()));
 }
 
 /// Six files that only their numbers tell apart, of two discs that take turns.

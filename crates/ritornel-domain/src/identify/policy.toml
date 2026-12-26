@@ -91,7 +91,7 @@ only_without_candidate = true
 representative = "earliest"
 
 # A release of an album that is found by the name of the album and that of its
-# artist, for albums that nothing before it attached or found a tie for. Names
+# artist, only where no earlier step found a match or a tie. Names
 # are shared by other albums, so a match is only ever asked about, and there is
 # no `outcome` to set.
 [[step]]

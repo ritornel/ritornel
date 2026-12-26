@@ -441,6 +441,73 @@ async fn nothing_is_asked_with_lookups_off() {
     rig.stop().await;
 }
 
+#[test]
+fn partial_failure_warns_once_without_album_names() {
+    let logs = Scratch::new();
+    let failure = Failed {
+        step: "toc",
+        error: ritornel_source::Error::source("invalid page"),
+    };
+    let failures = [1, 2].map(|n| (Id::from_bytes([n; 16]), (ALBUM.to_owned(), failure.clone())));
+    let events = crate::logs::tests::events(logs.path(), || {
+        warn_failures(&Failures::new());
+        warn_failures(&Failures::from(failures));
+    });
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["level"], "warn");
+    assert_eq!(events[0]["failed"], 2);
+    assert_eq!(events[0]["step"], "toc");
+    assert_eq!(events[0]["error"], "invalid page");
+    assert!(!events[0].to_string().contains(ALBUM));
+}
+
+#[tokio::test]
+async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
+    let previous = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
+    for count in [1, 0] {
+        let mut rig = Rig::new("search.on = true");
+        rig.fake.reply(DISC, 404, r#"{"error":"Not Found"}"#);
+        let mut close = fitting_reply();
+        close["releases"].as_array_mut().unwrap().truncate(count);
+        close["release-count"] = json!(count);
+        close["release-offset"] = json!(0);
+        rig.fake.reply("-", 200, &close.to_string());
+        rig.start();
+        rig.ended(1).await;
+        let mut decision = rig.only();
+        assert_eq!(decision.step.as_deref(), Some("toc"));
+        let requests = rig.asked();
+        let searches = || {
+            rig.fake
+                .seen()
+                .iter()
+                .filter(|r| r.path.contains("?query="))
+                .count()
+        };
+        assert_eq!(searches(), usize::from(count == 0));
+        rig.crash().await;
+        let read = rig.read();
+        let (id, evidence) = &read.releases[0];
+        decision.versions.policy = previous.to_owned();
+        decision.evidence = evidence.hashes_for(previous).unwrap();
+        let stored = Arc::new(BTreeMap::from([(*id, decision)]));
+        let wrote = rig
+            .core
+            .with_library(|_, db| db.store_decisions(read.mark, stored));
+        assert!(wrote.unwrap().unwrap());
+        rig.start();
+        if count == 0 {
+            rig.ended(2).await;
+            assert_eq!(rig.asked(), [requests.clone(), requests].concat());
+        } else {
+            rig.look_again().await;
+            assert_eq!(rig.jobs().len(), 1);
+            assert_eq!(rig.asked(), requests);
+        }
+        rig.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn failed_lookup_keeps_nothing_and_is_tried_again() {
     let mut rig = Rig::new("");
