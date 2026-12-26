@@ -33,7 +33,7 @@ use ritornel_domain::scrobble::same_track;
 use ritornel_store::history_record::{AdjustmentRecord, RECORD_VERSION, ScrobbleRecord};
 pub use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
-use ritornel_store::{HistoryInputs, HistorySnapshotToken, SelectSpec, sql_row};
+use ritornel_store::{HistoryInputs, HistorySnapshotToken, SelectSpec, shown_cover, sql_row};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -2323,6 +2323,9 @@ fn play_rows(
         .collect())
 }
 
+/// The picture that the album of a play shows, for a statement that is put together.
+const SHOWN_COVER: &str = shown_cover!("rel", "ad");
+
 fn play_rows_with_ids(
     connection: &Connection,
     filter: &str,
@@ -2357,11 +2360,10 @@ fn play_rows_with_ids(
          LEFT JOIN release rel ON rel.id = shown.release_id
          LEFT JOIN artwork_display ad
            ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
-         LEFT JOIN image rel_img ON rel_img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-           ELSE coalesce(rel.display_image_id, ad.image_id) END
+         LEFT JOIN image rel_img ON rel_img.id = {SHOWN_COVER}
          {filter}"
     ))?;
-    let mut queued = connection.prepare_cached(
+    let mut queued = connection.prepare_cached(concat!(
         "SELECT coalesce(cta.display_title, cr.display_title) AS title,
                 ac.display_text AS artist, rel.display_title AS album,
                 cta.display_duration_ms AS duration_ms,
@@ -2376,10 +2378,10 @@ fn play_rows_with_ids(
          LEFT JOIN release rel ON rel.id = cta.release_id
          LEFT JOIN artwork_display ad
            ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
-         LEFT JOIN image qimg ON qimg.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-           ELSE coalesce(rel.display_image_id, ad.image_id) END
-         WHERE ta.public_uuid = ?1",
-    )?;
+         LEFT JOIN image qimg ON qimg.id = ",
+        shown_cover!("rel", "ad"),
+        " WHERE ta.public_uuid = ?1"
+    ))?;
     struct PendingPlay {
         pe_id: i64,
         play: PlayRow,

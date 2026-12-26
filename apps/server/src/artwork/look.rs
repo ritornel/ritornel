@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use ritornel_engine::artwork::{
     ArtworkKey, ArtworkOf, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, MissingPick, NextStep,
-    Picture, artwork_keys, stored_offers,
+    OwnArt, Picture, artwork_keys, stored_offers,
 };
 use ritornel_engine::{Error, LibraryStore};
 use ritornel_source::Priority;
@@ -172,7 +172,8 @@ pub(super) fn left(
             key: key.key.clone(),
             answer: wanted.answer(key, |_| false, now_ms),
         };
-        if let NextStep::Ask(_) = policy.next_step(&[asked], now_ms) {
+        // A listener sees what there is, whatever it has of its own.
+        if let NextStep::Ask(_) = policy.next_step(&[asked], OwnArt::None, now_ms) {
             return Some(Step::Ask(key.clone()));
         }
     }

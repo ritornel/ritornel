@@ -8,6 +8,7 @@
 
 mod clock;
 pub mod cold;
+mod cover;
 pub mod curation;
 mod entropy;
 mod error;

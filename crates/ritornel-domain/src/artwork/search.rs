@@ -1,13 +1,13 @@
 //! The way down the keys to the picture to show, and what the cover of an album has to
 //! look like to end it.
 
-use super::{ArtworkRole, At, Key, NextStep, Offered, Picture};
+use super::{ArtworkRole, At, Key, MIN_OWN_COVER_PX, NextStep, Offered, OwnArt, Picture};
 
 /// How many pixels wide and high a picture is.
 type Size = (u32, u32);
 
 /// A cover whose longer side has fewer pixels ends no search: a larger one is looked for.
-const SMALL: u32 = 300;
+const SMALL: u32 = MIN_OWN_COVER_PX;
 
 /// What a cover has that ends the search for a larger one.
 const LARGE: u32 = 500;
@@ -58,6 +58,7 @@ impl Found {
 /// A search, as far as it is.
 pub(super) struct Search<F> {
     role: ArtworkRole,
+    own: OwnArt,
     only_stored: bool,
     takes: F,
     /// The picture that ended it.
@@ -70,9 +71,10 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
     /// One that asks `takes` at each step that would tell more whether to end with it. That
     /// is given when the source said that it has nothing, if it did. The search goes on
     /// without the step otherwise.
-    pub(super) fn new(role: ArtworkRole, only_stored: bool, takes: F) -> Self {
+    pub(super) fn new((role, own): (ArtworkRole, OwnArt), only_stored: bool, takes: F) -> Self {
         Self {
             role,
+            own,
             only_stored,
             takes,
             found: None,
@@ -87,7 +89,9 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
 
     /// The picture to show, once all keys are gone through.
     pub(super) fn end(mut self) -> Result<Option<At>, NextStep> {
-        let Some(Found { at, is }) = self.found.or(self.fallback) else {
+        // The album's own stays rather than give way to one that is as small.
+        let is_better = |of: &Found| self.own != OwnArt::Small || of.side() >= SMALL;
+        let Some(Found { at, is }) = self.found.or(self.fallback.filter(is_better)) else {
             return Ok(None);
         };
         match is.picture {
