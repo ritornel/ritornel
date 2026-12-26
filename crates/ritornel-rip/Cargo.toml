@@ -18,8 +18,13 @@ ritornel-domain.workspace = true
 ritornel-cdrom.workspace = true
 # CTDB's checksums, and how two reads of a sector are compared.
 crc32fast = "1.5.0"
+# Canonical log and workspace integrity digests.
+blake3.workspace = true
+# Independent PCM MD5 verification against FLAC STREAMINFO.
+md5 = "0.8.1"
 # CTDB replies in XML.
 roxmltree = "0.21.1"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # The encoder, so that ripping needs no program installed, and the decoder that
 # reads each file back.
@@ -34,6 +39,9 @@ tokio = { version = "1.54.1", features = ["macros", "sync", "time"] }
 
 # The time of a rip, for its log.
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 
 # The `rip` example: a ripper on its own, to try a drive or an image with.
 [dev-dependencies]

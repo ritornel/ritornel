@@ -2673,16 +2673,20 @@ dependencies = [
 name = "ritornel-rip"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "clap",
  "crc32fast",
  "flac-codec",
  "jiff",
+ "md5",
  "reqwest",
  "ritornel-cdrom",
  "ritornel-domain",
  "ritornel-musicbrainz",
  "ritornel-source",
  "roxmltree",
+ "rustix",
+ "serde",
  "serde_json",
  "symphonia",
  "tempfile",

@@ -18,12 +18,16 @@
 
 pub mod accuraterip;
 pub mod album;
+pub mod cdtext;
 pub mod ctdb;
+pub mod deemphasis;
 pub mod drive;
 pub mod extract;
 pub mod gf;
+pub mod hdcd;
 pub mod lookup;
 pub mod real;
+pub mod replaygain;
 pub mod settle;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
