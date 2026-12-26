@@ -45,11 +45,19 @@ const RECONCILE_EVERY: Duration = Duration::from_secs(5);
 /// hub is transiently unreachable before surfacing the error.
 const HUB_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 
-fn is_hub_unreachable(error: &ritornel_client::Error) -> bool {
-    matches!(
-        error,
-        ritornel_client::Error::Call(rpc) if rpc.reason() == Some(ErrorReason::HubUnreachable)
-    )
+/// Retry only reads while following a job the hub has already accepted.
+pub(crate) fn hub_retry_delay(
+    error: &ritornel_client::Error,
+    unreachable_since: &mut Option<tokio::time::Instant>,
+) -> Option<Duration> {
+    if let ritornel_client::Error::Call(rpc) = error
+        && rpc.reason() == Some(ErrorReason::HubUnreachable)
+    {
+        let now = tokio::time::Instant::now();
+        let since = *unreachable_since.get_or_insert(now);
+        return (now.duration_since(since) < HUB_RECOVERY_WINDOW).then_some(RECONCILE_EVERY);
+    }
+    None
 }
 
 /// Subscribe before reading the job so even a job that has already ended is observed.
@@ -101,15 +109,12 @@ pub(crate) async fn wait(
                     reconcile_at = tokio::time::Instant::now() + RECONCILE_EVERY;
                     unreachable_since = None;
                 }
-                Err(error) if is_hub_unreachable(&error) => {
-                    let now = tokio::time::Instant::now();
-                    let since = *unreachable_since.get_or_insert(now);
-                    if now.saturating_duration_since(since) >= HUB_RECOVERY_WINDOW {
+                Err(error) => {
+                    let Some(delay) = hub_retry_delay(&error, &mut unreachable_since) else {
                         return Err(error);
-                    }
-                    reconcile_at = now + RECONCILE_EVERY;
+                    };
+                    reconcile_at = tokio::time::Instant::now() + delay;
                 }
-                Err(error) => return Err(error),
             }
         }
     }

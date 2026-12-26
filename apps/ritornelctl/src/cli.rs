@@ -68,6 +68,8 @@ pub(crate) enum Error {
     SyncInPart,
     /// A sync ended, but its outcome could not be determined.
     SyncOutcomeUnknown,
+    /// Why a disc or workspace could not be selected or checked.
+    Disc(String),
     /// A rip is held, since not every track is certain.
     RipHeld,
     /// The disc was not ripped.
@@ -133,11 +135,9 @@ impl fmt::Display for Error {
                 "the device holds a rule this version cannot read; ",
                 "set its rules with a newer version",
             )),
-            Self::RipHeld => f.write_str(
-                "some tracks are uncertain: clean the disc and rip it again, \
-                 or run 'ritornelctl discs keep'",
-            ),
-            Self::NotRipped => f.write_str("the disc was not ripped"),
+            Self::Disc(message) => f.write_str(message),
+            Self::RipHeld => f.write_str("some tracks are uncertain and the rip is held"),
+            Self::NotRipped => f.write_str("the rip was not added to the library"),
             Self::SyncInPart => f.write_str("some of it was not done"),
             Self::SyncOutcomeUnknown => {
                 f.write_str("the sync ended, but its outcome could not be determined")
@@ -393,6 +393,8 @@ pub(crate) struct LogsArgs {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub(crate) enum ServerCommand {
+    /// Show or change server settings.
+    Settings(SettingsArgs),
     /// Shut down the local server cleanly.
     Stop(ServerArgs),
 }
@@ -1396,7 +1398,9 @@ fn try_run(
         Command::Show(args) => lastfm::show(&args, env, out),
         Command::Lastfm(command) => lastfm::lastfm(&command, env, out, err),
         Command::Link(command) => link::link(&command, env, out),
-        Command::Settings(args) => settings::settings(&args, env, out),
+        Command::Settings(args) | Command::Server(ServerCommand::Settings(args)) => {
+            settings::settings(&args, env, out)
+        }
         Command::Spotify(SpotifyCommand::Read(args)) => spotify::read_command(&args, out),
         Command::Spotify(SpotifyCommand::Import(args)) => spotify::import(&args, env, out),
         Command::Spotify(SpotifyCommand::Apply(args)) => spotify::apply(&args, env, out),
@@ -1441,6 +1445,103 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    #[test]
+    fn discs_accepts_each_command_with_json() {
+        for line in [
+            "list",
+            "info --drive d",
+            "info --rip r",
+            "rip --drive d --edition e --mode test-and-copy --format flac --compression best \
+             --gaps leave-out --tracks 1,3 --deemphasize --offline --no-cue --no-log \
+             --no-replaygain --strict-edges --eject --detach",
+            "rip --rip r --drive d",
+            "stop --drive d",
+            "stop --job job_0190d5a41c2b70008000000000000001",
+            "keep --rip r --edition e --detach",
+            "keep --drive d",
+            "discard --rip r",
+            "eject --drive d",
+            "log --drive d",
+            "lookup --drive d --refresh",
+            "lookup --fuzzy",
+            "lookup --release r --source musicbrainz --detach",
+            "lookup --release r --source discogs",
+            "calibrate --drive d --checks cache,accurate-stream,c2,offset --detach",
+            "profile --drive d",
+            "profile --drive-key k --reset",
+            "profile --drive d --offset -6 --c2 force-on --defeat-cache false \
+             --overread-lead-in true --overread-lead-out false --speed-limit 8 \
+             --gaps single-file --mode secure",
+            "profile --clear-offset --clear-c2 --clear-defeat-cache --clear-overread-lead-in \
+             --clear-overread-lead-out --clear-speed-limit --clear-gaps --clear-mode",
+            "verify --rip r --offline --detach",
+            "verify --release release_0190d5a41c2b70008000000000000001",
+            "settings",
+            "settings --output-dir /music --mode burst --format wav --compression fast \
+             --gaps append --replaygain true --deemphasize false --cue true --log false \
+             --strict-edges false --auto-lookup true --eject true --naming-template name",
+            "settings --clear-output-dir",
+        ] {
+            let words = format!("discs {line} --json");
+            let cli = parse(words.split_whitespace().map(OsString::from))
+                .unwrap_or_else(|e| panic!("{words}: {e}"));
+            assert!(matches!(cli.command, Command::Discs(_)));
+        }
+        assert!(matches!(
+            parse(args(&["server", "settings", "--json"]))
+                .unwrap()
+                .command,
+            Command::Server(ServerCommand::Settings(SettingsArgs {
+                server: ServerArgs { json: true, .. },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn discs_rejects_ambiguous_actions_before_connecting() {
+        for line in [
+            "info --rip r --drive d",
+            "keep --rip r --drive d",
+            "log --rip r --drive d",
+            "discard --drive d --rip r",
+            "stop --drive d --job job_0190d5a41c2b70008000000000000001",
+            "rip --rip r --edition e",
+            "rip --rip r --mode burst",
+            "rip --rip r --no-cue",
+            "rip --rip r --eject",
+            "rip --tracks 0,1",
+            "rip --tracks 1,,2",
+            "rip --mode fast",
+            "lookup --refresh --fuzzy",
+            "lookup --release r --source discogs --fuzzy",
+            "lookup --release r --source musicbrainz --refresh",
+            "lookup --source discogs",
+            "lookup --release r",
+            "calibrate --checks cache,unknown",
+            "profile --drive d --drive-key k",
+            "profile --reset --offset -6",
+            "profile --reset --clear-c2",
+            "profile --mode secure --clear-mode",
+            "profile --c2 force-off --clear-c2",
+            "profile --clear-offset --offset 0",
+            "profile --clear-speed-limit --speed-limit 4",
+            "profile --clear-defeat-cache --defeat-cache false",
+            "profile --clear-overread-lead-in --overread-lead-in false",
+            "profile --clear-overread-lead-out --overread-lead-out true",
+            "profile --clear-gaps --gaps prepend",
+            "verify",
+            "verify --rip r --release release_0190d5a41c2b70008000000000000001",
+            "settings --output-dir /music --clear-output-dir",
+        ] {
+            let words = format!("discs {line}");
+            assert!(
+                parse(words.split_whitespace().map(OsString::from)).is_err(),
+                "{words}"
+            );
+        }
     }
 
     #[test]
