@@ -701,6 +701,14 @@ async fn handle_ws(
     ws.on_upgrade(move |socket| run_ws(socket, core, is_link))
 }
 
+/// Whether an event goes to a session that follows these topics. One on a topic
+/// that this build does not know goes to all.
+fn is_followed(event: &Value, topics: &BTreeSet<Topic>) -> bool {
+    let topic = event.get("topic").and_then(Value::as_str);
+    let topic = topic.map(Topic::parse).filter(Topic::is_known);
+    topic.is_none_or(|topic| topics.contains(&topic))
+}
+
 async fn run_ws(mut socket: WebSocket, core: Arc<PeerCore>, is_link: bool) {
     let mut greeted = false;
     let mut topics: BTreeSet<Topic> = BTreeSet::new();
@@ -736,6 +744,8 @@ async fn run_ws(mut socket: WebSocket, core: Arc<PeerCore>, is_link: bool) {
                         break;
                     }
                 }
+                Ok(BroadcastMsg::RawNotification { params, .. })
+                    if !is_followed(&params, &topics) => {}
                 Ok(BroadcastMsg::RawNotification { method, params }) => {
                     let note = Frame::Notification(ritornel_contract::Notification {
                         method,
@@ -835,6 +845,11 @@ async fn dispatch_rpc(
             check_shape()?;
             let parsed: TopicsParams =
                 serde_json::from_value(raw).map_err(|err| bad_params(method, err))?;
+            let version = core.config.contract_range.version;
+            if let Some(unknown) = parsed.topics.iter().find(|of| of.since() > version) {
+                let unknown = format!("unknown variant `{unknown}`");
+                return Err(bad_params(method, unknown));
+            }
             let is_sub = method == "events.subscribe";
             for topic in &parsed.topics {
                 if is_sub {

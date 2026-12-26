@@ -252,7 +252,7 @@ fn word<T: DeserializeOwned>(text: &str, message: &'static str) -> Result<T, Err
 }
 
 /// A word of the contract's, as it is printed.
-fn said<T: Serialize>(value: &T) -> String {
+pub(crate) fn said<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(word)) => safe_text(&word.replace('_', " ")),
         _ => String::new(),

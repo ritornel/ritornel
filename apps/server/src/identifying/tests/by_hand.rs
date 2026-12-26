@@ -612,3 +612,50 @@ async fn page_of_a_hundred_rows_is_light() {
     assert!(sizes[1] < most / 4 && sizes[2] < most, "{sizes:?}");
     rig.stop().await;
 }
+
+/// It leaves both counts in the same read, though the task has yet to check the
+/// library again.
+#[tokio::test]
+async fn chosen_release_is_neither_undecided_nor_outstanding() {
+    let rig = Rig::new("");
+    let policy = policy("");
+    let checked = rig
+        .core
+        .with_library(|_, library| check_library(&rig.core, library, &policy).unwrap());
+    assert_eq!(checked.flatten().unwrap().1.len(), 1);
+    let stage = || super::status::status(&rig)["identification"].clone();
+    assert_eq!(
+        (&stage()["undecided"], &stage()["outstanding"]),
+        (&json!(1), &json!(1))
+    );
+    rig.fake.release(OTHER, &described(OTHER, ALBUM, 3));
+    rig.choose(1, OTHER).await.unwrap();
+    let stage = stage();
+    assert_eq!(
+        (&stage["undecided"], &stage["outstanding"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(
+        stage["decisions"],
+        json!([{"outcome": "chosen", "count": 1}])
+    );
+}
+
+/// No task looks at the library then, and the counts change all the same.
+#[tokio::test]
+async fn choice_is_told_with_lookups_off() {
+    let mut rig = Rig::started("");
+    rig.ended(1).await;
+    rig.restart(false).await;
+    rig.session.subscribe(&[ritornel_contract::Topic::Lookups]);
+    let hints = tokio::spawn(crate::lookup_hints::run(Arc::clone(&rig.core)));
+    rig.accept(1, FOUND).await.unwrap();
+    until("told", || super::status::told(&rig.session)).await;
+    let stage = super::status::status(&rig)["identification"].clone();
+    assert_eq!(
+        stage["decisions"],
+        json!([{"outcome": "chosen", "count": 1}])
+    );
+    rig.stop().await;
+    hints.await.unwrap();
+}

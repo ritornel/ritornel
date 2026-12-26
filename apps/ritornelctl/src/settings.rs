@@ -95,7 +95,7 @@ fn listen(listen: &ListenOn) -> String {
 
 /// A value, and what gave it: by its wire name when this build does not
 /// know it.
-fn given(value: String, set_by: &SetBy) -> String {
+pub(crate) fn given(value: String, set_by: &SetBy) -> String {
     let by = match set_by {
         SetBy::Default => "default",
         SetBy::File => "config.toml",

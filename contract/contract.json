@@ -1771,6 +1771,82 @@
           "description": "What came of asking a service who made an album.\n\nThe set is open: a client shows a word a newer server adds as it came.",
           "x-ritornel-enum-class": "open"
         },
+        "CreditStateCount": {
+          "description": "How many albums a service is this far with.",
+          "properties": {
+            "count": {
+              "description": "How many albums.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/CreditState",
+              "description": "How far, as `albums.credits` gives it for one album."
+            }
+          },
+          "required": [
+            "state",
+            "count"
+          ],
+          "type": "object"
+        },
+        "CreditsProgress": {
+          "description": "How far one service is with the credits of all matched albums.",
+          "properties": {
+            "key": {
+              "description": "The service, by the `key` of its [`LookupService`].",
+              "type": "string"
+            },
+            "outstanding": {
+              "description": "The albums that it is still to be asked about, or asked about again. One that is `fetched` may be among them. One that it can never be asked about, as nothing leads to it there, is not.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "states": {
+              "description": "The albums by how far it is with each. The counts add up to `albums`, and a state that no album has is left out.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditStateCount"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "key",
+            "states",
+            "outstanding"
+          ],
+          "type": "object"
+        },
+        "CreditsStage": {
+          "description": "Fetching who made each album that is matched to one at a service.",
+          "properties": {
+            "activity": {
+              "$ref": "#/$defs/fromServer/$defs/LookupActivity",
+              "description": "What it does now."
+            },
+            "albums": {
+              "description": "The matched albums. Several releases of the library that are matched to the same one count once.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "services": {
+              "description": "Each service of this build, in the order they are asked.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/CreditsProgress"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "albums",
+            "services",
+            "activity"
+          ],
+          "type": "object"
+        },
         "CurationList": {
           "description": "The result of `curation.list`: where curation stands, and every open proposal, by group, then root and folder.",
           "properties": {
@@ -1928,6 +2004,34 @@
             "freelistCount",
             "migrations",
             "tables"
+          ],
+          "type": "object"
+        },
+        "DecisionCount": {
+          "description": "How many releases have one kind of decision.",
+          "properties": {
+            "count": {
+              "description": "How many releases have it.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outcome": {
+              "$ref": "#/$defs/fromServer/$defs/IdentificationOutcome",
+              "description": "The outcome, as `identification.list` gives it on each row. It is never `pending`: those are `undecided`."
+            },
+            "reason": {
+              "description": "Why it is not attached, as on the row.",
+              "type": "string"
+            },
+            "step": {
+              "description": "How the album was looked up, as on the row.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "count"
           ],
           "type": "object"
         },
@@ -5621,6 +5725,19 @@
                 "topic"
               ],
               "type": "object"
+            },
+            {
+              "description": "A hint to read how far online lookups are again.",
+              "properties": {
+                "topic": {
+                  "const": "lookups",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "topic"
+              ],
+              "type": "object"
             }
           ],
           "x-ritornel-enum-class": "open"
@@ -7757,6 +7874,47 @@
           ],
           "description": "What came of identifying a release.\n\nThe set is open where a server writes it: a client shows a word a newer server adds as it came. A server refuses one it does not know in params.",
           "x-ritornel-enum-class": "open"
+        },
+        "IdentificationStage": {
+          "description": "Finding out which album at a service each release of the library is.",
+          "properties": {
+            "activity": {
+              "$ref": "#/$defs/fromServer/$defs/LookupActivity",
+              "description": "What it does now."
+            },
+            "decisions": {
+              "description": "The others, by what was decided.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/DecisionCount"
+              },
+              "type": "array"
+            },
+            "outstanding": {
+              "description": "The releases that the hub is still to look up, or to look up again. An undecided one that has nothing to be looked up by is not among them, and a decided one may be. 0 while the stage is `off`, and left out until it has looked at the library for the first time in this run.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "releases": {
+              "description": "The releases of the library: `undecided` and every count of `decisions` together.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "undecided": {
+              "description": "Those that nothing is decided about.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "releases",
+            "undecided",
+            "decisions",
+            "activity"
+          ],
+          "type": "object"
         },
         "ImageFolder": {
           "description": "One picture folder the library takes artists' portraits from.",
@@ -10859,6 +11017,25 @@
             }
           ]
         },
+        "LookupActivity": {
+          "description": "What a stage does now.",
+          "properties": {
+            "nextAtMs": {
+              "description": "While it is `waiting`: when it asks again by itself, as Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/LookupState",
+              "description": "The word for it."
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
         "LookupDone": {
           "description": "The result of `curation.lookup`.",
           "properties": {
@@ -10927,6 +11104,161 @@
               "type": "string"
             }
           ]
+        },
+        "LookupRest": {
+          "description": "Until when a service is left alone after an outage.",
+          "properties": {
+            "endsAtMs": {
+              "description": "When it may be asked again, as Unix milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "endsAtMs"
+          ],
+          "type": "object"
+        },
+        "LookupService": {
+          "description": "A service that the hub asks, as this run has it.",
+          "properties": {
+            "key": {
+              "description": "What it goes by: `musicbrainz` or `discogs`. It never changes.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Its name, as in \"Data provided by Discogs\".",
+              "type": "string"
+            },
+            "on": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean",
+              "description": "Its own switch. It is asked only while `enabled` is on as well."
+            },
+            "paceMs": {
+              "description": "The least time between the starts of two requests to it, in milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resting": {
+              "$ref": "#/$defs/fromServer/$defs/LookupRest",
+              "description": "There while credits leave it alone, as it gave no usable answer to several requests in a row."
+            },
+            "token": {
+              "$ref": "#/$defs/fromServer/$defs/LookupToken",
+              "description": "Whether there is a token for it. Left out for a service that takes none."
+            },
+            "url": {
+              "$ref": "#/$defs/fromServer/$defs/OptionalSetting",
+              "description": "The address it is asked at. Its value is hidden from a caller without `folders:manage`, and so from every client of a satellite."
+            }
+          },
+          "required": [
+            "key",
+            "name",
+            "on",
+            "paceMs",
+            "url"
+          ],
+          "type": "object"
+        },
+        "LookupState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "off",
+                  "description": "It asks nothing in this run, as the settings have it.",
+                  "type": "string"
+                },
+                {
+                  "const": "idle",
+                  "description": "Nothing is left that the hub asks by itself, or the stage has yet to look at the library.",
+                  "type": "string"
+                },
+                {
+                  "const": "running",
+                  "description": "It asks now, or its job is queued.",
+                  "type": "string"
+                },
+                {
+                  "const": "waiting",
+                  "description": "It asks nothing now, and goes on by itself at `nextAtMs`.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What a stage of the lookups does now.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
+        "LookupToken": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "none",
+                  "description": "The listener has given none, so the service is not asked.",
+                  "type": "string"
+                },
+                {
+                  "const": "set",
+                  "description": "There is one. Whether it is used is said by the service's switch.",
+                  "type": "string"
+                },
+                {
+                  "const": "unusable",
+                  "description": "One was given that cannot be used, such as a file that other users can read. The server's log says why.",
+                  "type": "string"
+                },
+                {
+                  "const": "refused",
+                  "description": "The service refused it, and is not asked again before the server restarts.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Whether the hub has a token that a service answers by.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
+        "LookupsStatus": {
+          "description": "The result of `lookups.status`. It carries no revision, as much of it is not stored: a client reads it again on the `lookups` event, and whenever it connects.",
+          "properties": {
+            "credits": {
+              "$ref": "#/$defs/fromServer/$defs/CreditsStage",
+              "description": "Who made each album."
+            },
+            "enabled": {
+              "$ref": "#/$defs/fromServer/$defs/Setting_of_boolean",
+              "description": "Whether the hub looks anything up by itself in this run."
+            },
+            "identification": {
+              "$ref": "#/$defs/fromServer/$defs/IdentificationStage",
+              "description": "Which album each release is."
+            },
+            "services": {
+              "description": "The services that this build has, in the order they are asked.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/LookupService"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "enabled",
+            "services",
+            "identification",
+            "credits"
+          ],
+          "type": "object"
         },
         "MasterPullSample": {
           "description": "One completed master audio pull's size and transfer duration.",
@@ -17061,6 +17393,12 @@
                   "const": "devices",
                   "description": "A portable player or a synced folder changed: a hint to read it again.",
                   "type": "string"
+                },
+                {
+                  "const": "lookups",
+                  "description": "How far online lookups are changed: a hint to read `lookups.status` again. Since contract 22.",
+                  "type": "string",
+                  "x-ritornel-since": 22
                 }
               ]
             },
@@ -24917,6 +25255,12 @@
               "const": "devices",
               "description": "A portable player or a synced folder changed: a hint to read it again.",
               "type": "string"
+            },
+            {
+              "const": "lookups",
+              "description": "How far online lookups are changed: a hint to read `lookups.status` again. Since contract 22.",
+              "type": "string",
+              "x-ritornel-since": 22
             }
           ]
         },
@@ -25332,7 +25676,7 @@
       "since": 18
     }
   },
-  "contractVersion": 21,
+  "contractVersion": 22,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -27042,6 +27386,25 @@
       },
       "since": 18
     },
+    "lookups.status": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/NoParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/LookupsStatus"
+      },
+      "since": 22
+    },
     "media.token": {
       "kind": "session",
       "linkAccess": "none",
@@ -27854,6 +28217,13 @@
         "library:read"
       ],
       "perPlayer": false
+    },
+    "lookups": {
+      "needsAny": [
+        "library:read"
+      ],
+      "perPlayer": false,
+      "since": 22
     },
     "playback": {
       "needsAny": [

@@ -458,6 +458,15 @@ fn identification_is_shown_in_a_terminal() {
     let shown = ok(&["identification", "lookups", "--json"]);
     let shown: Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(shown, json!({ "automaticLookups": true }));
+    let shown = ok(&["lookups", "status"]);
+    assert!(
+        shown.starts_with("Online lookups    on (default)\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("http://127.0.0.1:9/ws/2"), "{shown}");
+    let shown = ok(&["lookups", "status", "--json"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["identification"]["releases"], json!(0));
 
     let list = ok(&["identification", "list", "--outcome", "suggested"]);
     assert_eq!(list, "Nothing is decided about any of these.\n");

@@ -18,6 +18,7 @@ open_enum! { in_params
     ///
     /// The set is open where a server writes it: a client shows a word a newer
     /// server adds as it came. A server refuses one it does not know in params.
+    #[derive(PartialOrd, Ord)]
     pub enum IdentificationOutcome {
         /// The release is this album.
         Attached = "attached",

@@ -235,7 +235,7 @@ pub(crate) fn preview(
 }
 
 /// A count of things, in words.
-fn plural(count: u32, one: &str, many: &str) -> String {
+pub(crate) fn plural(count: u32, one: &str, many: &str) -> String {
     if count == 1 {
         format!("1 {one}")
     } else {

@@ -49,6 +49,7 @@ mod library;
 mod link;
 mod list;
 pub mod local;
+mod lookups;
 mod media;
 pub mod methods;
 pub mod transcode;
@@ -178,6 +179,10 @@ pub use list::{
     ListSupport, Located, MAX_FILTER_IDS, Page, Predicate, PredicateName, Quality, Query, Section,
     Shelf, Sort, SortKey, TrackCopy, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
+pub use lookups::{
+    CreditStateCount, CreditsProgress, CreditsStage, DecisionCount, IdentificationStage,
+    LookupActivity, LookupRest, LookupService, LookupState, LookupToken, LookupsStatus,
+};
 pub use media::{IMAGE_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{
     HubOnly, LinkAccess, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite,
@@ -225,7 +230,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 21;
+pub const CONTRACT_VERSION: u32 = 22;
 
 /// The oldest contract version this build accepts from a peer.
 ///

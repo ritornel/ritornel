@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError, Weak};
 
 use ritornel_contract::{ErrorCode, Event, Id, LibraryEvent, MediaToken, RpcError};
 use ritornel_engine::covers::{CoverError, Rendered};
-use ritornel_engine::{Committed, LibraryStore, ListError, MAX_PAGE_ROWS};
+use ritornel_engine::{Committed, InvalidationSet, LibraryStore, ListError, MAX_PAGE_ROWS};
 use tracing::{debug, error};
 
 use super::{Core, Stores, revision};
@@ -52,6 +52,8 @@ pub(crate) struct Fanout {
     identifying: Arc<crate::identifying::Identifying>,
     /// What looks at whether an album's credits are to be fetched.
     crediting: Arc<crate::crediting::Crediting>,
+    /// What tells clients that the counts of the online lookups changed.
+    lookup_hints: Arc<crate::lookup_hints::LookupHints>,
 }
 
 impl Fanout {
@@ -61,6 +63,7 @@ impl Fanout {
         search_warm: Arc<crate::search_warm::SearchWarmer>,
         identifying: Arc<crate::identifying::Identifying>,
         crediting: Arc<crate::crediting::Crediting>,
+        lookup_hints: Arc<crate::lookup_hints::LookupHints>,
     ) -> Self {
         Self {
             #[cfg(feature = "portable-sync")]
@@ -68,6 +71,7 @@ impl Fanout {
             search_warm,
             identifying,
             crediting,
+            lookup_hints,
             ..Self::default()
         }
     }
@@ -93,12 +97,14 @@ impl Fanout {
         }
         self.identifying
             .committed(committed.projected_catalog_revision);
+        let touches = |of| committed.touched.contains(of);
         // What an album is matched to is all that this goes by.
-        if committed
-            .touched
-            .contains(ritornel_engine::InvalidationSet::IDENTIFICATION)
-        {
+        if touches(InvalidationSet::IDENTIFICATION) {
             self.crediting.wake();
+        }
+        // Also while lookups are off, when nothing else looks at the library.
+        if touches(InvalidationSet::IDENTIFICATION) || touches(InvalidationSet::MEMBERSHIP) {
+            self.lookup_hints.counted();
         }
         let changed = committed.touched.library_changes();
         if changed.is_empty() {

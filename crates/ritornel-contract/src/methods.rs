@@ -946,6 +946,11 @@ methods! {
     IdentificationUndo: "identification.undo", Command, needs: [LibraryWrite],
     IdentificationUndoParams => MatchUndone, on_satellite: Forward, since: 21;
 
+    /// `lookups.status`: how far the hub's online lookups are, which services
+    /// it asks, and what is in the way of any. It starts no lookup.
+    LookupsStatusCall: "lookups.status", Query, needs: [LibraryRead],
+    NoParams => LookupsStatus, on_satellite: Forward, since: 22;
+
     /// `ops.db`: read-only summary of `server.db` and (on a hub)
     /// `library.db`—file/WAL sizes, migration checksums, tables grouped by
     /// durability layer with columns, indexes, triggers, row counts, and
@@ -1196,6 +1201,7 @@ mod tests {
                 "identification.choose",
                 "identification.refuse",
                 "identification.undo",
+                "lookups.status",
                 "ops.db",
                 "ops.table",
                 "ops.entity",

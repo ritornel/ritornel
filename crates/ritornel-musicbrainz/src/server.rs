@@ -62,11 +62,13 @@ impl Server {
         Ok(server)
     }
 
-    pub(crate) fn url(&self) -> &str {
+    /// The address of its web service.
+    pub fn url(&self) -> &str {
         &self.url
     }
 
-    pub(crate) fn pace(&self) -> Duration {
+    /// The least time between the starts of two requests to it.
+    pub fn pace(&self) -> Duration {
         self.pace
     }
 }

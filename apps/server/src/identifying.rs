@@ -18,8 +18,8 @@ use std::time::Duration;
 use ritornel_contract::ReleaseId;
 use ritornel_engine::credit_sources::{Document, store};
 use ritornel_engine::identification::{
-    Candidate, Evidence, EvidenceHashes, Failed, Identifier, Mark, Misfit, Policy, Services,
-    StoredDecision, Versions, check, identify, named,
+    Candidate, Evidence, EvidenceHashes, Failed, Identifier, Mark, Misfit, PendingEvidence, Policy,
+    Services, StoredDecision, Versions, check, identify, named,
 };
 use ritornel_engine::{Error, Id, Job, JobCancel, LibraryStore, Progress};
 use ritornel_source::{CreditSource, DiscSource, ExternalId};
@@ -32,8 +32,8 @@ use crate::config::Lookups;
 use crate::crediting::CreditServices;
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{
-    End, Handover, LOOK_EVERY, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of, carried,
-    ended_by, finish, start_job,
+    Doing, End, Handover, LOOK_EVERY, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of,
+    carried, ended_by, finish, start_job,
 };
 
 /// The kind of the job, as it is stored.
@@ -116,6 +116,11 @@ impl Online {
         CreditServices::new(sources.collect(), off, Arc::clone(&self.policy))
     }
 
+    /// What each decision is made with.
+    pub(crate) fn versions(&self) -> &Versions {
+        &self.versions
+    }
+
     /// Whether a listener can choose the release that this names.
     pub(crate) fn takes(&self, release: &ExternalId) -> bool {
         self.releases.takes(release)
@@ -145,6 +150,8 @@ pub(crate) struct Identifying {
     /// The release that was looked up last. A job starts with the one after
     /// it, so that releases whose lookups always fail keep no other waiting.
     last_attempted: Mutex<Option<Id>>,
+    /// What the last check found to identify. There is none before the first.
+    pending: Mutex<Option<Arc<PendingEvidence>>>,
     /// Whether the task has done all there was to do, and waits.
     #[cfg(test)]
     is_waiting: AtomicBool,
@@ -162,6 +169,12 @@ impl Identifying {
         if self.catalog.swap(catalog, Ordering::AcqRel) != catalog {
             self.wake();
         }
+    }
+
+    /// What was to be identified when the library was last checked, if it was in
+    /// this run. Some of it may be decided since, or be no more.
+    pub(crate) fn pending(&self) -> Option<Arc<PendingEvidence>> {
+        lock(&self.pending).clone()
     }
 }
 
@@ -223,6 +236,7 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             continue;
         }
         let retry_at = state.retry_at;
+        core.identifying().handover.does(&core, retry_at);
         #[cfg(test)]
         core.identifying().is_waiting.store(true, Ordering::Release);
         tokio::select! {
@@ -319,6 +333,7 @@ async fn retry(core: &Arc<Core>, state: &mut State) {
     };
     let mut pass = Pass::new(core, None, online);
     pass.left.clone_from(&state.left);
+    core.identifying().handover.does(core, Doing::Asking);
     let ended = carry(pass, state).await;
     match ended {
         Some((End::Overtaken, _)) => state.look_now(),
@@ -360,6 +375,17 @@ fn check_library(
         if checked.demoted.is_empty() && checked.withdrawn.is_empty()
             || library.settle_decisions(mark, checked.demoted, checked.withdrawn)?
         {
+            // Nothing is outstanding while nobody is asked, whatever is found.
+            if online.is_some() {
+                let pending = checked.pending.iter();
+                let pending = pending.map(|(id, evidence)| Ok((*id, evidence.hashes()?)));
+                let pending: PendingEvidence = pending.collect::<Result<_, Error>>()?;
+                let pending = Arc::new(pending);
+                let before = lock(&core.identifying().pending).replace(Arc::clone(&pending));
+                if before != Some(pending) {
+                    core.lookup_hints().counted();
+                }
+            }
             return Ok(Some((mark, checked.pending)));
         }
     }
@@ -385,6 +411,8 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
             end
         }
     };
+    let handover = &core.identifying().handover;
+    handover.does_after_job(state.retry_at);
     finish(core, (job.id, job.public_id), end, unanswered).await;
 }
 

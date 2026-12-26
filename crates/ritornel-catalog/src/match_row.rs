@@ -165,7 +165,7 @@ impl MatchRow {
                 missing_track_count: count(missing),
                 ..shown
             }),
-            outcome: outcome(self.found.as_ref(), on),
+            outcome: outcome(self.found.as_ref().map(|(found, _)| found), on),
             step: None,
             reason: None,
             matched: None,
@@ -414,10 +414,10 @@ fn within(folder: &str) -> (String, String) {
 }
 
 /// The outcome that a row shows, which takes nothing else of it.
-pub(crate) fn outcome(found: Option<&(StoredDecision, i64)>, on: &ByHand) -> IdentificationOutcome {
+pub(crate) fn outcome(found: Option<&StoredDecision>, on: &ByHand) -> IdentificationOutcome {
     match found {
         _ if on.chosen.is_some() => IdentificationOutcome::Chosen,
-        Some((found, _)) => IdentificationOutcome::parse(found.outcome.as_str()),
+        Some(found) => IdentificationOutcome::parse(found.outcome.as_str()),
         None => IdentificationOutcome::Pending,
     }
 }
@@ -426,11 +426,16 @@ pub(crate) fn outcome(found: Option<&(StoredDecision, i64)>, on: &ByHand) -> Ide
 /// unless the release or its album was refused. The next check withdraws such
 /// a match, and one beside a choice, which goes before it.
 pub(crate) fn found(connection: &Connection, release: i64, on: &ByHand) -> Result<Found, Error> {
+    let found = decision_about(connection, release)?;
+    Ok(found.filter(|(found, _)| !is_refused(found, on)))
+}
+
+/// Whether the listener refused what was found, or the album of it.
+pub(crate) fn is_refused(found: &StoredDecision, on: &ByHand) -> bool {
     let refused = on.refused();
-    let is_refused = |of: &Summary| {
+    let is_refused = |of: Summary| {
         let mut ids = of.edition.iter().chain(&of.album);
         ids.any(|id| refused.contains(id))
     };
-    let found = decision_about(connection, release)?;
-    Ok(found.filter(|(found, _)| !found.named().any(|of| is_refused(&of))))
+    !refused.is_empty() && found.named().any(is_refused)
 }

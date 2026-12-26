@@ -583,6 +583,7 @@ async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
             | Event::Playback(_)
             | Event::Progress(_)
             | Event::Players
+            | Event::Lookups
             | Event::Devices(_)
             | Event::Queue(_)
             | Event::Unrecognized => {}

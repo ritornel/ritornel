@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 21;
+export const CONTRACT_VERSION = 22;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -205,6 +205,7 @@ export const METHODS = {
   "identification.choose": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "identification.refuse": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "identification.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
+  "lookups.status": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 22 },
   "ops.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.entity": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 18 },
@@ -229,7 +230,7 @@ export const METHODS = {
 } as const;
 
 /** Every topic a client can subscribe to. */
-export const TOPICS = ["servers", "players", "jobs", "library", "playback", "progress", "queue", "devices"] as const;
+export const TOPICS = ["servers", "players", "jobs", "library", "playback", "progress", "queue", "devices", "lookups"] as const;
 
 /** The params and the result of each method. */
 export type MethodMap = {
@@ -340,6 +341,7 @@ export type MethodMap = {
   "identification.choose": { params: IdentificationChooseParams; result: MatchChosen };
   "identification.refuse": { params: IdentificationRefuseParams; result: MatchRefused };
   "identification.undo": { params: IdentificationUndoParams; result: MatchUndone };
+  "lookups.status": { params: NoParams; result: LookupsStatus };
   "ops.db": { params: NoParams; result: DbInspection };
   "ops.table": { params: OpsTableParams; result: TablePage };
   "ops.entity": { params: OpsEntityParams; result: EntityProvenance };
@@ -379,6 +381,7 @@ export type EventMap = {
   "progress": Extract<Event, { topic: "progress" }>;
   "queue": Extract<Event, { topic: "queue" }>;
   "devices": Extract<Event, { topic: "devices" }>;
+  "lookups": Extract<Event, { topic: "lookups" }>;
 };
 
 /**
@@ -1780,6 +1783,60 @@ export type CreditSection = {
 export type CreditState = "fetched" | "waiting" | "failed" | "blocked" | "lookups_off" | "no_token" | "token_refused" | "absent" | "unreadable" | (string & {});
 
 /**
+ * How many albums a service is this far with.
+ */
+export type CreditStateCount = {
+  /**
+   * How far, as `albums.credits` gives it for one album.
+   */
+  state: Open<CreditState>,
+  /**
+   * How many albums.
+   */
+  count: number,
+};
+
+/**
+ * How far one service is with the credits of all matched albums.
+ */
+export type CreditsProgress = {
+  /**
+   * The service, by the `key` of its [`LookupService`].
+   */
+  key: string,
+  /**
+   * The albums by how far it is with each. The counts add up to `albums`,
+   * and a state that no album has is left out.
+   */
+  states: Array<CreditStateCount>,
+  /**
+   * The albums that it is still to be asked about, or asked about again. One
+   * that is `fetched` may be among them. One that it can never be asked
+   * about, as nothing leads to it there, is not.
+   */
+  outstanding: number,
+};
+
+/**
+ * Fetching who made each album that is matched to one at a service.
+ */
+export type CreditsStage = {
+  /**
+   * The matched albums. Several releases of the library that are matched to
+   * the same one count once.
+   */
+  albums: number,
+  /**
+   * Each service of this build, in the order they are asked.
+   */
+  services: Array<CreditsProgress>,
+  /**
+   * What it does now.
+   */
+  activity: LookupActivity,
+};
+
+/**
  * The params of `curation.apply`: the answer it records.
  */
 export type CurationApplyParams = { "type": "confirm" } & ConfirmParams | { "type": "decline" } & DeclineParams | { "type": "keep_apart" } & KeepApartParams | { "type": "undo" } & UndoParams;
@@ -1885,6 +1942,29 @@ export type DbSummary = {
    * Tables and views with their columns, indexes, triggers, and counts.
    */
   tables: Array<TableSchema>,
+};
+
+/**
+ * How many releases have one kind of decision.
+ */
+export type DecisionCount = {
+  /**
+   * The outcome, as `identification.list` gives it on each row. It is never
+   * `pending`: those are `undecided`.
+   */
+  outcome: Open<IdentificationOutcome>,
+  /**
+   * How the album was looked up, as on the row.
+   */
+  step?: string,
+  /**
+   * Why it is not attached, as on the row.
+   */
+  reason?: string,
+  /**
+   * How many releases have it.
+   */
+  count: number,
 };
 
 /**
@@ -3982,7 +4062,7 @@ export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "h
  *
  * The set is open, as the topics are where a server writes them.
  */
-export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent;
+export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent | { "topic": "lookups" };
 
 /**
  * What a thing is called at an online service.
@@ -6163,6 +6243,36 @@ export type IdentificationRefuseParams = {
    * `edition`, or the `album` of one that has none.
    */
   named: NamedId,
+};
+
+/**
+ * Finding out which album at a service each release of the library is.
+ */
+export type IdentificationStage = {
+  /**
+   * The releases of the library: `undecided` and every count of `decisions`
+   * together.
+   */
+  releases: number,
+  /**
+   * Those that nothing is decided about.
+   */
+  undecided: number,
+  /**
+   * The others, by what was decided.
+   */
+  decisions: Array<DecisionCount>,
+  /**
+   * The releases that the hub is still to look up, or to look up again. An
+   * undecided one that has nothing to be looked up by is not among them, and
+   * a decided one may be. 0 while the stage is `off`, and left out until it
+   * has looked at the library for the first time in this run.
+   */
+  outstanding?: number,
+  /**
+   * What it does now.
+   */
+  activity: LookupActivity,
 };
 
 /**
@@ -8671,6 +8781,21 @@ export type LogEntry = {
 export type LogLevel = "error" | "warn" | "info" | "debug" | "trace";
 
 /**
+ * What a stage does now.
+ */
+export type LookupActivity = {
+  /**
+   * The word for it.
+   */
+  state: Open<LookupState>,
+  /**
+   * While it is `waiting`: when it asks again by itself, as Unix
+   * milliseconds.
+   */
+  nextAtMs?: number,
+};
+
+/**
  * The result of `curation.lookup`.
  */
 export type LookupDone = {
@@ -8735,6 +8860,91 @@ export type LookupParams = {
    * Ask again about a disc that has a reply already.
    */
   again?: boolean,
+};
+
+/**
+ * Until when a service is left alone after an outage.
+ */
+export type LookupRest = {
+  /**
+   * When it may be asked again, as Unix milliseconds.
+   */
+  endsAtMs: number,
+};
+
+/**
+ * A service that the hub asks, as this run has it.
+ */
+export type LookupService = {
+  /**
+   * What it goes by: `musicbrainz` or `discogs`. It never changes.
+   */
+  key: string,
+  /**
+   * Its name, as in "Data provided by Discogs".
+   */
+  name: string,
+  /**
+   * Its own switch. It is asked only while `enabled` is on as well.
+   */
+  on: Setting<boolean>,
+  /**
+   * Whether there is a token for it. Left out for a service that takes none.
+   */
+  token?: Open<LookupToken>,
+  /**
+   * The least time between the starts of two requests to it, in
+   * milliseconds.
+   */
+  paceMs: number,
+  /**
+   * The address it is asked at. Its value is hidden from a caller without
+   * `folders:manage`, and so from every client of a satellite.
+   */
+  url: OptionalSetting,
+  /**
+   * There while credits leave it alone, as it gave no usable answer to
+   * several requests in a row.
+   */
+  resting?: LookupRest,
+};
+
+/**
+ * What a stage of the lookups does now.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type LookupState = "off" | "idle" | "running" | "waiting" | (string & {});
+
+/**
+ * Whether the hub has a token that a service answers by.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type LookupToken = "none" | "set" | "unusable" | "refused" | (string & {});
+
+/**
+ * The result of `lookups.status`. It carries no revision, as much of it is
+ * not stored: a client reads it again on the `lookups` event, and whenever it
+ * connects.
+ */
+export type LookupsStatus = {
+  /**
+   * Whether the hub looks anything up by itself in this run.
+   */
+  enabled: Setting<boolean>,
+  /**
+   * The services that this build has, in the order they are asked.
+   */
+  services: Array<LookupService>,
+  /**
+   * Which album each release is.
+   */
+  identification: IdentificationStage,
+  /**
+   * Who made each album.
+   */
+  credits: CreditsStage,
 };
 
 /**
@@ -13519,7 +13729,7 @@ export type TokenRole = "owner" | "personal" | "satellite" | "guest" | "monitor"
  * The set is open where a server writes it: a client passes over a topic a
  * newer server adds. A server refuses one it does not know in params.
  */
-export type Topic = "servers" | "players" | "jobs" | "library" | "playback" | "progress" | "queue" | "devices";
+export type Topic = "servers" | "players" | "jobs" | "library" | "playback" | "progress" | "queue" | "devices" | "lookups";
 
 /**
  * The params of `events.subscribe` and `events.unsubscribe`.
@@ -14212,7 +14422,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

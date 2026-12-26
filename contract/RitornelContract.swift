@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 21
+public let CONTRACT_VERSION = 22
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -357,6 +357,7 @@ public enum MethodName: String, CaseIterable, Sendable {
     case linkRenew = "link.renew"
     case linkStatus = "link.status"
     case linkTracks = "link.tracks"
+    case lookupsStatus = "lookups.status"
     case mediaToken = "media.token"
     case playbackGet = "playback.get"
     case playbackJump = "playback.jump"
@@ -536,6 +537,7 @@ public let METHODS: [MethodName: MethodInfo] = [
     .linkRenew: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .linkTracks: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .lookupsStatus: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 22),
     .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
     .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
     .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
@@ -572,6 +574,7 @@ public let TOPICS: [String: TopicInfo] = [
     "devices": .init(needsAny: ["library:read"], perPlayer: false),
     "jobs": .init(needsAny: ["status:read"], perPlayer: false),
     "library": .init(needsAny: ["library:read"], perPlayer: false),
+    "lookups": .init(needsAny: ["library:read"], perPlayer: false),
     "playback": .init(needsAny: ["playback:control"], perPlayer: true),
     "players": .init(needsAny: ["library:read", "playback:control", "status:read"], perPlayer: false),
     "progress": .init(needsAny: ["playback:control"], perPlayer: true),
@@ -3601,6 +3604,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
     case progress
     case queue
     case devices
+    case lookups
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -3612,6 +3616,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
         case "progress": self = .progress
         case "queue": self = .queue
         case "devices": self = .devices
+        case "lookups": self = .lookups
         default: self = .unrecognized(rawValue)
         }
     }
@@ -3625,6 +3630,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
         case .progress: return "progress"
         case .queue: return "queue"
         case .devices: return "devices"
+        case .lookups: return "lookups"
         case let .unrecognized(s): return s
         }
     }
@@ -4472,6 +4478,37 @@ public enum CreditState: RawRepresentable, Codable, Hashable, Sendable {
     }
 }
 
+public struct CreditStateCount: Codable, Hashable, Sendable {
+    public var count: Int64
+    public var state: CreditState
+    public init(count: Int64, state: CreditState) {
+        self.count = count
+        self.state = state
+    }
+}
+
+public struct CreditsProgress: Codable, Hashable, Sendable {
+    public var key: String
+    public var outstanding: Int64
+    public var states: [CreditStateCount]
+    public init(key: String, outstanding: Int64, states: [CreditStateCount]) {
+        self.key = key
+        self.outstanding = outstanding
+        self.states = states
+    }
+}
+
+public struct CreditsStage: Codable, Hashable, Sendable {
+    public var activity: LookupActivity
+    public var albums: Int64
+    public var services: [CreditsProgress]
+    public init(activity: LookupActivity, albums: Int64, services: [CreditsProgress]) {
+        self.activity = activity
+        self.albums = albums
+        self.services = services
+    }
+}
+
 public struct CurationList: Codable, Hashable, Sendable {
     public var gains: Int64
     public var groups: Int64
@@ -4490,6 +4527,19 @@ public struct CurationList: Codable, Hashable, Sendable {
         self.moves = moves
         self.`open` = `open`
         self.proposals = proposals
+    }
+}
+
+public struct DecisionCount: Codable, Hashable, Sendable {
+    public var count: Int64
+    public var outcome: IdentificationOutcome
+    public var reason: String?
+    public var step: String?
+    public init(count: Int64, outcome: IdentificationOutcome, reason: String? = nil, step: String? = nil) {
+        self.count = count
+        self.outcome = outcome
+        self.reason = reason
+        self.step = step
     }
 }
 
@@ -6232,6 +6282,7 @@ public enum Event: Codable, Hashable, Sendable {
         }
     }
     case devices(Devices)
+    case lookups
     case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "topic" }
     public init(from decoder: Decoder) throws {
@@ -6245,6 +6296,7 @@ public enum Event: Codable, Hashable, Sendable {
         case "progress": self = .progress(try Progress(from: decoder))
         case "queue": self = .queue(try Queue(from: decoder))
         case "devices": self = .devices(try Devices(from: decoder))
+        case "lookups": self = .lookups
         default: self = .unrecognized(try [String: JSONValue](from: decoder))
         }
     }
@@ -6281,6 +6333,9 @@ public enum Event: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("devices", forKey: .tag)
+        case .lookups:
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("lookups", forKey: .tag)
         case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
@@ -7050,6 +7105,21 @@ public struct IdentificationList: Codable, Hashable, Sendable {
         self.identifications = identifications
         self.libraryRevision = libraryRevision
         self.nextReleaseId = nextReleaseId
+    }
+}
+
+public struct IdentificationStage: Codable, Hashable, Sendable {
+    public var activity: LookupActivity
+    public var decisions: [DecisionCount]
+    public var outstanding: Int64?
+    public var releases: Int64
+    public var undecided: Int64
+    public init(activity: LookupActivity, decisions: [DecisionCount], outstanding: Int64? = nil, releases: Int64, undecided: Int64) {
+        self.activity = activity
+        self.decisions = decisions
+        self.outstanding = outstanding
+        self.releases = releases
+        self.undecided = undecided
     }
 }
 
@@ -7926,6 +7996,15 @@ public enum LogLevel: String, Codable, Hashable, Sendable {
     case trace = "trace"
 }
 
+public struct LookupActivity: Codable, Hashable, Sendable {
+    public var nextAtMs: Int64?
+    public var state: LookupState
+    public init(nextAtMs: Int64? = nil, state: LookupState) {
+        self.nextAtMs = nextAtMs
+        self.state = state
+    }
+}
+
 public struct LookupDone: Codable, Hashable, Sendable {
     public var catalogRevision: Int64?
     public var commandId: RitornelID<IDKinds.command>
@@ -7948,6 +8027,97 @@ public enum LookupOutcome: String, Codable, Hashable, Sendable {
     case notFound = "not_found"
     case kept = "kept"
     case failed = "failed"
+}
+
+public struct LookupRest: Codable, Hashable, Sendable {
+    public var endsAtMs: Int64
+    public init(endsAtMs: Int64) {
+        self.endsAtMs = endsAtMs
+    }
+}
+
+public struct LookupService: Codable, Hashable, Sendable {
+    public var key: String
+    public var name: String
+    public var on: Setting_of_boolean
+    public var paceMs: Int64
+    public var resting: LookupRest?
+    public var token: LookupToken?
+    public var url: OptionalSetting
+    public init(key: String, name: String, on: Setting_of_boolean, paceMs: Int64, resting: LookupRest? = nil, token: LookupToken? = nil, url: OptionalSetting) {
+        self.key = key
+        self.name = name
+        self.on = on
+        self.paceMs = paceMs
+        self.resting = resting
+        self.token = token
+        self.url = url
+    }
+}
+
+public enum LookupState: RawRepresentable, Codable, Hashable, Sendable {
+    case off
+    case idle
+    case running
+    case waiting
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "off": self = .off
+        case "idle": self = .idle
+        case "running": self = .running
+        case "waiting": self = .waiting
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .off: return "off"
+        case .idle: return "idle"
+        case .running: return "running"
+        case .waiting: return "waiting"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public enum LookupToken: RawRepresentable, Codable, Hashable, Sendable {
+    case `none`
+    case `set`
+    case unusable
+    case refused
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "none": self = .`none`
+        case "set": self = .`set`
+        case "unusable": self = .unusable
+        case "refused": self = .refused
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .`none`: return "none"
+        case .`set`: return "set"
+        case .unusable: return "unusable"
+        case .refused: return "refused"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct LookupsStatus: Codable, Hashable, Sendable {
+    public var credits: CreditsStage
+    public var enabled: Setting_of_boolean
+    public var identification: IdentificationStage
+    public var services: [LookupService]
+    public init(credits: CreditsStage, enabled: Setting_of_boolean, identification: IdentificationStage, services: [LookupService]) {
+        self.credits = credits
+        self.enabled = enabled
+        self.identification = identification
+        self.services = services
+    }
 }
 
 public struct MatchChosen: Codable, Hashable, Sendable {

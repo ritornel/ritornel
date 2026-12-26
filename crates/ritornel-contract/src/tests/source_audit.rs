@@ -1152,7 +1152,9 @@ impl PatchAndSecretAudit {
                                 || lower.contains("approval_url")
                                 || lower.contains("approvalurl"))
                     });
-                if is_secret_name {
+                // A word for whether there is a token, and none of it.
+                let is_state = owner == "LookupService" && name == "token";
+                if is_secret_name && !is_state {
                     let unwrapped = wrapped_inner(&field.ty, "Option").unwrap_or(&field.ty);
                     let wrapped_secret = type_ident(unwrapped)
                         .is_some_and(|id| id == "SecretString" || id == "SecretUrl");
@@ -1346,6 +1348,7 @@ fn wire_secret_field_names_stay_within_audited_auth_types() {
         ("LinkGranted", "token"),
         ("LinkRenewed", "token"),
         ("LinkRequest", "secret"),
+        ("LookupService", "token"),
         ("MediaToken", "token"),
         ("SatelliteStatus", "tokenRole"),
         ("SignInStarted", "approvalUrl"),

@@ -42,6 +42,10 @@ open_enum! { in_params
         /// A portable player or a synced folder changed: a hint to read it
         /// again.
         Devices = "devices",
+        /// How far online lookups are changed: a hint to read `lookups.status`
+        /// again. Since contract 22.
+        #[cfg_attr(test, schemars(extend("x-ritornel-since" = 22)))]
+        Lookups = "lookups",
     }
 }
 
@@ -49,6 +53,16 @@ impl Topic {
     /// Whether this topic can be followed for a particular player.
     pub const fn is_per_player(&self) -> bool {
         matches!(self, Self::Playback | Self::Progress | Self::Queue)
+    }
+
+    /// The contract version that a server knows this topic from. One that speaks
+    /// an older version refuses every topic of a call that names it.
+    pub const fn since(&self) -> u32 {
+        match self {
+            Self::Lookups => 22,
+            Self::Unrecognized(_) => u32::MAX,
+            _ => crate::MIN_CONTRACT_VERSION,
+        }
     }
 
     /// Whether a session with `permissions` may subscribe to this topic.
@@ -61,7 +75,7 @@ impl Topic {
                 Permission::StatusRead,
             ],
             Self::Jobs => &[Permission::StatusRead],
-            Self::Library | Self::Devices => &[Permission::LibraryRead],
+            Self::Library | Self::Devices | Self::Lookups => &[Permission::LibraryRead],
             Self::Playback | Self::Progress | Self::Queue => &[Permission::PlaybackControl],
             Self::Unrecognized(_) => &[],
         }
@@ -92,6 +106,8 @@ pub enum Event {
     Queue(QueueEvent),
     /// A portable player or a synced folder changed.
     Devices(Box<DevicesEvent>),
+    /// A hint to read how far online lookups are again.
+    Lookups,
     /// An event on a topic this side does not know, from a newer server. It
     /// is read and never written.
     #[serde(other, skip_serializing)]
@@ -132,6 +148,7 @@ impl Event {
             Self::Progress(_) => Topic::Progress,
             Self::Queue(_) => Topic::Queue,
             Self::Devices(_) => Topic::Devices,
+            Self::Lookups => Topic::Lookups,
             Self::Unrecognized => Topic::Unrecognized(String::new()),
         }
     }
@@ -305,6 +322,16 @@ mod tests {
             json!({ "topics": ["servers"] })
         );
         assert!(serde_json::from_value::<TopicsParams>(json!({ "topics": ["weather"] })).is_err());
+    }
+
+    #[test]
+    fn lookups_event_is_only_its_topic() {
+        let wire = json!({ "topic": "lookups" });
+        assert_eq!(serde_json::to_value(Event::Lookups).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Event>(wire).unwrap(),
+            Event::Lookups
+        );
     }
 
     #[test]

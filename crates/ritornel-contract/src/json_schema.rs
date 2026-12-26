@@ -387,10 +387,14 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
     let topics: Map<String, Value> = Topic::ALL
         .iter()
         .map(|topic| {
-            let row = json!({
+            let mut row = json!({
                 "needsAny": names(topic.any_permission()),
                 "perPlayer": topic.is_per_player(),
             });
+            // One that every supported peer knows has no version to it.
+            if topic.since() > MIN_CONTRACT_VERSION {
+                row["since"] = json!(topic.since());
+            }
             (topic.as_str().to_owned(), row)
         })
         .collect();

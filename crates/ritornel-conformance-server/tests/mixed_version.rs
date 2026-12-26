@@ -596,6 +596,68 @@ fn current_satellite_joins_newer_hub_with_additive_wire_tolerance() {
     });
 }
 
+/// A hub of contract 21 refuses a call that names `lookups`, whatever else it
+/// names. Its other events reach the satellite's client all the same.
+#[test]
+fn satellite_asks_an_older_hub_only_for_topics_it_knows() {
+    run_async(async {
+        let hub = SyntheticPeer::start(PeerConfig {
+            contract_range: ContractRange::new(21, MIN_CONTRACT_VERSION),
+            ..PeerConfig::floor_compatible_hub(33)
+        })
+        .await
+        .unwrap();
+        let dir = scratch_dir();
+        let sat = start_real_server(dir.path()).await;
+        let mut sat_client = connect_local_owner(dir.path(), &sat).await;
+        sat_client
+            .call::<LinkManage>(&LinkManageParams::Join {
+                command_id: test_id(33).into(),
+                link: SecretUrl::new(hub.invite_link().to_string()),
+            })
+            .await
+            .unwrap();
+        let topics = [
+            Topic::Library,
+            Topic::Jobs,
+            Topic::Players,
+            Topic::Devices,
+            Topic::Lookups,
+        ];
+        let held = sat_client.subscribe(&topics).await.unwrap().topics;
+        assert!(held.contains(&Topic::Lookups));
+
+        let library = json!({"topic": "library", "libraryRevision": 7, "catalogRevision": 7,
+            "changed": ["stats"]});
+        hub.push_raw_notification("event", library.clone());
+        while !matches!(next_event(&mut sat_client).await, Event::Library(_)) {}
+
+        // Without the others, there is nothing to tell the hub.
+        sat_client.unsubscribe(&[Topic::Lookups]).await.unwrap();
+        sat_client
+            .unsubscribe(&[Topic::Library, Topic::Lookups])
+            .await
+            .unwrap();
+        // No longer followed, so the next that arrives is of another topic.
+        hub.push_raw_notification("event", library);
+        hub.push_raw_notification("event", json!({"topic": "players"}));
+        loop {
+            match next_event(&mut sat_client).await {
+                Event::Players => break,
+                event => assert!(!matches!(event, Event::Library(_)), "{event:?}"),
+            }
+        }
+        drop(sat_client);
+        sat.stop().await.unwrap();
+        hub.stop().await;
+    });
+}
+
+async fn next_event(client: &mut Client) -> Event {
+    let event = client.next_event().await.expect("the stream is open");
+    event.expect("no decode error")
+}
+
 #[test]
 fn client_tolerates_unknown_events_and_degrades_capabilities_live() {
     run_async(async {

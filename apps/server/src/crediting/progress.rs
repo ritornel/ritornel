@@ -89,6 +89,18 @@ impl AlbumProgress {
         [releases.state()].into_iter().chain(of_editions).collect()
     }
 
+    /// Whether each is still to be asked about the album, in the same order. No
+    /// edition can be asked for where no release names any, nor is to.
+    pub(super) fn outstanding(&self) -> impl Iterator<Item = bool> {
+        let releases = self.releases;
+        let may_name = releases.word == Word::Counts || releases.is_left;
+        let of_editions = self
+            .editions
+            .iter()
+            .map(move |side| side.is_left && may_name);
+        [releases.is_left].into_iter().chain(of_editions)
+    }
+
     /// Whether anything more about the album can be asked right now.
     pub(crate) fn is_due(&self) -> bool {
         let is_due = |side: &Side| side.is_left && side.reach == Reach::Now;

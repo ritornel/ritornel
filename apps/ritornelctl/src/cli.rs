@@ -234,6 +234,9 @@ enum Command {
     /// Show which online album each release was found to be.
     #[command(subcommand)]
     Identification(IdentificationCommand),
+    /// Show how far the hub's online lookups are.
+    #[command(subcommand)]
+    Lookups(LookupsCommand),
     /// Replace the queue and play tracks, a folder or an album.
     #[command(arg = on_arg(PLAYER_TARGET))]
     Play(PlayArgs),
@@ -997,6 +1000,13 @@ pub(crate) enum IdentificationCommand {
     Lookups(ServerArgs),
 }
 
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum LookupsCommand {
+    /// Show how many releases are identified and how many albums have credits,
+    /// what is left to look up, and what keeps a service from being asked.
+    Status(ServerArgs),
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct MatchArgs {
     /// The release, by its ID, as `identification list` shows it.
@@ -1368,6 +1378,7 @@ fn try_run(
         Command::Identification(command) => {
             crate::identification::identification(&command, env, out)
         }
+        Command::Lookups(command) => crate::lookups::lookups(&command, env, out),
         Command::History(args) => history::history(&args, env, out),
         Command::Show(args) => lastfm::show(&args, env, out),
         Command::Lastfm(command) => lastfm::lastfm(&command, env, out, err),

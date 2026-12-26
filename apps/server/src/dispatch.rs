@@ -83,6 +83,7 @@ mod inspect;
 mod lastfm;
 mod link;
 mod lists;
+mod lookups;
 #[cfg(feature = "media-session")]
 mod media_keys;
 #[cfg(feature = "media-session")]
@@ -115,6 +116,7 @@ pub(crate) use external::Slot;
 pub(crate) use external::follow_devices;
 use lists::Fanout;
 pub use lists::NoCover;
+pub(crate) use lookups::LookupRun;
 pub use playback::LocalMediaKey;
 #[cfg(feature = "media-session")]
 pub(crate) use playback::repeat_of;
@@ -278,6 +280,8 @@ pub(crate) struct CoreServices {
     pub(crate) online: Option<crate::identifying::Online>,
     /// Who is asked who made the library's albums. None when `online` is.
     pub(crate) credits: Option<crate::crediting::CreditServices>,
+    /// What the settings have of both.
+    pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is
     /// the same one, also with lookups off.
     pub(crate) policy: Option<Arc<ritornel_engine::identification::Policy>>,
@@ -481,6 +485,8 @@ pub(crate) struct Core {
     identifying: Arc<crate::identifying::Identifying>,
     /// What fetches the credits of albums.
     crediting: Arc<crate::crediting::Crediting>,
+    /// What tells clients how far both are.
+    lookup_hints: Arc<crate::lookup_hints::LookupHints>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
     /// The cover cache.
@@ -604,12 +610,14 @@ impl Core {
         let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
         let identifying = Arc::new(crate::identifying::Identifying::default());
         let crediting = Arc::new(crate::crediting::Crediting::default());
+        let lookup_hints = Arc::new(crate::lookup_hints::LookupHints::default());
         let fanout = Arc::new(Fanout::telling(
             #[cfg(feature = "portable-sync")]
             synced.lines(),
             Arc::clone(&search_warm),
             Arc::clone(&identifying),
             Arc::clone(&crediting),
+            Arc::clone(&lookup_hints),
         ));
         let signer = stores
             .server
@@ -672,6 +680,7 @@ impl Core {
             search_warm,
             identifying,
             crediting,
+            lookup_hints,
             #[cfg(feature = "portable-sync")]
             synced,
             #[cfg(feature = "upnp")]
@@ -763,6 +772,18 @@ impl Core {
     /// What tells the fetching of credits that something may be due.
     pub(crate) fn crediting(&self) -> &crate::crediting::Crediting {
         &self.crediting
+    }
+
+    /// What tells clients how far both are.
+    pub(crate) fn lookup_hints(&self) -> &crate::lookup_hints::LookupHints {
+        &self.lookup_hints
+    }
+
+    /// Tells every subscribed session at once that a stage of the lookups or a
+    /// service does something else now.
+    pub(crate) fn lookups_changed(&self) {
+        self.lookup_hints.sent();
+        self.publish(&Event::Lookups);
     }
 
     /// A new ID.
@@ -2383,6 +2404,11 @@ impl Core {
             MethodId::IdentificationUndo => {
                 self.run_stored::<methods::IdentificationUndo>(external, params, |stores, p| {
                     self.identification_undo(stores, session, &p)
+                })
+            }
+            MethodId::LookupsStatusCall => {
+                self.run_stored::<methods::LookupsStatusCall>(external, params, |stores, _| {
+                    self.lookups_status(stores, show_paths)
                 })
             }
             MethodId::ArtistsList => {
