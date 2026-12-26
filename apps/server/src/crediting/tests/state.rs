@@ -469,6 +469,11 @@ async fn document_in_another_format_is_asked_for_again() {
     }
 }
 
+/// An ID as SQL writes its bytes.
+fn hex(id: Id) -> String {
+    ritornel_contract::hex::encode(id.as_bytes())
+}
+
 /// What a listener plays most is asked about first.
 #[tokio::test]
 async fn album_that_is_played_most_comes_first() {
@@ -478,18 +483,85 @@ async fn album_that_is_played_most_comes_first() {
     let [first, second, third] = [0, 1, 2].map(|at| before[at].release);
     rig.crash(With::NoToken).await;
     for (release, plays) in [(second, 2), (third, 7)] {
-        let id: String = release
-            .as_bytes()
-            .iter()
-            .map(|of| format!("{of:02X}"))
-            .collect();
+        let id = hex(release);
         rig.tamper(&format!(
-            "UPDATE release SET plays = {plays} WHERE hex(public_uuid) = '{id}'"
+            "UPDATE release SET plays = {plays} WHERE public_uuid = X'{id}'"
         ));
     }
     let albums = rig.read().albums.into_iter();
     let order: Vec<Id> = albums.map(|album| album.release).collect();
     assert_eq!(order, [third, second, first]);
+}
+
+impl Rig {
+    /// The releases that are to be asked about now, in order.
+    fn queue(&self) -> Vec<Id> {
+        let left = self
+            .core
+            .with_library(|_, library| left(&self.core, library).unwrap().0);
+        let queue = left.unwrap().now.into_iter();
+        queue.map(|(_, album)| album.release).collect()
+    }
+}
+
+/// Discogs may have the cover that an album lacks, and MusicBrainz has none.
+#[tokio::test]
+async fn album_without_a_cover_comes_first_at_discogs() {
+    let mut rig = Rig::started(5, With::NoToken);
+    rig.settled(5).await;
+    let albums = rig.read().albums;
+    rig.crash(With::Token).await;
+    let releases = [0, 1, 2, 3, 4].map(|at| albums[at].release);
+    let [own, shown, hidden, artless, last] = releases;
+    let row = |release: Id| {
+        format!(
+            "(SELECT id FROM entity WHERE public_uuid = X'{}')",
+            hex(release)
+        )
+    };
+    for (release, plays) in releases.into_iter().zip([9, 8, 7, 2, 1]) {
+        let row = row(release);
+        rig.tamper(&format!(
+            "UPDATE release SET plays = {plays} WHERE id = {row}"
+        ));
+    }
+    rig.tamper(&format!(
+        "INSERT INTO image
+           (id, public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
+         VALUES (1, randomblob(16), randomblob(32), 'image/png', 80, 80, 100, 1);
+         UPDATE release SET display_image_id = 1 WHERE id = {};",
+        row(own)
+    ));
+    for (release, override_own, image, source) in
+        [(shown, 0, "1", "'tin'"), (hidden, 1, "NULL", "NULL")]
+    {
+        rig.tamper(&format!(
+            "INSERT INTO artwork_display
+               (subject_kind, subject_key, entity_id, override_own, image_id, source, reference,
+                edition_unsure, shown_at_ms, rev)
+             VALUES ('album_cover', '{release}', {}, {override_own}, {image}, {source}, {source},
+                0, 0, 1)",
+            row(release)
+        ));
+    }
+    assert_eq!(rig.queue(), [artless, last, own, shown, hidden]);
+
+    let crediting = rig.core.crediting();
+    *lock(&crediting.looked_at) = Some(albums[2].to.clone());
+    assert_eq!(rig.queue(), [hidden, artless, last, own, shown]);
+    *lock(&crediting.looked_at) = None;
+
+    // What failed comes after all else, whichever of it failed first.
+    tokio::time::pause();
+    for failed in [0, 3] {
+        let key = ("discogs", albums[failed].to.clone());
+        lock(&crediting.trouble).failed.insert(key, Instant::now());
+        tokio::time::advance(HOUR).await;
+    }
+    assert_eq!(rig.queue(), [last, shown, hidden, artless, own]);
+
+    rig.tamper("DELETE FROM credit_document");
+    assert_eq!(rig.queue(), releases);
 }
 
 /// A source of editions beside Discogs, which has every release that is asked

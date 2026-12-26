@@ -34,6 +34,10 @@ const HABITS: Habits = Habits {
 /// The most a list of pictures may hold: that of a thousand takes less.
 const MAX_LIST_BYTES: usize = 1024 * 1024;
 
+/// What the names of an upload's copies end in, by their longest side. `large` is of 500
+/// pixels, and `small` of 250.
+const COPIES: [&str; 5] = ["-1200", "-500", "-250", "-large", "-small"];
+
 /// The Cover Art Archive, asked on the caller's Tokio runtime.
 #[derive(Debug)]
 pub struct CoverArtArchive {
@@ -86,6 +90,48 @@ impl CoverArtArchive {
             "the Cover Art Archive's reply that there is nothing was not its own (404)",
         ))
     }
+
+    /// Downloads the largest copy of a picture that is there, or else the upload. Only
+    /// word that one is not there leads to the next: while the archive is down, the
+    /// largest is waited for.
+    async fn largest(&self, address: &str, priority: Priority) -> Result<Option<Download>, Error> {
+        for address in candidates(address) {
+            let picture = self.client.join(priority).picture(&address).await?;
+            if picture.is_some() {
+                return Ok(picture);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// An address without its extension, and that with its dot.
+fn split(address: &str) -> (&str, &str) {
+    let dot = address.rfind('.');
+    let split = dot.and_then(|dot| address.split_at_checked(dot));
+    split
+        .filter(|(_, extension)| !extension.contains('/'))
+        .unwrap_or((address, ""))
+}
+
+/// The address of an upload without its extension, by its own or that of a copy.
+fn stem(address: &str) -> &str {
+    let (mut stem, _) = split(address);
+    while let Some(upload) = COPIES.iter().find_map(|copy| stem.strip_suffix(copy)) {
+        stem = upload;
+    }
+    stem
+}
+
+/// Where a picture may be, the best first. The archive makes copies of 1,200 pixels that
+/// its lists may leave out, and lists copies that it does not have.
+fn candidates(address: &str) -> Vec<String> {
+    let stem = stem(address);
+    let mut all = vec![format!("{stem}-1200.jpg"), format!("{stem}-500.jpg")];
+    if !all.iter().any(|copy| copy == address) {
+        all.push(address.to_owned());
+    }
+    all
 }
 
 /// Where the pictures of a release or a release group are listed.
@@ -122,8 +168,7 @@ struct Image {
     types: Vec<String>,
     /// The picture as it was uploaded.
     image: String,
-    /// Smaller copies, by their longest side. A list may have only the names
-    /// from before those: `large` is of 500 pixels.
+    /// The copies that the archive lists, by their longest side or by a name.
     thumbnails: BTreeMap<String, String>,
 }
 
@@ -147,17 +192,18 @@ impl Image {
     }
 
     fn offer(self, key: &PictureKey) -> PictureOffer {
-        // An upload may be of any size and kind. Its copies are JPEGs.
-        let copy = ["1200", "500", "large"]
-            .iter()
-            .filter_map(|side| self.thumbnails.get(*side))
-            .find(|address| !address.is_empty());
-        let address = copy.unwrap_or(&self.image);
+        let copies = ["1200", "500", "large"].iter();
+        let copies = copies.filter_map(|side| self.thumbnails.get(*side));
+        let mut addresses = std::iter::once(&self.image).chain(copies);
+        let address = addresses.find(|address| !address.is_empty());
+        let address = address.map(String::as_str).unwrap_or_default();
         // It lists its addresses without the `s`, and answers with it.
-        let address = match address.strip_prefix("http://coverartarchive.org/") {
-            Some(path) => format!("{BASE_URL}{path}"),
-            None => address.clone(),
+        let (base, path) = match address.strip_prefix("http://coverartarchive.org/") {
+            Some(path) => (BASE_URL, path),
+            None => ("", address),
         };
+        // That of the upload, also where only a copy is listed: see `needs_refresh`.
+        let address = format!("{base}{}{}", stem(path), split(path).1);
         PictureOffer {
             kind: PictureKind::AlbumCover,
             found_by: key.clone(),
@@ -194,7 +240,14 @@ impl PictureSource for CoverArtArchive {
         offer: &'a PictureOffer,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
-        Box::pin(async move { self.client.join(priority).picture(&offer.address).await })
+        Box::pin(self.largest(&offer.address, priority))
+    }
+
+    /// An offer once had the address of a copy, which says nothing of the upload. One that
+    /// was stored from the largest copy is as good as it gets.
+    fn needs_refresh(&self, address: &str, is_dropped: bool) -> bool {
+        let (name, _) = split(address);
+        stem(address) != name && (is_dropped || !name.ends_with("-1200"))
     }
 
     fn stop(&self) {
@@ -265,29 +318,141 @@ mod tests {
                 credit: None,
             };
             let expected = [
-                offer("12", "12-1200.jpg"),
-                offer("13", "13-500.jpg"),
+                offer("12", "12.png"),
+                offer("13", "13.png"),
                 offer("14", "14.png"),
             ];
             assert_eq!(offers, expected, "{kind}");
         }
     }
 
-    #[test]
-    fn largest_copy_that_has_an_address_is_offered() {
-        for (copies, expected) in [
-            (json!({"1200": "a", "500": "b", "large": "c"}), "a"),
-            (json!({"1200": "", "500": "b", "large": "c"}), "b"),
-            (json!({"250": "d", "small": "d", "large": "c"}), "c"),
-            (json!({"1200": "", "500": "", "large": ""}), "whole"),
-            (json!({"250": "d", "small": "d"}), "whole"),
+    /// It would be asked for again for ever otherwise.
+    #[tokio::test]
+    async fn address_of_an_offer_is_never_that_of_a_copy() {
+        let (_, archive) = fake();
+        for (upload, copies, expected) in [
+            ("a/1.png", json!({"1200": "a/1-1200.jpg"}), "a/1.png"),
+            ("", json!({"1200": "a/1-1200.jpg", "500": "b"}), "a/1.jpg"),
+            ("", json!({"1200": "", "500": "a/1-500.jpg"}), "a/1.jpg"),
+            ("", json!({"large": "a/1-large.jpg"}), "a/1.jpg"),
+            ("a/1-500-500.jpg", json!({}), "a/1.jpg"),
+            ("a.b/1", json!({}), "a.b/1"),
+            ("", json!({}), ""),
         ] {
             let mut image = image(json!(12), true, &["Front"], &[]);
-            image["image"] = "whole".into();
-            image["thumbnails"] = copies.clone();
+            image["image"] = upload.into();
+            image["thumbnails"] = copies;
             let offers = read_covers(&list(&[image]), &key(RELEASE)).unwrap();
-            assert_eq!(offers[0].address, expected, "{copies}");
+            let address = &*offers[0].address;
+            assert_eq!(address, expected, "{upload}");
+            for is_dropped in [false, true] {
+                assert!(!archive.needs_refresh(address, is_dropped), "{address}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn offer_of_a_copy_is_asked_for_again() {
+        let (_, archive) = fake();
+        for (file, if_there, if_dropped) in [
+            ("12-1200.jpg", false, true),
+            ("12-500.jpg", true, true),
+            ("12-250.jpg", true, true),
+            ("12-large.jpg", true, true),
+            ("12-small.jpg", true, true),
+            ("12.jpg", false, false),
+            ("12.png", false, false),
+            ("1200.jpg", false, false),
+        ] {
+            let address = format!("https://coverartarchive.org/release/{ID}/{file}");
+            let again = [false, true].map(|of| archive.needs_refresh(&address, of));
+            assert_eq!(again, [if_there, if_dropped], "{file}");
+        }
+    }
+
+    /// Whether anything is downloaded of an offer with this address, where these files
+    /// answer with these statuses and no other is there, and which were asked for.
+    async fn download(address: &str, files: &[(&str, u16)]) -> (Result<bool, Error>, String) {
+        let (fake, archive) = fake();
+        for (file, status) in files {
+            fake.reply((*file).to_owned(), *status, &[], "a picture");
+        }
+        let offer = PictureOffer {
+            kind: PictureKind::AlbumCover,
+            found_by: key(RELEASE),
+            reference: "12".to_owned(),
+            address: format!("{}{address}", fake.base_url()),
+            size: None,
+            credit: None,
+        };
+        let there = archive.download(&offer, Interactive).await;
+        let asked: Vec<String> = fake.seen().into_iter().map(|seen| seen.path).collect();
+        (there.map(|there| there.is_some()), asked.join(" "))
+    }
+
+    #[tokio::test]
+    async fn largest_copy_that_is_there_is_downloaded() {
+        let (large, small, upload) = ("a/12-1200.jpg", "a/12-500.jpg", "a/12.png");
+        let all = "/a/12-1200.jpg /a/12-500.jpg /a/12.png";
+        for (files, there, asked) in [
+            (&[(large, 200), (small, 200)][..], true, "/a/12-1200.jpg"),
+            (
+                &[(small, 200), (upload, 200)],
+                true,
+                "/a/12-1200.jpg /a/12-500.jpg",
+            ),
+            (&[(large, 410), (small, 410), (upload, 200)], true, all),
+            (&[(upload, 200)], true, all),
+            (&[], false, all),
+        ] {
+            let found = download(upload, files).await;
+            assert_eq!(found, (Ok(there), asked.to_owned()));
+        }
+    }
+
+    /// Also by what an older reader stored.
+    #[tokio::test]
+    async fn no_address_is_asked_for_twice() {
+        for (address, asked) in [
+            ("12-1200.jpg", "/12-1200.jpg /12-500.jpg"),
+            ("12-500.jpg", "/12-1200.jpg /12-500.jpg"),
+            ("12-large.jpg", "/12-1200.jpg /12-500.jpg /12-large.jpg"),
+            ("12.jpg", "/12-1200.jpg /12-500.jpg /12.jpg"),
+        ] {
+            let found = download(address, &[]).await;
+            assert_eq!(found, (Ok(false), asked.to_owned()), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn smaller_copy_does_not_stand_in_while_the_archive_is_down() {
+        for status in [429, 500, 503] {
+            let files = [
+                ("12-1200.jpg", status),
+                ("12-500.jpg", 200),
+                ("12.png", 200),
+            ];
+            let (there, seen) = download("12.png", &files).await;
+            assert!(there.is_err(), "{status}");
+            assert!(seen.split(' ').all(|path| path == "/12-1200.jpg"), "{seen}");
+        }
+    }
+
+    /// Its list has only the names from before there were copies of 1,200 pixels.
+    #[tokio::test]
+    async fn copy_that_is_not_listed_is_asked_for_first() {
+        let (fake, archive) = fake();
+        let mut image = image(json!(12), true, &["Front"], &[]);
+        image["image"] = format!("{}12.png", fake.base_url()).into();
+        for side in ["large", "small"] {
+            image["thumbnails"][side] = format!("{}12-{side}.jpg", fake.base_url()).into();
+        }
+        fake.reply(format!("release/{ID}"), 200, &JSON, list(&[image]));
+        fake.reply("12-1200.jpg".to_owned(), 200, &[], "a picture");
+        let offers = archive.offers(&key(RELEASE), Interactive).await.unwrap();
+        let there = archive.download(&offers[0], Interactive).await;
+        assert!(there.unwrap().is_some());
+        assert_eq!(fake.seen().last().unwrap().path, "/12-1200.jpg");
     }
 
     #[test]

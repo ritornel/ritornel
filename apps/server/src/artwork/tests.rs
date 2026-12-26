@@ -96,7 +96,7 @@ impl Fakes {
         fakes
     }
 
-    /// Has the archive list these fronts under a path, each with a picture of its
+    /// Has the archive list these fronts under a path, each with a large copy of its
     /// own colour, or say that it has none.
     fn has_fronts(&self, path: &str, fronts: &[(&str, [u8; 3])]) {
         if fronts.is_empty() {
@@ -104,10 +104,10 @@ impl Fakes {
             return self.archive.reply(path.to_owned(), 404, &[], page);
         }
         let images = fronts.iter().map(|(name, colour)| {
-            let file = format!("{name}.png");
-            self.archive.reply(file.clone(), 200, &[], png(*colour));
+            let copy = format!("{name}-1200.jpg");
+            self.archive.reply(copy, 200, &[], png(*colour));
             json!({"id": name, "front": true, "types": ["Front"], "thumbnails": {},
-                "image": format!("{}{file}", self.archive.base_url())})
+                "image": format!("{}{name}.png", self.archive.base_url())})
         });
         let list = json!({ "images": images.collect::<Vec<_>>() }).to_string();
         self.archive.reply(path.to_owned(), 200, &JSON, list);
@@ -401,6 +401,17 @@ impl Rig {
     /// be done now for any cover.
     async fn settled(&self) {
         until("settled", || {
+            // The last change is looked at, as only then it is known what is left, and
+            // none comes while that is worked out.
+            let mark = || {
+                let mark = |library: &LibraryStore| library.identification_mark().unwrap();
+                self.core.with_library(|_, library| mark(library)).unwrap()
+            };
+            let before = mark();
+            let seen = self.core.identifying().pending().map(|(mark, _)| mark);
+            if self.core.services.online.is_some() && (seen.is_none() || seen != before) {
+                return false;
+            }
             let status = self.call("lookups.status", json!({}));
             let is_done = |stage: &Value| {
                 let state = stage["activity"]["state"].as_str().unwrap();
@@ -413,18 +424,13 @@ impl Rig {
                 let plan = plan(&self.core, &of).unwrap();
                 !plan.now.is_empty() || !plan.picks.is_empty()
             });
-            // The last change is looked at, as only then it is known what is left.
-            let seen = self.core.identifying().pending().map(|(mark, _)| mark);
-            let mark = |library: &LibraryStore| library.identification_mark().unwrap();
-            let mark = self.core.with_library(|_, library| mark(library)).unwrap();
-            let is_seen = self.core.services.online.is_none() || seen.is_some() && seen == mark;
-            is_seen
-                && status["identification"]["outstanding"] == 0
+            status["identification"]["outstanding"] == 0
                 && !credits.iter().any(is_owed)
                 && ["identification", "credits", "artwork"]
                     .iter()
                     .all(|stage| is_done(&status[*stage]))
                 && !is_left
+                && mark() == before
         })
         .await;
     }
@@ -524,7 +530,7 @@ async fn archive_is_asked_by_release_and_then_by_its_group() {
     let asked = [
         format!("/release/{}", release_id(1)),
         format!("/release-group/{}", group_id(1)),
-        "/7.png".to_owned(),
+        "/7-1200.jpg".to_owned(),
     ];
     assert_eq!(rig.fakes.asked_archive(), asked);
     assert_eq!(rig.fakes.itunes.seen().len(), 0);
@@ -657,16 +663,20 @@ async fn failed_download_is_waited_for() {
         &format!("release/{}", release_id(1)),
         &[("1", RED), ("2", GREEN)],
     );
-    fakes.archive.reply("1.png".to_owned(), 503, &[], "");
+    fakes.archive.reply("1-1200.jpg".to_owned(), 503, &[], "");
     let mut rig = matched(1, fakes).await;
     rig.start();
     until("tried", || rig.status()["activity"]["state"] == "waiting").await;
-    assert!(!rig.fakes.asked_archive().contains(&"/2.png".to_owned()));
+    assert!(
+        !rig.fakes
+            .asked_archive()
+            .contains(&"/2-1200.jpg".to_owned())
+    );
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
     assert_eq!(rig.status()["kinds"][0]["outstanding"], 1);
     rig.fakes
         .archive
-        .reply("1.png".to_owned(), 200, &[], png(RED));
+        .reply("1-1200.jpg".to_owned(), 200, &[], png(RED));
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("covered", || rig.source(1).is_some()).await;
     assert!(is_near(rig.colour(1).await, RED));
@@ -694,16 +704,160 @@ async fn offer_that_is_no_picture_gives_way_to_the_next() {
     fakes.describes(1, "CD");
     let fronts = [("1", RED), ("2", RED), ("3", GREEN)];
     fakes.has_fronts(&format!("release/{}", release_id(1)), &fronts);
-    fakes.archive.reply("1.png".to_owned(), 404, &[], "gone");
     fakes
         .archive
-        .reply("2.png".to_owned(), 200, &[], "<p>a page</p>");
+        .reply("1-1200.jpg".to_owned(), 404, &[], "gone");
+    fakes
+        .archive
+        .reply("2-1200.jpg".to_owned(), 200, &[], "<p>a page</p>");
     let mut rig = matched(1, fakes).await;
     rig.start();
     until("covered", || rig.source(1).is_some()).await;
     assert!(is_near(rig.colour(1).await, GREEN));
     let offers = "SELECT status FROM artwork_offer ORDER BY source_order";
     assert_eq!(rig.rows(offers), ["dropped", "dropped", "stored"]);
+    rig.stop().await;
+}
+
+/// Two albums, each with an offer as an older reader stored it, which had the address of
+/// a copy of this size and came to this. Their covers are as they were then.
+async fn read_before(copy: &str, status: &str) -> Rig {
+    let fakes = Fakes::start();
+    for n in 1..=2 {
+        fakes.describes(n, "CD");
+        fakes.has_fronts(
+            &format!("release/{}", release_id(n)),
+            &[(&n.to_string(), RED)],
+        );
+        fakes.has_fronts(&format!("release-group/{}", group_id(n)), &[]);
+    }
+    let mut rig = matched(2, fakes).await;
+    rig.start();
+    until("covered", || (1..=2).all(|n| rig.source(n).is_some())).await;
+    rig.settled().await;
+    rig.stop().await;
+    let has_picture = status == "stored";
+    let library = rig.scratch.path().join("data/library.db");
+    let db = rusqlite::Connection::open(library).unwrap();
+    db.execute_batch(&format!(
+        "UPDATE artwork_offer SET address = replace(address, '.png', '{copy}.jpg'),
+           status = '{status}', image_id = iif({has_picture}, image_id, NULL);
+         DELETE FROM artwork_display WHERE NOT {has_picture}"
+    ))
+    .unwrap();
+    rig.reopen(ON, "").await;
+    rig
+}
+
+#[tokio::test]
+async fn cover_from_a_small_copy_is_replaced_by_the_large_one() {
+    let mut rig = read_before("-500", "stored").await;
+    assert!(is_near(rig.colour(1).await, RED));
+    let asked = rig.fakes.asked_archive().len();
+    for n in 1..=2 {
+        let copy = format!("{n}-1200.jpg");
+        rig.fakes.archive.reply(copy, 200, &[], png(GREEN));
+    }
+    rig.start();
+    until("replaced", || {
+        let addresses = rig.rows("SELECT address FROM artwork_offer WHERE status = 'stored'");
+        addresses.len() == 2 && addresses.iter().all(|of| of.ends_with(".png"))
+    })
+    .await;
+    rig.settled().await;
+    for n in 1..=2 {
+        assert!(is_near(rig.colour(n).await, GREEN));
+    }
+    // Each was asked about and downloaded once, and the small ones are gone.
+    assert_eq!(rig.fakes.asked_archive().len(), asked + 4);
+    assert_eq!(rig.rows("SELECT hex(content_hash) FROM image").len(), 1);
+    rig.stop().await;
+}
+
+/// Its list had a copy that was not there, and said nothing of the upload.
+#[tokio::test]
+async fn dropped_copy_gives_way_to_the_upload() {
+    let mut rig = read_before("-1200", "dropped").await;
+    assert_eq!(rig.source(1), None);
+    for n in 1..=2 {
+        let copy = format!("{n}-1200.jpg");
+        rig.fakes.archive.reply(copy, 404, &[], "gone");
+        let upload = format!("{n}.png");
+        rig.fakes.archive.reply(upload, 200, &[], png(GREEN));
+    }
+    rig.start();
+    until("covered", || (1..=2).all(|n| rig.source(n).is_some())).await;
+    rig.settled().await;
+    assert_eq!(rig.source(1).as_deref(), Some("coverartarchive"));
+    assert!(is_near(rig.colour(1).await, GREEN));
+    rig.stop().await;
+}
+
+/// What an album without any picture has is asked about once.
+#[tokio::test]
+async fn upload_that_is_gone_too_is_not_asked_for_again() {
+    let mut rig = read_before("-1200", "dropped").await;
+    for n in 1..=2 {
+        let copy = format!("{n}-1200.jpg");
+        rig.fakes.archive.reply(copy, 404, &[], "gone");
+    }
+    rig.start();
+    until("dropped again", || {
+        let dropped = "SELECT address FROM artwork_offer WHERE status = 'dropped'";
+        let dropped = rig.rows(dropped);
+        dropped.len() == 2 && dropped.iter().all(|of| of.ends_with(".png"))
+    })
+    .await;
+    rig.settled().await;
+    let asked = rig.fakes.asked_archive();
+    rig.core.artwork().wake();
+    rig.pass_time(HOUR + Duration::from_secs(60)).await;
+    rig.settled().await;
+    assert_eq!(rig.fakes.asked_archive(), asked);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn cover_from_the_large_copy_is_not_asked_for_again() {
+    let mut rig = read_before("-1200", "stored").await;
+    let asked = rig.fakes.asked_archive();
+    rig.start();
+    rig.settled().await;
+    assert_eq!(rig.fakes.asked_archive(), asked);
+    assert!(is_near(rig.colour(1).await, RED));
+    rig.stop().await;
+}
+
+/// The archive cannot be reached. The small cover shows until it can.
+#[tokio::test]
+async fn cover_that_cannot_be_replaced_yet_stays() {
+    let mut rig = read_before("-500", "stored").await;
+    let before = rig.fakes.asked_archive().len();
+    let list = |n| format!("release/{}", release_id(n));
+    for n in 1..=2 {
+        rig.fakes.archive.reply(list(n), 500, &JSON, "{}");
+    }
+    rig.start();
+    until("tried", || rig.status()["activity"]["state"] == "waiting").await;
+    rig.settled().await;
+    // Each has its two attempts.
+    let asked = rig.fakes.asked_archive().len();
+    assert_eq!(asked, before + 4);
+    rig.core.artwork().wake();
+    rig.pass_time(HOUR / 2).await;
+    rig.settled().await;
+    assert_eq!(rig.fakes.asked_archive().len(), asked);
+    assert!(is_near(rig.colour(1).await, RED));
+    for n in 1..=2 {
+        rig.fakes.has_fronts(&list(n), &[(&n.to_string(), GREEN)]);
+    }
+    rig.pass_time(HOUR).await;
+    until("replaced", || {
+        let small = "SELECT address FROM artwork_offer WHERE address LIKE '%-500.jpg'";
+        rig.rows(small).is_empty() && (1..=2).all(|n| rig.source(n).is_some())
+    })
+    .await;
+    assert!(is_near(rig.colour(1).await, GREEN));
     rig.stop().await;
 }
 
@@ -845,8 +999,10 @@ async fn own_art_comes_before(status: u16, file: Vec<u8>) {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     fakes.has_fronts(&format!("release/{}", release_id(1)), &[("1", RED)]);
-    fakes.archive.reply("1.png".to_owned(), status, &[], file);
-    let held = fakes.archive.hold("1.png");
+    fakes
+        .archive
+        .reply("1-1200.jpg".to_owned(), status, &[], file);
+    let held = fakes.archive.hold("1-1200.jpg");
     let mut rig = matched(1, fakes).await;
     rig.start();
     until("asked", || rig.fakes.asked_archive().len() == 2).await;

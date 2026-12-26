@@ -130,7 +130,7 @@ What is stored stays, and counts for an album for as long as its match stands, w
 **What is asked, and in what order:**
 
 1. **MusicBrainz, about the release that each album is matched to,** the album that is played most first, and of those played alike the one that came into the library last. What identifying the album or a choice by hand looked up already is stored as it is told, and is not asked for again.
-2. **Discogs, once no album is left for MusicBrainz,** and only with the listener's own token. The editions of an album are chosen first and then fetched. This never asks MusicBrainz: an album comes to it only once its release was asked about, and could be read.
+2. **Discogs, once no album is left for MusicBrainz,** and only with the listener's own token. The editions of an album are chosen first and then fetched. This never asks MusicBrainz: an album comes to it only once its release was asked about, and could be read. Albums on the wall without a cover go before the others here (`Credited::artless`), as Discogs may have one for them. An album for which a listener chose no cover counts as one that has it. Within each group the order is the same as for MusicBrainz, and what failed before comes after all that did not.
 
 Whenever a match changes, the job looks at whether the album that it asks about is still matched to that release. If it is not, what is under way is dropped, a list of several pages and a request that waits to be sent again included, and nothing more is asked about the album. What was stored stays.
 
