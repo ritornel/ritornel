@@ -21,7 +21,7 @@ Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UT
 
 ### Reading a layout
 
-`layout::layouts` (`LAYOUT_VERSION = 3`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
+`layout::layouts` (`LAYOUT_VERSION = 4`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
 
 | Method | From | Checked by |
 |---|---|---|
@@ -34,6 +34,11 @@ Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UT
 A file's length in sectors comes from the stored `duration_ms` of its audio, for lossless stereo at 44.1 kHz only (`layout::sectors`). A number in a sidecar that no CD can hold, past 32 bits with the lead-in, is read as nothing. The stored length is cut to the millisecond, and a sector is 13⅓ ms, so the count is exact for a file that is a whole number of sectors; most files that are not are seen not to be. The disc ID is computed as MusicBrainz's "Disc ID Calculation" defines it: SHA-1 over the first and last track numbers, the lead-out and 99 offset slots, each offset with the 150-sector lead-in, in MusicBrainz's base64 alphabet.
 
 Two layouts of one folder's files that disagree are both kept, such as a drive's log and the files of a rip that stripped its gaps. Each layout places a file at each position when every position has exactly one file of that length and, where the file has one, that track number. A folder of one file the length of a disc of several tracks is a whole-disc image; a disc of one track that file fills is that track.
+
+Two more things are read for identification alone, and no proposal rests on them:
+
+- **Files without their gaps (`Layout::gapless`).** A drive may leave out the gaps between tracks and still log the whole disc, whose table counts each gap with the track before it. When no layout of the folder has its files exactly, a log's layout places files that are each as long as their track or up to 600 sectors (8 seconds) shorter. There must be as many files as tracks, besides one of the pregap, and exactly one for each position. The gaps that a log lists are not read: not every log has them, and their lines are in the language of the program.
+- **The file before the first track (`Layout::pregap`).** A layout's sectors count from the start of the disc's audio, without the lead-in, so what is before the first track is as long as that track's start. It is the one file of just that length whose name begins with `00`, or whose tag numbers it 0. Its name counts whatever its tag says, as some rippers tag it as track 1. The files of the tracks must be there as well.
 
 ### Derivation
 

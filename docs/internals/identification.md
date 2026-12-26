@@ -49,6 +49,8 @@ A match is complete when every release that a provider might have named was look
 
 A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files, or of copies of them, in the same order. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share files in any other way contradict each other, and the step then has no disc to go by for that release. A layout that has the files in another order than the release plays them is no disc of it either.
 
+**A disc whose files lack their gaps is only ever suggested** (`Disc::gapless`). A log may have the whole disc and its files not, and lengths that are only about right may be another disc's. Such a disc is known only where no other layout has any of its files exactly. Its ID and its lengths are looked up as any other's, but a match by it is not complete, so it is left to the listener, with the reason `incomplete_answer`, whatever the policy says of the step. An album with one such disc of several is treated so as a whole.
+
 `DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
 1. What identification uses of one edition must be the same in every answer: its album, its titles, version notes, disambiguation and artists' names, its music tracks with their titles and lengths, how they are divided among its media, and its year. When it is not, or when an edition comes without an identifier of its album, the answers contradict each other, which is a failure. Nothing else that a service says of it is compared, such as its country, its formats or the IDs of its recordings.
@@ -71,7 +73,7 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 
 ### By name
 
-`search` is for an album that no ID names and whose discs lead to nothing, as one without a rip log. `SearchTerms` makes what is searched for from the files: the album's title, without what taggers add and without a note in brackets at its end, and its artist, which is the album artist, or the one artist of all its tracks, or `Various Artists`. An album without either is not searched for.
+`search` is for an album that no ID names and whose discs lead to nothing, as one without a rip log. `SearchTerms` makes what is searched for from the files: the album's title, without what taggers add and without a note in brackets at its end, and its artist, which is the album artist, or the one artist of all its tracks, or `Various Artists`. Tracks whose artists differ in capitals or spaces alone have one artist, by the spelling that most of them have. An album without either is not searched for.
 
 1. One request searches MusicBrainz for releases with both names (`AlbumSource::search_releases`). The reply has no tracks, so nothing is decided by it.
 2. `albums_found` groups the releases by album and orders the albums: those whose artist and title are alike enough to pass the fit test, then those with an edition of as many tracks as there are files, then the most alike, and then in the order of the service.
@@ -159,7 +161,7 @@ The steps add `NoEvidence`, when there is nothing to look a release up by, `TooF
 - **Versions** are read from every name that the files give the album, as it is written. A release's disambiguation is what its service tells it from others of its title by, such as `acoustic re-recording`. It is of that very release, so it counts as a title does. A note such as `(Live 2021)` is not compared as part of the name, and still says that the record is live.
 - **A release** fits as a whole. Its tracks on every disc are compared with all the files. Only media that disc IDs name can stand for it ("By disc" above).
 - **Hidden tracks** before a disc's first are compared when there are as many files as tracks with them, and left out otherwise.
-- **Hidden files** are those numbered 0, by `file_numbers`: by their tags, or by the start of their names when the tags have no number ([`docs/internals/identity.md`](identity.md), "Tag extraction"). That is in `describing_hash` only for an album that has one, so the hashes of every other are what they were.
+- **Hidden files** are those numbered 0, by `file_numbers`: by their tags, or by the start of their names when the tags have no number ([`docs/internals/identity.md`](identity.md), "Tag extraction"). So is the file that a rip log or CUE sheet shows to be the audio before the first track ([`docs/internals/corrections.md`](corrections.md), "Reading a layout"), also when it is tagged as track 1 beside the real one: it counts as track 0 of that disc and goes right before its first file, whether or not it names a disc. A track number that a correction gave a file stands. Being hidden is in `describing_hash` only for an album that has one, so the hashes of every other are what they were.
 - **An artist** is compared by the name that the release credits and by their own name at the service, where that is another.
 - **Various artists** on the release fit files whose album artist says so, or that name more than 2 track artists and more than one for every 3 files.
 
@@ -425,6 +427,8 @@ pace_ms = 0
 - A row lists the last ten dormant choices and the last ten refusals, and says how many more there are. The older ones are listed once some of those are undone.
 - Names of more than 200 characters are cut where they are shown, and in what a decision records.
 - A service that fails for one release each time is asked about it each hour.
+- A disc whose files lack more than 8 seconds at the end of a track, or of which a file is no whole number of sectors, is not known.
+- A hidden file tagged as track 1 counts as a second first track unless a rip log or CUE sheet has its length to the sector.
 - Files that are one disc of a larger release fit it only when a rip log or CUE sheet gives the disc's ID and the service knows it. The release ID in their tags alone is not enough, as it does not say which medium they are. A medium of data tracks alone, or of none, does not count, so the CD beside it fits.
 - A set in which a disc other than the last ends with silence or a hidden track that the release does not count does not fit, as only the last track may be of any length.
 - An album with a file numbered 0 has another `describing_hash` than it had before policy version 7. A match by its disc becomes a suggestion until the next lookup, and `nothing` is withdrawn.

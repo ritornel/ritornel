@@ -8,10 +8,8 @@ use ritornel_contract::{Choice, DiscsParams, ProposalChange};
 use crate::scan_tests::Rig;
 use crate::{Asked, Command, Fingerprint, Id, KeptReply, WriteRequest};
 
-/// An AIFF file of CD audio exactly `sectors` long, its samples made from
-/// `seed`, tagged in an ID3 chunk.
-pub(crate) fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
-    let frames = sectors * 588;
+/// An ID3v2.3 tag, of an even number of bytes.
+pub(crate) fn id3(tags: &[(&str, &str)]) -> Vec<u8> {
     let mut id3_frames = Vec::new();
     for (id, text) in tags {
         id3_frames.extend_from_slice(id.as_bytes());
@@ -33,6 +31,14 @@ pub(crate) fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
     if id3.len() % 2 == 1 {
         id3.push(0);
     }
+    id3
+}
+
+/// An AIFF file of CD audio exactly `sectors` long, its samples made from
+/// `seed`, tagged in an ID3 chunk.
+pub(crate) fn aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
+    let frames = sectors * 588;
+    let id3 = id3(tags);
     let mut samples = Vec::with_capacity(frames as usize * 4);
     for frame in 0..frames {
         let sample = (frame.wrapping_mul(seed.wrapping_mul(2_654_435_761)) >> 16) as u16;

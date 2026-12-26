@@ -31,9 +31,13 @@ use std::hash::Hash;
 /// 8: `search_text.artist` includes each credited artist's current display
 ///    name (following artist merge successors) beside the credit's display
 ///    text so track text search finds renamed artists.
-pub const CATALOG_VERSION: i64 = 8;
+/// 9: a file that lacks the album artist of the rest of its album in the
+///    folder, or that comes before track 1 and names an unknown one, takes
+///    theirs.
+pub const CATALOG_VERSION: i64 = 9;
 
 use crate::extract::{Facts, parse_date};
+use crate::identify::names;
 use crate::key::{
     ArtistIdKey, CreditKey, DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey,
     ReleaseKey, SourceItemKey, TrackKey,
@@ -813,10 +817,11 @@ fn track_credit(facts: &Facts) -> Option<CreditSpec> {
 }
 
 /// The album artist credit of each item that has an album: its album
-/// artist tags, or else the track credit its folder's files of that album
-/// share ([`shared_credit`]), or else various.
+/// artist tags, or else those of the rest of the album in its folder
+/// ([`adopt_credits`]), or else the track credit its folder's files of that
+/// album share ([`shared_credit`]), or else various.
 fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
-    let own: Vec<Option<CreditSpec>> = items
+    let mut own: Vec<Option<CreditSpec>> = items
         .iter()
         .map(|item| {
             let facts = &item.facts;
@@ -828,6 +833,7 @@ fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
             )
         })
         .collect();
+    adopt_credits(items, &mut own);
     type Shared = Option<(String, Vec<CreditSpec>)>;
     let mut shared: HashMap<(&str, String), Shared> = HashMap::new();
     for (item, own) in items.iter().zip(&own) {
@@ -865,6 +871,93 @@ fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
             })
         })
         .collect()
+}
+
+/// Gives a file that lacks an album artist that of its album's other files in
+/// the folder, where these are more and all name the same one. A file before
+/// track 1 whose album artist is [`UNKNOWN`] lacks one. Any other takes it only
+/// if the files are plainly one album: their numbers make up whole discs, or the
+/// album is of various artists and the file says it is on a compilation. What an
+/// answer or a correction gave a file stays.
+fn adopt_credits(items: &[&Item], own: &mut [Option<CreditSpec>]) {
+    let mut albums: BTreeMap<(&str, String), Vec<usize>> = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(album) = &item.facts.album {
+            let key = (item.folder.as_str(), normalize(album));
+            albums.entry(key).or_default().push(index);
+        }
+    }
+    let unknown = normalize(UNKNOWN);
+    for members in albums.into_values() {
+        let members: Vec<(usize, &Item)> = members
+            .into_iter()
+            .filter_map(|index| Some((index, *items.get(index)?)))
+            .collect();
+        let mut lacking = Vec::new();
+        let mut given = Vec::new();
+        for (index, item) in &members {
+            let is_held = item.held.contains(&"album_artist");
+            match own.get(*index).and_then(Option::as_ref) {
+                None if !is_held => lacking.push((*index, false, item.facts.compilation)),
+                Some(credit)
+                    if !is_held
+                        && is_before_first(&item.facts)
+                        && normalize(&credit.text) == unknown =>
+                {
+                    lacking.push((*index, true, item.facts.compilation));
+                }
+                Some(credit) => given.push(credit),
+                None => {}
+            }
+        }
+        if lacking.is_empty() || lacking.len() >= given.len() {
+            continue;
+        }
+        let mut names = given.iter().map(|credit| normalize(&credit.text));
+        let first = names.next();
+        if names.any(|name| Some(name) != first) {
+            continue;
+        }
+        let Some(credit) = shared_credit(given.into_iter().cloned().collect()) else {
+            continue;
+        };
+        let is_various = names::is_various(&names::letters(&credit.text));
+        let is_whole = are_whole_discs(members.iter().map(|(_, item)| &item.facts));
+        for (index, is_unknown, compilation) in lacking {
+            if (is_unknown || is_whole || is_various && compilation)
+                && let Some(own) = own.get_mut(index)
+            {
+                *own = Some(credit.clone());
+            }
+        }
+    }
+}
+
+/// Whether a file holds what a disc has before its first track. It is numbered
+/// 0, though some rippers do that in its name alone and tag it as track 1.
+fn is_before_first(facts: &Facts) -> bool {
+    facts.track == Some(0) || (facts.track, facts.track_inferred) == (Some(1), Some(0))
+}
+
+/// Whether files are numbered as all of the tracks of one or more discs, each
+/// once and from 1 with none missing. One before the first may be there too. A
+/// file that names no disc is on the first.
+fn are_whole_discs<'a>(mut files: impl Iterator<Item = &'a Facts>) -> bool {
+    let mut discs: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    let each_once = files.all(|facts| {
+        let number = if is_before_first(facts) {
+            Some(0)
+        } else {
+            facts.track
+        };
+        let disc = discs.entry(facts.disc.unwrap_or(1)).or_default();
+        number.is_some_and(|number| disc.insert(number))
+    });
+    each_once
+        && discs.values().all(|tracks| {
+            let numbered = tracks.iter().copied().filter(|number| *number != 0);
+            (1..).zip(numbered).all(|(place, number)| place == number)
+        })
 }
 
 /// The credit an album's files share, given each file's track credit, all

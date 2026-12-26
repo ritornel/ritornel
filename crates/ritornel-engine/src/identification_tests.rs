@@ -27,6 +27,7 @@ mod by_hand;
 mod candidates;
 mod copies;
 mod credits;
+mod layouts;
 mod list_size;
 mod search;
 mod state;
@@ -77,6 +78,7 @@ fn disc(songs: &[Song], first: usize) -> Disc {
     Disc {
         files: (first..first + songs.len()).collect(),
         tocs: vec![toc(songs, 0)],
+        gapless: false,
     }
 }
 

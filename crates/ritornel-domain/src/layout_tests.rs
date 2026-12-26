@@ -1071,3 +1071,135 @@ fn child_sidecar_index_groups_only_non_music_children_in_sorted_order() {
         .collect();
     assert_eq!(root_children, vec![rev_key(4)]);
 }
+
+/// The spec's files with this many sectors missing at the end of each.
+fn short_by(missing: [u64; 6]) -> Vec<AudioFile> {
+    let mut files = spec_files();
+    for (file, missing) in files.iter_mut().zip(missing) {
+        file.sectors = file.sectors.map(|sectors| sectors - missing);
+    }
+    files
+}
+
+/// What the spec's log, its sectors `shift` later, makes of these files.
+fn logged(files: Vec<AudioFile>, shift: u64) -> Layout {
+    let log = sidecar(1, "a.log", &eac_table(shift));
+    let [found] = <[_; 1]>::try_from(one("a", files, vec![("a", log)])).unwrap();
+    found
+}
+
+mod gapless {
+    use super::*;
+
+    const GAPS: [u64; 6] = [110, 75, 0, 98, 150, 0];
+
+    #[test]
+    fn files_without_their_gaps_are_told_apart_from_exact_ones() {
+        let found = logged(short_by(GAPS), 0);
+        assert_eq!(found.disc_id, SPEC_ID);
+        assert_eq!(found.gapless, (101..=106).map(item_key).collect::<Vec<_>>());
+        assert_eq!((found.tracks.as_slice(), found.whole_file), (&[][..], None));
+        let exact = logged(spec_files(), 0);
+        assert_eq!((exact.tracks.len(), exact.gapless.len()), (6, 0));
+    }
+
+    #[test]
+    fn other_lengths_or_numbers_are_no_disc() {
+        type Change = fn(&mut Vec<AudioFile>);
+        let of = |change: Change| {
+            let mut files = short_by(GAPS);
+            change(&mut files);
+            logged(files, 0).gapless
+        };
+        assert_eq!(of(|files| files[0].sectors = Some(15_213 - 600)).len(), 6);
+        let changes: [(&str, Change); 6] = [
+            ("too short", |files| files[0].sectors = Some(15_213 - 601)),
+            ("too long", |files| files[0].sectors = Some(15_214)),
+            ("no whole number of sectors", |files| {
+                files[0].sectors = None;
+            }),
+            ("a file too few", |files| drop(files.pop())),
+            ("a number twice", |files| files[1].track = Some(1)),
+            ("a file too many", |files| {
+                let more = AudioFile {
+                    item: item_key(199),
+                    name: "07 More.flac".to_owned(),
+                    track: Some(7),
+                    ..files[0].clone()
+                };
+                files.push(more);
+            }),
+        ];
+        for (what, change) in changes {
+            assert_eq!(of(change), [], "{what}");
+        }
+    }
+
+    #[test]
+    fn exact_layout_beside_it_counts_alone() {
+        let mut other = eac_table(0);
+        // Another disc, of a longer last track.
+        other = other.replace("95311", "95400");
+        let logs = vec![
+            ("a", sidecar(1, "a.log", &eac_table(0))),
+            ("a", sidecar(2, "b.log", &other)),
+        ];
+        let found = one("a", spec_files(), logs);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|layout| layout.gapless.is_empty()));
+    }
+}
+
+mod pregap {
+    use super::*;
+
+    /// The spec's files with one before them, named and numbered so.
+    fn with(name: &str, track: Option<u64>, sectors: u64, mut files: Vec<AudioFile>) -> Layout {
+        let before = AudioFile {
+            item: item_key(100),
+            name: name.to_owned(),
+            track,
+            title: None,
+            sectors: Some(sectors),
+            present: true,
+        };
+        files.insert(0, before);
+        logged(files, 320)
+    }
+
+    #[test]
+    fn file_as_long_as_what_is_before_the_first_track_is_found() {
+        for (name, track) in [
+            ("00 - Hidden Track.flac", Some(1)),
+            ("00 - Hidden Track.flac", None),
+            ("Hidden Track.flac", Some(0)),
+        ] {
+            let found = with(name, track, 320, spec_files());
+            assert_eq!(found.pregap, Some(item_key(100)), "{name}");
+            assert_eq!(found.tracks.len(), 6);
+        }
+        let short = with("00 - Hidden Track.flac", Some(1), 320, short_by([75; 6]));
+        assert_eq!(
+            (short.pregap, short.gapless.len()),
+            (Some(item_key(100)), 6)
+        );
+    }
+
+    #[test]
+    fn any_other_file_is_none() {
+        for (name, track, sectors) in [
+            ("00 - Hidden Track.flac", Some(1), 319),
+            // As if the lead-in counted.
+            ("00 - Hidden Track.flac", Some(1), 320 + 150),
+            ("01 - Hidden Track.flac", Some(1), 320),
+        ] {
+            let found = with(name, track, sectors, spec_files());
+            assert_eq!(found.pregap, None, "{name} {sectors}");
+        }
+        // The disc's own files are not there.
+        let missing = spec_files().split_off(1);
+        let found = with("00 - Hidden Track.flac", Some(1), 320, missing);
+        assert_eq!(found.pregap, None);
+        assert_eq!(logged(spec_files(), 0).pregap, None);
+    }
+}

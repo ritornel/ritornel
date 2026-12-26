@@ -5,7 +5,8 @@ use std::cmp::Reverse;
 
 use super::names::{is_placeholder, key, tidy, without_note};
 use super::policy::Limits;
-use super::{Album, Identifier, Said};
+use super::{Album, File, Identifier, Said};
+use crate::catalog::pick;
 
 /// What to search a service for. Either may be empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,8 +25,7 @@ impl SearchTerms {
         let is_named = |name: &&String| !is_placeholder(&key(name));
         let title = album.names.iter().find(is_named);
         let title = title.map(|name| tidy(name));
-        let mut by = album.files.iter().map(|file| &file.artist);
-        let only = by.next().filter(|first| by.all(|other| other == *first));
+        let only = one_artist(&album.files);
         let artist = album.artists.iter().chain(only).find(is_named);
         Self {
             artist: if Said::new(album, limits.fit).various {
@@ -38,6 +38,20 @@ impl SearchTerms {
             title: title.map_or_else(String::new, |title| without_note(&title).to_owned()),
         }
     }
+}
+
+/// The artist of every file, as most of them write the name, and of two ways as
+/// common the first. Ways that differ in capitals and spaces are of one name.
+/// `None` where files name others.
+fn one_artist(files: &[File]) -> Option<&String> {
+    let folded = |name: &str| {
+        let words = name.split_whitespace().map(str::to_lowercase);
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let names = || files.iter().map(|file| &file.artist);
+    let first = folded(names().next()?);
+    names().all(|name| folded(name) == first).then_some(())?;
+    pick(names())
 }
 
 /// An edition that a search found, by the little that is told of it there.

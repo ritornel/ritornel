@@ -90,7 +90,7 @@ pub(super) fn is_placeholder(plain: &str) -> bool {
 }
 
 /// Whether a name, as [`plain`] has it, stands for many artists.
-pub(super) fn is_various(plain: &str) -> bool {
+pub(crate) fn is_various(plain: &str) -> bool {
     matches!(plain, "variousartists" | "various" | "va")
 }
 

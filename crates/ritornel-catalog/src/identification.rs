@@ -8,6 +8,7 @@ use std::path::Path;
 
 use ritornel_domain::identify::{Album, File, Identifier, are_copies};
 use ritornel_domain::layout::Toc;
+use ritornel_domain::library::Library;
 use ritornel_domain::{Facts, SourceItemKey, file_numbers};
 use ritornel_store::{cold, migrate, sqlite};
 use rusqlite::Connection;
@@ -86,6 +87,11 @@ pub struct Disc {
     /// Its table of contents. There is more than one when the logs and sheets
     /// beside those files differ about where its first track starts.
     pub tocs: Vec<Toc>,
+    /// Whether some of those files lack the gap at their end that the log has, so
+    /// that it may be another disc's. It is written only where it is so, so that
+    /// other albums keep their evidence hashes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gapless: bool,
 }
 
 /// The files that count as one: the copies of a track, or a file alone.
@@ -171,17 +177,27 @@ impl Releases {
         }
         // With the corrections made to the files' tags.
         let (library, _) = load_in(connection)?;
-        let numbers = file_numbers(&library);
+        let mut numbers = file_numbers(&library);
+        let layouts = read_discs(connection)?;
+        let pregaps = pregaps(&layouts, &library);
+        for (file, first) in &pregaps {
+            let disc = numbers.get(first).and_then(|(disc, _)| *disc);
+            numbers.insert(*file, (disc, Some(0)));
+        }
         let items = library.items.into_iter();
         let facts: HashMap<i64, Facts> = items.map(|item| (item.id.raw(), item.facts)).collect();
         let files = files.into_iter();
         let files = files
-            .map(|(release, tracks)| (release, copies(tracks, &facts, &numbers)))
+            .map(|(release, tracks)| {
+                let mut files = copies(tracks, &facts, &numbers);
+                put_before_first(&mut files, &pregaps);
+                (release, files)
+            })
             .collect();
         Ok(Self {
             numbers,
             facts,
-            discs: discs(&files, &read_discs(connection)?),
+            discs: discs(&files, &layouts),
             files,
             incomplete,
             by_hand: decided,
@@ -327,9 +343,48 @@ fn most_first(names: impl Iterator<Item = String>) -> Vec<String> {
     counted.into_iter().map(|(name, _)| name).collect()
 }
 
+/// The files of what is before the first track of their disc, each with the file
+/// of that track. The layout tells them, whatever number their tags have. One
+/// that a listener gave a number keeps it.
+fn pregaps(layouts: &[InRamDisc], library: &Library) -> HashMap<SourceItemKey, SourceItemKey> {
+    let numbered = library.items.iter();
+    let numbered = numbered.filter(|item| item.held.contains(&"track_number"));
+    let numbered: HashSet<SourceItemKey> = numbered.map(|item| item.id).collect();
+    let found = layouts.iter().filter_map(|layout| {
+        let exact = layout.items.first().map(|(_, item)| item);
+        let first = exact.or(layout.gapless.first())?;
+        let [file, first] = [layout.pregap?, *first].map(SourceItemKey::from_raw);
+        (!numbered.contains(&file)).then_some((file, first))
+    });
+    found.collect()
+}
+
+/// Puts each of the `pregaps` right before the first track of its disc, where
+/// both are among these files of a release.
+fn put_before_first(files: &mut Vec<Copies>, pregaps: &HashMap<SourceItemKey, SourceItemKey>) {
+    let place_of = |files: &[Copies], file: SourceItemKey| {
+        files.iter().position(|copies| copies.contains(&file.raw()))
+    };
+    let mut there: Vec<_> = pregaps
+        .iter()
+        .filter(|(file, _)| place_of(files, **file).is_some())
+        .collect();
+    there.sort_unstable();
+    for (file, first) in there {
+        let (Some(from), Some(to)) = (place_of(files, *file), place_of(files, *first)) else {
+            continue;
+        };
+        if from != to {
+            let moved = files.remove(from);
+            files.insert(if from < to { to - 1 } else { to }, moved);
+        }
+    }
+}
+
 /// The discs of each release: those of the layouts that place every track on
 /// one of its files. One that may not be the disc's, or that is of a single
-/// file with the whole disc in it, is left out.
+/// file with the whole disc in it, is left out. One of files without their gaps
+/// counts only where no other has any of these.
 ///
 /// Layouts of the very same files, or of copies of them, in the same order, are
 /// of one disc. Two that share files in any other way cannot both be right, so
@@ -342,13 +397,19 @@ fn discs(files: &BTreeMap<Id, Vec<Copies>>, layouts: &[InRamDisc]) -> HashMap<Id
             places.extend(copies.iter().map(|file| (*file, (*release, place))));
         }
     }
+    let known = || {
+        let layouts = layouts.iter();
+        layouts.filter(|of| !of.provisional && !of.whole_file)
+    };
+    let exact = known().map(|of| {
+        let files = of.items.iter().map(|(_, item)| *item);
+        (of, files.collect::<Vec<_>>(), false)
+    });
+    let gapless = known().map(|of| (of, of.gapless.clone(), true));
     // By their files, in the order of the disc.
-    let mut found: HashMap<Id, BTreeMap<Vec<usize>, Vec<Toc>>> = HashMap::new();
-    for layout in layouts
-        .iter()
-        .filter(|of| !of.provisional && !of.whole_file)
-    {
-        let on = layout.items.iter().map(|(_, item)| places.get(item));
+    let mut found: HashMap<Id, BTreeMap<Vec<usize>, Disc>> = HashMap::new();
+    for (layout, items, gapless) in exact.chain(gapless) {
+        let on = items.iter().map(|item| places.get(item));
         let Some(on) = on.collect::<Option<Vec<_>>>() else {
             continue;
         };
@@ -360,14 +421,22 @@ fn discs(files: &BTreeMap<Id, Vec<Copies>>, layouts: &[InRamDisc]) -> HashMap<Id
         };
         let files: Vec<usize> = on.iter().map(|(_, place)| *place).collect();
         let discs = found.entry(*release).or_default();
+        let mut exact = discs.values().filter(|disc| !disc.gapless);
+        if gapless && exact.any(|disc| disc.files.iter().any(|file| files.contains(file))) {
+            continue;
+        }
         let toc = Toc {
             starts: layout.offsets.clone(),
             lead_out: layout.lead_out,
         };
         // Two copies may each have a log of the one disc.
-        let tocs = discs.entry(files).or_default();
-        if !tocs.contains(&toc) {
-            tocs.push(toc);
+        let disc = discs.entry(files.clone()).or_insert(Disc {
+            files,
+            tocs: Vec::new(),
+            gapless,
+        });
+        if !disc.tocs.contains(&toc) {
+            disc.tocs.push(toc);
         }
     }
     found.retain(|_, discs| {
@@ -375,8 +444,7 @@ fn discs(files: &BTreeMap<Id, Vec<Copies>>, layouts: &[InRamDisc]) -> HashMap<Id
         discs.keys().flatten().all(|file| taken.insert(*file))
     });
     let discs = found.into_iter().map(|(release, discs)| {
-        let discs = discs.into_iter().filter(|(files, _)| files.is_sorted());
-        let discs = discs.map(|(files, tocs)| Disc { files, tocs });
+        let discs = discs.into_values().filter(|disc| disc.files.is_sorted());
         (release, discs.collect())
     });
     discs.collect()

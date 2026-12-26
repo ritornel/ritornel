@@ -482,3 +482,150 @@ fn an_image_is_told_by_its_bytes_as_its_decoder_tells_it() {
         assert_eq!(mime_of(other), "application/octet-stream");
     }
 }
+
+/// The ID3 tag of a WAV file in a chunk of its own.
+mod wav {
+    use super::*;
+
+    /// An ID3v2.3 tag with these frames.
+    fn id3(frames: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (key, value) in frames {
+            body.extend(key.as_bytes());
+            body.extend((value.len() as u32).to_be_bytes());
+            body.extend([0, 0]);
+            body.extend_from_slice(value);
+        }
+        let mut tag = b"ID3\x03\0\0".to_vec();
+        tag.extend(syncsafe(body.len()));
+        tag.extend(body);
+        tag
+    }
+
+    fn titled(title: &str) -> Vec<u8> {
+        id3(&[("TIT2", &[b"\0", title.as_bytes()].concat())])
+    }
+
+    /// A chunk that says it has `size` bytes, with a byte after an odd number.
+    fn sized(id: &[u8; 4], size: usize, body: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend((size as u32).to_le_bytes());
+        chunk.extend_from_slice(body);
+        chunk.resize(chunk.len() + body.len() % 2, 0);
+        chunk
+    }
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        sized(id, body.len(), body)
+    }
+
+    /// A 24-bit stereo file at 96 kHz, with these chunks before its audio and
+    /// after it.
+    fn file(before: &[Vec<u8>], after: &[Vec<u8>]) -> Vec<u8> {
+        let mut format = vec![1, 0, 2, 0];
+        format.extend(96_000_u32.to_le_bytes());
+        format.extend(576_000_u32.to_le_bytes());
+        format.extend([6, 0, 24, 0]);
+        let mut chunks = chunk(b"fmt ", &format);
+        chunks.extend(before.concat());
+        chunks.extend(chunk(b"data", &[7; 600]));
+        chunks.extend(after.concat());
+        let mut file = b"RIFF".to_vec();
+        file.extend((4 + chunks.len() as u32).to_le_bytes());
+        file.extend(b"WAVE");
+        file.extend(chunks);
+        file
+    }
+
+    fn open(bytes: Vec<u8>) -> Box<dyn FormatReader> {
+        probe(Box::new(Cursor::new(bytes)), &Hint::new()).unwrap()
+    }
+
+    /// The titles read, and that the audio is what a file without a tag has.
+    fn titles(bytes: Vec<u8>) -> Vec<String> {
+        let mut format = open(bytes);
+        let (tags, _) = metadata(format.as_mut());
+        let (audio, error) = read_packets(format.as_mut()).unwrap();
+        let (plain, _) = read_packets(open(file(&[], &[])).as_mut()).unwrap();
+        assert_eq!((audio, error), (plain, None));
+        let titles = tags.into_iter().filter(|tag| tag.key == "TIT2");
+        titles.flat_map(|tag| tag.values).collect()
+    }
+
+    #[test]
+    fn tag_is_read_wherever_its_chunk_is() {
+        for id in [b"ID3 ", b"id3 "] {
+            let tag = chunk(id, &titled("Low Sun"));
+            // The first has a byte after it that its size leaves out.
+            let other = chunk(b"LIST", b"adtl!");
+            let after = [other, tag.clone()];
+            assert_eq!(titles(file(&[], &after)), ["Low Sun"], "{id:?}");
+            assert_eq!(titles(file(&[tag], &[])), ["Low Sun"], "{id:?}");
+        }
+    }
+
+    #[test]
+    fn last_chunk_may_lack_the_byte_after_an_odd_size() {
+        let tag = titled("Relay");
+        let tag = if tag.len() % 2 == 1 {
+            tag
+        } else {
+            titled("Relays")
+        };
+        let mut bytes = file(&[], &[chunk(b"ID3 ", &tag)]);
+        bytes.pop();
+        assert_eq!(titles(bytes).len(), 1);
+    }
+
+    #[test]
+    fn first_chunk_with_a_tag_counts() {
+        let tags = [
+            b"ID3\x03\0\0\0\0\0\0".to_vec(),
+            titled("One"),
+            titled("Two"),
+        ];
+        let chunks = tags.map(|tag| chunk(b"ID3 ", &tag));
+        assert_eq!(titles(file(&[], &chunks)), ["One"]);
+    }
+
+    #[test]
+    fn embedded_picture_is_found_again_by_its_hash() {
+        let png = b"\x89PNG\r\n\x1a\n invented";
+        let frame = [b"\0image/png\0\x03\0".as_slice(), png].concat();
+        let bytes = file(&[], &[chunk(b"ID3 ", &id3(&[("APIC", &frame)]))]);
+        let mut seen = Vec::new();
+        let mut on_visual = |hash: &str, _: &[u8]| seen.push(hash.to_owned());
+        let (_, pictures) = metadata_with_visuals(open(bytes.clone()).as_mut(), &mut on_visual);
+        assert_eq!((pictures.len(), pictures[0].kind), (1, Some(3)));
+        assert_eq!(seen, [pictures[0].hash.clone()]);
+        let found = embedded_picture(open(bytes).as_mut(), blake3::hash(png).as_bytes());
+        assert_eq!(found.as_deref(), Some(png.as_slice()));
+    }
+
+    /// What is wrong with a chunk costs the tag, and never the audio.
+    #[test]
+    fn malformed_chunks_leave_the_audio_as_it_is() {
+        let tag = titled("Low Sun");
+        let size = tag.len();
+        for (what, after) in [
+            ("past the end", vec![sized(b"ID3 ", size + 9, &tag)]),
+            (
+                "as large as can be",
+                vec![sized(b"ID3 ", u32::MAX as usize, &tag)],
+            ),
+            (
+                "after one past the end",
+                vec![sized(b"junk", 1 << 30, b"ab"), chunk(b"ID3 ", &tag)],
+            ),
+            ("a cut-off header", vec![b"ID3 \x01".to_vec()]),
+            ("no tag", vec![chunk(b"ID3 ", b"not a tag at all")]),
+            ("empty", vec![chunk(b"ID3 ", b"")]),
+            (
+                "after more chunks than any file has",
+                vec![chunk(b"junk", b"").repeat(300), chunk(b"ID3 ", &tag)],
+            ),
+        ] {
+            assert_eq!(titles(file(&[], &after)), [""; 0], "{what}");
+        }
+    }
+}

@@ -5235,3 +5235,130 @@ mod joint_credits {
         }
     }
 }
+
+/// Files without the album artist of the rest of their album.
+mod adopted_album_artist {
+    use super::*;
+
+    const PATHS: [&str; 5] = ["a/1.flac", "a/2.flac", "a/3.flac", "a/4.flac", "a/5.flac"];
+    const ARTISTS: [&str; 5] = ["Ada Wren", "Ninefold", "Fern Depot", "Low Harbour", "Ives"];
+
+    /// Track `number` of "Salt Road", by an artist of its own.
+    fn track(number: usize) -> File {
+        file(PATHS[number - 1], number as i64)
+            .song(&format!("Song {number}"), ARTISTS[number - 1], 200)
+            .on("Salt Road", None, number as i64)
+    }
+
+    /// How many releases these files make, and the credits of these.
+    fn credits(files: impl IntoIterator<Item = File>) -> Vec<String> {
+        let mut world = World::default();
+        for file in files {
+            world.add(file);
+        }
+        let resolution = world.settle();
+        world.assert_settled();
+        let releases = resolution.releases.iter();
+        let text = |at: usize| resolution.credits[at].text.clone();
+        let mut credits: Vec<_> = releases.map(|of| text(of.credit.unwrap())).collect();
+        credits.sort();
+        credits
+    }
+
+    #[test]
+    fn track_of_a_whole_disc_takes_that_of_the_others() {
+        for artist in ["Various", "Various Artists", "Moss Arcade"] {
+            let others = (2..=5).map(|number| track(number).by(artist));
+            assert_eq!(credits([track(1)].into_iter().chain(others)), [artist]);
+        }
+    }
+
+    #[test]
+    fn track_that_says_it_is_on_a_compilation_needs_no_whole_disc() {
+        let others = || [2, 3, 5].map(|number| track(number).by("Various"));
+        let flagged = track(1).with(|facts| facts.compilation = true);
+        assert_eq!(credits([flagged].into_iter().chain(others())), ["Various"]);
+        let bare = [track(1)].into_iter().chain(others());
+        assert_eq!(credits(bare), ["Ada Wren", "Various"]);
+    }
+
+    /// Nothing says of these files that they are of one album.
+    #[test]
+    fn unrelated_files_stay_apart() {
+        let by = |number: usize, artist| track(number).by(artist);
+        let as_track =
+            |number: usize, as_number| track(number).with(|facts| facts.track = Some(as_number));
+        let elsewhere = |number: usize, album: &str| {
+            track(number).with(|facts| facts.album = Some(album.to_owned()))
+        };
+        for (what, files, releases) in [
+            (
+                "a number twice",
+                vec![as_track(1, 2), by(2, "Ives"), by(3, "Ives"), by(4, "Ives")],
+                2,
+            ),
+            (
+                "no number",
+                vec![
+                    track(1).with(|facts| facts.track = None),
+                    by(2, "Ives"),
+                    by(3, "Ives"),
+                ],
+                2,
+            ),
+            (
+                "album artists that differ",
+                vec![track(1), by(2, "Ives"), by(3, "Ives"), by(4, "Ninefold")],
+                3,
+            ),
+            (
+                "no more with one than without",
+                vec![track(1), by(2, "Ives")],
+                2,
+            ),
+            (
+                "another album",
+                vec![elsewhere(1, "Glass Pier"), by(2, "Ives"), by(3, "Ives")],
+                2,
+            ),
+        ] {
+            assert_eq!(credits(files).len(), releases, "{what}");
+        }
+    }
+
+    /// The file before track 1, tagged with this number and album artist.
+    fn before(number: i64, named: i64, album_artist: &str) -> File {
+        file("a/00 Overture.flac", 9)
+            .song("Overture", "Moss Arcade", 60)
+            .on("Salt Road", None, number)
+            .by(album_artist)
+            .with(|facts| facts.track_inferred = Some(named))
+    }
+
+    #[test]
+    fn hidden_track_by_an_unknown_artist_is_on_the_album() {
+        let with = |file: File| {
+            let album = [1, 2, 3].map(|number| track(number).by("Moss Arcade"));
+            credits([file].into_iter().chain(album))
+        };
+        for (number, named) in [(0, 0), (1, 0)] {
+            let found = with(before(number, named, "Unknown Artist"));
+            assert_eq!(found, ["Moss Arcade"], "{number} {named}");
+        }
+        // One that is numbered as a track, or that names another artist.
+        for file in [before(4, 4, "Unknown Artist"), before(0, 0, "Ninefold")] {
+            assert_eq!(with(file).len(), 2);
+        }
+    }
+
+    #[test]
+    fn what_a_correction_gave_a_file_stays() {
+        let mut world = World::default();
+        world.add(before(0, 0, "Unknown Artist"));
+        for number in 1..=3 {
+            world.add(track(number).by("Moss Arcade"));
+        }
+        world.library.items[0].held = vec!["album_artist"];
+        assert_eq!(world.settle().releases.len(), 2);
+    }
+}
