@@ -28,7 +28,8 @@ const READER_VERSION: u32 = 1;
 
 /// The parts of the reply that are read. A field that always comes with
 /// [`DISC_INCLUDES`](crate::DISC_INCLUDES) is required, so that a reply
-/// without it is a failure and never a release that says less.
+/// without it is a failure and never a release that says less. Only the notes of a
+/// release and of its album may be left out, which is as if they were empty.
 #[derive(Deserialize)]
 struct Disc {
     id: String,
@@ -52,6 +53,7 @@ pub(crate) struct Release<M = DiscMedium> {
     id: String,
     title: String,
     /// What tells it from others of its title, or empty.
+    #[serde(default)]
     disambiguation: String,
     artist_credit: Vec<ArtistCredit>,
     /// Neither comes for a release that MusicBrainz has no date or place of.
@@ -67,6 +69,7 @@ struct ReleaseGroup {
     id: String,
     title: String,
     /// Such as `Live` or `Remix`, beside `Album` or `Single`.
+    #[serde(default)]
     secondary_types: Vec<String>,
     artist_credit: Vec<ArtistCredit>,
 }
@@ -476,7 +479,7 @@ mod tests {
         let mut short = boxed();
         short["releases"][0]["media"][1]["track-count"] = json!(3);
         assert!(why(&short).ends_with("a disc without all its tracks"));
-        for field in ["disambiguation", "release-group", "artist-credit", "media"] {
+        for field in ["release-group", "artist-credit", "media"] {
             let mut without = boxed();
             let release = without["releases"][0].as_object_mut().unwrap();
             release.remove(field).unwrap();

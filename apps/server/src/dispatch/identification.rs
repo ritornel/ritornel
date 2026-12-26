@@ -122,7 +122,7 @@ impl Core {
         if let Some(done) = self.choice_made(&request).await? {
             return Ok(done);
         }
-        let online = self.lookups_on()?;
+        let online = self.lookups_on("only a release that is listed can be chosen")?;
         if !online.takes(&external(&edition)) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
@@ -139,10 +139,8 @@ impl Core {
                 library.evidence_of(release, &seen).map_err(match_refused)
             })
             .await?;
-        let (said, found) = online.named(&edition, &evidence).await.map_err(|error| {
-            let message = format!("the release could not be looked up: {error}");
-            RpcError::new(ErrorCode::Unavailable, message)
-        })?;
+        let looked_up = online.named(&edition, &evidence).await;
+        let (said, found) = looked_up.map_err(unanswered)?;
         // It says who made the release too.
         self.lookup_library_async(move |library| store(library, said).map_err(match_refused))
             .await?;
@@ -159,8 +157,9 @@ impl Core {
             .await
     }
 
-    /// What asks MusicBrainz, unless this run or this build does not.
-    fn lookups_on(&self) -> Result<Online, RpcError> {
+    /// What asks MusicBrainz, unless this run or this build does not. `so` says
+    /// what a listener is left with while lookups are off.
+    fn lookups_on(&self, so: &str) -> Result<Online, RpcError> {
         if self.services.musicbrainz_off {
             return Err(musicbrainz_off());
         }
@@ -168,12 +167,8 @@ impl Core {
             return Err(RpcError::not_built("MusicBrainz"));
         }
         self.services.online.clone().ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::Unavailable,
-                "online lookups are off on this server, so only a release that is listed can be \
-                 chosen",
-            )
-            .with_reason(ErrorReason::LookupsOff)
+            let why = format!("online lookups are off on this server, so {so}");
+            RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::LookupsOff)
         })
     }
 
@@ -212,7 +207,7 @@ impl Core {
             let why = format!("a name to search for has {MOST_SEARCHED} characters at most");
             return Err(RpcError::new(ErrorCode::Invalid, why));
         }
-        let online = self.lookups_on()?;
+        let online = self.lookups_on("no album can be searched for")?;
         let (evidence, _) = self.files_of(params.release_id.into()).await?;
         let found = online.search(&evidence, names).await;
         found.map_err(unanswered)?.ok_or_else(|| {
@@ -227,7 +222,7 @@ impl Core {
         self: &Arc<Self>,
         params: IdentificationEditionsParams,
     ) -> Result<MatchComparisons, RpcError> {
-        let online = self.lookups_on()?;
+        let online = self.lookups_on("no editions can be listed")?;
         let album = identifier(&params.album);
         if !online.takes_album(&external(&album)) {
             return Err(RpcError::new(

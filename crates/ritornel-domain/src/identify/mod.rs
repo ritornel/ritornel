@@ -527,12 +527,19 @@ impl<'a> DiscSearch<'a> {
         match self.editions.entry(id) {
             Entry::Occupied(had) if !had.get().told.agrees(&told) => Err(Unusable),
             Entry::Occupied(had) => Ok(had.into_mut()),
-            Entry::Vacant(new) => Ok(new.insert(Edition {
-                whole: fitted(self.album, &told, self.step.limits()),
-                told,
-                discs: BTreeSet::new(),
-                alone: BTreeSet::new(),
-            })),
+            Entry::Vacant(new) => {
+                let test = if self.step.by_numbers {
+                    fitted_on_discs
+                } else {
+                    fitted
+                };
+                Ok(new.insert(Edition {
+                    whole: test(self.album, &told, self.step.limits()),
+                    told,
+                    discs: BTreeSet::new(),
+                    alone: BTreeSet::new(),
+                }))
+            }
         }
     }
 
@@ -684,6 +691,27 @@ fn known(length_ms: Option<u64>) -> Option<u64> {
 /// hidden files and tracks left out, where the album has such files.
 pub fn fit(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<Fit, Misfit> {
     fitted(album, candidate, limits).map(|found| found.fit)
+}
+
+/// How well a release fits, as [`fit`] says, for one that no disc of the files
+/// names. The files' own disc numbers then have to go with its media: one that is
+/// divided among other discs may have the same tracks.
+pub fn fit_on_discs(
+    album: &Album,
+    candidate: &Candidate,
+    limits: Limits<'_>,
+) -> Result<Fit, Misfit> {
+    fitted_on_discs(album, candidate, limits).map(|found| found.fit)
+}
+
+fn fitted_on_discs(
+    album: &Album,
+    candidate: &Candidate,
+    limits: Limits<'_>,
+) -> Result<Fitted, Misfit> {
+    let found = fitted(album, candidate, limits)?;
+    let has_discs = candidate.has_discs_of(album);
+    has_discs.then_some(found).ok_or(Misfit::Discs)
 }
 
 /// A release that fits.

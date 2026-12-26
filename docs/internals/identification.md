@@ -33,8 +33,8 @@ A match is complete when every release that a provider might have named was look
 
 - **One `Exact` match that is attached, or a tie of `Exact` ones, ends the search.** The steps after it are not tried, so they can neither replace a match nor turn it into a tie.
 - **A suggestion never ends it.** A later step may attach the album, or find that another fits as well.
-- **Any other match or tie is remembered,** and the search goes on. A later answer takes its place when its tier is strictly better, or when the tier is the same and only the later one is complete. So an `Exact` match by a disc ID replaces a `Near` one by a tag, and a `Part` does not.
-- **What a later step finds beside a suggestion** depends on the album, where neither fits better. The same album leaves the suggestion as it is, unless the later step attaches it. Another album makes a tie of the two, as nothing tells which of them the files are. A later tie that fits as well has the album of the suggestion added.
+- **Any other match or tie is remembered,** and the search goes on. A later answer takes its place only when its tier is strictly better. So an `Exact` match by a disc ID replaces a `Near` one by a tag, and a `Part` does not. A looser answer never replaces a better one, not even an attachment a suggestion of its own album.
+- **What a later step finds beside a suggestion** depends on the album, where both fit alike. The same album leaves the suggestion as it is, unless the later step attaches it, or suggests it completely where the first was not complete. Another album makes a tie of the two, whether or not either is complete, as nothing tells which of them the files are. A later tie takes the place of the suggestion when it has that album, as when the files name two of its pressings, and has the suggestion added when it does not. So a tie always has two releases or more.
 - **`search` is tried only while nothing is attached and nothing is tied,** also where what was found fits less than exactly. Names could only turn an album that an ID names into a tie.
 - **The best tier wins before ties are counted,** within a step and across steps. Two releases that fit alike are a tie only when none fits better. A tie counts as complete, and gives way and takes the place of others by its tier as a match does.
 - **Nothing** leaves it to the next step.
@@ -75,8 +75,8 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 
 1. One request searches MusicBrainz for releases with both names (`AlbumSource::search_releases`). The reply has no tracks, so nothing is decided by it.
 2. `albums_found` groups the releases by album and orders the albums: those whose artist and title are alike enough to pass the fit test, then those with an edition of as many tracks as there are files, then the most alike, and then in the order of the service.
-3. The editions of the first three that are alike enough are asked for, with a request for each (`AlbumSource::album_releases`). So an album costs four requests at most (`max_albums`).
-4. The rules are those of `toc`: only an `Exact` fit counts, each known disc must be a medium of the release, pressings are grouped by album, and two albums are a tie.
+3. The editions of the first three that are alike enough are asked for, with a request for each (`AlbumSource::album_releases`). So an album costs four requests at most: `max_albums` can be set lower, and no higher than 3.
+4. The rules are those of `toc`: only an `Exact` fit counts, each known disc must be a medium of the release, pressings are grouped by album, and two albums are a tie. Beside them, the files' own disc numbers have to go with the media (`fit_on_discs`), as they do for an edition that a listener lists or names ("The candidate picker" below).
 
 **What is found so is only ever suggested.** Albums share names, a search gives the likeliest and not all, and one request gives 25 editions of an album at most. So a match by `search` is never complete, and the step has no `outcome` to set. A policy that names one is an error, which stops the start of a server.
 
@@ -151,7 +151,7 @@ All of these must hold for an `Exact` fit, with the shipped thresholds:
 
 **`rank` puts releases in order** for whoever has to choose among them: by the tier, then those that do not fit by what came nearest, then by the earliest known year and the lowest identifier. A step picks among its best tier by it, and a tie lists its releases so.
 
-The steps add `NoEvidence`, when there is nothing to look a release up by, `TooFewFiles`, when an album has fewer than 3 files and only its discs could tell which it is, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, and `Refused`, when the listener refused a release that was named. When nothing fits, the reason is that of what came nearest. Releases that fit and cannot be told apart are no misfit but a tie (`Unmatched::Tie`), which carries up to ten of them (`MOST_TIED`): each that fits by identifier, or one for each album by disc.
+The steps add `NoEvidence`, when there is nothing to look a release up by, `TooFewFiles`, when an album has fewer than 3 files and only its discs could tell which it is, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, or is divided among other discs than the files' numbers say, and `Refused`, when the listener refused a release that was named. When nothing fits, the reason is that of what came nearest. Releases that fit and cannot be told apart are no misfit but a tie (`Unmatched::Tie`), which carries up to ten of them (`MOST_TIED`): each that fits by identifier, or one for each album by disc.
 
 - **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s". A title of a track or an album that has no letter or digit, such as `!`, is compared by its symbols, and is like nothing but the same ones.
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side, in the strict test.
@@ -169,11 +169,11 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 
 `compare`, beside the fit test, puts the files next to the tracks of one release, for a person to see what fits and what does not. It decides nothing. It gives the reason why the release does not fit, by the same `fit`, and a row for each file and each track:
 
-- **Pairs are those of the fit test.** Where it cannot pair them, as one side has more, files and tracks are paired in order or by their numbers, whichever makes more titles and lengths agree. So a missing file moves none of the others. A file that the release has no place for is alone in its row, and so is a track that no file holds.
-- **Hidden files** go beside the hidden tracks, where the release lists any, and are alone where it does not.
+- **Pairs are those of the fit test.** Where the release does not fit, the numbered files and tracks are paired in order or by their numbers, whichever makes more titles and lengths agree. So a missing file moves none of the others. A file that the release has no place for is alone in its row, and so is a track that no file holds.
+- **Hidden files** go beside the hidden tracks of their disc, where the release lists any, and are alone where it does not. In a release that does not fit they are set apart before the others are paired, also when there are as many files as tracks: a hidden file that the release does not list would otherwise move every other by one.
 - **Discs.** `Candidate::media` has how many of the tracks are on each medium. A part of a set keeps a 0 for each medium that is not the files', so the place of a medium says which disc it is. Without it, every track is on disc 1, and files on several discs are paired with them in order. The files have their own disc and track numbers (`File::disc`, `File::number`), which are no evidence and are in no hash.
 - **A title differs** by the rule that the fit test goes by. The same words, or the same placeholder, never do.
-- **A length differs** when file and track are further apart than the limits in force allow. When either is not known there is no difference to tell, and none is claimed.
+- **A length differs** when file and track are further apart than the limits in force allow: 3 seconds, or 8 for a match by an ID. This is said of each row by itself. So the last track of a release that an ID names may be marked although the release fits, as the fit test lets that one be of any length. When either length is not known there is no difference to tell, and none is claimed.
 
 ### What the hub holds
 
@@ -183,7 +183,7 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 |---|---|
 | A match | The stored `Candidate`, by the limits of the step that found it. |
 | A choice, or a tie | Each release, by what its service said of it when it was asked who made it (`credit_document`). Without such a document the release is given without rows. |
-| Nothing, or no decision | The releases that the files' own IDs name, where such a document is there, the one that came nearest first. One that was refused is left out. |
+| Nothing, or no decision | The releases that the files' own IDs name, where such a document is there, the one that came nearest first. Each is told by the ID that its service gives it now, so one that the files name by an old ID and by the current one is there once. One that was refused is left out, by the ID in the files, its own or its album's. |
 
 An album that was only looked up by its discs or its names and fitted nothing has no comparison, as what was rejected is not stored. The documents keep neither the media of a release nor which of its notes are its own, so such a comparison has all its tracks on disc 1.
 
@@ -192,7 +192,9 @@ An album that was only looked up by its discs or its names and fitted nothing ha
 A listener who looks for another album goes in two steps, each one request to MusicBrainz before all background work:
 
 1. **The album.** `identification.search` searches by the names in the files, or by those that the listener gives, and orders the albums as the `search` step does (`albums_found`).
-2. **The edition.** `identification.editions` lists the editions of an album, each compared with the files by the strict test. `rank` orders them, so one that fits goes first and one whose lengths are not known last. Where every file says which disc it is on, an edition that is divided otherwise has the reason `discs`. Editions with the same track list are one, by the best of them: the same titles as names are compared, the same lengths in whole seconds, on the same media. The first 15 are given, and the others counted.
+2. **The edition.** `identification.editions` lists the editions of an album, each compared with the files by the strict test. `rank` orders them, so one that fits goes first and one whose lengths are not known last. Where every file says which disc it is on, an edition that is divided otherwise has the reason `discs` (`fit_on_discs`). `identification.choose` and the `search` step go by the same test. When there are as many files as tracks with the hidden ones, all of them are counted on each disc, and only the numbered ones otherwise. Editions with the same track list are one, by the best of them: the same titles as names are compared, the same lengths in whole seconds, on the same media. The first 15 are given, and the others counted.
+
+**An answer is 512 KiB at most** (`MOST_BYTES`), that of `identification.compare` too. It ends before the first comparison that would make it larger, and counts that and the rest. A comparison that is too large by itself, as of an edition of a thousand tracks with long titles, is given with its `misfit` and without any `rows`: a part of them would look like the whole.
 
 `identification.choose` with the mode `look_up` then takes the edition, whether it fits or not. So an album with a file more than the release has can be matched, and the file stays as it is. Choosing another edition is no refusal: the old one can be found or chosen again. Neither step stores anything, and an album that was refused is still found, as the listener may have changed their mind.
 
@@ -303,7 +305,7 @@ While the catalog has yet to show the last change to the library, no write takes
 - **What is chosen cannot be chosen again.** That is a `conflict` with the reason `already_chosen`. So each success has a receipt, and a command that wrote nothing is an error.
 
 - **Accepting asks nobody.** `identification.choose` with the mode `accept` takes the match that the row shows, or one release of a tie, with lookups off too. It is named by its `edition`, or by its `album` where the service knows it by no release. One that the row does not show is `invalid`, and never looked up.
-- **A named release need not fit.** With the mode `look_up`, a `musicbrainz:release` is looked up once, over the shared client and before a waiting background lookup, and must exist. The answer says why it does not fit, by the strict test.
+- **A named release need not fit.** With the mode `look_up`, a `musicbrainz:release` is looked up once, over the shared client and before a waiting background lookup, and must exist. The answer says why it does not fit, by the same test as `identification.editions`.
 - **A command that was carried out is answered from its receipt** before anything else is looked at. So it writes nothing, not even what the catalog has yet to show.
 - **The catalog is not made again.** The writes have the scope `CurationOnly` and do not advance `catalog_revision`.
 - **Undoing one has its files looked up again.** The undo deletes what was found in the background about every release that they are on, since it may be from before the decision and of other files. So with lookups off there is no match until they are on.
@@ -346,7 +348,7 @@ enabled = false
 ```
 
 - **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says. `identification.list` and `ritornelctl identification lookups` say which it is.
-- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, `identification.search` or `identification.editions`, which are refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled` is about what the hub looks up by itself alone.
+- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, `identification.search` or `identification.editions`, which are refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled = false` stops what the hub looks up by itself, and refuses `identification.search`, `identification.editions` and `identification.choose` with the mode `look_up` for the same reason. `curation.lookup` does not go by it.
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
 - **It counts for album credits too.** What is asked about who made an album, at MusicBrainz and at Discogs, goes by the same settings and the same switch (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)).
 - **With lookups off** no request is sent and no job is started, and decisions are still checked. A listener can accept or refuse a match and compare it with the files, and can search for no other and choose none. A job that an earlier run left ends as cancelled.

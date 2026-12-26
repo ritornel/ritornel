@@ -100,7 +100,7 @@ on = true
 # As for `disc_id`.
 min_files = 3
 # The most albums whose editions are looked at, each with a request of its own
-# after the one that searches.
+# after the one that searches: 3 at most.
 max_albums = 3
 # As for `disc_id`.
 representative = "earliest"

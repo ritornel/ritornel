@@ -10,7 +10,7 @@ use serde::Deserialize;
 use url::form_urlencoded::byte_serialize;
 
 use crate::disc::{Release, parsed, unexpected};
-use crate::release::{ArtistCredit, Medium, RELEASE, RELEASE_GROUP, contributors, identity, page};
+use crate::release::{Artist, Medium, RELEASE, RELEASE_GROUP, identity, page};
 use crate::{MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, is_not_found};
 
 /// What a list of releases asks to be included, for all that an edition is
@@ -34,11 +34,20 @@ struct Found {
     id: String,
     title: String,
     #[serde(default)]
-    artist_credit: Vec<ArtistCredit>,
+    artist_credit: Vec<FoundCredit>,
     date: Option<String>,
     release_group: Option<FoundGroup>,
     #[serde(default)]
     media: Vec<FoundMedium>,
+}
+
+/// An artist as a search has them: how they are credited is left out where it is
+/// by their own name.
+#[derive(Deserialize)]
+struct FoundCredit {
+    #[serde(default)]
+    name: String,
+    artist: Artist,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +107,8 @@ impl Found {
         let ids =
             known(RELEASE, &self.id).and_then(|id| Ok((id, known(RELEASE_GROUP, &group.id)?)));
         let counts = self.media.iter().map(|of| of.track_count);
+        let artists = self.artist_credit.iter();
+        let artists = artists.map(|of| of.artist.credited(&of.name));
         let track_count = counts.sum::<Option<usize>>().filter(|count| *count > 0);
         Some(ids.map(|(edition, album)| {
             FoundRelease {
@@ -105,9 +116,8 @@ impl Found {
                 album,
                 album_title: group.title.filter(|title| *title != self.title),
                 title: self.title,
-                artists: contributors(&self.artist_credit),
-                year: Pressing::new([], None, self.date.as_deref().and_then(Pressing::year_of))
-                    .year,
+                artists: artists.collect(),
+                year: self.date.as_deref().and_then(Pressing::year_of),
                 kinds: group
                     .primary_type
                     .into_iter()
@@ -279,6 +289,26 @@ mod tests {
         assert_eq!(read_search(&reply(&bare)), Ok(Vec::new()));
     }
 
+    /// As the documented reply has it: a credit has no name but the artist's own.
+    #[test]
+    fn search_credits_an_artist_by_their_own_name() {
+        let mut sparse = found()["releases"][0].take();
+        sparse["artist-credit"] = json!([{"artist": {
+            "id": "a", "name": "The Moss Arcade", "sort-name": "Moss Arcade, The",
+        }}]);
+        let artists = |releases: &[&Value]| -> Vec<_> {
+            let read = read_search(&reply(&json!({ "releases": releases }))).unwrap();
+            let artists = read.into_iter().flat_map(|of| of.artists);
+            artists.map(|of| (of.name, of.own_name)).collect()
+        };
+        let own = ("The Moss Arcade".to_owned(), None);
+        assert_eq!(artists(&[&sparse]), std::slice::from_ref(&own));
+        let whole = found()["releases"][0].take();
+        let credited = ("Moss Arcade".to_owned(), Some("The Moss Arcade".to_owned()));
+        let mixed = artists(&[&whole, &sparse, &whole]);
+        assert_eq!(mixed, [credited.clone(), own, credited]);
+    }
+
     #[test]
     fn reply_that_is_no_search_is_a_failure() {
         let mut wrong = found();
@@ -324,6 +354,18 @@ mod tests {
         let media: Vec<_> = of.media.iter().map(|of| of.tracks.len()).collect();
         assert_eq!(media, [2, 1]);
         assert!(of.media.iter().all(|medium| !medium.is_disc));
+    }
+
+    #[test]
+    fn edition_need_not_have_notes() {
+        let mut sparse = listed();
+        let release = sparse["releases"][0].as_object_mut().unwrap();
+        release.remove("disambiguation").unwrap();
+        let group = release["release-group"].as_object_mut().unwrap();
+        group.remove("secondary-types").unwrap();
+        let read = read_album(&reply(&sparse)).unwrap().unwrap();
+        let of = &read.releases[0];
+        assert_eq!((&of.disambiguation, of.version_notes.len()), (&None, 0));
     }
 
     #[test]

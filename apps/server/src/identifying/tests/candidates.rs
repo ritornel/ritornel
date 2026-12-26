@@ -1,7 +1,7 @@
 //! The calls that a listener picks an album by, through the dispatcher, against a
 //! fake MusicBrainz.
 
-use ritornel_contract::{ErrorCode, ErrorReason, RpcError};
+use ritornel_contract::{CommandId, ErrorCode, ErrorReason, RpcError};
 
 use super::*;
 
@@ -183,11 +183,12 @@ async fn nothing_is_asked_while_lookups_are_off() {
     rig.ended(1).await;
     let asked = rig.asked().len();
     rig.restart(false).await;
-    for (method, params) in [
-        (SEARCH, json!({"releaseId": rig.release()})),
-        (EDITIONS, rig.of_group(GROUP)),
+    for (method, params, why) in [
+        (SEARCH, json!({"releaseId": rig.release()}), "searched for"),
+        (EDITIONS, rig.of_group(GROUP), "editions"),
     ] {
         let refused = rig.ask(method, params).await.unwrap_err();
+        assert!(refused.message.contains(why), "{refused}");
         assert_eq!(refused.kind(), ErrorCode::Unavailable, "{method}");
         assert_eq!(refused.reason(), Some(ErrorReason::LookupsOff), "{method}");
     }
@@ -210,7 +211,19 @@ async fn busy_service_says_when_to_ask_again() {
     // The background waits for the same rest, and a listener's call does not wait
     // that out.
     let editions = rig.ask(EDITIONS, rig.of_group(GROUP)).await.unwrap_err();
-    assert_eq!(editions.reason(), Some(ErrorReason::Busy));
+    let mut list = rig.call("identification.list", json!({"releaseId": rig.release()}));
+    let row = list["identifications"][0].take();
+    let choose = rig.ask(
+        "identification.choose",
+        json!({"commandId": CommandId::from(Id::from_bytes([0x90; 16])), "mode": "look_up",
+            "releaseId": row["releaseId"], "seen": row["seen"],
+            "named": {"scheme": "musicbrainz:release", "value": release_id(1)}}),
+    );
+    for refused in [editions, choose.await.unwrap_err()] {
+        assert_eq!(refused.kind(), ErrorCode::Unavailable);
+        assert_eq!(refused.reason(), Some(ErrorReason::Busy));
+        assert!(refused.data.details["retryAfterMs"].as_u64().is_some());
+    }
     assert_eq!(rig.asked().len(), 1);
 }
 

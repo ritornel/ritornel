@@ -85,11 +85,13 @@ fn unknown_length_never_differs() {
     let (mut album, mut other) = (numbered(3), release(3));
     other.tracks[0].length_ms = None;
     other.tracks[1].length_ms = Some(0);
-    album.files[2].length_ms = None;
-    let compared = strict(&album, &other);
-    assert_eq!(compared.misfit, Some(Misfit::UnknownLength));
-    for row in &compared.rows {
-        assert_eq!((row.length_delta_ms, row.length_differs), (None, false));
+    for unknown in [None, Some(0)] {
+        album.files[2].length_ms = unknown;
+        let compared = strict(&album, &other);
+        assert_eq!(compared.misfit, Some(Misfit::UnknownLength));
+        for row in &compared.rows {
+            assert_eq!((row.length_delta_ms, row.length_differs), (None, false));
+        }
     }
 }
 
@@ -251,6 +253,45 @@ fn hidden_file_is_beside_the_hidden_track_or_alone() {
     assert_eq!(sides(&compared)[0], (String::new(), "1.0".to_owned()));
 }
 
+/// As many tracks as files, but the files begin before the first of them.
+#[test]
+fn hidden_file_moves_no_other() {
+    let track = |of: usize| release(4).tracks[of].clone();
+    let (file, overture) = hidden("Tin Overture");
+    let mut album = numbered(2);
+    album.files.insert(0, file);
+    let mut other = release(2);
+    other.tracks.push(track(3));
+    for compared in [strict(&album, &other), named_by_id(&album, &other)] {
+        let expected = [("1.0", ""), ("1.1", "1.1"), ("1.2", "1.2"), ("", "1.3")];
+        assert_eq!(sides(&compared), pairs(&expected));
+        for row in &compared.rows {
+            assert!(!row.title_differs && !row.length_differs);
+        }
+        assert!(compared.misfit.is_some());
+    }
+    // The release has the hidden track, and the files another at the end.
+    let mut listed = release(2);
+    listed.tracks.insert(0, overture);
+    let compared = strict(&numbered(3), &listed);
+    let expected = [("", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "")];
+    assert_eq!(sides(&compared), pairs(&expected));
+}
+
+#[test]
+fn hidden_file_is_beside_no_track_of_another_disc() {
+    let (mut file, track) = hidden("Tin Overture");
+    file.disc = Some(2);
+    let mut album = at(&[(Some(1), Some(1)), (Some(2), Some(1))]);
+    album.files.insert(1, file);
+    let mut set = release(2);
+    set.tracks.insert(0, track);
+    set.media = vec![2, 1];
+    set.title = "Copper Hours".to_owned();
+    let expected = [("", "1.0"), ("1.1", "1.1"), ("2.0", ""), ("2.1", "2.1")];
+    assert_eq!(sides(&strict(&album, &set)), pairs(&expected));
+}
+
 /// Whatever is compared, each file and each track is in one row.
 #[test]
 fn nothing_is_left_out_or_twice() {
@@ -309,4 +350,25 @@ fn discs_are_those_that_the_files_say() {
     assert!(set.has_discs_of(&numbered(4)));
     set.media.clear();
     assert!(set.has_discs_of(&on([1, 1, 1, 1])));
+}
+
+/// Files that leave a hidden track out are still told by how many are on each.
+#[test]
+fn hidden_track_left_out_moves_no_disc() {
+    let mut set = release(4);
+    set.tracks.insert(0, hidden("Tin Overture").1);
+    set.media = vec![3, 2];
+    let on = |discs: &[u32]| {
+        let places = discs.iter().map(|disc| (Some(*disc), None));
+        at(&places.collect::<Vec<_>>())
+    };
+    assert!(set.has_discs_of(&on(&[1, 1, 2, 2])));
+    assert!(!set.has_discs_of(&on(&[1, 2, 2, 2])));
+    assert!(set.has_discs_of(&on(&[1, 1, 1, 2, 2])));
+    let limits = policy("");
+    let limits = limits.limits();
+    let split = fit_on_discs(&on(&[1, 2, 2, 2]), &set, limits);
+    assert_eq!(split, Err(Misfit::Discs));
+    let whole = fit_on_discs(&on(&[1, 1, 2, 2]), &set, limits);
+    assert_eq!(whole, Ok(Fit::Exact));
 }

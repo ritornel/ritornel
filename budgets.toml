@@ -142,14 +142,14 @@
 # the 0 of an MP4 file in the audio reader (7), and a release's disambiguation
 # apart from its album's notes in the sources (1).
 # Searching MusicBrainz by name, comparing a release's files with a candidate's
-# tracks, and picking another album add 1,513: the search's place in the policy,
-# the order of what it finds and the comparison in the domain (440), the step, what
-# a suggestion gives way to and the picker's answers in the engine (361), what is
+# tracks, and picking another album add 1,556: the search's place in the policy,
+# the order of what it finds and the comparison in the domain (459), the step, what
+# a suggestion gives way to and the picker's answers in the engine (377), what is
 # held to compare with, the state of a match and the filter by it in the catalogue
-# (215), the three calls in the server (143), their types (128), the search and the
-# list of an album's editions at MusicBrainz (177), the trait for both (46), and one
+# (215), the three calls in the server (137), their types (128), the search and the
+# list of an album's editions at MusicBrainz (186), the trait for both (51), and one
 # line each in ritornelctl, Discogs and the desktop.
-max_shipped_loc = 244111
+max_shipped_loc = 244154
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -359,8 +359,8 @@ shipped = true
 # that an ID names, the media of a set that are the files' discs, and tracks
 # numbered 0 add 233.
 # The search by name in the policy, what it searches for and the order of what it
-# finds, and the comparison of files with tracks add 440.
-max_loc = 14281
+# finds, and the comparison of files with tracks add 459.
+max_loc = 14300
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -383,8 +383,8 @@ shipped = true
 # before found through an upgrade, and a release's disambiguation, add 30
 # (12290 -> 12320).
 # The step that searches by name, a suggestion that ends no search, and what a
-# listener picks an album from add 361 (12320 -> 12681).
-max_loc = 12681
+# listener picks an album from add 377 (12320 -> 12697).
+max_loc = 12697
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -421,8 +421,8 @@ shipped = true
 # The album that a release is of adds 4.
 # Its key and its name add 2, and which IDs are of its releases 3.
 # The search by name, the list of an album's editions, their readers and how a
-# query is written add 177.
-max_loc = 1181
+# query is written add 186.
+max_loc = 1190
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -471,8 +471,8 @@ shipped = true
 # Telling the failures that last adds 32.
 # A release's disambiguation, apart from its album's notes, adds 2.
 # Finding an album by name and listing its editions, and telling a busy service
-# from another failure, add 46.
-max_loc = 992
+# from another failure, add 51.
+max_loc = 997
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

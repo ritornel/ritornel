@@ -133,7 +133,7 @@ pub(crate) struct ArtistCredit {
 }
 
 #[derive(Deserialize)]
-struct Artist {
+pub(crate) struct Artist {
     id: String,
     name: String,
 }
@@ -442,7 +442,7 @@ impl ReleaseTrack {
 
 impl Artist {
     /// This artist as they are credited, or by their own name.
-    fn credited(&self, credited_as: &str) -> Contributor {
+    pub(crate) fn credited(&self, credited_as: &str) -> Contributor {
         let name = if credited_as.is_empty() {
             &self.name
         } else {

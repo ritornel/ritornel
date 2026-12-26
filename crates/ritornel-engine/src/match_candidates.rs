@@ -14,19 +14,20 @@ use ritornel_contract::{
 };
 use ritornel_domain::identify::{
     Album, Candidate, Compared, Fit, Identifier, Misfit, Place, Policy, Row, SearchTerms, Step,
-    Summary, TrackList, albums_found, compare, fit, rank, shortened,
+    Summary, TrackList, albums_found, compare, fit, fit_on_discs, rank, shortened,
 };
 use ritornel_source::{AlbumSource, Error, Priority};
+use serde::Serialize;
 
+use crate::album_credits::identifier;
 use crate::credit_sources::{credits_in, external};
-use crate::identification::{candidate, disc_candidate, search_hit};
+use crate::identification::{Refusals, candidate, disc_candidate, search_hit};
 
 /// How many editions of an album are listed at most. A person can look through
 /// so many, and the best come first.
 const MOST_EDITIONS: usize = 15;
 
-/// How many bytes of comparisons an answer holds, but for the first one, so that
-/// it stays well within
+/// How many bytes an answer has at most, so that it stays well within
 /// [`MAX_MESSAGE_BYTES`](ritornel_contract::MAX_MESSAGE_BYTES).
 const MOST_BYTES: usize = 512 * 1024;
 
@@ -90,29 +91,42 @@ fn count(many: usize) -> u32 {
     u32::try_from(many).unwrap_or(u32::MAX)
 }
 
+fn size(of: &impl Serialize) -> usize {
+    serde_json::to_vec(of).map_or(0, |json| json.len())
+}
+
 /// The first of these, as many as an answer holds, and how many more there are
-/// with the `unlisted` ones.
+/// with the `unlisted` ones. One that no answer would hold, even alone, is given
+/// without its rows, as a part of them would look like the whole.
 fn answer(
     library_revision: u64,
     album: &Album,
     all: &[Beside],
     unlisted: usize,
 ) -> MatchComparisons {
-    let mut comparisons: Vec<Comparison> = Vec::new();
-    let mut bytes = 0;
+    let mut answer = MatchComparisons {
+        library_revision,
+        comparisons: Vec::new(),
+        more: u32::MAX,
+    };
+    let empty = size(&answer);
+    let mut bytes = empty;
     for beside in all {
-        let listed = beside.listed(album);
-        bytes += serde_json::to_vec(&listed).map_or(0, |json| json.len());
-        if bytes > MOST_BYTES && !comparisons.is_empty() {
+        let mut listed = beside.listed(album);
+        // With the comma after it.
+        let mut more = size(&listed) + 1;
+        if empty + more > MOST_BYTES {
+            listed.rows.clear();
+            more = size(&listed) + 1;
+        }
+        bytes += more;
+        if bytes > MOST_BYTES {
             break;
         }
-        comparisons.push(listed);
+        answer.comparisons.push(listed);
     }
-    MatchComparisons {
-        library_revision,
-        more: count(all.len() - comparisons.len() + unlisted),
-        comparisons,
-    }
+    answer.more = count(all.len() - answer.comparisons.len() + unlisted);
+    answer
 }
 
 /// The files of a release beside what the library holds of its match, or of what
@@ -135,7 +149,8 @@ pub fn held(
         (release, compared)
     };
     let mut all = Vec::new();
-    let mut rejected = Vec::new();
+    let mut rejected: Vec<(Candidate, Compared)> = Vec::new();
+    let refusals = Refusals::of(&of.evidence);
     for held in of.found {
         match held {
             HeldRelease::Match(release) => {
@@ -153,7 +168,14 @@ pub fn held(
                 let Some(told) = credits_in(&said) else {
                     continue;
                 };
-                let (release, mut compared) = beside(candidate(&told, page(&said.of.id)), by_id);
+                let release = candidate(&told, page(&identifier(&told.edition)));
+                // The files may name it by an ID that was joined to it since, and
+                // by its own.
+                let is_there = rejected.iter().any(|(had, _)| had.id() == release.id());
+                if is_there || !refusals.allow_release(&release) {
+                    continue;
+                }
+                let (release, mut compared) = beside(release, by_id);
                 // What is kept has the release's own note among its album's, which
                 // the looser test excuses, though the search did not.
                 let strictly = || fit(album, &release, policy.limits()).err();
@@ -241,10 +263,7 @@ pub async fn editions(
     let releases = releases.map(|of| disc_candidate(of, source.page(&of.edition)));
     let mut tested: Vec<(Candidate, Result<Fit, Misfit>)> = releases
         .map(|release| {
-            let found = fit(files, &release, policy.limits());
-            // One divided among other discs may have the same tracks.
-            let has_discs = release.has_discs_of(files);
-            let found = found.and_then(|fit| has_discs.then_some(fit).ok_or(Misfit::Discs));
+            let found = fit_on_discs(files, &release, policy.limits());
             (release, found)
         })
         .collect();

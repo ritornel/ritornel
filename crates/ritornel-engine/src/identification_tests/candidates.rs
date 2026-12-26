@@ -1,13 +1,18 @@
 //! What a listener picks from: the comparison with what is held, the albums that
 //! a search finds, and the editions of one.
 
+use ritornel_catalog::match_comparison::{Held, HeldRelease};
 use ritornel_contract::{Comparison, MatchComparisons};
 
 use super::by_hand::{choose, matched, refuse};
 use super::search::finds;
 use super::*;
-use crate::credit_sources::{documents, store as keep};
+use crate::credit_sources::{Document, documents, store as keep};
+use crate::identification::named;
 use crate::match_candidates::{editions, held, search};
+
+/// The release that the one of [`TAG`] was joined to.
+const CURRENT: &str = "00000000-0000-4000-8000-0000000000c8";
 
 /// What `identification.compare` gives about the only release.
 fn compared(rig: &Rig, policy: &Policy) -> MatchComparisons {
@@ -140,6 +145,71 @@ async fn rejected_release_says_what_does_not_fit() {
     let (rig, release) = matched(&attaching("")).await;
     refuse(&rig.library, 1, release, "1").unwrap();
     assert_eq!(compared(&rig, &policy).comparisons, []);
+}
+
+/// What is held of an album whose files name the release [`TAG`], which the service
+/// answers with the release `edition` of the album `g`.
+fn held_by_tag(edition: &str) -> Held {
+    let mut rig = Rig::new();
+    named_by(&mut rig, &[TAG; 3], "Tin Weather");
+    keep(&rig.library, said_of(TAG, edition)).unwrap();
+    rig.library.held_matches(only_id(&rig)).unwrap()
+}
+
+/// What the service says when it is asked about `named`.
+fn said_of(named: &str, edition: &str) -> Vec<Document> {
+    let mut release = tagged(&SECOND).1.releases.remove(0);
+    release.edition.value = edition.to_owned();
+    documents(
+        "musicbrainz",
+        &FAKE_CREDITS,
+        &release_named(named),
+        Some(&release),
+    )
+}
+
+fn release_named(value: &str) -> Identifier {
+    Identifier {
+        scheme: MUSICBRAINZ.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+/// The editions that are given of these, and the page of each.
+fn given(held: Held) -> Vec<(String, Option<String>)> {
+    let page = |id: &Identifier| Some(id.value.clone());
+    let found = crate::match_candidates::held(held, &Policy::shipped().unwrap(), page);
+    let found = found.comparisons.into_iter().map(|of| of.candidate);
+    found
+        .map(|of| (of.edition.unwrap().value, of.link))
+        .collect()
+}
+
+/// Another pressing of the album was, and the files' own ID was not.
+#[test]
+fn refused_album_is_not_compared_by_the_id_of_its_sibling() {
+    assert_eq!(given(held_by_tag(TAG)).len(), 1);
+    let mut held = held_by_tag(TAG);
+    held.evidence.refused = [album_g(), release_named("1")].into();
+    assert_eq!(given(held), []);
+}
+
+/// The service has joined the release that the files name to another.
+#[test]
+fn refused_release_is_not_compared_by_an_id_that_was_joined_to_it() {
+    let mut held = held_by_tag(CURRENT);
+    held.evidence.refused = [release_named(CURRENT)].into();
+    assert_eq!(given(held), []);
+}
+
+#[test]
+fn release_that_the_files_name_twice_is_given_once() {
+    let mut held = held_by_tag(CURRENT);
+    let by_its_own = said_of(CURRENT, CURRENT).into_iter();
+    held.found.extend(by_its_own.map(HeldRelease::Rejected));
+    assert_eq!(held.found.len(), 2);
+    let once = (CURRENT.to_owned(), Some(CURRENT.to_owned()));
+    assert_eq!(given(held), [once]);
 }
 
 /// It cannot be looked up by itself, and a listener can still see what it is like.
@@ -328,21 +398,85 @@ async fn editions_left_out_are_counted() {
     assert_eq!(edition(&found.comparisons[0]), "99");
 }
 
-/// However long the track lists are, an answer fits a message.
+/// An edition of so many tracks with titles of the greatest size that is shown.
+fn wordy(id: u32, tracks: usize) -> DiscRelease {
+    let mut release = pressing(&id.to_string(), "g", 1987, &[&FIRST]);
+    let mut track = release.media[0].tracks[0].clone();
+    track.title = format!("{id} {}", "雨".repeat(400));
+    release.media[0].tracks = vec![track; tracks];
+    release
+}
+
+/// How many bytes an answer has, which is what one may have or less.
+fn bytes(of: &MatchComparisons) -> usize {
+    let bytes = serde_json::to_vec(of).unwrap().len();
+    assert!(bytes <= 512 * 1024, "{bytes}");
+    bytes
+}
+
+/// However long the track lists are together, an answer has no more of them than
+/// it holds.
 #[tokio::test]
-async fn answer_is_no_larger_than_a_message() {
+async fn answer_ends_before_it_is_too_large() {
     let evidence = only(&ripped());
-    let of = |id: u32| {
-        let mut release = pressing(&id.to_string(), "g", 1987, &[&FIRST]);
-        let mut track = release.media[0].tracks[0].clone();
-        track.title = format!("{id} {}", "雨".repeat(400));
-        release.media[0].tracks = vec![track; 600];
-        release
+    let found = editions_of(&evidence, &[1, 2, 3].map(|id| wordy(id, 600))).await;
+    assert!(bytes(&found) > 256 * 1024);
+    assert_eq!((found.comparisons.len(), found.more), (1, 2));
+    assert_eq!(found.comparisons[0].rows.len(), 600);
+}
+
+#[tokio::test]
+async fn edition_too_large_for_an_answer_has_no_rows() {
+    let evidence = only(&ripped());
+    let huge = wordy(1, 1_600);
+    let found = editions_of(&evidence, std::slice::from_ref(&huge)).await;
+    bytes(&found);
+    let [one] = &found.comparisons[..] else {
+        panic!("{} listed", found.comparisons.len());
     };
-    let found = editions_of(&evidence, &[of(1), of(2), of(3)]).await;
-    let bytes = serde_json::to_vec(&found).unwrap().len();
-    assert!(bytes < ritornel_contract::MAX_MESSAGE_BYTES, "{bytes}");
-    assert_eq!(found.comparisons.len() as u32 + found.more, 3);
+    assert_eq!((edition(one), one.rows.len(), found.more), ("1", 0, 0));
+    assert_eq!(one.misfit.as_deref(), Some("track_count"));
+    assert_eq!(one.candidate.track_count, 1_600);
+    // It keeps no other out.
+    let found = editions_of(&evidence, &[huge, wordy(2, 600)]).await;
+    bytes(&found);
+    let rows = found.comparisons.iter().map(|of| of.rows.len());
+    assert_eq!(rows.collect::<Vec<_>>(), [0, 600]);
+}
+
+/// Files that say that all are on one disc, and the same tracks on two.
+#[tokio::test]
+async fn split_over_other_discs_is_told_alike_everywhere() {
+    let policy = Policy::shipped().unwrap();
+    let mut evidence = only(&ripped());
+    evidence.discs.clear();
+    for file in &mut evidence.album.files {
+        file.disc = Some(1);
+    }
+    let whole = pressing("1", "g", 1987, &[&FIRST]);
+    let split = pressing("1", "g", 1987, &[&FIRST[..2], &FIRST[2..]]);
+    for (release, misfit) in [(whole, None), (split, Some(Misfit::Discs))] {
+        let name = misfit.map(Misfit::name);
+        let listed = editions_of(&evidence, std::slice::from_ref(&release)).await;
+        assert_eq!(listed.comparisons[0].misfit.as_deref(), name);
+
+        // A listener can choose it all the same, and is told.
+        let mut chosen = tagged(&FIRST).1.releases.remove(0);
+        chosen.disc_tracks = release.media.iter().map(|of| of.tracks.len()).collect();
+        let id = crate::album_credits::identifier(&chosen.edition);
+        let fake = listener(Fake {
+            releases: vec![chosen],
+            ..Fake::default()
+        });
+        let (_, found) = named(&id, &evidence, &policy, &fake).await.unwrap();
+        assert_eq!(found.unwrap().1, misfit);
+
+        let found = by(&policy, &evidence, &finds(&[release])).await.unwrap();
+        match misfit {
+            None => assert!(matches!(found.decision, Decision::Ask(_)), "{found:?}"),
+            Some(misfit) => assert_eq!(found, nothing(Some("search"), misfit)),
+        }
+    }
 }
 
 #[tokio::test]

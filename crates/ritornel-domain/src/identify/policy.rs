@@ -66,6 +66,9 @@ pub struct Discs<'a> {
     min_files: usize,
     outcome: Outcome,
     pub(super) representative: Representative,
+    /// Whether a release has to be divided among its discs as the files' own
+    /// numbers say: nothing else tells of one that is found by its names.
+    pub(super) by_numbers: bool,
     limits: Limits<'a>,
 }
 
@@ -386,6 +389,7 @@ impl Policy {
                 min_files: step.min_files,
                 outcome: step.outcome,
                 representative: step.representative,
+                by_numbers: false,
                 limits: named,
             })),
             StepSettings::Toc(step) => step.on.then_some(Step::Toc {
@@ -393,6 +397,7 @@ impl Policy {
                     min_files: step.min_files,
                     outcome: step.outcome,
                     representative: step.representative,
+                    by_numbers: false,
                     limits: self.limits(),
                 },
                 only_without_candidate: step.only_without_candidate,
@@ -402,6 +407,7 @@ impl Policy {
                     min_files: step.min_files,
                     outcome: Outcome::Ask,
                     representative: step.representative,
+                    by_numbers: true,
                     limits: self.limits(),
                 },
                 max_albums: step.max_albums,
@@ -474,7 +480,7 @@ impl Settings {
                 }
                 StepSettings::Search(step) => {
                     counts("min_files", step.min_files, 1_000)?;
-                    counts("max_albums", step.max_albums, 10)?;
+                    counts("max_albums", step.max_albums, MOST_ALBUMS)?;
                 }
             }
         }
@@ -514,6 +520,10 @@ impl Thresholds {
         Ok(())
     }
 }
+
+/// The most albums that a search may look at the editions of, each by a request
+/// after the one that searches. So no album costs more than four.
+const MOST_ALBUMS: usize = 3;
 
 /// Refuses a number that is not from 1 to `most`.
 fn counts(setting: &str, value: usize, most: usize) -> Result<(), PolicyError> {
@@ -818,7 +828,7 @@ mod tests {
             ("[search]\noutcome = \"attach\"", "unknown field `outcome`"),
             ("[search]\noutcome = \"ask\"", "unknown field `outcome`"),
             ("[search]\nmin_files = 0", "`min_files` is from 1 to 1000"),
-            ("[search]\nmax_albums = 11", "`max_albums` is from 1 to 10"),
+            ("[search]\nmax_albums = 4", "`max_albums` is from 1 to 3"),
             ("[file_identifier]\nschemes = []", "one word"),
             ("[file_identifier]\nschemes = [\"\"]", "one word"),
             ("[file_identifier]\nschemes = [\"  \"]", "one word"),

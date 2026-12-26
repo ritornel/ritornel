@@ -295,6 +295,73 @@ async fn later_attachment_takes_the_place_of_a_suggestion_of_its_album() {
     assert_eq!(tied(found).0, "search");
 }
 
+const SEARCH_FIRST: &str = "order = [\"search\", \"file_identifier\", \"disc_id\", \"toc\"]";
+
+/// The files name two pressings of the album that the search suggests, which is no
+/// tie of one.
+#[tokio::test]
+async fn suggestion_gives_way_to_a_tie_of_its_album() {
+    let (mut evidence, tags) = tagged(&FIRST);
+    evidence.discs.clear();
+    let named = |value: &str| Identifier {
+        scheme: MUSICBRAINZ.to_owned(),
+        value: value.to_owned(),
+    };
+    evidence.identifiers[0].push(named("other"));
+    let mut fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
+    fake.releases = [TAG, "other"]
+        .map(|value| {
+            let mut release = tags.releases[0].clone();
+            release.edition.value = value.to_owned();
+            release
+        })
+        .to_vec();
+    let both = vec![TAG.to_owned(), "other".to_owned()];
+    let found = tied(shipped(SEARCH_FIRST, &evidence, &fake).await);
+    assert_eq!(found, ("file_identifier", both.clone()));
+    assert_eq!(tied(shipped("", &evidence, &fake).await).1, both);
+    // One of another album is a tie of three.
+    for release in &mut fake.releases {
+        release.album.as_mut().unwrap().value = "h".to_owned();
+    }
+    let found = tied(shipped(SEARCH_FIRST, &evidence, &fake).await).1;
+    assert_eq!(found, ["1", TAG, "other"]);
+}
+
+/// Not even for the ID of its own album.
+#[tokio::test]
+async fn looser_attachment_replaces_no_exact_suggestion() {
+    let (mut evidence, tags) = tagged(&FIRST);
+    evidence.discs.clear();
+    let mut fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
+    fake.releases = tags.releases;
+    let track = &mut fake.releases[0].tracks[1];
+    track.length = track.length.map(|length| length + Duration::from_secs(5));
+    let found = shipped(SEARCH_FIRST, &evidence, &fake).await;
+    assert_eq!(suggested(found), suggests("search", "g", "1"));
+    assert_eq!(asked(&fake).last().unwrap(), TAG);
+}
+
+/// That another may fit as well as the first is no reason to drop the first.
+#[tokio::test]
+async fn unsure_suggestion_and_another_album_are_a_tie() {
+    let (mut evidence, tags) = tagged(&FIRST);
+    // More IDs than are tried, so what they name is not all.
+    evidence.identifiers[0].push(Identifier {
+        scheme: MUSICBRAINZ.to_owned(),
+        value: "other".to_owned(),
+    });
+    let mut fake = finds(&[]);
+    fake.releases = tags.releases;
+    fake.discs = known(&[pressing("2", "h", 1987, &[&FIRST])]).discs;
+    for outcome in ["attach", "ask"] {
+        let policy =
+            format!("file_identifier.max_identifiers = 1\ndisc_id.outcome = \"{outcome}\"");
+        let found = tied(shipped(&policy, &evidence, &fake).await);
+        assert_eq!(found, ("disc_id", vec![TAG.to_owned(), "2".to_owned()]));
+    }
+}
+
 /// The hub that wrote this order knew of no search.
 #[tokio::test]
 async fn order_without_the_search_has_it_last() {

@@ -5,6 +5,7 @@
 //! identified. See docs/internals/identification.md.
 
 use std::cell::Cell;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeSet;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
@@ -284,16 +285,14 @@ fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> boo
 struct Standing {
     /// The step that decided it, and what.
     found: Identified,
-    /// How good that is, the least the best: how well it fits, and whether
-    /// another may fit as well that nobody looked at. A tie has several already.
-    /// There is none for nothing.
-    stands: Option<(Fit, bool)>,
+    /// How well that fits, the greatest the best. There is none for nothing.
+    fit: Option<Reverse<Fit>>,
 }
 
 impl Standing {
     /// What a step found.
     fn new(step: Step<'_>, found: Result<Match, Unmatched>) -> Self {
-        let (stands, decision) = match found {
+        let (fit, decision) = match found {
             Ok(found) => {
                 let attaches = found.complete && step.outcome() == Outcome::Attach;
                 let as_decided = if attaches {
@@ -301,9 +300,9 @@ impl Standing {
                 } else {
                     Decision::Ask
                 };
-                (Some((found.fit, !found.complete)), as_decided(found))
+                (Some(found.fit), as_decided(found))
             }
-            Err(Unmatched::Tie(fit, tied)) => (Some((fit, false)), Decision::Tie(tied)),
+            Err(Unmatched::Tie(fit, tied)) => (Some(fit), Decision::Tie(tied)),
             Err(Unmatched::Misfit(misfit)) => (None, Decision::Nothing(misfit)),
         };
         Self {
@@ -311,7 +310,7 @@ impl Standing {
                 step: Some(step.name()),
                 decision,
             },
-            stands,
+            fit: fit.map(Reverse),
         }
     }
 
@@ -321,37 +320,34 @@ impl Standing {
         matches!(self.found.decision, Decision::Attach(_) | Decision::Tie(_))
     }
 
-    /// This, or what a later step found where that is better: it fits better, or
-    /// as well and for certain. A suggestion also gives way to an attachment of
-    /// its own album. With another album that fits as well, or a tie, it is one of
-    /// a tie, as nothing tells which of them the files are.
+    /// This, or what a later step found where that fits better. Of two that fit
+    /// alike, what is settled stays. A suggestion gives way to an attachment of its
+    /// own album, to a tie that has that album, and to the same suggestion made for
+    /// certain. With any other album it is one of a tie, as nothing tells which of
+    /// them the files are.
     fn or_later(self, later: Self) -> Self {
-        let is_better = match (&self.found.decision, &later.found.decision) {
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => misfit >= had,
-            _ => later
-                .stands
-                .is_some_and(|new| self.stands.is_none_or(|had| new < had)),
-        };
-        let fit = |of: &Self| of.stands.map(|(fit, _)| fit);
-        let as_well = fit(&self) == fit(&later);
+        match later.fit.cmp(&self.fit) {
+            Ordering::Greater => return later,
+            Ordering::Less => return self,
+            Ordering::Equal => {}
+        }
         let tied = match (&self.found.decision, &later.found.decision) {
-            (Decision::Ask(had), Decision::Tie(new)) if as_well => {
-                let own = had.found.summary();
-                let others = new.iter().filter(|of| !is_one_album(&own, of)).cloned();
-                let all = [own.clone()].into_iter().chain(others);
-                all.take(identify::MOST_TIED).collect()
-            }
-            _ if is_better => return later,
-            (Decision::Ask(had), Decision::Ask(new) | Decision::Attach(new)) => {
+            (Decision::Nothing(had), Decision::Nothing(misfit)) if misfit >= had => return later,
+            (Decision::Ask(had), Decision::Attach(new) | Decision::Ask(new)) => {
                 let both = [had, new].map(|of| of.found.summary());
-                let is_one = is_one_album(&both[0], &both[1]);
-                if is_one && matches!(later.found.decision, Decision::Attach(_)) {
-                    return later;
-                }
-                if is_one || !as_well {
-                    return self;
+                if is_one_album(&both[0], &both[1]) {
+                    let is_surer = later.is_settled() || new.complete && !had.complete;
+                    return if is_surer { later } else { self };
                 }
                 both.to_vec()
+            }
+            (Decision::Ask(had), Decision::Tie(new)) => {
+                let own = had.found.summary();
+                if new.iter().any(|of| is_one_album(&own, of)) {
+                    return later;
+                }
+                let all = [own].into_iter().chain(new.iter().cloned());
+                all.take(identify::MOST_TIED).collect()
             }
             _ => return self,
         };
@@ -360,7 +356,7 @@ impl Standing {
                 step: later.found.step,
                 decision: Decision::Tie(tied),
             },
-            stands: self.stands.map(|(fit, _)| (fit, false)),
+            fit: self.fit,
         }
     }
 }
@@ -378,10 +374,10 @@ fn is_one_album(a: &Summary, b: &Summary) -> bool {
 /// that fits exactly, or finds a tie of such. A suggestion ends nothing, as a
 /// later step may attach an album or find another that fits as well. Neither does
 /// a match or a tie that fits less than exactly, which gives way to one that fits
-/// better, or as well and for certain. Names alone are searched for only while
-/// nothing is attached or tied. A step that has nothing to look up is passed over.
-/// A service that fails is an error, and never an answer: a later step might
-/// otherwise find what an earlier one would have ruled out.
+/// better. Names alone are searched for only while nothing is attached or tied. A
+/// step that has nothing to look up is passed over. A service that fails is an
+/// error, and never an answer: a later step might otherwise find what an earlier
+/// one would have ruled out.
 ///
 /// `unanswered` counts the lookups in a row, over any number of calls, that
 /// the service gave no usable answer to. What was said of any release goes into
@@ -398,7 +394,7 @@ pub async fn identify(
             step: None,
             decision: Decision::Nothing(Misfit::NoEvidence),
         },
-        stands: None,
+        fit: None,
     };
     // Whether a service named any release to test.
     let mut seen = false;
@@ -425,7 +421,7 @@ pub async fn identify(
         })?;
         let Some(found) = found else { continue };
         nearest = nearest.or_later(Standing::new(step, found));
-        if nearest.stands == Some((Fit::Exact, false)) && nearest.is_settled() {
+        if nearest.fit == Some(Reverse(Fit::Exact)) && nearest.is_settled() {
             break;
         }
     }
@@ -436,14 +432,14 @@ pub async fn identify(
 type Tried = Option<Result<Match, Unmatched>>;
 
 /// The releases that a step goes by, without those that the listener refused.
-struct Refusals<'a> {
+pub(crate) struct Refusals<'a> {
     refused: &'a BTreeSet<Identifier>,
     /// Whether any was left out.
     met: Cell<bool>,
 }
 
 impl<'a> Refusals<'a> {
-    fn of(evidence: &'a Evidence) -> Self {
+    pub(crate) fn of(evidence: &'a Evidence) -> Self {
         Self {
             refused: &evidence.refused,
             met: Cell::new(false),
@@ -458,7 +454,7 @@ impl<'a> Refusals<'a> {
     }
 
     /// Whether a release may be the album, by its ID and that of its album.
-    fn allow_release(&self, release: &Candidate) -> bool {
+    pub(crate) fn allow_release(&self, release: &Candidate) -> bool {
         let mut ids = release.edition.iter().chain(&release.album);
         ids.all(|id| self.allow(id))
     }
@@ -652,8 +648,8 @@ async fn by_toc(
 
 /// Searches for the names of the album and its artist, and looks at the editions of
 /// the likeliest albums, each by a request. As names say little, an edition has to
-/// fit exactly and have each disc that is known, and what is found is never the
-/// only one that could be.
+/// fit exactly, have each disc that is known and be divided as the files' numbers
+/// say, and what is found is never the only one that could be.
 async fn by_search(
     evidence: &Evidence,
     (step, max_albums): (Discs<'_>, usize),
@@ -692,11 +688,14 @@ async fn by_search(
     }
     let contradicts = |_| unusable(source.description());
     let mut search = DiscSearch::new(album, step);
-    for disc in &evidence.discs {
-        let named = releases.iter().map(|of| (of.clone(), None));
-        search.add(&disc.files, named).map_err(contradicts)?;
+    if evidence.discs.is_empty() {
+        search.offer(releases).map_err(contradicts)?;
+    } else {
+        for disc in &evidence.discs {
+            let named = releases.iter().map(|of| (of.clone(), None));
+            search.add(&disc.files, named).map_err(contradicts)?;
+        }
     }
-    search.offer(releases).map_err(contradicts)?;
     Ok(refusals.answer(search.found().map(|(fit, found)| Match {
         found,
         fit,
@@ -738,7 +737,7 @@ pub async fn named(
     let said = documents(key, service.credit_description(), id, release.as_ref());
     let named = release.map(|release| {
         let named = candidate(&release, service.page(&release.edition));
-        let misfit = identify::fit(&evidence.album, &named, policy.limits()).err();
+        let misfit = identify::fit_on_discs(&evidence.album, &named, policy.limits()).err();
         (named, misfit)
     });
     Ok((said, named))

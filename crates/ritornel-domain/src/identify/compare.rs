@@ -45,11 +45,20 @@ pub struct Compared {
 type Pairs = Vec<(usize, usize)>;
 
 /// Compares an album with a release by these limits. Files and tracks are paired
-/// as the fit test pairs them. Where it cannot, as one side has more, they are
-/// paired by their order or by their numbers, by whichever more of them agree.
+/// as the fit test pairs them. Where it does not, the hidden ones go beside each
+/// other, and the numbered by their order or by their numbers, by whichever more
+/// of them agree.
 pub fn compare(album: &Album, release: &Candidate, limits: Limits<'_>) -> Compared {
     let found = fitted(album, release, limits);
-    let sides = Sides::new(album, release, limits);
+    let said = Said::new(album, limits.fit);
+    let sides = Sides {
+        album,
+        release,
+        limits,
+        files: album.places(),
+        tracks: release.track_places(),
+        titles: Titles::new(&said, release, limits),
+    };
     let misfit = found.as_ref().err().copied();
     let mut pairs = found.map_or_else(|_| sides.nearest(), |found| found.pairs);
     // What the test leaves out may still have its counterpart.
@@ -59,11 +68,8 @@ pub fn compare(album: &Album, release: &Candidate, limits: Limits<'_>) -> Compar
     };
     let (files, tracks): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
     let files = left(sides.files_where(true), files);
-    pairs.extend(
-        files
-            .into_iter()
-            .zip(left(sides.tracks_where(true), tracks)),
-    );
+    let tracks = left(sides.tracks_where(true), tracks);
+    pairs.extend(sides.by_order(&files, &tracks));
     Compared {
         misfit,
         rows: sides.rows(&pairs),
@@ -77,21 +83,10 @@ struct Sides<'a> {
     limits: Limits<'a>,
     files: Vec<Place>,
     tracks: Vec<Place>,
-    said: Said,
+    titles: Titles<'a>,
 }
 
-impl<'a> Sides<'a> {
-    fn new(album: &'a Album, release: &'a Candidate, limits: Limits<'a>) -> Self {
-        Self {
-            album,
-            release,
-            limits,
-            files: album.places(),
-            tracks: release.track_places(),
-            said: Said::new(album, limits.fit),
-        }
-    }
-
+impl Sides<'_> {
     /// The files that are hidden, or those that are not.
     fn files_where(&self, hidden: bool) -> Vec<usize> {
         let files = self.album.files.iter().enumerate();
@@ -106,12 +101,9 @@ impl<'a> Sides<'a> {
         tracks.map(|(track, _)| track).collect()
     }
 
-    /// The pairs of a release that does not fit.
+    /// The pairs of a release that does not fit, without the hidden files and
+    /// tracks: one that only one side has would move all the others.
     fn nearest(&self) -> Pairs {
-        let (files, tracks) = (self.files.len(), self.tracks.len());
-        if files == tracks {
-            return (0..files).zip(0..tracks).collect();
-        }
         let (files, tracks) = (self.files_where(false), self.tracks_where(false));
         if files.len() == tracks.len() {
             return files.into_iter().zip(tracks).collect();
@@ -201,11 +193,10 @@ impl<'a> Sides<'a> {
         let both = ours.zip(theirs);
         let title_differs = both.is_some_and(|(file, track)| {
             // As if both were first, so that a placeholder is like its own.
-            let ours = Title::new((0, (&file.title, file.length_ms)));
+            let ours = Title::new((0, (&file.title, known(file.length_ms))));
             let theirs = Title::new((0, (&track.title, known(track.length_ms))));
-            let titles = Titles::new(&self.said, self.release, self.limits);
             let is_same = file.title == track.title || ours.is_same_placeholder(&theirs);
-            !is_same && !titles.are_same(&ours, &theirs)
+            !is_same && !self.titles.are_same(&ours, &theirs)
         });
         let lengths =
             both.and_then(|(file, track)| known(file.length_ms).zip(known(track.length_ms)));
@@ -307,20 +298,20 @@ impl Candidate {
 
     /// Whether files that say which disc each is on have them divided as the
     /// media of this release are. Nothing is said against it where either does
-    /// not tell.
-    pub fn has_discs_of(&self, album: &Album) -> bool {
-        let told: Option<Vec<u32>> = album.files.iter().map(|file| file.disc).collect();
+    /// not tell. The hidden ones count only where both sides have as many in all,
+    /// as either may leave them out.
+    pub(super) fn has_discs_of(&self, album: &Album) -> bool {
+        let with_hidden = album.files.len() == self.tracks.len();
+        let files = album.files.iter().filter(|of| with_hidden || !of.hidden);
+        let told: Option<Vec<u32>> = files.map(|file| file.disc).collect();
         let Some(told) = told.filter(|_| !self.media.is_empty()) else {
             return true;
         };
         let ours = told.chunk_by(|a, b| a == b).map(<[u32]>::len);
-        let theirs = self.media.iter().copied().filter(|tracks| *tracks > 0);
-        // The hidden tracks may be left out, so only the number of discs is held
-        // against a release with some.
-        if album.files.len() == self.tracks.len() {
-            ours.eq(theirs)
-        } else {
-            ours.count() == theirs.count()
-        }
+        let theirs = (0..self.media.len()).map(|medium| {
+            let tracks = self.places(medium).filter_map(|of| self.tracks.get(of));
+            tracks.filter(|of| with_hidden || !of.hidden).count()
+        });
+        ours.eq(theirs.filter(|tracks| *tracks > 0))
     }
 }
