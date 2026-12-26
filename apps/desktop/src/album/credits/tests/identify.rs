@@ -47,6 +47,7 @@ const EDITIONS: &str = "identification.editions";
 fn first_page() -> Value {
     let mut page = comparisons();
     page["nextOffset"] = json!(25);
+    page["comparisons"][0]["pressings"] = json!(24);
     page
 }
 
@@ -196,6 +197,7 @@ fn paging_keeps_the_selection_and_skips_repeated_editions(cx: &mut TestAppContex
     open.click("edition-1");
     let mut next = last_page();
     next["nextOffset"] = json!(50);
+    next["comparisons"][0]["pressings"] = json!(24);
     next["more"] = json!(1);
     open.plan(EDITIONS, Ok(next));
     open.click("more-editions");
@@ -217,6 +219,7 @@ fn paging_keeps_the_selection_and_skips_repeated_editions(cx: &mut TestAppContex
     params["offset"] = json!(50);
     assert_eq!(open.asked.of(EDITIONS)[2], params);
     assert!(!open.drawn("more-editions") && !open.drawn("edition-3"));
+    assert!(!open.drawn("remaining-editions"));
     open.click("edition-2");
     open.plan("identification.choose", Ok(done(decision(7))));
     open.plan("albums.credits", Ok(album("matched", "chosen")));
@@ -226,6 +229,40 @@ fn paging_keeps_the_selection_and_skips_repeated_editions(cx: &mut TestAppContex
         open.asked.of("identification.choose")[0]["named"]["value"],
         "c3"
     );
+}
+
+#[gpui::test]
+fn omitted_editions_survive_the_last_page_but_not_a_new_search(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("matched", "attached"), cx);
+    let mut first = first_page();
+    first["comparisons"][0]["pressings"] = json!(14);
+    first["more"] = json!(13);
+    open.plan(EDITIONS, Ok(first));
+    open.click("identify-album");
+    open.wait_for("remaining-editions");
+    let remaining = |open: &mut Open<'_>| {
+        open.page.read_with(open.cx, |page, _| {
+            page.identify
+                .as_ref()
+                .map(|sheet| sheet.remaining_editions())
+        })
+    };
+    assert_eq!(remaining(&mut open), Some(13));
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("more-editions");
+    open.wait_for("edition-2");
+    assert!(open.drawn("remaining-editions") && !open.drawn("more-editions"));
+    assert_eq!(remaining(&mut open), Some(10));
+
+    open.click("back-albums");
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("album-result-0");
+    open.wait_for("edition-1");
+    assert!(!open.drawn("remaining-editions"));
+    open.check_no_writes();
 }
 
 #[gpui::test]
@@ -311,6 +348,40 @@ fn suggestion_explains_an_incomplete_lookup_with_matching_tracks(cx: &mut TestAp
     open.check_no_writes();
 }
 
+#[gpui::test]
+fn summary_keeps_artist_details_without_an_empty_track_list(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "suggested"), cx);
+    let mut result = comparisons();
+    result["localArtist"] = json!("The Night Charts");
+    result["comparisons"][0]["rows"] = json!([]);
+    open.plan("identification.compare", Ok(result));
+    open.click("identify-album");
+    open.wait_for("diagnosis-0");
+    assert!(open.drawn("comparison-headings") && !open.drawn("track-comparison"));
+    open.click("edition-1");
+    assert!(open.drawn("track-comparison"));
+}
+
+#[test]
+fn artist_comparison_ignores_case_apostrophes_and_conjunctions() -> Result<(), serde_json::Error> {
+    let mut result: ritornel_contract::MatchComparisons = serde_json::from_value(comparisons())?;
+    let mut candidate = result.comparisons[0].candidate.clone();
+    for (local, credit) in [
+        ("Björk", "BJÖRK"),
+        ("Guns N' Roses", "Guns N’ Roses"),
+        ("Simon & Garfunkel", "Simon and Garfunkel"),
+    ] {
+        result.local_artist = Some(format!(" {local} "));
+        candidate.artist = format!(" {credit} ");
+        assert_eq!(
+            words::comparison_details(&result, &candidate),
+            None,
+            "{local}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Error> {
     let mut result: ritornel_contract::MatchComparisons = serde_json::from_value(comparisons())?;
@@ -318,6 +389,11 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
     candidate.formats = vec!["Digital Media".into()];
     assert_eq!(words::lookup(&result), None);
     assert_eq!(words::comparison_details(&result, &candidate), None);
+    result.step = Some("toc".into());
+    assert_eq!(
+        words::lookup(&result).as_deref(),
+        Some("Compared CD track lengths")
+    );
     result.step = Some("disc_id".into());
     result.reason = Some("incomplete_answer".into());
     assert_eq!(
@@ -327,7 +403,8 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
     result.step = Some("unknown_step".into());
     result.reason = Some("artist".into());
     assert_eq!(words::lookup(&result).as_deref(), Some("Different artist"));
-    result.local_artist = Some("The Night Charts".into());
+    result.local_artist = Some(" The Night Charts ".into());
+    candidate.artist = " Moss Arcade ".into();
     result.local_has_disc_layout = Some(true);
     assert_eq!(
         words::comparison_details(&result, &candidate),
@@ -357,11 +434,35 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
         "Data CD",
         "Enhanced CD",
         "DualDisc",
-        "Compact Disc",
+        " HQCD ",
+        "8cm CD",
+        "8cm CD+G",
+        "UHQCD",
+        "Blu-spec CD2",
+        "CD+G",
+        "DTS CD",
+        "Mixed Mode CD",
+        "MiniMax CD",
+        "Hybrid SACD (CD layer)",
+        "SHM-SACD",
+        "DualDisc (CD side)",
+        "VinylDisc",
     ] {
         candidate.formats = vec!["Vinyl".into(), cd.into()];
         assert_eq!(words::comparison_details(&result, &candidate), None, "{cd}");
     }
+    for format in ["VCD", "SVCD", "DualDisc (DVD-Audio side)", "Compact Disc"] {
+        candidate.formats = vec!["".into(), format!(" {format} "), "  ".into()];
+        assert_eq!(
+            words::comparison_details(&result, &candidate),
+            Some((
+                "Your files · CD rip".into(),
+                format!("MusicBrainz · {format}")
+            ))
+        );
+    }
+    candidate.formats = vec![" ".into(), "".into()];
+    assert_eq!(words::comparison_details(&result, &candidate), None);
     candidate.formats.clear();
     assert_eq!(words::comparison_details(&result, &candidate), None);
     candidate.formats.push("Vinyl".into());

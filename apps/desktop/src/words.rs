@@ -460,7 +460,7 @@ pub(crate) mod credits {
         let how = match result.step.as_deref() {
             Some("file_identifier") => Some("Checked the file tags"),
             Some("disc_id") => Some("Looked up the CD"),
-            Some("toc") => Some("Compared disc lengths"),
+            Some("toc") => Some("Compared CD track lengths"),
             Some("search") => Some("Searched by artist and album"),
             _ => None,
         };
@@ -473,20 +473,37 @@ pub(crate) mod credits {
 
     fn cd(format: &str) -> bool {
         matches!(
-            format.trim().to_ascii_lowercase().as_str(),
+            format.to_ascii_lowercase().as_str(),
             "cd" | "cd-r"
-                | "cd-rw"
+                | "8cm cd"
+                | "8cm cd+g"
                 | "hdcd"
+                | "hqcd"
+                | "uhqcd"
                 | "shm-cd"
                 | "blu-spec cd"
-                | "sacd"
-                | "hybrid sacd"
+                | "blu-spec cd2"
+                | "cd+g"
+                | "dts cd"
+                | "mixed mode cd"
+                | "minimax cd"
                 | "copy control cd"
                 | "data cd"
                 | "enhanced cd"
+                | "sacd"
+                | "hybrid sacd"
+                | "hybrid sacd (cd layer)"
+                | "shm-sacd"
                 | "dualdisc"
-                | "compact disc"
+                | "dualdisc (cd side)"
+                | "vinyldisc"
         )
+    }
+
+    fn artist_key(name: &str) -> String {
+        name.to_lowercase()
+            .replace('’', "'")
+            .replace(" & ", " and ")
     }
 
     /// Extra context for the two columns, only where the artist or format differs.
@@ -494,18 +511,22 @@ pub(crate) mod credits {
         result: &MatchComparisons,
         candidate: &MatchedRelease,
     ) -> Option<(String, String)> {
+        let credit = candidate.artist.trim();
         let artist = result
             .local_artist
             .as_deref()
             .map(str::trim)
             .filter(|name| {
-                !name.is_empty()
-                    && !candidate.artist.trim().is_empty()
-                    && !name.eq_ignore_ascii_case(candidate.artist.trim())
+                !name.is_empty() && !credit.is_empty() && artist_key(name) != artist_key(credit)
             });
+        let formats = candidate
+            .formats
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
         let different_format = result.local_has_disc_layout == Some(true)
-            && !candidate.formats.is_empty()
-            && !candidate.formats.iter().any(|format| cd(format));
+            && formats.clone().next().is_some()
+            && !formats.clone().any(cd);
         if artist.is_none() && !different_format {
             return None;
         }
@@ -513,11 +534,11 @@ pub(crate) mod credits {
         let mut theirs = vec!["MusicBrainz"];
         if different_format {
             local.push("CD rip");
-            theirs.extend(candidate.formats.iter().map(String::as_str));
+            theirs.extend(formats);
         }
         if let Some(name) = artist {
             local.push(name);
-            theirs.push(&candidate.artist);
+            theirs.push(credit);
         }
         Some((local.join(" · "), theirs.join(" · ")))
     }

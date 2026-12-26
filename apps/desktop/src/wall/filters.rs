@@ -238,6 +238,7 @@ impl Rules {
             kind,
             sort,
             filter: self.filter(),
+            by_match: self.by_match(),
             at: self.at,
         }
     }

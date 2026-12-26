@@ -39,7 +39,7 @@ pub(super) fn edition(of: &Comparison, current: bool) -> String {
     }
     facts.extend(album.year.map(|y| y.to_string()));
     facts.extend(album.country.clone());
-    facts.extend(album.formats.iter().cloned());
+    facts.extend(album.formats.iter().map(|format| format.trim().to_owned()));
     facts.push(plural(album.track_count.into(), "track"));
     if of.pressings > 1 {
         facts.push(plural(of.pressings.into(), "pressing"));
@@ -151,12 +151,15 @@ pub(super) fn table(of: &Comparison, index: usize, result: &MatchComparisons) ->
     };
     let (local, theirs) = details.unwrap_or_else(|| ("Your files".into(), "MusicBrainz".into()));
     let headings = pair()
+        .debug_selector(|| "comparison-headings".into())
         .flex_none()
         .text_size(px(theme::text::LABEL))
-        .border_b_1()
-        .border_color(theme::line())
         .child(div().flex_1().min_w_0().truncate().child(local))
         .child(div().flex_1().min_w_0().truncate().child(theirs));
+    let table = div().flex().flex_col().min_h_0().gap(px(6.)).child(title);
+    if of.rows.is_empty() {
+        return table.child(headings);
+    }
     let discs = |row: &ComparedRow| {
         (
             row.local.as_ref().map(|t| t.disc),
@@ -202,13 +205,8 @@ pub(super) fn table(of: &Comparison, index: usize, result: &MatchComparisons) ->
                 .child(cell(row.candidate.as_ref(), row, "Not on this edition")),
         );
     }
-    div()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .gap(px(6.))
-        .child(title)
-        .child(headings)
+    table
+        .child(headings.border_b_1().border_color(theme::line()))
         .child(list)
 }
 
@@ -219,7 +217,7 @@ mod tests {
     #[test]
     fn diagnosis_counts_agreements_and_gaps() -> Result<(), serde_json::Error> {
         let mut of = serde_json::from_value::<Comparison>(serde_json::json!({
-            "candidate":{"title":"Blue Lane", "artist":"The Night Charts", "formats":["CD"],
+            "candidate":{"title":"Blue Lane", "artist":"The Night Charts", "formats":[" CD "," "],
                 "country":"FR", "year":2010, "trackCount":2},
             "rows":[], "pressings":3
         }))?;
