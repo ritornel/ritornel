@@ -8,7 +8,7 @@ pub use ritornel_catalog::artwork_store::{
     AskedBy, CoverAnswer, CoverOffer, CoverRecord, CoverSubject, OfferId, StoredAnswer,
 };
 pub use ritornel_domain::artwork::{
-    Answer, Asked, At, CoverPolicy, Key, KeyKind, NextStep, Picture,
+    Answer, Asked, At, CoverPolicy, Key, KeyKind, NextStep, Picture, Rule,
 };
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{
@@ -77,6 +77,24 @@ pub struct CoverKey {
 }
 
 impl CoverKey {
+    /// The key of a rule. `names` is what is stored of the release that it names.
+    fn new(
+        rule: Rule<'_>,
+        by: PictureKey,
+        names: Option<&ReleaseCredits>,
+        told: Option<Vec<PictureOffer>>,
+    ) -> Self {
+        Self {
+            key: Key {
+                source: rule.source.to_owned(),
+                kind: rule.kind,
+                cassette_only: names.is_some_and(|of| is_all_cassette(&of.details.media)),
+            },
+            by,
+            told,
+        }
+    }
+
     /// What it is stored by.
     pub fn asked_by(&self) -> AskedBy {
         AskedBy {
@@ -158,6 +176,30 @@ pub fn cover_keys(
     keys.collect()
 }
 
+/// The keys of the rules that nobody is `asked` by, where a cover of the album is
+/// stored by them: their source is switched off, takes no such key or refused the
+/// listener's credential. What it said before still counts.
+pub fn kept_keys(
+    album: &AlbumCoverInput<'_>,
+    policy: &CoverPolicy,
+    asked: &[CoverKey],
+    answers: &[StoredAnswer],
+) -> Vec<CoverKey> {
+    let is_asked = |rule: &Rule<'_>| {
+        let mut asked = asked.iter().map(|of| &of.key);
+        asked.any(|of| of.source == rule.source && of.kind == rule.kind)
+    };
+    let left = policy.rules().filter(|rule| !is_asked(rule));
+    let keys = left.filter_map(|rule| {
+        let (by, names) = album.by(rule.kind, rule.source)?;
+        let key = CoverKey::new(rule, by, names, None);
+        let stored = answers.iter().find(|of| of.by == key.asked_by())?;
+        let mut pictures = stored.offers.iter().map(|(_, picture)| *picture);
+        pictures.any(|of| of == Picture::Stored).then_some(key)
+    });
+    keys.collect()
+}
+
 impl AlbumCoverInput<'_> {
     /// Whether the album still is what a source was asked by here. A cover that was
     /// found by anything else is another album's by now. It says nothing of who may
@@ -216,15 +258,8 @@ impl AlbumCoverInput<'_> {
         let told = names.filter(|_| kind == KeyKind::LinkedRelease);
         let told = told.map(|release| source.offers_in(release));
         let is_usable = told.is_some() || source.takes(&by);
-        is_usable.then(|| CoverKey {
-            key: Key {
-                source: name.to_owned(),
-                kind,
-                cassette_only: names.is_some_and(|of| is_all_cassette(&of.details.media)),
-            },
-            by,
-            told,
-        })
+        let rule = Rule { source: name, kind };
+        is_usable.then(|| CoverKey::new(rule, by, names, told))
     }
 }
 

@@ -801,7 +801,7 @@ Contract 22 adds `lookups.status` (query, `library:read`, forwarded), which says
 The `lookups` event carries nothing, and one sender (`apps/server/src/lookup_hints.rs`) sends it:
 
 - **At once** when a stage does something else, when a service is left alone or may be asked again, and when a token is refused. The end of a rest has a timer of its own, as no task wakes for it when no album is left to ask about.
-- **Every five seconds at most** when only counts change: with a commit that touches the library's releases or a decision, also while lookups are off, with a check that finds other releases to identify, with each album that credits were asked about, with each step of the search for a cover, and when `albums.credits` finds that something stored of an album is damaged or that a choice of editions does not hold. The last change of a burst is always told.
+- **Every five seconds at most** when only counts change: with a commit that touches the library's releases, their tags, their covers or a decision, also while lookups are off, with a check that finds other releases to identify, with each album that credits were asked about, with each step of the search for a cover, and when `albums.credits` finds that something stored of an album is damaged or that a choice of editions does not hold. The last change of a burst is always told.
 
 What it tells is not stored and has no revision, so a client reads the status again whenever it connects as well.
 

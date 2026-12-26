@@ -107,11 +107,13 @@ fn filter(predicate: Predicate) -> Option<Filter> {
     })
 }
 
-/// Whether a library event may change what the page lists: all but plays
-/// and ratings, so a change this app does not know among them.
+/// Whether a library event may change what the page lists: all but plays,
+/// ratings and covers, so a change this app does not know among them.
 fn catalog_changed(changed: &[LibraryChange]) -> bool {
-    let catalog =
-        |change: &LibraryChange| !matches!(change, LibraryChange::Stats | LibraryChange::Ratings);
+    let catalog = |change: &LibraryChange| {
+        use LibraryChange::{Artwork, Ratings, Stats};
+        !matches!(change, Stats | Ratings | Artwork)
+    };
     changed.is_empty() || changed.iter().any(catalog)
 }
 
@@ -2068,7 +2070,8 @@ mod tests {
         assert!(catalog_changed(&[LibraryChange::Metadata]));
         assert!(!catalog_changed(&[
             LibraryChange::Stats,
-            LibraryChange::Ratings
+            LibraryChange::Ratings,
+            LibraryChange::Artwork
         ]));
     }
 

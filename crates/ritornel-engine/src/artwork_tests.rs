@@ -110,6 +110,7 @@ pub(crate) fn store(rig: &Rig, covers: &Covers, of: &OfferId, picture: Vec<u8>) 
         .store_fetched_picture(
             &rig.library,
             &rig.server,
+            &subject(&rig.library, of.release),
             of.clone(),
             &picture,
             &HashSet::new(),
@@ -501,7 +502,9 @@ fn eviction_spares_what_shows_and_what_is_wanted() {
         let picture = FetchedPicture::decode(picture(at)).unwrap();
         let of = offer(release, KeyKind::Names, names[at]);
         let wanted = HashSet::from([wanted]);
-        let stored = covers.store_fetched_picture(&rig.library, &rig.server, of, &picture, &wanted);
+        let album = subject(&rig.library, release);
+        let (library, server) = (&rig.library, &rig.server);
+        let stored = covers.store_fetched_picture(library, server, &album, of, &picture, &wanted);
         stored.unwrap().unwrap()
     };
     let render = |art| covers.render(&rig.library, &rig.server, art, 64);

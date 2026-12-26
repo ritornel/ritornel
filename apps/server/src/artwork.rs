@@ -13,7 +13,7 @@ use ritornel_contract::{ArtworkKind, ArtworkKindProgress, ArtworkState, ArtworkS
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, AskedBy, At, CoverAnswer, CoverKey, CoverOffer, CoverPolicy,
     CoverRecord, LinkedRelease, MatchedAlbum, NextStep, OfferId, Picture, StoredAnswer, cover_keys,
-    stored_offers,
+    kept_keys, stored_offers,
 };
 use ritornel_engine::covers::{CoverError, FetchedPicture};
 use ritornel_engine::credit_sources::{Credited, Matched, Stored, Subject, credits_in};
@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::covers::{ArtworkRun, cover_sources};
-use crate::crediting::{note_answer, read};
+use crate::crediting::{note_answer, read, turn};
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{Doing, Handover, RETRY_AFTER};
 use crate::{ConfigError, Lookups};
@@ -70,6 +70,8 @@ pub(crate) struct Artwork {
     pub(crate) handover: Handover,
     /// How often it was woken.
     wakes: watch::Sender<u64>,
+    /// Tells when another cover shows for any album.
+    shown: watch::Sender<()>,
     /// The release that somebody looked at last.
     looked_at: Mutex<Option<Id>>,
     /// When a key of a release last failed, or its picture was downloaded. Neither
@@ -94,6 +96,11 @@ impl Artwork {
     /// Has the task look at whether there is anything to do.
     pub(crate) fn wake(&self) {
         self.wakes.send_modify(|wakes| *wakes += 1);
+    }
+
+    /// Says that the cover that shows for an album is another than before.
+    pub(crate) fn shows_another(&self) {
+        self.shown.send_replace(());
     }
 }
 
@@ -204,6 +211,18 @@ impl Album {
         }
     }
 
+    /// What is left of what is known by a key that nobody is asked by now: the
+    /// pictures that are stored. No other can be had.
+    fn kept(&self, key: &CoverKey) -> Answer {
+        let stored = self.stored(&key.asked_by());
+        let pictures = stored.into_iter().flat_map(|stored| &stored.offers);
+        let pictures = pictures.map(|(_, picture)| match picture {
+            Picture::Stored => Picture::Stored,
+            Picture::Pending | Picture::Dropped | Picture::NotNow => Picture::Dropped,
+        });
+        Answer::There(pictures.collect())
+    }
+
     /// How far this album is, by the policy and by what is in the way now.
     fn outlook(&self, core: &Core, services: &CoverServices) -> Outlook {
         let next = self.next(core, services);
@@ -235,7 +254,8 @@ impl Album {
         let sources = services.sources.iter();
         let sources = sources.filter(|of| opens.contains_key(of.description().key));
         let sources: Vec<_> = sources.cloned().collect();
-        let keys = cover_keys(&self.input(), &services.policy, &sources);
+        let (input, policy) = (self.input(), &services.policy);
+        let mut keys = cover_keys(&input, policy, &sources);
         // The pictures of a linked release are others than they were.
         let is_changed = |key: &&CoverKey| {
             let told = key.told.as_deref().map(stored_offers);
@@ -253,12 +273,18 @@ impl Album {
             let at = tried.get(&(release, key.asked_by()))?;
             Some(*at + RETRY_AFTER).filter(|again| *again > now)
         };
-        let asked = keys.iter().map(|key| ritornel_engine::artwork::Asked {
+        let known = |key: &CoverKey, answer| ritornel_engine::artwork::Asked {
             key: key.key.clone(),
-            answer: self.answer(key, again(key).is_some(), now_ms),
-        });
-        let asked: Vec<_> = asked.collect();
-        let (key, step) = match services.policy.next_step(&asked, now_ms) {
+            answer,
+        };
+        let asked = keys.iter();
+        let asked = asked.map(|key| known(key, self.answer(key, again(key).is_some(), now_ms)));
+        let mut asked: Vec<_> = asked.collect();
+        // A cover of a service that is not asked any more keeps its place.
+        let kept = kept_keys(&input, policy, &keys, &self.record.answers);
+        asked.extend(kept.iter().map(|key| known(key, self.kept(key))));
+        keys.extend(kept);
+        let (key, step) = match policy.next_step(&asked, now_ms) {
             NextStep::Ask(at) => match keys.get(at) {
                 Some(key) => (key, Step::Ask(key.clone())),
                 None => return Next::Nothing(None),
@@ -295,7 +321,7 @@ impl Album {
                 };
                 return match cover.filter(|of| !is_shown(of)) {
                     Some(cover) => Next::Do(Box::new(Step::Show(cover))),
-                    None => Next::Nothing(services.policy.asks_again_at(&asked)),
+                    None => Next::Nothing(policy.asks_again_at(&asked)),
                 };
             }
         };
@@ -316,32 +342,41 @@ struct Releases<'a> {
     albums: BTreeMap<ritornel_engine::identification::Identifier, Matched>,
     /// The keys of the sources that have said anything.
     sources: BTreeSet<String>,
-    /// Those that are still to be identified. `None` before the first look at
-    /// which are.
+    /// Those that are still to be identified. `None` when that is not known: there
+    /// was no look yet at which are, or the library has changed since.
     unidentified: Option<BTreeSet<Id>>,
 }
 
 impl<'a> Releases<'a> {
-    fn new(core: &'a Core, library: &'a LibraryStore) -> Result<Self, Error> {
+    /// These, and the albums that a cover is wanted for.
+    fn read(core: &'a Core, library: &'a LibraryStore) -> Result<(Self, Vec<CoverRecord>), Error> {
         let (Credited { albums, .. }, stored) = read(core, library)?;
         let sources = stored.asked.keys().map(|of| of.source.clone()).collect();
         let albums = albums.into_iter().map(|album| (album.to.clone(), album));
-        let unidentified = match &core.services.online {
-            None => Some(BTreeSet::new()),
-            Some(online) => {
-                let pending = core.identifying().pending();
-                let left = pending.map(|of| library.yet_to_identify((&of, online.versions())));
-                left.transpose()?
-            }
-        };
-        Ok(Self {
-            unidentified,
+        let online = core.services.online.as_ref();
+        let pending = online.zip(core.identifying().pending());
+        let left = pending.map(|(online, (mark, pending))| {
+            let left = library.yet_to_identify((&pending, online.versions()))?;
+            Ok::<_, Error>((mark, left))
+        });
+        let left = left.transpose()?;
+        // Read after which albums are left, so that one that is identified meanwhile
+        // has its match, and before the mark, so that one that is new is seen to be.
+        let wanted = library.covers_wanted()?;
+        let mark = library.identification_mark()?;
+        let left = left.filter(|(at, _)| Some(*at) == mark);
+        let releases = Self {
+            unidentified: match online {
+                None => Some(BTreeSet::new()),
+                Some(_) => left.map(|(_, left)| left),
+            },
             core,
             library,
             sources,
             albums: albums.collect(),
             stored,
-        })
+        };
+        Ok((releases, wanted))
     }
 
     fn album(&self, record: CoverRecord) -> Result<Album, Error> {
@@ -411,9 +446,8 @@ fn survey(
     library: &LibraryStore,
     services: &CoverServices,
 ) -> Result<Vec<(Album, Outlook)>, Error> {
-    let releases = Releases::new(core, library)?;
-    let records = library.covers_wanted()?.into_iter();
-    let albums = records.map(|record| {
+    let (releases, wanted) = Releases::read(core, library)?;
+    let albums = wanted.into_iter().map(|record| {
         let album = releases.album(record)?;
         let outlook = album.outlook(core, services);
         Ok((album, outlook))
@@ -563,12 +597,12 @@ pub(crate) async fn run(core: Arc<Core>) {
 /// Has the players of this server show the cover that the playing song has now.
 pub(crate) async fn follow(core: Arc<Core>) {
     let mut stop = core.shutdown_signal();
-    let mut wakes = core.artwork().wakes.subscribe();
+    let mut shown = core.artwork().shown.subscribe();
     loop {
         tokio::select! {
             biased;
             () = stopped(&mut stop) => return,
-            _ = wakes.changed() => {}
+            _ = shown.changed() => {}
         }
         let again = |core: &Core| core.with_stores(|stores| core.said_again(stores));
         let _ = core.run_in_flight(move |core| again(core)).await;
@@ -664,20 +698,21 @@ impl Pass<'_> {
         }
     }
 
-    /// Waits for what a source says, and counts whether it says anything. `None`
-    /// when the server stops.
+    /// Asks a source once it is this task's turn, and counts whether it says anything.
+    /// `None` when the server stops, or the source is not to be asked by then.
     async fn request<T>(
         &self,
         source: &Arc<dyn PictureSource>,
         said: impl Future<Output = Result<T, SourceError>>,
     ) -> Option<Result<T, SourceError>> {
         let mut stop = self.core.shutdown_signal();
-        let said = tokio::select! {
+        let service = source.description().key;
+        let said = async { Some((turn(self.core, service).await?, said.await)) };
+        let (_turn, said) = tokio::select! {
             biased;
             () = stopped(&mut stop) => return None,
-            said = said => said,
+            said = said => said?,
         };
-        let service = source.description().key;
         // None of them is sent a credential for a picture.
         if let Some(why) = note_answer(self.core, service, false, &said) {
             warn!(service, error = %why, "a service is not asked for covers for an hour");
@@ -731,15 +766,11 @@ impl Pass<'_> {
         // Says whether it was a picture.
         let stored = self.library(move |core, server, library| {
             let Some(picture) = file.and_then(decoded) else {
-                library.drop_cover_offer(id)?;
+                library.drop_cover_offer(of, id)?;
                 return Ok(Ok(false));
             };
-            // The album may have got art of its own, or another match.
-            if library.cover_record(of.release)?.map(|now| now.of) != Some(of) {
-                return Ok(Ok(true));
-            }
             let (covers, wanted) = (core.covers(), HashSet::new());
-            let stored = covers.store_fetched_picture(library, server, id, &picture, &wanted);
+            let stored = covers.store_fetched_picture(library, server, &of, id, &picture, &wanted);
             usable(stored.map(|_| true))
         });
         let stored = stored.await?.unwrap_or(Ok(true));
@@ -766,6 +797,7 @@ impl Pass<'_> {
 }
 
 /// The picture that was downloaded, if it is one that covers are made of.
+#[cfg(any(feature = "musicbrainz", feature = "discogs", feature = "itunes"))]
 fn decoded(file: Download) -> Option<FetchedPicture> {
     let picture = file.decode();
     let picture = picture.map_err(|error| error.to_string());
@@ -774,6 +806,12 @@ fn decoded(file: Download) -> Option<FetchedPicture> {
     picture
         .inspect_err(|error| debug!(error, "what was offered as a cover is none"))
         .ok()
+}
+
+/// Without a service there is none to download from.
+#[cfg(not(any(feature = "musicbrainz", feature = "discogs", feature = "itunes")))]
+fn decoded(_file: Download) -> Option<FetchedPicture> {
+    None
 }
 
 /// Tells a failure of the cache, which is this picture's, from one of the library.

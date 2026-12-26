@@ -217,7 +217,8 @@ impl Core {
     ) -> Result<IdentificationStage, RpcError> {
         let online = self.services.online.as_ref();
         let pending = self.identifying().pending();
-        let pending = pending.as_deref().zip(online.map(Online::versions));
+        let pending = pending.as_ref().map(|(_, pending)| &**pending);
+        let pending = pending.zip(online.map(Online::versions));
         let counts = library.identification_counts(pending).map_err(refused)?;
         let handover = &self.identifying().handover;
         Ok(IdentificationStage {

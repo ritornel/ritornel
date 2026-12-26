@@ -17,7 +17,9 @@ use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
+use crate::artwork_store::settle;
 use crate::identification::{Evidence, EvidenceHashes, Releases, public_id};
+use crate::library_store::Write;
 use crate::match_decisions::{ByHand, as_seen, by_hand};
 use crate::match_row::{RowReader, found, is_refused, outcome};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
@@ -517,14 +519,16 @@ impl Catalog {
     /// matches of those `demoted` suggestions. The hash of zeros is of no
     /// evidence, so such a release is looked up again also when its files or
     /// the policy are changed back. Changes nothing, and says so with `false`,
-    /// when the library is no longer as it was at `at`.
+    /// when the library is no longer as it was at `at`. A cover that only such a match
+    /// found shows no longer.
     pub fn settle_decisions(
         &self,
         at: Mark,
         demoted: Vec<Id>,
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
-        self.write_decisions(at, move |connection, _, rev| {
+        self.write_decisions(at, move |write| {
+            let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
                 "UPDATE release_identification
                  SET outcome = 'suggested', describing_hash = zeroblob(32), rev = ?2
@@ -540,6 +544,13 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
+            for release in demoted.iter().chain(&withdrawn) {
+                let row = "SELECT id FROM entity WHERE public_uuid = ?1";
+                let row = connection.query_row(row, [release.as_bytes()], |row| row.get("id"));
+                if let Some(row) = row.optional()? {
+                    settle(write, row)?;
+                }
+            }
             Ok(())
         })
     }
@@ -552,7 +563,8 @@ impl Catalog {
         at: Mark,
         decisions: Arc<BTreeMap<Id, StoredDecision>>,
     ) -> Result<bool, Error> {
-        self.write_decisions(at, move |connection, now_ms, rev| {
+        self.write_decisions(at, move |write| {
+            let (connection, now_ms, rev) = (write.connection(), write.now_ms(), write.rev());
             let mut insert = connection.prepare(
                 "INSERT OR REPLACE INTO release_identification
                    (release_id, outcome, step, reason, album_scheme, album_value,
@@ -595,12 +607,12 @@ impl Catalog {
         })
     }
 
-    /// Runs `work` with the time and the revision to stamp, in a transaction
-    /// that finds the library as it was at `at`, or not at all.
+    /// Runs `work` in a transaction that finds the library as it was at `at`, or not
+    /// at all.
     fn write_decisions(
         &self,
         at: Mark,
-        work: impl FnOnce(&Connection, i64, i64) -> Result<(), Error> + Send + 'static,
+        work: impl FnOnce(&Write<'_>) -> Result<(), Error> + Send + 'static,
     ) -> Result<bool, Error> {
         let request = WriteRequest {
             method: METHOD,
@@ -614,7 +626,7 @@ impl Catalog {
             if mark(write.connection())? != Some(at) {
                 return Err(Error::Unchanged);
             }
-            work(write.connection(), write.now_ms(), write.rev())?;
+            work(write)?;
             Ok(String::new())
         });
         match written {

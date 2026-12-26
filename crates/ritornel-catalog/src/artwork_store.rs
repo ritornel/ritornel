@@ -155,6 +155,17 @@ fn subject_now(connection: &Connection, release: i64) -> Result<CoverSubject, Er
     subject(connection, release, matched.unwrap_or_default())
 }
 
+/// Whether the release still is all that it was when a source was asked for its
+/// covers, or a picture was asked for: it has no art of its own since, and the same
+/// names and match.
+fn is_still(connection: &Connection, album: &CoverSubject) -> Result<bool, Error> {
+    match release_row(connection, album.release) {
+        Ok(row) => Ok(subject_now(connection, row)? == *album),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// All that is stored of the covers of the release of this row.
 fn record(connection: &Connection, row: i64, of: CoverSubject) -> Result<CoverRecord, Error> {
     let mut answers: Vec<StoredAnswer> = Vec::new();
@@ -220,7 +231,7 @@ fn record(connection: &Connection, row: i64, of: CoverSubject) -> Result<CoverRe
 /// it is. Nothing takes the place of a cover here:
 /// [`CoverPolicy`](ritornel_domain::artwork::CoverPolicy) picks the next cover,
 /// and [`Covers`](crate::covers::Covers) knows whether its bytes are held.
-fn settle(write: &Write<'_>, release: i64) -> Result<(), Error> {
+pub(crate) fn settle(write: &Write<'_>, release: i64) -> Result<(), Error> {
     let connection = write.connection();
     let (edition, album) = match_in_force(connection, release)?
         .map(|of| (of.edition, of.album))
@@ -334,6 +345,19 @@ fn offer_row(connection: &Connection, of: &OfferId, status: &str) -> Result<Opti
         )
         .optional()?;
     Ok(row)
+}
+
+/// The row of an offer that waits for its picture, while the `album` is what it was
+/// when the picture was asked for.
+fn waiting_row(
+    connection: &Connection,
+    album: &CoverSubject,
+    of: &OfferId,
+) -> Result<Option<i64>, Error> {
+    if !is_still(connection, album)? {
+        return Ok(None);
+    }
+    offer_row(connection, of, "pending")
 }
 
 /// Writes an answer in place of the one that this key had. An offer that is in
@@ -483,9 +507,7 @@ impl Catalog {
             ));
         }
         let stored = self.write_artwork(move |write| {
-            let connection = write.connection();
-            let of = &answer.of;
-            if subject_now(connection, release_row(connection, of.release)?)? != *of {
+            if !is_still(write.connection(), &answer.of)? {
                 return Ok(None);
             }
             write_answer(write, &answer)?;
@@ -494,11 +516,12 @@ impl Catalog {
         Ok(stored.is_some())
     }
 
-    /// Marks an offer that waits for its picture as one that can never be used.
-    pub fn drop_cover_offer(&self, of: OfferId) -> Result<(), Error> {
+    /// Marks an offer that waits for its picture as one that can never be used,
+    /// unless the `album` is anything else by now than when the picture was asked for.
+    pub fn drop_cover_offer(&self, album: CoverSubject, of: OfferId) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = offer_row(connection, &of, "pending")? else {
+            let Some(offer) = waiting_row(connection, &album, &of)? else {
                 return Ok(None);
             };
             connection.execute(
@@ -537,17 +560,19 @@ impl Catalog {
     }
 
     /// Stores that the cache holds the picture of an offer, and gives the
-    /// picture's ID. `None` when the offer is not waiting for one: its match may
-    /// have been refused while the picture was on its way.
+    /// picture's ID. `None` when the offer is not waiting for one, or the `album` is
+    /// anything else by now than when it was asked for: its match may have been
+    /// refused while the picture was on its way, or its files got one.
     pub(crate) fn store_offered_picture(
         &self,
+        album: CoverSubject,
         of: OfferId,
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, Error> {
         let picture = picture.facts().clone();
         let art = self.write_artwork(move |write| {
             let connection = write.connection();
-            let Some(offer) = offer_row(connection, &of, "pending")? else {
+            let Some(offer) = waiting_row(connection, &album, &of)? else {
                 return Ok(None);
             };
             let image = image_row(write, &picture)?;

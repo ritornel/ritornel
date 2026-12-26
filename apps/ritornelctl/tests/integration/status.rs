@@ -454,7 +454,7 @@ fn identification_is_shown_in_a_terminal() {
     let server = with("0", &[]);
     ok(&["library", "create"]);
     let shown = ok(&["identification", "lookups"]);
-    assert!(shown.starts_with("Online lookups: on\n"), "{shown}");
+    assert!(shown.starts_with("Identification lookups: on\n"), "{shown}");
     let shown = ok(&["identification", "lookups", "--json"]);
     let shown: Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(shown, json!({ "automaticLookups": true }));
@@ -505,7 +505,10 @@ fn identification_is_shown_in_a_terminal() {
     for (variable, flags) in [("0", &["--no-lookups"][..]), ("1", &[])] {
         let server = with(variable, flags);
         let shown = ok(&["identification", "lookups"]);
-        assert!(shown.starts_with("Online lookups: off\n"), "{shown}");
+        assert!(
+            shown.starts_with("Identification lookups: off\n"),
+            "{shown}"
+        );
         let stopped = server.end("TERM");
         assert_eq!(stopped.code, Some(0), "{stopped:?}");
     }

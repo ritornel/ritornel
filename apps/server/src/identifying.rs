@@ -150,8 +150,9 @@ pub(crate) struct Identifying {
     /// The release that was looked up last. A job starts with the one after
     /// it, so that releases whose lookups always fail keep no other waiting.
     last_attempted: Mutex<Option<Id>>,
-    /// What the last check found to identify. There is none before the first.
-    pending: Mutex<Option<Arc<PendingEvidence>>>,
+    /// What the last check found to identify, and how far the library had come then.
+    /// There is none before the first.
+    pending: Mutex<Option<(Mark, Arc<PendingEvidence>)>>,
     /// Whether the task has done all there was to do, and waits.
     #[cfg(test)]
     is_waiting: AtomicBool,
@@ -172,8 +173,9 @@ impl Identifying {
     }
 
     /// What was to be identified when the library was last checked, if it was in
-    /// this run. Some of it may be decided since, or be no more.
-    pub(crate) fn pending(&self) -> Option<Arc<PendingEvidence>> {
+    /// this run. Some of it may be decided since, or be no more. Once the library has
+    /// come further than the mark, it may lack what is new.
+    pub(crate) fn pending(&self) -> Option<(Mark, Arc<PendingEvidence>)> {
         lock(&self.pending).clone()
     }
 }
@@ -380,11 +382,13 @@ fn check_library(
                 let pending = checked.pending.iter();
                 let pending = pending.map(|(id, evidence)| Ok((*id, evidence.hashes()?)));
                 let pending: PendingEvidence = pending.collect::<Result<_, Error>>()?;
-                let pending = Arc::new(pending);
-                let before = lock(&core.identifying().pending).replace(Arc::clone(&pending));
-                if before != Some(pending) {
+                let pending = Some((mark, Arc::new(pending)));
+                let before =
+                    std::mem::replace(&mut *lock(&core.identifying().pending), pending.clone());
+                if before != pending {
                     core.lookup_hints().counted();
-                    // No name is sent for a cover while its album may be found.
+                    // No name is sent for a cover before its album was looked at here,
+                    // also where there turns out to be nothing to identify it by.
                     core.artwork().wake();
                 }
             }

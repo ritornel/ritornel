@@ -24,6 +24,17 @@ pub struct ArtworkRun {
 }
 
 impl ArtworkRun {
+    /// The one that a server has with these changes to the policy.
+    pub(crate) fn new(policy: toml::Table) -> Self {
+        Self {
+            policy,
+            #[cfg(any(test, feature = "test-hooks"))]
+            coverartarchive_url: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            itunes_url: None,
+        }
+    }
+
     /// The policy in force.
     pub(crate) fn policy(&self) -> Result<CoverPolicy, ConfigError> {
         CoverPolicy::effective(&self.policy)
