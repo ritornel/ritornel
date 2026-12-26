@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use ritornel_contract::DominantColor;
 
-use ritornel_domain::payload::{FolderImage, Payload, Picture};
+use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, Picture};
 use rusqlite::OptionalExtension;
 
 use crate::covers::{NewImage, image_row, pack_color};
@@ -79,6 +79,10 @@ pub(crate) struct Known {
     /// it is read again, whatever its size and time. A scan before
     /// [`UNAVAILABLE`](crate::media::UNAVAILABLE) recorded such reads.
     pub(crate) io_failed: bool,
+    /// A previous scan could have taken an embedded picture's size on trust.
+    pub(crate) check_embedded: bool,
+    /// The same for a folder image whose header alone gave its size.
+    pub(crate) check_folder: bool,
     /// Its folder's images as last recorded.
     pub(crate) folder_images: Vec<FolderImage>,
 }
@@ -218,7 +222,25 @@ impl<'a> Recorder<'a> {
             bytes: signed(picture.size),
             color: color.map(pack_color),
         };
-        image_row(self.write, &image)
+        let row = image_row(self.write, &image)?;
+        // An earlier scan may have recorded the tag's claims for these exact
+        // bytes. Correct the shared row only from a picture we checked.
+        if self.picture_colors.contains_key(&picture.hash) {
+            self.write
+                .connection()
+                .prepare_cached(
+                    "UPDATE image SET mime_type = ?2, width = ?3, height = ?4, rev = ?5
+                     WHERE id = ?1 AND (mime_type <> ?2 OR width IS NOT ?3 OR height IS NOT ?4)",
+                )?
+                .execute((
+                    row,
+                    &image.mime,
+                    image.width,
+                    image.height,
+                    self.write.rev(),
+                ))?;
+        }
+        Ok(row)
     }
 
     /// Records the payload as the item's current revision, with its asset and
@@ -267,6 +289,7 @@ impl<'a> Recorder<'a> {
                 let folder = payload
                     .folder_images
                     .iter()
+                    .filter(|image| crate::local_art::eligible(image))
                     .map(|image| (&image.picture, Some(&image.name)));
                 for (position, (picture, file_name)) in embedded.chain(folder).enumerate() {
                     let kind = if file_name.is_some() {
@@ -362,6 +385,7 @@ impl<'a> Recorder<'a> {
             .optional()?;
         let raw = raw.ok_or(Error::Corrupt("a source item with no current revision"))?;
         let mut payload: Payload = serde_json::from_slice(&raw)?;
+        payload.v = PAYLOAD_VERSION;
         payload.folder_images = folder_images;
         self.revision(item, &payload)
     }
@@ -470,7 +494,11 @@ impl Catalog {
     }
 
     /// Every live item of a source, by its path.
-    pub(crate) fn known_items(&self, source: i64) -> Result<HashMap<String, Known>, Error> {
+    pub(crate) fn known_items(
+        &self,
+        source: i64,
+        colored: &HashSet<String>,
+    ) -> Result<HashMap<String, Known>, Error> {
         self.read(|connection| {
             // `hex(NULL)` is '', not NULL, so a revision with no audio is
             // tested for before its hash is read.
@@ -492,15 +520,19 @@ impl Catalog {
                  WHERE si.source_id = ?1 AND si.item_kind = 'file' AND si.retired_at_ms IS NULL",
             )?;
             let rows = statement.query_map([source], |row| {
-                #[derive(serde::Deserialize)]
+                #[derive(Default, serde::Deserialize)]
+                #[serde(default)]
                 struct Images {
-                    #[serde(default)]
+                    v: u32,
+                    pictures: Vec<Picture>,
                     folder_images: Vec<FolderImage>,
                 }
                 let images = row.get::<_, Option<Vec<u8>>>(8)?
                     .and_then(|bytes| serde_json::from_slice::<Images>(&bytes).ok())
-                    .map(|images| images.folder_images)
                     .unwrap_or_default();
+                // A stored colour proves that the bytes have decoded before.
+                let unchecked = |pic: &Picture| images.v < 2 && !colored.contains(&pic.hash);
+                let check_folder = images.folder_images.iter().any(|img| unchecked(&img.picture));
                 Ok((
                     row.get(0)?,
                     Known {
@@ -514,7 +546,9 @@ impl Catalog {
                             .map(|hashes| hashes.split(',').map(str::to_owned).collect())
                             .unwrap_or_default(),
                         io_failed: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
-                        folder_images: images,
+                        check_embedded: images.pictures.iter().any(unchecked),
+                        check_folder,
+                        folder_images: images.folder_images,
                     },
                 ))
             })?;
@@ -542,7 +576,9 @@ impl Catalog {
         self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT lower(hex(content_hash)) AS hash FROM image
-                 WHERE dominant_color IS NOT NULL",
+                 WHERE dominant_color IS NOT NULL AND width > 0 AND height > 0
+                   AND lower(mime_type) IN ('image/jpeg', 'image/jpg', 'image/png',
+                                            'image/gif', 'image/webp', 'image/bmp')",
             )?;
             let mut rows = statement.query([])?;
             let mut hashes = HashSet::new();

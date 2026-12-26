@@ -25,7 +25,7 @@ use symphonia::core::errors::Error as Symphonia;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::{MetadataOptions, RawValue, StandardVisualKey, Visual};
+use symphonia::core::meta::{MetadataOptions, RawValue, StandardVisualKey};
 
 /// The scheme of the audio hash this reader computes.
 pub const HASH_SCHEME: u32 = 1;
@@ -281,21 +281,13 @@ pub fn mime_of(bytes: &[u8]) -> &'static str {
     }
 }
 
-pub fn picture(
-    bytes: &[u8],
-    mime: Option<&str>,
-    size: Option<(u32, u32)>,
-    kind: Option<u32>,
-) -> Picture {
-    let size = size
-        .filter(|(width, height)| *width > 0 && *height > 0)
-        .or_else(|| image_size(bytes));
+/// Only the bytes identify the image. A tag may describe a different picture,
+/// or give dimensions even when the picture block is empty.
+pub fn picture(bytes: &[u8], kind: Option<u32>) -> Picture {
+    let size = image_size(bytes).filter(|(width, height)| *width > 0 && *height > 0);
     Picture {
         hash: blake3::hash(bytes).to_hex().to_string(),
-        mime: mime
-            .filter(|mime| mime.contains('/'))
-            .unwrap_or_else(|| mime_of(bytes))
-            .to_owned(),
+        mime: mime_of(bytes).to_owned(),
         width: size.map(|(width, _)| width),
         height: size.map(|(_, height)| height),
         size: bytes.len() as u64,
@@ -327,15 +319,6 @@ fn picture_kind(usage: Option<StandardVisualKey>) -> Option<u32> {
         StandardVisualKey::PublisherStudioLogo => 20,
         _ => 0,
     })
-}
-
-fn visual(visual: &Visual) -> Picture {
-    picture(
-        &visual.data,
-        visual.media_type.as_deref(),
-        visual.dimensions.map(|size| (size.width, size.height)),
-        picture_kind(visual.usage),
-    )
 }
 
 /// One tag as the payload keeps it: the key and the value as read.
@@ -382,11 +365,11 @@ pub fn metadata(format: &mut dyn FormatReader) -> (Vec<Tag>, Vec<Picture>) {
     metadata_with_visuals(format, &mut |_, _| {})
 }
 
-/// As [`metadata`], invoking `on_visual` with each embedded picture's hex
-/// BLAKE3 hash and raw bytes before the bytes are dropped.
+/// As [`metadata`], invoking `on_visual` with each embedded picture and its
+/// raw bytes before the bytes are dropped.
 pub fn metadata_with_visuals(
     format: &mut dyn FormatReader,
-    on_visual: &mut dyn FnMut(&str, &[u8]),
+    on_visual: &mut dyn FnMut(&mut Picture, &[u8]),
 ) -> (Vec<Tag>, Vec<Picture>) {
     let mut pictures = Vec::new();
     let tags = read_tags(
@@ -401,7 +384,7 @@ pub fn metadata_with_visuals(
 
 struct VisualSink<'a> {
     pictures: &'a mut Vec<Picture>,
-    on_visual: &'a mut dyn FnMut(&str, &[u8]),
+    on_visual: &'a mut dyn FnMut(&mut Picture, &[u8]),
 }
 
 /// Playback needs only the tags. Scanning also hashes embedded artwork.
@@ -430,8 +413,8 @@ fn read_tags(format: &mut dyn FormatReader, mut visuals: Option<VisualSink<'_>>)
                 );
                 if let Some(sink) = visuals.as_mut() {
                     for found in &container.visuals {
-                        let pic = visual(found);
-                        (sink.on_visual)(&pic.hash, &found.data);
+                        let mut pic = picture(&found.data, picture_kind(found.usage));
+                        (sink.on_visual)(&mut pic, &found.data);
                         sink.pictures.push(pic);
                     }
                 }

@@ -28,7 +28,7 @@ use crate::resolve::Policy;
 
 /// The disc a marker names: "cd2", "disc 2", "disk-2", "cd #2". `None` for
 /// anything else.
-fn marker(text: &str) -> Option<i64> {
+pub fn marker(text: &str) -> Option<i64> {
     let text = text.trim().to_lowercase();
     let rest = ["disc", "disk", "cd"]
         .iter()

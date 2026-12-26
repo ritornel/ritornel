@@ -7,8 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The version of the payload's shape.
-pub const PAYLOAD_VERSION: u32 = 1;
+/// Version 2 records picture dimensions only after a successful decode.
+/// Version 1 has the same shape but may have trusted a container's claims.
+pub const PAYLOAD_VERSION: u32 = 2;
 
 /// One file as it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +134,7 @@ pub struct Picture {
 /// One image file in a folder, recorded against each audio file there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderImage {
-    /// The file's name, such as `cover.jpg`.
+    /// The path relative to the audio folder, such as `../Artwork/cover.jpg`.
     pub name: String,
     /// When the image was last modified. With `image.size` it is what
     /// lets a rescan skip an unchanged folder.

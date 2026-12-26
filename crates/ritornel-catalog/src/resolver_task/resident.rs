@@ -201,9 +201,13 @@ fn load_items(
     let mut cover_stmt = connection.prepare_cached(
         "SELECT si.id, rp.image_id, rp.source_kind = 'embedded', rp.picture_type
          FROM revision_image rp
+         JOIN image img ON img.id = rp.image_id
          JOIN source_item si ON si.current_revision_id = rp.revision_id
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
          WHERE si.item_kind = 'file' AND (?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)
+           AND img.size_bytes > 0 AND img.width > 0 AND img.height > 0
+           AND lower(img.mime_type) IN ('image/jpeg', 'image/jpg', 'image/png',
+                                        'image/gif', 'image/webp', 'image/bmp')
          ORDER BY si.id, rp.position",
     )?;
     for row in cover_stmt.query_map([since], |row| {

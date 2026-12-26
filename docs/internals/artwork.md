@@ -4,11 +4,27 @@ A picture that an online service has can stand in for one that an album's own fi
 
 A picture has one of four roles (`ArtworkRole`): the cover of an album, the portrait or the header of an artist, or the portrait of somebody that an album credits. All share the task, the tables and the cache, and the first three also the choices and the calls. What is said of covers below holds for the others too, but for ["Portraits and headers"](#portraits-and-headers) and ["People that an album credits"](#people-that-an-album-credits).
 
+## Local covers
+
+For each file, the resolver prefers an embedded front cover, then a folder image, then another embedded picture. It skips images with no bytes, no positive dimensions or an unsupported media type. The scanner gets the type and dimensions from the bytes. It keeps dimensions only if the bounded decode used to measure colour succeeds. `ScanColors` shares the result across tracks by content hash, including failures and grey pictures. If no file supplies a usable picture, the album can get a cover online.
+
+`local_art.rs` checks names case-insensitively before the scan opens any image. It considers JPEG, PNG, GIF, WebP and BMP files. The following rules run in order.
+
+- **Standard names beside the audio** are `cover`, `folder` and `front`. Any decoded size qualifies.
+- **Descriptive names** contain the words `front`, `cover`, `album art` or `albumart`.
+- **Album names** match the normalized folder name or the title in `Artist - Album`.
+- A direct **`Artwork` subfolder** can hold any of those names.
+- **Disc folders** such as `CD1` and `Disk 2` also use those names in the parent folder, then in its `Artwork` folder.
+
+Within each folder, standard names come before descriptive names, then album names. Within a name class, JPEG and PNG come first, then GIF, WebP and BMP, in path order within each group. Except for standard names beside the audio, both sides must be at least 300 pixels and the shorter side at least 85% of the longer. Words for other artwork, such as `back`, `disc`, `booklet` and `thumb`, rule out a match. A lone image still needs a matching name.
+
+The [scan](identity.md#scanning-and-audio-hashing) keeps file names, sizes and modification times even for candidates rejected by size or shape, so the next scan can skip them. `revision_image.file_name` is relative to the audio folder. `local_art::path` resolves a single leading `../` only for a disc folder and allows at most one `Artwork` directory below that level. Scanning and serving both refuse links to image files or directories.
+
 ## How pictures are fetched
 
 One task looks for pictures beside the ones that identify albums and fetch credits. It runs only while lookups are on and at least one service may be asked for pictures. What is sent to whom, and how to stop it, is in ["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups).
 
-**Which albums.** Those that have neither an embedded picture nor a folder picture, and for which no listener said what shows (`Catalog::artwork_wanted`). The one whose page was opened last goes first (`Artwork::look_at`, which `albums.get` calls for an album without a cover), then the most played, then the newest in the library. Covers, portraits and headers take turns, so that none waits until all the others are done.
+**Which albums.** Those that have no usable local cover, and for which no listener said what shows (`Catalog::artwork_wanted`). The one whose page was opened last goes first (`Artwork::look_at`, which `albums.get` calls for an album without a cover), then the most played, then the newest in the library. Covers, portraits and headers take turns, so that none waits until all the others are done.
 
 **One step at a time.** What is next for an album is worked out from what is stored: its match in force, the stored releases of MusicBrainz and Discogs, its artist and title, and what each service said before. `ArtworkPolicy::next_step` gives the step (["Which cover comes first" in `docs/internals/plugins.md`](plugins.md#which-cover-comes-first)): ask by a key, download a picture, or have a stored one show. Each answer is stored as it comes, and the album is read again before its next step, so a stop loses no more than the request that was under way. No request is made while a database transaction is open.
 

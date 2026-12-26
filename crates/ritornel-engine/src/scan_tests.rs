@@ -1752,17 +1752,11 @@ fn a_root_that_is_unreachable_or_empty_fails_the_scan_and_marks_nothing_missing(
 
 #[test]
 fn a_folders_image_is_recorded_for_each_file_and_replacing_it_reads_them_again() {
-    /// The header of a PNG of this size, which is all that is read of it.
-    fn png(width: u8, height: u8) -> Vec<u8> {
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
-        png
-    }
     let mut rig = Rig::new();
     rig.put("Tin Weather/01.flac", "b.flac");
     rig.put("Tin Weather/02.mp3", "a.retagged.mp3");
     let cover = rig.root().join("Tin Weather/cover.png");
-    std::fs::write(&cover, png(30, 20)).unwrap();
+    std::fs::write(&cover, test_png(30, 20)).unwrap();
     rig.stamp(&cover);
     rig.scan();
     assert_eq!(
@@ -1785,7 +1779,7 @@ fn a_folders_image_is_recorded_for_each_file_and_replacing_it_reads_them_again()
     assert_eq!(rig.revision(), revision);
 
     // A new image writes new revisions for that folder's files.
-    std::fs::write(&cover, png(40, 40)).unwrap();
+    std::fs::write(&cover, test_png(40, 40)).unwrap();
     rig.stamp(&cover);
     let summary = rig.scan();
     assert_eq!((summary.changed, summary.unchanged), (2, 0));
@@ -2911,11 +2905,12 @@ fn standalone_pcm_matches_the_player_with_each_dsp_stage() {
     }
 }
 
-/// Minimal PNG header of the given dimensions, sufficient for cover probing.
-fn test_png(width: u8, height: u8) -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-    png.extend([0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0]);
-    png
+fn test_png(width: u32, height: u32) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(width, height)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
 }
 
 /// Holds a file unreadable while leaving its directory entry listable and

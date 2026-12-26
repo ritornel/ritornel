@@ -3,6 +3,8 @@
 //! a scanned root: a picture embedded in a file and a folder image, each
 //! read only while it is still the picture the scan recorded.
 
+mod local_art;
+
 use ritornel_contract::{Id, ListParams};
 use ritornel_store::{InvalidationSet, WriteScope};
 

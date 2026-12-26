@@ -470,3 +470,18 @@ fn an_image_is_told_by_its_bytes_as_its_decoder_tells_it() {
         assert_eq!(mime_of(other), "application/octet-stream");
     }
 }
+
+#[test]
+fn picture_dimensions_need_a_recognized_header_with_two_positive_sides() {
+    for bytes in [
+        &[][..],
+        b"opaque data",
+        b"GIF89a\0\0\x01\0",
+        b"GIF89a\x01\0\0\0",
+    ] {
+        let pic = picture(bytes, Some(3));
+        assert_eq!((pic.width, pic.height), (None, None));
+        assert_eq!(pic.mime, mime_of(bytes));
+        assert_eq!(pic.kind, Some(3));
+    }
+}
