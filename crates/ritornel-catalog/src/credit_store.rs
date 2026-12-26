@@ -155,6 +155,9 @@ pub struct Credited {
     /// The albums, the most played first, and of those played alike the one that
     /// came into the library last.
     pub albums: Vec<Matched>,
+    /// What those are matched to that are on the wall without a cover, where no
+    /// listener wants it so.
+    pub artless: BTreeSet<Identifier>,
     /// The library revision and the catalog revision that this was read at.
     pub revisions: (u64, u64),
     /// What was asked about, each with a document.
@@ -385,24 +388,35 @@ impl Catalog {
             let sources: BTreeSet<&str> = documents.keys().map(|of| &*of.source).collect();
             let by_plays = rows(
                 connection,
-                "SELECT id, public_uuid, display_title FROM release
+                "SELECT id, public_uuid, display_title,
+                        tile_key IS NOT NULL AND display_image_id IS NULL AND NOT EXISTS (
+                          SELECT 1 FROM artwork_display d
+                          WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id)
+                          AS is_artless
+                 FROM release r
                  ORDER BY plays DESC, added_at_ms DESC, id DESC",
-                |row| Ok((row.get(0)?, Id::from_bytes(row.get(1)?), row.get(2)?)),
+                |row| {
+                    let of = (Id::from_bytes(row.get(1)?), row.get(2)?);
+                    Ok((row.get(0)?, of, row.get("is_artless")?))
+                },
             )?;
             let mut albums: Vec<Matched> = Vec::new();
-            let mut known = BTreeSet::new();
-            for (row, release, title) in by_plays {
+            let (mut known, mut artless) = (BTreeSet::new(), BTreeSet::new());
+            for (row, of, is_artless) in by_plays {
                 let Some(to) = matches.remove(&row).and_then(|ids| ids.to().cloned()) else {
                     continue;
                 };
+                if is_artless {
+                    artless.insert(to.clone());
+                }
                 if known.insert(to.clone()) {
                     let choices = choices.remove(&to).unwrap_or_default();
-                    let of = (release, title);
                     albums.push(album_of(to, of, choices, &documents, &sources));
                 }
             }
             Ok(Credited {
                 albums,
+                artless,
                 revisions: list_catalog_revisions(connection)?,
                 documents,
             })

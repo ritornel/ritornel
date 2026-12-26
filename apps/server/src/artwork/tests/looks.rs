@@ -54,7 +54,7 @@ async fn album_with_its_own_art_is_asked_about() {
     assert_eq!(tiles.len(), 5);
     // The archive told of one picture twice, and is asked for it once.
     let asked = rig.fakes.asked_archive();
-    let pictures = asked.iter().filter(|path| *path == "/1.png");
+    let pictures = asked.iter().filter(|path| *path == "/1-1200.jpg");
     assert_eq!((asked.len(), pictures.count()), (4, 1), "{asked:?}");
     let told = rig.told();
     assert!(!told.is_empty());
@@ -250,7 +250,7 @@ async fn service_whose_pictures_are_none_has_none() {
     fakes.describes(1, "CD");
     let release = format!("release/{}", release_id(1));
     fakes.has_fronts(&release, &[("1", RED), ("2", RED)]);
-    for picture in ["1.png", "2.png"] {
+    for picture in ["1-1200.jpg", "2-1200.jpg"] {
         fakes.archive.reply(picture.to_owned(), 404, &[], "gone");
     }
     let mut rig = matched(1, fakes).await;

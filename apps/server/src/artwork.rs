@@ -375,6 +375,19 @@ impl Wanted {
         }
     }
 
+    /// Whether the source of a key is asked again for what is stored of it, as it would
+    /// tell of a picture otherwise by now.
+    fn needs_refresh(&self, key: &ArtworkKey, services: &ArtworkServices) -> bool {
+        let source = services.by_key(self.of().role(), &key.key.source);
+        let stored = source.zip(self.stored(&key.asked_by()));
+        stored.is_some_and(|(source, stored)| {
+            let mut offers = stored.offers.iter();
+            offers.any(|(offer, picture)| {
+                source.needs_refresh(&offer.address, *picture == Picture::Dropped)
+            })
+        })
+    }
+
     /// What is left of what is known by a key that nobody is asked by now: the
     /// pictures that are stored. No other can be had.
     fn kept(&self, key: &ArtworkKey) -> Answer {
@@ -464,8 +477,14 @@ impl Wanted {
             answer,
             pixels: self.stored(&key.asked_by()).and_then(first_pixels),
         };
-        let asked = keys.iter();
-        let asked = asked.map(|key| known(key, self.answer(key, again(key).is_some(), now_ms)));
+        let asked = keys.iter().map(|key| {
+            let answer = match (self.needs_refresh(key, services), again(key).is_some()) {
+                (true, true) => Answer::NotNow,
+                (true, false) => Answer::Unasked,
+                (false, is_tried) => self.answer(key, is_tried, now_ms),
+            };
+            known(key, answer)
+        });
         let mut asked: Vec<_> = asked.collect();
         // A cover of a service that is not asked any more keeps its place.
         let kept = kept_keys(&*input, policy, &keys, &self.record.answers);

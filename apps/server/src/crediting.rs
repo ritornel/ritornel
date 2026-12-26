@@ -736,8 +736,9 @@ fn tell(
 #[derive(Debug, Default)]
 struct Left {
     /// The albums to ask about now, in order: the one that somebody looks at,
-    /// and then all of one source before any of the next. There is none of a
-    /// source that is left alone.
+    /// and then all of one source before any of the next. Those without a cover go
+    /// before the others of a source of editions, which come with pictures. There is
+    /// none of a source that is left alone.
     now: Vec<(Arc<dyn CreditSource>, Matched)>,
     /// Whether any of it is new work, which a job is made for. What failed and
     /// what a service is asked that was left alone is only tried again, until it
@@ -766,7 +767,10 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
         return Ok(Default::default());
     };
     let looked_at = lock(&core.crediting().looked_at).clone();
-    let (Credited { albums, .. }, stored) = read(core, library)?;
+    let (credited, stored) = read(core, library)?;
+    let Credited {
+        albums, artless, ..
+    } = credited;
     let trouble = lock(&core.crediting().trouble);
     let mut left = Left::default();
     let now = Instant::now();
@@ -787,11 +791,13 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
                 None => {}
             }
         }
-        // Stable, so the most played come first among those that did not fail.
+        // Stable, so the most played come first among those that are alike.
+        let has_pictures = gives_editions(&**source);
         if let Some(of_source) = left.now.get_mut(first..) {
             of_source.sort_by_key(|(source, album)| {
                 let failed = trouble.failed.get(&(key_of(&**source), album.to.clone()));
-                failed.copied()
+                let is_covered = has_pictures && !artless.contains(&album.to);
+                (failed.is_some(), is_covered, failed.copied())
             });
         }
     }

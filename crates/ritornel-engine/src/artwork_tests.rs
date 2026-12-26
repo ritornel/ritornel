@@ -317,6 +317,46 @@ fn new_answer_takes_the_place_of_the_old() {
     assert_eq!(rig.one("SELECT outcome FROM artwork_lookup"), "not_there");
 }
 
+/// The same picture is somewhere else by now, such as a larger copy of it.
+#[test]
+fn offer_with_another_address_is_downloaded_again() {
+    let (rig, covers, release, art) = covered();
+    answer(&rig.library, release, KeyKind::Names, &["front", "back"]);
+    let back = offer(release, KeyKind::Names, "back");
+    store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
+    let moved = |of: &str| ArtworkOffer {
+        reference: of.to_owned(),
+        address: format!("https://pictures.invalid/large/{of}"),
+        size: None,
+        credit: None,
+    };
+    let stays = ArtworkOffer {
+        address: "https://pictures.invalid/back".to_owned(),
+        ..moved("back")
+    };
+    let answer = ArtworkAnswer {
+        of: subject(&rig.library, release),
+        by: by(KeyKind::Names),
+        cassette_only: false,
+        offers: vec![moved("front"), stays],
+    };
+    assert!(rig.library.store_artwork_answer(answer.clone()).unwrap());
+    let offers = "SELECT reference, status, image_id IS NULL FROM artwork_offer
+                  ORDER BY source_order";
+    assert_eq!(rig.rows(offers), ["front|pending|1", "back|stored|0"]);
+    assert_eq!(on_the_wall(&rig), None);
+    // Nothing else has the smaller one.
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
+    let front = offer(release, KeyKind::Names, "front");
+    let larger = show(&rig, &covers, &front, png(120, [200, 30, 30]));
+    assert_ne!(larger, art);
+    assert_eq!(on_the_wall(&rig), Some(larger));
+    // The same answer again changes nothing.
+    assert!(rig.library.store_artwork_answer(answer).unwrap());
+    assert_eq!(rig.rows(offers), ["front|stored|0", "back|stored|0"]);
+    assert_eq!(on_the_wall(&rig), Some(larger));
+}
+
 #[test]
 fn credit_without_a_link_is_stored_and_shown() {
     let (rig, release) = album();

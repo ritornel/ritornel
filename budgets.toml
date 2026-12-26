@@ -186,7 +186,12 @@
 # server (91), which roles are a company's and the policy in the domain (89), who a
 # credit is and what fits on the page in the engine (76), the line of their sources in
 # ritornelctl (17), and the two fields (6).
-max_shipped_loc = 251925
+# Better covers from the same services add 121: each copy of an upload that the Cover Art
+# Archive may have, and which stored offers are of an older reader (40 with the trait's
+# method), names as Apple writes them (42), asking again for such an offer and albums
+# without a cover first at Discogs in the server (21), and an offer whose address changed
+# and which albums lack a cover in the catalogue (18).
+max_shipped_loc = 252046
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -339,7 +344,9 @@ shipped = true
 # Portraits and headers of artists add 639: who is asked, the crops and the settings.
 # Their review adds 16: crops cut with no store held, and the hub's image sizes.
 # Portraits of credited people add 91: who is looked for, when, and the setting.
-max_loc = 48839
+# Asking a source again for what an older reader stored adds 16, and asking Discogs about
+# the albums without a cover first 5.
+max_loc = 48860
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -441,7 +448,9 @@ shipped = true
 # The size and the face of a picked portrait add 15.
 # People who are credited as subjects, the portraits that show for them, and one state
 # of the library to read them and the credits from, add 175.
-max_loc = 19001
+# An offer whose address changed waits for its picture again, which adds 6, and which
+# albums that credits are wanted of lack a cover 12.
+max_loc = 19019
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -497,7 +506,9 @@ shipped = true
 # What an artist is, and their links to Wikidata and Discogs, add 85.
 # Saying what artists are through a trait adds 1 beyond what the list of those that
 # stand for nobody, now in the plugin boundary, takes away.
-max_loc = 1243
+# The copies of an upload that are tried in turn, and which offers are asked for again,
+# add 37.
+max_loc = 1280
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -526,7 +537,9 @@ baseline_loc = 0
 shipped = true
 # Two requests, the reader of their reply, and which names agree.
 # Its description and address, which `lookups.status` gives, add 2.
-max_loc = 239
+# Titles that end in a format, those last in a search, and artists as they are sorted add
+# 42.
+max_loc = 281
 
 [crates."crates/ritornel-fanarttv"]
 baseline_loc = 0
@@ -579,7 +592,8 @@ shipped = true
 # The kinds of an artist's pictures, what an artist is with their links, and which
 # IDs are MusicBrainz's and Wikidata's add 39.
 # The trait for what an artist is, and the artists that stand for nobody, add 27.
-max_loc = 1309
+# Whether a stored offer is to be asked for again adds 3.
+max_loc = 1312
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

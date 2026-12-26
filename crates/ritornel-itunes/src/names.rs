@@ -18,16 +18,35 @@ const EDITIONS: [&str; 10] = [
     "remastered",
 ];
 
+/// What Apple ends the title of a record with that is no album, after a dash.
+const FORMATS: [&str; 2] = ["EP", "Single"];
+
 /// Whether two names are the same, but for case, accents and punctuation.
 pub(crate) fn same_name(one: &str, other: &str) -> bool {
     let one = bare(one);
     !one.is_empty() && one == bare(other)
 }
 
+/// Whether two artists have the same name, where one may be written as it is sorted,
+/// such as `Quill, Ada`. A name with more commas is a list, and is taken as it is.
+pub(crate) fn same_artist(one: &str, other: &str) -> bool {
+    same_name(one, other)
+        || match (unsorted(one), unsorted(other)) {
+            (Some(one), None) => same_name(&one, other),
+            (None, Some(other)) => same_name(one, &other),
+            _ => false,
+        }
+}
+
 /// Whether two titles are the same name, whatever editions the brackets
 /// at the end of either name.
 pub(crate) fn same_title(one: &str, other: &str) -> bool {
     same_name(without_edition(one), without_edition(other))
+}
+
+/// The same, whether either ends in ` - EP` or ` - Single` or not.
+pub(crate) fn same_title_of_any_format(one: &str, other: &str) -> bool {
+    same_title(one, other) || same_name(without_format(one), without_format(other))
 }
 
 /// The letters and digits of a name, in lower case and without accents. One that
@@ -41,6 +60,14 @@ fn bare(name: &str) -> String {
     bare
 }
 
+/// `Ada Quill` for `Quill, Ada`.
+fn unsorted(name: &str) -> Option<String> {
+    let (last, first) = name.split_once(',')?;
+    let (last, first) = (last.trim(), first.trim());
+    let is_sorted = !last.is_empty() && !first.is_empty() && !first.contains(',');
+    is_sorted.then(|| format!("{first} {last}"))
+}
+
 /// A title without the brackets at its end that name an edition, as long as
 /// something is before them.
 fn without_edition(title: &str) -> &str {
@@ -49,6 +76,26 @@ fn without_edition(title: &str) -> &str {
         title = before;
     }
     title
+}
+
+/// The same without what names a format either, in any order.
+fn without_format(title: &str) -> &str {
+    let mut title = title.trim();
+    while let Some(before) = before_edition(title).or_else(|| before_format(title)) {
+        title = before;
+    }
+    title
+}
+
+/// What is before the dash at the end of a title, if a format is after it.
+fn before_format(title: &str) -> Option<&str> {
+    let (before, format) = title.rsplit_once(['-', '–'])?;
+    let is_apart = before.ends_with(char::is_whitespace) && format.starts_with(char::is_whitespace);
+    let is_one = FORMATS
+        .iter()
+        .any(|of| of.eq_ignore_ascii_case(format.trim()));
+    let before = before.trim_end();
+    (is_apart && is_one && !before.is_empty()).then_some(before)
 }
 
 /// What is before the bracket at the end of a title, if that names an edition.
@@ -140,5 +187,74 @@ mod tests {
         assert!(same_title("(Bonus)", "Bonus"));
         assert!(!same_title("(Bonus)", "(Deluxe)"));
         assert!(same_title("(Bonus) [Deluxe]", "Bonus"));
+    }
+
+    #[test]
+    fn format_after_a_dash_is_no_difference() {
+        for title in [
+            "Low Tide - EP",
+            "Low Tide - Single",
+            "Low Tide – ep",
+            "Low Tide  -  SINGLE ",
+            "Low Tide - EP (Deluxe Edition)",
+            "Low Tide (Deluxe Edition) - EP",
+            "Low Tide (Deluxe) - EP [Explicit]",
+        ] {
+            assert!(same_title_of_any_format(title, "Low Tide"), "{title}");
+            assert!(same_title_of_any_format("Low Tide", title), "{title}");
+            assert!(!same_title(title, "Low Tide"), "{title}");
+        }
+        // Somebody may have written it into the title.
+        assert!(same_title("Low Tide EP", "Low Tide - EP"));
+        assert!(same_title_of_any_format("Low Tide EP", "Low Tide - EP"));
+    }
+
+    #[test]
+    fn title_that_ends_like_a_format_is_whole() {
+        for title in [
+            "Low Tide - Episode",
+            "Low Tide - Singles",
+            "Low Tide - Live",
+            "Low Tide-EP",
+            "Low Tide EP",
+            "Low Tide - EP Two",
+            "Low Tide (Live) - EP",
+        ] {
+            assert!(!same_title_of_any_format(title, "Low Tide"), "{title}");
+        }
+        // All that there is to a title is its title.
+        for title in ["- EP", " - Single", "– EP"] {
+            assert_eq!(without_format(title), title.trim());
+            assert!(!same_title_of_any_format(title, ""), "{title}");
+        }
+        assert!(!same_title_of_any_format("- EP", "- Single"));
+    }
+
+    #[test]
+    fn artist_may_be_written_as_sorted() {
+        for (one, other) in [
+            ("Quill, Ada", "Ada Quill"),
+            (" QUILL ,Áda ", "Ada Quill"),
+            ("Moss Arcade, The", "The Moss Arcade"),
+            ("Quill, Ada", "Quill, Ada"),
+            ("Quill, Ada", "Quill Ada"),
+        ] {
+            assert!(same_artist(one, other), "{one} {other}");
+            assert!(same_artist(other, one), "{one} {other}");
+        }
+        for (one, other) in [
+            ("Quill, Ada", "Ada Quills"),
+            // Both are written alike, so they are two names.
+            ("Quill, Ada", "Ada, Quill"),
+            ("Quill, Ada, Wren", "Ada Wren Quill"),
+            ("Quill, Ada, Wren", "Wren Ada Quill"),
+            ("Quill,", "Ada Quill"),
+            (", Ada", "Ada Quill"),
+            (",", ""),
+        ] {
+            assert!(!same_artist(one, other), "{one} {other}");
+            assert!(!same_artist(other, one), "{one} {other}");
+        }
+        assert!(!same_title_of_any_format("Tide, Low", "Low Tide"));
     }
 }

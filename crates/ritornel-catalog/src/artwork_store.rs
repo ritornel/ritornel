@@ -747,8 +747,8 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
     Ok(changed > 0)
 }
 
-/// Writes an answer in place of the one that this key had. An offer that is in
-/// both keeps its picture.
+/// Writes an answer in place of the one that this key had. An offer that is in both
+/// keeps its picture, unless its address is another: then it waits for that one.
 fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> {
     let (connection, rev, now) = (write.connection(), write.rev(), write.now_ms());
     let of = Stored::find(connection, answer.of.of)?;
@@ -778,6 +778,15 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
             role, subject, of.entity, &by.source, kind, &by.value, outcome, scheme, value, now, rev,
         ),
     )?;
+    let asked_by = (role, subject, &by.source, kind, &by.value);
+    let images: BTreeSet<i64> = connection
+        .prepare_cached(
+            "SELECT image_id FROM artwork_offer
+             WHERE (subject_kind, subject_key, source, key_kind, lookup_key) = (?1, ?2, ?3, ?4, ?5)
+               AND image_id IS NOT NULL",
+        )?
+        .query_map(asked_by, |row| row.get("image_id"))?
+        .collect::<Result<_, _>>()?;
     let mut offered = connection.prepare_cached(
         "INSERT INTO artwork_offer
            (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, reference,
@@ -787,6 +796,8 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
                  :address, :width, :height, :line, :url, :unsure, :cassette, 'pending', :now, :rev)
          ON CONFLICT (subject_kind, subject_key, source, key_kind, lookup_key, reference)
          DO UPDATE SET
+           status = CASE WHEN address = excluded.address THEN status ELSE 'pending' END,
+           image_id = CASE WHEN address = excluded.address THEN image_id END,
            source_order = excluded.source_order, address = excluded.address,
            width = coalesce(excluded.width, width), height = coalesce(excluded.height, height),
            credit_line = excluded.credit_line, credit_url = excluded.credit_url,
@@ -819,19 +830,14 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
         (role, subject, &by.source, kind, &by.value, PICKED),
     )?;
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
-    let mut images = BTreeSet::new();
-    let mut gone = connection.prepare_cached(
+    let references = serde_json::to_string(&references)?;
+    connection.execute(
         "DELETE FROM artwork_offer
          WHERE subject_kind = ?1 AND subject_key = ?2 AND source = ?3
            AND key_kind = ?4 AND lookup_key = ?5
-           AND reference NOT IN (SELECT value FROM json_each(?6))
-         RETURNING image_id",
+           AND reference NOT IN (SELECT value FROM json_each(?6))",
+        (role, subject, &by.source, kind, &by.value, &references),
     )?;
-    let references = serde_json::to_string(&references)?;
-    let gone_from = (role, subject, &by.source, kind, &by.value, &references);
-    for image in gone.query_map(gone_from, |row| row.get::<_, Option<i64>>("image_id"))? {
-        images.extend(image?);
-    }
     let goes_by = match &answer.of.known_by {
         KnownBy::Album { matched, .. } => matched.clone(),
         KnownBy::Artist(id) => id.clone().map(by_id).unwrap_or_default(),

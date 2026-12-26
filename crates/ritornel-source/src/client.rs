@@ -85,7 +85,7 @@ enum Wanted {
     Picture,
 }
 
-/// What came back: the status, 200 or 404, and the body.
+/// What came back: the status, 200 or 404, or 410 for a picture, and the body.
 struct Answer {
     status: u16,
     body: Vec<u8>,
@@ -363,6 +363,11 @@ impl Client {
         {
             return Err(Failure::Moved(to));
         }
+        // No picture is there, whatever the page says that came instead.
+        if matches!(status, 404 | 410) && wanted == Wanted::Picture {
+            let body = Vec::new();
+            return Ok(Answer { status, body });
+        }
         match status {
             200 | 404 => {}
             _ if matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403 => {
@@ -389,11 +394,6 @@ impl Client {
                 return Err(Failure::Final(self.failed(&what)));
             }
             _ => return Err(Failure::Final(self.failed(&format!("failed ({status})")))),
-        }
-        // No picture is there, whatever the page says that came instead.
-        if status == 404 && wanted == Wanted::Picture {
-            let body = Vec::new();
-            return Ok(Answer { status, body });
         }
         let name = self.name;
         let unusable = |what: &str| Failure::Final(Error::source(format!("{name}'s reply {what}")));
@@ -1109,9 +1109,12 @@ mod tests {
     async fn picture_that_is_not_there_is_an_answer() {
         let fake = fake();
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
-        fake.reply("gone".to_owned(), 404, &[], "<p>Gone</p>");
-        let gone = download(&client, &format!("{}gone", fake.base_url())).await;
-        assert_eq!(gone, Ok(None));
+        for status in [404, 410] {
+            fake.reply("gone".to_owned(), status, &[], "<p>Gone</p>");
+            let gone = download(&client, &format!("{}gone", fake.base_url())).await;
+            assert_eq!(gone, Ok(None), "{status}");
+        }
+        assert!(get(&client, "gone").await.is_err());
     }
 
     #[tokio::test]
