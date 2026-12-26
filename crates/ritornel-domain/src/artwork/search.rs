@@ -1,13 +1,13 @@
 //! The way down the keys to the picture to show, and what the cover of an album has to
 //! look like to end it.
 
-use super::{ArtworkRole, At, Key, NextStep, Offered, Picture};
+use super::{ArtworkRole, At, Key, MIN_OWN_COVER_PX, NextStep, Offered, OwnArt, Picture};
 
 /// How many pixels wide and high a picture is.
 type Size = (u32, u32);
 
 /// A cover whose longer side has fewer pixels ends no search: a larger one is looked for.
-const SMALL: u32 = 300;
+const SMALL: u32 = MIN_OWN_COVER_PX;
 
 /// What a cover has that ends the search for a larger one.
 const LARGE: u32 = 500;
@@ -22,10 +22,14 @@ fn is_narrower((width, height): Size, hundredths: u64) -> bool {
     u64::from(shorter) * 100 < u64::from(longer) * hundredths
 }
 
-/// Whether a picture of this size may show without anybody picking it. An unfolded
-/// sleeve and the card of a cassette may not. The front of a digipak may, at 0.84 to 0.89.
-pub(super) fn may_show(role: ArtworkRole, size: Option<Size>) -> bool {
-    role != ArtworkRole::Cover || !size.is_some_and(|size| is_narrower(size, 72))
+/// Whether a picture of this size may show without anybody picking it, for a subject that
+/// has this of its own. The cover of an album may not where it is far from square, as an
+/// unfolded sleeve and the card of a cassette are, or where it is as small as the album's
+/// own. The front of a digipak may, at 0.84 to 0.89.
+pub fn may_show(role: ArtworkRole, size: Option<Size>, own: OwnArt) -> bool {
+    let is_misshapen = size.is_some_and(|size| is_narrower(size, 72));
+    let is_as_small = own == OwnArt::Small && OwnArt::of_cover(size) == OwnArt::Small;
+    role != ArtworkRole::Cover || !(is_misshapen || is_as_small)
 }
 
 /// A picture that may show, once it is stored.
@@ -58,6 +62,7 @@ impl Found {
 /// A search, as far as it is.
 pub(super) struct Search<F> {
     role: ArtworkRole,
+    own: OwnArt,
     only_stored: bool,
     takes: F,
     /// The picture that ended it.
@@ -70,9 +75,10 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
     /// One that asks `takes` at each step that would tell more whether to end with it. That
     /// is given when the source said that it has nothing, if it did. The search goes on
     /// without the step otherwise.
-    pub(super) fn new(role: ArtworkRole, only_stored: bool, takes: F) -> Self {
+    pub(super) fn new((role, own): (ArtworkRole, OwnArt), only_stored: bool, takes: F) -> Self {
         Self {
             role,
+            own,
             only_stored,
             takes,
             found: None,
@@ -87,7 +93,9 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
 
     /// The picture to show, once all keys are gone through.
     pub(super) fn end(mut self) -> Result<Option<At>, NextStep> {
-        let Some(Found { at, is }) = self.found.or(self.fallback) else {
+        // The album's own stays rather than give way to one that is as small.
+        let is_better = |of: &Found| self.own != OwnArt::Small || of.side() >= SMALL;
+        let Some(Found { at, is }) = self.found.or(self.fallback.filter(is_better)) else {
             return Ok(None);
         };
         match is.picture {
@@ -122,7 +130,8 @@ impl<F: FnMut(Option<i64>) -> bool> Search<F> {
             }
             Picture::Dropped => return Ok(None),
         }
-        Ok(may_show(self.role, is.size).then_some(Found { at, is }))
+        // Whether the album's own gives way to it is said at the end.
+        Ok(may_show(self.role, is.size, OwnArt::None).then_some(Found { at, is }))
     }
 
     /// Goes through what the source has by one key.

@@ -198,7 +198,12 @@
 # becomes of it with that, and the size that an offer keeps in the catalogue (149), the
 # keys that a suggestion has in the engine (11), and the setting, what was tried of each
 # picture and what shows meanwhile in the server (46).
-max_shipped_loc = 252693
+# Looking for a better cover where the files have only a small one adds 183: the SQL for what
+# a release shows, once for every crate that reads it (41), what is wanted, and a listener's
+# choice to keep the small one, in the catalogue (96), which own cover is small and gives way
+# to what in the domain (25), and what those take in the engine (4), the server (4), the
+# history (7), playback (5) and the desktop's chooser (1).
+max_shipped_loc = 252876
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -315,7 +320,9 @@ shipped = true
 # Reading covers again once others were downloaded adds 69.
 # Choosing a cover, undoing the choice and crediting its source add 1,064.
 # Artist headers, picture credits and choices add 250.
-max_loc = 61805
+# The chooser goes by the decision that is in force, and marks the files' own cover by
+# whether that shows, which adds 1.
+max_loc = 61806
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -355,7 +362,8 @@ shipped = true
 # the albums without a cover first 5. Comparing what shows by its picture takes 3.
 # Trying each picture of a key by itself, having a cover show while a larger one is waited
 # for, hiding one that may not show, and the setting for suggested matches add 46.
-max_loc = 48903
+# Looking past a small cover of the files, and choosing to keep it, add 4.
+max_loc = 48907
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -439,7 +447,8 @@ shipped = true
 # A policy for each kind of picture, and the larger of two first, add 90.
 # Which roles are a company's, who may have a portrait, and their policy add 89.
 # The search for a cover that is neither small nor far from square adds 131.
-max_loc = 14188
+# Which cover of the files is small, and that it gives way to no other small one, add 25.
+max_loc = 14213
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -465,7 +474,9 @@ shipped = true
 # rechecking earlier picture metadata add 280 lines.
 # Covers by suggested matches, which follow each decision in its transaction and the
 # setting at start, and the size that an offer keeps, add 149.
-max_loc = 19488
+# Wanting a cover where the files have only a small one, choosing to keep that, and having
+# no small or misshapen one show in its place, add 96.
+max_loc = 19584
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -479,7 +490,8 @@ shipped = true
 # What an artist is asked about by, and the stored form of their links, add 125.
 # Who a credit is, and the portraits that fit on the page, add 76.
 # The keys that a suggested match has, and the size of each offer for the policy, add 11.
-max_loc = 12922
+# The tile of a small cover of the files adds 4.
+max_loc = 12926
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -487,7 +499,8 @@ shipped = true
 # The contract-20 History reads and the search index.
 # Showing downloaded covers in seven reads adds 23.
 # Downloaded portraits, and an artist who is to have none, add 10.
-max_loc = 31462
+# Seven reads that take the shared SQL for a shown cover add 7.
+max_loc = 31469
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
@@ -580,7 +593,8 @@ max_loc = 446
 baseline_loc = 0
 shipped = true
 # Set to the count, 4 fewer now that one place reads the playing song again.
-max_loc = 11242
+# Set to the count: three reads that take the shared SQL for a shown cover add 5.
+max_loc = 11247
 
 [crates."crates/ritornel-playback-alloc-test"]
 baseline_loc = 0
@@ -616,7 +630,8 @@ baseline_loc = 0
 shipped = true
 # Set to the count: the replica's covers and the word for their change add 8.
 # The hook at the end of a catalog projection adds 25.
-max_loc = 7277
+# The SQL for which cover a release shows, for every crate that reads one, adds 41.
+max_loc = 7318
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0

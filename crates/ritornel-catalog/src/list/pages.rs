@@ -6,10 +6,12 @@ use ritornel_contract::{
     AlbumPage, AlbumRef, AlbumVersion, ArtistPage, ArtworkSource, CoverSource, Id,
 };
 use ritornel_domain::artwork::ArtworkRole;
+use ritornel_store::fetched_cover_first;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{discography, for_each_in, rows};
 use crate::Error;
+use crate::artwork_store::OWN;
 
 fn revisions(connection: &Connection) -> Result<(u64, u64), Error> {
     ritornel_store::list_catalog_revisions(connection)
@@ -174,18 +176,20 @@ pub(crate) fn tracks_of(
     Ok(tracks)
 }
 
-/// Where the cover of the release of this row comes from, when it is not of its
-/// own files.
+/// Where the cover of the release of this row comes from, when one that was downloaded
+/// shows and not that of its own files.
 fn cover_source(connection: &Connection, release: i64) -> Result<Option<CoverSource>, Error> {
     let source = connection
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT ad.source, ad.edition_unsure, ad.credit_line, ad.credit_url
              FROM artwork_display ad JOIN release r ON r.id = ad.entity_id
              WHERE ad.subject_kind = 'album_cover' AND ad.entity_id = ?1
-               AND ad.image_id IS NOT NULL
-               AND (ad.override_own = 1 OR r.display_image_id IS NULL)",
-        )?
-        .query_row([release], |row| {
+               AND ad.image_id IS NOT NULL AND ad.source <> ?2
+               AND (r.display_image_id IS NULL OR ",
+            fetched_cover_first!("r", "ad"),
+            ")"
+        ))?
+        .query_row((release, OWN), |row| {
             Ok(CoverSource {
                 source: row.get("source")?,
                 edition_unsure: row.get("edition_unsure")?,

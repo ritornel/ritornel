@@ -39,6 +39,11 @@ pub(super) fn tile(id: &str, name: &str) -> ArtworkTile {
     }
 }
 
+/// The choice that is in force where one is.
+fn decision() -> Option<ritornel_contract::DecisionId> {
+    Some(Id::from_bytes([7; 16]).into())
+}
+
 pub(super) fn offers(seen: &str, names: &[&str]) -> ArtworkOffers {
     ArtworkOffers {
         target: ArtworkTarget::AlbumCover {
@@ -422,6 +427,7 @@ fn lookup_refresh_pick_and_both_undo_paths(cx: &mut TestAppContext) {
 fn overflowing_grid_keeps_the_actions_and_heading_in_place(cx: &mut TestAppContext) {
     let mut found = offers("six", &["a", "b", "c", "d", "e", "f"]);
     found.in_force = ArtworkInForce::Picked;
+    found.decision_id = decision();
     for t in &mut found.tiles {
         t.image_id = Some(Id::from_bytes([3; 16]).into());
         t.is_automatic = t.tile_id == "a";
@@ -468,6 +474,7 @@ fn overflowing_grid_keeps_the_actions_and_heading_in_place(cx: &mut TestAppConte
 fn files_and_footer_restore_automatic_with_undo(cx: &mut TestAppContext) {
     let mut found = offers("manual", &["own"]);
     found.in_force = ArtworkInForce::None;
+    found.decision_id = decision();
     for t in &mut found.tiles {
         t.kind = ArtworkTileKind::Own;
         t.sources.clear();
@@ -513,6 +520,123 @@ fn files_and_footer_restore_automatic_with_undo(cx: &mut TestAppContext) {
         assert_eq!(params.get("choice"), Some(&json!({"type":"automatic"})));
     }
     assert!(calls.of("artwork.look").is_empty());
+}
+
+/// A small cover of the files gives way to one that was found, until it is picked.
+#[gpui::test]
+fn small_cover_of_the_files_is_picked_and_undone(cx: &mut TestAppContext) {
+    let mut found = offers("small", &["own", "iTunes"]);
+    for tile in &mut found.tiles {
+        tile.image_id = Some(Id::from_bytes([4; 16]).into());
+        tile.is_automatic = tile.tile_id == "iTunes";
+        if tile.tile_id == "own" {
+            tile.kind = ArtworkTileKind::Own;
+            tile.sources.clear();
+        }
+    }
+    let mut kept = found.clone();
+    kept.seen = "kept".into();
+    kept.in_force = ArtworkInForce::Own;
+    kept.decision_id = decision();
+    for tile in &mut kept.tiles {
+        tile.is_chosen = tile.tile_id == "own";
+    }
+    let chosen = ritornel_contract::ArtworkChosen {
+        receipt: receipt(),
+        decision_id: Id::from_bytes([9; 16]).into(),
+    };
+    let (net, calls) = gated_hub(
+        vec![
+            reply("artwork.offers", json!(found)),
+            reply("artwork.choose", json!(chosen)),
+            reply("artwork.offers", json!(kept)),
+            reply("artwork.choose", json!(chosen)),
+        ],
+        Some(descriptor()),
+    );
+    let (art, _, notices, cx) = host(net, cx);
+    for (seen, action, says) in [
+        ("small", "picture-own", "Cover changed"),
+        ("kept", "Use automatic cover", "Automatic cover restored"),
+    ] {
+        menu(&art, "Choose Cover", cx);
+        ready(&art, seen, cx);
+        click(action, cx);
+        until(cx, says, |cx| {
+            notices.read_with(cx, |n, _| n.shown().is_some_and(|n| n.text == says))
+        });
+    }
+    let calls = Asked(calls);
+    let choices = calls.of("artwork.choose");
+    let choices: Vec<_> = choices.iter().map(|of| of.get("choice").cloned()).collect();
+    let own = json!({"type": "tile", "tileId": "own"});
+    assert_eq!(choices, [Some(own), Some(json!({"type": "automatic"}))]);
+}
+
+/// The offers of an album whose files have a cover, and nobody else.
+fn own_alone(seen: &str, is_small: bool) -> ArtworkOffers {
+    let mut found = offers(seen, &["own"]);
+    found.in_force = ArtworkInForce::Own;
+    for tile in &mut found.tiles {
+        tile.kind = ArtworkTileKind::Own;
+        tile.sources.clear();
+        tile.is_automatic = !is_small;
+    }
+    found
+}
+
+/// Nothing better was found yet, and nothing is to take its place.
+#[gpui::test]
+fn small_cover_of_the_files_is_picked_where_it_is_alone(cx: &mut TestAppContext) {
+    let alone = own_alone("alone", true);
+    let mut removed = own_alone("removed", true);
+    removed.in_force = ArtworkInForce::None;
+    removed.decision_id = decision();
+    let chosen = ritornel_contract::ArtworkChosen {
+        receipt: receipt(),
+        decision_id: Id::from_bytes([9; 16]).into(),
+    };
+    let (net, calls) = gated_hub(
+        vec![
+            reply("artwork.offers", json!(alone)),
+            reply("artwork.choose", json!(chosen)),
+            reply("artwork.offers", json!(removed)),
+            reply("artwork.choose", json!(chosen)),
+        ],
+        Some(descriptor()),
+    );
+    let calls = Asked(calls);
+    let (art, _, _, cx) = host(net, cx);
+    for (count, seen) in [(1, "alone"), (2, "removed")] {
+        menu(&art, "Choose Cover", cx);
+        ready(&art, seen, cx);
+        click("picture-own", cx);
+        until(cx, "picked", |_| calls.of("artwork.choose").len() == count);
+        until(cx, "closed", |cx| {
+            art.read_with(cx, |a, _| a.chooser().is_none())
+        });
+    }
+    for params in calls.of("artwork.choose") {
+        let own = json!({"type": "tile", "tileId": "own"});
+        assert_eq!(params.get("choice"), Some(&own));
+    }
+}
+
+#[gpui::test]
+fn large_cover_of_the_files_is_no_choice(cx: &mut TestAppContext) {
+    let found = own_alone("large", false);
+    let (net, calls) = gated_hub(
+        vec![reply("artwork.offers", json!(found))],
+        Some(descriptor()),
+    );
+    let (art, _, _, cx) = host(net, cx);
+    menu(&art, "Choose Cover", cx);
+    ready(&art, "large", cx);
+    click("picture-own", cx);
+    until(cx, "closed", |cx| {
+        art.read_with(cx, |a, _| a.chooser().is_none())
+    });
+    assert!(Asked(calls).of("artwork.choose").is_empty());
 }
 
 fn transition(link: &Entity<Link>, event: LinkEvent, cx: &mut TestAppContext) {
@@ -791,6 +915,7 @@ fn artist_choices(name: &str, target: ArtworkTarget, cx: &mut TestAppContext) {
     }
     let mut removed = found.clone();
     removed.in_force = ArtworkInForce::None;
+    removed.decision_id = decision();
     removed.seen = "removed".into();
     let (net, calls) = gated_hub(
         vec![

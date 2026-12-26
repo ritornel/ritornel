@@ -180,6 +180,9 @@ enum Cover {
     /// One that the listener picked before it was downloaded, and that turned out to be
     /// the picture in its folder.
     PickedFromFolder,
+    /// The small one in its folder, as the listener chose it over the one that was
+    /// downloaded.
+    OwnFromFolder,
     /// The automatic one, beside a portrait of the artist that was downloaded, a header
     /// that the listener picked, and the portraits of two people that an album credits.
     WithArtist,
@@ -231,9 +234,19 @@ fn cover(data_dir: &Path, cover: Cover) {
         let stored = covers.store_fetched_picture(&library, &server, &state, of.clone(), picture);
         assert!(stored.unwrap().is_some());
     };
-    let pick = |of: ArtworkOf, picture: Option<&FetchedPicture>| {
+    let choose = |of: ArtworkOf, choice: NewChoice| {
         let subject = of.target().unwrap().into();
         let seen = library.artwork_choices(subject).unwrap().unwrap().seen;
+        let request = WriteRequest {
+            method: "test.pick",
+            command: None,
+            client: None,
+        };
+        let chosen =
+            library.choose_artwork(request, (of, seen), choice, None, |_, _| String::new());
+        chosen.unwrap();
+    };
+    let pick = |of: ArtworkOf, picture: Option<&FetchedPicture>| {
         let picked = PickedPicture {
             source: "invented".to_owned(),
             asset: "front".to_owned(),
@@ -246,16 +259,14 @@ fn cover(data_dir: &Path, cover: Cover) {
             found_by: None,
             edition_unsure: true,
         };
-        let request = WriteRequest {
-            method: "test.pick",
-            command: None,
-            client: None,
-        };
-        let (seen, choice) = ((of, seen), NewChoice::Picture(picked));
-        let chosen = library.choose_artwork(request, seen, choice, None, |_, _| String::new());
-        chosen.unwrap();
+        choose(of, NewChoice::Picture(picked));
     };
-    let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
+    let large = image::DynamicImage::new_rgb8(500, 500);
+    let picture = if cover == Cover::OwnFromFolder {
+        FetchedPicture::cut_out(PICTURE, &large, (500, 500), "front").unwrap()
+    } else {
+        FetchedPicture::decode(PICTURE.to_vec()).unwrap()
+    };
     let by_match = cover == Cover::Suggested;
     let front = offered(
         release,
@@ -275,6 +286,9 @@ fn cover(data_dir: &Path, cover: Cover) {
     }
     if cover == Cover::Picked {
         pick(release, Some(&picture));
+    }
+    if cover == Cover::OwnFromFolder {
+        choose(release, NewChoice::Own);
     }
     if cover == Cover::WithArtist {
         let artists = library.list_artists(&ListParams::default()).unwrap();
@@ -463,6 +477,12 @@ async fn restored_pick_shows_from_a_file() {
     restore_matches(Cover::PickedFromFolder).await;
 }
 
+/// Its row is as it was, as no picture of the cache is in it.
+#[tokio::test]
+async fn restored_choice_of_the_files_own_cover_shows() {
+    restore_matches(Cover::OwnFromFolder).await;
+}
+
 #[tokio::test]
 async fn restored_hub_with_pictures_of_an_artist_matches() {
     restore_matches(Cover::WithArtist).await;
@@ -485,7 +505,7 @@ async fn restore_matches(shows: Cover) {
         // Long enough for a play to count and be sent.
         tone::write_aiff(&folder.join("01.aiff"), "Paper Kites", "1", 440.0, 40);
         tone::write_aiff(&folder.join("02.aiff"), "River Stones", "2", 660.0, 40);
-        let is_in_folder = shows == Cover::PickedFromFolder;
+        let is_in_folder = matches!(shows, Cover::PickedFromFolder | Cover::OwnFromFolder);
         if is_in_folder {
             std::fs::write(folder.join("cover.png"), PICTURE).unwrap();
         }
@@ -716,8 +736,10 @@ async fn restore_matches(shows: Cover) {
         ]);
         expected.extend((picks > 0).then_some(("library.artwork_lookup", picks)));
         if is_in_folder {
-            expected
-                .retain(|table, _| !["library.artwork_display", "library.image"].contains(table));
+            expected.remove("library.artwork_display");
+        }
+        if shows == Cover::PickedFromFolder {
+            expected.remove("library.image");
         }
         let observed: BTreeMap<_, _> = report
             .allowed()

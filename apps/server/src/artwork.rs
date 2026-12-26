@@ -1,7 +1,7 @@
-//! Finds a cover for each album that has no art of its own, and a portrait and a
-//! header for each artist, in the background, and has them show. Somebody that an album
-//! credits has a portrait looked for once its credits are read. See "How pictures are
-//! fetched" in docs/internals/artwork.md.
+//! Finds a cover for each album that has no art of its own or only a small cover, and a
+//! portrait and a header for each artist, in the background, and has them show. Somebody
+//! that an album credits has a portrait looked for once its credits are read. See "How
+//! pictures are fetched" in docs/internals/artwork.md.
 //!
 //! One task does it all, beside those that identify albums and fetch credits. It
 //! has no job: what is left to do is worked out from the library each time, each
@@ -394,9 +394,11 @@ impl Wanted {
     }
 
     /// Whether the picture that shows may, by itself. An album may have one from before
-    /// that was asked of covers.
+    /// that was asked of covers, or from before it had a small one of its own.
     fn shows_what_may(&self, shown: &ShownPicture, policy: &ArtworkPolicy) -> bool {
-        self.offers_of(shown).any(|of| policy.may_show(of.size))
+        let own = self.record.of.own_art;
+        self.offers_of(shown)
+            .any(|of| policy.may_show(of.size, own))
     }
 
     /// Whether the source of a key is asked again for what is stored of it, as it would
@@ -478,7 +480,8 @@ impl Wanted {
         let sources = services.sources_for(self.of().role()).iter();
         let sources = sources.filter(|of| opens.contains_key(of.description().key));
         let sources: Vec<_> = sources.cloned().collect();
-        let (input, policy) = (self.input(), services.policies.of(self.of().role()));
+        let (input, own) = (self.input(), self.record.of.own_art);
+        let policy = services.policies.of(self.of().role());
         let mut keys = artwork_keys(&*input, policy, &sources);
         // The pictures of a linked release are others than they were.
         let is_changed = |key: &&ArtworkKey| {
@@ -535,9 +538,9 @@ impl Wanted {
         // What is here already shows meanwhile where nothing does, and sends nobody anything.
         let meanwhile = || {
             let is_open = shown.is_none() || unfit.is_some();
-            show(policy.automatic(&asked).filter(|_| is_open))
+            show(policy.automatic(&asked, own).filter(|_| is_open))
         };
-        let (key, step) = match policy.next_step(&asked, now_ms) {
+        let (key, step) = match policy.next_step(&asked, own, now_ms) {
             NextStep::Ask(at) => match keys.get(at) {
                 Some(key) => (key, Step::Ask(key.clone())),
                 None => return Next::Nothing(None),

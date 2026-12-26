@@ -12,8 +12,10 @@ open_enum! {
     /// The set is open: a client shows a word a newer server adds as it came.
     pub enum ArtworkInForce {
         /// The art that its files have, or the artist's portrait in a picture folder.
+        /// `decisionId` is there where the listener said so of a small cover.
         Own = "own",
-        /// The first that was found, if any was, as there is none of its own.
+        /// The first that was found, if any was, as there is none of its own, or only a
+        /// small cover.
         Automatic = "automatic",
         /// The one that the listener picked. It shows none while `pickState` is
         /// there.
@@ -108,7 +110,8 @@ pub struct ArtworkTile {
     pub height: Option<u32>,
     /// Whether it was found by a release that is all cassettes.
     pub cassette_only: bool,
-    /// Whether it is what shows without a choice.
+    /// Whether it is what shows without a choice. A small cover of the files never is, though
+    /// it shows until a better one is found: picking it is a choice.
     pub is_automatic: bool,
     /// Whether the listener picked it.
     pub is_chosen: bool,
@@ -271,7 +274,8 @@ pub struct ArtworkLookResult {
     deny_unknown_fields
 )]
 pub enum ArtworkChoice {
-    /// The picture of a tile. Its own is what shows without a choice.
+    /// The picture of a tile. Its own is what shows without a choice, unless it is a small
+    /// cover that gives way to one that was found.
     Tile {
         /// Its `tileId`.
         tile_id: String,

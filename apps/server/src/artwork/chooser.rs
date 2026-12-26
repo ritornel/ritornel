@@ -62,7 +62,7 @@ pub(crate) fn chooser(
             Some(MissingPick {
                 of: choices.record.of.of,
                 decision: chosen.id,
-                picked: chosen.picked.clone()?,
+                picked: chosen.picked()?.clone(),
             })
         });
     Ok(Some(Chooser {

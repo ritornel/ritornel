@@ -77,7 +77,7 @@ use ritornel_contract::{
 };
 use ritornel_domain::history::{PlayDisposition, WhenFilter, classify_play};
 use ritornel_domain::normalize::{album_key, artist_key, artist_spelling, title_key};
-use ritornel_store::{HistoryInputs, HistorySnapshotToken};
+use ritornel_store::{HistoryInputs, HistorySnapshotToken, fetched_cover_first, shown_cover};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::answer::shorten;
@@ -1481,9 +1481,9 @@ pub(crate) const ALBUM_PAGE_ART_AND_ARTIST: &str = concat!(
     "  ORDER BY acn.position LIMIT 1) ",
     "LEFT JOIN artwork_display ad ",
     "  ON ad.subject_kind = 'album_cover' AND ad.entity_id = shown.id ",
-    "LEFT JOIN image img ON img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id ",
-    "  ELSE coalesce(shown.display_image_id, ad.image_id) END ",
-    "WHERE rg.id IN (SELECT value FROM json_each(?1))"
+    "LEFT JOIN image img ON img.id = ",
+    shown_cover!("shown", "ad"),
+    " WHERE rg.id IN (SELECT value FROM json_each(?1))"
 );
 
 /// Keyed lookup of bound `heard_album` rows for a batch of canonical library
@@ -1573,10 +1573,11 @@ pub(crate) const RECORDING_FALLBACK_ALBUM_BY_ID: &str = concat!(
     "  ON ad.subject_kind = 'album_cover' AND ad.entity_id = shown.id ",
     "LEFT JOIN artwork_display rad ",
     "  ON rad.subject_kind = 'album_cover' AND rad.entity_id = r.id ",
-    "LEFT JOIN image img ON img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id ",
-    "  ELSE coalesce(shown.display_image_id, ",
-    "    CASE WHEN rad.override_own = 1 THEN rad.image_id ELSE r.display_image_id END, ",
-    "    ad.image_id, rad.image_id) END ",
+    "LEFT JOIN image img ON img.id = CASE WHEN ",
+    fetched_cover_first!("shown", "ad"),
+    " THEN ad.image_id ELSE coalesce(shown.display_image_id, CASE WHEN ",
+    fetched_cover_first!("r", "rad"),
+    " THEN rad.image_id ELSE r.display_image_id END, ad.image_id, rad.image_id) END ",
     "WHERE t.recording_id = ?1"
 );
 
@@ -1907,27 +1908,31 @@ pub(crate) const ARTIST_PORTRAITS_BY_IDS: &str = "SELECT a.id AS aid, \
 
 /// Batched fallback cover lookup for library `artist.id`s without a portrait,
 /// matching `artists.list` (earliest listed own record with a cover).
-pub(crate) const ARTIST_FALLBACK_COVERS_BY_IDS: &str = "SELECT s.artist_id AS aid, \
+pub(crate) const ARTIST_FALLBACK_COVERS_BY_IDS: &str = concat!(
+    "SELECT s.artist_id AS aid, \
     r.id AS rid, r.sort_year AS sort_year, r.plain_title AS title_key, \
     p.public_uuid AS img_uuid, p.dominant_color AS color \
     FROM artist_tile_shelf s \
     JOIN release r ON r.tile_key = s.tile_key AND likely(r.listed = 1) \
     LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id \
-    JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id \
-      ELSE coalesce(r.display_image_id, ad.image_id) END \
-    WHERE s.artist_id IN (SELECT value FROM json_each(?1)) AND s.shelf < 1000";
+    JOIN image p ON p.id = ",
+    shown_cover!("r", "ad"),
+    " WHERE s.artist_id IN (SELECT value FROM json_each(?1)) AND s.shelf < 1000"
+);
 
 /// Batched fallback cover lookup for bound recordings whose played albums had
 /// no cover, picking the earliest listed release holding each recording.
-pub(crate) const RECORDING_FALLBACK_COVERS_BY_IDS: &str = "SELECT t.recording_id AS rid, \
+pub(crate) const RECORDING_FALLBACK_COVERS_BY_IDS: &str = concat!(
+    "SELECT t.recording_id AS rid, \
     r.sort_year AS sort_year, r.id AS rel_id, \
     p.public_uuid AS img_uuid, p.dominant_color AS color \
     FROM track t \
     JOIN release r ON r.id = t.release_id AND likely(r.listed = 1) \
     LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id \
-    JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id \
-      ELSE coalesce(r.display_image_id, ad.image_id) END \
-    WHERE t.recording_id IN (SELECT value FROM json_each(?1))";
+    JOIN image p ON p.id = ",
+    shown_cover!("r", "ad"),
+    " WHERE t.recording_id IN (SELECT value FROM json_each(?1))"
+);
 
 /// Decodes the stored `image.dominant_color` packed integer (`(hue << 8) | sat`)
 /// without decoding any image bytes.
@@ -4634,7 +4639,8 @@ fn resolve_heard_albums_inner(
     }
     if !groups.is_empty() {
         let sql = if with_art {
-            "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title,
+            concat!(
+                "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title,
                     credit.display_text AS credit_text,
                     first.public_uuid AS first_uuid, first.display_name AS first_artist,
                     img.public_uuid AS img_uuid, img.dominant_color AS img_color
@@ -4651,9 +4657,10 @@ fn resolve_heard_albums_inner(
                ORDER BY acn.position LIMIT 1)
              LEFT JOIN artwork_display ad
                ON ad.subject_kind = 'album_cover' AND ad.entity_id = shown.id
-             LEFT JOIN image img ON img.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-               ELSE coalesce(shown.display_image_id, ad.image_id) END
-             WHERE rg.id IN (SELECT value FROM json_each(?1))"
+             LEFT JOIN image img ON img.id = ",
+                shown_cover!("shown", "ad"),
+                " WHERE rg.id IN (SELECT value FROM json_each(?1))"
+            )
         } else {
             "SELECT rg.id AS gid, rg.public_uuid AS guuid, shown.display_title AS title,
                     credit.display_text AS credit_text,

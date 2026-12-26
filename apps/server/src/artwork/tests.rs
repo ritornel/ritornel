@@ -30,6 +30,7 @@ mod changes;
 mod choices;
 mod looks;
 mod shapes;
+mod small_own;
 mod status;
 mod suggestions;
 

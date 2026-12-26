@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 pub use ritornel_catalog::artwork_decisions::{
-    ArtworkChoices, ChosenPicture, MissingPick, NewChoice, PickedPicture, StoredPicture,
+    ArtworkChoices, ChosenPicture, MissingPick, NewChoice, PickedPicture, Shows, StoredPicture,
 };
 pub use ritornel_catalog::artwork_store::{
     ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, CoverMatch,
@@ -13,7 +13,8 @@ pub use ritornel_catalog::artwork_store::{
     StoredOffer, SubjectState,
 };
 pub use ritornel_domain::artwork::{
-    Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Offered, Picture, Rule,
+    Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Offered, OwnArt,
+    Picture, Rule,
 };
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{
@@ -845,7 +846,7 @@ mod tests {
                 answer: key.first_answer(NOW),
                 key: key.key,
             };
-            assert_eq!(policy.next_step(&[asked], NOW), step);
+            assert_eq!(policy.next_step(&[asked], OwnArt::None, NOW), step);
         }
     }
 

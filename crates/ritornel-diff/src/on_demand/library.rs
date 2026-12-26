@@ -72,7 +72,8 @@ fn expect_write(
 /// No backup has the pictures that were downloaded, so the first start names none
 /// of them any more, in one write before it serves anything. A cover that a listener
 /// picked keeps its row, without a picture, unless a file that is there or an artist's
-/// portrait is the same one. What says which picture that is goes with the picture.
+/// portrait is the same one. What says which picture that is goes with the picture. A row
+/// that says that the files' own cover shows (`own`) was never of a downloaded one.
 fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usize>) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE in_a_file AS
@@ -82,7 +83,7 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
          WHERE si.retired_at_ms IS NULL AND si.missing_since_ms IS NULL;
          CREATE TEMP TABLE downloaded AS
          SELECT image_id FROM artwork_display
-         WHERE image_id IS NOT NULL
+         WHERE source<>'own'
            AND (override_own=0 OR image_id NOT IN (SELECT image_id FROM in_a_file))
          UNION SELECT image_id FROM artwork_offer
          WHERE image_id IS NOT NULL
@@ -99,7 +100,7 @@ fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usiz
             "UPDATE artwork_display
              SET image_id=NULL,source=NULL,reference=NULL,edition_unsure=0,credit_line=NULL,
                  credit_url=NULL,shown_at_ms=?1,rev=?2
-             WHERE image_id IS NOT NULL AND image_id NOT IN (SELECT image_id FROM in_a_file)",
+             WHERE source<>'own' AND image_id NOT IN (SELECT image_id FROM in_a_file)",
             (stamp, rev),
         )?;
         counts.insert("artwork_display", gone + missing);

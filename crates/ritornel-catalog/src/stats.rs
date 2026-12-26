@@ -7,6 +7,7 @@
 //! and is not counted.
 
 use ritornel_contract::{Count, LibraryStats};
+use ritornel_store::shown_cover;
 use rusqlite::Connection;
 
 use crate::{Catalog, Error};
@@ -150,13 +151,14 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
              WHERE f.has_original_date_year = 1 AND g.display_first_year IS NOT NULL",
         )?,
         images: one("SELECT count(*) FROM image")?,
-        releases_with_cover: live(
+        releases_with_cover: live(concat!(
             "SELECT count(*) FROM rels JOIN release rel ON rel.id = rels.id
              LEFT JOIN artwork_display ad
                ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
-              WHERE CASE WHEN ad.override_own = 1 THEN ad.image_id
-                         ELSE coalesce(rel.display_image_id, ad.image_id) END IS NOT NULL",
-        )?,
+             WHERE ",
+            shown_cover!("rel", "ad"),
+            " IS NOT NULL"
+        ))?,
     })
 }
 

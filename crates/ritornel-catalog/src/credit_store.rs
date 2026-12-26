@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ritornel_contract::{AlbumRef, Identification, IdentificationOutcome};
 use ritornel_domain::identify::{Identifier, Summary};
-use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions};
+use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
@@ -157,8 +157,8 @@ pub struct Credited {
     /// The albums, the most played first, and of those played alike the one that
     /// came into the library last.
     pub albums: Vec<Matched>,
-    /// What those are matched to that are on the wall without a cover, where no
-    /// listener wants it so.
+    /// What those are matched to that are on the wall without a cover, or with only a small
+    /// one of their own, where no listener wants it so.
     pub artless: BTreeSet<Identifier>,
     /// The library revision and the catalog revision that this was read at.
     pub revisions: (u64, u64),
@@ -406,13 +406,17 @@ impl Catalog {
             let sources: BTreeSet<&str> = documents.keys().map(|of| &*of.source).collect();
             let by_plays = rows(
                 connection,
-                "SELECT id, public_uuid, display_title,
-                        tile_key IS NOT NULL AND display_image_id IS NULL AND NOT EXISTS (
+                concat!(
+                    "SELECT id, public_uuid, display_title,
+                        tile_key IS NOT NULL AND (display_image_id IS NULL OR ",
+                    small_own_cover!("r"),
+                    ") AND NOT EXISTS (
                           SELECT 1 FROM artwork_display d
                           WHERE d.subject_kind = 'album_cover' AND d.entity_id = r.id)
                           AS is_artless
                  FROM release r
-                 ORDER BY plays DESC, added_at_ms DESC, id DESC",
+                 ORDER BY plays DESC, added_at_ms DESC, id DESC"
+                ),
                 |row| {
                     let of = (Id::from_bytes(row.get(1)?), row.get(2)?);
                     Ok((row.get(0)?, of, row.get("is_artless")?))

@@ -47,7 +47,7 @@ impl Rig {
     }
 
     /// The same as the covers of the album number 1 are now.
-    fn chooses(&self, choice: Value) -> Value {
+    pub(super) fn chooses(&self, choice: Value) -> Value {
         self.choose_artwork(&self.chooser(1), choice).unwrap()
     }
 
@@ -60,32 +60,32 @@ impl Rig {
         self.chooses(json!({"type": "tile", "tileId": tile["tileId"]}))
     }
 
-    fn undoes(&self, decision: &Value) -> Result<Value, RpcError> {
+    pub(super) fn undoes(&self, decision: &Value) -> Result<Value, RpcError> {
         let params = json!({"commandId": self.command(), "decisionId": decision});
         self.answer("artwork.undo", params)
     }
 
     /// What is in force, and which tiles are chosen.
-    fn in_force(&self) -> (String, Vec<bool>) {
+    pub(super) fn in_force(&self) -> (String, Vec<bool>) {
         let offers = self.chooser(1);
         let tiles = offers["tiles"].as_array().unwrap().iter();
         let chosen = tiles.map(|tile| tile["isChosen"] == true).collect();
         (offers["inForce"].as_str().unwrap().to_owned(), chosen)
     }
 
-    fn own_art(&self) -> Vec<String> {
+    pub(super) fn own_art(&self) -> Vec<String> {
         self.rows(
             "SELECT coalesce(hex(p.content_hash), 'none') FROM release r
              LEFT JOIN image p ON p.id = r.display_image_id",
         )
     }
 
-    async fn scanned_until(&self, what: &str, is_so: impl Fn(&Self) -> bool) {
+    pub(super) async fn scanned_until(&self, what: &str, is_so: impl Fn(&Self) -> bool) {
         self.rescan();
         until(what, || !self.core.is_scanning() && is_so(self)).await;
     }
 
-    fn cover_file(&self) -> std::path::PathBuf {
+    pub(super) fn cover_file(&self) -> std::path::PathBuf {
         self.scratch.path().join("music/Album 1/cover.png")
     }
 }

@@ -232,9 +232,9 @@ pub struct ArtworkKindProgress {
     #[cfg_attr(test, ts(as = "crate::open::Open<ArtworkKind>"))]
     pub kind: ArtworkKind,
     /// What one is wanted for. For covers: the albums that have no art of their
-    /// own. For portraits: the artists with a MusicBrainz ID who have none in a
-    /// picture folder. For headers: all artists with such an ID. Those that a
-    /// listener has chosen for are never among them.
+    /// own, or only a small cover. For portraits: the artists with a MusicBrainz
+    /// ID who have none in a picture folder. For headers: all artists with such an
+    /// ID. Those that a listener has chosen for are never among them.
     pub subjects: u32,
     /// They by how far each is. The counts add up to `subjects`, and a state that
     /// none is in is left out.

@@ -1,5 +1,5 @@
 //! What a listener said about which picture an album or an artist shows: one of those
-//! that were found, or none. It is kept in the ledger, `curation_decision`. That about
+//! that were found, its own, or none. It is kept in the ledger, `curation_decision`. That about
 //! a cover goes by the files that it was said about as a
 //! [match](crate::match_decisions) does, and also by the art that they had of their
 //! own. That about an artist goes by their ID alone. See "The listener's choice" in
@@ -8,15 +8,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_contract::{ArtworkSubject, hex};
-use ritornel_domain::artwork::{ArtworkRole, KeyKind, Picture};
+use ritornel_domain::artwork::{ArtworkRole, KeyKind, OwnArt, Picture};
 use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{
-    ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OfferId, PICKED, StoredAnswer,
-    StoredOffer, SubjectRow, artist_mbid, offer_row, prune, record, show, state_now,
+    ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OWN, OfferId, PICKED, StoredAnswer,
+    StoredOffer, SubjectRow, artist_mbid, clear_unfit_over_own, offer_row, prune, record, show,
+    state_now,
 };
 use crate::covers::{FetchedPicture, HAS_A_FILE, NewImage, image_id, image_row};
 use crate::curation_store::{DecisionKind, files_of, insert_decision, withdraw};
@@ -63,8 +64,13 @@ pub struct PickedPicture {
 /// What shows by a choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "choice", rename_all = "camelCase")]
-enum Shows {
+pub enum Shows {
+    /// This picture, before its own.
     Picture(PickedPicture),
+    /// The small cover that the album's files have, before all that is found. Any other
+    /// picture of its own shows without a choice.
+    Own,
+    /// None, not even its own.
     None,
 }
 
@@ -373,9 +379,9 @@ fn picture_of(
     Ok(in_a_file)
 }
 
-/// Has a subject show what a choice says, before a picture of its own. A picked picture whose
-/// bytes are missing shows as none, and nothing takes its place. Says whether that
-/// changed anything.
+/// Has a subject show what a choice says, before a picture of its own. `image` is what that
+/// is. A picked picture whose bytes are missing shows as none, and nothing takes its place.
+/// Says whether that changed anything.
 fn show_choice(
     write: &Write<'_>,
     subject: SubjectRow,
@@ -385,8 +391,9 @@ fn show_choice(
     let connection = write.connection();
     let picked = match shows {
         Shows::Picture(picked) => image.map(|_| picked),
-        Shows::None => None,
+        Shows::Own | Shows::None => None,
     };
+    let own = (*shows == Shows::Own && image.is_some()).then_some(OWN);
     let changed = connection
         .prepare_cached(
             "INSERT INTO artwork_display
@@ -407,8 +414,8 @@ fn show_choice(
         .execute(named_params! {
             ":role": subject.role.name(), ":entity": subject.id,
             ":subject": public_id(connection, subject.id)?.to_string(),
-            ":image": picked.and(image), ":source": picked.map(|of| &of.source),
-            ":reference": picked.map(|of| &of.asset),
+            ":image": image, ":source": picked.map(|of| &*of.source).or(own),
+            ":reference": picked.map(|of| &*of.asset).or(own),
             ":unsure": picked.is_some_and(|of| of.edition_unsure),
             ":line": picked.and_then(|of| of.credit.as_ref()),
             ":url": picked.and_then(|of| of.credit.as_ref().and(of.link.as_ref())),
@@ -417,10 +424,20 @@ fn show_choice(
     Ok(changed > 0)
 }
 
+/// Brings what shows into line with the library as it is now: with the art that the files
+/// have, and with the choices in force. It runs in the transaction of each catalog
+/// projection, which may change the files of a release or their art, or which artist has an
+/// ID, and at start.
+pub(crate) fn project_shown(write: &Write<'_>) -> Result<(), Error> {
+    if clear_unfit_over_own(write.connection())? {
+        write.touch(InvalidationSet::ARTWORK);
+    }
+    project_choices(write)
+}
+
 /// Brings what shows into line with the choices in force. It runs in the transaction
-/// of each write that changes a choice, and of each catalog projection, which may
-/// change the files of a release or their art, or which artist has an ID. A picture
-/// that only a choice had which stands no longer goes from the library.
+/// of each write that changes a choice too. A picture that only a choice had which
+/// stands no longer goes from the library.
 pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
     let connection = write.connection();
     let mut shown = overridden(connection, false)?;
@@ -432,11 +449,15 @@ pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
                 Some(image) => Some(image),
                 None => picture_of(write, record.about.role(), (id, picked))?,
             },
-            Shows::None => None,
+            Shows::Own | Shows::None => None,
         };
         for subject in record.about.subjects(connection)? {
             let now = About::now(connection, subject)?;
             if record.about.is_met_by(connection, &now)? {
+                let image = match record.shows {
+                    Shows::Own => subject.own_image(connection)?,
+                    Shows::Picture(_) | Shows::None => image,
+                };
                 wanted.insert(subject, (record.shows.clone(), image));
             }
         }
@@ -540,10 +561,20 @@ impl StoredPicture {
 pub struct ChosenPicture {
     /// The ID of the decision.
     pub id: Id,
-    /// The picture that was picked, or none is to show.
-    pub picked: Option<PickedPicture>,
-    /// The picture, while the cache has it.
+    /// What it has show.
+    pub shows: Shows,
+    /// The picture, unless it is a picked one that the cache does not have.
     pub shown: Option<StoredPicture>,
+}
+
+impl ChosenPicture {
+    /// The picture that was picked, if one of those that were found was.
+    pub fn picked(&self) -> Option<&PickedPicture> {
+        match &self.shows {
+            Shows::Picture(picked) => Some(picked),
+            Shows::Own | Shows::None => None,
+        }
+    }
 }
 
 /// All that a listener's choice of a picture rests on, for one album or artist.
@@ -662,10 +693,7 @@ fn choices(
         own,
         chosen: chosen.map(|choice| ChosenPicture {
             id: choice.id,
-            picked: match choice.record.shows {
-                Shows::Picture(picked) => Some(picked),
-                Shows::None => None,
-            },
+            shows: choice.record.shows,
             shown,
         }),
         library_revision,
@@ -679,6 +707,9 @@ fn choices(
 pub enum NewChoice {
     /// This picture, before its own.
     Picture(PickedPicture),
+    /// Its own. That is a choice only where it is a small cover, which gives way to what is
+    /// found without one, and is the same as `Automatic` otherwise.
+    Own,
     /// None, not even its own.
     Nothing,
     /// Its own picture, or else what is found: what shows without a choice.
@@ -762,10 +793,12 @@ impl Catalog {
             let connection = write.connection();
             let subject = as_seen(connection, (of, &seen), by_suggestion)?;
             let chosen = in_force(connection, subject)?;
+            let is_small = subject.own_art(connection)? == OwnArt::Small;
             let shows = match choice {
                 NewChoice::Picture(picked) => Shows::Picture(picked),
+                NewChoice::Own if is_small => Shows::Own,
                 NewChoice::Nothing => Shows::None,
-                NewChoice::Automatic => {
+                NewChoice::Own | NewChoice::Automatic => {
                     let chosen = chosen.ok_or(Error::AlreadyChosen)?;
                     let id = withdraw(write, request, chosen.row)?;
                     project(write, automatic.as_slice())?;
@@ -893,7 +926,7 @@ impl Catalog {
                     hold(write, subject, (id, picked), image)?;
                 }
             }
-            project_choices(write)?;
+            project_shown(write)?;
             Ok((connection.total_changes() > before).then(String::new))
         });
         projected.map(drop)
@@ -956,10 +989,10 @@ impl Catalog {
     }
 }
 
-/// Whether two choices show the same: none, or a source's same picture.
+/// Whether two choices show the same: none, its own, or a source's same picture.
 fn is_same(a: &Shows, b: &Shows) -> bool {
     match (a, b) {
-        (Shows::None, Shows::None) => true,
+        (Shows::None, Shows::None) | (Shows::Own, Shows::Own) => true,
         (Shows::Picture(a), Shows::Picture(b)) => (&a.source, &a.asset) == (&b.source, &b.asset),
         _ => false,
     }
@@ -1071,9 +1104,11 @@ mod tests {
             "items": [4, 9], "releaseId": 7, "choice": "picture", "source": "tin", "asset": "7",
             "address": "https://tin.example/7", "editionUnsure": false,
         });
+        let own_json = json!({"items": [4, 9], "releaseId": 7, "over": over, "choice": "own"});
         let none_json = json!({"items": [4, 9], "releaseId": 7, "choice": "none"});
         for (shows, over, json) in [
-            (Shows::Picture(whole), over, whole_json),
+            (Shows::Picture(whole), over.clone(), whole_json),
+            (Shows::Own, over, own_json),
             (Shows::Picture(bare), None, bare_json),
             (Shows::None, None, none_json),
         ] {
