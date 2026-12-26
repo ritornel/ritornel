@@ -54,6 +54,7 @@ const HABITS: Habits = Habits {
     hosts: &["mzstatic.com"],
     busy_is_403: true,
     nothing_is_a_page: false,
+    json_as_javascript: true,
 };
 
 /// The most a reply may hold: that of 50 albums takes less than a tenth.

@@ -28,6 +28,7 @@ const HABITS: Habits = Habits {
     hosts: &["coverartarchive.org", "archive.org"],
     busy_is_403: false,
     nothing_is_a_page: true,
+    json_as_javascript: false,
 };
 
 /// The most a list of pictures may hold: that of a thousand takes less.

@@ -90,6 +90,16 @@ async fn unknown_release_or_master_is_nothing_there() {
 }
 
 #[tokio::test]
+async fn script_is_neither_a_release_nor_word_that_there_is_none() {
+    let fake = FakeDiscogs::start();
+    for status in [200, 404] {
+        fake.release_as(MOSS, status, "text/javascript", &release(MOSS));
+        let why = format!("Discogs's reply ({status}) was not JSON");
+        assert_eq!(ask(&discogs(&fake), MOSS).await, Err(Error::source(why)));
+    }
+}
+
+#[tokio::test]
 async fn editions_are_read_across_pages() {
     let fake = FakeDiscogs::start();
     fake.versions(ALBUM, 1, &page(1, 3, 203, 1000..1100));

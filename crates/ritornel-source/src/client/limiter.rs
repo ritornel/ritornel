@@ -519,6 +519,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reply_that_is_not_utf_8_leaves_the_refusals_in_a_row() {
+        let service = Service::start();
+        service.refuse(MOSS, 503, &[("Retry-After", "1")]);
+        service.fake.reply(path(MOSS, 1), 200, &JSON, [0xff]);
+        let garbled = service.ask(MOSS, Background);
+        service.sees(1, MOSS, 1).await;
+        service.starts(2, MOSS, 1, secs(1)).await;
+        let failed = ended(garbled).await.unwrap_err();
+        assert_eq!(
+            failed,
+            Error::unreadable("Tin Weather's reply was not UTF-8")
+        );
+        // The second refusal in a row, so four seconds and not two.
+        service.refuse(FERN, 503, &[]);
+        let refused = service.queue(FERN, Background).await;
+        service.starts(3, FERN, 1, secs(2)).await;
+        service.starts(4, FERN, 1, secs(6)).await;
+        assert_eq!(ended(refused).await, Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn listeners_request_is_sent_five_times() {
         let service = Service::start();
         let busy = [("Retry-After", "2")];

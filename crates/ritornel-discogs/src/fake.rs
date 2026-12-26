@@ -33,6 +33,14 @@ impl FakeDiscogs {
         self.0.reply(format!("releases/{id}"), 200, &JSON, body);
     }
 
+    /// Answers a request for a release with this status and a body called this
+    /// type from now on.
+    pub fn release_as(&self, id: u64, status: u16, media_type: &str, body: &str) {
+        let headers = [("Content-Type", media_type)];
+        self.0
+            .reply(format!("releases/{id}"), status, &headers, body);
+    }
+
     /// Answers a request for a page of a master's editions with this body
     /// from now on.
     pub fn versions(&self, master: u64, page: usize, body: &str) {

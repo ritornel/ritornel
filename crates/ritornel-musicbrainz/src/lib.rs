@@ -450,6 +450,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn script_is_neither_a_disc_nor_word_that_there_is_none() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+        for status in [200, 404] {
+            fake.reply_as(DISC, status, "text/javascript", r#"{"error":"Not Found"}"#);
+            let failed = lookup(&musicbrainz).await.unwrap_err();
+            let why = format!("MusicBrainz's reply ({status}) was not JSON");
+            assert_eq!(failed, Error::source(why));
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_disc_id_is_sent_and_only_to_loopback_in_a_test() {
         let fake = FakeMusicBrainz::start();
         let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();

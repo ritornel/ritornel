@@ -73,6 +73,8 @@ pub struct Habits {
     pub busy_is_403: bool,
     /// Whether it says that it has nothing with a 404 that is not JSON.
     pub nothing_is_a_page: bool,
+    /// Whether it may call its JSON `text/javascript`.
+    pub json_as_javascript: bool,
 }
 
 /// What a request is for.
@@ -246,14 +248,16 @@ impl Client {
 
     /// Asks until there is a reply, the attempts are spent, or a listener
     /// would wait too long. Each attempt takes a turn of its own, behind the
-    /// others of its priority that wait already.
-    async fn ask(
+    /// others of its priority that wait already. A reply that `read` cannot
+    /// read is no answer: the refusals before it still count.
+    async fn ask<T>(
         &self,
         place: &mut Place<'_>,
         mut url: Url,
         wanted: Wanted,
         max_bytes: usize,
-    ) -> Result<Answer, Error> {
+        read: impl FnOnce(Answer) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let latest = match place.priority() {
             Priority::Interactive => Some(Instant::now() + LISTENER_WAITS),
             Priority::Background => None,
@@ -266,8 +270,9 @@ impl Client {
             // every later request back before the turn is given up.
             match self.fetch(&turn, &url, wanted, max_bytes).await {
                 Ok(answer) => {
+                    let reply = read(answer)?;
                     turn.answered();
-                    return Ok(answer);
+                    return Ok(reply);
                 }
                 Err(Failure::Final(error)) => return Err(error),
                 // Another request, which has all its attempts to come.
@@ -385,7 +390,7 @@ impl Client {
         let any = wanted == Wanted::Picture || status == 404 && self.habits.nothing_is_a_page;
         // Else only JSON is a reply: a page from something between here and the
         // service is a failure.
-        if !any && !is_json(headers) {
+        if !any && !is_json(headers, self.habits.json_as_javascript) {
             return Err(unusable(&format!("({status}) was not JSON")));
         }
         let gzip = gzipped(headers)
@@ -448,12 +453,14 @@ impl Lookup<'_> {
     /// is a failure at once. A listener's last request never starts later than
     /// 20 seconds after the first was asked for, whatever it waited for.
     pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
-        let url = self.client.below(path)?;
-        let Answer { status, body } = self.send(url, Wanted::Json, max_bytes).await?;
-        let body = String::from_utf8(body).map_err(|_| {
-            Error::unreadable(format!("{}'s reply was not UTF-8", self.client.name))
-        })?;
-        Ok(Reply { status, body })
+        let name = self.client.name;
+        let url = self.client.below(path);
+        self.send(url, Wanted::Json, max_bytes, |Answer { status, body }| {
+            let body = String::from_utf8(body)
+                .map_err(|_| Error::unreadable(format!("{name}'s reply was not UTF-8")))?;
+            Ok(Reply { status, body })
+        })
+        .await
     }
 
     /// Downloads the picture at this address, or `None` if it is not there. The
@@ -463,12 +470,22 @@ impl Lookup<'_> {
     pub async fn picture(&mut self, address: &str) -> Result<Option<Download>, Error> {
         let url = Url::parse(address).ok();
         let url = url.filter(|url| self.client.holds_pictures(url));
-        let url = url.ok_or_else(|| self.client.failed("has no pictures at such an address"))?;
-        let answer = self.send(url, Wanted::Picture, MOST_PICTURE_BYTES).await?;
-        Ok((answer.status == 200).then_some(Download(answer.body)))
+        let url = url.ok_or_else(|| self.client.failed("has no pictures at such an address"));
+        self.send(url, Wanted::Picture, MOST_PICTURE_BYTES, |answer| {
+            Ok((answer.status == 200).then_some(Download(answer.body)))
+        })
+        .await
     }
 
-    async fn send(&mut self, url: Url, wanted: Wanted, max_bytes: usize) -> Result<Answer, Error> {
+    /// Asks at this address, if it is one. A client that was stopped says so
+    /// first, whatever the address.
+    async fn send<T>(
+        &mut self,
+        url: Result<Url, Error>,
+        wanted: Wanted,
+        max_bytes: usize,
+        read: impl FnOnce(Answer) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let Self { client, place } = self;
         let mut stopped = client.stopped.subscribe();
         tokio::select! {
@@ -476,7 +493,7 @@ impl Lookup<'_> {
             _ = stopped.wait_for(|stopped| *stopped) => {
                 Err(client.failed("lookup stopped"))
             }
-            result = client.ask(place, url, wanted, max_bytes) => result,
+            result = async { client.ask(place, url?, wanted, max_bytes, read).await } => result,
         }
     }
 }
@@ -528,13 +545,13 @@ fn is_plain(url: &Url) -> bool {
     url.username().is_empty() && url.password().is_none()
 }
 
-/// Whether a reply says that it is JSON. Apple calls it a script.
-fn is_json(headers: &HeaderMap) -> bool {
+/// Whether a reply says that it is JSON, or a script where that may be JSON too.
+fn is_json(headers: &HeaderMap, or_javascript: bool) -> bool {
     let kind = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     let kind = kind.unwrap_or_default().to_ascii_lowercase();
-    kind.starts_with("application/json") || kind.starts_with("text/javascript")
+    kind.starts_with("application/json") || or_javascript && kind.starts_with("text/javascript")
 }
 
 /// How long a reply asks for the service to be left alone, if it says: in
@@ -669,6 +686,36 @@ mod tests {
         assert_eq!(get(&client, "most").await.unwrap().body.len(), 1024);
         let failed = get(&client, "over").await.unwrap_err();
         assert_eq!(failed.to_string(), "Tin Weather's reply was too large");
+    }
+
+    #[tokio::test]
+    async fn javascript_is_json_only_where_it_is_a_habit() {
+        let fake = fake();
+        let client = || Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let strict = client();
+        let lenient = client().with(Habits {
+            json_as_javascript: true,
+            ..HABITS
+        });
+        let script = [("Content-Type", "text/javascript; charset=utf-8")];
+        for status in [200, 404] {
+            fake.reply("script".to_owned(), status, &script, "{}");
+            let failed = get(&strict, "script").await.unwrap_err();
+            let why = format!("Tin Weather's reply ({status}) was not JSON");
+            // One that does not last, unlike a reply that cannot be read.
+            assert_eq!(failed, Error::source(why));
+            let body = "{}".to_owned();
+            assert_eq!(get(&lenient, "script").await, Ok(Reply { status, body }));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_client_says_so_whatever_the_address() {
+        let client = Client::on_loopback(&TIN_WEATHER, "http://127.0.0.1:9/", None).unwrap();
+        client.stop();
+        let stopped = Error::source("Tin Weather lookup stopped");
+        assert_eq!(get(&client, "//other.example/").await, Err(stopped.clone()));
+        assert_eq!(download(&client, "front.jpeg").await, Err(stopped));
     }
 
     #[tokio::test]
@@ -925,6 +972,7 @@ mod tests {
         hosts: &["pictures.example"],
         busy_is_403: false,
         nothing_is_a_page: false,
+        json_as_javascript: false,
     };
 
     /// A picture of 3 by 2 pixels.

@@ -90,6 +90,7 @@ const HABITS: Habits = Habits {
     hosts: &["i.discogs.com"],
     busy_is_403: false,
     nothing_is_a_page: false,
+    json_as_javascript: false,
 };
 
 /// What Discogs asks to be shown with what it provides

@@ -205,6 +205,7 @@ async fn reply_that_is_not_as_expected_is_a_failure() {
         assert!(failed.is_unreadable(), "{failed}");
         assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
     }
+    fake.reply(SEARCH.to_owned(), 404, &SCRIPT, "{}");
     let gone = names("Moss Arcade", "Low Tide");
     let gone = itunes.offers(&gone, Interactive).await.unwrap_err();
     assert_eq!(gone.to_string(), "iTunes failed (404)");
