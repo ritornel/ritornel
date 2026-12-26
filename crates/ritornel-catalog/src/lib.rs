@@ -27,6 +27,7 @@ pub mod match_decisions;
 pub mod match_row;
 mod match_state;
 pub mod media;
+mod one_release;
 pub mod platform;
 pub mod replay_gain;
 pub mod resolver_task;

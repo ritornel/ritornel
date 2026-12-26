@@ -1652,9 +1652,11 @@ public struct IdentificationCompareParams: Codable, Hashable, Sendable {
 
 public struct IdentificationEditionsParams: Codable, Hashable, Sendable {
     public var album: NamedId
+    public var offset: Int64?
     public var releaseId: RitornelID<IDKinds.release>
-    public init(album: NamedId, releaseId: RitornelID<IDKinds.release>) {
+    public init(album: NamedId, offset: Int64? = nil, releaseId: RitornelID<IDKinds.release>) {
         self.album = album
+        self.offset = offset
         self.releaseId = releaseId
     }
 }
@@ -3972,13 +3974,14 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     public var releaseGroupId: RitornelID<IDKinds.releasegroup>
     public var releaseId: RitornelID<IDKinds.release>
     public var shelf: Shelf
+    public var shownReleaseId: RitornelID<IDKinds.release>?
     public var title: String?
     public var trackCount: Int64
     public var tracks: [TrackRow]
     public var versionCount: Int64
     public var versions: [AlbumVersion]
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, catalogRevision: Int64, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, catalogRevision: Int64, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, shownReleaseId: RitornelID<IDKinds.release>? = nil, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.catalogRevision = catalogRevision
         self.dominantColor = dominantColor
@@ -3992,6 +3995,7 @@ public struct AlbumPage: Codable, Hashable, Sendable {
         self.releaseGroupId = releaseGroupId
         self.releaseId = releaseId
         self.shelf = shelf
+        self.shownReleaseId = shownReleaseId
         self.title = title
         self.trackCount = trackCount
         self.tracks = tracks
@@ -4027,17 +4031,19 @@ public struct AlbumTile: Codable, Hashable, Sendable {
     public var playCount: Int64?
     public var quality: Quality?
     public var ref: AlbumRef
+    public var shownReleaseId: RitornelID<IDKinds.release>?
     public var title: String?
     public var trackCount: Int64
     public var versionCount: Int64
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, playCount: Int64? = nil, quality: Quality? = nil, ref: AlbumRef, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, playCount: Int64? = nil, quality: Quality? = nil, ref: AlbumRef, shownReleaseId: RitornelID<IDKinds.release>? = nil, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.durationMs = durationMs
         self.imageId = imageId
         self.playCount = playCount
         self.quality = quality
         self.ref = ref
+        self.shownReleaseId = shownReleaseId
         self.title = title
         self.trackCount = trackCount
         self.versionCount = versionCount
@@ -8284,11 +8290,21 @@ public struct MatchChosen: Codable, Hashable, Sendable {
 public struct MatchComparisons: Codable, Hashable, Sendable {
     public var comparisons: [Comparison]
     public var libraryRevision: Int64
+    public var localArtist: String?
+    public var localHasDiscLayout: Bool?
     public var more: Int64
-    public init(comparisons: [Comparison], libraryRevision: Int64, more: Int64) {
+    public var nextOffset: Int64?
+    public var reason: String?
+    public var step: String?
+    public init(comparisons: [Comparison], libraryRevision: Int64, localArtist: String? = nil, localHasDiscLayout: Bool? = nil, more: Int64, nextOffset: Int64? = nil, reason: String? = nil, step: String? = nil) {
         self.comparisons = comparisons
         self.libraryRevision = libraryRevision
+        self.localArtist = localArtist
+        self.localHasDiscLayout = localHasDiscLayout
         self.more = more
+        self.nextOffset = nextOffset
+        self.reason = reason
+        self.step = step
     }
 }
 
@@ -8994,11 +9010,12 @@ public struct RecordPlayed: Codable, Hashable, Sendable {
     public var plays: Int64
     public var quality: Quality?
     public var ref: AlbumRef
+    public var shownReleaseId: RitornelID<IDKinds.release>?
     public var title: String?
     public var trackCount: Int64
     public var versionCount: Int64
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, peakYear: Int64? = nil, playCount: Int64? = nil, plays: Int64, quality: Quality? = nil, ref: AlbumRef, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, peakYear: Int64? = nil, playCount: Int64? = nil, plays: Int64, quality: Quality? = nil, ref: AlbumRef, shownReleaseId: RitornelID<IDKinds.release>? = nil, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.durationMs = durationMs
         self.imageId = imageId
@@ -9007,6 +9024,7 @@ public struct RecordPlayed: Codable, Hashable, Sendable {
         self.plays = plays
         self.quality = quality
         self.ref = ref
+        self.shownReleaseId = shownReleaseId
         self.title = title
         self.trackCount = trackCount
         self.versionCount = versionCount

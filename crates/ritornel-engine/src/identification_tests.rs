@@ -29,6 +29,7 @@ mod copies;
 mod credits;
 mod layouts;
 mod list_size;
+mod one_release;
 mod search;
 mod state;
 mod tiers;
@@ -128,6 +129,7 @@ fn ripped() -> Rig {
 
 /// What each release is identified by, by its album's name.
 fn evidence(rig: &Rig) -> BTreeMap<String, Evidence> {
+    one_release::both_ways(&rig.library);
     let releases = rig.library.read(Releases::read).unwrap();
     let mut all = BTreeMap::new();
     for of in releases.ids().map(|id| releases.evidence(id).unwrap()) {
@@ -384,14 +386,20 @@ impl AlbumSource for Fake {
     fn album_releases<'a>(
         &'a self,
         album: &'a ExternalId,
+        offset: u32,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<AlbumReleases>, Error>> {
         Box::pin(async move {
-            self.ask(&format!("editions of {}", album.value), priority)?;
-            let releases = self.albums.get(&album.value).cloned();
-            Ok(releases.map(|releases| AlbumReleases {
-                count: releases.len(),
-                releases,
+            let after = match offset {
+                0 => String::new(),
+                _ => format!(" after {offset}"),
+            };
+            self.ask(&format!("editions of {}{after}", album.value), priority)?;
+            let all = self.albums.get(&album.value);
+            Ok(all.map(|all| AlbumReleases {
+                releases: all.iter().skip(offset as usize).take(25).cloned().collect(),
+                offset,
+                count: all.len() as u32,
             }))
         })
     }

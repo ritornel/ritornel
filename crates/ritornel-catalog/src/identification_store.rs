@@ -313,6 +313,19 @@ impl Catalog {
             let mut releases = rows.collect::<Result<BTreeSet<i64>, _>>()?;
             let mut by_hand = by_hand(connection)?;
             releases.extend(by_hand.keys());
+            let wanted = params.outcome.as_ref();
+            // Those that nothing is decided about are many, and are given to who asks
+            // for them: all that a tile stands for.
+            let with_undecided = wanted == Some(&IdentificationOutcome::Pending);
+            if with_undecided {
+                let mut undecided = connection.prepare_cached(
+                    "SELECT id FROM release r
+                     WHERE tile_key IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
+                )?;
+                let rows = undecided.query_map([], |row| row.get("id"))?;
+                releases.extend(rows.collect::<Result<Vec<i64>, _>>()?);
+            }
             // One that is asked about by its ID is given also when nobody has
             // decided about it, for a client to choose its album.
             let is_shown = "SELECT EXISTS (SELECT 1 FROM release WHERE id = ?1)
@@ -331,11 +344,10 @@ impl Catalog {
                 let on = by_hand.remove(&row).unwrap_or_default();
                 let found = found(connection, row, &on)?;
                 let is_decided = found.is_some() || !on.is_empty();
-                let wanted = params.outcome.as_ref();
                 let shown = outcome(found.as_ref().map(|(found, _)| found), &on);
                 let is_wanted = wanted.is_none_or(|of| *of == shown);
                 // Told before its files are read, for a list of what is rare.
-                if !is_wanted || (!is_decided && only.is_none()) {
+                if !is_wanted || !(is_decided || with_undecided || only.is_some()) {
                     continue;
                 }
                 let listed = reader.read(row, found, on)?.listed(

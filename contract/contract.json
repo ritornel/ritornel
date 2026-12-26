@@ -272,6 +272,12 @@
               "$ref": "#/$defs/fromServer/$defs/Shelf",
               "description": "The shelf its artist's discography files it on."
             },
+            "shownReleaseId": {
+              "description": "The release it shows, which its title, cover and tracks are of. In a list with a `match` filter that is one in the state asked for, and may be another than the album's own page shows. Since contract 23: an older server leaves it out.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
+            },
             "title": {
               "description": "The title of the release it shows. Omitted until the library has one.",
               "type": "string"
@@ -447,6 +453,12 @@
             "ref": {
               "$ref": "#/$defs/fromServer/$defs/AlbumRef",
               "description": "What the tile is."
+            },
+            "shownReleaseId": {
+              "description": "The release it shows, which its title, cover and tracks are of. In a list with a `match` filter that is one in the state asked for, and may be another than the album's own page shows. Since contract 23: an older server leaves it out.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
             },
             "title": {
               "description": "The title of the release it shows. Omitted until the library has one.",
@@ -7883,7 +7895,7 @@
               "x-ritornel-id-prefix": "decision"
             },
             "decidedAtMs": {
-              "description": "When it was decided, as Unix milliseconds.",
+              "description": "When it was decided, as Unix milliseconds: 0 when nothing was.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -8034,7 +8046,7 @@
                 },
                 {
                   "const": "pending",
-                  "description": "The hub has yet to look, or to look again. Such a release is listed for what a listener decided about its files, or by its ID.",
+                  "description": "The hub has yet to look, or to look again. Such a release is listed for what a listener decided about its files, by its ID, or where this outcome is asked for.",
                   "type": "string"
                 }
               ]
@@ -11506,7 +11518,7 @@
           "type": "object"
         },
         "MatchComparisons": {
-          "description": "The result of `identification.compare` and of `identification.editions`: the files of one release beside the track list of each candidate, the best first.",
+          "description": "The result of `identification.compare` and of `identification.editions`: the files of one release beside the track list of each candidate, the best first. What says how the release stands is given by `identification.compare` alone, and `nextOffset` by `identification.editions`.",
           "properties": {
             "comparisons": {
               "description": "The candidates.",
@@ -11521,11 +11533,33 @@
               "minimum": 0,
               "type": "integer"
             },
+            "localArtist": {
+              "description": "Who the album is by as the files have it, to show beside the `artist` of a candidate. Left out when they do not say.",
+              "type": "string"
+            },
+            "localHasDiscLayout": {
+              "description": "Whether a rip log or CUE sheet shows that files of the release are the tracks of a CD, to show beside the `formats` of a candidate.",
+              "type": "boolean"
+            },
             "more": {
-              "description": "How many more there are that are not listed.",
+              "description": "How many more there are that are not listed. Of an album's editions, those on the pages before are not counted.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "nextOffset": {
+              "description": "The `offset` that reads the next of an album's editions, while there are any.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "description": "Why no album was found, or why this one is only suggested, as `reason` of `identification.list` has it. A suggestion may differ in no row and have one, such as `incomplete_answer`.",
+              "type": "string"
+            },
+            "step": {
+              "description": "How the hub looked the release up, as `step` of `identification.list` has it.",
+              "type": "string"
             }
           },
           "required": [
@@ -14512,6 +14546,12 @@
             "ref": {
               "$ref": "#/$defs/fromServer/$defs/AlbumRef",
               "description": "What the tile is."
+            },
+            "shownReleaseId": {
+              "description": "The release it shows, which its title, cover and tracks are of. In a list with a `match` filter that is one in the state asked for, and may be another than the album's own page shows. Since contract 23: an older server leaves it out.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "release"
             },
             "title": {
               "description": "The title of the release it shows. Omitted until the library has one.",
@@ -20785,6 +20825,15 @@
               "$ref": "#/$defs/toServer/$defs/NamedId",
               "description": "The album at MusicBrainz, as `identification.search` gives it: a `musicbrainz:release-group`."
             },
+            "offset": {
+              "description": "The `nextOffset` of the page before: 0 for the first when left out.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "releaseId": {
               "description": "The release of the library.",
               "pattern": "^release_[0-9a-f]{32}$",
@@ -20829,7 +20878,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Only decisions of this outcome."
+              "description": "Only releases of this outcome. With `pending` those are given too that nothing was found or decided about, which are left out without it."
             },
             "releaseId": {
               "description": "Only this release. It is given also when nothing was found or decided about it, as `pending`.",
@@ -20873,7 +20922,7 @@
             },
             {
               "const": "pending",
-              "description": "The hub has yet to look, or to look again. Such a release is listed for what a listener decided about its files, or by its ID.",
+              "description": "The hub has yet to look, or to look again. Such a release is listed for what a listener decided about its files, by its ID, or where this outcome is asked for.",
               "type": "string"
             }
           ]

@@ -143,7 +143,7 @@ fn track_without_a_file_is_in_its_place() {
     assert!(compared.rows.iter().all(|row| !row.title_differs));
 }
 
-/// Numbers that go on from another disc's, or that two files have, say nothing.
+/// Numbers that go on from another disc's, or that every file has, say nothing.
 #[test]
 fn files_without_numbers_of_use_are_paired_in_order() {
     for numbers in [[11, 12, 13], [1, 1, 1]] {
@@ -161,6 +161,111 @@ fn files_without_numbers_of_use_are_paired_in_order() {
         ];
         assert_eq!(paired, expected);
     }
+}
+
+/// An album of these many tracks, and a file from before the first that is tagged
+/// as the first too, at this place among the others.
+fn with_second_first(count: u32, place: usize) -> (Album, Candidate) {
+    let titles: Vec<_> = (1..=count).map(|nth| format!("Reel {nth}")).collect();
+    let (mut album, mut release) = (files(1), release(1));
+    let (file, track) = (album.files.remove(0), release.tracks.remove(0));
+    for (nth, title) in (1..).zip(titles) {
+        let length_ms = length(nth as usize);
+        album.files.push(File {
+            title: title.clone(),
+            number: Some(nth),
+            length_ms,
+            ..file.clone()
+        });
+        release.tracks.push(CandidateTrack {
+            title,
+            length_ms,
+            ..track.clone()
+        });
+    }
+    let mut overture = hidden("Tin Overture").0;
+    (overture.hidden, overture.number) = (false, Some(1));
+    album.files.insert(place, overture);
+    (album, release)
+}
+
+/// Each track beside its file, and that one file alone.
+fn only_one_is_alone(compared: &Compared, place: usize) {
+    let alone: Vec<_> = compared
+        .rows
+        .iter()
+        .filter(|of| of.track.is_none())
+        .collect();
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0].file.map(|(file, _)| file), Some(place));
+    for row in &compared.rows {
+        assert!(!row.title_differs && !row.length_differs, "{row:?}");
+        let is_paired = row.file.is_some() && row.track.is_some();
+        assert_eq!(row.length_delta_ms, is_paired.then_some(0));
+    }
+}
+
+#[test]
+fn second_file_of_a_number_moves_no_other() {
+    for place in [0, 1] {
+        let (album, release) = with_second_first(14, place);
+        let compared = strict(&album, &release);
+        assert_eq!(compared.misfit, Some(Misfit::TrackCount));
+        assert_eq!(compared.rows.len(), 15);
+        only_one_is_alone(&compared, place);
+    }
+}
+
+/// The last file is missing, so there are as many files as tracks.
+#[test]
+fn second_file_of_a_number_moves_none_of_as_many() {
+    let (mut album, release) = with_second_first(14, 0);
+    album.files.pop();
+    let compared = strict(&album, &release);
+    assert_eq!(compared.rows.len(), 15);
+    let last = compared.rows.last().unwrap();
+    assert_eq!((last.file, last.track.map(|of| of.0)), (None, Some(13)));
+    only_one_is_alone(&compared, 0);
+}
+
+/// Without a title of use, the length says which of them it is.
+#[test]
+fn second_file_of_a_number_is_told_by_its_length() {
+    let (mut album, release) = with_second_first(14, 0);
+    for file in &mut album.files {
+        file.title.clear();
+    }
+    let compared = strict(&album, &release);
+    let paired = compared.rows.iter().filter(|of| of.track.is_some());
+    assert_eq!(
+        paired.filter(|of| of.length_delta_ms == Some(0)).count(),
+        14
+    );
+    assert_eq!(compared.rows[0].track, None);
+}
+
+/// The second of two files numbered 1 is like no track. By their order it is
+/// beside one, by their numbers alone, and as many agree either way.
+#[test]
+fn files_of_one_number_are_in_order_where_as_many_agree() {
+    let mut album = at(&[1, 1, 3].map(|number| (None, Some(number))));
+    album.files[1].title = "Tin Overture".to_owned();
+    album.files[1].length_ms = length(2).map(|length| length + 20_000);
+    let rows = strict(&album, &release(3)).rows;
+    let paired = rows.iter().map(|row| {
+        let place = |of: Option<(usize, Place)>| of.map(|of| of.0);
+        (place(row.file), place(row.track), row.title_differs)
+    });
+    let expected = [0, 1, 2].map(|of| (Some(of), Some(of), of == 1));
+    assert_eq!(paired.collect::<Vec<_>>(), expected);
+}
+
+/// Two copies of the first track are as like it as each other.
+#[test]
+fn first_of_the_files_alike_has_the_track_of_their_number() {
+    let (mut album, release) = with_second_first(14, 0);
+    album.files[0] = album.files[1].clone();
+    only_one_is_alone(&strict(&album, &release), 1);
 }
 
 #[test]

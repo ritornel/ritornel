@@ -76,6 +76,11 @@ async fn match_is_compared_while_lookups_are_off() {
     let compared = rig.ask(COMPARE, json!({"releaseId": rig.release()})).await;
     let compared = compared.unwrap();
     assert_eq!(compared["more"], 0);
+    let row = rig.call("identification.list", json!({}))["identifications"][0].take();
+    assert_eq!(compared["step"], row["step"]);
+    assert_eq!(compared.get("reason"), row.get("reason"));
+    assert_eq!(compared["localHasDiscLayout"], true);
+    assert_eq!(compared["localArtist"], row["matched"]["artist"]);
     let comparisons = compared["comparisons"].as_array().unwrap();
     let [one] = &comparisons[..] else {
         panic!("{compared}");
@@ -119,6 +124,60 @@ async fn album_is_picked_in_two_stages() {
     assert_eq!(rig.asked(), ["release", "release"]);
     // Nothing is kept of either.
     assert!(rig.stored().is_empty());
+}
+
+/// The page that MusicBrainz ends early leads to the next, by what the answer says.
+#[tokio::test]
+async fn editions_are_read_to_the_last_page() {
+    let rig = Rig::new("");
+    let one = listed()["releases"][0].take();
+    let page = |offset: u32, editions: u32| {
+        let releases = (offset..offset + editions).map(|number| {
+            let mut release = one.clone();
+            release["id"] = json!(release_id(number));
+            release["media"][0]["tracks"][0]["title"] = json!(format!("Reel {number}"));
+            release
+        });
+        let releases: Vec<Value> = releases.collect();
+        json!({"release-count": 20, "release-offset": offset, "releases": releases})
+    };
+    let pages = [(0, 7), (7, 13)];
+    for (offset, editions) in pages {
+        rig.fake.album_page(GROUP, offset, &page(offset, editions));
+    }
+    let mut params = rig.of_group(GROUP);
+    for (_, editions) in pages {
+        let answer = rig.ask(EDITIONS, params.clone()).await.unwrap();
+        let comparisons = answer["comparisons"].as_array().unwrap();
+        assert_eq!(comparisons.len(), editions as usize);
+        let next = answer.get("nextOffset").cloned();
+        let expected = (editions == 7).then(|| (json!(7), json!(13)));
+        let more = next.clone().map(|next| (next, answer["more"].clone()));
+        assert_eq!(more, expected);
+        params["offset"] = next.unwrap_or_default();
+    }
+    assert_eq!(rig.asked(), ["release", "release"]);
+    // Nothing is asked for a place that there cannot be.
+    params["offset"] = json!(-1);
+    let refused = rig.ask(EDITIONS, params).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorCode::Invalid, "{refused}");
+    assert_eq!(rig.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn undecided_release_is_listed_where_it_is_asked_for() {
+    let rig = Rig::new("");
+    let list = |params| rig.call("identification.list", params)["identifications"].take();
+    assert_eq!(list(json!({})), json!([]));
+    let pending = list(json!({"outcome": "pending"}));
+    assert_eq!(pending[0]["releaseId"], rig.release());
+    assert_eq!(
+        (&pending[0]["outcome"], &pending[0]["state"]),
+        (&json!("pending"), &json!("looking"))
+    );
+    assert_eq!(pending[0]["release"]["title"], ALBUM);
+    assert_eq!(pending[0].get("matched"), None);
+    assert_eq!(pending.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

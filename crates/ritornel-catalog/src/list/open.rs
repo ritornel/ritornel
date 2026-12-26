@@ -56,13 +56,16 @@ impl Plan {
             Predicate::All { of } => of.iter().try_for_each(|each| self.gather(each))?,
             _ => {
                 narrow::check(predicate)?;
-                if matches!(predicate, Predicate::PlayedDuring { .. })
-                    && self
-                        .narrow
-                        .iter()
-                        .any(|p| matches!(p, Predicate::PlayedDuring { .. }))
+                let only = match predicate {
+                    Predicate::PlayedDuring { .. } => Some("listening period"),
+                    Predicate::Match { .. } => Some("match state"),
+                    _ => None,
+                };
+                let is_there = |of: &Predicate| of.name() == predicate.name();
+                if let Some(only) = only
+                    && self.narrow.iter().any(is_there)
                 {
-                    return Err(ListError::Invalid("a list has one listening period".into()));
+                    return Err(ListError::Invalid(format!("a list has one {only}")));
                 }
                 self.narrow.push(predicate.clone());
             }
@@ -144,6 +147,8 @@ struct Ordered {
     count_sql: String,
     params: Vec<Value>,
     counts: Option<HashMap<i64, u64>>,
+    /// As [`Resolved::shown`].
+    shown: HashMap<i64, i64>,
 }
 
 pub(super) fn list_sql(
@@ -268,6 +273,7 @@ impl Ordered {
             )?);
         }
         let mut counts = None;
+        let mut shown = HashMap::new();
         let mut lifetime = None;
         for predicate in &plan.narrow {
             match predicate {
@@ -305,7 +311,9 @@ impl Ordered {
                     counts = Some(plays);
                 }
                 Predicate::Match { state } => {
-                    intersect(tiles_in(connection, state, plan.automatic_lookups)?);
+                    let tiles = tiles_in(connection, state, plan.automatic_lookups)?;
+                    intersect(tiles.keys().copied().collect());
+                    shown = tiles;
                 }
                 _ => intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?),
             }
@@ -348,6 +356,7 @@ impl Ordered {
                 count_sql: format!("SELECT count(*) {source}"),
                 params: vec![serde_json::to_string(&plays)?.into()],
                 counts,
+                shown,
             });
         }
         let (sql, count_sql) = list_sql(&plan.kind, &plan.sort, plan.appears, members.is_some());
@@ -363,6 +372,7 @@ impl Ordered {
             count_sql,
             params,
             counts,
+            shown,
         })
     }
 
@@ -506,6 +516,7 @@ pub(super) fn resolve(
         ids,
         sections,
         counts,
+        shown: ordered.shown,
     })
 }
 

@@ -644,6 +644,13 @@ export type AlbumPage = {
    */
   ref: AlbumRef,
   /**
+   * The release it shows, which its title, cover and tracks are of. In a list
+   * with a `match` filter that is one in the state asked for, and may be
+   * another than the album's own page shows. Since contract 23: an older server
+   * leaves it out.
+   */
+  shownReleaseId?: `release_${string}`,
+  /**
    * The title of the release it shows. Omitted until the library has one.
    */
   title?: string,
@@ -740,6 +747,13 @@ export type AlbumTile = {
    * What the tile is.
    */
   ref: AlbumRef,
+  /**
+   * The release it shows, which its title, cover and tracks are of. In a list
+   * with a `match` filter that is one in the state asked for, and may be
+   * another than the album's own page shows. Since contract 23: an older server
+   * leaves it out.
+   */
+  shownReleaseId?: `release_${string}`,
   /**
    * The title of the release it shows. Omitted until the library has one.
    */
@@ -6236,7 +6250,7 @@ export type Identification = {
    */
   tied: Array<MatchedRelease>,
   /**
-   * When it was decided, as Unix milliseconds.
+   * When it was decided, as Unix milliseconds: 0 when nothing was.
    */
   decidedAtMs: number,
   /**
@@ -6317,6 +6331,10 @@ export type IdentificationEditionsParams = {
    * `musicbrainz:release-group`.
    */
   album: NamedId,
+  /**
+   * The `nextOffset` of the page before: 0 for the first when left out.
+   */
+  offset?: number,
 };
 
 /**
@@ -6354,7 +6372,8 @@ export type IdentificationListParams = {
    */
   releaseId?: `release_${string}`,
   /**
-   * Only decisions of this outcome.
+   * Only releases of this outcome. With `pending` those are given too that
+   * nothing was found or decided about, which are left out without it.
    */
   outcome?: IdentificationOutcome,
   /**
@@ -9184,7 +9203,8 @@ export type MatchChosen = {
 /**
  * The result of `identification.compare` and of `identification.editions`: the
  * files of one release beside the track list of each candidate, the best
- * first.
+ * first. What says how the release stands is given by `identification.compare`
+ * alone, and `nextOffset` by `identification.editions`.
  */
 export type MatchComparisons = {
   /**
@@ -9196,9 +9216,36 @@ export type MatchComparisons = {
    */
   comparisons: Array<Comparison>,
   /**
-   * How many more there are that are not listed.
+   * How many more there are that are not listed. Of an album's editions, those
+   * on the pages before are not counted.
    */
   more: number,
+  /**
+   * The `offset` that reads the next of an album's editions, while there are
+   * any.
+   */
+  nextOffset?: number,
+  /**
+   * How the hub looked the release up, as `step` of `identification.list`
+   * has it.
+   */
+  step?: string,
+  /**
+   * Why no album was found, or why this one is only suggested, as `reason`
+   * of `identification.list` has it. A suggestion may differ in no row and
+   * have one, such as `incomplete_answer`.
+   */
+  reason?: string,
+  /**
+   * Who the album is by as the files have it, to show beside the `artist` of
+   * a candidate. Left out when they do not say.
+   */
+  localArtist?: string,
+  /**
+   * Whether a rip log or CUE sheet shows that files of the release are the
+   * tracks of a CD, to show beside the `formats` of a candidate.
+   */
+  localHasDiscLayout?: boolean,
 };
 
 /**
@@ -11637,6 +11684,13 @@ export type RecordPlayed = {
    * What the tile is.
    */
   ref: AlbumRef,
+  /**
+   * The release it shows, which its title, cover and tracks are of. In a list
+   * with a `match` filter that is one in the state asked for, and may be
+   * another than the album's own page shows. Since contract 23: an older server
+   * leaves it out.
+   */
+  shownReleaseId?: `release_${string}`,
   /**
    * The title of the release it shows. Omitted until the library has one.
    */

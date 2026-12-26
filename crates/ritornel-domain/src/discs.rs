@@ -44,7 +44,7 @@ fn marker(text: &str) -> Option<i64> {
 /// notes at its end, split into the title without it and the disc. The
 /// notes are kept: "White Field Disk 1 [Half-Speed]" is disc 1 of "White Field
 /// [Half-Speed]". A title that is nothing but the marker is left alone.
-pub(crate) fn disc_in_title(album: &str) -> Option<(String, i64)> {
+pub fn disc_in_title(album: &str) -> Option<(String, i64)> {
     // The notes taken off the end, last first.
     let mut notes: Vec<&str> = Vec::new();
     let mut rest = album.trim_end();
@@ -150,9 +150,9 @@ fn trailing_disc(album: &str) -> Option<(String, i64)> {
     Some((title.to_owned(), disc))
 }
 
-/// The disc a folder's own name gives: "CD1", `Disc 2 [FLAC]`, "Night
-/// Drives (Disc 2)".
-fn disc_of_folder(name: &str) -> Option<i64> {
+/// The disc a folder's own name gives, without the path to it: "CD1",
+/// `Disc 2 [FLAC]`, "Night Drives (Disc 2)".
+pub fn disc_of_folder(name: &str) -> Option<i64> {
     let mut rest = name.trim_end();
     while let Some(at) = last_note(rest) {
         rest = rest.get(..at)?.trim_end();
@@ -169,6 +169,10 @@ fn holds(item: &crate::library::Item, field: &str) -> bool {
 /// The disc and the track number that each file is resolved by: those of its
 /// tags with their corrections, or a disc that its album's title or its folder
 /// implies. Files that share a track of the library may differ in them.
+///
+/// For some files alone, `library` need only have what these rules look at besides
+/// them: every file of an album title that [names a disc](disc_in_title), and the
+/// files of all the folders beside one whose own name [does](disc_of_folder).
 pub fn file_numbers(library: &Library) -> HashMap<SourceItemKey, (Option<i64>, Option<i64>)> {
     let implied = apply(library, &Policy::current());
     let items = implied.as_ref().unwrap_or(library).items.iter();

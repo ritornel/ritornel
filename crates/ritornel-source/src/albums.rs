@@ -28,14 +28,26 @@ pub struct FoundRelease {
     pub track_count: Option<usize>,
 }
 
-/// The editions of one album.
+/// Some of the editions of one album, in the order that the source has them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlbumReleases {
     /// Those that the source gave, each with its tracks. No medium of theirs is
     /// a disc that was asked about.
     pub releases: Vec<DiscRelease>,
+    /// How many come before them.
+    pub offset: u32,
     /// How many it has in all.
-    pub count: usize,
+    pub count: u32,
+}
+
+impl AlbumReleases {
+    /// How many come after them. The first of those is asked for by the offset
+    /// that is so many before `count`.
+    pub fn after(&self) -> u32 {
+        let given = u32::try_from(self.releases.len()).unwrap_or(u32::MAX);
+        let to = self.offset.saturating_add(given);
+        self.count.saturating_sub(to)
+    }
 }
 
 /// A service that finds albums by their names.
@@ -66,13 +78,15 @@ pub trait AlbumSource: fmt::Debug + Send + Sync {
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>>;
 
-    /// Asks for the editions of an album in the same way, with one request, which
-    /// may not give all of them. `None` is an answer: the source has no such
-    /// album. One that it does not [take](Self::takes_album) is refused, and
+    /// Asks for the editions of an album after the first `offset` of them, in the
+    /// same way, with one request. It may not give all of the others, but gives
+    /// one at least where there is any. `None` is an answer: the source has no
+    /// such album. One that it does not [take](Self::takes_album) is refused, and
     /// nothing is sent.
     fn album_releases<'a>(
         &'a self,
         album: &'a ExternalId,
+        offset: u32,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<AlbumReleases>, Error>>;
 }

@@ -67,11 +67,13 @@ struct FoundMedium {
     track_count: Option<usize>,
 }
 
-/// The first page of a release group's releases, and how many it has.
+/// A page of a release group's releases, where it begins, and how many the group
+/// has.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Album {
-    release_count: usize,
+    release_count: u32,
+    release_offset: u32,
     releases: Vec<Edition>,
 }
 
@@ -135,9 +137,11 @@ pub fn read_search(reply: &Reply) -> Result<Vec<FoundRelease>, Error> {
     read.collect()
 }
 
-/// Reads the reply to a request for a release group's releases, or `None` when
-/// MusicBrainz has no such group.
-pub fn read_album(reply: &Reply) -> Result<Option<AlbumReleases>, Error> {
+/// Reads the reply to a request for a release group's releases after the first
+/// `offset`, or `None` when MusicBrainz has no such group. A page can end early
+/// when its releases have many tracks, but an empty one before the end would have
+/// the next begin where it did.
+pub fn read_album(reply: &Reply, offset: u32) -> Result<Option<AlbumReleases>, Error> {
     if is_not_found(reply)? {
         return Ok(None);
     }
@@ -145,9 +149,13 @@ pub fn read_album(reply: &Reply) -> Result<Option<AlbumReleases>, Error> {
     let releases = album.releases.into_iter();
     let releases = releases.map(|edition| Release::from(edition).read(None));
     let releases = releases.collect::<Result<Vec<DiscRelease>, _>>()?;
+    if album.release_offset != offset || releases.is_empty() && offset < album.release_count {
+        return Err(unexpected("a page that does not follow the one before"));
+    }
     Ok(Some(AlbumReleases {
-        count: album.release_count.max(releases.len()),
         releases,
+        offset,
+        count: album.release_count,
     }))
 }
 
@@ -237,6 +245,7 @@ impl AlbumSource for MusicBrainz {
     fn album_releases<'a>(
         &'a self,
         album: &'a ExternalId,
+        offset: u32,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<AlbumReleases>, Error>> {
         Box::pin(async move {
@@ -245,10 +254,12 @@ impl AlbumSource for MusicBrainz {
                 return Err(Error::source(why));
             }
             let path = format!(
-                "release?release-group={}&inc={ALBUM_INCLUDES}&limit={PAGE_LIMIT}&fmt=json",
+                "release?release-group={}&inc={ALBUM_INCLUDES}\
+                 &limit={PAGE_LIMIT}&offset={offset}&fmt=json",
                 album.value
             );
-            read_with(self.client.join(priority), path, read_album).await
+            let read = move |reply: &Reply| read_album(reply, offset);
+            read_with(self.client.join(priority), path, read).await
         })
     }
 }
@@ -257,7 +268,7 @@ impl AlbumSource for MusicBrainz {
 async fn read_with<T: Send + 'static>(
     mut lookup: Lookup<'_>,
     path: String,
-    read: fn(&Reply) -> Result<T, Error>,
+    read: impl FnOnce(&Reply) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
     drop(lookup);
@@ -396,8 +407,8 @@ mod tests {
 
     #[test]
     fn album_tells_its_editions_with_their_media() {
-        let read = read_album(&reply(&listed())).unwrap().unwrap();
-        assert_eq!((read.count, read.releases.len()), (31, 1));
+        let read = read_album(&reply(&listed()), 0).unwrap().unwrap();
+        assert_eq!((read.count, read.releases.len(), read.after()), (31, 1, 30));
         let of = &read.releases[0];
         assert_eq!(of.version_notes, ["Live"]);
         let media: Vec<_> = of.media.iter().map(|of| of.tracks.len()).collect();
@@ -412,7 +423,7 @@ mod tests {
         release.remove("disambiguation").unwrap();
         let group = release["release-group"].as_object_mut().unwrap();
         group.remove("secondary-types").unwrap();
-        let read = read_album(&reply(&sparse)).unwrap().unwrap();
+        let read = read_album(&reply(&sparse), 0).unwrap().unwrap();
         let of = &read.releases[0];
         assert_eq!((&of.disambiguation, of.version_notes.len()), (&None, 0));
     }
@@ -423,10 +434,73 @@ mod tests {
             status: 404,
             body: r#"{"error":"Not Found"}"#.to_owned(),
         };
-        assert_eq!(read_album(&unknown), Ok(None));
+        assert_eq!(read_album(&unknown, 0), Ok(None));
         let mut short = listed();
         short["releases"][0]["media"][0]["track-count"] = json!(2);
-        read_album(&reply(&short)).unwrap_err();
+        read_album(&reply(&short), 0).unwrap_err();
+    }
+
+    /// The page at `offset` of an album of `count` editions, with these many.
+    fn page(count: u32, offset: u32, editions: u32) -> Value {
+        let mut page = listed();
+        let release = page["releases"][0].take();
+        let releases = (offset..offset + editions).map(|number| {
+            let mut release = release.clone();
+            release["id"] = json!(format!("{number:08}-0000-4000-8000-0000000000c1"));
+            release
+        });
+        page["releases"] = releases.collect();
+        page["release-count"] = json!(count);
+        page["release-offset"] = json!(offset);
+        page
+    }
+
+    #[test]
+    fn page_that_leads_nowhere_is_a_failure() {
+        let read = |page: Value, offset| read_album(&reply(&page), offset);
+        assert_eq!(read(page(20, 7, 5), 7).unwrap().unwrap().after(), 8);
+        // It is another than was asked for, or has nothing before the end.
+        for (page, offset) in [
+            (page(20, 0, 7), 7),
+            (page(20, 7, 0), 7),
+            (page(20, 0, 0), 0),
+        ] {
+            read(page, offset).unwrap_err();
+        }
+        // The album has fewer by now, or none.
+        for (count, offset) in [(20, 20), (18, 20), (0, 0)] {
+            let last = read(page(count, offset, 0), offset).unwrap().unwrap();
+            assert_eq!((last.releases.len(), last.after()), (0, 0));
+        }
+    }
+
+    /// Every edition is given once, also where MusicBrainz ends a page early.
+    #[tokio::test]
+    async fn album_is_read_to_its_end_in_pages() {
+        for (count, pages) in [(34, &[25, 9][..]), (20, &[7, 5, 8])] {
+            let fake = FakeMusicBrainz::start();
+            let mut offset = 0;
+            for editions in pages {
+                fake.album_page(ALBUM, offset, &page(count, offset, *editions));
+                offset += editions;
+            }
+            let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+            let album = ExternalId::new(RELEASE_GROUP, ALBUM);
+            let mut found = std::collections::BTreeSet::new();
+            let mut lengths = Vec::new();
+            loop {
+                let offset = lengths.iter().sum();
+                let listed = musicbrainz.album_releases(&album, offset, Priority::Interactive);
+                let listed = listed.await.unwrap().unwrap();
+                lengths.push(listed.releases.len() as u32);
+                let after = listed.after();
+                found.extend(listed.releases.into_iter().map(|of| of.edition.value));
+                if after == 0 {
+                    break;
+                }
+            }
+            assert_eq!((&lengths[..], found.len()), (pages, count as usize));
+        }
     }
 
     fn query(artist: &str, title: &str) -> Option<String> {
@@ -471,12 +545,12 @@ mod tests {
         let found = musicbrainz.search_releases("Moss Arcade", "Tin", ask);
         assert_eq!(found.await.unwrap().len(), 1);
         let album = ExternalId::new(RELEASE_GROUP, ALBUM);
-        let listed = musicbrainz.album_releases(&album, ask).await.unwrap();
+        let listed = musicbrainz.album_releases(&album, 0, ask).await.unwrap();
         assert_eq!(listed.unwrap().count, 31);
         let seen: Vec<_> = fake.seen().into_iter().map(|seen| seen.path).collect();
         let browse = format!(
             "/ws/2/release?release-group={ALBUM}\
-             &inc=recordings+artist-credits+media+release-groups&limit=25&fmt=json"
+             &inc=recordings+artist-credits+media+release-groups&limit=25&offset=0&fmt=json"
         );
         let search = "/ws/2/release?query=release%3A%22Tin%22+AND+artist%3A%22Moss+Arcade%22\
                       &limit=100&fmt=json";
@@ -492,7 +566,10 @@ mod tests {
         for (scheme, value) in [(RELEASE, ALBUM), (RELEASE_GROUP, "../x?y=1")] {
             let album = ExternalId::new(scheme, value);
             assert!(!musicbrainz.takes_album(&album));
-            musicbrainz.album_releases(&album, ask).await.unwrap_err();
+            musicbrainz
+                .album_releases(&album, 0, ask)
+                .await
+                .unwrap_err();
         }
         assert!(fake.seen().is_empty());
     }

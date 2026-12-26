@@ -168,6 +168,7 @@ mod tests {
             tile: AlbumTile {
                 play_count: None,
                 album: AlbumRef::ReleaseGroup { id: id(1).into() },
+                shown_release_id: Some(id(2).into()),
                 title: Some("Night".to_owned()),
                 artist_credit: None,
                 year: Some(1997),
@@ -203,6 +204,7 @@ mod tests {
             json!({ "type": "release_group", "id": ReleaseGroupId::from(id(1)) })
         );
         assert_eq!(wire["releaseId"], json!(ReleaseId::from(id(2))));
+        assert_eq!(wire["shownReleaseId"], wire["releaseId"]);
         assert!(wire.get("recordType").is_none());
         assert_eq!(wire["shelf"], "albums");
         assert_eq!(wire["libraryRevision"], 9);

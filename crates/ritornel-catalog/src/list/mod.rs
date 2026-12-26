@@ -47,6 +47,9 @@ pub(super) struct Resolved {
     pub(super) offset: u64,
     pub(super) ids: Vec<i64>,
     pub(super) counts: Option<HashMap<i64, u64>>,
+    /// For tiles that are to show another release than they do by themselves, or
+    /// may be: which.
+    pub(super) shown: HashMap<i64, i64>,
     pub(super) sections: Vec<Section>,
 }
 
@@ -97,7 +100,7 @@ impl Catalog {
         kind: ListKind,
         params: &ListParams,
         automatic_lookups: bool,
-        read_rows: impl FnOnce(&Connection, &[i64]) -> Result<Vec<Option<T>>, Error> + Send,
+        read_rows: impl FnOnce(&Connection, &Resolved) -> Result<Vec<Option<T>>, Error> + Send,
         set_count: impl Fn(&mut T, u64) + Send,
     ) -> Result<Page<T>, ListError> {
         let limit = params.limit.unwrap_or(DEFAULT_PAGE_ROWS);
@@ -128,7 +131,7 @@ impl Catalog {
             let items = if resolved.ids.is_empty() {
                 Vec::new()
             } else {
-                read_rows(connection, &resolved.ids)?
+                read_rows(connection, &resolved)?
                     .into_iter()
                     .zip(&resolved.ids)
                     .filter_map(|(item, id)| {
@@ -159,7 +162,7 @@ impl Catalog {
             ListKind::Artists,
             params,
             false,
-            rows::artists,
+            |connection, of| rows::artists(connection, &of.ids),
             |artist, n| artist.play_count = Some(n),
         )
     }
@@ -176,16 +179,20 @@ impl Catalog {
             ListKind::Albums,
             params,
             automatic_lookups,
-            rows::albums,
+            |connection, of| rows::albums_as(connection, &of.ids, &of.shown),
             |tile, n| tile.play_count = Some(n),
         )
     }
 
     /// Reads one stateless page of track appearances matching `params`.
     pub fn list_tracks(&self, params: &ListParams) -> Result<Page<TrackRow>, ListError> {
-        self.list_page(ListKind::Tracks, params, false, rows::songs, |track, n| {
-            track.play_count = n
-        })
+        self.list_page(
+            ListKind::Tracks,
+            params,
+            false,
+            |connection, of| rows::songs(connection, &of.ids),
+            |track, n| track.play_count = n,
+        )
     }
 
     fn locate_in(
