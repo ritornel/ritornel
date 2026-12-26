@@ -156,7 +156,7 @@
 # with the rest of its album, telling the file before a disc's first track, and
 # suggesting albums by the logs of discs ripped without their gaps add 284: 142
 # in the domain, 71 in the audio reader, 68 in the catalogue and 3 in the engine.
-max_shipped_loc = 245767
+max_shipped_loc = 245771
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -370,9 +370,9 @@ shipped = true
 # The search by name in the policy, what it searches for and the order of what it
 # finds, and the comparison of files with tracks add 449.
 # An album artist taken from the rest of the album adds 82, layouts of files
-# without their gaps and with one before the first track 50, and one artist
+# without their gaps and with one before the first track 54, and one artist
 # written in several ways 10.
-max_loc = 14432
+max_loc = 14436
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0

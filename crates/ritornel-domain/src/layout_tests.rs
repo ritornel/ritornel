@@ -908,9 +908,10 @@ fn reference_quadratic_layouts(
                     && files.all(|file| any_present && !file.present || layout.has(file.item))
             };
             for layout in describe(&folder.files, &items) {
-                if covers_folder(&layout)
-                    && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
-                {
+                let is_same = |had: &Layout| had.disc_id == layout.disc_id;
+                let has_it = layouts.iter().any(|had| is_same(had) && had.places_files());
+                if covers_folder(&layout) && !has_it {
+                    layouts.retain(|had| !is_same(had));
                     layouts.push(layout);
                 }
             }
@@ -1208,6 +1209,45 @@ mod pregap {
             let found = one("Set/CD1", files.clone(), above(320));
             assert_eq!((found.len(), found[0].pregap), (1, Some(item_key(100))));
             assert_eq!(one("Set/CD1", files, above(321)), []);
+        }
+    }
+
+    /// The sheet has the gaps that the files lack, so it is of the log's disc
+    /// but places none of them.
+    #[test]
+    fn log_above_counts_beside_a_sheet_that_places_no_file() {
+        let songs = short_by([75, 110, 0, 0, 0, 0]);
+        let sheet = cue_per_track(&songs)
+            .replace("TRACK 02 AUDIO", "TRACK 02 AUDIO\n    PREGAP 00:01:00")
+            .replace("TRACK 03 AUDIO", "TRACK 03 AUDIO\n    PREGAP 00:01:35");
+        let late = sheet.replace("TRACK 01 AUDIO", "TRACK 01 AUDIO\n    PREGAP 00:04:20");
+        let hidden = after("00 - Hidden Track.flac", Some(1), 320, songs.clone());
+        for (files, sheet, shift, pregap) in [
+            (songs, sheet, 0, None),
+            (hidden, late, 320, Some(item_key(100))),
+        ] {
+            let log = |folder, revision| (folder, sidecar(revision, "a.log", &eac_table(shift)));
+            for (printed, provisional) in [("", false), ("REM DISCID 12345678\n", true)] {
+                let cue = sidecar(2, "a.cue", &format!("{printed}{sheet}"));
+                let cue = ("Set/CD1", cue);
+                let [alone] =
+                    <[_; 1]>::try_from(one("Set/CD1", files.clone(), vec![cue.clone()])).unwrap();
+                assert_eq!(
+                    (alone.provisional, alone.places_files()),
+                    (provisional, false)
+                );
+
+                let both = one("Set/CD1", files.clone(), vec![log("Set", 1), cue]);
+                let [found] = <[_; 1]>::try_from(both).unwrap();
+                assert_eq!(found.disc_id, alone.disc_id);
+                assert_eq!(found.found, [(Method::Log, rev_key(1))]);
+                assert_eq!((found.provisional, found.pregap), (false, pregap));
+                assert_eq!(found.gapless, (101..=106).map(item_key).collect::<Vec<_>>());
+            }
+            // One in the folder that places the files stays.
+            let logs = vec![log("Set", 1), log("Set/CD1", 3)];
+            let [found] = <[_; 1]>::try_from(one("Set/CD1", files, logs)).unwrap();
+            assert_eq!(found.found, [(Method::Log, rev_key(3))]);
         }
     }
 

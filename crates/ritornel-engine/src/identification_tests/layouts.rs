@@ -57,6 +57,45 @@ async fn disc_without_its_gaps_is_only_suggested() {
     }
 }
 
+/// The sheet beside the files is of the log's disc, but has the gaps they lack.
+#[test]
+fn log_above_gives_the_disc_that_a_sheet_does_not_place() {
+    let mut sheet = String::new();
+    for ((title, _), (number, gap)) in GAPLESS.iter().zip([(1, 0), (2, 75), (3, 110)]) {
+        sheet.push_str(&format!(
+            "FILE \"{number:0>2} {title}.aiff\" WAVE\n  TRACK {number:0>2} AUDIO\n    \
+             PREGAP 00:{:0>2}:{:0>2}\n    INDEX 01 00:00:00\n",
+            gap / 75,
+            gap % 75
+        ));
+    }
+    let late = sheet.replacen("PREGAP 00:00:00", "PREGAP 00:04:20", 1);
+    for (sheet, start) in [(sheet, 0), (late, 320)] {
+        for printed in ["", "REM DISCID 12345678\n"] {
+            let mut rig = Rig::new();
+            let folder = format!("{FOLDER}/CD1");
+            let album = ("TALB", "Tin Weather");
+            files(&mut rig, &folder, &GAPLESS, 10, &[album]);
+            if start > 0 {
+                let tags = [("TPE1", "Moss Arcade"), ("TRCK", "0"), album];
+                let path = format!("{folder}/00 - Tin Overture.aiff");
+                write(&mut rig, &path, &aiff(start, 40, &tags));
+            }
+            let cue = format!("{printed}{sheet}");
+            write(&mut rig, &format!("{folder}/a.cue"), cue.as_bytes());
+            let text = log(&LOGGED, start);
+            write(&mut rig, &format!("{FOLDER}/rip.log"), text.as_bytes());
+            rig.scan();
+            let expected = Disc {
+                tocs: vec![toc(&LOGGED, start.into())],
+                gapless: true,
+                ..disc(&LOGGED, usize::from(start > 0))
+            };
+            assert_eq!(only(&rig).discs, [expected], "{start} {printed}");
+        }
+    }
+}
+
 #[test]
 fn only_a_disc_without_its_gaps_is_written_as_one() {
     let json = |songs| serde_json::to_string(&beside_the_log(songs).discs).unwrap();

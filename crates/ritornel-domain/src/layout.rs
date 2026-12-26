@@ -346,6 +346,11 @@ impl Layout {
         !self.provisional && (!self.tracks.is_empty() || self.whole_file.is_some())
     }
 
+    /// Whether it places the files, to the sector or without their gaps.
+    fn places_files(&self) -> bool {
+        self.is_exact() || !self.gapless.is_empty()
+    }
+
     /// Whether it says where on the disc this file is.
     fn has(&self, file: SourceItemKey) -> bool {
         let of_tracks = self.tracks.iter().chain(&self.gapless);
@@ -438,9 +443,12 @@ pub fn layouts(
                     && files.all(|file| any_present && !file.present || layout.has(file.item))
             };
             for layout in describe(&folder.files, &items) {
-                if covers_folder(&layout)
-                    && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
-                {
+                let is_same = |had: &Layout| had.disc_id == layout.disc_id;
+                let has_it = layouts.iter().any(|had| is_same(had) && had.places_files());
+                if covers_folder(&layout) && !has_it {
+                    // One of the same disc that places no file, such as that of a
+                    // CUE sheet with gaps the files lack, gives way to it.
+                    layouts.retain(|had| !is_same(had));
                     layouts.push(layout);
                 }
             }
