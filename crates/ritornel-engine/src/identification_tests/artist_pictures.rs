@@ -205,6 +205,16 @@ fn joint_credit_uses_each_name_and_leaves_out_the_track_artist() {
 }
 
 #[test]
+fn symbols_and_title_placeholders_can_name_artists() {
+    for name in ["!!!", "Untitled", "NA"] {
+        let rig = single(&[("TPE2", name)], "rip.log", &log(&FIRST, 0));
+        choose(&rig.library, 1, open(&rig)["Tin Weather"], "1").unwrap();
+        credit(&rig, "1", vec![person(name, FIRST_ID)]);
+        check(&rig, &[(name, FIRST_ID)]);
+    }
+}
+
+#[test]
 fn compilation_does_not_take_a_solo_credit() {
     let rig = single(&[("TPE2", "Various Artists")], "rip.log", &log(&FIRST, 0));
     choose(&rig.library, 1, open(&rig)["Tin Weather"], "1").unwrap();
