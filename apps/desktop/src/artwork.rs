@@ -6,11 +6,13 @@ mod card;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Subscription, Task, Window,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Subscription, Task,
+    Window,
 };
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{ArtworkChoose, ArtworkLook, ArtworkOffersCall, ArtworkUndo};
@@ -33,6 +35,7 @@ struct Labels {
     removed: &'static str,
     restored: &'static str,
     picked: &'static str,
+    changed: &'static str,
 }
 
 const COVER: Labels = Labels {
@@ -42,6 +45,7 @@ const COVER: Labels = Labels {
     removed: "Cover removed",
     restored: "Automatic cover restored",
     picked: "Cover set to",
+    changed: "Cover changed",
 };
 
 pub(crate) struct Artwork {
@@ -62,21 +66,43 @@ impl Artwork {
         notices: Entity<Notices>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut library = link.read(cx).net().and_then(|net| net.library_id);
+        let (mut holds, mut library) = link
+            .read(cx)
+            .net()
+            .map_or((false, None), |net| (net.holds, net.library_id));
         cx.subscribe(&link, move |this: &mut Self, _, event: &LinkEvent, cx| {
-            let next = match event {
+            let net = match event {
                 LinkEvent::Server(_) => return,
-                LinkEvent::Restated(net) if library == net.library_id && permitted(net) => return,
-                LinkEvent::Restated(net) | LinkEvent::Connected(net) => net.library_id,
+                LinkEvent::Restated(net) | LinkEvent::Connected(net) => Some(net),
                 LinkEvent::Away => None,
             };
-            library = next;
-            if let Some(card) = this.chooser() {
-                card.update(cx, |_, cx| cx.emit(Done(None)));
+            let switched = net.is_some_and(|net| {
+                let switched = crate::net::library_switched(holds, library, net);
+                library = if switched || !holds {
+                    net.library_id
+                } else {
+                    net.library_id.or(library)
+                };
+                holds = net.holds;
+                switched
+            });
+            let available = net.filter(|net| permitted(net));
+            if switched {
+                this.decisions.clear();
             }
-            this.decisions.clear();
-            this.writing = None;
-            this.notices.update(cx, |n, cx| n.clear_undo(cx));
+            if switched || available.is_none() {
+                this.writing = None;
+                this.notices.update(cx, |n, cx| n.clear_undo(cx));
+            }
+            if let Some(card) = this.chooser() {
+                card.update(cx, |card, cx| {
+                    if switched {
+                        cx.emit(CardEvent::Close);
+                    } else {
+                        card.refresh(available.cloned(), cx);
+                    }
+                });
+            }
         })
         .detach();
         Self {
@@ -147,20 +173,31 @@ impl Artwork {
         let focus = card.read(cx).focus.clone();
         window.focus(&focus, cx);
         ritornel_ui::set_modal(Some(focus), window, cx);
-        let done = cx.subscribe_in(&card, window, move |this, card, done: &Done, window, cx| {
-            this.active = None;
-            ritornel_ui::set_modal(None, window, cx);
-            if let Some(saved) = &saved {
-                window.focus(saved, cx);
-            }
-            if let Some((params, message)) = &done.0
-                && let Some(net) = this.available(cx)
-                && net.same_session(&card.read(cx).net)
-            {
-                this.choose(net, subject, params.clone(), message.clone(), cx);
-            }
-            cx.notify();
-        });
+        let done = cx.subscribe_in(
+            &card,
+            window,
+            move |this, card, event, window, cx| match event {
+                CardEvent::Choose(params, message) => {
+                    if let Some(net) = this.available(cx)
+                        && card
+                            .read(cx)
+                            .net
+                            .as_ref()
+                            .is_some_and(|n| n.same_session(&net))
+                    {
+                        this.choose(net, subject, params.clone(), message.clone(), cx);
+                    }
+                }
+                CardEvent::Close => {
+                    this.active = None;
+                    ritornel_ui::set_modal(None, window, cx);
+                    if let Some(saved) = &saved {
+                        window.focus(saved, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
         self.active = Some((card, done));
         cx.notify();
     }
@@ -184,6 +221,12 @@ impl Artwork {
             let result = write.await;
             let _ = this.update(cx, |state, cx| {
                 state.writing = None;
+                if let Some(card) = state.chooser() {
+                    if stale(&result) {
+                        return card.update(cx, |card, cx| card.read(cx));
+                    }
+                    card.update(cx, |_, cx| cx.emit(CardEvent::Close));
+                }
                 let id = match result {
                     Ok(Ok(chosen)) => chosen.decision_id,
                     _ => return state.failure(result, cx),
@@ -220,7 +263,11 @@ impl Artwork {
             let result = write.await;
             let _ = this.update(cx, |state, cx| {
                 state.writing = None;
-                if matches!(&result, Ok(Ok(_))) || stale(&result) {
+                if matches!(&result, Ok(Ok(_)))
+                    || matches!(&result, Ok(Err(Error::Call(rpc))) if matches!(
+                        rpc.known_kind(), ErrorCode::PlanStale | ErrorCode::Invalid
+                    ))
+                {
                     state.decisions.retain(|(_, decision)| *decision != id);
                 }
                 if !matches!(&result, Ok(Ok(_))) {
@@ -246,22 +293,27 @@ fn stale<T>(result: &Answer<T>) -> bool {
     matches!(result, Ok(Err(Error::Call(rpc))) if rpc.known_kind() == ErrorCode::PlanStale)
 }
 
-struct Done(Option<(ArtworkChooseParams, String)>);
+enum CardEvent {
+    Close,
+    Choose(ArtworkChooseParams, String),
+}
 
 pub(crate) struct Chooser {
-    net: Arc<Net>,
+    net: Option<Arc<Net>>,
+    scroll: ScrollHandle,
+    revealed: Rc<RefCell<Option<FocusHandle>>>,
     pub(crate) focus: FocusHandle,
     subject: ArtworkSubject,
     labels: Labels,
     offers: Option<ArtworkOffers>,
     pictures: ImageCache,
-    reading: bool,
+    reading: Option<Task<()>>,
     again: bool,
-    looking: bool,
+    lookup: Option<Task<()>>,
     problem: Option<&'static str>,
 }
 
-impl EventEmitter<Done> for Chooser {}
+impl EventEmitter<CardEvent> for Chooser {}
 
 impl Chooser {
     fn new(
@@ -289,41 +341,58 @@ impl Chooser {
         })
         .detach();
         let mut card = Self {
-            net,
+            net: Some(net),
+            scroll: ScrollHandle::new(),
+            revealed: Rc::default(),
             focus,
             subject,
             labels,
             offers: None,
             pictures: ImageCache::scans(),
-            reading: false,
+            reading: None,
             again: false,
-            looking: false,
+            lookup: None,
             problem: None,
         };
         card.read(cx);
         card
     }
 
+    // A new session or a restarted hub can leave either reply outstanding.
+    fn refresh(&mut self, net: Option<Arc<Net>>, cx: &mut Context<Self>) {
+        self.reading = None;
+        self.lookup = None;
+        self.again = false;
+        self.pictures.reset_session();
+        self.net = net;
+        if self.net.is_some() {
+            self.problem = None;
+            self.read(cx);
+        } else {
+            self.offers = None;
+            self.problem = Some("Artwork unavailable");
+        }
+        cx.notify();
+    }
+
     // Coalesce bursts, including changes sent while the first read is on the wire.
     fn read(&mut self, cx: &mut Context<Self>) {
-        if self.reading {
+        let Some(net) = &self.net else { return };
+        if self.reading.is_some() {
             self.again = true;
             return;
         }
-        self.reading = true;
         let params = ArtworkOffersParams {
             subject: self.subject,
         };
-        let client = self.net.client.clone();
-        let read = self
-            .net
+        let client = net.client.clone();
+        let read = net
             .rt()
             .spawn(async move { client.call::<ArtworkOffersCall>(&params).await });
-        cx.spawn(async move |this, cx| {
+        self.reading = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
             let _ = this.update(cx, |card, cx| {
-                card.reading = false;
-                card.looking = false;
+                card.reading = None;
                 if let Ok(Ok(mut offers)) = answer
                     && let Some(&target) = offers.target.known()
                 {
@@ -343,66 +412,71 @@ impl Chooser {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn look(&mut self, target: ritornel_contract::ArtworkTarget, cx: &mut Context<Self>) {
-        self.looking = true;
-        let client = self.net.client.clone();
-        let look = self.net.rt().spawn(async move {
+        let Some(net) = &self.net else { return };
+        let client = net.client.clone();
+        let look = net.rt().spawn(async move {
             let params = ArtworkLookParams {
                 command_id: idempotency_key()?.into(),
                 target,
             };
             client.call::<ArtworkLook>(&params).await
         });
-        cx.spawn(async move |this, cx| {
+        self.lookup = Some(cx.spawn(async move |this, cx| {
             let answer = look.await;
             let _ = this.update(cx, |card, cx| {
+                card.lookup = None;
                 match answer {
                     Ok(Ok(result)) => {
-                        card.looking = result.looking;
                         if result.looking {
                             card.read(cx);
                         }
                     }
                     _ => {
-                        card.looking = false;
                         card.problem = Some("Lookup unavailable");
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// Bind the write to what was drawn. A new reply can be in the model
     /// before its frame has replaced the one under the pointer.
     fn select(
         &self,
-        choice: ArtworkChoice,
+        choice: Option<ArtworkChoice>,
         text: String,
-    ) -> impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + use<> {
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) + Clone + use<> {
+        let owner = cx.entity().downgrade();
         let shown = self
             .offers
             .as_ref()
             .and_then(|o| Some((*o.target.known()?, o.seen.clone())));
-        move |card, _, _, cx| {
-            let Some((target, seen)) = &shown else { return };
-            let Ok(key) = idempotency_key() else {
-                card.problem = Some("Couldn’t change artwork");
-                cx.notify();
-                return;
-            };
-            let params = ArtworkChooseParams {
-                command_id: key.into(),
-                target: *target,
-                seen: seen.clone(),
-                choice: choice.clone(),
-            };
-            cx.emit(Done(Some((params, text.clone()))));
+        move |_, cx| {
+            let _ = owner.update(cx, |card, cx| {
+                let Some(choice) = &choice else {
+                    cx.emit(CardEvent::Close);
+                    return;
+                };
+                let Some((target, seen)) = &shown else { return };
+                let Ok(key) = idempotency_key() else {
+                    card.problem = Some("Couldn’t change artwork");
+                    cx.notify();
+                    return;
+                };
+                let params = ArtworkChooseParams {
+                    command_id: key.into(),
+                    target: *target,
+                    seen: seen.clone(),
+                    choice: choice.clone(),
+                };
+                cx.emit(CardEvent::Choose(params, text.clone()));
+            });
         }
     }
 }

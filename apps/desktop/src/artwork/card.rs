@@ -9,6 +9,7 @@ use ritornel_ui::InteractiveExt as _;
 use super::*;
 use crate::button::{IconShape, IconVariant, icon_button};
 use crate::theme::{self, radius, space, text};
+use crate::words::thousands;
 
 const GAP: f32 = space::XXL;
 
@@ -51,7 +52,7 @@ fn sources(tile: &ArtworkTile) -> String {
 fn details(tile: &ArtworkTile) -> String {
     let mut parts = Vec::new();
     if let Some((w, h)) = tile.width.zip(tile.height) {
-        parts.push(format!("{w} × {h}"));
+        parts.push(format!("{} × {}", thousands(w.into()), thousands(h.into())));
     }
     if tile.cassette_only {
         parts.push("Cassette".into());
@@ -104,9 +105,31 @@ impl Chooser {
         let automatic = manual && tile.is_automatic;
         let source = sources(tile);
         let caption = details(tile);
-        let picture = tile
-            .image_id
-            .and_then(|id| self.pictures.peek(id.into(), pixels));
+        let id = tile.tile_id.clone();
+        let own = tile.kind == ArtworkTileKind::Own;
+        let no_change = tile.is_chosen || (own && !manual);
+        let (choice, message) = if own {
+            (ArtworkChoice::Automatic {}, self.labels.restored.into())
+        } else {
+            let choice = ArtworkChoice::Tile {
+                tile_id: id.clone(),
+            };
+            let message = match tile.sources.first() {
+                Some(scan) if !scan.name.is_empty() => {
+                    format!("{} {}", self.labels.picked, scan.name)
+                }
+                _ => self.labels.changed.into(),
+            };
+            (choice, message)
+        };
+        let activate = self.select((!no_change).then_some(choice), message, cx);
+        let group = gpui::SharedString::from(format!("picture-{id}"));
+        let label = format!("{source} {caption}").trim().to_owned();
+        let picture = tile.image_id.and_then(|id| {
+            self.pictures
+                .peek(id.into(), pixels)
+                .or_else(|| self.pictures.get_any(id.into()))
+        });
         let edge = if selected {
             theme::acc()
         } else {
@@ -121,13 +144,17 @@ impl Chooser {
             .children(picture.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
             .child(
                 div()
+                    .id("well")
+                    .keyboard_button(label, theme::focus_ring())
+                    .keyboard_activate(activate.clone())
+                    .aria_toggled(selected.into())
                     .absolute()
                     .inset_0()
                     .rounded(px(radius::CARD_SM))
                     .border(px(if selected { 2. } else { 1. }))
                     .border_color(edge)
                     .when(!selected, |ring| {
-                        ring.hover(|s| s.border_color(theme::acc()))
+                        ring.group_hover(group.clone(), |s| s.border_color(theme::acc()))
                     }),
             )
             .when(selected, |well| {
@@ -145,27 +172,15 @@ impl Chooser {
                         .child(crate::icons::icon("check", 13., theme::bg())),
                 )
             });
-        let id = tile.tile_id.clone();
-        let own = tile.kind == ArtworkTileKind::Own;
-        let no_change = tile.is_chosen || (own && !manual);
-        let (choice, message) = if own {
-            (ArtworkChoice::Automatic {}, self.labels.restored.into())
-        } else {
-            let choice = ArtworkChoice::Tile {
-                tile_id: id.clone(),
-            };
-            (choice, format!("{} {source}", self.labels.picked))
-        };
         let tile = div()
-            .id(gpui::SharedString::from(format!("picture-{id}")))
+            .id(group.clone())
+            .group(group)
             .debug_selector(move || format!("picture-{id}"))
             .w(px(side))
             .flex_none()
             .flex()
             .flex_col()
-            .rounded(px(radius::CARD_SM))
-            .keyboard_button(format!("{source} {caption}"), theme::focus_ring())
-            .aria_toggled(selected.into())
+            .on_click(move |_, window, cx| activate(window, cx))
             .cursor_pointer()
             .child(well)
             .child(
@@ -197,15 +212,12 @@ impl Chooser {
             .child(
                 div()
                     .min_h(px(18.))
+                    .font_features(crate::bar::tabular())
                     .text_size(px(text::LABEL))
                     .text_color(theme::dim())
                     .child(caption),
             );
-        ritornel_ui::reveal_focus(if no_change {
-            tile.on_click(cx.listener(|_, _, _, cx| cx.emit(Done(None))))
-        } else {
-            tile.on_click(cx.listener(self.select(choice, message)))
-        })
+        ritornel_ui::reveal_focus(tile)
     }
 
     fn action(
@@ -219,6 +231,7 @@ impl Chooser {
             .id(label)
             .debug_selector(move || label.into())
             .h(px(30.))
+            .rounded(px(radius::SM))
             .flex()
             .items_center()
             .font_weight(text::WEIGHT_MEDIUM)
@@ -231,11 +244,12 @@ impl Chooser {
                 {
                     button.text_color(theme::faint())
                 } else {
+                    let activate = self.select(Some(choice), message.into(), cx);
                     button
                         .cursor_pointer()
                         .keyboard_button(label, theme::focus_ring())
                         .hover(|style| style.text_color(theme::acc()))
-                        .on_click(cx.listener(self.select(choice, message.into())))
+                        .on_click(move |_, window, cx| activate(window, cx))
                 }
             })
             .child(label)
@@ -247,16 +261,17 @@ impl Chooser {
         let tiles = offers.map_or(&[][..], |o| o.tiles.as_slice());
         let manual = offers.is_some_and(chosen);
         let layout = Grid::new(size.width.into(), tiles.len());
-        let pixels = self
-            .net
-            .bucket((layout.side * window.scale_factor()).ceil() as u32);
-        self.pictures.set_sizes(&[pixels]);
-        for id in tiles.iter().filter_map(|t| t.image_id) {
-            self.pictures
-                .fetch(&self.net, id.into(), pixels, cx, |card| &mut card.pictures);
-        }
+        let pixels = self.net.as_ref().map_or(0, |net| {
+            let pixels = net.bucket((layout.side * window.scale_factor()).ceil() as u32);
+            self.pictures.set_sizes(&[pixels]);
+            for id in tiles.iter().filter_map(|t| t.image_id) {
+                self.pictures
+                    .fetch(net, id.into(), pixels, cx, |card| &mut card.pictures);
+            }
+            pixels
+        });
         let status = self.problem.map_or_else(
-            || offers.map_or_else(|| "Loading…".into(), |o| progress(o, self.looking)),
+            || offers.map_or_else(|| "Loading…".into(), |o| progress(o, self.lookup.is_some())),
             str::to_owned,
         );
         let labels = self.labels;
@@ -283,13 +298,14 @@ impl Chooser {
                     .variant(IconVariant::Subtle)
                     .icon_size(10.)
                     .shape(IconShape::Circle)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Done(None)))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CardEvent::Close))),
             );
         let grid = div()
             .id("artwork-grid")
             .debug_selector(|| "artwork-grid".into())
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(GAP))
             .flex()
             .flex_col()
@@ -300,6 +316,20 @@ impl Chooser {
                         .map(|t| self.tile(t, manual, layout.side, pixels, cx)),
                 )
             }));
+        let scroll = self.scroll.clone();
+        let grid = ritornel_ui::autoscroll_on_focus(
+            Rc::clone(&self.revealed),
+            grid,
+            move |viewport, target, window, _| {
+                let delta = ritornel_ui::reveal_delta(viewport, target, 0., 8.);
+                let offset = scroll.offset();
+                let y = (offset.y - px(delta)).clamp(-scroll.max_offset().y.max(px(0.)), px(0.));
+                if y != offset.y {
+                    scroll.set_offset(gpui::point(offset.x, y));
+                    window.request_animation_frame();
+                }
+            },
+        );
         let footer = div()
             .debug_selector(|| "artwork-footer".into())
             .flex()
@@ -358,12 +388,12 @@ impl Render for Chooser {
             .justify_center()
             .on_any_mouse_down(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
-                cx.emit(Done(None));
+                cx.emit(CardEvent::Close);
             }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|card, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.emit(Done(None));
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    cx.emit(CardEvent::Close);
                 } else {
                     ritornel_ui::handle_tab_navigation(event, Some(&card.focus), window, cx);
                 }

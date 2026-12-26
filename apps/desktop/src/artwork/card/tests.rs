@@ -44,14 +44,14 @@ fn captions_use_the_surest_edition_on_a_merged_tile() {
     }
     assert_eq!(
         details(&scan),
-        "1200 × 1180 · Cassette · Possibly another edition"
+        "1,200 × 1,180 · Cassette · Possibly another edition"
     );
     scan.sources.extend(tile("c", "iTunes").sources);
-    assert_eq!(details(&scan), "1200 × 1180 · Cassette");
+    assert_eq!(details(&scan), "1,200 × 1,180 · Cassette");
     scan.kind = ArtworkTileKind::Own;
     scan.sources.clear();
     assert_eq!(sources(&scan), "Files");
-    assert_eq!(details(&scan), "1200 × 1180 · Cassette");
+    assert_eq!(details(&scan), "1,200 × 1,180 · Cassette");
 }
 
 #[test]

@@ -1290,7 +1290,9 @@ pub(crate) fn toast(
                     .debug_selector(|| "notice-undo".into())
                     .flex_none()
                     .cursor_pointer()
-                    .keyboard_button("Undo", theme::focus_ring())
+                    .px(px(4.))
+                    .rounded(px(theme::radius::SM))
+                    .keyboard_button("Undo", theme::bg())
                     .hover(|s| s.underline())
                     .on_click(move |_, _, cx| undo(cx))
                     .child("Undo")
@@ -1306,6 +1308,10 @@ pub(crate) fn toast(
         .justify_center()
         .child(
             pill.debug_selector(|| "toast".into())
+                .when(notice.undo.is_some(), |pill| {
+                    pill.occlude()
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                })
                 .max_w(px(width * 0.7))
                 .px(px(16.))
                 .py(px(10.))
@@ -1322,6 +1328,50 @@ pub(crate) fn toast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn undo_blocks_the_button_beneath_it(cx: &mut gpui::TestAppContext) {
+        struct Page {
+            under: Rc<Cell<usize>>,
+            notice: Notice,
+        }
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let under = Rc::clone(&self.under);
+                let width = window.viewport_size().width.into();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(div().id("under").size_full().on_click(move |_, _, _| {
+                        under.set(under.get() + 1);
+                    }))
+                    .child(toast(&self.notice, false, width, true, window))
+            }
+        }
+        let under = Rc::new(Cell::new(0));
+        let undo = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let clicks = Rc::clone(&undo);
+            Page {
+                under: Rc::clone(&under),
+                notice: Notice {
+                    text: "Cover changed".into(),
+                    mark: None,
+                    hub_away: false,
+                    since: Instant::now(),
+                    undo: Some(Rc::new(move |_| clicks.set(clicks.get() + 1))),
+                },
+            }
+        });
+        assert!(cx.refresh().is_ok());
+        let button = cx
+            .debug_bounds("notice-undo")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert_eq!((undo.get(), under.get()), (1, 0));
+        cx.simulate_click(gpui::point(px(10.), px(10.)), gpui::Modifiers::none());
+        assert_eq!((undo.get(), under.get()), (1, 1));
+    }
 
     struct Host(Entity<PlayerBar>);
 
