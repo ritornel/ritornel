@@ -117,6 +117,7 @@ pub(crate) struct Album {
     player: Entity<Player>,
     album: AlbumRef,
     tracks: Entity<Tracks>,
+    track_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// A song search found, still to be brought into view.
     bring: bool,
     /// The thing whose menu is open, or closing, as the page began to draw.
@@ -229,6 +230,7 @@ impl Album {
             player: player.clone(),
             album,
             tracks: cx.new(|cx| Tracks::new(player.clone(), cx)),
+            track_bounds: Rc::default(),
             bring: false,
             menued: None,
             row,
@@ -740,6 +742,13 @@ impl Album {
         layout.bounds(self.scroll.read(cx).shown())
     }
 
+    pub(crate) fn tracks_under_notice(&self, height: f32) -> bool {
+        let bottom = px(height - crate::upnext::BOTTOM);
+        self.track_bounds
+            .get()
+            .is_some_and(|bounds| bounds.top() < bottom && bounds.bottom() > bottom - px(40.))
+    }
+
     /// The best cover there is now, for the journey back.
     pub(crate) fn best_cover(&self) -> Option<Arc<RenderImage>> {
         self.large
@@ -1055,6 +1064,42 @@ fn ease(start: Instant, ms: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
+fn web_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url
+            .parse::<hyper::Uri>()
+            .is_ok_and(|uri| uri.host().is_some_and(|h| !h.is_empty()))
+}
+
+pub(crate) fn cover_credit(
+    source: &ritornel_contract::CoverSource,
+) -> Option<impl IntoElement + use<>> {
+    let credit = source
+        .credit
+        .as_ref()
+        .filter(|text| !text.trim().is_empty())?;
+    let url = source.credit_url.clone().filter(|s| web_url(s));
+    Some(
+        div()
+            .id("cover-credit")
+            .self_start()
+            .max_w_full()
+            .debug_selector(|| "cover-credit".into())
+            .mt(px(4.))
+            .h(px(18.))
+            .truncate()
+            .text_size(px(theme::text::LABEL))
+            .text_color(theme::faint())
+            .when_some(url, |line, url| {
+                line.cursor_pointer()
+                    .keyboard_button(credit.clone(), theme::focus_ring())
+                    .hover(|s| s.underline().text_color(theme::ink()))
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            })
+            .child(credit.clone()),
+    )
+}
+
 impl Render for Album {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (width, viewport) = viewport_of(window);
@@ -1118,6 +1163,7 @@ impl Render for Album {
         let ringed =
             crate::menu::strength(self.menued.as_ref(), &format!("cover:{}", self.album.id()));
         if let Some(page) = &self.page {
+            let release = page.release_id;
             let (album, title, credit) = (
                 self.album,
                 page.tile
@@ -1129,7 +1175,8 @@ impl Render for Album {
             cover_box =
                 cover_box.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();
-                    let entries = crate::menu::record_entries(album, &title, credit.as_ref(), cx);
+                    let entries =
+                        crate::menu::cover_entries(album, release, &title, credit.as_ref(), cx);
                     crate::menu::popup(
                         format!("cover:{}", album.id()),
                         entries,
@@ -1176,6 +1223,24 @@ impl Render for Album {
                 )
             })
         });
+        let credit = page
+            .as_ref()
+            .and_then(|p| p.cover_source.as_ref())
+            .and_then(cover_credit);
+        let gap = if credit.is_some() { 8. } else { 30. };
+        let cover_box = div()
+            .w(px(side))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(cover_box)
+            .when_some(credit, |column, credit| {
+                if beside {
+                    column.child(credit)
+                } else {
+                    column.child(ritornel_ui::reveal_focus(credit))
+                }
+            });
         let mut fixed = None;
         if beside {
             fixed = Some(
@@ -1187,7 +1252,7 @@ impl Render for Album {
                     .flex()
                     .flex_col()
                     .child(cover_box)
-                    .children(years.map(|years| div().mt(px(30.)).child(years))),
+                    .children(years.map(|years| div().mt(px(gap)).child(years))),
             );
         } else {
             body = body.child(
@@ -1214,6 +1279,10 @@ impl Render for Album {
             let tracks = self.tracks.clone();
             let versions = self.versions(page, cx);
             self.more_pictures(more_columns(tracks_width), window.scale_factor(), cx);
+            let tracks = div()
+                .relative()
+                .child(tracks)
+                .child(ritornel_ui::capture_bounds(self.track_bounds.clone()));
             body = body.child(tracks).children(versions).children(self.more(
                 page,
                 tracks_width,
@@ -1658,6 +1727,55 @@ mod tests {
                             == Some("Local Change 11")
                 })
         });
+    }
+
+    #[test]
+    fn credit_links_require_a_web_address() {
+        for link in ["https://example.org/release/1", "http://example.org/"] {
+            assert!(web_url(link));
+        }
+        for link in [
+            "file:///album",
+            "javascript:void(0)",
+            "https://",
+            "http:///path",
+            "",
+        ] {
+            assert!(!web_url(link));
+        }
+    }
+
+    #[gpui::test]
+    fn source_credit_opens_the_release(cx: &mut gpui::TestAppContext) {
+        let url = "https://example.org/release/2";
+        let mut album = album_json(1, "Blue Canvas");
+        if let Some(page) = album.as_object_mut() {
+            page.insert(
+                "coverSource".into(),
+                serde_json::json!({
+                    "source": "discogs", "editionUnsure": false,
+                    "credit": "Data provided by Discogs", "creditUrl": url
+                }),
+            );
+        }
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("albums.get".into(), Ok(album)));
+        let (net, _) = hub(Vec::new(), answers);
+        let (page, cx) = open(net, cx);
+        until(cx, "album loaded", |cx| {
+            page.read_with(cx, |page, _| page.ready())
+        });
+        for width in [800., 1400.] {
+            cx.simulate_resize(size(px(width), px(850.)));
+            assert!(cx.refresh().is_ok());
+            let line = cx.debug_bounds("cover-credit");
+            assert!(line.is_some());
+            cx.simulate_click(line.unwrap_or_default().center(), gpui::Modifiers::none());
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
     }
 
     #[gpui::test]

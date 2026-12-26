@@ -1267,6 +1267,7 @@ fn risen(shown: f32, still: bool) -> (f32, f32) {
 /// centred, after its mark if it has one, that comes up a short hop.
 pub(crate) fn toast(
     notice: &Notice,
+    above_tracks: bool,
     width: f32,
     still: bool,
     window: &mut Window,
@@ -1278,17 +1279,39 @@ pub(crate) fn toast(
     let (hop, opacity) = risen(shown, still);
     let pill = match notice.mark {
         Some(mark) => crate::marks::said_on_ink(mark, notice.text.clone()),
-        None => div().truncate().child(notice.text.clone()),
+        None => div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::XL))
+            .child(div().min_w_0().truncate().child(notice.text.clone()))
+            .children(notice.undo.clone().map(|undo| {
+                div()
+                    .id("notice-undo")
+                    .debug_selector(|| "notice-undo".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .px(px(4.))
+                    .rounded(px(theme::radius::SM))
+                    .keyboard_button("Undo", theme::bg())
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| undo(cx))
+                    .child("Undo")
+            })),
     };
     div()
         .absolute()
         .left_0()
         .w(px(width))
-        .bottom(px(TOAST - hop))
+        .when(above_tracks, |t| t.top(px(crate::upnext::TOP + hop)))
+        .when(!above_tracks, |t| t.bottom(px(TOAST - hop)))
         .flex()
         .justify_center()
         .child(
             pill.debug_selector(|| "toast".into())
+                .when(notice.undo.is_some(), |pill| {
+                    pill.occlude()
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                })
                 .max_w(px(width * 0.7))
                 .px(px(16.))
                 .py(px(10.))
@@ -1305,6 +1328,50 @@ pub(crate) fn toast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn undo_blocks_the_button_beneath_it(cx: &mut gpui::TestAppContext) {
+        struct Page {
+            under: Rc<Cell<usize>>,
+            notice: Notice,
+        }
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let under = Rc::clone(&self.under);
+                let width = window.viewport_size().width.into();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(div().id("under").size_full().on_click(move |_, _, _| {
+                        under.set(under.get() + 1);
+                    }))
+                    .child(toast(&self.notice, false, width, true, window))
+            }
+        }
+        let under = Rc::new(Cell::new(0));
+        let undo = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let clicks = Rc::clone(&undo);
+            Page {
+                under: Rc::clone(&under),
+                notice: Notice {
+                    text: "Cover changed".into(),
+                    mark: None,
+                    hub_away: false,
+                    since: Instant::now(),
+                    undo: Some(Rc::new(move |_| clicks.set(clicks.get() + 1))),
+                },
+            }
+        });
+        assert!(cx.refresh().is_ok());
+        let button = cx
+            .debug_bounds("notice-undo")
+            .unwrap_or_else(|| unreachable!());
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert_eq!((undo.get(), under.get()), (1, 0));
+        cx.simulate_click(gpui::point(px(10.), px(10.)), gpui::Modifiers::none());
+        assert_eq!((undo.get(), under.get()), (1, 1));
+    }
 
     struct Host(Entity<PlayerBar>);
 
@@ -1444,7 +1511,7 @@ mod tests {
                 div()
                     .size_full()
                     .relative()
-                    .child(toast(&self.0, width, true, window))
+                    .child(toast(&self.0, false, width, true, window))
             }
         }
         let mut drawn = |mark: Option<crate::marks::Mark>| {
@@ -1453,6 +1520,7 @@ mod tests {
                     text: "That did not work".into(),
                     mark,
                     hub_away: false,
+                    undo: None,
                     since: Instant::now(),
                 })
             });

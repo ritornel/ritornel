@@ -187,6 +187,11 @@ pub(crate) struct Link {
 
 impl EventEmitter<LinkEvent> for Link {}
 
+/// Only an open chooser needs to hear about offers. These can arrive
+/// without a revision change and must not wake every library page.
+pub(crate) struct OffersChanged;
+impl EventEmitter<OffersChanged> for Link {}
+
 /// How long to wait before each look after one that found nothing. The
 /// last repeats.
 const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
@@ -557,19 +562,7 @@ impl Link {
                         continue;
                     }
                 };
-                if is_of_lookups_alone(&event) {
-                    continue;
-                }
-                if link
-                    .update(cx, |link, cx| {
-                        let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
-                        cx.emit(LinkEvent::Server(event));
-                        if restated {
-                            link.restate(cx);
-                        }
-                    })
-                    .is_err()
-                {
+                if link.update(cx, |link, cx| link.forward(event, cx)).is_err() {
                     return;
                 }
             }
@@ -588,6 +581,25 @@ impl Link {
         }));
     }
 
+    pub(crate) fn forward(&mut self, event: Event, cx: &mut Context<Self>) {
+        if let Event::Library(change) = &event
+            && change
+                .changed
+                .iter()
+                .any(|of| matches!(of, LibraryChange::Artwork | LibraryChange::ArtworkOffers))
+        {
+            cx.emit(OffersChanged);
+        }
+        if is_of_lookups_alone(&event) {
+            return;
+        }
+        let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
+        cx.emit(LinkEvent::Server(event));
+        if restated {
+            self.restate(cx);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn connect(&mut self, net: Arc<Net>, events: EventReceiver, cx: &mut Context<Self>) {
         self.connected(net, events, false, cx);
@@ -595,9 +607,8 @@ impl Link {
 }
 
 /// Whether an event says only that an album was matched, or a match decided
-/// about, that its credits changed, or the covers that it can show, which nothing
-/// in this app shows. A library whose albums are being looked up sends one every
-/// half a minute.
+/// about, that its credits changed, or the covers that it can show. None of
+/// these changes what the ordinary library pages show.
 fn is_of_lookups_alone(event: &Event) -> bool {
     use LibraryChange::{ArtworkOffers, Credits, Identification};
     let is_of_lookups = |of: &LibraryChange| matches!(of, Identification | Credits | ArtworkOffers);
