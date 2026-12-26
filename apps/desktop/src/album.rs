@@ -1071,7 +1071,9 @@ fn web_url(url: &str) -> bool {
             .is_ok_and(|uri| uri.host().is_some_and(|h| !h.is_empty()))
 }
 
-fn cover_credit(source: &ritornel_contract::CoverSource) -> Option<impl IntoElement + use<>> {
+pub(crate) fn cover_credit(
+    source: &ritornel_contract::CoverSource,
+) -> Option<impl IntoElement + use<>> {
     let credit = source
         .credit
         .as_ref()
@@ -1080,6 +1082,8 @@ fn cover_credit(source: &ritornel_contract::CoverSource) -> Option<impl IntoElem
     Some(
         div()
             .id("cover-credit")
+            .self_start()
+            .max_w_full()
             .debug_selector(|| "cover-credit".into())
             .mt(px(4.))
             .h(px(18.))
@@ -1230,7 +1234,13 @@ impl Render for Album {
             .flex()
             .flex_col()
             .child(cover_box)
-            .children(credit);
+            .when_some(credit, |column, credit| {
+                if beside {
+                    column.child(credit)
+                } else {
+                    column.child(ritornel_ui::reveal_focus(credit))
+                }
+            });
         let mut fixed = None;
         if beside {
             fixed = Some(
