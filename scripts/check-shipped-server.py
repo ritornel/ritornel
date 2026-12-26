@@ -125,6 +125,12 @@ def check_no_test_hooks(binary: Path) -> bytes:
     return data
 
 
+def check_no_sandbox(binary: Path, data: bytes) -> None:
+    """A shipped app takes no `--sandbox` (`parse_args` in the app's `main.rs`)."""
+    if b"--sandbox needs --data-dir" in data:
+        fail(f"{binary} takes --sandbox: built with dev-tools")
+
+
 def check_windows_desktop_icon(binary: Path, data: bytes) -> bool:
     """On Windows, when `binary` is a PE executable, verify it embeds icon group
     ID 1 (what `gpui-pre-windows` loads) with all standard 32-bit sizes and that
@@ -290,6 +296,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.desktop is not None:
         data = check_no_test_hooks(args.desktop)
+        check_no_sandbox(args.desktop, data)
         checked_icon = check_windows_desktop_icon(args.desktop, data)
         detail = " and embeds the Windows app icon" if checked_icon else ""
         print(f"check-shipped-server: {args.desktop} contains no test controls{detail}")

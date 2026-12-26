@@ -32,8 +32,21 @@
 #                                          with the pinned ffmpeg in
 #                                          apps/desktop/.tones, played
 #                                          into nothing
+#   scripts/desktop.sh sandbox --dir <dir> [--name <label>] [--port <port>]
+#                      [--music <folder>] [--reset] [--no-lookups]
+#                      [--discogs-token <file>] [--config <toml>]
+#                                          run it, marked in amber, on a
+#                                          silent server with a data and a home
+#                                          directory of its own in <dir>, which
+#                                          is kept for the next run. --music
+#                                          scans a folder into a new library and
+#                                          only reads it; without it the app
+#                                          opens as on a first run. --reset
+#                                          empties <dir> first. Prints the
+#                                          server's address and ID and its data
+#                                          directory
 #
-# With RITORNEL_OFFSCREEN=1, `run` and `tones` open their windows on a
+# With RITORNEL_OFFSCREEN=1, `run`, `tones` and `sandbox` open their windows on a
 # display no one sees, out of the Dock and never taking the keyboard, so
 # that someone can go on using the Mac meanwhile. If RITORNEL_TEST_DISPLAY
 # is set it is used as given; otherwise `hidden-display ensure` is called
@@ -129,7 +142,18 @@ build_run() {
     fi
 }
 
-# Starts a silent server and waits until it can be found. Only `run` needs invent.
+# Starts the server this command runs, and waits until it can be found.
+start() {
+    # The server stops when its standard input closes: when this script ends.
+    exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
+    log=$(mktemp)
+    "$@" <&3 >>"$log" 2> >(tee -a "$log" >&2) &
+    served=$!
+    trap 'kill $served 2>/dev/null; rm -f "$log"' EXIT
+    wait_for_server "$served" "$log" 100
+}
+
+# Starts a silent server on a demo library. Only `run` needs invent.
 serve() {
     data=${data:-$app/.invented/data}
     server=$(build_server --release "$@")
@@ -138,14 +162,129 @@ serve() {
         "$server" invent --data-dir "$data" --root "$app/.invented/root" --albums 8600 --showcase
         touch "$data/.invented"
     fi
-    # The server stops when its standard input closes: when this script ends.
-    exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
-    log=$(mktemp)
-    "$server" serve --owned --data-dir "$data" --no-media-session --no-lookups \
-        --listen 127.0.0.1:0 --output null --log-level warn ${RITORNEL_GPUI_SERVE_ARGS:-} <&3 >>"$log" 2> >(tee -a "$log" >&2) &
-    served=$!
-    trap 'kill $served 2>/dev/null; rm -f "$log"' EXIT
-    wait_for_server "$served" "$log" 100
+    start "$server" serve --owned --data-dir "$data" --no-media-session --no-lookups \
+        --listen 127.0.0.1:0 --output null --log-level warn ${RITORNEL_GPUI_SERVE_ARGS:-}
+}
+
+die() {
+    echo "$1" >&2
+    exit 1
+}
+
+port_free() {
+    # Asked here because macOS lets one address of a port that is taken on all
+    # of them be taken again.
+    ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null || die "Port $1 is taken: choose another with --port."
+}
+
+# A server probes the speakers its config.toml names even on loopback, and no
+# flag turns that off. A file that cannot be read is refused too.
+names_no_speakers() {
+    python3 -c 'import sys, tomllib
+if tomllib.load(open(sys.argv[1], "rb")).get("external_players"):
+    sys.exit("It names external_players, which a sandbox must not reach: remove them.")' "$1" \
+        || die "A sandbox cannot use $1."
+}
+
+sandbox() {
+    local dir='' label=Sandbox port=4791 music='' token='' config='' reset='' no_lookups=''
+    local path name desktop server ctl clean
+    while (($#)); do
+        case $1 in
+            --reset) reset=1 && shift && continue ;;
+            --no-lookups) no_lookups=1 && shift && continue ;;
+            --dir | --name | --port | --music | --discogs-token | --config) ;;
+            *) die "unknown argument $1" ;;
+        esac
+        [[ ${2:-} == *[![:space:]]* ]] || die "$1 needs a value"
+        case $1 in
+            --dir) dir=$2 ;;
+            --name) label=$2 ;;
+            --port) port=$2 ;;
+            --music) music=$(cd -- "$2" && pwd -P) ;;
+            --discogs-token) token=$2 ;;
+            --config) config=$2 ;;
+        esac
+        shift 2
+    done
+    [[ -n $dir ]] || die "sandbox needs --dir"
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || die "--port needs a port number, up to 65535"
+    for path in "$token" "$config"; do
+        [[ -z $path || -f $path ]] || die "no file at $path"
+    done
+    # The files themselves, since --reset may delete a link to one.
+    [[ -z $token ]] || token=$(realpath -- "$token")
+    [[ -z $config ]] || config=$(realpath -- "$config")
+    [[ -z $config ]] || names_no_speakers "$config"
+    hide
+
+    # Only a new folder, an empty one or an earlier sandbox is ever written to.
+    mkdir -p -- "$dir"
+    dir=$(cd -- "$dir" && pwd -P)
+    if [[ -L $dir/.ritornel-sandbox || ! -f $dir/.ritornel-sandbox ]]; then
+        [[ -z $(ls -A -- "$dir") ]] || die "$dir is not empty and is not a sandbox: nothing was changed."
+        touch "$dir/.ritornel-sandbox"
+    fi
+    data=$dir/data
+    [[ ! -L $data && ! -L $dir/home && ! -L $dir/bin && ! -L $dir/backups ]] \
+        || die "$dir holds a link out of the sandbox."
+    # The server holds this lock for as long as it runs.
+    if [[ -e $data/server.lock ]] && ! python3 -c 'import fcntl, sys
+fcntl.flock(open(sys.argv[1]), fcntl.LOCK_SH | fcntl.LOCK_NB)' "$data/server.lock" 2>/dev/null; then
+        die "A server is running on $data: quit it first."
+    fi
+    port_free "$port"
+    if [[ -n $reset ]]; then
+        for path in "$music" "${token:+$(dirname -- "$token")}" "${config:+$(dirname -- "$config")}"; do
+            [[ -z $path || $(cd -- "$path" && pwd -P)/ != "$dir"/* ]] \
+                || die "--reset would delete $path: keep it outside $dir."
+        done
+        # A copy of a read-only folder cannot be removed until it is writable.
+        chmod -R -- u+rwX "$dir"
+        find "$dir" -mindepth 1 -maxdepth 1 ! -name .ritornel-sandbox -exec rm -rf -- {} +
+    fi
+
+    # The app is copied to a folder with no server beside it, so that it never
+    # starts one of its own. Replaced, not written over: macOS kills a signed
+    # program that is changed in place.
+    desktop=$(build_desktop_release --features dev-tools)
+    rm -rf -- "$dir/bin"
+    mkdir -p -- "$dir/bin" "$dir/home" "$dir/backups"
+    mkdir -p -m 700 -- "$data"
+    cp "$desktop" "$dir/bin/ritornel-desktop"
+    ctl=$(python3 "$root/scripts/build-bin.py" apps/ritornelctl/Cargo.toml ritornelctl --release)
+    server=$(build_server --release)
+    [[ -z $config ]] || install -m 600 "$config" "$data/config.toml"
+    [[ -z $token ]] || install -m 600 "$token" "$data/discogs.token"
+    # Also one kept from an earlier run, or changed since it was asked about.
+    [[ ! -e $data/config.toml ]] || names_no_speakers "$data/config.toml"
+
+    # Nothing of the caller's environment but this reaches the programs. The app
+    # also gets what a window on Linux needs, and what a developer set for it.
+    clean=(env -i "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-en_US.UTF-8}" "HOME=$dir/home")
+    # The builds may have taken minutes.
+    port_free "$port"
+    # A backup folder that config.toml names may be a real one.
+    start "${clean[@]}" "$server" serve --owned --data-dir "$data" --listen "127.0.0.1:$port" \
+        --output null --no-volumes --no-media-session --no-watch --backup-dir "$dir/backups" \
+        --name "$label" --log-level warn ${no_lookups:+--no-lookups}
+    echo "url=http://127.0.0.1:$port"
+    # As its descriptor writes it: the ready line has it as a UUID.
+    echo "serverId=server_$(sed -n 's/^ready .*server_id=//p' "$log" | tr -d -)"
+    echo "dataDir=$data"
+    if [[ -n $music ]]; then
+        if "${clean[@]}" "$ctl" library stats --data-dir "$data" >/dev/null 2>&1; then
+            echo "The sandbox has a library already, so --music is not scanned: --reset starts again." >&2
+        else
+            "${clean[@]}" "$ctl" library create --data-dir "$data" >&2
+            "${clean[@]}" "$ctl" scan "$music" --no-wait --data-dir "$data" >&2
+        fi
+    fi
+    for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS \
+        RITORNEL_OFFSCREEN RITORNEL_TEST_DISPLAY RITORNEL_GPUI_ACCENT RITORNEL_GPUI_APPEARANCE; do
+        [[ -z ${!name:-} ]] || clean+=("$name=${!name}")
+    done
+    "${clean[@]}" "$dir/bin/ritornel-desktop" --data-dir "$data" --sandbox "$label"
 }
 
 case "${1:-}" in
@@ -164,7 +303,7 @@ case "${1:-}" in
         test_server=$(build_test_server)
         python3 "$root/scripts/check-shipped-server.py" "$test_server" --desktop "$desktop"
         RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --workspace --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
-        cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script) | test(scripted_search)'
+        cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script) | test(sandbox) | test(scripted_search)'
         # GPUI's Linux backend comes from Ritornel's patched copy. A
         # [patch] that no longer matches the pins is only a warning: Cargo
         # takes the published crate and records the patch as unused. So the
@@ -212,6 +351,9 @@ case "${1:-}" in
         fi
         "$desktop" --data-dir "$data" "${@:2}"
         ;;
+    sandbox)
+        sandbox "${@:2}"
+        ;;
     app)
         # The app and the server it starts, side by side in one bundle, as
         # the launcher looks for them (`ritornel_client::launch`).
@@ -254,7 +396,7 @@ case "${1:-}" in
         printf '%s\n' "$dest"
         ;;
     *)
-        echo "usage: $0 check | release | app | run [args] | tones [args]" >&2
+        echo "usage: $0 check | release | app | run [args] | tones [args] | sandbox --dir <dir> [options]" >&2
         exit 2
         ;;
 esac

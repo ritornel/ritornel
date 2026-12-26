@@ -3,7 +3,8 @@
 //!
 //! The data directory comes from `--data-dir`, `RITORNEL_DATA_DIR`, or the
 //! system's default. A `ritornel-server` beside the program is started when
-//! none is running. Without a bundled server, the app only finds one.
+//! none is running. Without a bundled server, or on a sandbox, the app only
+//! finds one.
 //! Where the server outlives the app (`platform::SERVER_APART`), it is
 //! started apart from it, and Quit stops it on this run or a later one.
 //! Elsewhere the launcher holds it, and it
@@ -216,7 +217,8 @@ impl Link {
             .as_deref()
             .and_then(Path::parent)
             .map(|dir| dir.join(crate::platform::server_program()))
-            .filter(|path| path.is_file())
+            // A sandbox's server is started for the app, never by it.
+            .filter(|path| path.is_file() && !cx.has_global::<crate::sandbox::Sandbox>())
             .map(Program::new);
         let (held, apart) = if crate::platform::SERVER_APART {
             (None, program.map(Arc::new))
