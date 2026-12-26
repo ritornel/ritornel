@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use ritornel_musicbrainz::MusicBrainz;
+use ritornel_musicbrainz::{MusicBrainz, Server};
 use ritornel_rip::album::{self, Album};
 use ritornel_rip::drive::Drive;
 use ritornel_rip::extract::{self, Event, Options, Phase, Rip, State, Watch};
@@ -79,7 +79,7 @@ fn run(args: &Args) -> Result<bool, Failure> {
         .enable_all()
         .build()?;
     let lookup = Lookup::new()?;
-    let musicbrainz = MusicBrainz::new(None)?;
+    let musicbrainz = MusicBrainz::new(&Server::default())?;
     let mut drive = open(args)?;
     let toc = drive.toc()?;
     let extras = drive.extras();

@@ -76,7 +76,7 @@ Rips go in `Ritornel Rips` in the account's `Music` folder, or in the folder tha
 - **A disc is not ripped until it is identified.** The rip would otherwise have no names and nothing to be checked against. If a service does not answer, the disc can be ripped without it, and the server asks again every 20 seconds until the rip begins.
 
 - **What the services say is kept within bounds.** An offset too large to be checked is not believed, and parity is fetched from CTDB's own hosts alone. AccurateRip is asked over HTTPS. CTDB answers only HTTP, as every ripper asks it, so its word can be forged on the way, but a forged repair cannot change a track that AccurateRip vouches for.
-- **Looking at a disc looks it up.** Identifying a disc sends its table of contents to MusicBrainz, AccurateRip and CTDB, whether or not lookups are turned on for the library, because that is what a drive with a disc in it is opened for.
+- **Looking at a disc looks it up.** Identifying a disc sends its table of contents to MusicBrainz, AccurateRip and CTDB, whether or not lookups are turned on for the library or the server, because that is what a drive with a disc in it is opened for. `musicbrainz = false` under `[lookups]` leaves MusicBrainz out, and the disc is then ripped without names.
 
 ## Known limits
 
