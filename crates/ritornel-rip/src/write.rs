@@ -707,12 +707,14 @@ mod tests {
             text: "Orla Finch".to_owned(),
             sort: "Finch, Orla".to_owned(),
             ids: vec!["a1".to_owned()],
+            ..Default::default()
         };
         let song = |title: &str| Song {
             title: title.to_owned(),
             artist: artist.clone(),
             recording_id: "r".to_owned(),
             track_id: "t".to_owned(),
+            ..Default::default()
         };
         Album {
             release_id: "r1".to_owned(),
@@ -730,6 +732,7 @@ mod tests {
             discs: 2,
             has_cover: false,
             songs: vec![song("Low/High"), song("...And Out"), song("Ebb")],
+            ..Default::default()
         }
     }
 

@@ -63,7 +63,9 @@ struct Release {
 
 /// What of a list can be read. The credits do not need any of it, so a reply is
 /// not refused for it.
-fn usable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+pub(crate) fn usable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    from: D,
+) -> Result<Vec<T>, D::Error> {
     let list = match Value::deserialize(from)? {
         Value::Array(list) => list,
         _ => Vec::new(),
@@ -277,7 +279,7 @@ impl Artist {
 
 /// The name without the number that Discogs tells artists of one name apart
 /// by, as in `Ada Quill (2)`. It is no part of the name.
-fn without_number(name: &str) -> &str {
+pub(crate) fn without_number(name: &str) -> &str {
     let numbered = name.strip_suffix(')').and_then(|name| {
         let (name, number) = name.rsplit_once(" (")?;
         let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
@@ -288,7 +290,7 @@ fn without_number(name: &str) -> &str {
 
 /// A length such as `3:36` or `1:02:03`. Discogs has it as free text, and
 /// none is given for what is not one.
-fn length(text: &str) -> Option<Duration> {
+pub(crate) fn length(text: &str) -> Option<Duration> {
     let number = |part: &str| {
         let digits = (1..=4).contains(&part.len()) && part.bytes().all(|of| of.is_ascii_digit());
         part.parse::<u64>().ok().filter(|_| digits)
@@ -351,7 +353,7 @@ pub(crate) fn read_editions(body: &str) -> Result<(Pagination, Vec<Edition>), Er
 
 /// Reads a reply, or says only where it went wrong: serde's own message
 /// quotes the reply.
-fn parse<T: DeserializeOwned>(what: &str, body: &str) -> Result<T, Error> {
+pub(crate) fn parse<T: DeserializeOwned>(what: &str, body: &str) -> Result<T, Error> {
     serde_json::from_str(body).map_err(|error| {
         let (line, column) = (error.line(), error.column());
         unexpected(what, format_args!("line {line}, column {column}"))
