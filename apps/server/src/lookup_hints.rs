@@ -101,6 +101,10 @@ mod tests {
         pub(crate) fn is_owed(&self) -> bool {
             lock(&self.state).is_owed
         }
+
+        pub(crate) fn rests(&self) -> usize {
+            lock(&self.state).rests.len()
+        }
     }
 
     /// How many events were sent since this was last asked.
@@ -180,5 +184,6 @@ mod tests {
             pass(Duration::from_secs(time)).await;
             assert_eq!(told(&session), events, "after {time} s more");
         }
+        assert_eq!(core.lookup_hints().rests(), 0);
     }
 }

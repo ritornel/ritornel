@@ -8869,7 +8869,7 @@ export type LookupRest = {
   /**
    * When it may be asked again, as Unix milliseconds.
    */
-  untilMs: number,
+  endsAtMs: number,
 };
 
 /**

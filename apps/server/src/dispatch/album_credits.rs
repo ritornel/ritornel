@@ -22,7 +22,7 @@ use crate::crediting::Glance;
 /// What is known of a service without asking it.
 pub(super) struct Known {
     pub(super) key: &'static str,
-    pub(super) name: &'static str,
+    name: &'static str,
     /// The address of its page about a release of its own.
     page: fn(&ExternalId) -> Option<String>,
     /// Whether an ID is of a release of its own.
@@ -131,8 +131,8 @@ impl Core {
         let editions: Vec<&str> = editions.map(|known| known.key).collect();
         let progress =
             Glance::new(self, &counted.stored).progress_of(&editions, album, &counted.links());
-        self.crediting().are_damaged(counted.damaged.clone());
-        self.crediting().are_refuted(counted.stored.refuted.clone());
+        crate::crediting::are_damaged(self, counted.damaged.clone());
+        crate::crediting::are_refuted(self, counted.stored.refuted.clone());
         if progress.is_due() {
             self.crediting().look_at(album.to.clone());
         }

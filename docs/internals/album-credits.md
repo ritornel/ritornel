@@ -231,7 +231,7 @@ An album whose match changes has other credits too, and that is told as `identif
 
 **What it costs.** An album of 20 tracks, with 300 credits at MusicBrainz and 150 in each of eight editions, takes 9 ms to read, merge and arrange in a release build on an Apple silicon Mac with mains power that was at other work too, and its 175 entries are 52 KB. With 6,000 credits in each of the nine, which no album is known to have, it is half a second, and 2,137 of its 6,000 entries fit (`album_credits_cost` in `crates/ritornel-engine`). So nothing worked out is kept.
 
-**How far each service is with all albums together** is told by `lookups.status` ([`docs/internals/contract.md`](contract.md), "Lookups status"). It counts the same states (`tally` in `apps/server/src/crediting.rs`) without opening a document, so a damaged one counts as it was stored until the album's page is read. Reading it does not have any album asked first.
+**How far each service is with all albums together** is told by `lookups.status` ([`docs/internals/contract.md`](contract.md), "Lookups status"). It counts the same states (`tally` in `apps/server/src/crediting.rs`) without opening a document, so a damaged one counts as it was stored until the album's page is read, which a `lookups` event then tells. Reading it does not have any album asked first.
 
 ## Where this differs from the published rules
 

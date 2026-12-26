@@ -663,9 +663,20 @@ async fn edition_of_another_album_leaves_the_page_without_a_token_too() {
     rig.musicbrainz.release(&release_id(1), &renamed);
     look_up(&rig, 0x9c, &release_id(1)).await;
     rig.settled(1).await;
-    for with in [With::NoToken, With::Token] {
+    // Of all albums together that is known once the page is read, and is told.
+    let of_discogs = |rig: &Rig| {
+        let status = rig.call("lookups.status", json!({}));
+        status["credits"]["services"][1]["states"][0]["state"].clone()
+    };
+    for (with, state) in [(With::NoToken, "no_token"), (With::Token, "waiting")] {
         rig.crash(with).await;
-        assert_eq!(names(&credits(&rig, &id)), [""; 0]);
+        assert_eq!(of_discogs(&rig), "fetched");
+        for is_new in [true, false] {
+            rig.core.lookup_hints().sent();
+            assert_eq!(names(&credits(&rig, &id)), [""; 0]);
+            assert_eq!(rig.core.lookup_hints().is_owed(), is_new);
+            assert_eq!(of_discogs(&rig), state);
+        }
     }
 }
 
@@ -705,6 +716,10 @@ async fn damaged_bytes_are_waited_for() {
         "UPDATE credit_document SET document_zstd = X'28B52FFD' WHERE source = 'musicbrainz'",
     );
     let page = credits(&rig, &only_release(&rig));
+    assert!(rig.core.lookup_hints().is_owed());
+    rig.core.lookup_hints().sent();
+    assert_eq!(credits(&rig, &only_release(&rig)), page);
+    assert!(!rig.core.lookup_hints().is_owed());
     assert_eq!(states(&page), ["waiting", "fetched"]);
     assert_eq!(names(&page), ["Tom Reed"]);
     rig.start();

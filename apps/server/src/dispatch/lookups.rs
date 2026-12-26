@@ -133,7 +133,7 @@ impl Core {
                 service.token = Some(LookupToken::Refused);
             }
             service.resting = tally.rests.get(key).map(|until| LookupRest {
-                until_ms: self.unix_ms(*until),
+                ends_at_ms: self.unix_ms(*until),
             });
             service.url.value.take_if(|_| !show_addresses);
             service

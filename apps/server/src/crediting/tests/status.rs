@@ -42,6 +42,17 @@ fn told(rig: &Rig) -> Vec<String> {
     events.collect()
 }
 
+/// A job of this moment, for a test to carry itself. Without the task and the
+/// sender of what waits, all that is told is what is told at once.
+fn pass(rig: &Rig) -> Pass {
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = rig
+        .core
+        .with_stores(|stores| stores.server().job_cancel(1, stop).unwrap());
+    let services = rig.core.services.credits.clone().unwrap();
+    Pass::new(&rig.core, Some((1, cancel.unwrap())), services)
+}
+
 /// Matched albums of which nothing is stored that a service said, and no task
 /// running.
 async fn onboarding(albums: u32, with: With) -> Rig {
@@ -298,17 +309,29 @@ async fn failed_album_waits_an_hour() {
     rig.stop().await;
 }
 
+/// The rest that it had before is over, and is not told once more.
 #[tokio::test]
 async fn refused_token_is_told_at_once() {
     let mut rig = onboarding(1, With::Token).await;
     rig.discogs.refuse(edition(1, 1), 401, &[]);
+    let rested = Instant::now();
+    lock(&rig.core.crediting().trouble)
+        .rests
+        .insert("discogs", rested);
+    let held = rig.discogs.hold(edition(1, 1));
+    let running = tokio::spawn(pass(&rig).run());
+    until("asked", || rig.asked_discogs().len() == 1).await;
     assert_eq!(status(&rig)["services"][1]["token"], "set");
-    rig.start();
-    rig.settled(1).await;
+    told(&rig);
+    drop(held);
+    running.await.unwrap();
+    assert_eq!(told(&rig), ["lookups"]);
+    assert_eq!(rig.core.lookup_hints().rests(), 0);
     assert_eq!(status(&rig)["services"][1]["token"], "refused");
     assert_eq!(states(&rig), ["fetched 1", "token_refused 1"]);
     assert_eq!(outstanding(&rig), [0, 1]);
-    assert!(told(&rig).contains(&"lookups".to_owned()));
+    rig.start();
+    rig.settled(1).await;
     until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.stop().await;
 }
@@ -321,6 +344,18 @@ async fn rest_is_told_as_it_starts_and_ends() {
     for n in 1..=5 {
         rig.musicbrainz.refuse(&release_id(n), 400);
     }
+    let resting = |rig: &Rig| status(rig)["services"][0].get("resting").cloned();
+    let asked = rig.asked().len();
+    let last = rig.read().albums[4].to.value.clone();
+    let held = rig.musicbrainz.hold(&last);
+    let running = tokio::spawn(pass(&rig).run());
+    until("asked about the last", || rig.asked().len() == asked + 5).await;
+    assert_eq!(resting(&rig), None);
+    told(&rig);
+    drop(held);
+    running.await.unwrap();
+    assert_eq!(told(&rig), ["lookups"]);
+
     // Without the task that would match the albums again.
     let worker = Worker::start(
         Arc::clone(&rig.core),
@@ -332,13 +367,10 @@ async fn rest_is_told_as_it_starts_and_ends() {
         tokio::spawn(crate::lookup_hints::run(Arc::clone(&rig.core))),
     ];
     rig.running = Some((worker.unwrap(), tasks));
-    let resting = |rig: &Rig| status(rig)["services"][0].get("resting").cloned();
-    until("left alone", || resting(&rig).is_some()).await;
     let now = ritornel_engine::Clock::now_ms(&SystemClock);
-    let rest = resting(&rig).unwrap()["untilMs"].as_i64().unwrap() - now;
+    let rest = resting(&rig).unwrap()["endsAtMs"].as_i64().unwrap() - now;
     assert!((3_400_000..=3_600_000).contains(&rest), "{rest}");
     until("waiting", || activity(&rig)["state"] == "waiting").await;
-    assert!(told(&rig).contains(&"lookups".to_owned()));
 
     rig.tamper("DELETE FROM release_identification");
     rig.core.crediting().wake();

@@ -124,11 +124,11 @@
 # over the event in the desktop (5).
 # Joining people of two sources by any name of theirs adds 23 in the domain.
 # Marking the desktop app when it runs on a development sandbox adds 63.
-# Saying how far the online lookups are adds 819: the call, its event and when
-# that is sent in the server (504), its types (128), its command (120), the count
+# Saying how far the online lookups are adds 850: the call, its event and when
+# that is sent in the server (520), its types (128), its command (135), the count
 # of the decisions in the catalogue (65), and one line each in the engine and for
 # the pace of Discogs.
-max_shipped_loc = 241246
+max_shipped_loc = 241277
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -247,8 +247,8 @@ shipped = true
 # Saying what the switch for disc lookups is about adds 4.
 # Deciding which album a release is adds 231.
 # Showing who made an album adds 176.
-# Showing how far the online lookups are adds 120.
-max_loc = 9474
+# Showing how far the online lookups are adds 135.
+max_loc = 9489
 
 [crates."apps/server"]
 baseline_loc = 37911

@@ -11108,7 +11108,7 @@
         "LookupRest": {
           "description": "Until when a service is left alone after an outage.",
           "properties": {
-            "untilMs": {
+            "endsAtMs": {
               "description": "When it may be asked again, as Unix milliseconds.",
               "format": "uint64",
               "minimum": 0,
@@ -11116,7 +11116,7 @@
             }
           },
           "required": [
-            "untilMs"
+            "endsAtMs"
           ],
           "type": "object"
         },

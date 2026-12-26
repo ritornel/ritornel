@@ -96,6 +96,12 @@ impl Handover {
             core.lookups_changed();
         }
     }
+
+    /// Notes what the task does once the job that it has now is over. Clients
+    /// are told by [`finish`], as the job hides it until then.
+    pub(crate) fn does_after_job(&self, doing: impl Into<Doing>) {
+        *lock(&self.doing) = doing.into();
+    }
 }
 
 /// Whether a job of this kind is queued or running.

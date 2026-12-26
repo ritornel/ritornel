@@ -46,7 +46,7 @@ open_enum! {
 #[serde(rename_all = "camelCase")]
 pub struct LookupRest {
     /// When it may be asked again, as Unix milliseconds.
-    pub until_ms: u64,
+    pub ends_at_ms: u64,
 }
 
 /// A service that the hub asks, as this run has it.

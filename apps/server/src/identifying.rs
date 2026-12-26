@@ -344,7 +344,6 @@ async fn retry(core: &Arc<Core>, state: &mut State) {
         Some((End::Failed(why), _)) => debug!(error = %why, "albums can still not be identified"),
         _ => {}
     }
-    core.identifying().handover.does(core, state.retry_at);
 }
 
 /// Checks the stored decisions against the library and the policy in force,
@@ -376,12 +375,16 @@ fn check_library(
         if checked.demoted.is_empty() && checked.withdrawn.is_empty()
             || library.settle_decisions(mark, checked.demoted, checked.withdrawn)?
         {
-            let pending = checked.pending.iter();
-            let pending = pending.map(|(id, evidence)| Ok((*id, evidence.hashes()?)));
-            let pending: Arc<PendingEvidence> = Arc::new(pending.collect::<Result<_, Error>>()?);
-            let before = lock(&core.identifying().pending).replace(Arc::clone(&pending));
-            if before != Some(pending) {
-                core.lookup_hints().counted();
+            // Nothing is outstanding while nobody is asked, whatever is found.
+            if online.is_some() {
+                let pending = checked.pending.iter();
+                let pending = pending.map(|(id, evidence)| Ok((*id, evidence.hashes()?)));
+                let pending: PendingEvidence = pending.collect::<Result<_, Error>>()?;
+                let pending = Arc::new(pending);
+                let before = lock(&core.identifying().pending).replace(Arc::clone(&pending));
+                if before != Some(pending) {
+                    core.lookup_hints().counted();
+                }
             }
             return Ok(Some((mark, checked.pending)));
         }
@@ -408,8 +411,8 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
             end
         }
     };
-    // Before the job ends, which is what the stage does until then.
-    core.identifying().handover.does(core, state.retry_at);
+    let handover = &core.identifying().handover;
+    handover.does_after_job(state.retry_at);
     finish(core, (job.id, job.public_id), end, unanswered).await;
 }
 

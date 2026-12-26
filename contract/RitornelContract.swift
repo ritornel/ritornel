@@ -8030,9 +8030,9 @@ public enum LookupOutcome: String, Codable, Hashable, Sendable {
 }
 
 public struct LookupRest: Codable, Hashable, Sendable {
-    public var untilMs: Int64
-    public init(untilMs: Int64) {
-        self.untilMs = untilMs
+    public var endsAtMs: Int64
+    public init(endsAtMs: Int64) {
+        self.endsAtMs = endsAtMs
     }
 }
 

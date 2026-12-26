@@ -72,10 +72,6 @@ const fn misread(path: &'static str, actual_kind: &'static str) -> Exception {
 
 /// Fields that break the unit rule.
 const UNIT_EXCEPTIONS: &[Exception] = &[
-    misread(
-        "LookupRest.untilMs",
-        "an instant in Unix milliseconds: `until` says so as `at` does",
-    ),
     misread("OnThisDay.day", "a day of any year, as `MM-DD`"),
     misread("OnThisDayParams.day", "a day of any year, as `MM-DD`"),
     misread(

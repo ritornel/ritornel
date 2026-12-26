@@ -332,20 +332,31 @@ impl Crediting {
         }
     }
 
-    /// Has these documents asked for again, which turned out to be damaged.
-    pub(crate) fn are_damaged(&self, documents: impl IntoIterator<Item = Subject>) {
-        lock(&self.damaged).extend(documents);
-    }
-
-    /// Has these choices made again, which turned out not to hold.
-    pub(crate) fn are_refuted(&self, choices: impl IntoIterator<Item = (Identifier, String)>) {
-        lock(&self.refuted).extend(choices);
-    }
-
     /// Has the task look at whether there is anything to do.
     pub(crate) fn wake(&self) {
         self.wakes.send_modify(|wakes| *wakes += 1);
         self.handover.wake.notify_one();
+    }
+}
+
+/// Has these documents asked for again, which turned out to be damaged.
+pub(crate) fn are_damaged(core: &Core, documents: impl IntoIterator<Item = Subject>) {
+    note(core, &core.crediting().damaged, documents);
+}
+
+/// Has these choices made again, which turned out not to hold.
+pub(crate) fn are_refuted(core: &Core, choices: impl IntoIterator<Item = (Identifier, String)>) {
+    note(core, &core.crediting().refuted, choices);
+}
+
+/// Adds what was found to a set that the counts of [`tally`] go by. Clients are
+/// told only of what was not in it, as nothing is stored that would tell them.
+fn note<T: Ord>(core: &Core, known: &Mutex<BTreeSet<T>>, found: impl IntoIterator<Item = T>) {
+    let mut known = lock(known);
+    let before = known.len();
+    known.extend(found);
+    if known.len() > before {
+        core.lookup_hints().counted();
     }
 }
 
@@ -755,7 +766,6 @@ pub(crate) async fn run(core: Arc<Core>) {
             Some(Ok(Next::TryAgain)) => {
                 handover.does(&core, Doing::Asking);
                 hold = try_again(&core).await;
-                handover.does(&core, hold);
                 continue;
             }
             Some(Ok(Next::Look { again, asks_at })) => (again, asks_at),
@@ -839,7 +849,7 @@ async fn try_again(core: &Arc<Core>) -> Option<Instant> {
 async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>) -> Option<Instant> {
     let cancel = cancel_of(core, job.id, shutdown).await?;
     // What comes after the job is known once the library is looked at again.
-    core.crediting().handover.does(core, Doing::Nothing);
+    core.crediting().handover.does_after_job(Doing::Nothing);
     let mut failed = Vec::new();
     let end = match (cancel, core.services.credits.clone()) {
         (Err(failed), _) => End::Failed(failed.to_string()),
@@ -1293,7 +1303,9 @@ impl Pass {
         let (outage, rests_until) = {
             let mut trouble = self.trouble();
             let outage = trouble.count(source, &said);
-            (outage, trouble.rests.get(key_of(source)).copied())
+            // A refused token leaves the time of an earlier rest, which is over.
+            let rest = trouble.rests.get(key_of(source)).copied();
+            (outage, rest.filter(|until| *until > Instant::now()))
         };
         if outage.is_some() {
             self.running.core.lookups_changed();
@@ -1327,7 +1339,7 @@ impl Pass {
                     id = of.id.value,
                     "what was stored about a release is damaged"
                 );
-                core.crediting().are_damaged([of]);
+                are_damaged(core, [of]);
             }
             Ok((credits, is_damaged))
         };

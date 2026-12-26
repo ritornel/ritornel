@@ -8,11 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ritornel_client::contract::methods::LookupsStatusCall;
 use ritornel_client::contract::{
     CreditsStage, IdentificationStage, LookupActivity, LookupService, LookupState, LookupToken,
-    LookupsStatus, NoParams,
+    LookupsStatus, NoParams, OptionalSetting, SetBy,
 };
 use ritornel_client::local;
 
 use crate::cli::{Error, LookupsCommand, ServerArgs};
+use crate::corrections::plural;
+use crate::devices::said;
 use crate::server::{self, facts, safe_text};
 use crate::settings::given;
 
@@ -57,26 +59,41 @@ fn service(of: &LookupService, now_ms: u64) -> String {
     let mut text = given(on_or_off(of.on.value).to_owned(), &of.on.set_by);
     let token = match &of.token {
         None | Some(LookupToken::Set) => None,
-        Some(LookupToken::None) => Some("no token"),
-        Some(LookupToken::Unusable) => Some("its token cannot be used: see the server's log"),
-        Some(LookupToken::Refused) => Some("it refused its token"),
-        Some(LookupToken::Unrecognized(word)) => Some(&*safe_text(word)),
+        Some(LookupToken::None) => Some("no token".to_owned()),
+        Some(LookupToken::Unusable) => Some("token unusable (see server log)".to_owned()),
+        Some(LookupToken::Refused) => Some("token refused".to_owned()),
+        Some(word @ LookupToken::Unrecognized(_)) => Some(format!("token {}", said(word))),
     };
     if let Some(token) = token {
         let _ = write!(text, ", {token}");
     }
     if let Some(rest) = &of.resting {
-        let _ = write!(text, ", left alone for {}", minutes(rest.until_ms, now_ms));
+        let _ = write!(text, ", resting for {}", minutes(rest.ends_at_ms, now_ms));
     }
-    if let Some(url) = &of.url.value {
-        let _ = write!(text, ", {}", safe_text(url));
+    if let Some(address) = address(&of.url) {
+        let _ = write!(text, ", {address}");
     }
     text
 }
 
+/// Where a service is asked, and what set that if anything did. A caller who may
+/// not see the address is told that there is one of the listener's own.
+fn address(url: &OptionalSetting) -> Option<String> {
+    let shown = url.value.as_deref().map(safe_text);
+    if url.set_by == SetBy::Default {
+        return shown;
+    }
+    let shown = shown.unwrap_or_else(|| "address hidden".to_owned());
+    Some(given(shown, &url.set_by))
+}
+
 fn identification(stage: &IdentificationStage, now_ms: u64) -> String {
     let mut text = heading("Identification", &stage.activity, now_ms);
-    let _ = write!(text, "  {} releases, ", stage.releases);
+    let _ = write!(
+        text,
+        "  {}, ",
+        plural(stage.releases, "release", "releases")
+    );
     let _ = write!(text, "{} undecided", stage.undecided);
     if let Some(outstanding) = stage.outstanding {
         let _ = write!(text, ", {outstanding} to look up");
@@ -96,12 +113,13 @@ fn identification(stage: &IdentificationStage, now_ms: u64) -> String {
 
 fn credits(stage: &CreditsStage, services: &[LookupService], now_ms: u64) -> String {
     let mut text = heading("Credits", &stage.activity, now_ms);
-    let _ = writeln!(text, "  {} matched albums", stage.albums);
+    let albums = plural(stage.albums, "matched album", "matched albums");
+    let _ = writeln!(text, "  {albums}");
     for of in &stage.services {
         let known = services.iter().find(|service| service.key == of.key);
         let name = safe_text(known.map_or(&of.key, |service| &service.name));
         let states = of.states.iter();
-        let states = states.map(|of| format!("{} {}", of.count, safe_text(of.state.as_str())));
+        let states = states.map(|of| format!("{} {}", of.count, said(&of.state)));
         let outstanding = format!("{} to ask about", of.outstanding);
         let counts: Vec<String> = states.chain([outstanding]).collect();
         let _ = writeln!(text, "    {name}: {}", counts.join(", "));
@@ -140,7 +158,7 @@ mod tests {
             "services": [
                 {"key": "musicbrainz", "name": "MusicBrainz", "paceMs": 1100,
                     "on": {"value": true, "setBy": "default"}, "url": {"setBy": "file"},
-                    "resting": {"untilMs": now + 90_000}},
+                    "resting": {"endsAtMs": now + 90_000}},
                 {"key": "discogs", "name": "Discogs", "paceMs": 1100, "token": "refused",
                     "on": {"value": true, "setBy": "file"},
                     "url": {"value": "https://api.discogs.com/", "setBy": "default"}},
@@ -168,8 +186,8 @@ mod tests {
         let mut status: LookupsStatus = serde_json::from_value(status).unwrap();
         let expected = "\
 Online lookups    on (default)
-MusicBrainz       on (default), left alone for 2 minutes
-Discogs           on (config.toml), it refused its token, https://api.discogs.com/
+MusicBrainz       on (default), resting for 2 minutes, address hidden (config.toml)
+Discogs           on (config.toml), token refused, https://api.discogs.com/
 
 Identification: waiting, asks again in 60 minutes
   12 releases, 3 undecided, 2 to look up
@@ -179,11 +197,58 @@ Identification: waiting, asks again in 60 minutes
 Credits: running
   9 matched albums
     MusicBrainz: 7 fetched, 2 failed, 2 to ask about
-    Discogs: 9 token_refused, 9 to ask about
+    Discogs: 9 token refused, 9 to ask about
 ";
         assert_eq!(render(&status, now), expected);
         // Nothing is said of what the server does not know yet.
         status.identification.outstanding = None;
         assert!(render(&status, now).contains("12 releases, 3 undecided\n"));
+    }
+
+    #[test]
+    fn one_of_a_kind_is_counted_as_one() {
+        let activity = json!({"state": "idle"});
+        let releases = json!({"releases": 1, "undecided": 1, "decisions": [],
+            "activity": activity});
+        let releases = serde_json::from_value(releases).unwrap();
+        assert!(identification(&releases, 0).contains("  1 release, 1 undecided\n"));
+        let albums = json!({"albums": 1, "services": [], "activity": activity});
+        let albums = serde_json::from_value(albums).unwrap();
+        assert!(credits(&albums, &[], 0).ends_with("  1 matched album\n"));
+    }
+
+    #[test]
+    fn address_that_somebody_set_says_so() {
+        let mirror = "http://mirror.example/ws/2/";
+        for (url, shown) in [
+            (json!({"value": mirror, "setBy": "default"}), Some(mirror)),
+            (json!({"setBy": "default"}), None),
+            (
+                json!({"value": mirror, "setBy": "file"}),
+                Some("http://mirror.example/ws/2/ (config.toml)"),
+            ),
+            (
+                json!({"setBy": "file"}),
+                Some("address hidden (config.toml)"),
+            ),
+        ] {
+            let url = serde_json::from_value(url).unwrap();
+            assert_eq!(address(&url).as_deref(), shown);
+        }
+    }
+
+    #[test]
+    fn state_of_the_token_is_in_plain_words() {
+        for (token, shown) in [
+            ("none", "off (default), no token"),
+            ("set", "off (default)"),
+            ("unusable", "off (default), token unusable (see server log)"),
+            ("refused", "off (default), token refused"),
+            ("about_to_expire", "off (default), token about to expire"),
+        ] {
+            let of = json!({"key": "discogs", "name": "Discogs", "paceMs": 1100, "token": token,
+                "on": {"value": false, "setBy": "default"}, "url": {"setBy": "default"}});
+            assert_eq!(service(&serde_json::from_value(of).unwrap(), 0), shown);
+        }
     }
 }

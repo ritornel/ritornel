@@ -174,6 +174,38 @@ async fn queued_job_is_running_until_it_is_cancelled() {
     task.await.unwrap();
 }
 
+/// A job that runs goes on until it notices, and its end is told.
+#[tokio::test]
+async fn cancelling_a_running_job_changes_nothing_yet() {
+    let rig = Rig::new("");
+    start_job(&rig.core, JOB).unwrap();
+    let boot = Id::from_bytes([1; 16]);
+    let worker = Worker::start(Arc::clone(&rig.core), boot, ScanSettings::default());
+    // Nobody takes it from the worker.
+    until("claimed", || rig.jobs()[0].state == JobState::Running).await;
+    rig.session.subscribe(&[Topic::Lookups]);
+    rig.cancel_job();
+    assert!(!told(&rig.session));
+    assert_eq!(stage(&rig)["activity"], json!({"state": "running"}));
+    rig.core.begin_shutdown();
+    tokio::task::spawn_blocking(move || worker.unwrap().stop())
+        .await
+        .unwrap();
+}
+
+/// Nothing is outstanding then, whatever a check finds.
+#[tokio::test]
+async fn check_with_lookups_off_counts_nothing() {
+    let mut rig = Rig::new("");
+    rig.crash_to("", false).await;
+    check_now(&rig);
+    assert!(rig.core.identifying().pending().is_none());
+    assert!(!rig.core.lookup_hints().is_owed());
+    rig.crash_to("", true).await;
+    check_now(&rig);
+    assert!(rig.core.lookup_hints().is_owed());
+}
+
 /// What failed waits an hour, and is then asked with no job to show for it.
 #[tokio::test]
 async fn retry_is_running_without_a_job() {
