@@ -397,6 +397,32 @@ async fn filter_narrows_as_any_other() {
         .unwrap_err();
 }
 
+/// A tile shows one release, which cannot be in two states.
+#[tokio::test]
+async fn filter_takes_one_state() {
+    let (rig, [whole, _]) = album_of_two();
+    choose(&rig.library, 1, whole, "8").unwrap();
+    let state = |state| Predicate::Match { state };
+    let (matched, unmatched) = (state(MatchState::Matched), state(MatchState::Unmatched));
+    let inner = Predicate::All {
+        of: vec![unmatched.clone()],
+    };
+    for of in [
+        [matched.clone(), unmatched.clone()],
+        [unmatched, matched.clone()],
+        [matched.clone(), matched.clone()],
+        [matched, inner],
+    ] {
+        let mut params = in_state(MatchState::Matched);
+        params.filter.as_mut().unwrap().predicate = Predicate::All { of: of.to_vec() };
+        let refused = rig.library.list_albums(&params, false).unwrap_err();
+        assert!(
+            refused.to_string().contains("a list has one match state"),
+            "{refused}"
+        );
+    }
+}
+
 /// A match is none of the history, so its list can be read while that is made
 /// again.
 #[tokio::test]

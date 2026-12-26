@@ -18,6 +18,7 @@ use crate::identification_store::{DecisionOutcome, StoredDecision, decision_abou
 use crate::match_decisions::{ByHand, Standing};
 use crate::match_state::state;
 use crate::resolver_task::unsigned;
+use crate::walk::folder_of;
 use crate::{Error, Id};
 
 /// How many dormant choices, and how many refusals, a row lists among others.
@@ -398,11 +399,6 @@ impl<'a> RowReader<'a> {
         music.retain(|file| folder_of(&file.path) == folder);
         Ok(music)
     }
-}
-
-/// The folder of a file, or of a folder.
-fn folder_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
 /// The folder that a folder is in: none for the root.

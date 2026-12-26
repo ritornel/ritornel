@@ -3,6 +3,7 @@
 
 use ritornel_catalog::match_comparison::{Held, HeldRelease};
 use ritornel_contract::{Comparison, MatchComparisons};
+use ritornel_domain::identify::File;
 
 use super::by_hand::{choose, matched, refuse};
 use super::search::finds;
@@ -521,6 +522,55 @@ async fn pressing_that_is_the_match_stands_for_its_twins() {
     }
 }
 
+/// The editions that are given of these, where the match is "2", with what does not
+/// fit and how many pressings each stands for.
+async fn beside_a_match(
+    evidence: &Evidence,
+    all: &[DiscRelease],
+) -> Vec<(String, Option<String>, u32)> {
+    let found = page_of(&about(evidence, Some("2")), all, 0).await;
+    let told = found.comparisons.into_iter();
+    told.map(|of| (edition(&of).to_owned(), of.misfit, of.pressings))
+        .collect()
+}
+
+/// Lengths of one second in whole seconds may be on both sides of what fits.
+#[tokio::test]
+async fn match_that_does_not_fit_has_no_rank_of_a_twin() {
+    let mut evidence = only(&ripped());
+    evidence.album.files[0].length_ms = Some(130_000);
+    let of = |id: &str, year, length| {
+        let mut release = pressing(id, "g", year, &[&FIRST]);
+        release.media[0].tracks[0].length = Some(Duration::from_millis(length));
+        release
+    };
+    let all = [
+        of("1", 1980, 132_900),
+        of("2", 1981, 133_100),
+        of("3", 1999, 130_000),
+    ];
+    let expected = [
+        ("3".to_owned(), None, 1),
+        ("2".to_owned(), Some("lengths".to_owned()), 2),
+    ];
+    assert_eq!(beside_a_match(&evidence, &all).await, expected);
+}
+
+/// Nor is a disambiguation part of a track list.
+#[tokio::test]
+async fn match_of_another_version_has_no_rank_of_a_twin() {
+    let evidence = only(&ripped());
+    let mut all = [("1", 1980), ("2", 1981), ("3", 1999)]
+        .map(|(id, year)| pressing(id, "g", year, &[&FIRST]));
+    all[1].disambiguation = Some("Live".to_owned());
+    all[2].media[0].tracks[0].length = Some(Duration::from_secs(2));
+    let expected = [
+        ("3".to_owned(), None, 1),
+        ("2".to_owned(), Some("version".to_owned()), 2),
+    ];
+    assert_eq!(beside_a_match(&evidence, &all).await, expected);
+}
+
 /// Every edition is on some page, each with the best of its own first.
 #[tokio::test]
 async fn editions_are_given_in_pages() {
@@ -567,14 +617,62 @@ fn bytes(of: &MatchComparisons) -> usize {
 }
 
 /// However long the track lists are together, an answer has no more of them than
-/// it holds.
+/// it holds, and every edition.
 #[tokio::test]
-async fn answer_ends_before_it_is_too_large() {
+async fn answer_has_the_rows_that_it_has_room_for() {
     let evidence = only(&ripped());
     let found = editions_of(&evidence, &[1, 2, 3].map(|id| wordy(id, 600))).await;
     assert!(bytes(&found) > 256 * 1024);
-    assert_eq!((found.comparisons.len(), found.more), (1, 2));
-    assert_eq!(found.comparisons[0].rows.len(), 600);
+    let rows = found.comparisons.iter().map(|of| of.rows.len());
+    assert_eq!(rows.collect::<Vec<_>>(), [600, 0, 0]);
+    assert_eq!(found.more, 0);
+}
+
+/// Many files have as many rows beside each edition, though it has few tracks.
+#[tokio::test]
+async fn page_too_large_for_its_rows_has_every_edition() {
+    let mut evidence = only(&ripped());
+    let file = evidence.album.files[0].clone();
+    let files = (1..=160).map(|number| File {
+        title: format!("Reel {number} from the Quarry Road weather station"),
+        number: Some(number),
+        ..file.clone()
+    });
+    evidence.album.files = files.collect();
+    let all: Vec<_> = (10..36)
+        .map(|id| {
+            let mut release = pressing(&id.to_string(), "g", 1987, &[&FIRST]);
+            let track = release.media[0].tracks[0].clone();
+            let tracks = (1..=10).map(|number| Track {
+                title: format!("Edition {id} reel {number}"),
+                ..track.clone()
+            });
+            release.media[0].tracks = tracks.collect();
+            release
+        })
+        .collect();
+    let of = about(&evidence, None);
+    for (count, more, next) in [(26, 1, Some(25)), (25, 0, None)] {
+        let page = page_of(&of, &all[..count], 0).await;
+        assert!(bytes(&page) > 256 * 1024);
+        assert_eq!((page.more, page.next_offset), (more, next));
+        let given = page.comparisons.iter().map(edition);
+        let ids = all[..25].iter().map(|of| of.edition.value.as_str());
+        assert_eq!(given.collect::<Vec<_>>(), ids.collect::<Vec<_>>());
+        let with_rows = page.comparisons.iter().take_while(|of| !of.rows.is_empty());
+        let with_rows = with_rows.count();
+        assert!((1..25).contains(&with_rows), "{with_rows}");
+        let (whole, bare) = page.comparisons.split_at(with_rows);
+        assert!(whole.iter().all(|of| of.rows.len() >= 160));
+        assert!(bare.iter().all(|of| of.rows.is_empty()));
+        assert!(bare.iter().all(|of| of.candidate.track_count == 10));
+    }
+    let last = page_of(&of, &all, 25).await;
+    let [one] = &last.comparisons[..] else {
+        panic!("{} listed", last.comparisons.len());
+    };
+    assert_eq!((edition(one), last.more, last.next_offset), ("35", 0, None));
+    assert!(!one.rows.is_empty());
 }
 
 #[tokio::test]

@@ -144,6 +144,24 @@ fn log_in_another_folder_is_the_same() {
     }
 }
 
+/// The folder above is the library's own, in which every other album is too.
+#[test]
+fn log_in_the_root_is_the_same() {
+    for (path, expected) in [("rip.log", 1), ("Fern Depot/rip.log", 0)] {
+        let mut rig = Rig::new();
+        files(
+            &mut rig,
+            "Tin Weather",
+            &FIRST,
+            10,
+            &[("TALB", "Tin Weather")],
+        );
+        write(&mut rig, path, log(&FIRST, 0).as_bytes());
+        rig.scan();
+        assert_eq!(of(&rig, "Tin Weather").discs.len(), expected, "{path}");
+    }
+}
+
 /// Two folders are the discs of one album by their names. Files right in the
 /// library's own folder are beside them.
 #[test]
@@ -263,6 +281,27 @@ async fn named_and_refused_release_is_the_same() {
     let of = of(&rig, "Tin Weather");
     assert!(of.identifiers.iter().all(|of| of.len() == 1));
     assert!(!of.refused.is_empty());
+}
+
+/// A release of which no file is there has none to correct, so no correction is
+/// read for it.
+#[test]
+fn release_without_files_reads_no_corrections() {
+    let mut rig = Rig::new();
+    files(&mut rig, FOLDER, &FIRST, 10, &[("TALB", "Tin Weather")]);
+    rig.scan();
+    let (&id, _) = both_ways(&rig.library).iter().next().unwrap();
+    let unreadable = "INSERT INTO curation_decision
+           (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+         VALUES (randomblob(16), 'confirm', 'actor', 'person', '{\"values\": 1}', 1, 1)";
+    tamper(&rig.library, unreadable);
+    rig.library.evidence_about(id).unwrap_err();
+    tamper(
+        &rig.library,
+        "UPDATE source_item SET missing_since_ms = 1 WHERE item_kind = 'file'",
+    );
+    let about = rig.library.evidence_about(id).unwrap();
+    assert_eq!(about.evidence, Evidence::default());
 }
 
 /// Two releases that were joined are one, by the row of either.

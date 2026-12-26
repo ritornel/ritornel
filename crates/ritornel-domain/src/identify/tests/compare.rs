@@ -244,6 +244,30 @@ fn second_file_of_a_number_is_told_by_its_length() {
     assert_eq!(compared.rows[0].track, None);
 }
 
+/// The second of two files numbered 1 is like no track. By their order it is
+/// beside one, by their numbers alone, and as many agree either way.
+#[test]
+fn files_of_one_number_are_in_order_where_as_many_agree() {
+    let mut album = at(&[1, 1, 3].map(|number| (None, Some(number))));
+    album.files[1].title = "Tin Overture".to_owned();
+    album.files[1].length_ms = length(2).map(|length| length + 20_000);
+    let rows = strict(&album, &release(3)).rows;
+    let paired = rows.iter().map(|row| {
+        let place = |of: Option<(usize, Place)>| of.map(|of| of.0);
+        (place(row.file), place(row.track), row.title_differs)
+    });
+    let expected = [0, 1, 2].map(|of| (Some(of), Some(of), of == 1));
+    assert_eq!(paired.collect::<Vec<_>>(), expected);
+}
+
+/// Two copies of the first track are as like it as each other.
+#[test]
+fn first_of_the_files_alike_has_the_track_of_their_number() {
+    let (mut album, release) = with_second_first(14, 0);
+    album.files[0] = album.files[1].clone();
+    only_one_is_alone(&strict(&album, &release), 1);
+}
+
 #[test]
 fn tracks_are_on_the_disc_of_their_medium() {
     let mut set = release(5);

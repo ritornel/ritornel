@@ -103,7 +103,9 @@ impl Sides<'_> {
 
     /// The pairs of a release that does not fit, without the hidden files and
     /// tracks: one that only one side has would move all the others. As many files
-    /// as tracks go by their order alike, whatever discs they are on.
+    /// as tracks go by their order alike, whatever discs they are on. The order also
+    /// counts where neither way has more that agree, so that a file whose number
+    /// another has is then beside a track and not alone.
     fn nearest(&self) -> Pairs {
         let (files, tracks) = (self.files_where(false), self.tracks_where(false));
         let by_number = self.by_number(&files, &tracks);
@@ -150,7 +152,7 @@ impl Sides<'_> {
 
     /// Pairs each file with the track of its number, so that one that is missing
     /// moves no other. Of the files that have one number, the most like its track
-    /// is paired, and the others are left alone.
+    /// is paired, or the first of those alike, and the others are left alone.
     fn by_number(&self, files: &[usize], tracks: &[usize]) -> Pairs {
         let has_discs = self.has_discs();
         let place = |of: &Place| (if has_discs { of.disc } else { 1 }, of.number);

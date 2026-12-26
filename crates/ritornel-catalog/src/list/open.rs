@@ -56,13 +56,16 @@ impl Plan {
             Predicate::All { of } => of.iter().try_for_each(|each| self.gather(each))?,
             _ => {
                 narrow::check(predicate)?;
-                if matches!(predicate, Predicate::PlayedDuring { .. })
-                    && self
-                        .narrow
-                        .iter()
-                        .any(|p| matches!(p, Predicate::PlayedDuring { .. }))
+                let only = match predicate {
+                    Predicate::PlayedDuring { .. } => Some("listening period"),
+                    Predicate::Match { .. } => Some("match state"),
+                    _ => None,
+                };
+                let is_there = |of: &Predicate| of.name() == predicate.name();
+                if let Some(only) = only
+                    && self.narrow.iter().any(is_there)
                 {
-                    return Err(ListError::Invalid("a list has one listening period".into()));
+                    return Err(ListError::Invalid(format!("a list has one {only}")));
                 }
                 self.narrow.push(predicate.clone());
             }

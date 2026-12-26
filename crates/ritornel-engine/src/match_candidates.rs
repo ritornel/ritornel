@@ -3,6 +3,7 @@
 //! last two ask a service, and nothing here writes. See "The candidate picker" in
 //! docs/internals/identification.md.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use ritornel_catalog::identification::Evidence;
@@ -46,19 +47,23 @@ impl Beside {
         }
     }
 
-    /// It, as a client is given it.
-    fn listed(&self, album: &Album) -> Comparison {
-        let rows = self.compared.iter().flat_map(|(release, compared)| {
-            let rows = compared.rows.iter();
-            rows.map(|row| listed_row(row, album, release))
-        });
+    /// It, as a client is given it, but for its rows.
+    fn listed(&self) -> Comparison {
         let misfit = self.compared.as_ref().and_then(|(_, of)| of.misfit);
         Comparison {
             candidate: matched(self.shown.clone()),
             pressings: count(self.pressings),
             misfit: misfit.map(|misfit| misfit.name().to_owned()),
-            rows: rows.collect(),
+            rows: Vec::new(),
         }
+    }
+
+    fn rows(&self, album: &Album) -> Vec<ComparedRow> {
+        let rows = self.compared.iter().flat_map(|(release, compared)| {
+            let rows = compared.rows.iter();
+            rows.map(|row| listed_row(row, album, release))
+        });
+        rows.collect()
     }
 }
 
@@ -92,9 +97,10 @@ fn size(of: &impl Serialize) -> usize {
     serde_json::to_vec(of).map_or(0, |json| json.len())
 }
 
-/// This answer with the first of these, as many as it holds, and how many more
-/// there are with the `unlisted` ones. One that no answer would hold, even alone,
-/// is given without its rows, as a part of them would look like the whole.
+/// This answer with these, and how many more there are with the `unlisted` ones.
+/// Each has its place before any has its rows, so that a page of editions has them
+/// all. The rows then go to the first that there is room for. The others have none,
+/// as a part of them would look like the whole.
 fn answer(
     mut answer: MatchComparisons,
     album: &Album,
@@ -102,21 +108,22 @@ fn answer(
     unlisted: u32,
 ) -> MatchComparisons {
     answer.more = u32::MAX;
-    let empty = size(&answer);
-    let mut bytes = empty;
+    let mut room = MOST_BYTES.saturating_sub(size(&answer));
     for beside in all {
-        let mut listed = beside.listed(album);
+        let listed = beside.listed();
         // With the comma after it.
-        let mut more = size(&listed) + 1;
-        if empty + more > MOST_BYTES {
-            listed.rows.clear();
-            more = size(&listed) + 1;
-        }
-        bytes += more;
-        if bytes > MOST_BYTES {
+        let Some(left) = room.checked_sub(size(&listed) + 1) else {
             break;
-        }
+        };
+        room = left;
         answer.comparisons.push(listed);
+    }
+    for (listed, beside) in answer.comparisons.iter_mut().zip(all) {
+        let rows = beside.rows(album);
+        if let Some(left) = room.checked_sub(size(&rows)) {
+            room = left;
+            listed.rows = rows;
+        }
     }
     let left_out = count(all.len() - answer.comparisons.len());
     answer.more = left_out.saturating_add(unlisted);
@@ -246,6 +253,13 @@ pub async fn search(
     }))
 }
 
+/// An edition, and how it fits the files.
+type Tested = (Candidate, Result<Fit, Misfit>);
+
+fn by_rank((a, by_a): &Tested, (b, by_b): &Tested) -> Ordering {
+    rank(*by_a, a).cmp(&rank(*by_b, b))
+}
+
 /// The files of a release beside the editions of an album after the first
 /// `offset`, which a service is asked for once: those that fit first, by the test
 /// that a release has to pass that no ID names. Editions with one track list are
@@ -266,33 +280,32 @@ pub async fn editions(
     let files = &of.evidence.album;
     let releases = listed.releases.iter();
     let releases = releases.map(|of| disc_candidate(of, source.page(&of.edition)));
-    let mut tested: Vec<(Candidate, Result<Fit, Misfit>)> = releases
+    let mut tested: Vec<Tested> = releases
         .map(|release| {
             let found = fit(files, &release, policy.limits_by_numbers());
             (release, found)
         })
         .collect();
-    tested.sort_by(|(a, by_a), (b, by_b)| rank(*by_a, a).cmp(&rank(*by_b, b)));
-    let mut places: BTreeMap<TrackList, usize> = BTreeMap::new();
-    let mut all: Vec<Beside> = Vec::new();
-    let beside = |release: Candidate| {
-        let compared = compare(files, &release, policy.limits_by_numbers());
-        Beside::one(release.summary(), Some((release, compared)))
-    };
-    for (release, _) in tested {
-        let place = *places.entry(release.track_list()).or_insert(all.len());
-        let Some(twin) = all.get_mut(place) else {
-            all.push(beside(release));
-            continue;
-        };
-        twin.pressings += 1;
-        if release.edition.is_some() && release.edition == of.matched {
-            *twin = Beside {
-                pressings: twin.pressings,
-                ..beside(release)
-            };
-        }
-    }
+    // The first of each track list stands for it, and then has its own rank: its
+    // twins may fit where it does not.
+    tested.sort_by(by_rank);
+    tested.sort_by_key(|(release, _)| of.matched.is_none() || release.edition != of.matched);
+    let mut pressings: BTreeMap<TrackList, usize> = BTreeMap::new();
+    tested.retain(|(release, _)| {
+        let twins = pressings.entry(release.track_list()).or_default();
+        *twins += 1;
+        *twins == 1
+    });
+    tested.sort_by(by_rank);
+    let all = tested.into_iter().map(|(release, _)| Beside {
+        shown: release.summary(),
+        pressings: pressings.get(&release.track_list()).copied().unwrap_or(1),
+        compared: Some({
+            let compared = compare(files, &release, policy.limits_by_numbers());
+            (release, compared)
+        }),
+    });
+    let all: Vec<Beside> = all.collect();
     let with = MatchComparisons {
         library_revision: of.library_revision,
         next_offset: (unlisted > 0).then(|| listed.count - unlisted),

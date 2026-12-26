@@ -165,7 +165,11 @@
 # catalogue, 16 types' fields in the contract, 15 in the engine, 9 in the trait for
 # albums, 8 for MusicBrainz and 3 in the desktop, less 5 in the domain and the
 # server.
-max_shipped_loc = 246223
+# Giving every edition of a page before the rows of any and ranking an edition by
+# its own fit (6 in the engine), and reading nothing for a release without files,
+# only the sidecars right above and one match state for a list (9 in the
+# catalogue), add 15.
+max_shipped_loc = 246238
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -404,7 +408,10 @@ shipped = true
 # add 68.
 # Reading one release without the rest of the library adds 218 lines, and what a
 # comparison explains, the undecided releases and the release of a filtered tile 60.
-max_loc = 17025
+# Reading nothing for a release without files (6), only the sidecars right above (1),
+# a title without its quotes alone (1) and one match state for a list (3) add 11,
+# less 2 for a second `folder_of`.
+max_loc = 17034
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -418,7 +425,9 @@ shipped = true
 # Skipping redundant searches and retaining earlier rejections add 11.
 # Pages of an album's editions, the match among its pressings and what explains a
 # comparison add 15 lines.
-max_loc = 12727
+# Giving every edition of a page before the rows of any, and ranking the one that
+# stands for its twins by its own fit, add 6.
+max_loc = 12733
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

@@ -29,6 +29,9 @@ pub(crate) fn library_of(
     connection: &Connection,
     files: &Rows,
 ) -> Result<(Library, Arc<Vec<InRamDisc>>), Error> {
+    if files.is_empty() {
+        return Ok(Default::default());
+    }
     let folders = folders_of(connection, files)?;
     let mut tagged = Rows::new();
     for folder in &folders {
@@ -114,7 +117,8 @@ fn files_titled_alike(connection: &Connection, library: &Library) -> Result<Rows
     // As a tag is stored, without the quotes.
     let stored = titles.into_iter().map(|title| {
         let quoted = serde_json::to_string(title)?;
-        Ok(quoted.trim_matches('"').to_owned())
+        let text = quoted.strip_prefix('"').and_then(|of| of.strip_suffix('"'));
+        Ok(text.unwrap_or(&quoted).to_owned())
     });
     let stored: Vec<String> = stored.collect::<Result<_, Error>>()?;
     let mut statement = connection.prepare_cached(
@@ -142,7 +146,8 @@ fn discs_in(
     let mut statement = connection.prepare_cached(
         "SELECT id, rel_path FROM sidecar
          WHERE source_id = ?1 AND current = 1 AND missing_since_ms IS NULL
-           AND rel_path >= ?2 AND rel_path < ?3",
+           AND rel_path >= ?2 AND rel_path < ?3
+           AND (NOT ?4 OR instr(substr(rel_path, length(?2) + 1), '/') = 0)",
     )?;
     let mut sidecars = Rows::new();
     let mut around = folders.clone();
@@ -151,11 +156,11 @@ fn discs_in(
         for (place, is_above) in [(Some(&**folder), false), (above, true)] {
             let Some(place) = place else { continue };
             let (from, to) = within(place);
-            let mut found = statement.query((source, from, to))?;
+            let mut found = statement.query((source, from, to, is_above))?;
             while let Some(row) = found.next()? {
                 let path: String = row.get("rel_path")?;
                 let of = folder_of(&path);
-                if of == place || !is_above && parent(of) == Some(place) {
+                if of == place || parent(of) == Some(place) {
                     sidecars.insert(row.get("id")?);
                     around.insert((*source, of.to_owned()));
                 }

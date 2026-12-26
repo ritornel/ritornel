@@ -316,6 +316,9 @@ pub(crate) fn load_in(connection: &Connection) -> Result<(Library, Shown), Error
 /// These files alone, by their rows, with the corrections made to their tags.
 /// They are as in the whole library, and nothing else is.
 pub(crate) fn load_files(connection: &Connection, files: &BTreeSet<i64>) -> Result<Library, Error> {
+    if files.is_empty() {
+        return Ok(Library::default());
+    }
     let mut library = Library {
         items: load_items(connection, Which::Only(files), None, &mut Vec::new())?,
         ..Library::default()
