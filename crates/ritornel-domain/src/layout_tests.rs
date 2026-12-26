@@ -1071,3 +1071,309 @@ fn child_sidecar_index_groups_only_non_music_children_in_sorted_order() {
         .collect();
     assert_eq!(root_children, vec![rev_key(4)]);
 }
+
+#[test]
+fn text_sidecars_require_a_rip_log_signature() {
+    for header in [
+        "Ritornel          0.3.0 CD rip log",
+        "CD rip log\nAccurateRip ID",
+        "CD rip log\nTOC of the extracted CD",
+        "[CUETools log; Date: 1/2/2020]",
+        "CUERipper v2.2",
+        "Log created by: whipper 0.10.0",
+        "dBpoweramp Release 17",
+        "dBpoweramp CD Ripper",
+    ] {
+        assert!(keeps("rip.txt", header.as_bytes()), "{header}");
+    }
+    assert!(!keeps("notes.txt", b"whipper-snapper"));
+    assert!(!keeps("readme.txt", b"Play this album in Ritornel."));
+    assert!(!keeps("notes.nfo", b"A CD rip log is out of stock."));
+}
+
+fn audio_file(n: u64, title: &str, sectors: u64) -> AudioFile {
+    AudioFile {
+        item: item_key(100 + n as i64),
+        name: format!("{n:02} {title}.flac"),
+        track: Some(n),
+        title: Some(title.to_owned()),
+        sectors: Some(sectors),
+        present: true,
+    }
+}
+
+fn audio_pair() -> Vec<AudioFile> {
+    vec![
+        audio_file(1, "First", 18000),
+        audio_file(2, "Second", 15750),
+    ]
+}
+
+const AUDIO_LOG: &str = "Ritornel          0.3.0 CD rip log
+Track | Start | Length | Start sector | End sector | Type
+1 | 0:00.00 | 4:00.00 |     0 | 17999 | Audio (PRE)
+2 | 04:00:00 | 03:30:00 | 18000 | 33749 | Audio
+";
+
+#[test]
+fn ritornel_logs_stop_at_the_first_session_lead_out() {
+    for tail in ["", "3 | 10:02.00 | 2:00.00 | 45150 | 54149 | Data"] {
+        let log = format!("{AUDIO_LOG}{tail}");
+        let found = one("a", audio_pair(), vec![("a", sidecar(1, "a.log", &log))]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].disc_id, "dj9EugC78AaJ2CnU92OIIMhxaDI-");
+        assert_eq!(found[0].toc.lead_out, 33750);
+        assert_eq!(found[0].tracks, [item_key(101), item_key(102)]);
+        assert_eq!(found[0].found, [(Method::Log, rev_key(1))]);
+    }
+    assert!(log_row("1 | 0:00.00 | 4:00.00 | 100 | 99 | Audio").is_none());
+    assert!(log_row("1 | 0:00.00 | 4:00.00 | 0 | 17999 Audio").is_none());
+    assert!(log_row("1 | 0:00.00 | 4:00.00 | 0 | 17999 | Audio | extra").is_none());
+}
+
+#[test]
+fn enhanced_cue_counts_the_unextracted_data_track_only_in_cddb() {
+    let files = audio_pair();
+    let cue = format!("REM DISCID 1402D203\n{}", cue_per_track(&files));
+    let read = |remark: &str| {
+        let text = format!("{cue}  REM RITORNEL_DATA_TRACK {remark}\n");
+        one("a", files.clone(), vec![("a", sidecar(1, "a.cue", &text))])
+    };
+    let multiple = read("3 45150 54149\nREM RITORNEL_DATA_TRACK 4 54150 55149");
+    assert_eq!(multiple[0].toc.lead_out, 33750);
+    let found = read("3 45150 54149");
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].provisional);
+    assert_eq!(found[0].disc_id, "dj9EugC78AaJ2CnU92OIIMhxaDI-");
+    assert_eq!(found[0].tracks, [item_key(101), item_key(102)]);
+    for bad in [
+        "2 45150 54149",
+        "3 33750 54149",
+        "3 45150 54149\nREM RITORNEL_DATA_TRACK 1 0 9999",
+        "3 45150 54149\nREM RITORNEL_DATA_TRACK 3 54150 55149",
+        "3 45150 54149\nREM RITORNEL_DATA_TRACK 4 54151 55149",
+        "0 45150 54149",
+        "100 45150 54149",
+        "3 54149 45150",
+        "3 -1 54149",
+        "3 45150",
+        "3 45150 54149 extra",
+        &format!("3 45150 {MAX_SECTOR}"),
+    ] {
+        assert!(read(bad).is_empty(), "{bad}");
+    }
+}
+
+const MIXED_LOG: &str = "Ritornel          0.3.0 CD rip log
+1 | 0:00.00 | 2:13.25 |     0 |  9999 | dAtA (Mode 1)
+2 | 2:13.25 | 3:20.00 | 10000 | 24999 | Audio
+3 | 5:33.25 | 3:20.00 | 25000 | 39999 | Audio
+";
+const MIXED_CUE: &str = r#"REM DISCID 16021503
+REM RITORNEL_DATA_TRACK 1 0 9999
+FILE "02 First.flac" WAVE
+  TRACK 02 AUDIO
+    INDEX 01 00:00:00
+FILE "03 Second.flac" WAVE
+  TRACK 03 AUDIO
+    INDEX 01 00:00:00
+"#;
+
+#[test]
+fn mixed_mode_keeps_track_one_in_the_id_and_places_audio_from_track_two() {
+    let files = vec![
+        audio_file(2, "First", 15000),
+        audio_file(3, "Second", 15000),
+    ];
+    for (name, text, method) in [
+        ("a.log", MIXED_LOG, Method::Log),
+        ("a.cue", MIXED_CUE, Method::Cue),
+        (
+            "a.cue",
+            &MIXED_CUE.replace(".flac", " old.wav"),
+            Method::RenamedCue,
+        ),
+    ] {
+        let found = one("a", files.clone(), vec![("a", sidecar(1, name, text))]);
+        assert_eq!(found.len(), 1);
+        let layout = &found[0];
+        assert_eq!(layout.found, [(method, rev_key(1))]);
+        assert_eq!(layout.toc.starts, [0, 10000, 25000]);
+        assert_eq!(layout.toc.lead_out, 40000);
+        assert_eq!(layout.toc.cddb(), "16021503");
+        assert_eq!(layout.disc_id, "lbiYkMaCbuU.KToWYuO8lEJy4jg-");
+        assert!(!layout.provisional);
+        assert_eq!(layout.leading_data, 1);
+        assert_eq!(layout.tracks, [item_key(102), item_key(103)]);
+    }
+    let wrong = MIXED_CUE.replace("16021503", "00000004");
+    assert!(one("a", files, vec![("a", sidecar(1, "a.cue", &wrong))])[0].provisional);
+}
+
+#[test]
+fn mixed_mode_with_a_second_session_counts_trailing_data_in_cddb() {
+    let files = vec![
+        audio_file(2, "First", 15000),
+        audio_file(3, "Second", 15000),
+    ];
+    let cue = MIXED_CUE.replace("16021503", "00000004") + "REM RITORNEL_DATA_TRACK 4 51400 59999\n";
+    for text in [cue.clone(), cue.replace("FILE \"", "FILE \"Old ")] {
+        let found = one("a", files.clone(), vec![("a", sidecar(1, "a.cue", &text))]);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].provisional);
+        assert_eq!(found[0].leading_data, 1);
+        assert_eq!(found[0].toc.starts, [0, 10000, 25000]);
+        assert_eq!(found[0].toc.lead_out, 40000);
+    }
+}
+
+#[test]
+fn mixed_mode_cannot_match_a_whole_disc_image_by_length() {
+    let files = vec![audio_file(1, "Image", 40000)];
+    let found = one("a", files, vec![("a", sidecar(1, "a.log", MIXED_LOG))]);
+    assert_eq!(found[0].whole_file, None);
+}
+
+#[test]
+fn typed_cue_supplies_positions_missing_from_a_five_column_log() {
+    let log = "1 | 0:00.00 | 2:13.25 |     0 |  9999
+2 | 2:13.25 | 3:20.00 | 10000 | 24999
+3 | 5:33.25 | 3:20.00 | 25000 | 39999";
+    let files = vec![
+        audio_file(2, "First", 15000),
+        audio_file(3, "Second", 15000),
+    ];
+    let found = one(
+        "a",
+        files,
+        vec![
+            ("a", sidecar(1, "a.log", log)),
+            ("a", sidecar(2, "a.cue", MIXED_CUE)),
+        ],
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].found,
+        [(Method::Log, rev_key(1)), (Method::Cue, rev_key(2))]
+    );
+    assert_eq!(found[0].leading_data, 1);
+    assert_eq!(found[0].tracks, [item_key(102), item_key(103)]);
+}
+
+#[test]
+fn mixed_mode_accepts_only_contiguous_leading_data_tracks() {
+    let cue = r#"REM DISCID 24021504
+REM RITORNEL_DATA_TRACK 1 0 4999
+REM RITORNEL_DATA_TRACK 2 5000 9999
+FILE "03 First.flac" WAVE
+  TRACK 03 AUDIO
+    INDEX 01 00:00:00
+FILE "04 Second.flac" WAVE
+  TRACK 04 AUDIO
+    INDEX 01 00:00:00
+"#;
+    let files = vec![
+        audio_file(3, "First", 15000),
+        audio_file(4, "Second", 15000),
+    ];
+    let found = one("a", files.clone(), vec![("a", sidecar(1, "a.cue", cue))]);
+    assert_eq!(found[0].disc_id, "bONJOe1.nIIzwOMaWYLwYX6lgPM-");
+    assert_eq!(found[0].leading_data, 2);
+    assert_eq!(found[0].tracks, [item_key(103), item_key(104)]);
+    assert!(!found[0].provisional);
+    let gap = cue.replace("5000 9999", "5001 9999");
+    assert!(one("a", files, vec![("a", sidecar(1, "a.cue", &gap))]).is_empty());
+}
+
+fn with_hidden() -> Vec<AudioFile> {
+    let mut files = audio_pair();
+    files.insert(0, audio_file(0, "Hidden track", 150));
+    files
+}
+
+#[test]
+fn parent_log_covers_only_one_track_zero_of_the_exact_pregap_length() {
+    let log = "Ritornel          0.3.0 CD rip log
+1 | 0:02.00 | 4:00.00 |   150 | 18149 | Audio
+2 | 4:02.00 | 3:30.00 | 18150 | 33899 | Audio";
+    let read = |files| one("Set/CD1", files, vec![("Set", sidecar(1, "Set.log", log))]);
+    let mut files = with_hidden();
+    files[0].track = None;
+    let found = read(files.clone());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].disc_id, "dKPoZy12ECyPvQZ7ZxP5OVG2T54-");
+    assert_eq!(found[0].tracks, [item_key(101), item_key(102)]);
+    files[0].sectors = Some(149);
+    assert!(read(files.clone()).is_empty());
+    files[0].sectors = Some(150);
+    files.push(AudioFile {
+        item: item_key(77),
+        ..files[0].clone()
+    });
+    assert!(read(files).is_empty());
+}
+
+#[test]
+fn renamed_hidden_audio_holds_only_index_zero() {
+    let sheet = r#"REM DISCID 0E01C202
+FILE "Old Hidden track.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "First"
+    PERFORMER "Artist"
+    INDEX 00 00:00:00
+FILE "Old First.wav" WAVE
+    INDEX 01 00:00:00
+FILE "Old Second.wav" WAVE
+  TRACK 02 AUDIO
+    INDEX 01 00:00:00
+"#;
+    let mut untagged = with_hidden();
+    for (n, file) in untagged.iter_mut().enumerate() {
+        file.name = format!("Artist - {n:02} - {}.flac", file.title.take().unwrap());
+        file.track = None;
+    }
+    let renamed = one("a", untagged, vec![("a", sidecar(1, "a.cue", sheet))]);
+    assert_eq!(renamed[0].found, [(Method::RenamedCue, rev_key(1))]);
+    assert_eq!(renamed[0].tracks, [item_key(101), item_key(102)]);
+
+    let mut files = with_hidden();
+    files[0].name = "Prelude.flac".to_owned();
+    let read = |text| one("a", files.clone(), vec![("a", sidecar(1, "a.cue", text))]);
+    let found = read(sheet);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].found, [(Method::RenamedCue, rev_key(1))]);
+    assert_eq!(found[0].disc_id, "dKPoZy12ECyPvQZ7ZxP5OVG2T54-");
+    assert_eq!(found[0].tracks, [item_key(101), item_key(102)]);
+    assert!(read(&sheet.replace("INDEX 00 00:00:00", "")).is_empty());
+}
+
+#[test]
+fn image_cue_round_trips_the_log_offsets() {
+    let cue = r#"REM DISCID 0A01C202
+FILE "Album.flac" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 01 04:00:00
+"#;
+    let image = AudioFile {
+        name: "Album.flac".to_owned(),
+        track: None,
+        ..audio_file(1, "Album", 33750)
+    };
+    let found = one(
+        "a",
+        vec![image],
+        vec![
+            ("a", sidecar(1, "Album.log", AUDIO_LOG)),
+            ("a", sidecar(2, "Album.cue", cue)),
+        ],
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].found,
+        [(Method::Log, rev_key(1)), (Method::Cue, rev_key(2))]
+    );
+    assert_eq!(found[0].whole_file, Some(item_key(101)));
+    assert!(found[0].tracks.is_empty());
+}

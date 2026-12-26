@@ -222,6 +222,7 @@ pub(crate) struct InRamDisc {
     pub(crate) disc_id: String,
     pub(crate) offsets: Vec<u64>,
     pub(crate) lead_out: u64,
+    pub(crate) leading_data: u32,
     pub(crate) found_ways: Vec<(String, i64)>,
     pub(crate) provisional: bool,
     pub(crate) whole_file: bool,
@@ -528,9 +529,10 @@ fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<Lay
             .collect();
         for folder in layout::layouts(&folder_list, found_sidecars) {
             for found in folder.layouts {
+                let leading_data = u32::try_from(found.leading_data).unwrap_or(u32::MAX);
                 let items = match found.whole_file {
                     Some(item) => vec![(0, item.raw())],
-                    None => (1u32..)
+                    None => (leading_data.saturating_add(1)..)
                         .zip(found.tracks.iter().copied().map(SourceItemKey::raw))
                         .collect(),
                 };
@@ -541,6 +543,7 @@ fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<Lay
                     disc_id: found.disc_id,
                     offsets: found.toc.starts,
                     lead_out: found.toc.lead_out,
+                    leading_data,
                     found_ways: found
                         .found
                         .iter()
@@ -989,6 +992,7 @@ impl Catalog {
                 Vec::new()
             };
             let placed = u32::try_from(disc.items.len()).unwrap_or(u32::MAX);
+            let audio_tracks = tracks.saturating_sub(disc.leading_data);
             discs.push(Disc {
                 root: disc.root.clone(),
                 folder: disc.folder.clone(),
@@ -998,7 +1002,7 @@ impl Catalog {
                 methods,
                 provisional: disc.provisional,
                 whole_file: disc.whole_file,
-                matched: disc.whole_file || (placed > 0 && placed == tracks),
+                matched: disc.whole_file || (placed > 0 && placed == audio_tracks),
                 files,
             });
         }
@@ -1720,6 +1724,87 @@ mod tests {
                 .folders_with_audio
                 .contains(&(1, "Artist/Album 05".to_owned()))
         );
+    }
+
+    #[test]
+    fn mixed_mode_matches_audio_at_its_physical_positions() {
+        let (_dir, _db, store) = test_store();
+        let req = WriteRequest {
+            method: "test.seed",
+            command: None,
+            client: None,
+        };
+        store
+            .write(
+                req.scoped(
+                    ritornel_store::WriteScope::Arbitrary,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                |write| {
+                    let conn = write.connection();
+                    let rev = write.rev();
+                    conn.execute(
+                        "INSERT INTO source (
+                             id, role, public_uuid, server_id, kind, name, created_at_ms, rev
+                         )
+                         VALUES (
+                             10, 'root', ?1, (SELECT id FROM server LIMIT 1),
+                             'master', 'main', 1000, ?2
+                         )",
+                        (&[10u8; 16][..], rev),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO source (
+                             id, role, public_uuid, kind, name, root_id, created_at_ms, rev
+                         )
+                         VALUES (1, 'items', ?1, 'folder', 'main', 10, 1000, ?2)",
+                        (&[1u8; 16][..], rev),
+                    )?;
+                    seed_folder_with_audio(conn, 1, "Set", 1, rev);
+                    // Only tracks two and three belong to the rip.
+                    conn.execute(
+                        "UPDATE source_item SET provider_key = 'Other/01.flac' WHERE id = 1",
+                        [],
+                    )?;
+                    let log = concat!(
+                        "1 | 0:00.00 | 0:01.00 | 0 | 74 | Data\n",
+                        "2 | 0:01.00 | 0:01.45 | 75 | 194 | Audio\n",
+                        "3 | 0:02.45 | 0:01.15 | 195 | 284 | Audio\n",
+                    );
+                    let hash = blake3::hash(log.as_bytes());
+                    conn.execute(
+                        "INSERT INTO sidecar (source_id, rel_path, current, content_hash,
+                            content_zstd, observed_at_ms, content_rev, size_bytes, mtime_ms,
+                            first_seen_at_ms, rev)
+                         VALUES (1, 'Set/Set.log', 1, ?1, zstd_compress(?2),
+                            1000, ?3, ?4, 1000, 1000, ?3)",
+                        (
+                            hash.as_bytes().as_slice(),
+                            log.as_bytes(),
+                            rev,
+                            log.len() as i64,
+                        ),
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let store = Arc::into_inner(store).unwrap();
+        let catalog = super::Catalog::new(store, |_, _| Ok(0), |_, _| Ok(false));
+        let (_, cache) = catalog.resolver.evidence().unwrap();
+        assert_eq!(cache.discs.len(), 1);
+        assert_eq!(cache.discs[0].leading_data, 1);
+        assert_eq!(cache.discs[0].items, [(2, 2), (3, 3)]);
+        let list = catalog
+            .discs(&super::DiscsParams {
+                folder: Some("Set".into()),
+            })
+            .unwrap();
+        assert_eq!(list.discs[0].tracks, 3);
+        assert!(!list.discs[0].whole_file);
+        assert!(list.discs[0].matched);
+        catalog.close().unwrap();
     }
 
     #[test]
