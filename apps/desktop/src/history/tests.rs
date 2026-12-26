@@ -4127,11 +4127,19 @@ fn changing_what_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestAp
     let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
     link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
     wait_for(cx, "initial load", |cx| is_idle(&page, cx));
-    let before_a = asked.lock().unwrap().len();
 
+    // Each gated read must have claimed its reply, or Artist B's could claim it instead.
+    let sub_a = serde_json::to_value(artist_a.subject().unwrap()).unwrap();
     page.update(cx, |p, cx| p.choose_what(artist_a.clone(), false, cx));
-    wait_for(cx, "Artist A reads received by hub", |_| {
-        asked.lock().unwrap().len() >= before_a + 3
+    wait_for(cx, "Artist A gated reads received by hub", |_| {
+        let calls = asked.lock().unwrap();
+        ["history.span", "history.albums", "history.songs"]
+            .iter()
+            .all(|method| {
+                calls
+                    .iter()
+                    .any(|(m, p)| m == method && p["scope"]["subject"] == sub_a)
+            })
     });
 
     // Switch to Artist B while Artist A's span/albums/songs are still pending:
@@ -4214,12 +4222,14 @@ fn switching_year_for_same_subject_adopts_subject_span_and_all_time_reuses_span(
     wait_for(cx, "2016", |cx| is_idle(&page, cx));
     let before = asked.lock().unwrap().len();
 
+    let song_sub_json = serde_json::to_value(song.subject().unwrap()).unwrap();
     page.update(cx, |p, cx| p.choose_what(song.clone(), false, cx));
     wait_for(cx, "song 2016 day span done, lifetime gated at hub", |cx| {
-        asked.lock().unwrap().len() >= before + 2
-            && page.read_with(cx, |p, _| {
-                p.subject_river.is_reading() && !p.reading_any_view()
-            })
+        asked.lock().unwrap().iter().any(|(m, p)| {
+            m == "history.span" && p["by"] == "month" && p["scope"]["subject"] == song_sub_json
+        }) && page.read_with(cx, |p, _| {
+            p.subject_river.is_reading() && !p.reading_any_view()
+        })
     });
 
     page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2018), cx));
@@ -4241,13 +4251,18 @@ fn switching_year_for_same_subject_adopts_subject_span_and_all_time_reuses_span(
     // Synchronize through the mock hub with a real follow-up read so any
     // unexpected span RPC spawned by the AllTime transition would be recorded first.
     let other = song_what("Other", 0x44);
+    let other_sub_json = serde_json::to_value(other.subject().unwrap()).unwrap();
     page.update(cx, |p, cx| p.choose_what(other, false, cx));
     wait_for(cx, "barrier read processed by hub", |cx| {
-        asked.lock().unwrap().len() > before_all_time && is_idle(&page, cx)
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "history.span" && p["scope"]["subject"] == other_sub_json)
+            && is_idle(&page, cx)
     });
 
     let calls = asked.lock().unwrap();
-    let song_sub_json = serde_json::to_value(song.subject().unwrap()).unwrap();
     let song_month_spans = calls[before..]
         .iter()
         .filter(|(m, p)| {
