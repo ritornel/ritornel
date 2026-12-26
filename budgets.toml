@@ -152,7 +152,11 @@
 # Desktop lookup status, match filters and the album identification sheet
 # with side-by-side track comparison add 1,289 lines, including 5 in the
 # shared UI to release modal focus on dismissal.
-max_shipped_loc = 245483
+# Reading the ID3 chunk of a WAV file, keeping a file without its album artist
+# with the rest of its album, telling the file before a disc's first track, and
+# suggesting albums by the logs of discs ripped without their gaps add 284: 142
+# in the domain, 71 in the audio reader, 68 in the catalogue and 3 in the engine.
+max_shipped_loc = 245771
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -365,7 +369,10 @@ shipped = true
 # numbered 0 add 233.
 # The search by name in the policy, what it searches for and the order of what it
 # finds, and the comparison of files with tracks add 449.
-max_loc = 14290
+# An album artist taken from the rest of the album adds 82, layouts of files
+# without their gaps and with one before the first track 54, and one artist
+# written in several ways 10.
+max_loc = 14436
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -379,7 +386,9 @@ shipped = true
 # and the track count of a whole set, add 19.
 # What a release can be compared with, the state of its match, the filter of
 # albums by that, and the media of a stored match add 227.
-max_loc = 16679
+# Discs whose files lack their gaps, and the file before a disc's first track,
+# add 68.
+max_loc = 16747
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -389,7 +398,8 @@ shipped = true
 # (12290 -> 12320).
 # The step that searches by name, a suggestion that ends no search, and what a
 # listener picks an album from add 378 (12320 -> 12698).
-max_loc = 12698
+# Only suggesting an album by a disc whose files lack their gaps adds 3.
+max_loc = 12701
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

@@ -6,6 +6,7 @@ pub mod facts;
 pub mod gain;
 mod opus;
 pub mod platform;
+mod wav;
 
 pub use facts::FileFacts;
 
@@ -25,7 +26,9 @@ use symphonia::core::errors::Error as Symphonia;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag, StandardVisualKey, Visual};
+use symphonia::core::meta::{
+    MetadataLog, MetadataOptions, RawValue, StandardTag, StandardVisualKey, Visual,
+};
 
 /// The scheme of the audio hash this reader computes.
 pub const HASH_SCHEME: u32 = 1;
@@ -124,11 +127,23 @@ pub fn audio_end(file: &mut (impl Read + Seek)) -> std::io::Result<u64> {
     Ok(end)
 }
 
-/// Probe a media source with the scan's embedded-picture limit.
+/// Probe a media source with the scan's embedded-picture limit. The metadata
+/// of a WAV file includes the ID3 tag in a chunk of its own.
 pub fn probe(
-    source: Box<dyn MediaSource>,
+    mut source: Box<dyn MediaSource>,
     hint: &Hint,
 ) -> Result<Box<dyn FormatReader>, ReadError> {
+    let mut options = FormatOptions::default();
+    if source.is_seekable() {
+        let id3 = wav::id3(source.as_mut()).map_err(|error| io_failed(&error))?;
+        if let Some(id3) = id3 {
+            let mut log = MetadataLog::default();
+            log.push(id3);
+            options.external_data.metadata = Some(log);
+        }
+        let start = source.seek(SeekFrom::Start(0));
+        start.map_err(|error| io_failed(&error))?;
+    }
     let stream = MediaSourceStream::new(
         source,
         MediaSourceStreamOptions {
@@ -137,7 +152,7 @@ pub fn probe(
     );
     let metadata = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(MAX_PICTURE_BYTES));
     symphonia::default::get_probe()
-        .probe(hint, stream, FormatOptions::default(), metadata)
+        .probe(hint, stream, options, metadata)
         .map_err(|error| read_error(&error))
 }
 

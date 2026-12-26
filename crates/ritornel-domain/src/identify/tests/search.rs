@@ -43,6 +43,28 @@ fn artist_is_the_albums_or_the_one_of_all_tracks() {
     assert_eq!(terms_of("VA", WEATHER).0, "Various Artists");
 }
 
+#[test]
+fn artist_of_all_tracks_may_be_written_in_several_ways() {
+    let by = |artists: [&str; 3]| {
+        let mut album = files(3);
+        album.artists.clear();
+        for (file, artist) in album.files.iter_mut().zip(artists) {
+            file.artist = artist.to_owned();
+        }
+        terms(&album).0
+    };
+    assert_eq!(
+        by(["the fern depot", "The Fern Depot", "The Fern Depot"]),
+        "The Fern Depot"
+    );
+    assert_eq!(
+        by(["Fern  Depot", "FERN DEPOT", "fern depot "]),
+        "Fern  Depot"
+    );
+    assert_eq!(by(["Fern Depot", "fern depot", "Moss Arcade"]), "");
+    assert_eq!(by(["Fern Depot", "", "Fern Depot"]), "");
+}
+
 /// An edition of the album `album`, by its artist, title and number of tracks.
 fn hit(album: &str, artist: &str, title: &str, track_count: usize) -> SearchHit {
     SearchHit {

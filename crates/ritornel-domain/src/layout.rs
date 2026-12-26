@@ -19,7 +19,7 @@ use unicode_normalization::char::is_combining_mark;
 use crate::key::{SidecarRevisionKey, SourceItemKey};
 
 /// The version of how sidecars are read into layouts.
-pub const LAYOUT_VERSION: u32 = 3;
+pub const LAYOUT_VERSION: u32 = 4;
 
 /// The largest sidecar a scan keeps, in bytes.
 pub const SIDECAR_MAX_BYTES: u64 = 1 << 20;
@@ -38,6 +38,11 @@ const SECTORS_PER_SECOND: u64 = 75;
 /// lead-in included, in 32 bits. A number past it in a sidecar is not a
 /// CD's, and is read as nothing.
 const MAX_SECTOR: u64 = u32::MAX as u64 - LEAD_IN;
+
+/// The most sectors a file may lack at its end for the gap before the next
+/// track to have been left out of it: 8 seconds, by which the lengths of a
+/// release that a disc ID names may differ too.
+const MOST_GAP: u64 = 8 * SECTORS_PER_SECOND;
 
 /// What kind of sidecar a file is, by its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +327,36 @@ pub struct Layout {
     /// The one file that holds the whole disc, if the folder holds one
     /// file and it is the disc's length.
     pub whole_file: Option<SourceItemKey>,
+    /// The file at each position of a rip log's layout, if the folder has as
+    /// many files as it has tracks and some lack the gap at their end. A drive
+    /// may leave the gaps out and still log the whole disc. Such lengths only
+    /// suggest a disc, so `tracks` is empty then, and this is empty where a
+    /// layout beside it that is not provisional has its files exactly.
+    pub gapless: Vec<SourceItemKey>,
+    /// The file of the audio before the first track, if that and the tracks'
+    /// files are there: the one file as long as that audio that is numbered 0,
+    /// by its name or its tags. Its name counts first, as some rippers tag it as
+    /// track 1.
+    pub pregap: Option<SourceItemKey>,
+}
+
+impl Layout {
+    /// Whether it surely is the disc's and has its files to the sector.
+    fn is_exact(&self) -> bool {
+        !self.provisional && (!self.tracks.is_empty() || self.whole_file.is_some())
+    }
+
+    /// Whether it places the files, to the sector or without their gaps.
+    fn places_files(&self) -> bool {
+        self.is_exact() || !self.gapless.is_empty()
+    }
+
+    /// Whether it says where on the disc this file is.
+    fn has(&self, file: SourceItemKey) -> bool {
+        let of_tracks = self.tracks.iter().chain(&self.gapless);
+        let mut placed = of_tracks.chain(&self.whole_file).chain(&self.pregap);
+        placed.any(|item| *item == file)
+    }
 }
 
 /// The layouts of one folder's files.
@@ -401,22 +436,19 @@ pub fn layouts(
         {
             let items: Vec<&Sidecar> = items.iter().collect();
             let any_present = folder.files.iter().any(|file| file.present);
-            let covers_folder = |placed: &[SourceItemKey]| {
-                !placed.is_empty()
-                    && folder
-                        .files
-                        .iter()
-                        .all(|file| (any_present && !file.present) || placed.contains(&file.item))
+            let any_exact = layouts.iter().any(Layout::is_exact);
+            let covers_folder = |layout: &Layout| {
+                let mut files = folder.files.iter();
+                (layout.is_exact() || !any_exact && !layout.gapless.is_empty())
+                    && files.all(|file| any_present && !file.present || layout.has(file.item))
             };
             for layout in describe(&folder.files, &items) {
-                let fits = covers_folder(&layout.tracks)
-                    || layout
-                        .whole_file
-                        .is_some_and(|whole| covers_folder(&[whole]));
-                if fits
-                    && !layout.provisional
-                    && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
-                {
+                let is_same = |had: &Layout| had.disc_id == layout.disc_id;
+                let has_it = layouts.iter().any(|had| is_same(had) && had.places_files());
+                if covers_folder(&layout) && !has_it {
+                    // One of the same disc that places no file, such as that of a
+                    // CUE sheet with gaps the files lack, gives way to it.
+                    layouts.retain(|had| !is_same(had));
                     layouts.push(layout);
                 }
             }
@@ -568,6 +600,8 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
             provisional: true,
             tracks: Vec::new(),
             whole_file: None,
+            gapless: Vec::new(),
+            pregap: None,
         });
     }
     for layout in &mut layouts {
@@ -580,6 +614,18 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
             }
             _ => None,
         };
+    }
+    let any_exact = layouts.iter().any(Layout::is_exact);
+    for layout in &mut layouts {
+        layout.pregap = pregap_file(files, &layout.toc);
+        let of_log = layout.found.iter().any(|(of, _)| *of == Method::Log);
+        if of_log && !any_exact {
+            layout.gapless = gapless_files(files, layout);
+        }
+        let mut placed = layout.tracks.iter().chain(&layout.gapless).peekable();
+        if placed.peek().is_none() || placed.any(|item| Some(*item) == layout.pregap) {
+            layout.pregap = None;
+        }
     }
     layouts
 }
@@ -613,6 +659,8 @@ impl Found {
             provisional: false,
             tracks: Vec::new(),
             whole_file: None,
+            gapless: Vec::new(),
+            pregap: None,
         });
     }
 
@@ -636,6 +684,31 @@ fn leading_digits(text: &str) -> Option<u64> {
 /// The files at each position of a layout, if every position has exactly
 /// one file of its length, and of its number when the file has one.
 fn sector_files(files: &[AudioFile], toc: &Toc) -> Vec<SourceItemKey> {
+    placed_files(files.iter(), toc, |sectors, length| sectors == length)
+}
+
+/// The files at each position of a layout, each as long as its track or short
+/// of it by no more than a gap, if they are all of the folder's but the one of
+/// the pregap.
+fn gapless_files(files: &[AudioFile], layout: &Layout) -> Vec<SourceItemKey> {
+    let of_tracks = files.iter().filter(|file| layout.pregap != Some(file.item));
+    if of_tracks.clone().count() != layout.toc.starts.len() {
+        return Vec::new();
+    }
+    placed_files(of_tracks, &layout.toc, |sectors, length| {
+        let missing = length.checked_sub(sectors);
+        missing.is_some_and(|missing| missing <= MOST_GAP)
+    })
+}
+
+/// The files at each position of a layout, if every position has exactly one
+/// file that `fits` by its sectors and the track's, and of its number when the
+/// file has one.
+fn placed_files<'a>(
+    files: impl Iterator<Item = &'a AudioFile> + Clone,
+    toc: &Toc,
+    fits: impl Fn(u64, u64) -> bool,
+) -> Vec<SourceItemKey> {
     let mut aligned: Vec<SourceItemKey> = Vec::with_capacity(toc.starts.len());
     let ends = toc
         .starts
@@ -644,8 +717,9 @@ fn sector_files(files: &[AudioFile], toc: &Toc) -> Vec<SourceItemKey> {
         .chain(std::iter::once(&toc.lead_out));
     for (position, (start, stop)) in (1..).zip(toc.starts.iter().zip(ends)) {
         let length = stop.saturating_sub(*start);
-        let mut fitting = files.iter().filter(|file| {
-            file.sectors == Some(length) && number(file).is_none_or(|n| n == position)
+        let mut fitting = files.clone().filter(|file| {
+            file.sectors.is_some_and(|sectors| fits(sectors, length))
+                && number(file).is_none_or(|n| n == position)
         });
         match (fitting.next(), fitting.next()) {
             (Some(file), None) if !aligned.contains(&file.item) => aligned.push(file.item),
@@ -653,6 +727,19 @@ fn sector_files(files: &[AudioFile], toc: &Toc) -> Vec<SourceItemKey> {
         }
     }
     aligned
+}
+
+/// The one file numbered 0 that is as long as the audio before the first track.
+/// A layout's sectors count from the start of that audio, so it is as long as
+/// the first track's start.
+fn pregap_file(files: &[AudioFile], toc: &Toc) -> Option<SourceItemKey> {
+    let length = toc.starts.first().copied().filter(|start| *start > 0)?;
+    let mut fitting = files.iter().filter(|file| {
+        let is_before = file.track == Some(0) || leading_digits(&file.name) == Some(0);
+        is_before && file.sectors == Some(length)
+    });
+    let file = fitting.next()?;
+    fitting.next().is_none().then_some(file.item)
 }
 
 /// Text split into lines at any of `\r\n`, `\n` and `\r`.

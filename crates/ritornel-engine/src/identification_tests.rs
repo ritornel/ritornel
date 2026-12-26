@@ -27,6 +27,7 @@ mod by_hand;
 mod candidates;
 mod copies;
 mod credits;
+mod layouts;
 mod list_size;
 mod search;
 mod state;
@@ -77,6 +78,7 @@ fn disc(songs: &[Song], first: usize) -> Disc {
     Disc {
         files: (first..first + songs.len()).collect(),
         tocs: vec![toc(songs, 0)],
+        gapless: false,
     }
 }
 
@@ -127,8 +129,12 @@ fn ripped() -> Rig {
 /// What each release is identified by, by its album's name.
 fn evidence(rig: &Rig) -> BTreeMap<String, Evidence> {
     let releases = rig.library.read(Releases::read).unwrap();
-    let all = releases.ids().map(|id| releases.evidence(id).unwrap());
-    all.map(|of| (of.album.names[0].clone(), of)).collect()
+    let mut all = BTreeMap::new();
+    for of in releases.ids().map(|id| releases.evidence(id).unwrap()) {
+        let had = all.insert(of.album.names[0].clone(), of);
+        assert!(had.is_none(), "two releases of one name: {had:?}");
+    }
+    all
 }
 
 fn only(rig: &Rig) -> Evidence {
@@ -758,9 +764,11 @@ async fn either_id_of_one_disc_will_do() {
     assert_eq!(fake.asked.lock().unwrap().len(), 2);
 }
 
+/// The release that [`tagged`] tags the files with.
+const TAGGED: &str = "00000000-0000-4000-8000-0000000000c9";
+
 /// The disc, tagged with a release that `Fake` knows as this one of `songs`.
 fn tagged(songs: &[Song]) -> (Evidence, Fake) {
-    const TAGGED: &str = "00000000-0000-4000-8000-0000000000c9";
     let mut evidence = only(&ripped());
     for of in &mut evidence.identifiers {
         of.push(crate::identification::Identifier {

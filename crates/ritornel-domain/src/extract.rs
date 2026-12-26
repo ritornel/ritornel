@@ -782,6 +782,8 @@ pub struct Facts {
     pub disc: Option<i64>,
     /// The track number, from a tag or else from the file's name.
     pub track: Option<i64>,
+    /// The track number from the file's name, whatever its tag says.
+    pub track_inferred: Option<i64>,
     /// The release date, as claimed.
     pub date: Option<String>,
     /// The date the record first came out, as claimed.
@@ -825,6 +827,7 @@ impl Facts {
                 .first()
                 .and_then(|value| value.parse::<i64>().ok())
         };
+        let track_inferred = number("track_number", Source::Inferred);
         Self {
             title: one("title"),
             title_inferred: all(false, "title", Source::Inferred).into_iter().next(),
@@ -838,8 +841,8 @@ impl Facts {
             album_artist_sort: one("album_artist_sort"),
             album_artist_mbids: id("mb_album_artist"),
             disc: number("disc_number", Source::FileTags),
-            track: number("track_number", Source::FileTags)
-                .or_else(|| number("track_number", Source::Inferred)),
+            track: number("track_number", Source::FileTags).or(track_inferred),
+            track_inferred,
             date: one("date"),
             original_date: one("original_date"),
             compilation: one("compilation").is_some(),

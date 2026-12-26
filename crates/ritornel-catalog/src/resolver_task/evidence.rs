@@ -226,6 +226,10 @@ pub(crate) struct InRamDisc {
     pub(crate) provisional: bool,
     pub(crate) whole_file: bool,
     pub(crate) items: Vec<(u32, i64)>,
+    /// As [`layout::Layout::gapless`] has them.
+    pub(crate) gapless: Vec<i64>,
+    /// As [`layout::Layout::pregap`] has it.
+    pub(crate) pregap: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +553,8 @@ fn derive_layouts(connection: &Connection, mut state: LayoutState) -> Result<Lay
                     provisional: found.provisional,
                     whole_file: found.whole_file.is_some(),
                     items,
+                    gapless: found.gapless.into_iter().map(SourceItemKey::raw).collect(),
+                    pregap: found.pregap.map(SourceItemKey::raw),
                 });
             }
         }
