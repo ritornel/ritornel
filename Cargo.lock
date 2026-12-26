@@ -2572,6 +2572,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-itunes"
+version = "0.3.0"
+dependencies = [
+ "ritornel-source",
+ "serde",
+ "serde_json",
+ "tokio",
+ "unicode-normalization",
+ "url",
+]
+
+[[package]]
 name = "ritornel-lastfm"
 version = "0.3.0"
 dependencies = [
@@ -2647,6 +2659,7 @@ dependencies = [
  "ritornel-diff",
  "ritornel-discogs",
  "ritornel-engine",
+ "ritornel-itunes",
  "ritornel-lastfm",
  "ritornel-musicbrainz",
  "ritornel-playback",
@@ -2683,6 +2696,7 @@ version = "0.3.0"
 dependencies = [
  "flate2",
  "httpdate",
+ "image",
  "reqwest",
  "tokio",
  "url",

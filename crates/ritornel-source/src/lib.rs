@@ -1,7 +1,7 @@
 //! The traits a plugin implements, and what it hands the core through them.
 //! See "Traits and storage boundary" in docs/internals/plugins.md.
 //!
-//! There are four. [`HistorySource`] brings plays in from elsewhere, under
+//! There are five. [`HistorySource`] brings plays in from elsewhere, under
 //! its own history endpoint, through the one ingest call; Last.fm
 //! (`ritornel-lastfm`) is the first. [`Catalogue`] answers questions about
 //! what the files are, such as which releases a CD's disc ID belongs to;
@@ -10,7 +10,10 @@
 //! another. One that can list an album's editions gives an
 //! [`EditionSource`] too. [`DiscSource`] says which releases have a CD, as
 //! observations to identify an album by, where a catalogue's reply is kept
-//! to correct the library by; MusicBrainz is the first.
+//! to correct the library by; MusicBrainz is the first. [`PictureSource`] says
+//! which pictures there are of an album, and downloads one; the Cover Art
+//! Archive (in `ritornel-musicbrainz`), iTunes (`ritornel-itunes`) and Discogs
+//! are three.
 //!
 //! A history source reads its format and hands over each record as it was
 //! read with the facts it took from it. The core stores both, so a rebuild
@@ -18,9 +21,9 @@
 //! gives a history source a [`Sink`], which writes what it is handed in one
 //! transaction with the cursor that says how far the source has read. A
 //! catalogue returns each reply to a [`Question`] as it came, and the core
-//! keeps it and reads it. A credit source and a disc source read their
-//! service's replies themselves, and hand over plain observations of one shape
-//! whatever the service.
+//! keeps it and reads it. The other sources read their service's replies
+//! themselves, and hand over plain observations of one shape whatever the
+//! service.
 //!
 //! No trait here is stable: "Traits and storage boundary" in
 //! docs/internals/plugins.md calls none stable until two plugins have used it.
@@ -32,6 +35,7 @@ mod credits;
 mod discs;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+mod pictures;
 
 use std::fmt;
 use std::future::Future;
@@ -44,6 +48,7 @@ pub use credits::{
     TrackKind, class,
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
+pub use pictures::{Download, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -213,8 +218,8 @@ pub trait HistorySource: Send + Sync {
     ) -> BoxFuture<'a, Result<Synced, Error>>;
 }
 
-/// What a [`Catalogue`], [`CreditSource`] or [`DiscSource`] is, and the limits its service
-/// sets a client.
+/// What a [`Catalogue`], [`CreditSource`], [`DiscSource`] or [`PictureSource`] is, and the
+/// limits its service sets a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
     /// Its stable key, which the core stores its replies under, such as
