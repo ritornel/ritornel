@@ -3,7 +3,7 @@ pub use ritornel_audio::audio_end;
 test_helper! { use ritornel_audio::{MAX_PICTURE_BYTES, UNAVAILABLE}; }
 use ritornel_audio::{failed, io_failed, picture, probe};
 use ritornel_contract::DominantColor;
-use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, ReadError};
+use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, Picture, ReadError};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -11,21 +11,30 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use symphonia::core::{formats::probe::Hint, io::MediaSource};
+
+/// SQL list used for both cover selection and seeding known decodes.
+pub(crate) const COVER_TYPES: &str =
+    "'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'";
 
 /// Maximum number of pictures decoded concurrently for dominant colour during a
 /// scan. Caps concurrent decoded image buffers regardless of scan worker count.
 pub(crate) const MAX_SCAN_COLOR_DECODES: usize = 2;
 
-/// Shared picture-colour state held for the duration of a scan.
-///
-/// Reserving a hash under `seen` with `None` before decoding ensures at most
-/// one worker measures any given picture hash, while `active`/`available` caps
-/// how many distinct pictures decode concurrently.
+/// A successful decode can have no colour (a grey picture). A failed one
+/// cannot be a cover. Workers sharing a hash wait for the same result.
+#[derive(Clone, Copy, Debug)]
+struct Measurement {
+    width: u32,
+    height: u32,
+    color: Option<DominantColor>,
+}
+
+/// Shared picture validation and colour measurements for one scan.
 #[derive(Debug)]
 pub(crate) struct ScanColors {
-    seen: Mutex<HashMap<String, Option<DominantColor>>>,
+    seen: Mutex<HashMap<String, Arc<OnceLock<Option<Measurement>>>>>,
     active: Mutex<usize>,
     available: Condvar,
     max_concurrent: usize,
@@ -59,59 +68,62 @@ impl ScanColors {
 
     /// Marks hashes that already have a stored colour in `library.db` so the
     /// scan skips re-decoding them.
-    pub(crate) fn seed_known(&mut self, hashes: impl IntoIterator<Item = String>) {
+    pub(crate) fn seed_known(&mut self, hashes: HashMap<String, (u32, u32)>) {
         if let Ok(seen) = self.seen.get_mut() {
-            for hash in hashes {
-                seen.entry(hash).or_insert(None);
+            for (hash, (width, height)) in hashes {
+                let known = Measurement {
+                    width,
+                    height,
+                    color: None,
+                };
+                seen.insert(hash, Arc::new(OnceLock::from(Some(known))));
             }
         }
     }
 
-    /// Reserves `hash` under the lock and decodes `bytes` once if no worker has
-    /// claimed or measured it yet. Other workers encountering the same hash
-    /// return immediately without decoding. Any decoder panic is contained so
-    /// the track scans normally without a colour.
-    pub(crate) fn measure_if_unseen(&self, hash: &str, bytes: &[u8]) {
-        {
-            let Ok(mut seen) = self.seen.lock() else {
-                return;
-            };
-            if seen.contains_key(hash) {
-                return;
-            }
-            seen.insert(hash.to_owned(), None);
-        }
-        let permit = self.acquire_permit();
-        #[cfg(test)]
-        self.decodes.fetch_add(1, Ordering::Relaxed);
-        let color = std::panic::catch_unwind(AssertUnwindSafe(|| {
+    fn check(&self, picture: &mut Picture, bytes: &[u8]) {
+        // If the cache is unavailable, validate this picture independently.
+        let measured = self
+            .seen
+            .lock()
+            .map(|mut seen| Arc::clone(seen.entry(picture.hash.clone()).or_default()))
+            .unwrap_or_default();
+        let result = measured.get_or_init(|| {
+            let _permit = self.acquire_permit();
             #[cfg(test)]
-            if self.panic_on_decode {
-                panic!("injected colour decoder panic");
-            }
-            crate::covers::color_of_bytes(bytes).ok().flatten()
-        }))
-        .ok()
-        .flatten();
-        drop(permit);
-        if let Some(color) = color
-            && let Ok(mut seen) = self.seen.lock()
-        {
-            seen.insert(hash.to_owned(), Some(color));
-        }
+            self.decodes.fetch_add(1, Ordering::Relaxed);
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if self.panic_on_decode {
+                    panic!("injected colour decoder panic");
+                }
+                let decoded = crate::covers::decode(bytes).ok()?;
+                Some(Measurement {
+                    width: decoded.width(),
+                    height: decoded.height(),
+                    color: crate::covers::color_of(&decoded),
+                })
+            }))
+            .ok()
+            .flatten()
+        });
+        picture.width = result.map(|m| picture.width.unwrap_or(m.width));
+        picture.height = result.map(|m| picture.height.unwrap_or(m.height));
     }
 
     /// Copies the recorded colour entries for `hashes` under a single lock.
     pub(crate) fn copy_for<'a>(
         &self,
         hashes: impl IntoIterator<Item = &'a str>,
-    ) -> HashMap<String, Option<DominantColor>> {
+    ) -> HashMap<String, DominantColor> {
         let Ok(seen) = self.seen.lock() else {
             return HashMap::new();
         };
         let mut needed = HashMap::new();
         for hash in hashes {
-            if let Some(&color) = seen.get(hash) {
+            if let Some(Some(measured)) = seen.get(hash).and_then(|cell| cell.get())
+                && let Some(color) = measured.color
+            {
                 needed.insert(hash.to_owned(), color);
             }
         }
@@ -125,7 +137,14 @@ impl ScanColors {
 
     #[cfg(test)]
     pub(crate) fn get(&self, hash: &str) -> Option<Option<DominantColor>> {
-        self.seen.lock().ok()?.get(hash).copied()
+        Some(
+            self.seen
+                .lock()
+                .ok()?
+                .get(hash)?
+                .get()?
+                .and_then(|m| m.color),
+        )
     }
 
     fn acquire_permit(&self) -> Option<DecodePermit<'_>> {
@@ -149,37 +168,6 @@ impl Drop for DecodePermit<'_> {
             self.colors.available.notify_one();
         }
     }
-}
-
-/// The file names, without their extension, of a folder's own image.
-const FOLDER_IMAGE_STEMS: [&str; 3] = ["cover", "folder", "front"];
-
-/// The extensions of a folder's own image.
-const FOLDER_IMAGE_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
-
-/// More extensions of a folder's own image. One of these comes after every
-/// image with one of the others, so it never takes the place of a cover a
-/// folder has in them.
-const LATER_IMAGE_EXTENSIONS: [&str; 3] = ["gif", "webp", "bmp"];
-
-/// Whether a file of this name is a folder's own image.
-pub(crate) fn is_folder_image(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.rsplit_once('.').is_some_and(|(stem, extension)| {
-        FOLDER_IMAGE_STEMS.contains(&stem)
-            && (FOLDER_IMAGE_EXTENSIONS.contains(&extension)
-                || LATER_IMAGE_EXTENSIONS.contains(&extension))
-    })
-}
-
-/// What a folder's images are ordered by. The first is the folder's cover.
-pub(crate) fn folder_image_order(path: &str) -> (bool, &str) {
-    let later = path.rsplit_once('.').is_some_and(|(_, extension)| {
-        LATER_IMAGE_EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    });
-    (later, path)
 }
 
 /// A file with its trailing tags hidden, so that the demuxer's frame
@@ -275,41 +263,51 @@ pub(crate) enum FolderImageRead {
 }
 
 /// A folder's own image, the file at `rel` under `root`, read whole to hash
-/// it, as [`read_under`](crate::walk::read_under) reads it. One larger than
+/// it. One larger than
 /// [`MAX_PICTURE_BYTES`] is [`FolderImageRead::Absent`], as a picture that
 /// large in a file is, and no more of it than that is read.
 #[cfg(test)]
 pub(crate) fn read_folder_image(root: &Path, rel: &str, mtime_ms: i64) -> FolderImageRead {
-    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, None)
+    folder_image(
+        root,
+        rel,
+        crate::walk::file_name(rel),
+        mtime_ms,
+        MAX_PICTURE_BYTES,
+        &ScanColors::new(),
+    )
 }
 
-/// Reads a folder's own image at `rel` under `root` up to [`MAX_PICTURE_BYTES`],
+/// Reads a candidate under `root` up to [`MAX_PICTURE_BYTES`],
 /// recording its dominant colour in `colors` the first time a hash is seen.
 pub(crate) fn read_folder_image_with_color(
     root: &Path,
-    rel: &str,
-    mtime_ms: i64,
+    image: &crate::local_art::Candidate,
     colors: &ScanColors,
 ) -> FolderImageRead {
-    folder_image(root, rel, mtime_ms, MAX_PICTURE_BYTES, Some(colors))
+    folder_image(
+        root,
+        &image.file.path,
+        &image.name,
+        image.file.mtime_ms,
+        MAX_PICTURE_BYTES,
+        colors,
+    )
 }
 
 /// [`read_folder_image_with_color`], with `cap` as the largest image kept.
 fn folder_image(
     root: &Path,
     rel: &str,
+    name: &str,
     mtime_ms: i64,
     cap: usize,
-    colors: Option<&ScanColors>,
+    colors: &ScanColors,
 ) -> FolderImageRead {
-    let name = crate::walk::file_name(rel);
-    match crate::walk::read_under(root, rel, cap as u64) {
-        Ok(bytes) if bytes.len() > cap => FolderImageRead::Absent,
+    match crate::local_art::read(root, rel, name, cap as u64) {
         Ok(bytes) => {
-            let pic = picture(&bytes, None, None, None);
-            if let Some(colors) = colors {
-                colors.measure_if_unseen(&pic.hash, &bytes);
-            }
+            let mut pic = picture(&bytes, None);
+            colors.check(&mut pic, &bytes);
             FolderImageRead::Read(FolderImage {
                 name: name.to_owned(),
                 mtime_ms,
@@ -341,7 +339,7 @@ fn read_audio(
     root: &Path,
     rel: &str,
     payload: &mut Payload,
-    colors: Option<&ScanColors>,
+    colors: &ScanColors,
 ) -> Result<(), ReadError> {
     let mut hint = Hint::new();
     if let Some(extension) = Path::new(rel)
@@ -359,10 +357,8 @@ fn read_audio(
     let mut format = probe(Box::new(Bounded::of(&file, total)), &hint)?;
     payload.container = Some(format.format_info().short_name.to_owned());
     (payload.tags, payload.pictures) =
-        ritornel_audio::metadata_with_visuals(format.as_mut(), &mut |hash, bytes| {
-            if let Some(colors) = colors {
-                colors.measure_if_unseen(hash, bytes);
-            }
+        ritornel_audio::metadata_with_visuals(format.as_mut(), &mut |picture, bytes| {
+            colors.check(picture, bytes);
         });
 
     // The MPEG audio and FLAC readers scan for frames to the end of the
@@ -401,7 +397,14 @@ pub fn read_file(
     mtime_ms: i64,
     folder_images: Vec<FolderImage>,
 ) -> Payload {
-    read_file_inner(root, rel_path, size, mtime_ms, folder_images, None)
+    read_file_with_colors(
+        root,
+        rel_path,
+        size,
+        mtime_ms,
+        folder_images,
+        &ScanColors::new(),
+    )
 }
 
 /// Reads one file under a root and returns its payload, recording dominant
@@ -413,17 +416,6 @@ pub(crate) fn read_file_with_colors(
     mtime_ms: i64,
     folder_images: Vec<FolderImage>,
     colors: &ScanColors,
-) -> Payload {
-    read_file_inner(root, rel_path, size, mtime_ms, folder_images, Some(colors))
-}
-
-fn read_file_inner(
-    root: &Path,
-    rel_path: &str,
-    size: u64,
-    mtime_ms: i64,
-    folder_images: Vec<FolderImage>,
-    colors: Option<&ScanColors>,
 ) -> Payload {
     let mut payload = Payload {
         v: PAYLOAD_VERSION,
@@ -520,7 +512,8 @@ mod tests {
         let root = scratch.path();
         std::fs::write(root.join("cover.png"), [7_u8; 16]).unwrap();
         let colors = ScanColors::new();
-        let FolderImageRead::Read(kept) = folder_image(root, "cover.png", 5, 16, Some(&colors))
+        let FolderImageRead::Read(kept) =
+            folder_image(root, "cover.png", "cover.png", 5, 16, &colors)
         else {
             panic!("at the cap, it is kept");
         };
@@ -531,7 +524,7 @@ mod tests {
             blake3::hash(&[7; 16]).to_hex().to_string()
         );
         assert_eq!(
-            folder_image(root, "cover.png", 5, 15, None),
+            folder_image(root, "cover.png", "cover.png", 5, 15, &colors),
             FolderImageRead::Absent
         );
         // The cap a scan reads with is the one embedded pictures have.
@@ -584,29 +577,20 @@ mod tests {
     }
 
     #[test]
-    fn a_folders_own_image_is_known_by_its_name() {
-        for name in [
-            "cover.jpg",
-            "Folder.JPG",
-            "front.png",
-            "COVER.jpeg",
-            "cover.gif",
-            "Folder.WebP",
-            "front.BMP",
-        ] {
-            assert!(is_folder_image(name), "{name}");
-        }
-        for name in [
-            "back.jpg",
-            "cover.txt",
-            "cover",
-            "discover.jpg",
-            "back.webp",
-            "cover.tiff",
-            "cover.jpg.bak",
-        ] {
-            assert!(!is_folder_image(name), "{name}");
-        }
+    fn rereading_a_picture_prefers_its_header_to_seeded_tag_dimensions() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(400, 400)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let bytes = png.into_inner();
+        let mut pic = picture(&bytes, Some(3));
+        let mut colors = ScanColors::new();
+        colors.seed_known(HashMap::from([(pic.hash.clone(), (600, 600))]));
+
+        colors.check(&mut pic, &bytes);
+
+        assert_eq!((pic.width, pic.height), (Some(400), Some(400)));
+        assert_eq!(colors.decode_count(), 0);
     }
 
     #[test]
@@ -676,7 +660,10 @@ mod tests {
         assert!(first.error.is_none(), "{:?}", first.error);
         assert_eq!(first.audio, normal.audio);
         assert_eq!(first.tags, normal.tags);
-        assert_eq!(first.pictures, normal.pictures);
+        let mut expected = normal.pictures;
+        expected[0].width = None;
+        expected[0].height = None;
+        assert_eq!(first.pictures, expected);
         assert_eq!(colors.decode_count(), 1);
         assert_eq!(colors.get(&first.pictures[0].hash), Some(None));
 
@@ -684,6 +671,7 @@ mod tests {
         let second = read_file_with_colors(&fixtures, "a.flac", 0, 0, Vec::new(), &colors);
         assert!(second.error.is_none(), "{:?}", second.error);
         assert_eq!(second.audio, normal.audio);
+        assert_eq!(second.pictures, first.pictures);
         assert_eq!(colors.decode_count(), 1);
     }
 }

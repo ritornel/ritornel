@@ -82,7 +82,7 @@ impl From<Error> for CoverError {
 pub enum Place {
     /// Embedded in the audio file.
     Embedded,
-    /// A folder image of this name beside the audio file.
+    /// A folder image by its path relative to the audio folder.
     FolderImage(String),
     /// The file is the picture: a portrait in a picture folder.
     Whole,
@@ -591,14 +591,9 @@ fn read_source(roots: &[(String, String)], source: &Source) -> Option<Vec<u8>> {
     let same = |bytes: &Vec<u8>| blake3::hash(bytes).as_bytes().as_slice() == source.hash;
     match &source.place {
         Place::FolderImage(name) => {
-            let image = match crate::walk::folder_of(&source.path) {
-                "" => name.clone(),
-                folder => format!("{folder}/{name}"),
-            };
-            let cap = crate::media::MAX_PICTURE_BYTES;
-            crate::walk::read_under(root, &image, cap as u64)
+            let image = crate::local_art::path(&source.path, name)?;
+            crate::local_art::read(root, &image, name, crate::media::MAX_PICTURE_BYTES as u64)
                 .ok()
-                .filter(|bytes| bytes.len() <= cap)
                 .filter(same)
         }
         // A portrait is read as it was imported: inside its folder, a
@@ -836,8 +831,13 @@ impl Catalog {
                 let root: String = row.get(0)?;
                 let path: String = row.get(1)?;
                 let location = match &folder_image {
-                    Some(name) => Path::new(&path).with_file_name(name),
-                    None => Path::new(&path).to_owned(),
+                    Some(name) => {
+                        let Some(image) = crate::local_art::path(&path, name) else {
+                            continue;
+                        };
+                        image
+                    }
+                    None => path.clone(),
                 };
                 if !locations.insert((root.clone(), location)) {
                     continue;

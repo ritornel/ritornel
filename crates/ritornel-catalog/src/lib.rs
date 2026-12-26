@@ -23,6 +23,7 @@ pub mod curation_store;
 pub mod identification;
 pub mod identification_store;
 pub mod list;
+mod local_art;
 pub mod lookup_store;
 pub mod match_decisions;
 pub mod match_row;

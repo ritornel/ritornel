@@ -31,7 +31,9 @@ use std::hash::Hash;
 /// 8: `search_text.artist` includes each credited artist's current display
 ///    name (following artist merge successors) beside the credit's display
 ///    text so track text search finds renamed artists.
-pub const CATALOG_VERSION: i64 = 8;
+///
+/// 9: skip empty or unrecognised images when selecting a release cover.
+pub const CATALOG_VERSION: i64 = 9;
 
 use crate::extract::{Facts, parse_date};
 use crate::key::{
