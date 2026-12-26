@@ -200,6 +200,8 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
                 recording: None,
             })
             .collect(),
+        // The reply has the place of a track only as a text to print.
+        disc_tracks: Vec::new(),
         credits,
         links: master
             .map(|id| ExternalId::new(MASTER, id.to_string()))

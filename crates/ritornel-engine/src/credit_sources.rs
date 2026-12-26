@@ -175,7 +175,7 @@ pub fn is_same_album(
         title: track.title,
         artist: String::new(),
         length_ms: track.length_ms,
-        hidden: false,
+        ..File::default()
     });
     let mut album = Album {
         names: vec![other.title],
@@ -307,6 +307,7 @@ mod tests {
             album_artists: vec![artist],
             pressing: Pressing::default(),
             tracks: titles.into_iter().zip(lengths).map(track).collect(),
+            disc_tracks: Vec::new(),
             credits: Vec::new(),
             links: Vec::new(),
             details: ritornel_source::Details::default(),

@@ -9,7 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ArtistId, ImageId, RecordingId, ReleaseGroupId, ReleaseId, ServerId, TrackId};
+use crate::{
+    ArtistId, ImageId, MatchState, RecordingId, ReleaseGroupId, ReleaseId, ServerId, TrackId,
+};
 use crate::{Id, RecordType};
 
 open_enum! { in_params
@@ -67,6 +69,7 @@ impl ListKind {
                 PredicateName::OfKind,
                 PredicateName::Artists,
                 PredicateName::Albums,
+                PredicateName::Match,
                 PredicateName::All,
             ],
             Self::Tracks => &[
@@ -267,6 +270,13 @@ pub enum Predicate {
         #[serde(rename = "trackIds")]
         track_ids: Vec<TrackId>,
     },
+    /// Records of which a release stands so with its match, whichever of the
+    /// editions that a tile stands for it is. Records only.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 23)))]
+    Match {
+        /// How.
+        state: MatchState,
+    },
     /// Every one of these holds. At most one of them may name an artist.
     All {
         /// The conditions.
@@ -329,9 +339,11 @@ fn check_strict_predicate<E: serde::de::Error>(val: &serde_json::Value) -> Resul
             ("artists", &["type", "artistIds"]),
             ("tracks", &["type", "trackIds"]),
             ("albums", &["type", "albums"]),
+            ("match", &["type", "state"]),
             ("all", &["type", "of"]),
         ],
     )?;
+    crate::open::check_known::<MatchState, _>(val.get("state"))?;
     if let Some(xs) = val.get("albums").and_then(serde_json::Value::as_array) {
         xs.iter()
             .try_for_each(|i| check_fields(i, &["type", "id"]))?;
@@ -406,19 +418,23 @@ impl Predicate {
     pub fn list_only(&self) -> bool {
         match self {
             Self::All { of } => of.iter().any(Self::list_only),
-            Self::Plays { .. } | Self::PlayedDuring { .. } | Self::Released { .. } => true,
+            Self::Plays { .. }
+            | Self::PlayedDuring { .. }
+            | Self::Released { .. }
+            | Self::Match { .. } => true,
             _ => false,
         }
     }
 
-    /// Whether this predicate reads listener state (`rating` or play history)
+    /// Whether this predicate reads state (ratings, play history or matches)
     /// that can change while `catalogRevision` stays constant.
     pub fn reads_mutable_state(&self) -> bool {
         match self {
             Self::RatedAtLeast { .. }
             | Self::PlayedWithin { .. }
             | Self::Plays { .. }
-            | Self::PlayedDuring { .. } => true,
+            | Self::PlayedDuring { .. }
+            | Self::Match { .. } => true,
             Self::All { of } => of.iter().any(Self::reads_mutable_state),
             _ => false,
         }
@@ -450,6 +466,7 @@ impl Predicate {
             Self::Artists { .. } => PredicateName::Artists,
             Self::Albums { .. } => PredicateName::Albums,
             Self::Tracks { .. } => PredicateName::Tracks,
+            Self::Match { .. } => PredicateName::Match,
             Self::All { .. } => PredicateName::All,
         }
     }
@@ -484,6 +501,8 @@ open_enum! {
         Albums = "albums",
         /// [`Predicate::Tracks`].
         Tracks = "tracks",
+        /// [`Predicate::Match`].
+        Match = "match",
         /// [`Predicate::All`].
         All = "all",
     }
@@ -494,6 +513,7 @@ impl PredicateName {
     pub const fn since(&self) -> u32 {
         match self {
             Self::PlayedDuring | Self::Plays | Self::Released => 19,
+            Self::Match => 23,
             Self::Unrecognized(_) => u32::MAX,
             _ => 18,
         }
@@ -501,7 +521,7 @@ impl PredicateName {
 }
 
 impl Filter {
-    /// Whether this filter reads listener state (`rating` or play history) that
+    /// Whether this filter reads state (ratings, play history or matches) that
     /// can change while `catalogRevision` stays constant.
     pub fn reads_mutable_state(&self) -> bool {
         self.predicate.reads_mutable_state()
@@ -594,7 +614,7 @@ pub struct ListParams {
 }
 
 impl ListParams {
-    /// Whether this query reads listener state (`plays` sort, `rated_at_least`,
+    /// Whether this query reads state (`plays` sort, `rated_at_least`, `match`,
     /// or `played_within`) that can change while `catalogRevision` stays constant.
     pub fn reads_mutable_state(&self) -> bool {
         self.sort == Some(SortKey::Plays)
@@ -1357,6 +1377,12 @@ mod tests {
                 },
                 json!({ "type": "tracks", "trackIds": [TrackId::from(id(3))] }),
             ),
+            (
+                Predicate::Match {
+                    state: MatchState::Review,
+                },
+                json!({ "type": "match", "state": "review" }),
+            ),
         ] {
             assert_eq!(serde_json::to_value(&predicate).unwrap(), wire);
             assert_eq!(
@@ -1364,6 +1390,29 @@ mod tests {
                 predicate
             );
         }
+    }
+
+    #[test]
+    fn match_filter_is_of_lists_alone_and_since_23() {
+        let state = MatchState::Looking;
+        let nested = Predicate::All {
+            of: vec![Predicate::Match { state }],
+        };
+        assert!(nested.list_only() && nested.reads_mutable_state());
+        assert_eq!(nested.min_contract_version(), 23);
+        let kinds = |version| {
+            let all = ListSupport::for_version(version).into_iter();
+            let taking = all.filter(|of| of.predicates.contains(&PredicateName::Match));
+            taking.map(|of| of.kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(23), [ListKind::Albums]);
+        assert_eq!(kinds(22), []);
+        let read = |state: &str| {
+            let filter = json!({"version": 1, "where": {"type": "match", "state": state}});
+            serde_json::from_value::<ListParams>(json!({ "filter": filter }))
+        };
+        read("unmatched").unwrap();
+        read("later").unwrap_err();
     }
 
     #[test]

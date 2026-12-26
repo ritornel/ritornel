@@ -31,6 +31,7 @@ fn with_pregap(length_ms: Option<u64>) -> Album {
         artist: MOSS.to_owned(),
         length_ms,
         hidden: true,
+        ..File::default()
     };
     album.files.insert(0, hidden);
     album
@@ -89,7 +90,7 @@ fn hidden_file_moves_no_file_of_the_disc() {
     let album = with_pregap(length(9));
     let policy = policy("");
     let mut listed = on_disc(("1", "a", None));
-    listed.0.release.tracks.insert(0, hidden_track("", None));
+    listed.0.tracks.insert(0, hidden_track("", None));
     listed.0.media = vec![5];
     for (named, files, expected) in [
         (on_disc(("1", "a", None)), [1, 2, 3, 4], Ok(Fit::Part)),
@@ -471,7 +472,7 @@ fn tie_lists_the_earliest_first() {
 fn disc_step(policy: &Policy) -> Discs<'_> {
     let found = policy.steps().find_map(|step| match step {
         Step::DiscId(step) => Some(step),
-        Step::FileIdentifier(_) | Step::Toc { .. } => None,
+        _ => None,
     });
     found.unwrap()
 }
@@ -481,10 +482,10 @@ fn disc_step(policy: &Policy) -> Discs<'_> {
 /// the disc.
 fn set((value, album): (&str, &str), media: &[usize], ours: usize, is_disc: &[usize]) -> Named {
     let (mut told, _) = on_disc((value, album, None));
-    let own = std::mem::take(&mut told.release.tracks);
+    let own = std::mem::take(&mut told.tracks);
     let others = |count: usize| (0..count).map(|place| extra(20 + place));
     let after = media.iter().sum::<usize>() - ours - own.len();
-    told.release.tracks = others(ours).chain(own).chain(others(after)).collect();
+    told.tracks = others(ours).chain(own).chain(others(after)).collect();
     told.media = media.to_vec();
     (told, Some(is_disc.to_vec()))
 }
@@ -529,7 +530,7 @@ fn medium_that_is_not_the_files_is_no_part() {
         assert_eq!(found, Err(Misfit::TrackCount.into()), "{is_disc:?}");
     }
     let mut other = set(("1", "a"), &[4, 3], 0, &[0]);
-    other.0.release.title = "Copper Hours".to_owned();
+    other.0.title = "Copper Hours".to_owned();
     let found = part_by(&[(ALL, &[other])]);
     assert_eq!(found, Err(Misfit::TrackCount.into()));
     // A table of contents names no medium.
@@ -551,7 +552,7 @@ fn discs_of_a_part_hold_every_file_in_order() {
         let own = release(4).tracks;
         let others = (0..3).map(|place| extra(20 + place));
         let tracks = own[..2].iter().cloned().chain(others);
-        told.release.tracks = tracks.chain(own[2..].iter().cloned()).collect();
+        told.tracks = tracks.chain(own[2..].iter().cloned()).collect();
     }
     let (fit, _) = part_by(&[(first, &apart[0]), (second, &apart[1])]).unwrap();
     assert_eq!(fit, Fit::Part);
@@ -589,7 +590,7 @@ fn discs_that_take_turns_are_no_part() {
                 length_ms: Some(length_ms),
             }
         });
-        told.release.tracks = tracks.chain((0..bonus).map(extra)).collect();
+        told.tracks = tracks.chain((0..bonus).map(extra)).collect();
         told.media = if bonus == 0 {
             vec![3, 3]
         } else {
@@ -614,7 +615,7 @@ fn disc_may_be_another_medium_of_its_id() {
     // The first medium ends with silence, which only the last track may.
     let mut longer = own[..3].to_vec();
     longer[2].length_ms = length(9);
-    told.release.tracks = [&longer, &own[..3], &own[3..]].concat();
+    told.tracks = [&longer, &own[..3], &own[3..]].concat();
     told.media = vec![3, 3, 3];
     let (policy, album) = (policy(""), files(6));
     let mut search = DiscSearch::new(&album, disc_step(&policy));
@@ -632,7 +633,7 @@ fn contents_find_no_part() {
     let (policy, album) = (policy(""), files(4));
     let found = policy.steps().find_map(|step| match step {
         Step::Toc { discs, .. } => Some(discs),
-        Step::FileIdentifier(_) | Step::DiscId(_) => None,
+        _ => None,
     });
     let mut search = DiscSearch::new(&album, found.unwrap());
     search
@@ -656,7 +657,7 @@ fn search_is_open_while_the_discs_are_media() {
     assert!(!search.is_open());
     // Nor is it when no medium is left for another disc.
     let mut last = [set(("1", "a"), &[3, 2, 0], 0, &[1])];
-    last[0].0.release.tracks.splice(3.., release(2).tracks);
+    last[0].0.tracks.splice(3.., release(2).tracks);
     let mut search = DiscSearch::new(&album, disc_step(&policy));
     search.add(&[0, 1], last).unwrap();
     assert!(!search.is_open());
@@ -666,7 +667,7 @@ fn search_is_open_while_the_discs_are_media() {
 fn whole_release_goes_before_a_part_of_another() {
     let part = set(("1", "a"), &[4, 3], 0, &[0]);
     let mut near = on_disc(("2", "b", None));
-    near.0.release.tracks[1].length_ms = length(1).map(|length| length + 5_000);
+    near.0.tracks[1].length_ms = length(1).map(|length| length + 5_000);
     let exact = on_disc(("3", "c", None));
     let best = |releases: &[Named]| {
         let (fit, found) = part_by(&[(ALL, releases)]).unwrap();

@@ -946,6 +946,22 @@ methods! {
     IdentificationUndo: "identification.undo", Command, needs: [LibraryWrite],
     IdentificationUndoParams => MatchUndone, on_satellite: Forward, since: 21;
 
+    /// `identification.compare`: the files of a release beside the tracks of
+    /// what was found for it, by what the hub holds. It asks no service.
+    IdentificationCompare: "identification.compare", Query, needs: [LibraryRead],
+    IdentificationCompareParams => MatchComparisons, on_satellite: Forward, since: 23;
+
+    /// `identification.search`: the albums at MusicBrainz that a release may be,
+    /// by an artist and a title. It asks MusicBrainz and changes nothing.
+    IdentificationSearch: "identification.search", Query, needs: [LibraryWrite],
+    IdentificationSearchParams => AlbumCandidates, on_satellite: Forward, since: 23;
+
+    /// `identification.editions`: the files of a release beside the editions of
+    /// an album at MusicBrainz, those with one track list as one. It asks
+    /// MusicBrainz and changes nothing.
+    IdentificationEditions: "identification.editions", Query, needs: [LibraryWrite],
+    IdentificationEditionsParams => MatchComparisons, on_satellite: Forward, since: 23;
+
     /// `lookups.status`: how far the hub's online lookups are, which services
     /// it asks, and what is in the way of any. It starts no lookup.
     LookupsStatusCall: "lookups.status", Query, needs: [LibraryRead],
@@ -1201,6 +1217,9 @@ mod tests {
                 "identification.choose",
                 "identification.refuse",
                 "identification.undo",
+                "identification.compare",
+                "identification.search",
+                "identification.editions",
                 "lookups.status",
                 "ops.db",
                 "ops.table",

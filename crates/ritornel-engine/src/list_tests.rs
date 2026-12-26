@@ -35,7 +35,7 @@ fn artists_page(library: &Library, p: &ListParams) -> Page<ArtistRow> {
 }
 
 fn albums_page(library: &Library, p: &ListParams) -> Page<AlbumTile> {
-    library.store.list_albums(p).unwrap()
+    library.store.list_albums(p, false).unwrap()
 }
 
 fn tracks_page(library: &Library, p: &ListParams) -> Page<TrackRow> {
@@ -137,15 +137,18 @@ fn albums_are_one_tile_a_record_in_each_order_with_sections() {
     let locate = |typed: &str| {
         library
             .store
-            .locate_album(&AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Year),
-                as_of_at_ms: None,
-                target: AlbumLocateTarget::Prefix {
-                    text: typed.to_owned(),
+            .locate_album(
+                &AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(SortKey::Year),
+                    as_of_at_ms: None,
+                    target: AlbumLocateTarget::Prefix {
+                        text: typed.to_owned(),
+                    },
                 },
-            })
+                false,
+            )
             .unwrap()
             .index
     };
@@ -194,7 +197,7 @@ fn unknown_list_or_order_is_refused() {
     let playlists = ListKind::parse("playlists");
     assert!(invalid(store.validate_query(playlists, &Query::default())));
     let by_tempo = params(Some(SortKey::parse("tempo")));
-    assert!(invalid(store.list_albums(&by_tempo).map(drop)));
+    assert!(invalid(store.list_albums(&by_tempo, false).map(drop)));
 }
 
 #[test]
@@ -214,7 +217,7 @@ fn a_query_a_list_does_not_take_is_refused() {
         }),
         ..ListParams::default()
     };
-    let refused = library.store.list_albums(&later);
+    let refused = library.store.list_albums(&later, false);
     assert!(
         matches!(refused, Err(crate::list::ListError::Unsupported(_))),
         "{refused:?}"
@@ -520,13 +523,16 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
     let locate_album = |album| {
         library
             .store
-            .locate_album(&AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Title),
-                as_of_at_ms: None,
-                target: AlbumLocateTarget::Album { album },
-            })
+            .locate_album(
+                &AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(SortKey::Title),
+                    as_of_at_ms: None,
+                    target: AlbumLocateTarget::Album { album },
+                },
+                false,
+            )
             .unwrap()
             .index
     };
@@ -684,7 +690,7 @@ fn a_scanned_root_is_listed_as_the_scan_made_it() {
     assert_eq!((artist.album_count, artist.track_count), (1, 2));
 
     // The record, with its first year, its cover and both its files.
-    let albums_page = rig.library.list_albums(&list_params(None)).unwrap();
+    let albums_page = rig.library.list_albums(&list_params(None), false).unwrap();
     let [album] = &albums_page.items[..] else {
         panic!("{:?}", albums_page.items);
     };
@@ -763,17 +769,20 @@ fn a_record_whose_files_name_no_artist_is_unknown_artists() {
     assert_eq!((unknown.album_count, unknown.track_count), (1, 1));
     let albums = rig
         .library
-        .list_albums(&ListParams {
-            filter: Some(Filter {
-                version: FILTER_VERSION,
-                predicate: Predicate::WithArtist {
-                    artist_id: unknown.artist_id,
-                },
-            }),
-            sort: Some(SortKey::Discography),
-            limit: Some(crate::MAX_PAGE_ROWS),
-            ..ListParams::default()
-        })
+        .list_albums(
+            &ListParams {
+                filter: Some(Filter {
+                    version: FILTER_VERSION,
+                    predicate: Predicate::WithArtist {
+                        artist_id: unknown.artist_id,
+                    },
+                }),
+                sort: Some(SortKey::Discography),
+                limit: Some(crate::MAX_PAGE_ROWS),
+                ..ListParams::default()
+            },
+            false,
+        )
         .unwrap()
         .items;
     let album_titles: Vec<_> = albums
@@ -887,7 +896,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
             .map(|s| s.title.clone().unwrap_or_default())
             .collect()
     };
-    let mut before = album_titles(&rig.library.list_albums(&params(None)).unwrap().items);
+    let mut before = album_titles(&rig.library.list_albums(&params(None), false).unwrap().items);
     before.sort();
     assert_eq!(before, ["Night Drives", "Tin Weather"]);
     let artists = artist_names(&rig.library.list_artists(&params(None)).unwrap().items);
@@ -914,7 +923,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     };
     let (release, song): (i64, i64) = (release.parse().unwrap(), song.parse().unwrap());
 
-    let albums = rig.library.list_albums(&params(None)).unwrap().items;
+    let albums = rig.library.list_albums(&params(None), false).unwrap().items;
     assert_eq!(album_titles(&albums), ["Tin Weather"]);
     let artists = rig.library.list_artists(&params(None)).unwrap().items;
     assert_eq!(artist_names(&artists), ["Moss Arcade"]);
@@ -923,17 +932,20 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     // The artist's page: their records, and those they are on a song of.
     let theirs = rig
         .library
-        .list_albums(&ListParams {
-            filter: Some(Filter {
-                version: FILTER_VERSION,
-                predicate: Predicate::WithArtist {
-                    artist_id: artist.artist_id,
-                },
-            }),
-            sort: Some(SortKey::Discography),
-            limit: Some(crate::MAX_PAGE_ROWS),
-            ..ListParams::default()
-        })
+        .list_albums(
+            &ListParams {
+                filter: Some(Filter {
+                    version: FILTER_VERSION,
+                    predicate: Predicate::WithArtist {
+                        artist_id: artist.artist_id,
+                    },
+                }),
+                sort: Some(SortKey::Discography),
+                limit: Some(crate::MAX_PAGE_ROWS),
+                ..ListParams::default()
+            },
+            false,
+        )
         .unwrap()
         .items;
     assert_eq!(album_titles(&theirs), ["Tin Weather"]);
@@ -1035,21 +1047,24 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
         .unwrap();
     let rows = rig
         .library
-        .list_albums(&params(Some(SortKey::Title)))
+        .list_albums(&params(Some(SortKey::Title)), false)
         .unwrap()
         .items;
     assert_eq!(album_titles(&rows), ["Tin Weather"]);
     assert_eq!(
         rig.library
-            .locate_album(&AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Title),
-                as_of_at_ms: None,
-                target: AlbumLocateTarget::Prefix {
-                    text: "tin".to_owned(),
+            .locate_album(
+                &AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(SortKey::Title),
+                    as_of_at_ms: None,
+                    target: AlbumLocateTarget::Prefix {
+                        text: "tin".to_owned(),
+                    },
                 },
-            })
+                false
+            )
             .unwrap()
             .index,
         Some(0)
@@ -1079,7 +1094,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     };
     set("UPDATE source_item SET missing_since_ms = 1 WHERE item_kind = 'file'");
     assert_eq!(
-        album_titles(&rig.library.list_albums(&params(None)).unwrap().items),
+        album_titles(&rig.library.list_albums(&params(None), false).unwrap().items),
         ["Tin Weather"]
     );
     set(
@@ -1089,7 +1104,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     );
     assert!(
         rig.library
-            .list_albums(&params(None))
+            .list_albums(&params(None), false)
             .unwrap()
             .items
             .is_empty()
@@ -1616,15 +1631,18 @@ fn the_most_played_come_first_and_every_order_by_plays_is_total() {
     assert_eq!(
         library
             .store
-            .locate_album(&AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Plays),
-                as_of_at_ms: None,
-                target: AlbumLocateTarget::Prefix {
-                    text: "a".to_owned(),
+            .locate_album(
+                &AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: Some(SortKey::Plays),
+                    as_of_at_ms: None,
+                    target: AlbumLocateTarget::Prefix {
+                        text: "a".to_owned(),
+                    },
                 },
-            })
+                false
+            )
             .unwrap()
             .index,
         None
@@ -1866,15 +1884,18 @@ fn local_period_counts_determine_positions() {
     assert_eq!(album_rows(&lib, &page), [albums[1].clone()]);
     let found = lib
         .store
-        .locate_album(&AlbumsLocateParams {
-            text: None,
-            filter: year.filter.clone(),
-            sort: year.sort.clone(),
-            as_of_at_ms: None,
-            target: AlbumLocateTarget::Album {
-                album: albums[1].album,
+        .locate_album(
+            &AlbumsLocateParams {
+                text: None,
+                filter: year.filter.clone(),
+                sort: year.sort.clone(),
+                as_of_at_ms: None,
+                target: AlbumLocateTarget::Album {
+                    album: albums[1].album,
+                },
             },
-        })
+            false,
+        )
         .unwrap();
     assert_eq!(found.index, Some(1));
     assert_eq!(found.total, albums.len() as u64);
@@ -1955,7 +1976,9 @@ fn a_figure_or_a_set_no_list_takes_is_refused() {
             track_ids: vec![id.into()],
         },
     ] {
-        let refused = library.store.list_albums(&narrowed(predicate.clone()));
+        let refused = library
+            .store
+            .list_albums(&narrowed(predicate.clone()), false);
         assert!(
             matches!(refused, Err(crate::list::ListError::Invalid(_))),
             "{predicate:?}"
@@ -2073,7 +2096,7 @@ fn played_within_fails_closed_while_history_rebuild_pending() {
     for q in [&base, &with_missing_artist, &never, &year] {
         for err in [
             library.store.list_tracks(q).unwrap_err(),
-            library.store.list_albums(q).unwrap_err(),
+            library.store.list_albums(q, false).unwrap_err(),
         ] {
             assert!(
                 matches!(
@@ -3027,13 +3050,16 @@ fn discography_unknown_shelves_are_own_sections_before_appears_on() {
     let of_artist = |predicate: Predicate, sort: SortKey| {
         let page = rig
             .library
-            .list_albums(&ListParams {
-                filter: Some(Filter {
-                    version: FILTER_VERSION,
-                    predicate,
-                }),
-                ..params(Some(sort))
-            })
+            .list_albums(
+                &ListParams {
+                    filter: Some(Filter {
+                        version: FILTER_VERSION,
+                        predicate,
+                    }),
+                    ..params(Some(sort))
+                },
+                false,
+            )
             .unwrap();
         let titles: Vec<String> = page
             .items
@@ -3142,7 +3168,7 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         })
         .unwrap();
     rig.library.resolve(request()).unwrap();
-    let editions = rig.library.list_albums(&params(None)).unwrap().items;
+    let editions = rig.library.list_albums(&params(None), false).unwrap().items;
     assert_eq!(editions.len(), 2);
     let guest = rig
         .library
@@ -3166,7 +3192,7 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         include_sections: Some(true),
         ..params(None)
     };
-    let page = rig.library.list_albums(&filtered).unwrap();
+    let page = rig.library.list_albums(&filtered, false).unwrap();
     let ids: Vec<_> = page.items.iter().map(|r| r.album).collect();
     assert_eq!(
         ids,
@@ -5578,7 +5604,7 @@ fn relative_time_predicates_exclude_events_after_as_of_ms() {
 
     let album_titles: Vec<_> = library
         .store
-        .list_albums(&added_params)
+        .list_albums(&added_params, false)
         .unwrap()
         .items
         .into_iter()
@@ -6135,7 +6161,7 @@ fn renamed_multi_artist_and_merged_artist_match_album_and_track_text_search() {
     let album_hits = |query: &str| {
         let mut p = params(None);
         p.text = Some(query.to_owned());
-        rig.library.list_albums(&p).unwrap().total
+        rig.library.list_albums(&p, false).unwrap().total
     };
     let track_hits = |query: &str| {
         let mut p = params(None);

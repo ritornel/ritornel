@@ -20,7 +20,7 @@ fn covers(library: &Library) -> Covers {
 fn arts(library: &Library) -> Vec<Id> {
     library
         .store
-        .list_albums(&ListParams::default())
+        .list_albums(&ListParams::default(), false)
         .unwrap()
         .items
         .into_iter()

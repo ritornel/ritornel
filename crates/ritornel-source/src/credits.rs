@@ -2,6 +2,7 @@
 //! Nothing here is merged or matched to a library.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use crate::{BoxFuture, Description, Error, Priority};
@@ -150,6 +151,9 @@ pub struct Pressing {
     pub year: Option<u16>,
 }
 
+/// The years that have four digits.
+const YEARS: RangeInclusive<u16> = 1000..=9999;
+
 impl Pressing {
     /// A pressing with these formats, in order, and what `country` and `year`
     /// say, if anything. A year has four digits.
@@ -167,7 +171,7 @@ impl Pressing {
         Self {
             formats: named,
             country: country.filter(|country| !country.is_empty()),
-            year: year.filter(|year| (1000..=9999).contains(year)),
+            year: year.filter(|year| YEARS.contains(year)),
         }
     }
 
@@ -175,7 +179,10 @@ impl Pressing {
     /// `1987-10-00`.
     pub fn year_of(date: &str) -> Option<u16> {
         let (year, _) = date.split_once('-').unwrap_or((date, ""));
-        year.parse().ok().filter(|_| year.len() == 4)
+        let is_plain = year.len() == 4;
+        year.parse()
+            .ok()
+            .filter(|year| is_plain && YEARS.contains(year))
     }
 }
 
@@ -218,6 +225,10 @@ pub struct ReleaseCredits {
     pub pressing: Pressing,
     /// Its tracks, in order across all its discs.
     pub tracks: Vec<Track>,
+    /// How many of those are on each of its discs, in order. Empty where the
+    /// source does not say, and in credits that were stored, which do not keep
+    /// it.
+    pub disc_tracks: Vec<usize>,
     /// Its credits, one for each the source has.
     pub credits: Vec<Credit>,
     /// The same album at other services.
@@ -352,7 +363,7 @@ mod tests {
 
     #[test]
     fn year_has_four_digits() {
-        let year = |date| Pressing::new([], None, Pressing::year_of(date)).year;
+        let year = Pressing::year_of;
         for date in ["1987", "1987-10", "1987-10-00"] {
             assert_eq!(year(date), Some(1987), "{date}");
         }

@@ -33,7 +33,8 @@ const DISCOGS_MASTER: &str = "discogs:master";
 const CREDITS: CreditDescription = CreditDescription {
     evidence: Evidence::Recordings,
     supplies: &[DISCOGS_RELEASE, DISCOGS_MASTER],
-    // Raised when `read_release` would read the same reply differently.
+    // Raised when `read_release` would read the same reply differently in what
+    // is stored of it.
     reader_version: 7,
 };
 
@@ -132,7 +133,7 @@ pub(crate) struct ArtistCredit {
 }
 
 #[derive(Deserialize)]
-struct Artist {
+pub(crate) struct Artist {
     id: String,
     name: String,
 }
@@ -300,6 +301,7 @@ pub fn read_release(body: &str) -> Result<ReleaseCredits, Error> {
             release.date.as_deref().and_then(Pressing::year_of),
         ),
         tracks: tracks.iter().map(|(kind, of)| of.read(*kind)).collect(),
+        disc_tracks: release.media.iter().map(|of| of.tracks().count()).collect(),
         credits,
         links,
         details: Details {
@@ -440,7 +442,7 @@ impl ReleaseTrack {
 
 impl Artist {
     /// This artist as they are credited, or by their own name.
-    fn credited(&self, credited_as: &str) -> Contributor {
+    pub(crate) fn credited(&self, credited_as: &str) -> Contributor {
         let name = if credited_as.is_empty() {
             &self.name
         } else {

@@ -197,6 +197,9 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | DevicesFormats::NAME
             | CurationLookup::NAME
             | methods::IdentificationChoose::NAME
+            | methods::IdentificationCompare::NAME
+            | methods::IdentificationEditions::NAME
+            | methods::IdentificationSearch::NAME
             | methods::LastfmSignInFinish::NAME
             | methods::LinkManage::NAME
             | PlaybackMove::NAME
@@ -1774,6 +1777,8 @@ impl Core {
             method,
             MethodId::CurationLookup
                 | MethodId::IdentificationChoose
+                | MethodId::IdentificationEditions
+                | MethodId::IdentificationSearch
                 | MethodId::LastfmSignInStart
                 | MethodId::LastfmSignInFinish
                 | MethodId::LastfmSignOut
@@ -1788,7 +1793,8 @@ impl Core {
     ///
     /// Satellite uplink forwarding, hub-to-satellite player and diagnostic
     /// calls, and local async methods (`curation.lookup`,
-    /// `identification.choose`, session-mutating Last.fm calls,
+    /// `identification.choose`, `identification.editions`,
+    /// `identification.search`, session-mutating Last.fm calls,
     /// `events.subscribe`/`unsubscribe`, and `players.list`) run natively
     /// async on the Tokio runtime; SQLite, disk, device, and local player
     /// handlers run on Tokio's blocking pool.
@@ -1915,6 +1921,18 @@ impl Core {
             Routed::Local(MethodId::IdentificationChoose, _, params) => {
                 run_async::<methods::IdentificationChoose, _>(params, |p| {
                     self.identification_choose_async(session, p)
+                })
+                .await
+            }
+            Routed::Local(MethodId::IdentificationEditions, _, params) => {
+                run_async::<methods::IdentificationEditions, _>(params, |p| {
+                    self.identification_editions_async(p)
+                })
+                .await
+            }
+            Routed::Local(MethodId::IdentificationSearch, _, params) => {
+                run_async::<methods::IdentificationSearch, _>(params, |p| {
+                    self.identification_search_async(p)
                 })
                 .await
             }
@@ -2191,6 +2209,8 @@ impl Core {
             // Calls handled natively async in `dispatch_request_async`.
             MethodId::CurationLookup
             | MethodId::IdentificationChoose
+            | MethodId::IdentificationEditions
+            | MethodId::IdentificationSearch
             | MethodId::LastfmSignInStart
             | MethodId::LastfmSignInFinish
             | MethodId::LastfmSignOut
@@ -2396,6 +2416,11 @@ impl Core {
                     self.identification_list(stores, &p)
                 })
             }
+            MethodId::IdentificationCompare => {
+                self.run_stored::<methods::IdentificationCompare>(external, params, |stores, p| {
+                    self.identification_compare(stores, &p)
+                })
+            }
             MethodId::IdentificationRefuse => {
                 self.run_stored::<methods::IdentificationRefuse>(external, params, |stores, p| {
                     self.identification_refuse(stores, session, &p)
@@ -2418,7 +2443,8 @@ impl Core {
             }
             MethodId::AlbumsList => {
                 self.run_stored::<methods::AlbumsList>(external, params, |stores, p| {
-                    self.read_list(stores, |l| l.list_albums(&p))
+                    let lookups = self.services.online.is_some();
+                    self.read_list(stores, |l| l.list_albums(&p, lookups))
                 })
             }
             MethodId::TracksList => {
@@ -2433,7 +2459,8 @@ impl Core {
             }
             MethodId::AlbumsLocate => {
                 self.run_stored::<methods::AlbumsLocate>(external, params, |stores, p| {
-                    self.read_list(stores, |l| l.locate_album(&p))
+                    let lookups = self.services.online.is_some();
+                    self.read_list(stores, |l| l.locate_album(&p, lookups))
                 })
             }
             MethodId::TracksLocate => {

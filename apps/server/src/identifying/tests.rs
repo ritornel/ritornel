@@ -25,6 +25,7 @@ const ALBUM: &str = "Tin Weather";
 const ASK: &str = "file_identifier.outcome = \"ask\"\ndisc_id.outcome = \"ask\"";
 
 mod by_hand;
+mod candidates;
 mod status;
 
 /// How long a test waits for what it checks.
@@ -42,8 +43,20 @@ struct Rig {
     boots: u8,
 }
 
+/// The policy as shipped with `overrides`, and without a search by name unless
+/// they say something of it.
 pub(crate) fn policy(overrides: &str) -> Arc<Policy> {
-    Arc::new(Policy::effective(&overrides.parse().unwrap()).unwrap())
+    let policy = searching(overrides);
+    Arc::new(Policy::effective(&policy.parse().unwrap()).unwrap())
+}
+
+fn searching(overrides: &str) -> String {
+    let off = if overrides.contains("search.") {
+        ""
+    } else {
+        "search.on = false\n"
+    };
+    format!("{off}{overrides}")
 }
 
 fn services(fake: &FakeMusicBrainz, overrides: &str) -> CoreServices {
@@ -1332,7 +1345,11 @@ async fn command_and_job_agree() {
         stored.insert(line["release"].to_string(), line);
     }
     let data = rig.scratch.path().join("data");
-    let config = format!("[identification.policy]\n{policy}\n{}", at(&rig.fake));
+    let config = format!(
+        "[identification.policy]\n{}\n{}",
+        searching(policy),
+        at(&rig.fake)
+    );
     std::fs::write(data.join("config.toml"), config).unwrap();
     rig.core.begin_shutdown();
     let (worker, task) = rig.running.take().unwrap();
@@ -1912,6 +1929,7 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
         json!(row),
         json!({
             "releaseId": attached["releaseId"], "outcome": "attached", "step": "disc_id",
+            "state": "matched",
             "matched": {
                 "album": {"scheme": "musicbrainz:release-group",
                           "value": "00000000-0000-4000-8000-0000000000b1"},

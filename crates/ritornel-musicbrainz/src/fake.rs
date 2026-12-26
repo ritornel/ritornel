@@ -1,6 +1,7 @@
 //! A fake MusicBrainz on a loopback socket, for tests: recorded replies to
 //! disc and release lookups, by ID, and what it was asked. A disc or
-//! release it has no reply for is not found.
+//! release it has no reply for is not found, and neither is an album. A search
+//! finds nothing until it is told what.
 
 use std::sync::mpsc::SyncSender;
 
@@ -25,9 +26,26 @@ fn whole_key(id: &str) -> String {
     format!("{id} whole")
 }
 
-/// The keys of a lookup's path: that of a release asked for whole, its ID and
-/// offset, then its ID alone.
+/// The key of a search, whatever for.
+const SEARCH: &str = "search";
+
+/// The key of a request for the releases of this release group.
+fn album_key(id: &str) -> String {
+    format!("{id} editions")
+}
+
+/// The keys of a request's path: for a lookup, that of a release asked for
+/// whole, its ID and offset, then its ID alone.
 fn keys(path: &str) -> Vec<String> {
+    if let Some(query) = path.strip_prefix("release?") {
+        let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        let key = pairs.find_map(|(key, value)| match key {
+            "query" => Some(SEARCH.to_owned()),
+            "release-group" => Some(album_key(value)),
+            _ => None,
+        });
+        return key.into_iter().collect();
+    }
     let id = path
         .strip_prefix("discid/")
         .or_else(|| path.strip_prefix("release/"));
@@ -51,7 +69,25 @@ fn keys(path: &str) -> Vec<String> {
 impl FakeMusicBrainz {
     /// Starts serving, with no replies yet.
     pub fn start() -> Self {
-        Self(Fake::start("/ws/2/", keys))
+        let fake = Self(Fake::start("/ws/2/", keys));
+        fake.search(&json!({"releases": []}));
+        fake
+    }
+
+    /// Answers every search with this from now on.
+    pub fn search(&self, found: &Value) {
+        self.reply(SEARCH, 200, &found.to_string());
+    }
+
+    /// Refuses the next search with this status and these headers.
+    pub fn refuse_search(&self, status: u16, headers: &[(&str, &str)]) {
+        self.0.refuse_once(SEARCH.to_owned(), status, headers);
+    }
+
+    /// Answers a request for the releases of the release group `id` with this
+    /// from now on.
+    pub fn album(&self, id: &str, releases: &Value) {
+        self.reply(&album_key(id), 200, &releases.to_string());
     }
 
     /// The root to point a client at.

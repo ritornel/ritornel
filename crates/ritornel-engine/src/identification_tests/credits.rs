@@ -418,14 +418,14 @@ async fn editions_count_once_each() {
     keep(library, editions.to_vec()).unwrap();
     let album = AlbumRef::Release { id: release.into() };
     let evidence = library
-        .credit_evidence(album, &SOURCES, links_in)
+        .credit_evidence(album, true, &SOURCES, links_in)
         .unwrap()
         .unwrap();
     let counted = Counted::of(&evidence.matched.unwrap(), None, |_, _| true).editions;
     let ids: Vec<_> = counted.iter().map(|of| &*of.edition.value).collect();
     assert_eq!(ids, ["1", "2"]);
     // Nothing is made from a source that is not among those that count.
-    let evidence = library.credit_evidence(album, &["musicbrainz"], links_in);
+    let evidence = library.credit_evidence(album, true, &["musicbrainz"], links_in);
     let matched = evidence.unwrap().unwrap().matched.unwrap();
     assert!(matched.album.choices.is_empty() && matched.documents.is_empty());
 }
@@ -462,7 +462,7 @@ async fn album_credits_cost() {
             let began = Instant::now();
             let album = AlbumRef::Release { id: release.into() };
             let evidence = library
-                .credit_evidence(album, &SOURCES, links_in)
+                .credit_evidence(album, true, &SOURCES, links_in)
                 .unwrap()
                 .unwrap();
             let read = began.elapsed();

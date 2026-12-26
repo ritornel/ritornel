@@ -37,6 +37,26 @@ open_enum! { in_params
     }
 }
 
+open_enum! { in_params
+    /// How a release of the library stands with its match, for a client to
+    /// group and filter by. The hub decides it from the outcome and from
+    /// whether it has anything left to look up, and each release is in one.
+    ///
+    /// The set is open where a server writes it: a client shows a word a newer
+    /// server adds as it came. A server refuses one it does not know in params.
+    pub enum MatchState {
+        /// It has an album: `attached` or `chosen`.
+        Matched = "matched",
+        /// A listener is to say which album it is: `suggested` or `tie`.
+        Review = "review",
+        /// Nothing is decided, and the hub is yet to look it up by itself.
+        Looking = "looking",
+        /// It has none: `nothing`, or undecided with nothing under way, as with
+        /// automatic lookups off or while it misses a file.
+        Unmatched = "unmatched",
+    }
+}
+
 /// What a thing is called at an online service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -150,9 +170,14 @@ pub struct Identification {
     /// What came of it.
     #[cfg_attr(test, ts(as = "crate::open::Open<IdentificationOutcome>"))]
     pub outcome: IdentificationOutcome,
+    /// How it stands with its match. Since contract 23: an older server leaves
+    /// it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(as = "Option<crate::open::Open<MatchState>>"))]
+    pub state: Option<MatchState>,
     /// How the album was looked up, or what was tried last: a word, such as
-    /// `file_identifier`, `disc_id` or `toc`. Left out when there was nothing
-    /// to look it up by.
+    /// `file_identifier`, `disc_id`, `toc` or `search`. Left out when there was
+    /// nothing to look it up by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
     /// Why no album was found, or why this one is only suggested, where there
@@ -364,4 +389,177 @@ pub struct MatchUndone {
     pub undoes_decision_id: DecisionId,
     /// The title of the release that was about.
     pub title: String,
+}
+
+/// The params of `identification.compare`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IdentificationCompareParams {
+    /// The release of the library.
+    pub release_id: ReleaseId,
+}
+
+/// The params of `identification.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct IdentificationSearchParams {
+    /// The release of the library.
+    pub release_id: ReleaseId,
+    /// The artist to search for: the one that the release's files name when
+    /// left out. An empty one searches by the title alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// The album's title, in the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// The params of `identification.editions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IdentificationEditionsParams {
+    /// The release of the library.
+    pub release_id: ReleaseId,
+    /// The album at MusicBrainz, as `identification.search` gives it: a
+    /// `musicbrainz:release-group`.
+    pub album: NamedId,
+}
+
+/// The result of `identification.compare` and of `identification.editions`: the
+/// files of one release beside the track list of each candidate, the best
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MatchComparisons {
+    /// The library revision that the files were read at.
+    pub library_revision: u64,
+    /// The candidates.
+    pub comparisons: Vec<Comparison>,
+    /// How many more there are that are not listed.
+    pub more: u32,
+}
+
+/// The files of a release beside the track list of one candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct Comparison {
+    /// The candidate. `identification.choose` takes its `edition`.
+    pub candidate: MatchedRelease,
+    /// How many editions have this track list, this one among them.
+    pub pressings: u32,
+    /// Why it does not fit the files: a word, as `reason` of
+    /// `identification.list` has. Left out when it fits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misfit: Option<String>,
+    /// The files and the tracks, in playing order. Empty when the hub has no
+    /// track list of the candidate.
+    pub rows: Vec<ComparedRow>,
+}
+
+/// A file beside its track, or either alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct ComparedRow {
+    /// The file. Left out for a track that no file holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<ComparedTrack>,
+    /// The candidate's track. Left out for a file that it has no place for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<ComparedTrack>,
+    /// Whether the two titles are not taken for the same. Never so of a file or
+    /// a track alone.
+    pub title_differs: bool,
+    /// How much longer the file is than the track, in milliseconds, and below 0
+    /// when it is shorter. Left out when either length is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_delta_ms: Option<i64>,
+    /// Whether that is more than a release that fits may differ by. Never so
+    /// when either length is not known.
+    pub length_differs: bool,
+}
+
+/// One side of a [`ComparedRow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct ComparedTrack {
+    /// Its disc, from 1. It is 1 where nothing says which.
+    pub disc: u32,
+    /// Its number on that disc, or 0 for one hidden before the first track.
+    pub number: u32,
+    /// Its title, empty where there is none.
+    pub title: String,
+    /// How long it is, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_ms: Option<u64>,
+}
+
+/// The result of `identification.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumCandidates {
+    /// The albums that were found, the likeliest first.
+    pub albums: Vec<AlbumCandidate>,
+}
+
+/// An album at an online service, by those of its editions that a search found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct AlbumCandidate {
+    /// Its ID there, which `identification.editions` takes.
+    pub album: ExternalId,
+    /// Its title.
+    pub title: String,
+    /// Who it is by.
+    pub artist: String,
+    /// The earliest year that any of them came out, where the service knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    /// What kinds of album it is, in the service's words, such as `Album` and
+    /// `Live`. Empty when the service does not say.
+    pub kinds: Vec<String>,
+    /// The numbers of tracks that they have, each once and the least first.
+    pub track_counts: Vec<u32>,
+    /// How many editions were found. The album may have more.
+    pub editions: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::Id;
+
+    /// A hub of contract 22 says nothing of the state, and its rows are read.
+    #[test]
+    fn row_of_an_older_server_has_no_state() {
+        let release = ReleaseId::from(Id::from_bytes([1; 16]));
+        let mut row = json!({
+            "releaseId": release, "seen": "s", "outcome": "nothing", "tied": [],
+            "decidedAtMs": 1, "dormantChoices": [], "moreDormantChoices": 0,
+            "refusals": [], "moreRefusals": 0,
+        });
+        let read: Identification = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(read.state, None);
+        assert_eq!(serde_json::to_value(read).unwrap(), row);
+        // One that a newer server adds is kept as it came.
+        row["state"] = json!("later");
+        let read: Identification = serde_json::from_value(row.clone()).unwrap();
+        assert!(matches!(read.state, Some(MatchState::Unrecognized(_))));
+        assert_eq!(serde_json::to_value(read).unwrap(), row);
+    }
 }

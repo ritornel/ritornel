@@ -129,10 +129,13 @@ pub use id::{
     SyncActionId, SyncPlanId, SyncRuleId, SyncRunId, TrackId, kind,
 };
 pub use identification::{
-    ChooseMode, DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationChooseParams,
-    IdentificationList, IdentificationListParams, IdentificationOutcome,
-    IdentificationRefuseParams, IdentificationUndoParams, LibraryRelease, MAX_IDENTIFICATIONS,
-    MatchChosen, MatchDecision, MatchRefused, MatchUndone, MatchedRelease, NamedId,
+    AlbumCandidate, AlbumCandidates, ChooseMode, ComparedRow, ComparedTrack, Comparison,
+    DEFAULT_IDENTIFICATIONS, ExternalId, Identification, IdentificationChooseParams,
+    IdentificationCompareParams, IdentificationEditionsParams, IdentificationList,
+    IdentificationListParams, IdentificationOutcome, IdentificationRefuseParams,
+    IdentificationSearchParams, IdentificationUndoParams, LibraryRelease, MAX_IDENTIFICATIONS,
+    MatchChosen, MatchComparisons, MatchDecision, MatchRefused, MatchState, MatchUndone,
+    MatchedRelease, NamedId,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{
@@ -230,7 +233,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 22;
+pub const CONTRACT_VERSION: u32 = 23;
 
 /// The oldest contract version this build accepts from a peer.
 ///

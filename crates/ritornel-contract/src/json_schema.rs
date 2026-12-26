@@ -71,6 +71,7 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
 const OPEN_IN_ANSWERS: &[&str] = &[
     "IdentificationOutcome",
     "ListKind",
+    "MatchState",
     "Permission",
     "SortKey",
     "TokenRole",

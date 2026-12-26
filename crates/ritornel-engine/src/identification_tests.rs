@@ -10,9 +10,9 @@ use ritornel_catalog::identification::{Disc, Evidence};
 use ritornel_domain::identify::Misfit;
 use ritornel_domain::layout::Toc;
 use ritornel_source::{
-    BoxFuture, CloseReleases, Contributor, CreditDescription, CreditSource, Description,
-    DiscRelease, DiscSource, Error, ExternalId, Medium, Pressing, Priority, ReleaseCredits, Track,
-    TrackKind,
+    AlbumReleases, AlbumSource, BoxFuture, CloseReleases, Contributor, CreditDescription,
+    CreditSource, Description, DiscRelease, DiscSource, Error, ExternalId, FoundRelease, Medium,
+    Pressing, Priority, ReleaseCredits, Track, TrackKind,
 };
 
 use crate::Id;
@@ -24,9 +24,12 @@ use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
 
 mod by_hand;
+mod candidates;
 mod copies;
 mod credits;
 mod list_size;
+mod search;
+mod state;
 mod tiers;
 
 const FOLDER: &str = "Moss Arcade/Tin Weather";
@@ -276,10 +279,16 @@ struct Fake {
     /// The discs for which it may have more close releases than it says.
     cut_off: Vec<String>,
     releases: Vec<ReleaseCredits>,
+    /// Those that a search finds, whatever for.
+    found: Vec<FoundRelease>,
+    /// The editions of each album.
+    albums: BTreeMap<String, Vec<DiscRelease>>,
     broken: Option<String>,
     /// Whether it answers with its releases in turn, whatever is asked for, as
     /// a service does that has made one release of several.
     merged: bool,
+    /// Whether it is a listener who asks.
+    interactive: bool,
     asked: Mutex<Vec<String>>,
 }
 
@@ -299,7 +308,7 @@ const FAKE_CREDITS: CreditDescription = CreditDescription {
 
 impl Fake {
     fn ask(&self, id: &str, priority: Priority) -> Result<(), Error> {
-        assert_eq!(priority, Priority::Background);
+        assert_eq!(priority == Priority::Interactive, self.interactive);
         self.asked.lock().unwrap().push(id.to_owned());
         if self.broken.as_deref() == Some(id) {
             return Err(Error::source("could not be reached"));
@@ -341,6 +350,43 @@ impl DiscSource for Fake {
                 releases: self.close.get(&disc_id).cloned().unwrap_or_default(),
                 complete: !self.cut_off.contains(&disc_id),
             })
+        })
+    }
+}
+
+impl AlbumSource for Fake {
+    fn description(&self) -> &'static Description {
+        &FAKE
+    }
+
+    fn takes_album(&self, album: &ExternalId) -> bool {
+        album.scheme == "musicbrainz:release-group"
+    }
+
+    fn search_releases<'a>(
+        &'a self,
+        artist: &'a str,
+        title: &'a str,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>> {
+        Box::pin(async move {
+            self.ask(&format!("search {title} by {artist}"), priority)?;
+            Ok(self.found.clone())
+        })
+    }
+
+    fn album_releases<'a>(
+        &'a self,
+        album: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<AlbumReleases>, Error>> {
+        Box::pin(async move {
+            self.ask(&format!("editions of {}", album.value), priority)?;
+            let releases = self.albums.get(&album.value).cloned();
+            Ok(releases.map(|releases| AlbumReleases {
+                count: releases.len(),
+                releases,
+            }))
         })
     }
 }
@@ -443,7 +489,8 @@ fn known(releases: &[DiscRelease]) -> Fake {
     }
 }
 
-/// The shipped policy, but that each step may attach, with `overrides`.
+/// The shipped policy, but that each step may attach and that no name is searched
+/// for, with `overrides`.
 fn attaching(overrides: &str) -> Policy {
     let steps = ["file_identifier", "disc_id", "toc"];
     let given = |step: &&&str| overrides.contains(&format!("{step}.outcome"));
@@ -452,7 +499,8 @@ fn attaching(overrides: &str) -> Policy {
         .filter(|step| !given(step))
         .map(|step| format!("{step}.outcome = \"attach\"\n"))
         .collect();
-    Policy::effective(&format!("{may}{overrides}").parse().unwrap()).unwrap()
+    let policy = format!("{may}search.on = false\n{overrides}");
+    Policy::effective(&policy.parse().unwrap()).unwrap()
 }
 
 /// What comes of identifying by `overrides` of a policy that attaches.
@@ -464,6 +512,7 @@ async fn by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> Result<Identif
     let services = Services {
         releases: &[fake],
         discs: fake,
+        albums: fake,
     };
     identify(evidence, policy, services, &mut 0, &mut Vec::new()).await
 }
@@ -732,6 +781,7 @@ fn tagged(songs: &[Song]) -> (Evidence, Fake) {
         album_artists: on_disc.album_artists,
         pressing: on_disc.pressing,
         tracks: tracks(songs),
+        disc_tracks: Vec::new(),
         credits: Vec::new(),
         links: Vec::new(),
         details: ritornel_source::Details::default(),
@@ -1449,8 +1499,10 @@ async fn step_that_asked_for_nothing_does_not_keep_the_toc_out() {
     assert_eq!(attached(found).0, "toc");
 }
 
-/// Whichever steps may attach, the same lookups find the same album. Whether
-/// the step that found it may attach only says what the answer is called.
+/// Whichever steps may attach, the same lookups find the same album, and whether
+/// the step that found it may attach only says what the answer is called. A
+/// suggestion that fits exactly is another matter where a step is left that has
+/// something to look up: see `search.rs`.
 #[tokio::test]
 async fn outcomes_of_the_steps_change_the_label_alone() {
     let on_disc = pressing("1", "g", 1987, &[&FIRST]);
@@ -1514,12 +1566,16 @@ async fn outcomes_of_the_steps_change_the_label_alone() {
         for labels in 0..8 {
             let steps = ["file_identifier", "disc_id", "toc"];
             let attaches = |at: usize| labels & (1 << at) != 0;
+            if matches!(name, "tags" | "tags spare a tie") && !attaches(0) {
+                continue;
+            }
             let policy: String = (0..3)
                 .map(|at| {
                     let outcome = if attaches(at) { "attach" } else { "ask" };
                     format!("{}.outcome = \"{outcome}\"\n", steps[at])
                 })
                 .collect();
+            let policy = format!("{policy}search.on = false");
             let policy = Policy::effective(&policy.parse().unwrap()).unwrap();
             let found = by(&policy, evidence, &fake).await.unwrap();
             assert_eq!(found.step, Some(step), "{name}, {labels:03b}");
@@ -1551,6 +1607,7 @@ async fn unanswered_lookups_are_counted_in_a_row() {
         let services = Services {
             releases: &[fake],
             discs: fake,
+            albums: fake,
         };
         let policy = Policy::effective(&policy.parse().unwrap()).unwrap();
         let mut unanswered = 3;
@@ -1564,7 +1621,9 @@ async fn unanswered_lookups_are_counted_in_a_row() {
         .await;
         unanswered
     };
-    let count = async |evidence: &Evidence, fake: &Fake| count_by("", evidence, fake).await;
+    let count = async |evidence: &Evidence, fake: &Fake| {
+        count_by("search.on = false", evidence, fake).await
+    };
     let (named, fake) = tagged(&FIRST);
     assert_eq!(count(&named, &fake).await, 0);
     // That it knows no such disc is an answer.
@@ -1617,7 +1676,7 @@ async fn unanswered_lookups_are_counted_in_a_row() {
     half.discs[0].tocs[0].lead_out = 0;
     assert_eq!(count(&half, &broken(disc_id(&SECOND))).await, 4);
     // By the contents alone.
-    let alone = "disc_id.on = false";
+    let alone = "disc_id.on = false\nsearch.on = false";
     assert_eq!(count_by(alone, &ripped, &Fake::default()).await, 0);
     assert_eq!(count_by(alone, &ripped, &close(&two)).await, 4);
 }
@@ -1629,6 +1688,7 @@ fn decision_is_made_under_the_version_of_every_reader() {
     let services = Services {
         releases: &[&fake, &fake],
         discs: &fake,
+        albums: &fake,
     };
     let policy = Policy::shipped().unwrap();
     let key = DiscSource::description(&fake).key;
