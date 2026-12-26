@@ -55,7 +55,12 @@ pub struct Catalog {
     inner: Arc<ritornel_store::LibraryStore>,
     match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
     find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
+    suggested_covers: SuggestedCovers,
 }
+
+/// Whether an album that has only a suggested match has its covers looked for by that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SuggestedCovers(pub(crate) bool);
 
 impl Catalog {
     /// Starts the resolver. The scan invokes the supplied history operations
@@ -73,7 +78,16 @@ impl Catalog {
             inner,
             match_imports,
             find_names_again,
+            suggested_covers: SuggestedCovers::default(),
         }
+    }
+
+    /// Has covers looked for by suggested matches too, or not, which is so without this.
+    /// All that says which match a cover goes by asks here.
+    #[must_use]
+    pub fn with_suggested_covers(mut self, is_on: bool) -> Self {
+        self.suggested_covers = SuggestedCovers(is_on);
+        self
     }
 
     /// Stops the resolver before draining the writer and closing the library.

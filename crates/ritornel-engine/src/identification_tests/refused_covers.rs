@@ -10,7 +10,7 @@ use crate::artwork::{ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId};
 use crate::artwork_tests::{answer, by, covers, id, offer, png, show, store as fetch, subject};
 use crate::{WriteRequest, Written};
 
-fn refuse(rig: &Rig, release: Id) -> Written {
+pub(super) fn refuse(rig: &Rig, release: Id) -> Written {
     let request = WriteRequest {
         method: "test.refuse",
         command: None,
@@ -23,13 +23,13 @@ fn refuse(rig: &Rig, release: Id) -> Written {
     refused.unwrap()
 }
 
-fn on_the_wall(rig: &Rig) -> Option<Id> {
+pub(super) fn on_the_wall(rig: &Rig) -> Option<Id> {
     let page = rig.library.list_albums(&ListParams::default()).unwrap();
     page.items[0].image_id.map(Into::into)
 }
 
 /// Stores one offer for each of these keys.
-fn offered(rig: &Rig, release: Id, kinds: &[(KeyKind, &str)]) {
+pub(super) fn offered(rig: &Rig, release: Id, kinds: &[(KeyKind, &str)]) {
     for (kind, reference) in kinds {
         answer(&rig.library, release, *kind, &[reference]);
     }

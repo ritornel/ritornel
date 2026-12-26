@@ -120,7 +120,7 @@ async fn each_act_is_undone() {
     let tiles = rig.chooser(1)["tiles"].clone();
     let sizes = tiles.as_array().unwrap().iter();
     let sizes = sizes.map(|of| (of["width"].clone(), of["isAutomatic"].clone()));
-    let expected = [true, false, false].map(|is_first| (json!(80), json!(is_first)));
+    let expected = [true, false, false].map(|is_first| (json!(SIDE), json!(is_first)));
     assert_eq!(sizes.collect::<Vec<_>>(), expected);
 
     let before = rig.chooser(1);
@@ -307,7 +307,7 @@ async fn same_picture_from_two_sources_is_one_tile() {
     );
     assert_eq!(
         (&record["foundBy"], &record["width"]),
-        (&json!("release"), &json!(80))
+        (&json!("release"), &json!(SIDE))
     );
     assert_eq!(rig.in_force(), ("picked".into(), vec![true, false]));
     rig.stop().await;

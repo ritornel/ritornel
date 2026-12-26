@@ -8,11 +8,12 @@ pub use ritornel_catalog::artwork_decisions::{
     ArtworkChoices, ChosenPicture, MissingPick, NewChoice, PickedPicture, StoredPicture,
 };
 pub use ritornel_catalog::artwork_store::{
-    ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, DISCOGS_ARTIST,
-    KnownBy, OfferId, PersonId, ShownPicture, StoredAnswer, StoredLinks, StoredOffer, SubjectState,
+    ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, CoverMatch,
+    DISCOGS_ARTIST, KnownBy, OfferId, PersonId, ShownPicture, StoredAnswer, StoredLinks,
+    StoredOffer, SubjectState,
 };
 pub use ritornel_domain::artwork::{
-    Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Picture, Rule,
+    Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Offered, Picture, Rule,
 };
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{
@@ -30,7 +31,7 @@ pub struct AlbumCoverInput<'a> {
     pub artist: &'a str,
     /// Its title, as the library shows it. May be empty.
     pub title: &'a str,
-    /// Its match in force. A suggestion is none.
+    /// Its match in force, or the suggested one where covers are looked for by that.
     pub matched: Option<MatchedAlbum<'a>>,
 }
 
@@ -46,6 +47,9 @@ pub struct MatchedAlbum<'a> {
     pub release: Option<&'a ReleaseCredits>,
     /// The releases at other services that it links to.
     pub linked: &'a [LinkedRelease],
+    /// Whether it is only suggested. Then it gives the keys of the Cover Art Archive alone,
+    /// also where more is stored of the release.
+    pub is_suggested: bool,
 }
 
 /// A release at another service that a match links to, and that was found to be
@@ -138,7 +142,13 @@ impl ArtworkKey {
         match self.told.as_deref() {
             None => Answer::Unasked,
             Some([]) => Answer::NotThere { at_ms: now_ms },
-            Some(offers) => Answer::There(vec![Picture::Pending; offers.len()]),
+            Some(offers) => {
+                let waiting = Offered {
+                    picture: Picture::Pending,
+                    size: None,
+                };
+                Answer::There(vec![waiting; offers.len()])
+            }
         }
     }
 }
@@ -182,15 +192,6 @@ pub fn stored_offers(role: ArtworkRole, offers: &[PictureOffer]) -> Vec<ArtworkO
         });
     }
     stored
-}
-
-/// How many pixels the first picture of an answer has that was not dropped, where that
-/// is known.
-pub fn first_pixels(answer: &StoredAnswer) -> Option<u64> {
-    let mut offers = answer.offers.iter();
-    let first = offers.find(|of| of.picture != Picture::Dropped)?;
-    let (width, height) = first.offer.size?;
-    Some(u64::from(width) * u64::from(height))
 }
 
 /// The keys that an album or an artist has for these sources, in the order of the policy. One
@@ -302,7 +303,8 @@ impl LookedFor for ArtistInput<'_> {
 
 impl LookedFor for AlbumCoverInput<'_> {
     fn by(&self, kind: KeyKind, source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)> {
-        let matched = self.matched.as_ref();
+        let gives = |of: &&MatchedAlbum<'_>| kind.is_of_archive() || !of.is_suggested;
+        let matched = self.matched.as_ref().filter(gives);
         Some(match kind {
             KeyKind::Release => {
                 let id = matched?.edition?;
@@ -530,6 +532,7 @@ mod tests {
                 album: Some(&album),
                 release: Some(&release),
                 linked,
+                is_suggested: false,
             }),
         };
         change(&mut input);
@@ -591,6 +594,27 @@ mod tests {
         let keys = keys_of(&cd(), &[], |album| album.matched = None);
         assert_eq!(names(&keys), ["names"]);
         assert!(!keys[0].key.kind.depends_on_match());
+    }
+
+    /// Also where the release and what it links to are stored.
+    #[test]
+    fn suggested_match_gives_the_keys_of_the_archive() {
+        let linked = [linked(&cd(), 1).unwrap()];
+        let suggest = |album: &mut AlbumCoverInput<'_>| {
+            album.matched.as_mut().unwrap().is_suggested = true;
+        };
+        let keys = keys_of(&cd(), &linked, suggest);
+        assert_eq!(names(&keys), ["release", "release_group", "names"]);
+        assert_eq!(keys[0].key.source, "coverartarchive");
+        assert_eq!(keys[1].key.source, "coverartarchive");
+        // What an attached match found by the others is not the album's any more.
+        let before = keys_of(&cd(), &linked, |_| ());
+        keys_of(&cd(), &linked, |album| {
+            suggest(album);
+            let still = before.iter().filter(|key| album.still_has(&key.asked_by()));
+            let still: Vec<_> = still.map(|key| key.key.kind.name()).collect();
+            assert_eq!(still, ["release", "release_group", "names"]);
+        });
     }
 
     #[test]
@@ -797,7 +821,13 @@ mod tests {
             (0, Answer::NotThere { at_ms: NOW }, NextStep::Done(None)),
             (
                 2,
-                Answer::There(vec![Picture::Pending; 2]),
+                Answer::There(vec![
+                    Offered {
+                        picture: Picture::Pending,
+                        size: None,
+                    };
+                    2
+                ]),
                 NextStep::Download(At { key: 0, offer: 0 }),
             ),
         ] {
@@ -814,7 +844,6 @@ mod tests {
             let asked = Asked {
                 answer: key.first_answer(NOW),
                 key: key.key,
-                pixels: None,
             };
             assert_eq!(policy.next_step(&[asked], NOW), step);
         }

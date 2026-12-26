@@ -114,6 +114,12 @@ impl LibraryStore {
         ))
     }
 
+    /// Has covers looked for by suggested matches too, or not, which is so without this.
+    #[must_use]
+    pub fn with_suggested_covers(self, is_on: bool) -> Self {
+        Self(self.0.with_suggested_covers(is_on))
+    }
+
     /// Returns the underlying storage handle without catalog resolver hooks.
     pub fn store(&self) -> &ritornel_store::LibraryStore {
         &self.0

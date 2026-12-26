@@ -24,7 +24,7 @@ use crate::match_decisions::{ByHand, as_seen, by_hand};
 use crate::match_row::{RowReader, found, is_refused, outcome};
 use crate::resolver_task::{EvidenceKey, evidence_key, rows};
 use crate::stored_match::StoredMatch;
-use crate::{Catalog, Error, Id, WriteRequest};
+use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest};
 
 /// What the writes here are recorded as.
 const METHOD: &str = "library.identify";
@@ -292,6 +292,7 @@ pub(crate) fn forget(connection: &Connection, release: i64) -> Result<(), Error>
 fn settle_covers<'a>(
     write: &Write<'_>,
     releases: impl IntoIterator<Item = &'a Id>,
+    by_suggestion: SuggestedCovers,
 ) -> Result<(), Error> {
     let mut rows = write
         .connection()
@@ -299,7 +300,7 @@ fn settle_covers<'a>(
     for release in releases {
         let row = rows.query_row([release.as_bytes()], |row| row.get("id"));
         if let Some(row) = row.optional()? {
-            settle(write, SubjectRow::cover(row))?;
+            settle(write, SubjectRow::cover(row), by_suggestion)?;
         }
     }
     Ok(())
@@ -544,6 +545,7 @@ impl Catalog {
         demoted: Vec<Id>,
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
+        let by_suggestion = self.suggested_covers;
         self.write_decisions(at, move |write| {
             let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
@@ -561,7 +563,7 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
-            settle_covers(write, demoted.iter().chain(&withdrawn))
+            settle_covers(write, demoted.iter().chain(&withdrawn), by_suggestion)
         })
     }
 
@@ -574,6 +576,7 @@ impl Catalog {
         at: Mark,
         decisions: Arc<BTreeMap<Id, StoredDecision>>,
     ) -> Result<bool, Error> {
+        let by_suggestion = self.suggested_covers;
         self.write_decisions(at, move |write| {
             let (connection, now_ms, rev) = (write.connection(), write.now_ms(), write.rev());
             let mut insert = connection.prepare(
@@ -614,7 +617,7 @@ impl Catalog {
                     rev
                 ])?;
             }
-            settle_covers(write, decisions.keys())
+            settle_covers(write, decisions.keys(), by_suggestion)
         })
     }
 

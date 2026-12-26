@@ -288,6 +288,9 @@ pub(crate) struct CoreServices {
     /// Which picture comes before which, also with lookups off. None are the policies
     /// as shipped.
     pub(crate) artwork_policies: Option<crate::covers::ArtworkPolicies>,
+    /// Whether covers are looked for by suggested matches. The library is told as it is
+    /// opened, and goes by it also with lookups off.
+    pub(crate) suggested_covers: bool,
     /// What the settings have of all three.
     pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is
@@ -650,6 +653,7 @@ impl Core {
             (Role::Unassigned, None, None) => Topology::Unassigned,
             (Role::Hub, Some(library), None) => {
                 lists::hook(&library, &fanout);
+                let library = library.with_suggested_covers(services.suggested_covers);
                 Topology::Hub(Arc::new(library))
             }
             (Role::Satellite, None, Some(link)) => {
@@ -3267,7 +3271,9 @@ impl Core {
                     lists::hook(&created_store, &self.fanout);
                     {
                         let mut state = lock(&self.topology);
-                        state.topology = Topology::Hub(Arc::new(created_store));
+                        let by_suggestion = self.services.suggested_covers;
+                        let created = created_store.with_suggested_covers(by_suggestion);
+                        state.topology = Topology::Hub(Arc::new(created));
                         state.generation += 1;
                         self.changed(&mut state);
                     }

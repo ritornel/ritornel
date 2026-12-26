@@ -26,14 +26,14 @@ One task looks for pictures beside the ones that identify albums and fetch credi
 
 **Which albums.** Those that have no usable local cover, and for which no listener said what shows (`Catalog::artwork_wanted`). The one whose page was opened last goes first (`Artwork::look_at`, which `albums.get` calls for an album without a cover), then the most played, then the newest in the library. Covers, portraits and headers take turns, so that none waits until all the others are done.
 
-**One step at a time.** What is next for an album is worked out from what is stored: its match in force, the stored releases of MusicBrainz and Discogs, its artist and title, and what each service said before. `ArtworkPolicy::next_step` gives the step (["Which cover comes first" in `docs/internals/plugins.md`](plugins.md#which-cover-comes-first)): ask by a key, download a picture, or have a stored one show. Each answer is stored as it comes, and the album is read again before its next step, so a stop loses no more than the request that was under way. No request is made while a database transaction is open.
+**One step at a time.** What is next for an album is worked out from what is stored: its match in force, the stored releases of MusicBrainz and Discogs, its artist and title, and what each service said before. `ArtworkPolicy::next_step` gives the step (["Which cover comes first" in `docs/internals/plugins.md`](plugins.md#which-cover-comes-first)): ask by a key, download a picture, or have a stored one show. Which cover ends the search is in ["Size and shape of a cover"](#size-and-shape-of-a-cover). Each answer is stored as it comes, and the album is read again before its next step, so a stop loses no more than the request that was under way. No request is made while a database transaction is open.
 
-- **An album is identified first.** One that is still to be looked up at MusicBrainz is left until that is over (`Catalog::yet_to_identify`), as its match says what to ask by. So its artist and title go to nobody while a match may still make that unnecessary, also for as long as MusicBrainz cannot be reached. Which albums are left is known for one state of the library (`Identifying::pending`). Once that has changed, no unmatched album is searched for until the identifying task has looked again, as one may be new or have other tags.
+- **An album is identified first.** One that is still to be looked up at MusicBrainz is left until that is over (`Catalog::yet_to_identify`), as its match says what to ask by. So its artist and title go to nobody while a match may still make that unnecessary, also for as long as MusicBrainz cannot be reached. Which albums are left is known for one state of the library (`Identifying::pending`). Once that has changed, no unmatched album is searched for until the identifying task has looked again, as one may be new or have other tags. An album with only a suggested match waits as well.
 - **A failure stops the album there.** The key is tried again after an hour, and no other service is asked in its place. A picture that is stored already shows meanwhile, if nothing else does. A service that gives no usable answer to five requests in a row is left alone for an hour. Credits and artwork share that count and that rest (`Trouble`), as Discogs and MusicBrainz are the same clients for both. They take turns to ask a service (`crediting::turn`), and each looks at `Trouble` once it has its turn, so what waited is not sent when the answer before it ends what is asked. A turn for a cover lasts until the answer is stored, so whoever is next sees it.
 - **A picture that is none is dropped,** and the next one is tried: one that its host does not have, that is too large, or that does not decode.
 - **One picture is one download.** A service that tells of a picture by two keys, as the archive does by a release and by its album, is asked for it once: whatever came of that counts for every offer of the album with the same source, reference and address.
-- **A source is asked again for an offer that it would not tell of any more** (`PictureSource::needs_refresh`), such as one that an older reader stored with the address of a small copy. Where that fails, what is stored shows until the source is asked again after an hour. Only the offers up to the first that was not dropped count, as no other is downloaded or shows before it. An offer that comes back with another address waits for its picture again, so the album is without that cover until the new one is downloaded, unless another key found the old one too. A new picture takes the place of the old one by its ID (`ShownPicture`), as both have the same source and reference.
-- **A picture is downloaded once in an hour at most,** also when the cache loses it, so that one that cannot be kept is not downloaded over and over.
+- **A source is asked again for an offer that it would not tell of any more** (`PictureSource::needs_refresh`), such as one that an older reader stored with the address of a small copy. Where that fails, what is stored shows until the source is asked again after an hour. Only the offers up to the first that was not dropped count, as that one is looked at first. An offer that comes back with another address waits for its picture again, so the album is without that cover until the new one is downloaded, unless another key found the old one too. A new picture takes the place of the old one by its ID (`ShownPicture`), as both have the same source and reference.
+- **A picture is downloaded once in an hour at most,** also when the cache loses it, so that one that cannot be kept is not downloaded over and over. The others of the same answer are not held up by it.
 - **A late answer is checked.** An answer is stored only if the album still has the names and the match that it had when the service was asked, and no art of its own (`Catalog::store_artwork_answer`, in one transaction). A picture that arrives later than such a change is not stored either, and one that turns out to be none leaves its offer as it was. What a listener chooses meanwhile is no such change. Both are checked in the transaction that would write it.
 - **A cover goes with what it was found by.** One that was found by a match, a link or names that the album does not have any more shows no longer. One that a service found before it was switched off, before names were kept from it or before it refused the token stays, and keeps its place in the order: no service that comes after it is asked (`kept_keys`). That is for as long as its rule is on. An offer of such a service that was not downloaded is passed over.
 - **A refused token or key** ends the pictures of that service until the server restarts. No picture is downloaded with one.
@@ -47,6 +47,9 @@ One task looks for pictures beside the ones that identify albums and fetch credi
 The policy can be changed in `config.toml`. What cannot be used stops the start:
 
 ```toml
+[artwork]
+suggested_covers = true
+
 [artwork.policy]
 not_there_days = 7
 itunes.barcode.on = false
@@ -60,6 +63,34 @@ theaudiodb.artist.on = false
 [artwork.person_policy]
 discogs.linked_artist.on = false
 ```
+
+### Size and shape of a cover
+
+The first cover in the order is not always one to end the search with. `ArtworkPolicy` judges the cover of an album by its width and height (`artwork/search.rs` in `ritornel-domain`). Portraits and headers are not judged.
+
+| A cover | What becomes of it |
+|---|---|
+| Whose shorter side is less than 0.72 of the longer one, such as an unfolded sleeve or the card of a cassette | It never shows by itself. The search goes on as if it were not there. It stays in the chooser, where a listener can pick it. One that an earlier version had show goes once the search has ended |
+| Whose longer side has fewer than 300 pixels | The search goes on, through the other offers of the key and all later rules, for one of 500 pixels or more. The first such cover shows. Where there is none, the one with the longest side does |
+| Of the Cover Art Archive, whose shorter side is less than 0.90 of the longer one: a scan with the spine or a band, or a clean front of a digipak | Up to three more fronts of the same key are looked at. The first that is nearly square (0.94 or more) shows in its place, unless it has fewer than 500 pixels where the other has more, or fewer than 300. If none is, the first one stays |
+| Of any other size, or of none that is known | It ends the search |
+
+- **Only a small cover leads to later rules.** One of 300 pixels ends the search, though a later rule may have a larger one.
+- **A small cover shows while a later service is waited for,** after a failure or while the service rests.
+- **Four fronts of a key are looked at,** once one of them may show. Some releases have dozens.
+- **A front that cannot be had for now is not waited for** where another can show in its place.
+- **The size outlives the picture.** It is kept with the offer. A cover that lost to another and that the cache has let go of is not downloaded again to find that out, and one whose source states its size is judged before it is downloaded.
+
+### Covers of suggested matches
+
+A suggested match is no match, and nobody is asked for covers by it unless `suggested_covers` is on in `[artwork]`. It is off by default. The setting is read at start and given to the library (`LibraryStore::with_suggested_covers`), so that what is looked for, what is stored and what shows go by the same match, with lookups off too (`cover_match`).
+
+With it on, an album that has a suggestion which was not refused, and no match chosen by hand, has its covers looked for by that:
+
+- **The Cover Art Archive alone is asked by it,** by the release and by its album (`KeyKind::is_of_archive`). Credits are not fetched for a suggestion, so there is no barcode and no linked release to go by, and what is stored of those from an earlier match does not count. The album's names are used as for any other.
+- **Whatever it finds may be another edition's** (`edition_unsure`), also by the release's own ID.
+- **What shows follows the decision in its transaction** (`settle`). Accepting the suggestion keeps the cover, and one that was found by the release may not be another edition's from then on. Refusing it, choosing another release, or a new lookup that finds anything else takes the cover away. A match that is demoted to a suggestion keeps what the archive has, and is unsure from then on.
+- **A start with the setting off** takes away every cover that only a suggestion found. What a listener picked stays.
 
 ## Portraits and headers
 
@@ -180,7 +211,7 @@ A picture that was downloaded has an `image` row, as any other has, with its col
 
 **A refused match takes its covers with it.** `Catalog::refuse_match` deletes the lookups and offers that were found by the refused release or its album, in the transaction of the refusal. When the cover that shows was one of them, none shows. A picture that the names had found as well stays, and from then on may be another edition's.
 
-**An offer that a match found counts only while that match is in force:** the one a listener chose, or else the one that was attached and not refused (`match_in_force`). Undoing a match, choosing another, withdrawing one whose files have changed, or storing what a new lookup found in its place leaves its rows and takes away the cover that only they found, in the same transaction and also with lookups off. What is left of them neither keeps a cover nor gives it their credit.
+**An offer that a match found counts only while that match is in force:** the one a listener chose, or else the one that was attached and not refused, or was suggested where [the settings have that count](#covers-of-suggested-matches) (`cover_match`). Undoing a match, choosing another, withdrawing one whose files have changed, or storing what a new lookup found in its place leaves its rows and takes away the cover that only they found, in the same transaction and also with lookups off. What is left of them neither keeps a cover nor gives it their credit.
 
 **Nothing takes the place of a cover that goes** in the same write. That holds for a refused or undone match and for a new answer that is without it. The rows do not say which cover comes next, which is for `ArtworkPolicy`, nor whether its bytes are held, which is for the cache. The task is woken and finds the next one.
 
@@ -199,7 +230,7 @@ A picture that was downloaded has an `image` row, as any other has, with its col
 
 No backup has the cache or its index, so a restored hub has every row and none of the bytes.
 
-- **At start,** before anything is served, `Covers::reconcile_displayed_artwork` compares the pictures that the library names with those that the cache holds. The missing ones are taken from `artwork_display` and their offers wait again, in one write of the library. The row of a picked cover stays, without its picture, unless a file that is there or an artist's portrait is the same one, which is served from there. Its `picked` offer stays too, as the record may not say which bytes were picked. When none is missing and every pick has the picture that the cache has for it, nothing is written.
+- **At start,** before anything is served, `Covers::reconcile_displayed_artwork` has the covers of suggested matches follow the setting, and then compares the pictures that the library names with those that the cache holds. The missing ones are taken from `artwork_display` and their offers wait again, in one write of the library. The row of a picked cover stays, without its picture, unless a file that is there or an artist's portrait is the same one, which is served from there. Its `picked` offer stays too, as the record may not say which bytes were picked. When none is missing and every pick has the picture that the cache has for it, nothing is written.
 - **While running,** a render that finds a picture's file gone, or with other bytes, does the same for that one and answers that there is no such cover. That is a 404 and not a failure. So does `Covers::show_fetched_picture` for a picture that was stored and is gone before it shows.
 
 What the sources said stays in both cases, so with lookups on only the pictures are asked for again. `ritornel-diff on-demand` expects the write of the first start (["Comparing an on-demand backup" in `docs/internals/cutover.md`](cutover.md#comparing-an-on-demand-backup)).
@@ -222,6 +253,8 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 - **What shows is not in `release`.** The catalog is made again from the files at any time, and devices are planned from it.
 - **BLAKE3 for content and pixels,** as for every other picture, so that the same bytes are one `image` row whichever way they came.
 - **The budget leaves out what shows.** Otherwise a large library with many downloaded covers would have no room for any other picture.
+- **A misshapen cover is not dropped.** It may be all that there is of an album, and is the listener's to pick.
+- **Suggested matches are off.** The cover of another album is worse than none, and a suggestion is what the hub is not sure of.
 - **No job.** A row in `jobs.list` would be there for as long as albums without art are, and would say less than the counts.
 - **A choice goes by files and by their art,** and not by the release, which a retag replaces. The later word counts: a picture that the listener puts beside the files after a pick is one.
 - **A choice for an artist goes by their ID alone.** A picture folder is filled by a tool as often as by a listener, so a picture that it puts there later does not replace what the listener picked here.
@@ -241,6 +274,9 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 - An album that became part of another keeps its rows under the old `entity`, where nothing reads them.
 - With lookups off, an album whose choice stops being in force through a scan shows no downloaded cover until lookups are on: only the task and the listener's own acts have the automatic one show.
 - A service that serves other bytes for a picked picture is believed.
+- An album whose only cover from the archive is small has its artist and title sent to Apple, unless `itunes_names` is off.
+- A large front of the archive that comes after four others of its key is not found where one of those can show.
+- A cover that was picked while its match was only suggested says that it may be another edition's also once that is accepted, as its record is not written again.
 - A crop that an earlier version of the rule cut stays until its picture is downloaded again.
 - A portrait that was dropped for want of a face, while nothing was known of the artist, stays dropped once MusicBrainz says what they are.
 - The portrait of somebody credited stays after the last album that credits them is gone, and counts as one that shows.

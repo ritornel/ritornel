@@ -1,6 +1,7 @@
 # Where the cover of an album without art of its own is looked for. The rules
-# are tried in order, and the first picture that can be had is the cover. One
-# from a release that is all cassettes comes after every other.
+# are tried in order, and the first picture that can be had is the cover, unless
+# it is small or far from square (search.rs). One from a release that is all
+# cassettes comes after every other.
 #
 # A rule is a source and what it is asked by, and goes by both, such as
 # `itunes.names`. An override can turn one off, or put them in another order

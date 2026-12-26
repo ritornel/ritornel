@@ -24,7 +24,7 @@ use crate::identification::public_id;
 use crate::library_store::Write;
 use crate::list::canonical_id;
 use crate::match_decisions::releases_of;
-use crate::{Catalog, Error, Id, WriteRequest, Written};
+use crate::{Catalog, Error, Id, SuggestedCovers, WriteRequest, Written};
 
 /// A picture that a listener picked: all that it takes to download and credit it, also
 /// once no source offers it any more.
@@ -565,8 +565,12 @@ pub struct ArtworkChoices {
 }
 
 /// The same for the subject of this row, read in one transaction.
-fn choices(connection: &Connection, subject: SubjectRow) -> Result<ArtworkChoices, Error> {
-    let record = record(connection, state_now(connection, subject)?)?;
+fn choices(
+    connection: &Connection,
+    subject: SubjectRow,
+    by_suggestion: SuggestedCovers,
+) -> Result<ArtworkChoices, Error> {
+    let record = record(connection, state_now(connection, subject, by_suggestion)?)?;
     let mut pictures = HashMap::new();
     let mut stored = connection.prepare_cached(
         "SELECT o.source, o.key_kind, o.lookup_key, o.reference,
@@ -629,7 +633,11 @@ fn choices(connection: &Connection, subject: SubjectRow) -> Result<ArtworkChoice
             artist,
             title,
             matched,
-        } => (Some((artist, title)), &matched.edition, &matched.album),
+        } => (
+            Some((artist, title, matched.is_suggested)),
+            &matched.ids.edition,
+            &matched.ids.album,
+        ),
         KnownBy::Artist(id) => (None, id, &None),
     };
     let rests_on = serde_json::to_vec(&(
@@ -690,9 +698,13 @@ pub struct MissingPick {
 
 /// The row of the subject, if all that a choice rests on is what the listener was
 /// shown.
-fn as_seen(connection: &Connection, (of, seen): (ArtworkOf, &str)) -> Result<SubjectRow, Error> {
+fn as_seen(
+    connection: &Connection,
+    (of, seen): (ArtworkOf, &str),
+    by_suggestion: SuggestedCovers,
+) -> Result<SubjectRow, Error> {
     let subject = SubjectRow::find(connection, of)?;
-    if choices(connection, subject)?.seen != seen {
+    if choices(connection, subject, by_suggestion)?.seen != seen {
         return Err(Error::PlanStale);
     }
     Ok(subject)
@@ -723,7 +735,7 @@ impl Catalog {
         self.read_snapshot(|connection| {
             let found = SubjectRow::asked(connection, subject)?;
             found
-                .map(|subject| choices(connection, subject))
+                .map(|subject| choices(connection, subject, self.suggested_covers))
                 .transpose()
         })
     }
@@ -745,9 +757,10 @@ impl Catalog {
         automatic: Option<OfferId>,
         finish: impl FnOnce(i64, Id) -> String + Send + 'static,
     ) -> Result<Written, Error> {
+        let by_suggestion = self.suggested_covers;
         self.decide(request, InvalidationSet::ARTWORK, move |write, request| {
             let connection = write.connection();
-            let subject = as_seen(connection, (of, &seen))?;
+            let subject = as_seen(connection, (of, &seen), by_suggestion)?;
             let chosen = in_force(connection, subject)?;
             let shows = match choice {
                 NewChoice::Picture(picked) => Shows::Picture(picked),
@@ -803,6 +816,7 @@ impl Catalog {
         automatic: Vec<(String, OfferId)>,
         finish: impl FnOnce(i64) -> String + Send + 'static,
     ) -> Result<Written, Error> {
+        let by_suggestion = self.suggested_covers;
         self.decide(request, InvalidationSet::ARTWORK, move |write, request| {
             let connection = write.connection();
             let (row, about) = decided(connection, decision)?;
@@ -823,7 +837,7 @@ impl Catalog {
             }
             let mut shows = Vec::new();
             for (seen, offer) in automatic {
-                match as_seen(connection, (offer.of, &seen)) {
+                match as_seen(connection, (offer.of, &seen), by_suggestion) {
                     Ok(_) => shows.push(offer),
                     Err(Error::PlanStale | Error::NotFound(_)) => {}
                     Err(error) => return Err(error),
