@@ -626,12 +626,14 @@ pub fn format_log(rip: &Rip, about: &About<'_>, names: &[String], ctx: &LogConte
             out,
             rip,
             track,
-            name,
-            song_isrc,
-            extra,
-            &effective_ar,
-            &effective_ctdb,
-            ctx.deemphasize,
+            TrackSectionInfo {
+                name,
+                song_isrc,
+                extra,
+                ar_status: &effective_ar,
+                ctdb_status: &effective_ctdb,
+                deemphasize: ctx.deemphasize,
+            },
         );
     }
 
@@ -644,18 +646,24 @@ pub fn format_log(rip: &Rip, about: &About<'_>, names: &[String], ctx: &LogConte
     body
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_track_section(
-    out: &mut String,
-    rip: &Rip,
-    track: &Track,
-    name: &str,
-    song_isrc: Option<&str>,
-    extra: Option<&TrackLogExtra>,
-    ar_status: &LookupStatus,
-    ctdb_status: &LookupStatus,
+struct TrackSectionInfo<'a> {
+    name: &'a str,
+    song_isrc: Option<&'a str>,
+    extra: Option<&'a TrackLogExtra>,
+    ar_status: &'a LookupStatus,
+    ctdb_status: &'a LookupStatus,
     deemphasize: bool,
-) {
+}
+
+fn write_track_section(out: &mut String, rip: &Rip, track: &Track, info: TrackSectionInfo<'_>) {
+    let TrackSectionInfo {
+        name,
+        song_isrc,
+        extra,
+        ar_status,
+        ctdb_status,
+        deemphasize,
+    } = info;
     row(out, "File", sanitize_inline(name));
 
     if track.entry.number == 1 && track.entry.start > 0 {

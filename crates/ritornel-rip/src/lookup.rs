@@ -797,8 +797,8 @@ fn find_offset_entry(list: &[u8], model: &Model) -> Option<(i16, u16)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
 mod tests {
+    #![allow(clippy::disallowed_methods)]
     use std::io::Read as _;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};

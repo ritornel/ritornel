@@ -1093,8 +1093,7 @@ fn build_timeline(
         parsed_log,
         audio,
         item_to_audio,
-        first_audio_start,
-        lead_out,
+        first_audio_start..lead_out,
         track_count,
     ) {
         return Some(plan);
@@ -1178,17 +1177,17 @@ fn build_timeline(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_single_file_timeline(
     layout: &layout::Layout,
     parsed_cue: Option<&ParsedCue>,
     parsed_log: Option<&ParsedLog>,
     audio: &[IndexedAudio],
     item_to_audio: &BTreeMap<SourceItemKey, usize>,
-    first_audio_start: u64,
-    lead_out: u64,
+    audio_span: std::ops::Range<u64>,
     track_count: usize,
 ) -> Option<TimelinePlan> {
+    let first_audio_start = audio_span.start;
+    let lead_out = audio_span.end;
     let total_audio_sectors = lead_out.checked_sub(first_audio_start)?;
     let candidate = layout
         .whole_file
