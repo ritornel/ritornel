@@ -1,14 +1,10 @@
-//! The listener's personal access token: where it is found, and how it is
-//! kept out of sight.
-//!
-//! It comes from the environment, and never from the command line, where
-//! other users of the machine could see it. A server that something else
-//! starts may not have the environment of a shell, so the token can also be
-//! in a file in the data directory, which its owner alone may read.
+//! The listener's personal access token, which is found and kept out of sight
+//! as every [`Secret`] is.
 
 use std::fmt;
-use std::io::{ErrorKind, Read};
 use std::path::Path;
+
+use ritornel_source::secret::Secret;
 
 /// The variable the token is read from.
 pub const TOKEN_VARIABLE: &str = "RITORNEL_DISCOGS_TOKEN";
@@ -17,13 +13,10 @@ pub const TOKEN_VARIABLE: &str = "RITORNEL_DISCOGS_TOKEN";
 /// nothing else.
 pub const TOKEN_FILE: &str = "discogs.token";
 
-/// The most that the file may hold. A token is some 40 letters.
-const MOST_BYTES: u64 = 1024;
-
 /// A personal access token. It has no `Display`, and `Debug` does not show
 /// it.
-#[derive(Clone)]
-pub struct Token(String);
+#[derive(Debug, Clone)]
+pub struct Token(Secret);
 
 /// Why there is no token, and so nothing to ask Discogs with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,49 +33,16 @@ impl Token {
     /// in [`TOKEN_FILE`] in `data_dir`. A blank one is none, and a byte-order
     /// mark that an editor left before it is no part of it.
     pub fn find(env: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self, NoToken> {
-        let from = |text: String| {
-            let token = text.trim_start_matches('\u{feff}').trim();
-            (!token.is_empty()).then(|| Self(token.to_owned()))
-        };
-        if let Some(token) = env(TOKEN_VARIABLE).and_then(from) {
-            return Ok(token);
+        match Secret::find(TOKEN_VARIABLE, TOKEN_FILE, env, data_dir) {
+            Ok(Some(token)) => Ok(Self(token)),
+            Ok(None) => Err(NoToken::Missing),
+            Err(why) => Err(NoToken::Unusable(why.to_string())),
         }
-        let path = data_dir.join(TOKEN_FILE);
-        // `Debug` keeps an odd path on one line.
-        let unusable = |why: &str| NoToken::Unusable(format!("{path:?} {why}"));
-        let unread = |error: std::io::Error| unusable(&format!("cannot be read: {}", error.kind()));
-        // Looked at before it is opened: opening a pipe would wait for its
-        // other end.
-        match std::fs::metadata(&path) {
-            Ok(file) if file.is_file() => {}
-            Ok(_) => return Err(unusable("is not a regular file")),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Err(NoToken::Missing),
-            Err(error) => return Err(unread(error)),
-        }
-        let file = std::fs::File::open(&path).map_err(unread)?;
-        if crate::platform::open_to_others(&file.metadata().map_err(unread)?) {
-            return Err(unusable("is open to other users: run chmod 600 on it"));
-        }
-        let mut text = Vec::new();
-        file.take(MOST_BYTES + 1)
-            .read_to_end(&mut text)
-            .map_err(unread)?;
-        if text.len() as u64 > MOST_BYTES {
-            return Err(unusable("is too large to be a token"));
-        }
-        let text = String::from_utf8(text).map_err(|_| unusable("is not text"))?;
-        from(text).ok_or(NoToken::Missing)
     }
 
     /// The header that a request carries it in.
     pub(crate) fn authorization(&self) -> String {
-        format!("Discogs token={}", self.0)
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(..)")
+        format!("Discogs token={}", self.0.expose())
     }
 }
 
@@ -170,13 +130,16 @@ mod tests {
         assert_eq!(found.authorization(), format!("Discogs token={most}"));
         write_token(dir.path(), &format!("{most}\n"));
         let refused = Token::find(|_| None, dir.path()).unwrap_err().to_string();
-        assert!(refused.ends_with("is too large to be a token"), "{refused}");
+        assert!(
+            refused.ends_with("is too large to be a credential"),
+            "{refused}"
+        );
         assert!(!refused.contains("SS"), "{refused}");
     }
 
     #[test]
     fn debug_does_not_show_the_token() {
-        let token = Token("SENTINEL".to_owned());
-        assert_eq!(format!("{token:?}"), "Token(..)");
+        let token = Token(Secret::new("SENTINEL").unwrap());
+        assert_eq!(format!("{token:?}"), "Token(Secret(..))");
     }
 }

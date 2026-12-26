@@ -1,6 +1,6 @@
 //! A fake MusicBrainz on a loopback socket, for tests: recorded replies to
-//! disc and release lookups, by ID, and what it was asked. A disc or
-//! release it has no reply for is not found.
+//! disc, release and artist lookups, by ID, and what it was asked. What it has
+//! no reply for is not found.
 
 use std::sync::mpsc::SyncSender;
 
@@ -30,7 +30,8 @@ fn whole_key(id: &str) -> String {
 fn keys(path: &str) -> Vec<String> {
     let id = path
         .strip_prefix("discid/")
-        .or_else(|| path.strip_prefix("release/"));
+        .or_else(|| path.strip_prefix("release/"))
+        .or_else(|| path.strip_prefix("artist/"));
     let Some(id) = id else { return Vec::new() };
     let (id, query) = id.split_once('?').unwrap_or((id, ""));
     let value = |name: &str| {

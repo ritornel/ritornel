@@ -106,6 +106,21 @@ forbid("ritornel-engine", "ritornel-discogs")
 only("ritornel-itunes", "ritornel-source")
 forbid("ritornel-itunes", "rusqlite")
 forbid("ritornel-engine", "ritornel-itunes")
+only("ritornel-fanarttv", "ritornel-source")
+forbid("ritornel-fanarttv", "rusqlite")
+forbid("ritornel-engine", "ritornel-fanarttv")
+only("ritornel-theaudiodb", "ritornel-source")
+forbid("ritornel-theaudiodb", "rusqlite")
+forbid("ritornel-engine", "ritornel-theaudiodb")
+only("ritornel-wikimedia", "ritornel-source")
+forbid("ritornel-wikimedia", "rusqlite")
+forbid("ritornel-engine", "ritornel-wikimedia")
+
+# Nor does a client build on a source of pictures.
+PICTURE_SOURCES = ("ritornel-itunes", "ritornel-fanarttv", "ritornel-theaudiodb", "ritornel-wikimedia")
+forbid("ritornelctl", *PICTURE_SOURCES)
+forbid("ritornel-client", *PICTURE_SOURCES)
+forbid("ritornel-desktop-gpui", *PICTURE_SOURCES, manifest="apps/desktop/Cargo.toml")
 
 # A device family builds on these traits and on nothing of the core's, and
 # the core builds on no family but the folder, which it holds itself.
@@ -182,12 +197,12 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ri
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # plugins that ask a web service bring.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", "ritornel-itunes", "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True
 
-# iOS builds (aarch64-apple-ios with audio-output only) never link transcode or portable sync.
+# iOS builds (aarch64-apple-ios with audio-output only) never link transcode, portable sync or a source of pictures.
 ios = names(
     cargo(
         "tree", "--manifest-path", "Cargo.toml", "--package", "ritornel-server",
@@ -195,7 +210,7 @@ ios = names(
         "--edges", "normal", "--prefix", "none", "--format", "{p}",
     )
 )
-for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "mdns-sd"):
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "mdns-sd", *PICTURE_SOURCES):
     if crate in ios:
         print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True

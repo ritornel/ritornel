@@ -1,5 +1,5 @@
 //! A fake Discogs on a loopback socket, for tests: recorded replies about
-//! releases and masters' editions, and what it was asked. What it has no
+//! releases, masters' editions and artists, and what it was asked. What it has no
 //! reply for is not found.
 
 use std::sync::mpsc::SyncSender;
@@ -39,6 +39,11 @@ impl FakeDiscogs {
         let headers = [("Content-Type", media_type)];
         self.0
             .reply(format!("releases/{id}"), status, &headers, body);
+    }
+
+    /// Answers a request for an artist with this status and body from now on.
+    pub fn artist(&self, id: u64, status: u16, body: &str) {
+        self.0.reply(format!("artists/{id}"), status, &JSON, body);
     }
 
     /// Has this at a path of its own from now on, such as a picture.

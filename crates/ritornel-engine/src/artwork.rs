@@ -152,13 +152,12 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
         let size = offer
             .size
             .filter(|(width, height)| *width > 0 && *height > 0);
-        let credit = offer.credit.as_ref();
-        let credit = credit.filter(|of| !of.line.is_empty() && !of.link.is_empty());
+        let credit = offer.credit.clone().filter(|of| !of.line.is_empty());
         stored.push(CoverOffer {
             reference: offer.reference.clone(),
             address: offer.address.clone(),
             size,
-            credit: credit.map(|of| (of.line.clone(), of.link.clone())),
+            credit: credit.map(|of| (of.line, of.link.filter(|link| !link.is_empty()))),
         });
     }
     stored
@@ -672,6 +671,38 @@ mod tests {
             panic!("not one");
         };
         assert_eq!((stored.address.as_str(), stored.size), ("x", None));
+    }
+
+    #[test]
+    fn credit_is_kept_without_a_link() {
+        let credit = |line: &str, link: Option<&str>| PictureCredit {
+            line: line.to_owned(),
+            link: link.map(str::to_owned),
+        };
+        let key = keys_of(&cd(), &[], |_| ()).remove(0);
+        for (given, kept) in [
+            (credit("Fanart.tv", None), Some(credit("Fanart.tv", None))),
+            (
+                credit("Fanart.tv", Some("")),
+                Some(credit("Fanart.tv", None)),
+            ),
+            (
+                credit("Wren", Some("https://w.example")),
+                Some(credit("Wren", Some("https://w.example"))),
+            ),
+            (credit("", Some("https://w.example")), None),
+        ] {
+            let offer = PictureOffer {
+                kind: PictureKind::AlbumCover,
+                found_by: key.by.clone(),
+                reference: "a".to_owned(),
+                address: "x".to_owned(),
+                size: None,
+                credit: Some(given),
+            };
+            let stored = stored_offers(&[offer]).remove(0);
+            assert_eq!(key.picture(&stored).credit, kept);
+        }
     }
 
     #[test]

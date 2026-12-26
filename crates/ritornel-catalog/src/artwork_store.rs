@@ -58,9 +58,9 @@ pub struct CoverOffer {
     pub address: String,
     /// How many pixels wide and high the source says that it is, if it says.
     pub size: Option<(u32, u32)>,
-    /// The line to show with it and the page that it links to, where the source
-    /// asks for that.
-    pub credit: Option<(String, String)>,
+    /// The line to show with it, where the source asks for one, and the page that
+    /// it links to, if it has one. Neither is empty.
+    pub credit: Option<(String, Option<String>)>,
 }
 
 /// Which offer is meant.
@@ -215,13 +215,13 @@ pub(crate) fn record(
             continue;
         };
         let size: (Option<u32>, Option<u32>) = (row.get("width")?, row.get("height")?);
-        let credit: (Option<String>, Option<String>) =
-            (row.get("credit_line")?, row.get("credit_url")?);
+        let line: Option<String> = row.get("credit_line")?;
+        let url = row.get("credit_url")?;
         let offer = CoverOffer {
             reference,
             address: row.get("address")?,
             size: size.0.zip(size.1),
-            credit: credit.0.zip(credit.1),
+            credit: line.map(|line| (line, url)),
         };
         let status: String = row.get("status")?;
         let status = STATUSES.iter().find(|(name, _)| *name == status);
@@ -467,7 +467,7 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
     )?;
     for (order, offer) in (0_i64..).zip(&answer.offers) {
         let (width, height) = offer.size.unzip();
-        let (line, url) = offer.credit.as_ref().map(|(line, url)| (line, url)).unzip();
+        let (line, url) = offer.credit.clone().unzip();
         offered.execute(named_params! {
             ":subject": subject, ":release": release, ":source": by.source, ":kind": kind,
             ":key": by.value, ":reference": offer.reference, ":order": order,

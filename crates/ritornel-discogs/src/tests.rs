@@ -454,7 +454,7 @@ async fn main_picture_is_offered_without_a_request() {
         size: Some((600, 590)),
         credit: Some(PictureCredit {
             line: "Data provided by Discogs".to_owned(),
-            link: format!("https://www.discogs.com/release/{MOSS}"),
+            link: Some(format!("https://www.discogs.com/release/{MOSS}")),
         }),
     };
     let marked = with_pictures(&id, &[("back", false), ("front", true)]);
@@ -487,6 +487,125 @@ async fn release_of_another_service_is_offered_nothing() {
         let release = with_pictures(&id, &[("front", true)]);
         assert_eq!(discogs.offers_in(&release), [], "{scheme}");
     }
+}
+
+fn artist_key(value: &str) -> PictureKey {
+    PictureKey::Id(ExternalId::new(ARTIST, value))
+}
+
+/// An artist's picture as Discogs lists it.
+fn image(kind: &str, name: &str, width: u32) -> serde_json::Value {
+    json!({
+        "type": kind, "width": width, "height": 400,
+        "uri": if name.is_empty() { String::new() } else { address(name) },
+        "resource_url": address(name), "uri150": address("small"),
+    })
+}
+
+fn address(name: &str) -> String {
+    format!("https://i.discogs.com/{name}.jpeg")
+}
+
+#[tokio::test]
+async fn pictures_of_an_artist_are_offered_with_the_main_one_first() {
+    let fake = FakeDiscogs::start();
+    let images = [
+        image("secondary", "stage", 600),
+        image("primary", "face", 500),
+        image("secondary", "", 600),
+        image("secondary", "crowd", 0),
+    ];
+    let artist = json!({"id": 72, "name": "Wren Calloway", "images": images});
+    fake.artist(72, 200, &artist.to_string());
+    let discogs = discogs(&fake);
+    let key = artist_key("72");
+    assert!(PictureSource::takes(&discogs, &key));
+    let offers = discogs.offers(&key, Interactive).await.unwrap();
+    let offer = |name: &str, size| PictureOffer {
+        kind: PictureKind::ArtistPortrait,
+        found_by: key.clone(),
+        reference: address(name),
+        address: address(name),
+        size,
+        credit: Some(PictureCredit {
+            line: "Data provided by Discogs".to_owned(),
+            link: Some("https://www.discogs.com/artist/72".to_owned()),
+        }),
+    };
+    let expected = [
+        offer("face", Some((500, 400))),
+        offer("stage", Some((600, 400))),
+        offer("crowd", None),
+    ];
+    assert_eq!(offers, expected);
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/artists/72");
+    assert_eq!(seen[0].authorization, "Discogs token=SENTINEL");
+}
+
+#[tokio::test]
+async fn credit_links_to_the_artist_that_the_reply_names() {
+    let fake = FakeDiscogs::start();
+    let discogs = discogs(&fake);
+    let key = artist_key("72");
+    for (id, page) in [(json!(80), "80"), (json!(null), "72")] {
+        let artist = json!({"id": id, "images": [image("primary", "face", 500)]});
+        fake.artist(72, 200, &artist.to_string());
+        let offer = discogs.offers(&key, Interactive).await.unwrap().remove(0);
+        assert_eq!(offer.found_by, key);
+        let link = offer.credit.unwrap().link.unwrap();
+        assert_eq!(link, format!("https://www.discogs.com/artist/{page}"));
+    }
+}
+
+#[tokio::test]
+async fn artist_without_pictures_is_an_answer() {
+    let fake = FakeDiscogs::start();
+    fake.artist(72, 200, r#"{"id":72,"name":"Wren Calloway"}"#);
+    fake.artist(73, 404, r#"{"message":"Artist not found."}"#);
+    let discogs = discogs(&fake);
+    for id in ["72", "73"] {
+        let offers = discogs.offers(&artist_key(id), Interactive).await;
+        assert_eq!(offers, Ok(Vec::new()), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn artist_that_cannot_be_had_is_a_failure() {
+    let fake = FakeDiscogs::start();
+    let discogs = discogs(&fake);
+    for status in [401, 403] {
+        fake.artist(72, status, r#"{"message":"SENTINEL"}"#);
+        let denied = discogs.offers(&artist_key("72"), Interactive).await;
+        assert!(denied.unwrap_err().is_denied(), "{status}");
+    }
+    for body in ["SENTINEL", "{}", r#"{"id":"SENTINEL"}"#] {
+        fake.artist(72, 200, body);
+        let failed = discogs.offers(&artist_key("72"), Interactive).await;
+        let failed = failed.unwrap_err();
+        assert!(failed.is_unreadable(), "{failed}");
+        assert!(!failed.to_string().contains("SENTINEL"), "{failed}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_sent_for_pictures_of_what_is_no_artist() {
+    let fake = FakeDiscogs::start();
+    let discogs = discogs(&fake);
+    let mut refused: Vec<_> = ["", "0", "072", "-72", "7x", "72/releases", "７２"]
+        .map(artist_key)
+        .into();
+    refused.push(PictureKey::Id(ExternalId::new(RELEASE, "72")));
+    refused.push(PictureKey::Names {
+        artist: "Wren Calloway".to_owned(),
+        title: "Tin Weather".to_owned(),
+    });
+    for key in refused {
+        assert!(!PictureSource::takes(&discogs, &key), "{key:?}");
+        assert!(discogs.offers(&key, Interactive).await.is_err(), "{key:?}");
+    }
+    assert_eq!(fake.seen(), []);
 }
 
 #[tokio::test]

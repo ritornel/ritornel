@@ -10,12 +10,16 @@ use crate::{BoxFuture, Description, Error, ExternalId, Priority, ReleaseCredits}
 pub enum PictureKind {
     /// The front of an album.
     AlbumCover,
+    /// An artist or somebody credited, to show small, such as in a circle.
+    ArtistPortrait,
+    /// An artist, to show wide, such as across the top of their page.
+    ArtistHeader,
 }
 
 /// What a picture was found by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PictureKey {
-    /// A release or an album, by its ID at a service.
+    /// A release, an album or an artist, by its ID at a service.
     Id(ExternalId),
     /// The barcode of a release. Its artist and title tell an answer about
     /// another album.
@@ -59,8 +63,8 @@ pub struct PictureOffer {
 pub struct PictureCredit {
     /// The line to print.
     pub line: String,
-    /// The page that it links to.
-    pub link: String,
+    /// The page that it links to, unless the source is credited by name alone.
+    pub link: Option<String>,
 }
 
 /// What a picture's address answered with. Whether that is a picture is not
@@ -75,7 +79,7 @@ impl fmt::Debug for Download {
     }
 }
 
-/// A service that has pictures of albums.
+/// A service that has pictures of albums or of artists.
 pub trait PictureSource: fmt::Debug + Send + Sync {
     /// What it is, and the limits it keeps to. Downloads keep to them too.
     fn description(&self) -> &Description;

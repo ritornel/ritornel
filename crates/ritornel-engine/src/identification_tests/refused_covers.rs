@@ -195,7 +195,10 @@ async fn undone_match_does_not_keep_a_cover() {
                 reference: "a".to_owned(),
                 address: "https://pictures.invalid/a".to_owned(),
                 size: None,
-                credit: Some((credit.to_owned(), "https://pictures.invalid".to_owned())),
+                credit: Some((
+                    credit.to_owned(),
+                    Some("https://pictures.invalid".to_owned()),
+                )),
             }],
         };
         rig.library.store_cover_answer(answer.clone()).unwrap();
