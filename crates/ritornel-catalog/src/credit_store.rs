@@ -229,29 +229,28 @@ pub(crate) fn cover_matches(
     SuggestedCovers(by_suggestion): SuggestedCovers,
 ) -> Result<BTreeMap<i64, CoverMatch>, Error> {
     let by_hand = by_hand(connection)?;
-    let mut matches: BTreeMap<i64, CoverMatch> = BTreeMap::new();
-    for (release, is_suggested, ids) in rows(
-        connection,
+    let mut found = connection.prepare_cached(
         "SELECT release_id, outcome = 'suggested' AS is_suggested,
                 edition_scheme, edition_value, album_scheme, album_value
-         FROM release_identification WHERE outcome IN ('attached', 'suggested')",
-        |row| {
-            let id = |scheme, value| -> rusqlite::Result<Option<Identifier>> {
-                let (scheme, value): (Option<_>, Option<_>) = (row.get(scheme)?, row.get(value)?);
-                Ok(scheme
-                    .zip(value)
-                    .map(|(scheme, value)| Identifier { scheme, value }))
-            };
-            let ids = MatchIds {
-                edition: id("edition_scheme", "edition_value")?,
-                album: id("album_scheme", "album_value")?,
-            };
-            Ok((row.get("release_id")?, row.get("is_suggested")?, ids))
-        },
-    )? {
-        if is_suggested && !by_suggestion {
-            continue;
-        }
+         FROM release_identification
+         WHERE outcome = 'attached' OR (?1 AND outcome = 'suggested')",
+    )?;
+    let found = found.query_map([by_suggestion], |row| {
+        let id = |scheme, value| -> rusqlite::Result<Option<Identifier>> {
+            let (scheme, value): (Option<_>, Option<_>) = (row.get(scheme)?, row.get(value)?);
+            Ok(scheme
+                .zip(value)
+                .map(|(scheme, value)| Identifier { scheme, value }))
+        };
+        let ids = MatchIds {
+            edition: id("edition_scheme", "edition_value")?,
+            album: id("album_scheme", "album_value")?,
+        };
+        Ok((row.get("release_id")?, row.get("is_suggested")?, ids))
+    })?;
+    let mut matches: BTreeMap<i64, CoverMatch> = BTreeMap::new();
+    for found in found {
+        let (release, is_suggested, ids) = found?;
         let refused = by_hand.get(&release).map(|on| on.refused());
         let is_refused = |id: &Identifier| refused.as_ref().is_some_and(|of| of.contains(id));
         if !ids.edition.iter().chain(&ids.album).any(is_refused) {

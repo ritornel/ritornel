@@ -268,7 +268,7 @@ impl ArtworkPolicy {
     /// The picture to show, of those that are stored by now: what
     /// [`next_step`](Self::next_step) would come to without the others.
     pub fn automatic(&self, keys: &[Asked]) -> Option<At> {
-        self.search(keys, true, |_, _| false).unwrap_or_default()
+        self.search(keys, true, |_| false).unwrap_or_default()
     }
 
     /// The next step down the list of the keys, in the order of
@@ -292,7 +292,7 @@ impl ArtworkPolicy {
     /// `ArtworkKey::first_answer` says.
     pub fn next_step(&self, keys: &[Asked], now_ms: i64) -> NextStep {
         let is_due = |none_at: Option<i64>| none_at.is_none_or(|at| self.is_outdated(at, now_ms));
-        let found = self.search(keys, false, |_, none_at| is_due(none_at));
+        let found = self.search(keys, false, is_due);
         found.map_or_else(|step| step, NextStep::Done)
     }
 
@@ -301,7 +301,7 @@ impl ArtworkPolicy {
     pub fn asks_again_at(&self, keys: &[Asked]) -> Option<i64> {
         let mut again = Vec::new();
         // What it comes to is not asked here.
-        let _ = self.search(keys, false, |_, none_at| {
+        let _ = self.search(keys, false, |none_at| {
             again.extend(none_at.map(|at| self.outdated_at(at)));
             none_at.is_none()
         });
@@ -309,14 +309,14 @@ impl ArtworkPolicy {
     }
 
     /// Goes down the list to the picture to show, or to the first step that `takes` ends it
-    /// with. It is given each step that would tell more, with when the source said that it
+    /// with. It is asked at each step that would tell more, with when the source said that it
     /// has nothing if it did, and the search goes on without those that it does not take.
     /// `only_stored` says to come to nothing else.
     fn search(
         &self,
         keys: &[Asked],
         only_stored: bool,
-        takes: impl FnMut(NextStep, Option<i64>) -> bool,
+        takes: impl FnMut(Option<i64>) -> bool,
     ) -> Result<Option<At>, NextStep> {
         let mut search = Search::new(self.role(), only_stored, takes);
         let mut last = None;

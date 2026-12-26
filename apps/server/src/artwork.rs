@@ -131,9 +131,9 @@ pub(crate) struct Artwork {
     /// Nobody else is looked for, and nobody is after a restart until their album is read
     /// again.
     people: Mutex<Vec<ArtworkOf>>,
-    /// When a key of a subject last failed, or a picture of it was downloaded. Neither
-    /// is tried again within the hour, so that a picture that cannot be kept is
-    /// not downloaded over and over.
+    /// When a source last failed to answer a key of a subject, or a picture of it was
+    /// downloaded or could not be. Neither is tried again within the hour, so that a
+    /// picture that cannot be kept is not downloaded over and over.
     tried: Mutex<HashMap<Tried, Instant>>,
     /// The same for the picture that a listener picked, by the ID of that
     /// choice.
@@ -342,14 +342,22 @@ impl Wanted {
         self.record.answers.iter().find(|answer| answer.by == *by)
     }
 
+    /// The stored offers of the picture that shows, of those that were found by what its
+    /// subject still is.
+    fn offers_of<'a>(&'a self, shown: &'a ShownPicture) -> impl Iterator<Item = &'a ArtworkOffer> {
+        let input = self.input();
+        let answers = self.record.answers.iter();
+        let own = answers.filter(move |answer| input.still_has(&answer.by));
+        own.flat_map(move |answer| {
+            let offers = answer.offers.iter();
+            let shows = offers.filter(move |of| shown.is_of(&answer.by.source, of));
+            shows.map(|of| &of.offer)
+        })
+    }
+
     /// Whether what shows was found by what its subject still is.
     fn shows_its_own(&self, shown: &ShownPicture) -> bool {
-        let input = self.input();
-        let mut answers = self.record.answers.iter();
-        answers.any(|answer| {
-            let mut offers = answer.offers.iter();
-            offers.any(|of| shown.is_of(&answer.by.source, of)) && input.still_has(&answer.by)
-        })
+        self.offers_of(shown).next().is_some()
     }
 
     /// What is known by a key. `is_tried` says whether that, or its picture of this name,
@@ -388,11 +396,7 @@ impl Wanted {
     /// Whether the picture that shows may, by itself. An album may have one from before
     /// that was asked of covers.
     fn shows_what_may(&self, shown: &ShownPicture, policy: &ArtworkPolicy) -> bool {
-        let mut answers = self.record.answers.iter();
-        answers.any(|answer| {
-            let mut offers = answer.offers.iter();
-            offers.any(|of| shown.is_of(&answer.by.source, of) && policy.may_show(of.offer.size))
-        })
+        self.offers_of(shown).any(|of| policy.may_show(of.size))
     }
 
     /// Whether the source of a key is asked again for what is stored of it, as it would
@@ -553,6 +557,7 @@ impl Wanted {
                     let by = key.asked_by();
                     let offers = self.stored(&by).map(|stored| &stored.offers);
                     let offers = offers.into_iter().flatten();
+                    let offers = offers.filter(|of| of.picture == Picture::Pending);
                     let pictures = offers.map(|of| Some(of.offer.reference.as_str()));
                     let tried = std::iter::once(None).chain(pictures);
                     tried.filter_map(|picture| again(&by, picture)).min()
@@ -1229,10 +1234,11 @@ impl Asking<'_> {
                 match self.request(source.description().key, true, said).await {
                     Some(Ok(offers)) => self.keep(wanted, &key, &offers).await,
                     Some(Err(error)) => {
-                        self.has_failed(of, &key, &error);
-                        // It would have been the same answer.
-                        if let Some(other) = sibling(of) {
-                            self.note_tried((other, key.asked_by(), None));
+                        let service = &key.key.source;
+                        debug!(id = of.key(), service, %error, "a source did not say what it has");
+                        // It would have been the same answer for the other.
+                        for of in [Some(of), sibling(of)].into_iter().flatten() {
+                            self.note_tried((of, key.asked_by(), None));
                         }
                         Ok(())
                     }
@@ -1399,10 +1405,14 @@ impl Asking<'_> {
         let Some(source) = self.services.by_key(of.role(), &key.key.source) else {
             return Ok(());
         };
+        let tried = (of, key.asked_by(), Some(offer.reference.clone()));
         let file = match self.fetch(source, &key.picture(of.role(), &offer)).await {
             None => return Ok(()),
             Some(Err(error)) => {
-                self.has_failed(of, &key, &error);
+                let service = &key.key.source;
+                debug!(id = of.key(), service, %error, "a picture was not fetched");
+                // The others of the same answer may still be had.
+                self.note_tried(tried);
                 return Ok(());
             }
             Some(Ok(file)) => file,
@@ -1412,7 +1422,6 @@ impl Asking<'_> {
             by: key.asked_by(),
             reference: offer.reference,
         };
-        let tried = (id.of, id.by.clone(), Some(id.reference.clone()));
         let is_usable = |cut: &crop::Cut| !cut.lacks_face || !wanted.needs_face(self.services);
         let stored = match self.cut(file, of.role()).await {
             Ok(cut) => {
@@ -1494,13 +1503,6 @@ impl Asking<'_> {
             usable(covers.store_picked_picture(library, server, &pick, picture, is_only_picked))
         });
         Ok(store.await?.unwrap_or(Ok(None)))
-    }
-
-    /// Notes that a source could not say what it has by this key.
-    fn has_failed(&self, of: ArtworkOf, key: &ArtworkKey, error: &SourceError) {
-        let service = &key.key.source;
-        debug!(id = of.key(), service, %error, "a picture was not fetched");
-        self.note_tried((of, key.asked_by(), None));
     }
 
     fn note_tried(&self, tried: Tried) {

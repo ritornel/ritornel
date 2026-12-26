@@ -706,8 +706,8 @@ fn settle_by(
          WHERE o.subject_kind = d.subject_kind AND o.subject_key = d.subject_key
            AND o.key_kind <> '{PICKED}'
            AND (o.image_id, o.source, o.reference) = (d.image_id, d.source, d.reference)
-           AND (l.match_scheme IS NULL OR {by_match}
-             AND (NOT :suggested OR o.key_kind IN ('{by_release}', '{by_group}')))"
+           AND (l.match_scheme IS NULL OR ({by_match}
+             AND (NOT :suggested OR o.key_kind IN ('{by_release}', '{by_group}'))))"
     );
     let said = format!("(SELECT min(o.edition_unsure), o.credit_line, o.credit_url {offers})");
     let shows = "d.subject_kind = :kind AND d.subject_key = :key

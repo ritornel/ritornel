@@ -165,6 +165,47 @@ async fn unfolded_sleeve_that_shows_goes() {
     }
 }
 
+/// Another key tells of the same picture, but nothing is stored by that, so it says nothing
+/// of the one that shows. Its rule is off, so nobody finds out.
+#[tokio::test]
+async fn unfolded_sleeve_goes_whatever_an_offer_without_a_picture_says() {
+    for status in ["pending", "dropped"] {
+        let mut rig = settled_with(&[("1", RED, (500, 500))]).await;
+        rig.stop().await;
+        let library = rig.scratch.path().join("data/library.db");
+        let db = rusqlite::Connection::open(library).unwrap();
+        db.execute("UPDATE image SET width = 1000", []).unwrap();
+        db.execute(
+            "INSERT INTO artwork_lookup
+               (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, outcome,
+                match_scheme, match_value, asked_at_ms, rev)
+             SELECT subject_kind, subject_key, entity_id, source, 'release_group', ?1, outcome,
+                    match_scheme, match_value, asked_at_ms, rev
+             FROM artwork_lookup WHERE key_kind = 'release'",
+            [group_id(1)],
+        )
+        .unwrap();
+        let added = db.execute(
+            "INSERT INTO artwork_offer
+               (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, reference,
+                source_order, address, edition_unsure, cassette_only, status, updated_at_ms, rev)
+             SELECT subject_kind, subject_key, entity_id, source, 'release_group', ?1, reference,
+                    source_order, address, 1, cassette_only, ?2, updated_at_ms, rev
+             FROM artwork_offer WHERE key_kind = 'release'",
+            (group_id(1), status),
+        );
+        assert_eq!(added.unwrap(), 1);
+        drop(db);
+        let is_off = "coverartarchive.release_group.on = false";
+        rig.reopen(ON, is_off).await;
+        assert!(rig.source(1).is_some());
+        rig.start();
+        rig.settled().await;
+        assert_eq!(rig.source(1), None, "{status}");
+        rig.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn square_front_goes_before_one_with_its_spine() {
     let mut rig = settled_with(&[("1", RED, SPINE), ("2", GREEN, (1200, 1180))]).await;
@@ -199,6 +240,65 @@ async fn digipak_shows_while_the_next_front_cannot_be_had() {
     rig.settled().await;
     assert!(is_near(rig.colour(1).await, RED));
     assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    rig.stop().await;
+}
+
+/// Only that one is left for an hour, and not all that the archive has by the key.
+#[tokio::test]
+async fn front_after_one_that_cannot_be_had_is_tried() {
+    let fronts = [
+        ("1", RED, SPINE),
+        ("2", BLUE, (1200, 1200)),
+        ("3", GREEN, (600, 600)),
+    ];
+    let mut rig = with_fronts(&fronts).await;
+    let copy = "2-1200.jpg".to_owned();
+    rig.fakes.archive.reply(copy, 503, &[], "");
+    rig.start();
+    rig.settled().await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    assert_eq!(rig.fakes.asked_archive().last().unwrap(), "/3-1200.jpg");
+    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    rig.stop().await;
+}
+
+/// The hour of the small cover that is stored is not what is waited for.
+#[tokio::test]
+async fn service_that_failed_is_waited_for_and_no_stored_cover() {
+    let mut rig = with_fronts(&[("1", RED, SMALL)]).await;
+    let group = format!("release-group/{}", group_id(1));
+    rig.fakes.archive.reply(group, 500, &JSON, "{}");
+    rig.start();
+    until("covered", || rig.source(1).is_some()).await;
+    rig.settled().await;
+    let failed_at = Instant::now() + HOUR / 2;
+    for ((_, _, picture), at) in lock(&rig.core.artwork().tried).iter_mut() {
+        if picture.is_none() {
+            *at = failed_at;
+        }
+    }
+    let services = rig.core.services.artwork.clone().unwrap();
+    let plan = plan(&rig.core, &services).unwrap();
+    assert_eq!(plan.asks_at, Some(failed_at + RETRY_AFTER));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn broken_front_counts_among_the_four() {
+    let fronts = ["1", "2", "3", "4"].map(|name| (name, RED, SPINE));
+    let fronts = [&fronts[..], &[("5", GREEN, (1200, 1200))]].concat();
+    let mut rig = with_fronts(&fronts).await;
+    for broken in 2..=4 {
+        let copy = format!("{broken}-1200.jpg");
+        rig.fakes.archive.reply(copy, 200, &[], "no picture");
+    }
+    rig.start();
+    rig.settled().await;
+    assert!(is_near(rig.colour(1).await, RED));
+    assert_eq!(rig.asked_pictures(), 4);
+    let offers = "SELECT status FROM artwork_offer ORDER BY source_order";
+    let statuses = ["stored", "dropped", "dropped", "dropped", "pending"];
+    assert_eq!(rig.rows(offers), statuses);
     rig.stop().await;
 }
 
