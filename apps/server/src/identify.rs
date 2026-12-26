@@ -26,12 +26,13 @@
 //!
 //! `outcome` is `attached`, `suggested` (a match that is left to the
 //! listener), `tie`, `nothing`, or `failed` when MusicBrainz gave no answer,
-//! and `reason` is why for the last two. A match is `suggested` for the reason
-//! `incomplete_answer` when another that may be as good was not looked at, and
-//! without a reason when the policy says to. Of `nothing`, `no_candidate` means
-//! that MusicBrainz was asked and named no release, and `no_evidence` that
-//! there was nothing to ask by. `step` is the step of the policy that decided
-//! or failed, or null without evidence. See docs/internals/identification.md.
+//! and `reason` is why for the last two. A release is `suggested` for the reason
+//! `incomplete_answer` when another that may be as good was not looked at,
+//! for that of not fitting, such as `lengths`, or without one when the policy
+//! says to. Of `nothing`, `no_candidate` means that MusicBrainz was asked and
+//! named no release, and `no_evidence` that there was nothing to ask by.
+//! `step` is the step of the policy that decided or failed, or null without
+//! evidence. See docs/internals/identification.md.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -220,8 +221,8 @@ mod tests {
         said.sort_by(|a, b| a.0.cmp(&b.0));
         let album = json!("album");
         let attached = ("\"attached\"".to_owned(), &Value::Null);
-        let nothing = ("\"nothing\"".to_owned(), &album);
-        assert_eq!(said, [attached, nothing.clone(), nothing]);
+        let misfit = ("\"suggested\"".to_owned(), &album);
+        assert_eq!(said, [attached, misfit.clone(), misfit]);
         let releases: std::collections::HashSet<_> = lines
             .iter()
             .map(|line| line["release"].to_string())

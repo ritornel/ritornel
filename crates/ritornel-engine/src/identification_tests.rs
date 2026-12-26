@@ -17,8 +17,8 @@ use ritornel_source::{
 
 use crate::Id;
 use crate::identification::{
-    Checked, Decision, DecisionOutcome, Failed, Identified, Identifier, Mark, Policy, Releases,
-    Services, StoredDecision, Versions, check, identify,
+    Checked, Decision, DecisionOutcome, Failed, Identified, Identifier, Mark, NEAREST_KEPT, Policy,
+    Releases, Services, StoredDecision, Versions, check, identify,
 };
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
@@ -27,6 +27,7 @@ mod by_hand;
 mod copies;
 mod credits;
 mod list_size;
+mod misfits;
 
 const FOLDER: &str = "Moss Arcade/Tin Weather";
 
@@ -496,6 +497,14 @@ fn nothing(step: Option<&'static str>, misfit: Misfit) -> Identified {
     }
 }
 
+/// The step that found a release that does not fit, and why it does not.
+fn near(found: Identified) -> (&'static str, Misfit) {
+    let Decision::Near(_, misfit) = found.decision else {
+        panic!("{found:?}");
+    };
+    (found.step.unwrap(), misfit)
+}
+
 #[tokio::test]
 async fn pressings_on_a_disc_attach_their_album() {
     let evidence = only(&ripped());
@@ -518,7 +527,7 @@ async fn artist_credited_by_another_name_fits() {
     }
     let evidence = only(&ripped());
     let stranger = found(&evidence, &known(std::slice::from_ref(&release))).await;
-    assert_eq!(stranger, nothing(Some("disc_id"), Misfit::Artist));
+    assert_eq!(near(stranger), ("disc_id", Misfit::Artist));
     release.artists[0].own_name = Some("Moss Arcade".to_owned());
     let found = found(&evidence, &known(&[release])).await;
     assert_eq!(attached(found).0, "disc_id");
@@ -539,7 +548,7 @@ async fn own_name_of_nobody_fits_no_artist() {
         file.artist = "The Unknowns".to_owned();
     }
     let missed = found(&evidence, &known(std::slice::from_ref(&release))).await;
-    assert_eq!(missed, nothing(Some("disc_id"), Misfit::Artist));
+    assert_eq!(near(missed), ("disc_id", Misfit::Artist));
     // Files with the credited name still fit.
     for file in &mut evidence.album.files {
         file.artist = "Guest Ensemble".to_owned();
@@ -582,13 +591,13 @@ async fn set_is_a_release_that_has_every_disc() {
     assert_eq!(attached(found(&evidence, &fake).await).2, "1");
     // The second disc is the first medium too.
     fake.discs.insert(disc_id(&SECOND), vec![both.clone()]);
-    let same = nothing(Some("disc_id"), Misfit::Discs);
-    assert_eq!(found(&evidence, &fake).await, same);
+    let same = near(found(&evidence, &fake).await);
+    assert_eq!(same, ("disc_id", Misfit::Discs));
     // The first disc alone rules every release out, so the second is not
     // asked about.
     let short = known(&[pressing("1", "g", 1987, &[&FIRST])]);
-    let other = nothing(Some("disc_id"), Misfit::TrackCount);
-    assert_eq!(found(&evidence, &short).await, other);
+    let other = near(found(&evidence, &short).await);
+    assert_eq!(other, ("disc_id", Misfit::TrackCount));
     assert_eq!(*short.asked.lock().unwrap(), [disc_id(&FIRST)]);
     // Two albums may still be told apart by it.
     let more = pressing("2", "h", 1987, &[&FIRST, &SECOND]);
@@ -635,7 +644,7 @@ async fn release_told_of_in_two_ways_is_a_failure() {
 async fn medium_that_is_the_disc_has_its_tracks() {
     let mut empty = pressing("1", "g", 1987, &[&[], &FIRST]);
     let found_on = found(&only(&ripped()), &known(&[empty.clone()])).await;
-    assert_eq!(found_on, nothing(Some("disc_id"), Misfit::Discs));
+    assert_eq!(near(found_on), ("disc_id", Misfit::Discs));
     empty
         .media
         .iter_mut()
@@ -659,7 +668,7 @@ async fn version_notes_keep_a_live_release_out() {
     let mut live = pressing("1", "g", 1987, &[&FIRST]);
     live.version_notes.push("Live".to_owned());
     let found = found(&only(&ripped()), &known(&[live])).await;
-    assert_eq!(found, nothing(Some("disc_id"), Misfit::Version));
+    assert_eq!(near(found), ("disc_id", Misfit::Version));
 }
 
 #[tokio::test]
@@ -781,11 +790,8 @@ async fn single_is_looked_up_by_its_identifier_alone() {
         assert_eq!(fake.asked.lock().unwrap().len(), 1);
         // The fit test still decides.
         let (_, other) = tagged(&SECOND[..songs.len()]);
-        let refused = found(&single, &other).await;
-        assert_eq!(refused.step, Some("file_identifier"));
-        let Decision::Nothing(misfit) = refused.decision else {
-            panic!("{refused:?}");
-        };
+        let (step, misfit) = near(found(&single, &other).await);
+        assert_eq!(step, "file_identifier");
         assert!(misfit > Misfit::TooFewFiles, "{misfit:?}");
     }
 }
@@ -1144,7 +1150,7 @@ async fn discs_without_numbers_in_one_folder_fit_nothing() {
     assert_eq!(places, [[0, 3, 5], [1, 2, 4]]);
     let fake = known(&[pressing("1", "g", 1987, &[&FIRST, &SECOND])]);
     let found = found(&evidence, &fake).await;
-    assert!(matches!(found.decision, Decision::Nothing(_)), "{found:?}");
+    assert_eq!(near(found), ("disc_id", Misfit::Titles));
 }
 
 fn asked(fake: &Fake) -> Vec<String> {
@@ -1200,7 +1206,7 @@ async fn toc_is_tried_only_when_nothing_was_found_before() {
     fake.discs.clear();
     fake.close = close(&[good]).close;
     let first = found(&evidence, &fake).await;
-    assert_eq!(first, nothing(Some("file_identifier"), Misfit::Titles));
+    assert_eq!(near(first), ("file_identifier", Misfit::Titles));
     let after_all = "toc.only_without_candidate = false";
     let found = found_by(after_all, &evidence, &fake).await.unwrap();
     assert_eq!(attached(found).0, "toc");
@@ -1219,7 +1225,7 @@ async fn known_disc_of_a_set_keeps_the_toc_out_in_any_order() {
         let mut fake = close(std::slice::from_ref(&both));
         fake.discs.insert(disc_id(songs), vec![release]);
         let found = found(&evidence, &fake).await;
-        assert_eq!(found, nothing(Some("disc_id"), Misfit::Discs));
+        assert_eq!(near(found), ("disc_id", Misfit::Discs));
     }
 }
 
@@ -1417,10 +1423,11 @@ async fn cue_sheets_title_is_no_name_of_the_album() {
         let mut release = pressing("1", "g", 1987, &[&FIRST]);
         release.title = title.to_owned();
         let releases = [release];
-        for (fake, step) in [(known(&releases), "disc_id"), (close(&releases), "toc")] {
-            let found = found(&evidence, &fake).await;
-            assert_eq!(found, nothing(Some(step), Misfit::Album), "{sheets:?}");
-        }
+        let by_id = near(found(&evidence, &known(&releases)).await);
+        assert_eq!(by_id, ("disc_id", Misfit::Album), "{sheets:?}");
+        let by_contents = found(&evidence, &close(&releases)).await;
+        let none = nothing(Some("toc"), Misfit::Album);
+        assert_eq!(by_contents, none, "{sheets:?}");
     }
 }
 
@@ -1623,7 +1630,8 @@ fn decision_is_made_under_the_version_of_every_reader() {
     let made = Versions {
         policy: policy.recorded_version(),
         reader: format!(
-            "{key} releases {releases}, {key} releases {releases}, {key} discs {discs}"
+            "{key} releases {releases}, {key} releases {releases}, {key} discs {discs}\
+             {NEAREST_KEPT}"
         ),
     };
     assert_eq!(services.versions(&policy), made);

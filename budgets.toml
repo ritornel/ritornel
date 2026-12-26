@@ -132,7 +132,10 @@
 # 107: taking the copies of a track as one in the catalogue (42), telling copies
 # and the numbers of each file, names of symbols alone and a renamed sheet of an
 # enhanced CD in the domain (47), and the own names of artists in the engine (18).
-max_shipped_loc = 241384
+# Suggesting the nearest release that an ID names, though it does not fit, adds
+# 39: which one that is in the domain (20), and when it gives way, is withdrawn
+# or is looked up again in the engine (19).
+max_shipped_loc = 241423
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -323,7 +326,8 @@ shipped = true
 # Telling copies of a track, the disc and track number that each file has, names
 # of symbols alone, and the sheet of an enhanced CD whose files were renamed add
 # 47.
-max_loc = 13608
+# Keeping the nearest release that does not fit adds 20.
+max_loc = 13628
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -338,7 +342,8 @@ max_loc = 16433
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
-max_loc = 12300
+# Suggesting the nearest release that does not fit adds 19, 9 over the cap.
+max_loc = 12309
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

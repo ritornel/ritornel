@@ -258,8 +258,9 @@ pub enum Unmatched {
     /// those of several albums that have the discs, one for each album. They
     /// are [`MOST_TIED`] at most.
     Tie(Vec<Summary>),
-    /// None fits, and why the nearest did not.
-    Misfit(Misfit),
+    /// None fits, and why the nearest did not. It comes with that release, if
+    /// all that came as near are of one album.
+    Misfit(Misfit, Option<Box<Candidate>>),
 }
 
 /// How many releases of a tie are told.
@@ -267,7 +268,7 @@ pub const MOST_TIED: usize = 10;
 
 impl From<Misfit> for Unmatched {
     fn from(misfit: Misfit) -> Self {
-        Self::Misfit(misfit)
+        Self::Misfit(misfit, None)
     }
 }
 
@@ -275,6 +276,25 @@ impl Unmatched {
     fn tie<'a>(all: impl IntoIterator<Item = &'a Candidate>) -> Self {
         let tied = all.into_iter().take(MOST_TIED);
         Self::Tie(tied.map(Candidate::summary).collect())
+    }
+
+    /// None of these fits, each with why. `stands` picks one of the nearest,
+    /// unless those are of several albums, which nothing here tells apart.
+    fn misfit<'a>(
+        missed: &[(Misfit, &'a Candidate)],
+        stands: impl Fn(&[&'a Candidate]) -> Option<&'a Candidate>,
+    ) -> Self {
+        let Some(misfit) = missed.iter().map(|(misfit, _)| *misfit).max() else {
+            return Misfit::NoCandidate.into();
+        };
+        let nearest = missed.iter().filter(|(of, _)| *of == misfit);
+        let nearest: Vec<&Candidate> = nearest.map(|(_, release)| *release).collect();
+        let albums: BTreeSet<_> = nearest
+            .iter()
+            .map(|of| of.album.as_ref().or(of.id()))
+            .collect();
+        let stands = (albums.len() == 1).then(|| stands(&nearest)).flatten();
+        Self::Misfit(misfit, stands.cloned().map(Box::new))
     }
 }
 
@@ -337,13 +357,14 @@ pub fn identifiers_to_try(
 /// as the step orders them, in which exactly one fits. A scheme in which none
 /// does passes to the next. One in which several do ends the search, as a
 /// later scheme cannot say which of them it is. Two identifiers of one
-/// release count once.
+/// release count once. When none fits, the first of the nearest stands for
+/// their album.
 pub fn identify<'a>(
     album: &Album,
     candidates: &'a [Candidate],
     step: FileIdentifier<'_>,
 ) -> Result<&'a Candidate, Unmatched> {
-    let mut nearest = Misfit::NoCandidate;
+    let mut missed = Vec::new();
     for scheme in &step.settings().schemes {
         let mut fitting: BTreeMap<&Identifier, &Candidate> = BTreeMap::new();
         for candidate in candidates {
@@ -354,7 +375,7 @@ pub fn identify<'a>(
                 Ok(()) => {
                     fitting.insert(id, candidate);
                 }
-                Err(misfit) => nearest = nearest.max(misfit),
+                Err(misfit) => missed.push((misfit, candidate)),
             }
         }
         let mut found = fitting.into_values();
@@ -366,7 +387,9 @@ pub fn identify<'a>(
             }
         }
     }
-    Err(nearest.into())
+    Err(Unmatched::misfit(&missed, |nearest| {
+        nearest.first().copied()
+    }))
 }
 
 /// The search for the album that a set of discs is, one disc at a time.
@@ -444,18 +467,21 @@ impl<'a> DiscSearch<'a> {
 
     /// The release that stands for the album, by the discs so far. An edition
     /// must fit and have them all. Editions of one album that do are its
-    /// pressings, and those of more are a tie. More discs only leave fewer
+    /// pressings, and those of more are a tie. When there is none, the nearest
+    /// are grouped alike. More discs only leave fewer
     /// editions, so without one now there is none in the end, and only a tie
     /// may yet be settled.
     pub fn found(&self) -> Result<Candidate, Unmatched> {
-        let mut nearest = Misfit::NoCandidate;
+        let mut missed = Vec::new();
         let mut fitting: BTreeMap<Option<&Identifier>, Vec<&Candidate>> = BTreeMap::new();
         for edition in self.editions.values() {
+            let release = &edition.told.release;
             match edition.fit {
-                Err(misfit) => nearest = nearest.max(misfit),
-                Ok(()) if edition.discs.len() < self.discs => nearest = Misfit::Discs,
+                Err(misfit) => missed.push((misfit, release)),
+                Ok(()) if edition.discs.len() < self.discs => {
+                    missed.push((Misfit::Discs, release));
+                }
                 Ok(()) => {
-                    let release = &edition.told.release;
                     let pressings = fitting.entry(release.album.as_ref()).or_default();
                     pressings.push(release);
                 }
@@ -464,9 +490,9 @@ impl<'a> DiscSearch<'a> {
         let stands = self.step.representative;
         let mut albums = fitting.values();
         match (albums.next(), albums.next()) {
-            (None, _) => Err(nearest.into()),
+            (None, _) => Err(Unmatched::misfit(&missed, |nearest| stands.of(nearest))),
             (Some(pressings), None) => {
-                let stands = stands.of(pressings).ok_or(nearest)?;
+                let stands = stands.of(pressings).ok_or(Misfit::NoCandidate)?;
                 Ok(stands.clone())
             }
             (Some(_), Some(_)) => Err(Unmatched::tie(

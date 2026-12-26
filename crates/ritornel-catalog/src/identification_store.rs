@@ -42,8 +42,8 @@ pub struct StoredDecision {
     pub step: Option<String>,
     /// Why it is not attached, where there is more to say than the outcome.
     pub reason: Option<String>,
-    /// The album that fits, by a release of it or by itself. An attached or
-    /// suggested release has one, and no other does.
+    /// The album that was found, by a release of it or by itself. An attached
+    /// or suggested release has one, and no other does.
     pub matched: Option<Candidate>,
     /// For a tie, what fits.
     pub tied: Vec<Summary>,
@@ -66,7 +66,7 @@ impl StoredDecision {
 pub enum DecisionOutcome {
     /// It is this album.
     Attached,
-    /// It seems to be this album, which is left to the listener.
+    /// It may be this album, which is left to the listener.
     Suggested,
     /// Albums that cannot be told apart fit it.
     Tie,

@@ -261,21 +261,7 @@ impl Rig {
 
     /// Has the running worker scan the folder again, to its end.
     async fn rescan(&self) {
-        let sources = self.call("sources.list", json!({}));
-        let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
-        let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
-        let started = self.call("library.scan", params);
-        let job = started["job"]["jobId"].as_str().unwrap();
-        let id: ritornel_contract::JobId = job.parse().unwrap();
-        until("scanned", || {
-            let job = self
-                .core
-                .with_stores(|stores| stores.server().job(id.into()).unwrap());
-            let job = job.flatten().unwrap();
-            assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
-            job.state == JobState::Succeeded
-        })
-        .await;
+        rescan(&self.core, |method, params| self.call(method, params)).await;
     }
 
     fn folder(&self) -> std::path::PathBuf {
@@ -332,6 +318,23 @@ pub(crate) fn reopened(
 }
 
 /// Looks until `done`, and says what never happened.
+/// Has the running worker scan the only folder again, to its end.
+pub(crate) async fn rescan(core: &Core, call: impl Fn(&str, Value) -> Value) {
+    let sources = call("sources.list", json!({}));
+    let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
+    let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
+    let started = call("library.scan", params);
+    let job = started["job"]["jobId"].as_str().unwrap();
+    let id: ritornel_contract::JobId = job.parse().unwrap();
+    until("scanned", || {
+        let job = core.with_stores(|stores| stores.server().job(id.into()).unwrap());
+        let job = job.flatten().unwrap();
+        assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
+        job.state == JobState::Succeeded
+    })
+    .await;
+}
+
 pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + WAIT;
     while !done() {
@@ -751,7 +754,9 @@ async fn retag_that_does_not_fit_withdraws_the_match() {
     // It is pending again.
     rig.restart(true).await;
     rig.ended(2).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Nothing);
+    let now = rig.only();
+    assert_eq!(now.outcome, DecisionOutcome::Suggested);
+    assert_eq!(now.reason.as_deref(), Some("album"));
     assert_eq!(rig.asked().len(), 2);
     rig.stop().await;
 }
@@ -1422,6 +1427,62 @@ async fn start_with_nothing_to_do_writes_no_job() {
         rig.look_again().await;
         assert_eq!(rig.jobs().len(), 1, "lookups on: {on}");
     }
+    rig.stop().await;
+}
+
+/// The library of a hub from before a release that does not fit was suggested.
+/// Only the album of which nothing was found is looked up again, and with
+/// lookups off everything stays as it is.
+#[tokio::test]
+async fn upgrade_looks_up_only_what_was_not_found() {
+    let mut rig = Rig::with("", |music| {
+        write_disc_as(&music.join(ALBUM), ALBUM);
+        write_all_tagged(music, 2);
+    });
+    let [first, second] = [1, 2].map(release_id);
+    rig.fake.release(&first, &fitting_release(&first));
+    let mut other = fitting_release(&second);
+    other["title"] = json!("Copper Hours");
+    other["release-group"]["title"] = json!("Copper Hours");
+    rig.fake.release(&second, &other);
+    rig.start();
+    rig.ended(1).await;
+    let suggested = rig.stored().remove("Album 2").unwrap();
+    assert_eq!(suggested.outcome, DecisionOutcome::Suggested);
+    rig.crash().await;
+    rig.tamper(
+        "UPDATE release_identification
+         SET reader_version = replace(reader_version, ', nearest kept', '');
+         UPDATE release_identification
+         SET outcome = 'nothing', basis_json = NULL, album_scheme = NULL, album_value = NULL,
+             edition_scheme = NULL, edition_value = NULL
+         WHERE outcome = 'suggested'",
+    );
+    let before = rig.stored();
+    let steps = before.values().map(|of| (of.outcome, of.step.as_deref()));
+    let expected = [
+        (DecisionOutcome::Attached, Some("file_identifier")),
+        (DecisionOutcome::Nothing, Some("file_identifier")),
+        (DecisionOutcome::Attached, Some("disc_id")),
+    ];
+    assert_eq!(steps.collect::<Vec<_>>(), expected);
+
+    rig.restart(false).await;
+    rig.look_again().await;
+    assert_eq!((rig.stored(), rig.asked().len()), (before.clone(), 3));
+
+    rig.restart(true).await;
+    rig.ended(2).await;
+    let asked = rig.asked().split_off(3);
+    assert_eq!(asked, [format!("release/{second}")]);
+    let mut after = rig.stored();
+    assert_eq!(
+        after.insert("Album 2".to_owned(), before["Album 2"].clone()),
+        Some(suggested)
+    );
+    assert_eq!(after, before);
+    rig.look_again().await;
+    assert_eq!(rig.jobs().len(), 2);
     rig.stop().await;
 }
 
