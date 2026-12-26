@@ -41,7 +41,7 @@ The first line of `ritornel-data-dir.txt` records the canonical path of the data
 
 ### Hub binary
 
-The hub is built with the `lastfm` feature for the Last.fm import and scrobbling, and with `mtp` where it syncs USB MTP players such as the Zune. Both are in `ritornel-server`'s default features. A headless hub built with `--no-default-features` and only `musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, as CI's minimal hub is, has neither: `lastfm.status` returns `available: false`, and every other Last.fm call answers `unsupported` with the reason `not_built`. A hub that satellites join listens with `--listen private:<port>`.
+The hub is built with the `lastfm` feature for the Last.fm import and scrobbling, and with `mtp` where it syncs USB MTP players such as the Zune. Both are in `ritornel-server`'s default features. A headless hub built with `--no-default-features` and only `artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, as CI's minimal hub is, has neither: `lastfm.status` returns `available: false`, and every other Last.fm call answers `unsupported` with the reason `not_built`. A hub that satellites join listens with `--listen private:<port>`.
 
 ### Rebuilding the hub
 

@@ -1608,8 +1608,8 @@ impl Core {
         if let Some(credits) = &self.services.credits {
             credits.stop();
         }
-        if let Some(covers) = &self.services.artwork {
-            covers.stop();
+        if let Some(artwork) = &self.services.artwork {
+            artwork.stop();
         }
         for session in sessions.open.values() {
             session.close();
@@ -6773,6 +6773,7 @@ mod tests {
         // next hello advances revision and reflects both fields consistently.
         uplink.answered_for_test(crate::uplink::HubInfo {
             permissions: vec![Permission::LibraryRead],
+            image_sizes: IMAGE_SIZES.to_vec(),
             contract_version: CONTRACT_VERSION,
             min_contract_version: MIN_CONTRACT_VERSION,
             capabilities: vec![capability::LINK.to_owned()],

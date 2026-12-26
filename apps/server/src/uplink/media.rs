@@ -202,6 +202,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn picture_is_asked_for_at_a_size_that_the_hub_serves() {
+        let uplink = uplink();
+        let says = |image_sizes: &[u32]| {
+            uplink.answered_for_test(crate::uplink::HubInfo {
+                contract_version: ritornel_contract::CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+                capabilities: Vec::new(),
+                permissions: Vec::new(),
+                image_sizes: image_sizes.to_vec(),
+            });
+        };
+        // It has said nothing yet, and then says that it serves none.
+        assert_eq!(uplink.served_size(2048), 2048);
+        says(&[]);
+        assert_eq!(uplink.served_size(2048), 2048);
+        // In no order, one is larger than any that this version knows, and none is as
+        // small as is wanted.
+        says(&[1536, 128, 4096, 1024]);
+        let sizes = [(2048, 1536), (1024, 1024), (512, 128), (64, 64)];
+        for (wanted, served) in sizes {
+            assert_eq!(uplink.served_size(wanted), served);
+        }
+        uplink.lost_for_test("away");
+        assert_eq!(uplink.served_size(2048), 1536);
+    }
+
+    #[tokio::test]
     async fn a_connection_made_on_a_route_since_changed_is_not_kept_and_evicts_none() {
         let uplink = uplink();
         let at = |uplink: &Uplink, port: u16| {
@@ -213,6 +240,7 @@ mod tests {
                     min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
                     capabilities: Vec::new(),
                     permissions: Vec::new(),
+                    image_sizes: Vec::new(),
                 }),
             );
             uplink.media_place().unwrap()

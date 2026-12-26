@@ -140,6 +140,16 @@ fn artwork(stage: &ArtworkStage, now_ms: u64) -> String {
                 "album without art of its own",
                 "albums without art of their own",
             ),
+            ArtworkKind::Portrait => plural(
+                of.subjects,
+                "artist without a portrait in a picture folder",
+                "artists without a portrait in a picture folder",
+            ),
+            ArtworkKind::Header => plural(
+                of.subjects,
+                "artist to find a header for",
+                "artists to find a header for",
+            ),
             kind => format!("{} {}", of.subjects, said(kind)),
         };
         let _ = writeln!(text, "  {subjects}, {} to look for", of.outstanding);

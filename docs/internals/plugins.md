@@ -14,6 +14,7 @@ ritornel-source ◄── ritornel-lastfm ◄── ritornel-server (feature = "
 ritornel-source ◄── ritornel-musicbrainz ◄── ritornel-server (feature = "musicbrainz")
 ritornel-source ◄── ritornel-discogs ◄── ritornel-server (feature = "discogs")
 ritornel-source ◄── ritornel-itunes ◄── ritornel-server (feature = "itunes")
+ritornel-source ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wikimedia ◄── ritornel-server (feature = "artist-pictures")
 ritornel-source ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wikimedia   (not linked by the server yet)
 ```
 
@@ -26,17 +27,18 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-engine` never depends on `ritornel-lastfm` or `scrobl`.
 - `ritornel-musicbrainz` depends only on `ritornel-source` among workspace crates and never links `rusqlite`, and `ritornel-engine` never depends on it or on `reqwest`.
 - `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb` and `ritornel-wikimedia` each depend only on `ritornel-source` among workspace crates and never link `rusqlite`, and `ritornel-engine` never depends on any of them. `ritornelctl`, `ritornel-client` and the desktop app link none of the last four, and neither does the server built for iOS.
-- `ritornel-server --no-default-features --features musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
+- `ritornel-server --no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
 ## Traits and storage boundary
 
-`crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins. Five plugin traits exist today:
+`crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins. Six plugin traits exist today:
 
 - **`HistorySource`** (`sync<'a>(&'a self, sink: &'a mut dyn Sink, full: bool) -> BoxFuture<'a, Result<Synced, Error>>`) — Reads plays and loved tracks from an external source and delivers them in batches to the core.
 - **`Catalogue`** (`description() -> &Description`, `disc(disc_id) -> Question`, `ask<'a>(&'a self, question: &'a Question, priority: Priority) -> BoxFuture<'a, Result<Reply, Error>>`) — Its `Description` gives the stable key its replies are stored under, its display name, and the pace and concurrency in force. `ask` asks a catalogue one question and returns its `Reply`: the HTTP status (200, or 404 for a thing it does not know) and the JSON body (verbatim for a single-page reply, or with paged `releases` merged). `Priority` says whether a listener waits for the answer (`Interactive`) or nobody does (`Background`), and the catalogue sends the first kind first. It only fetches: the core keeps the reply and reads it itself (see [`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
 - **`CreditSource`** (`description() -> &Description`, `credit_description() -> &'static CreditDescription`, `takes(&self, release: &ExternalId) -> bool`, `page(&self, release: &ExternalId) -> Option<String>`, `release_credits<'a>(&'a self, release: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>>`) — Says who made one release. It stands apart from `Catalogue`, and a plugin implements either or both. See "Credits" below.
 - **`DiscSource`** (`description() -> &Description`, `reader_version() -> u32`, `page(&self, release: &ExternalId) -> Option<String>`, `disc_releases<'a>(&'a self, disc_id: &'a str, priority: Priority) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>>`, `close_releases<'a>(&'a self, toc: &'a Toc, priority: Priority) -> BoxFuture<'a, Result<CloseReleases, Error>>`) — Says which releases have a CD, to identify an album by. See "Discs" below.
 - **`PictureSource`** (`description() -> &Description`, `takes(&self, key: &PictureKey) -> bool`, `offers<'a>(&'a self, key: &'a PictureKey, priority: Priority) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>>`, `offers_in(&self, release: &ReleaseCredits) -> Vec<PictureOffer>`, `download<'a>(&'a self, offer: &'a PictureOffer, priority: Priority) -> BoxFuture<'a, Result<Option<Download>, Error>>`) — Says which pictures there are of an album or an artist, and downloads one. See "Pictures" below.
+- **`SubjectSource`** (`description() -> &Description`, `links<'a>(&'a self, artist: &'a ExternalId, priority: Priority) -> BoxFuture<'a, Result<Option<SubjectLinks>, Error>>`) — Says what an artist is (`SubjectKind`) and their IDs at Wikidata and Discogs, so that others can be asked for pictures of them. MusicBrainz implements it, through the client that all its other lookups use.
 - **`Sink`** — The handle the core passes into `HistorySource::sync`. It reads the source's last stored cursor (`cursor`), commits a `Batch` of `ImportRecord` values together with a `Span` and new opaque `cursor` in a single transaction (`commit`), reconciles the current `Love` list (`loves`), reports `Progress`, and exposes cancellation (`stopping`).
 
 Plugins do no database storage of their own. A history source parses its external format and passes both the verbatim raw payload (`ImportRecord::payload_json`) and the parsed facts (`external_key`, `played_at_ms`, `TrackText`, `Identifiers`) into `Sink`. The core stores the facts as the observation's record and the raw payload beside it, compressed, in `library.db` under the plugin's `history_endpoint` and `source`. Because both live in `library.db`, history derivation and identity rebuilds never require the plugin to be present or reachable. A catalogue hands each complete JSON reply over without interpreting its fields, and the core keeps and reads it. A credit source, a disc source and a picture source read their service's replies themselves, because the format is the service's own.
@@ -127,7 +129,7 @@ Every request goes through one limiter, 1.1 seconds apart, which stays within th
 
 ### Pictures
 
-A `PictureSource` tells which pictures of an album or an artist its service has. `cover_sources` (`apps/server/src/covers.rs`) says which sources of covers the settings allow, and a background task asks them (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)). The server asks nobody for pictures of artists yet.
+A `PictureSource` tells which pictures of an album or an artist its service has. `picture_sources` (`apps/server/src/covers.rs`) says which of them the settings allow, and a background task asks them (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)).
 
 A source is asked by a `PictureKey`: an ID, a barcode with the artist and title of its release, or an artist and title alone. `takes` says whether it can be asked by one, and a key that it does not take is refused before anything is sent. What it finds are offers, in the service's own order. None is an answer, and a failure is an `Error`. A source chooses nothing and writes nothing. Each `PictureOffer` has:
 
@@ -185,7 +187,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Which cover comes first
 
-`ArtworkPolicy` (`ritornel-domain`, `artwork/policy.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
+`ArtworkPolicy` (`ritornel-domain`, `artwork/covers.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
 
 | Rule | Asked by | Needs a match | May be another edition's |
 |---|---|---|---|
@@ -207,6 +209,20 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 What is stored of the answers, and where the pictures are kept, is in [`docs/internals/artwork.md`](artwork.md).
 
+#### Which picture of an artist comes first
+
+Portraits and headers have a policy each, of the same form (`artwork/portraits.toml` and `artwork/headers.toml`), which `[artwork.portrait_policy]` and `[artwork.header_policy]` change. Every rule asks by an ID.
+
+| Rule | Asked by | Portrait | Header |
+|---|---|---|---|
+| `fanarttv.artist` | The artist's MusicBrainz ID | First, with the next | First |
+| `theaudiodb.artist` | The same | First, with the one before | Second |
+| `wikimedia.wikidata` | The Wikidata item that MusicBrainz links to | Second | Third |
+| `discogs.linked_artist` | The Discogs artist that MusicBrainz links to | Last | Never, as it has none |
+
+- **Rules in `larger_first` that stand next to each other are tried together.** The first picture of each is downloaded, and the one with more pixels goes first. Where neither has more, the order of the rules decides.
+- **The rest is as for covers:** a failure is waited for, a picture that cannot be used gives way to the next, and a source that had nothing is asked again after `not_there_days`.
+
 #### Downloading a picture
 
 `Lookup::picture` in the shared client is the one way that a picture is downloaded.
@@ -219,7 +235,7 @@ What is stored of the answers, and where the pictures are kept, is in [`docs/int
 
 #### Switches
 
-`coverartarchive`, `itunes` and `itunes_names` stand in `[lookups]` beside `musicbrainz` and `discogs` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)). Each is on when it is absent. A source whose switch is off is not in what `cover_sources` gives. `itunes_names = false` leaves iTunes there, and it does not take names.
+`coverartarchive`, `itunes`, `itunes_names`, `fanarttv`, `theaudiodb` and `wikimedia` stand in `[lookups]` beside `musicbrainz` and `discogs` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)). Each is on when it is absent. A source whose switch is off is not in what `picture_sources` gives. `itunes_names = false` leaves iTunes there, and it does not take names.
 
 ## Devices
 
@@ -297,11 +313,12 @@ Each `DiscRelease` has the release's ID and its album's, by which its other pres
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `curation.lookup`. The hub is built with it. Without it, `curation.lookup` answers `unsupported` with the reason `not_built`. |
 | `ritornel-server` feature `lastfm` | Default-on feature (`dep:ritornel-lastfm`) that wires Last.fm sign-in, sync jobs, Now Playing, and scrobbling into `apps/server`. Disabling it removes all Last.fm and `scrobl` code from the binary. |
 | `ritornel-server` feature `itunes` | Default-on feature (`dep:ritornel-itunes`) that adds iTunes to the sources of covers. The hub is built with it. |
+| `ritornel-server` feature `artist-pictures` | Default-on feature that adds portraits and headers of artists: `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia` and the face detector, `ritornel-crop`. It turns on `musicbrainz`, which has the links. The hub is built with it. Without it nobody is asked for a picture of an artist, Discogs included. |
 | `ritornel-server` feature `mtp` | Default-on feature (`portable-sync`, `ritornel-sync/mtp`) that wires USB MTP discovery (`SystemMtp`), hotplug watching, and `ZuneDriver` into `apps/server`. Disabling it removes all `ritornel-device-zune` and `mtp-rs` code from the binary. |
 
 `Lastfm` inside `ritornel-lastfm`, `MusicBrainz` and `CoverArtArchive` inside `ritornel-musicbrainz`, `Discogs` inside `ritornel-discogs`, `ITunes` inside `ritornel-itunes`, `FanartTv` inside `ritornel-fanarttv`, `TheAudioDb` inside `ritornel-theaudiodb` and `Wikimedia` inside `ritornel-wikimedia` drive their async HTTP clients directly on the caller's Tokio runtime, with no nested runtimes or plugin-owned threads. `Lastfm` syncs only when invoked; scheduling and job lifecycle live in `apps/server`.
 
-Alongside `lastfm`, `mtp`, `musicbrainz`, `discogs`, and `itunes`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, `extra-image-formats`, and `upnp` as default features so a headless hub (`--no-default-features --features musicbrainz,discogs,itunes,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, UPnP/mDNS, or Last.fm dependencies (adding `upnp` restores external network renderers without any system library). `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
+Alongside `lastfm`, `mtp`, `musicbrainz`, `discogs`, `itunes`, and `artist-pictures`, `ritornel-server` gates `audio-output`, `media-session`, `portable-sync`, `extra-image-formats`, and `upnp` as default features so a headless hub (`--no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats`) builds with no audio, D-Bus, USB MTP, UPnP/mDNS, or Last.fm dependencies (adding `upnp` restores external network renderers without any system library). `ritornel-source` is always built in, since the server holds a catalogue as a `Catalogue` whether or not one is compiled.
 
 ## Decisions
 

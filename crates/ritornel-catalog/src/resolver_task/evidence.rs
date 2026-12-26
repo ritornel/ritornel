@@ -248,8 +248,9 @@ pub(crate) struct EvidenceKey {
     pub(crate) decision_id: i64,
 }
 
-/// How far the library is that evidence is made from. Which cover or
-/// picture of an artist a listener chose is no evidence, so those decisions and what withdraws them are passed over.
+/// How far the library is that evidence is made from. Which cover or picture of an
+/// artist a listener chose is no evidence, so those decisions and what withdraws them
+/// are passed over.
 pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey), Error> {
     Ok(connection.query_row(
         "SELECT m.rev, m.catalog_revision, m.projected_catalog_revision,

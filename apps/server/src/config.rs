@@ -856,12 +856,12 @@ fn resolve(
     };
     // One that cannot be used is refused before anything is opened.
     identification.policy()?;
-    let artwork = crate::ArtworkRun {
-        policy: file.artwork.policy,
-        portrait_policy: file.artwork.portrait_policy,
-        header_policy: file.artwork.header_policy,
-        ..crate::ArtworkRun::default()
-    };
+    let ArtworkFile {
+        policy,
+        portrait_policy,
+        header_policy,
+    } = file.artwork;
+    let artwork = crate::ArtworkRun::new(policy, portrait_policy, header_policy);
     artwork.policies()?;
     Ok(Settings {
         external_players: file

@@ -204,16 +204,18 @@ impl Covers {
     }
 
     /// The same for a picture that a listener picked, which shows from then on. `None`
-    /// when it is not what is chosen any more.
+    /// when it is not what is chosen any more. One that `is_only_picked` is not to show
+    /// without the choice, so the offers of it that wait are dropped.
     pub fn store_picked_picture(
         &self,
         library: &Catalog,
         servers: &ServerStore,
         pick: &MissingPick,
         picture: &FetchedPicture,
+        is_only_picked: bool,
     ) -> Result<Option<Id>, CoverError> {
         self.store_picture(library, servers, picture, || {
-            library.store_picked_picture(pick, picture.facts())
+            library.store_picked_picture(pick, picture, is_only_picked)
         })
     }
 

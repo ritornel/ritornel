@@ -22,14 +22,14 @@ use ritornel_client::contract::methods::{
     LinkManage, LinkStatusCall, PlaybackGet, ServerStatus, SourcesAdd,
 };
 use ritornel_client::contract::{
-    CONTRACT_VERSION, Capability, ClientKind, ContractRange, ErrorCode, Event, Id, InviteLink,
-    LibraryCreateParams, LinkGranted, LinkInviteParams, LinkManageParams, MIN_CONTRACT_VERSION,
-    NoParams, SecretUrl, ServerRole, Topic, capability, hex,
+    CONTRACT_VERSION, Capability, ClientKind, ContractRange, ErrorCode, Event, Id, ImageId,
+    InviteLink, LibraryCreateParams, LinkGranted, LinkInviteParams, LinkManageParams,
+    MIN_CONTRACT_VERSION, NoParams, SecretUrl, ServerRole, Topic, capability, hex, route,
 };
 use ritornel_client::{Client, Credential, Error};
 use ritornel_conformance_server::{
     PeerConfig, SyntheticPeer, below_floor_range, connect_peer_ws, floor_range, hello_params,
-    newer_compatible_range, post_link_request, post_raw_link_body, probe_hub_descriptor,
+    jpeg_of, newer_compatible_range, post_link_request, post_raw_link_body, probe_hub_descriptor,
 };
 use ritornel_server::{HeldDir, Listen, Server};
 use ritornel_store::{OsEntropy, Signer, SystemClock};
@@ -650,6 +650,69 @@ fn satellite_asks_an_older_hub_only_for_topics_it_knows() {
         drop(sat_client);
         sat.stop().await.unwrap();
         hub.stop().await;
+    });
+}
+
+/// Asks a satellite of this hub for a picture at each of these sizes, and gives those
+/// that it asked the hub for. The pictures that it got are there without the hub too.
+async fn sizes_asked_through_a_satellite(hub: PeerConfig, wanted: &[(u32, u32)]) -> Vec<u32> {
+    let hub = SyntheticPeer::start(hub).await.unwrap();
+    let dir = scratch_dir();
+    let sat = start_real_server(dir.path()).await;
+    let mut sat_client = connect_local_owner(dir.path(), &sat).await;
+    sat_client.subscribe(&[Topic::Servers]).await.unwrap();
+    sat_client
+        .call::<LinkManage>(&LinkManageParams::Join {
+            command_id: test_id(50).into(),
+            link: SecretUrl::new(hub.invite_link().to_string()),
+        })
+        .await
+        .unwrap();
+    sat_client.call::<LibraryStats>(&NoParams {}).await.unwrap();
+    let token = std::fs::read_to_string(dir.path().join("credential")).unwrap();
+    let credential = Credential::new(token);
+    let image = ImageId::from(test_id(51));
+    let get = async |size: u32| {
+        let path = format!("{}/{image}/{size}", route::IMAGES);
+        ritornel_client::get(sat.endpoint(), &path, Some(&credential))
+            .await
+            .unwrap()
+    };
+    for (size, served) in wanted {
+        let answer = get(*size).await;
+        assert_eq!((answer.status, answer.body), (200, jpeg_of(*served)));
+    }
+    let asked = hub.asked_sizes().await;
+    hub.stop().await;
+    let _ = sat_client.call::<LibraryStats>(&NoParams {}).await;
+    wait_for_hub_cleared(&mut sat_client).await;
+    for (size, served) in wanted {
+        let answer = get(*size).await;
+        assert_eq!((answer.status, answer.body), (200, jpeg_of(*served)));
+    }
+    drop(sat_client);
+    sat.stop().await.unwrap();
+    asked
+}
+
+/// What a hub serves is by its own word, and not by its contract version: one of
+/// contract 23 may be from before the largest size.
+#[test]
+fn satellite_falls_back_to_the_largest_size_that_its_hub_serves() {
+    run_async(async {
+        let current = PeerConfig {
+            contract_range: ContractRange::CURRENT,
+            ..PeerConfig::floor_compatible_hub(51)
+        };
+        for hub in [PeerConfig::floor_compatible_hub(50), current] {
+            assert_eq!(hub.image_sizes.last(), Some(&1024));
+            let wanted = [(2048, 1024), (1024, 1024), (512, 512)];
+            let asked = sizes_asked_through_a_satellite(hub, &wanted).await;
+            assert_eq!(asked, [1024, 512]);
+        }
+        let newer = PeerConfig::newer_compatible_hub(52);
+        let asked = sizes_asked_through_a_satellite(newer, &[(2048, 2048)]).await;
+        assert_eq!(asked, [2048]);
     });
 }
 

@@ -185,6 +185,18 @@ pub enum ArtworkTarget {
     },
 }
 
+impl From<ArtworkTarget> for ArtworkSubject {
+    fn from(target: ArtworkTarget) -> Self {
+        match target {
+            ArtworkTarget::AlbumCover { release_id: id } => Self::AlbumCover {
+                album: AlbumRef::Release { id },
+            },
+            ArtworkTarget::ArtistPortrait { artist_id } => Self::ArtistPortrait { artist_id },
+            ArtworkTarget::ArtistHeader { artist_id } => Self::ArtistHeader { artist_id },
+        }
+    }
+}
+
 /// The params of `artwork.offers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -306,7 +318,7 @@ pub struct ArtworkUndoParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// What to take back, as `artwork.choose` gave it. When another choice was made
-    /// for any of the same files, or the same picture of the artist, since, nothing is undone, and the answer is
-    /// `plan_stale`.
+    /// for any of the same files, or for the same picture of the artist, since, nothing
+    /// is undone, and the answer is `plan_stale`.
     pub decision_id: DecisionId,
 }
