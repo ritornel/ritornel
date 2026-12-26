@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 use tracing::warn;
 
 use super::{CoverError, Covers, NewImage, color_of, decode, pack_color};
-use crate::artwork_store::{ContentHash, OfferId};
+use crate::artwork_store::{ContentHash, CoverSubject, OfferId};
 use crate::{Catalog, ServerStore};
 
 /// How many bytes of pictures that no release shows are kept, unless
@@ -130,11 +130,13 @@ impl Covers {
     /// Keeps the picture of an offer, and gives its ID. Room is made by letting go
     /// of the pictures that were used longest ago. One that shows never goes, and
     /// neither does one of `wanted`, by its hash. `None` when the offer is not
-    /// waiting for a picture any more.
+    /// waiting for a picture any more, or the `album` is anything else by now than
+    /// when it was asked for.
     pub fn store_fetched_picture(
         &self,
         library: &Catalog,
         servers: &ServerStore,
+        album: &CoverSubject,
         offer: OfferId,
         picture: &FetchedPicture,
         wanted: &HashSet<ContentHash>,
@@ -165,7 +167,7 @@ impl Covers {
             Ok(())
         })?;
         // The library names a picture only once it is held.
-        let art = library.store_offered_picture(offer, picture)?;
+        let art = library.store_offered_picture(album.clone(), offer, picture)?;
         if let Some(art) = art {
             // A grey picture has no colour to store in the library.
             self.store_color(art, picture.color);

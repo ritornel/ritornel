@@ -28,7 +28,7 @@ use ritornel_engine::{Error, Job, JobCancel, LibraryStore, Progress};
 use ritornel_source::{
     CreditSource, Edition, Error as SourceError, Evidence, ExternalId, Priority, ReleaseCredits,
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -311,6 +311,8 @@ pub(crate) struct Crediting {
     wakes: watch::Sender<u64>,
     /// Artwork goes by it too: a service that is down is down for both.
     pub(crate) trouble: Mutex<Trouble>,
+    /// Held by whoever asks a service, for [`turn`].
+    turns: Mutex<BTreeMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// What is stored and turned out to be damaged. It counts as never asked for.
     damaged: Mutex<BTreeSet<Subject>>,
     /// The choices, by match and source, that a page found not to hold. They are
@@ -440,6 +442,18 @@ impl Trouble {
         self.out.insert(service);
         Some(error.to_string())
     }
+}
+
+/// Waits for the turn to ask a service, which credits and covers may both do. It is
+/// kept until [`note_answer`] has counted what came of the request. So nothing that
+/// waited is sent once the answer before it has ended what is asked of the service.
+/// `None` when the service is not to be asked by then.
+pub(crate) async fn turn(core: &Core, service: Key) -> Option<OwnedMutexGuard<()>> {
+    let turn = Arc::clone(lock(&core.crediting().turns).entry(service).or_default());
+    let turn = turn.lock_owned().await;
+    let now = Instant::now();
+    let is_open = lock(&core.crediting().trouble).opens(now, service) == Some(now);
+    is_open.then_some(turn)
 }
 
 /// Counts what came of a request to a service, as [`Trouble`] does, and tells
@@ -1322,7 +1336,11 @@ impl Pass {
         if !self.is_open(source) || !is_first {
             return Err(Cut::Later);
         }
-        let mut said = pin!(said);
+        let core = Arc::clone(&self.running.core);
+        let mut said = pin!(async {
+            let turn = turn(&core, key_of(source)).await?;
+            Some((said.await, turn))
+        });
         let said = loop {
             tokio::select! {
                 // What may end it is looked at first, each time this goes on.
@@ -1339,8 +1357,12 @@ impl Pass {
                 return Err(Cut::Later);
             }
         };
+        let Some((said, turn)) = said else {
+            return Err(Cut::Later);
+        };
         let is_refusal = matches!(&said, Err(error) if is_refusal(source, error));
-        let outage = note_answer(&self.running.core, key_of(source), is_refusal, &said);
+        let outage = note_answer(&core, key_of(source), is_refusal, &said);
+        drop(turn);
         self.outage = outage.or(self.outage.take());
         match said {
             // That is said once, and is no failure of the album's.

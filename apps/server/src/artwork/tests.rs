@@ -24,6 +24,7 @@ use crate::jobs::Worker;
 use crate::session::Session;
 use crate::testing::Scratch;
 
+mod changes;
 mod status;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -157,7 +158,7 @@ impl Fakes {
         };
         CoreServices {
             catalogue: Some(catalogue),
-            online: lookups.enabled.then_some(online),
+            online: (lookups.enabled && lookups.musicbrainz).then_some(online),
             credits: lookups.enabled.then_some(credits),
             covers: CoverServices::new(lookups, &run, Some(pictures)).unwrap(),
             lookups: LookupRun::new(
@@ -221,6 +222,16 @@ impl Rig {
 
     /// Runs the worker and the tasks, as a server does.
     fn start(&mut self) {
+        self.start_without_covers();
+        self.start_covers();
+    }
+
+    fn start_covers(&mut self) {
+        let (_, tasks) = self.running.as_mut().unwrap();
+        tasks.push(tokio::spawn(run(Arc::clone(&self.core))));
+    }
+
+    fn start_without_covers(&mut self) {
         self.boots += 1;
         let boot = Id::from_bytes([self.boots; 16]);
         self.core
@@ -230,7 +241,6 @@ impl Rig {
         let tasks = vec![
             tokio::spawn(identifying),
             tokio::spawn(crate::crediting::run(Arc::clone(&self.core))),
-            tokio::spawn(run(Arc::clone(&self.core))),
             tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
         ];
         self.session.subscribe(&[Topic::Library, Topic::Lookups]);
@@ -323,7 +333,13 @@ impl Rig {
             let is_owed = |of: &Value| of["outstanding"] != 0;
             let services = self.core.services.covers.clone();
             let is_left = services.is_some_and(|of| !plan(&self.core, &of).unwrap().now.is_empty());
-            status["identification"]["outstanding"] == 0
+            // The last change is looked at, as only then it is known what is left.
+            let seen = self.core.identifying().pending().map(|(mark, _)| mark);
+            let mark = |library: &LibraryStore| library.identification_mark().unwrap();
+            let mark = self.core.with_library(|_, library| mark(library)).unwrap();
+            let is_seen = self.core.services.online.is_none() || seen.is_some() && seen == mark;
+            is_seen
+                && status["identification"]["outstanding"] == 0
                 && !credits.iter().any(is_owed)
                 && ["identification", "credits", "artwork"]
                     .iter()
@@ -365,6 +381,29 @@ impl Rig {
             "seen": row["seen"], "named": row["matched"]["edition"],
         });
         self.call("identification.refuse", refused);
+    }
+
+    /// The listener says that the album number 1 is the release `n`. Gives the ID of
+    /// that decision.
+    async fn choose(&self, n: u32) -> Value {
+        let release = self.page(1).release_id;
+        let listed = self.call("identification.list", json!({ "releaseId": release }));
+        let choice = json!({
+            "commandId": CommandId::from(Id::from_bytes([0xd2; 16])), "releaseId": release,
+            "seen": listed["identifications"][0]["seen"], "mode": "look_up",
+            "named": {"scheme": "musicbrainz:release", "value": release_id(n)},
+        });
+        let request = Request {
+            id: RequestId::Number(2),
+            method: "identification.choose".to_owned(),
+            params: Some(choice),
+        };
+        let (core, session) = (Arc::clone(&self.core), Arc::clone(&self.session));
+        let Frame::Response(response) = Core::dispatch_request_async(core, session, request).await
+        else {
+            panic!("a request gets a response");
+        };
+        response.outcome.unwrap()["decisionId"].clone()
     }
 
     /// Lets this much time pass for tasks that have nothing to do.
@@ -652,24 +691,7 @@ async fn cover_of_the_match_takes_the_place_of_one_by_names() {
     assert_eq!(rig.source(1).as_deref(), Some("itunes"));
     // The listener knows which release it is.
     rig.fakes.describes(2, "CD");
-    let release = rig.page(1).release_id;
-    let listed = rig.call("identification.list", json!({ "releaseId": release }));
-    let choice = json!({
-        "commandId": CommandId::from(Id::from_bytes([0xd2; 16])), "releaseId": release,
-        "seen": listed["identifications"][0]["seen"], "mode": "look_up",
-        "named": {"scheme": "musicbrainz:release", "value": release_id(2)},
-    });
-    let request = Request {
-        id: RequestId::Number(2),
-        method: "identification.choose".to_owned(),
-        params: Some(choice),
-    };
-    let (core, session) = (Arc::clone(&rig.core), Arc::clone(&rig.session));
-    let Frame::Response(response) = Core::dispatch_request_async(core, session, request).await
-    else {
-        panic!("a request gets a response");
-    };
-    response.outcome.unwrap();
+    rig.choose(2).await;
     until("covered by its match", || {
         rig.source(1).as_deref() == Some("coverartarchive")
     })
@@ -726,12 +748,24 @@ async fn late_answer_of_a_refused_match_is_not_stored() {
     rig.stop().await;
 }
 
-/// Its files have a picture by the time that one arrives.
+/// Its files have a picture by the time that one arrives, or that there turns out to
+/// be none.
 #[tokio::test]
 async fn album_with_its_own_art_is_left_alone() {
+    for (status, file) in [
+        (200, png(RED)),
+        (404, Vec::new()),
+        (200, b"a page".to_vec()),
+    ] {
+        own_art_comes_before(status, file).await;
+    }
+}
+
+async fn own_art_comes_before(status: u16, file: Vec<u8>) {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     fakes.has_fronts(&format!("release/{}", release_id(1)), &[("1", RED)]);
+    fakes.archive.reply("1.png".to_owned(), status, &[], file);
     let held = fakes.archive.hold("1.png");
     let mut rig = matched(1, fakes).await;
     rig.start();

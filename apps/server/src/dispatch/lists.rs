@@ -116,10 +116,11 @@ impl Fanout {
         ];
         if of_covers.into_iter().any(touches) {
             self.artwork.wake();
-        }
-        // Also while lookups are off, when nothing else looks at the library.
-        if touches(InvalidationSet::IDENTIFICATION) || touches(InvalidationSet::MEMBERSHIP) {
+            // Also while lookups are off, when nothing else looks at the library.
             self.lookup_hints.counted();
+        }
+        if touches(InvalidationSet::ARTWORK) {
+            self.artwork.shows_another();
         }
         let changed = committed.touched.library_changes();
         if changed.is_empty() {

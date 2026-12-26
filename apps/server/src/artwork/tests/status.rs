@@ -83,10 +83,13 @@ async fn status_changes_nothing() {
         rig.status();
     }
     assert!(!wakes.has_changed().unwrap());
+    let shown = rig.core.artwork().shown.subscribe();
     assert_eq!(*lock(&rig.core.artwork().looked_at), None);
     assert_eq!(rig.fakes.asked_archive(), [""; 0]);
     rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
     assert!(wakes.has_changed().unwrap());
+    // It is no other cover, so no player is told again what plays.
+    assert!(!shown.has_changed().unwrap());
     assert!(lock(&rig.core.artwork().looked_at).is_some());
 }
 

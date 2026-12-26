@@ -268,6 +268,10 @@ Artwork: waiting, asks again in 60 minutes
         let albums = json!({"albums": 1, "services": [], "activity": activity});
         let albums = serde_json::from_value(albums).unwrap();
         assert!(credits(&albums, &[], 0).ends_with("  1 matched album\n"));
+        let kinds = json!([{"kind": "cover", "subjects": 1, "outstanding": 1, "states": []}]);
+        let covers = json!({"kinds": kinds, "activity": activity});
+        let covers = serde_json::from_value(covers).unwrap();
+        assert!(artwork(&covers, 0).contains("  1 album without art of its own, 1 to look for\n"));
     }
 
     #[test]

@@ -280,8 +280,7 @@ fn render_lookups(of: &Lookups) -> String {
     let (state, what) = if of.automatic_lookups {
         (
             "on",
-            "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs. \
-             `ritornelctl lookups status` lists the other services.",
+            "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs.",
         )
     } else {
         (
@@ -289,7 +288,9 @@ fn render_lookups(of: &Lookups) -> String {
             "No album is identified online, by itself or with `identification replace`.",
         )
     };
-    format!("Online lookups: {state}\n{what}\n")
+    let others =
+        "`ritornelctl lookups status` lists every service, those for credits and covers too.";
+    format!("Identification lookups: {state}\n{what}\n{others}\n")
 }
 
 fn render(list: &IdentificationList) -> String {
@@ -691,7 +692,12 @@ mod tests {
     #[test]
     fn lookups_say_what_is_sent() {
         let shown = |automatic_lookups| render_lookups(&Lookups { automatic_lookups });
-        assert!(shown(true).starts_with("Online lookups: on\nMusicBrainz is sent"));
-        assert!(shown(false).starts_with("Online lookups: off\nNo album is identified online"));
+        assert!(shown(true).starts_with("Identification lookups: on\nMusicBrainz is sent"));
+        let off = "Identification lookups: off\nNo album is identified online";
+        assert!(shown(false).starts_with(off));
+        // iTunes and others may be asked either way.
+        for is_on in [true, false] {
+            assert!(shown(is_on).contains("`ritornelctl lookups status`"));
+        }
     }
 }

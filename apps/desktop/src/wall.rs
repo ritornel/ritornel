@@ -806,6 +806,9 @@ pub(crate) struct Wall {
     /// newer than `self.revision` triggers a wall refresh.
     heard_revision: u64,
     heard_library_revision: u64,
+    /// The newest library revision that another cover came with, which no wall
+    /// may miss while it opens.
+    heard_artwork_revision: u64,
     library_revision: u64,
     totals: HashMap<WallKind, u64>,
     /// Which wall, in which order, and whether the large letters stand beside it.
@@ -863,6 +866,8 @@ impl Wall {
                 // A cover raises no catalog revision.
                 let has_covers = covers::have_changed(event);
                 if has_covers {
+                    wall.heard_artwork_revision =
+                        wall.heard_artwork_revision.max(event.library_revision);
                     wall.covers.retry_missing();
                 }
                 if (has_covers || wall.tracks_changes())
@@ -981,6 +986,7 @@ impl Wall {
             opening: 0,
             heard_revision: 0,
             heard_library_revision: 0,
+            heard_artwork_revision: 0,
             library_revision: 0,
             totals: HashMap::new(),
             kind: WallKind::Artists,
@@ -1082,6 +1088,7 @@ impl Wall {
         self.update_support();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
+        self.heard_artwork_revision = 0;
         self.totals.clear();
         self.header_menu = None;
         self.panel.pending = None;
@@ -1179,6 +1186,7 @@ impl Wall {
         self.covers.retry_missing();
         self.heard_revision = 0;
         self.heard_library_revision = 0;
+        self.heard_artwork_revision = 0;
         self.retrying = None;
         self.failures = 0;
         self.pages.retain(|_, page| !matches!(page, Page::Failed));
@@ -2321,6 +2329,7 @@ impl Wall {
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
         let library_at_start = self.heard_library_revision;
+        let artwork_at_start = self.heard_artwork_revision;
         let moved = self.moved;
         let selected = self.selected.clone();
         let selected_id = selected.as_ref().map(|selected| selected.id);
@@ -2491,10 +2500,12 @@ impl Wall {
                     wall.count_options(cx);
                     wall.layout = None;
                     // The library changed while it was refreshing.
+                    let is_newer =
+                        |heard, at_start| heard > at_start && heard > wall.library_revision;
                     if drifted
                         || (wall.tracks_changes()
-                            && wall.heard_library_revision > library_at_start
-                            && wall.heard_library_revision > wall.library_revision)
+                            && is_newer(wall.heard_library_revision, library_at_start))
+                        || is_newer(wall.heard_artwork_revision, artwork_at_start)
                         || (wall.heard_revision > wall.revision
                             && wall.heard_revision > heard_at_start)
                     {
@@ -5021,6 +5032,34 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(3));
         draw(&wall, &fake, 3, cx);
         assert_eq!(fake.asked_opens("artists.list"), asked);
+    }
+
+    /// The rows that are on their way may be from before the cover.
+    #[gpui::test]
+    fn artwork_is_not_missed_while_the_wall_opens(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        assert!(!wall.read_with(cx, |wall, _| wall.open || wall.tracks_changes()));
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Artwork],
+            })));
+        });
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| {
+            fake.asked_opens("artists.list") == 2 && wall.replacing.is_none()
+        });
+        // Once is enough, also where the server still says the same.
+        draw(&wall, &fake, 5, cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        draw(&wall, &fake, 5, cx);
+        assert_eq!(fake.asked_opens("artists.list"), 2);
     }
 
     #[gpui::test]

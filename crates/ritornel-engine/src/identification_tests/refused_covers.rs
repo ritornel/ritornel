@@ -108,6 +108,26 @@ async fn cover_that_names_found_too_stays() {
     assert_eq!(rig.one("SELECT edition_unsure FROM artwork_display"), "1");
 }
 
+/// Nobody needs to be asked for another. What the names found stays.
+#[tokio::test]
+async fn cover_goes_with_the_choice_that_found_it() {
+    let (rig, release) = attached_match().await;
+    let covers = covers(&rig);
+    let choice = by_hand::choose(&rig.library, 1, release, "2").unwrap();
+    let (match_key, names) = (KeyKind::Release, KeyKind::Names);
+    offered(&rig, release, &[(match_key, "a"), (names, "c")]);
+    let front = offer(release, match_key, "a");
+    show(&rig, &covers, &front, png(80, [200, 30, 30]));
+    // Another choice takes its place, and is undone while the names' cover shows.
+    let other = by_hand::choose(&rig.library, 2, release, "1").unwrap();
+    assert_ne!(choice, other);
+    assert_eq!(on_the_wall(&rig), None);
+    let by_names = offer(release, names, "c");
+    let art = show(&rig, &covers, &by_names, png(90, [20, 200, 30]));
+    by_hand::undo(&rig.library, 3, other).unwrap();
+    assert_eq!(on_the_wall(&rig), Some(art));
+}
+
 /// A match that was undone leaves what it found, which is of no match in force: it
 /// does not show again, even where it has the very picture that showed.
 #[tokio::test]
