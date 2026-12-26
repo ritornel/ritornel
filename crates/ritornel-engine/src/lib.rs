@@ -16,6 +16,7 @@
 //! - How a release is identified at online services ([`identification`]), and
 //!   how a provider's release reads to the merge of credits
 //!   ([`album_credits`]).
+//! - What an album's covers are looked for by ([`artwork`]).
 //! - Backups, portable sync, and `library.db`/`server.db` inspection (`inspect`).
 //!
 //! Nothing reads the system clock or the system's random numbers directly.
@@ -39,6 +40,7 @@ pub mod album_credits;
 mod answer_tests;
 #[cfg(test)]
 mod artist_pictures_tests;
+pub mod artwork;
 pub mod backup;
 #[cfg(test)]
 mod covers_tests;

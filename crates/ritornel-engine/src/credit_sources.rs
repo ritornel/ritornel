@@ -227,12 +227,15 @@ fn alike(a: &Pressing, b: &Pressing) -> usize {
     same.into_iter().filter(|same| *same).count()
 }
 
+/// What [`medium`] calls a cassette.
+pub(crate) const CASSETTE: &str = "cassette";
+
 /// What a format is on, as services name it: `12" Vinyl` is vinyl.
-fn medium(format: &str) -> String {
+pub(crate) fn medium(format: &str) -> String {
     let format = format.to_ascii_lowercase();
     let kinds = [
         ("vinyl", "vinyl"),
-        ("cassette", "cassette"),
+        ("cassette", CASSETTE),
         ("digital", "file"),
         ("file", "file"),
         ("cd", "cd"),
