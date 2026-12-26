@@ -1,0 +1,21 @@
+# Where the wide picture across an artist's page is looked for. It is as the policy
+# of portraits is.
+
+# How many days until a source that had nothing is asked again.
+not_there_days = 30
+
+[[rule]]
+source = "fanarttv"
+key = "artist"
+on = true
+
+[[rule]]
+source = "theaudiodb"
+key = "artist"
+on = true
+
+# Only a file that is wide enough is offered as one.
+[[rule]]
+source = "wikimedia"
+key = "wikidata"
+on = true

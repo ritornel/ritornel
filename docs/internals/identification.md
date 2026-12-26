@@ -256,8 +256,12 @@ What a hub sends by itself, and to whom:
 | Cover Art Archive | The MusicBrainz IDs of the matched release and its album. The archive's hosts are sent the addresses of its pictures | Matched ones without art of their own | `coverartarchive` |
 | iTunes (Apple) | The barcode that MusicBrainz has for the matched release | Matched ones without art of their own, once the archive has nothing | `itunes` |
 | iTunes (Apple) | **The album's artist and title, as the library shows them** | Those without art of their own that nothing before found a cover for, matched or not | `itunes_names`, and `itunes` for both |
+| MusicBrainz | The MusicBrainz IDs of artists | Not albums: the artists of the library | `musicbrainz` |
+| Fanart.tv, TheAudioDB | The MusicBrainz ID of an artist, and the key that the service is asked with | Artists | `fanarttv`, `theaudiodb` |
+| Wikidata, Wikimedia Commons | The Wikidata item that MusicBrainz links an artist to, and the names of its files | Artists for whom the two before have too little | `wikimedia` |
+| Discogs | The Discogs number that MusicBrainz links an artist to, with the token | Artists without a portrait by then | `discogs` |
 
-When a listener has the covers of one album looked for (`artwork.look`), the last three rows hold for that album whether it has art or not, and whatever was found before (["The chooser" in `docs/internals/artwork.md`](artwork.md#the-chooser)).
+When a listener has the covers of one album looked for (`artwork.look`), what the rows of the Cover Art Archive and iTunes say is sent holds for that album whether it has art or not, and whatever was found before (["The chooser" in `docs/internals/artwork.md`](artwork.md#the-chooser)).
 
 Each request carries a User-Agent that names Ritornel and its version. To keep names from Apple and leave the rest as it is:
 
@@ -267,7 +271,7 @@ itunes_names = false
 ```
 
 - **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says. `lookups.status` and `ritornelctl lookups status` say which it is, for each service. `identification.list` and `ritornelctl identification lookups` say it of identification alone.
-- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled` is about what the hub looks up by itself alone. With `coverartarchive = false` and `itunes = false` those two are asked for no cover, and with `itunes_names = false` Apple is asked by barcode alone (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)). What a service found before stays, and no other is asked in its place.
+- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled` is about what the hub looks up by itself alone. With `coverartarchive = false` and `itunes = false` those two are asked for no cover, and with `itunes_names = false` Apple is asked by barcode alone (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)). `fanarttv`, `theaudiodb` and `wikimedia` are asked about artists, and never by name. What a service found before stays, and no other is asked in its place.
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
 - **It counts for album credits too.** What is asked about who made an album, at MusicBrainz and at Discogs, goes by the same settings and the same switch (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)).
 - **It counts for covers too,** the download of a picture included. A cover that was downloaded still shows with lookups off.

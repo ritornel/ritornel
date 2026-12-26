@@ -1,6 +1,9 @@
 //! What MusicBrainz says that an artist is, and where else it knows them.
 
-use ritornel_source::{Error, ExternalId, Priority, SubjectKind, SubjectLinks, is_wikidata_id};
+use ritornel_source::{
+    BoxFuture, CreditSource, Description, Error, ExternalId, Priority, SubjectKind, SubjectLinks,
+    SubjectSource, is_wikidata_id,
+};
 use serde::Deserialize;
 use url::Url;
 
@@ -33,6 +36,20 @@ impl MusicBrainz {
             return Ok(None);
         }
         read_links(&reply.body).map(Some)
+    }
+}
+
+impl SubjectSource for MusicBrainz {
+    fn description(&self) -> &Description {
+        CreditSource::description(self)
+    }
+
+    fn links<'a>(
+        &'a self,
+        artist: &'a ExternalId,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<SubjectLinks>, Error>> {
+        Box::pin(self.subject_links(artist, priority))
     }
 }
 

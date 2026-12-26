@@ -485,7 +485,10 @@ class Comparison:
             issue = self.compare(a.get(key), b.get(key), "fromServer", key)
             if issue:
                 yield issue
-        rest = ("$defs", "methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles", "permissions", "event", "error")
+        # A server says which sizes it serves, so one that serves another as well breaks nobody.
+        if not set(a.get("imageSizes", [])) <= set(b.get("imageSizes", [])):
+            yield "imageSizes"
+        rest = ("$defs", "methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles", "permissions", "event", "error", "imageSizes")
         if canonical(without(a, *rest)) != canonical(without(b, *rest)):
             yield "contract constants"
 

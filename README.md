@@ -78,6 +78,8 @@ itunes_names = false
 
 `itunes = false` and `coverartarchive = false` turn each of the two off altogether.
 
+For an artist the hub looks for a portrait, unless your picture folder has one, and for a wide picture to go across their page. It asks [Fanart.tv](https://fanart.tv), [TheAudioDB](https://www.theaudiodb.com), [Wikimedia Commons](https://commons.wikimedia.org) (through Wikidata) and, with a token, Discogs. **They are asked by ID alone:** the artist's MusicBrainz ID from your tags, and the Wikidata and Discogs IDs that MusicBrainz links to it. An artist's name is never sent, and one without a MusicBrainz ID is not asked about. The hub crops a portrait around the face when it finds exactly one. It finds where a face is and not whose, on your own machine. `ritornelctl artist portrait` and `ritornelctl artist header` list what was found and let you choose another, or none. `fanarttv = false`, `theaudiodb = false` and `wikimedia = false` under `[lookups]` turn each off. Fanart.tv is asked only with a key, in `fanarttv.key` in the data directory or in `RITORNEL_FANARTTV_KEY`, unless your build came with one.
+
 `ritornelctl identification list` shows what was found. If a match is wrong, `ritornelctl identification refuse <release> <id>`, with the two IDs that the list shows, removes it, and its album is not found for those files again. `replace <release> <musicbrainz-release-id>` names the right release, `accept <release> <id>` keeps a match, and `undo <decision>` takes back any of these.
 
 To stop it, put this in `config.toml` in the data directory and start the server again:

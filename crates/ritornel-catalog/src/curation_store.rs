@@ -144,8 +144,10 @@ pub(crate) enum DecisionKind {
     MatchChoice,
     /// This release is not that album.
     MatchRefusal,
-    /// This cover is shown for these files, or none is. See `cover_decisions.rs`.
+    /// This cover is shown for these files, or none is. See `artwork_decisions.rs`.
     CoverChoice,
+    /// The same of the portrait or the header of an artist.
+    PictureChoice,
     Withdraw,
 }
 
@@ -160,6 +162,7 @@ impl DecisionKind {
             Self::MatchChoice => "match_choice",
             Self::MatchRefusal => "match_refusal",
             Self::CoverChoice => "cover_choice",
+            Self::PictureChoice => "picture_choice",
             Self::Withdraw => "withdraw",
         }
     }

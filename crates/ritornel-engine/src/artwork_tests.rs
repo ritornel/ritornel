@@ -8,7 +8,7 @@ use ritornel_domain::artwork::KeyKind;
 use ritornel_domain::identify::Identifier;
 use ritornel_playback::Catalog as _;
 
-use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, CoverSubject, OfferId};
+use crate::artwork::{ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId, SubjectState};
 use crate::covers::{CoverError, Covers, FetchedPicture};
 use crate::scan_tests::Rig;
 use crate::testing::{CountingEntropy, FixedClock};
@@ -48,7 +48,7 @@ pub(crate) fn by(kind: KeyKind) -> AskedBy {
     let source = match kind {
         KeyKind::Release | KeyKind::ReleaseGroup => "coverartarchive",
         KeyKind::Barcode | KeyKind::Names => "itunes",
-        KeyKind::LinkedRelease => "discogs",
+        _ => "discogs",
     };
     AskedBy {
         source: source.to_owned(),
@@ -58,8 +58,12 @@ pub(crate) fn by(kind: KeyKind) -> AskedBy {
 }
 
 /// The release, as its covers are looked for by it now.
-pub(crate) fn subject(library: &LibraryStore, release: Id) -> CoverSubject {
-    library.cover_record(release).unwrap().unwrap().of
+pub(crate) fn subject(library: &LibraryStore, release: Id) -> SubjectState {
+    library
+        .artwork_record(ArtworkOf::cover(release))
+        .unwrap()
+        .unwrap()
+        .of
 }
 
 /// Stores that the source has these pictures.
@@ -68,24 +72,24 @@ pub(crate) fn answer(library: &LibraryStore, release: Id, kind: KeyKind, referen
 }
 
 fn answer_by(library: &LibraryStore, release: Id, by: AskedBy, references: &[&str]) {
-    let offers = references.iter().map(|reference| CoverOffer {
+    let offers = references.iter().map(|reference| ArtworkOffer {
         reference: (*reference).to_owned(),
         address: format!("https://pictures.invalid/{reference}"),
         size: Some((600, 600)),
         credit: None,
     });
-    let answer = CoverAnswer {
+    let answer = ArtworkAnswer {
         of: subject(library, release),
         by,
         cassette_only: false,
         offers: offers.collect(),
     };
-    assert!(library.store_cover_answer(answer).unwrap());
+    assert!(library.store_artwork_answer(answer).unwrap());
 }
 
 pub(crate) fn offer(release: Id, kind: KeyKind, reference: &str) -> OfferId {
     OfferId {
-        release,
+        of: ArtworkOf::cover(release),
         by: by(kind),
         reference: reference.to_owned(),
     }
@@ -96,7 +100,7 @@ pub(crate) fn show(rig: &Rig, covers: &Covers, offer: &OfferId, picture: Vec<u8>
     let art = store(rig, covers, offer, picture);
     assert!(
         covers
-            .show_fetched_cover(&rig.library, &rig.server, offer.clone())
+            .show_fetched_picture(&rig.library, &rig.server, offer.clone())
             .unwrap()
     );
     art.or_else(|| on_the_wall(rig)).unwrap()
@@ -109,7 +113,7 @@ pub(crate) fn store(rig: &Rig, covers: &Covers, of: &OfferId, picture: Vec<u8>) 
         .store_fetched_picture(
             &rig.library,
             &rig.server,
-            &subject(&rig.library, of.release),
+            &subject(&rig.library, of.of.id),
             of.clone(),
             &picture,
         )
@@ -302,7 +306,7 @@ fn new_answer_takes_the_place_of_the_old() {
     answer(&rig.library, release, KeyKind::Names, &["back"]);
     assert_eq!(on_the_wall(&rig), None);
     assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
-    let shown = covers.show_fetched_cover(&rig.library, &rig.server, back);
+    let shown = covers.show_fetched_picture(&rig.library, &rig.server, back);
     assert!(shown.unwrap());
     assert_eq!(on_the_wall(&rig), Some(other));
     answer(&rig.library, release, KeyKind::Names, &[]);
@@ -315,19 +319,23 @@ fn new_answer_takes_the_place_of_the_old() {
 fn credit_without_a_link_is_stored_and_shown() {
     let (rig, release) = album();
     let credit = Some(("Fanart.tv".to_owned(), None));
-    let answer = CoverAnswer {
+    let answer = ArtworkAnswer {
         of: subject(&rig.library, release),
         by: by(KeyKind::Names),
         cassette_only: false,
-        offers: vec![CoverOffer {
+        offers: vec![ArtworkOffer {
             reference: "front".to_owned(),
             address: "https://pictures.invalid/front".to_owned(),
             size: None,
             credit: credit.clone(),
         }],
     };
-    assert!(rig.library.store_cover_answer(answer).unwrap());
-    let record = rig.library.cover_record(release).unwrap().unwrap();
+    assert!(rig.library.store_artwork_answer(answer).unwrap());
+    let record = rig
+        .library
+        .artwork_record(ArtworkOf::cover(release))
+        .unwrap()
+        .unwrap();
     assert_eq!(record.answers[0].offers[0].0.credit, credit);
     let front = offer(release, KeyKind::Names, "front");
     show(&rig, &covers(&rig), &front, png(80, [200, 30, 30]));
@@ -341,13 +349,13 @@ fn credit_without_a_link_is_stored_and_shown() {
 #[test]
 fn key_of_a_match_needs_one() {
     let (rig, release) = album();
-    let answer = CoverAnswer {
+    let answer = ArtworkAnswer {
         of: subject(&rig.library, release),
         by: by(KeyKind::Release),
         cassette_only: false,
         offers: Vec::new(),
     };
-    let refused = rig.library.store_cover_answer(answer);
+    let refused = rig.library.store_artwork_answer(answer);
     assert!(matches!(refused, Err(crate::Error::Invalid(_))));
 }
 
@@ -459,7 +467,7 @@ fn offer_without_its_picture_waits_for_it_again() {
     answer(&rig.library, release, KeyKind::Names, &["front"]);
     let front = offer(release, KeyKind::Names, "front");
     let show = || {
-        let shown = covers.show_fetched_cover(&rig.library, &rig.server, front.clone());
+        let shown = covers.show_fetched_picture(&rig.library, &rig.server, front.clone());
         shown.unwrap()
     };
     let status = || rig.one("SELECT status FROM artwork_offer");
@@ -498,7 +506,7 @@ fn cover_that_shows_already_is_not_written_again() {
     let (rig, covers, release, art) = covered();
     let before = revisions(&rig);
     let front = offer(release, KeyKind::Names, "front");
-    let again = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    let again = covers.show_fetched_picture(&rig.library, &rig.server, front);
     assert!(again.unwrap());
     assert_eq!(revisions(&rig), before);
     assert_eq!(on_the_wall(&rig), Some(art));
@@ -524,7 +532,7 @@ fn override_goes_before_own_art() {
     set("image_id = NULL, source = NULL, reference = NULL, edition_unsure = 0");
     assert_eq!((on_the_wall(&rig), covered()), (None, 0));
     let front = offer(release, KeyKind::Names, "front");
-    let shown = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    let shown = covers.show_fetched_picture(&rig.library, &rig.server, front);
     assert!(!shown.unwrap());
     answer(&rig.library, release, KeyKind::Names, &[]);
     assert_eq!((on_the_wall(&rig), covered()), (None, 0));
@@ -549,7 +557,7 @@ fn eviction_spares_what_shows() {
     let render = |art| covers.render(&rig.library, &rig.server, art, 64);
     let shown = keep(0);
     let front = offer(release, KeyKind::Names, "shown");
-    let shows = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    let shows = covers.show_fetched_picture(&rig.library, &rig.server, front);
     assert!(shows.unwrap());
     let [old, used] = [1, 2].map(keep);
     render(old).unwrap();

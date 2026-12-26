@@ -1,21 +1,23 @@
-//! What an album's covers are looked for by, from what the library and the
-//! credits have stored of it. It asks nobody itself. See "Which cover comes
+//! What the pictures of an album or an artist are looked for by, from what the
+//! library and the credits have stored of them. It asks nobody itself. See "Which cover comes
 //! first" in docs/internals/plugins.md.
 
 use std::sync::Arc;
 
-pub use ritornel_catalog::artwork_store::{
-    AskedBy, CoverAnswer, CoverOffer, CoverRecord, CoverSubject, OfferId, StoredAnswer,
+pub use ritornel_catalog::artwork_decisions::{
+    ArtworkChoices, ChosenPicture, MissingPick, NewChoice, PickedPicture, StoredPicture,
 };
-pub use ritornel_catalog::cover_decisions::{
-    ChosenCover, CoverChoice, CoverChoices, MissingPick, PickedCover, StoredPicture,
+pub use ritornel_catalog::artwork_store::{
+    ARTIST, ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRecord, AskedBy, KnownBy, OfferId,
+    StoredAnswer, StoredLinks, SubjectState,
 };
 pub use ritornel_domain::artwork::{
-    Answer, Asked, At, CoverPolicy, Key, KeyKind, NextStep, Picture, Rule,
+    Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Picture, Rule,
 };
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{
-    PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource, ReleaseCredits,
+    ExternalId, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource,
+    ReleaseCredits, SubjectLinks, is_placeholder,
 };
 
 use crate::credit_sources::{CASSETTE, Choice, Subject, external, medium};
@@ -67,9 +69,18 @@ impl LinkedRelease {
     }
 }
 
-/// One way to look for an album's covers.
+/// An artist, as far as pictures of them are looked for.
+#[derive(Debug, Clone, Default)]
+pub struct ArtistInput<'a> {
+    /// Their MusicBrainz ID. Without one nobody is asked.
+    pub mbid: Option<&'a Identifier>,
+    /// What MusicBrainz said of them. `None` while that is not known.
+    pub links: Option<&'a SubjectLinks>,
+}
+
+/// One way to look for a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoverKey {
+pub struct ArtworkKey {
     /// It, as the policy sees it.
     pub key: Key,
     /// What the source is asked by, or found its pictures by.
@@ -79,7 +90,7 @@ pub struct CoverKey {
     pub told: Option<Vec<PictureOffer>>,
 }
 
-impl CoverKey {
+impl ArtworkKey {
     /// The key of a rule. `names` is what is stored of the release that it names.
     fn new(
         rule: Rule<'_>,
@@ -108,10 +119,10 @@ impl CoverKey {
     }
 
     /// One of its pictures again, by what is stored of it, to download.
-    pub fn picture(&self, offer: &CoverOffer) -> PictureOffer {
+    pub fn picture(&self, role: ArtworkRole, offer: &ArtworkOffer) -> PictureOffer {
         let credit = offer.credit.clone();
         PictureOffer {
-            kind: PictureKind::AlbumCover,
+            kind: kind_for(role),
             found_by: self.by.clone(),
             reference: offer.reference.clone(),
             address: offer.address.clone(),
@@ -140,11 +151,20 @@ fn stored_value(by: &PictureKey) -> String {
     }
 }
 
-/// What a source has, to store: each picture once, and none that has no name or
-/// no address.
-pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
-    let mut stored: Vec<CoverOffer> = Vec::new();
-    for offer in offers {
+/// What a source calls a picture for this role.
+pub fn kind_for(role: ArtworkRole) -> PictureKind {
+    match role {
+        ArtworkRole::Cover => PictureKind::AlbumCover,
+        ArtworkRole::Portrait => PictureKind::ArtistPortrait,
+        ArtworkRole::Header => PictureKind::ArtistHeader,
+    }
+}
+
+/// What a source has for a role, to store: each picture once, and none that has no
+/// name or no address.
+pub fn stored_offers(role: ArtworkRole, offers: &[PictureOffer]) -> Vec<ArtworkOffer> {
+    let mut stored: Vec<ArtworkOffer> = Vec::new();
+    for offer in offers.iter().filter(|of| of.kind == kind_for(role)) {
         let is_usable = !offer.reference.is_empty() && !offer.address.is_empty();
         if !is_usable || stored.iter().any(|of| of.reference == offer.reference) {
             continue;
@@ -153,7 +173,7 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
             .size
             .filter(|(width, height)| *width > 0 && *height > 0);
         let credit = offer.credit.clone().filter(|of| !of.line.is_empty());
-        stored.push(CoverOffer {
+        stored.push(ArtworkOffer {
             reference: offer.reference.clone(),
             address: offer.address.clone(),
             size,
@@ -163,37 +183,46 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
     stored
 }
 
-/// The keys that an album has for these sources, in the order of the policy. One
+/// How many pixels the first picture of an answer has that was not dropped, where that
+/// is known.
+pub fn first_pixels(answer: &StoredAnswer) -> Option<u64> {
+    let mut offers = answer.offers.iter();
+    let (offer, _) = offers.find(|(_, picture)| *picture != Picture::Dropped)?;
+    let (width, height) = offer.size?;
+    Some(u64::from(width) * u64::from(height))
+}
+
+/// The keys that an album or an artist has for these sources, in the order of the policy. One
 /// that its source would refuse is not among them.
-pub fn cover_keys(
-    album: &AlbumCoverInput<'_>,
-    policy: &CoverPolicy,
+pub fn artwork_keys(
+    subject: &dyn LookedFor,
+    policy: &ArtworkPolicy,
     sources: &[Arc<dyn PictureSource>],
-) -> Vec<CoverKey> {
+) -> Vec<ArtworkKey> {
     let keys = policy.rules().filter_map(|rule| {
         let mut sources = sources.iter();
         let source = sources.find(|of| of.description().key == rule.source)?;
-        album.key(rule.kind, source.as_ref())
+        key_at(subject, rule.kind, source.as_ref())
     });
     keys.collect()
 }
 
-/// The keys of the rules that nobody is `asked` by, where a cover of the album is
-/// stored by them: their source is switched off, takes no such key or refused the
+/// The keys of the rules that nobody is `asked` by, where a picture is stored by
+/// them: their source is switched off, takes no such key or refused the
 /// listener's credential. What it said before still counts.
 pub fn kept_keys(
-    album: &AlbumCoverInput<'_>,
-    policy: &CoverPolicy,
-    asked: &[CoverKey],
+    subject: &dyn LookedFor,
+    policy: &ArtworkPolicy,
+    asked: &[ArtworkKey],
     answers: &[StoredAnswer],
-) -> Vec<CoverKey> {
+) -> Vec<ArtworkKey> {
     let is_asked = |rule: &Rule<'_>| {
         let mut asked = asked.iter().map(|of| &of.key);
         asked.any(|of| of.source == rule.source && of.kind == rule.kind)
     };
     let left = policy.rules().filter(|rule| !is_asked(rule));
     let keys = left.filter_map(|rule| {
-        let key = album.key_of(rule)?;
+        let key = subject.key_of(rule)?;
         let stored = answers.iter().find(|of| of.by == key.asked_by())?;
         let mut pictures = stored.offers.iter().map(|(_, picture)| *picture);
         pictures.any(|of| of == Picture::Stored).then_some(key)
@@ -201,23 +230,72 @@ pub fn kept_keys(
     keys.collect()
 }
 
-impl AlbumCoverInput<'_> {
-    /// Whether the album still is what a source was asked by here. A cover that was
-    /// found by anything else is another album's by now. It says nothing of who may
-    /// be asked: what one said that is switched off counts.
-    pub fn still_has(&self, by: &AskedBy) -> bool {
+/// What an album or an artist can be looked for by.
+pub trait LookedFor {
+    /// What a source is asked by, and the release that this names, where it names
+    /// one.
+    fn by(&self, kind: KeyKind, source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)>;
+
+    /// Whether it still is what a source was asked by here. A picture that was found
+    /// by anything else is another's by now. It says nothing of who may be asked: what
+    /// one said that is switched off counts.
+    fn still_has(&self, by: &AskedBy) -> bool {
         let key = self.by(by.kind, &by.source);
         key.is_some_and(|(key, _)| stored_value(&key) == by.value)
     }
 
     /// The key of a rule, whether its source may be asked or not.
-    pub fn key_of(&self, rule: Rule<'_>) -> Option<CoverKey> {
+    fn key_of(&self, rule: Rule<'_>) -> Option<ArtworkKey> {
         let (by, names) = self.by(rule.kind, rule.source)?;
-        Some(CoverKey::new(rule, by, names, None))
+        Some(ArtworkKey::new(rule, by, names, None))
+    }
+}
+
+/// The key of this kind for a source, if it takes that.
+fn key_at(
+    subject: &dyn LookedFor,
+    kind: KeyKind,
+    source: &dyn PictureSource,
+) -> Option<ArtworkKey> {
+    let name = source.description().key;
+    let (by, names) = subject.by(kind, name)?;
+    // Its pictures came with its credits.
+    let told = names.filter(|_| kind == KeyKind::LinkedRelease);
+    let told = told.map(|release| source.offers_in(release));
+    let is_usable = told.is_some() || source.takes(&by);
+    let rule = Rule { source: name, kind };
+    is_usable.then(|| ArtworkKey::new(rule, by, names, told))
+}
+
+impl LookedFor for ArtistInput<'_> {
+    fn by(&self, kind: KeyKind, _source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)> {
+        let mbid = external(self.mbid?).mbid_of(ARTIST)?;
+        if is_placeholder(&mbid) {
+            return None;
+        }
+        let (scheme, value) = match kind {
+            KeyKind::Artist => (ARTIST, mbid),
+            KeyKind::Wikidata => ("wikidata", self.links?.wikidata.clone()?),
+            KeyKind::LinkedArtist => ("discogs:artist", self.links?.discogs.clone()?),
+            KeyKind::Release
+            | KeyKind::ReleaseGroup
+            | KeyKind::Barcode
+            | KeyKind::Names
+            | KeyKind::LinkedRelease => return None,
+        };
+        Some((PictureKey::Id(ExternalId::new(scheme, value)), None))
     }
 
-    /// What a source is asked by, and the release that this names, where it names
-    /// one.
+    /// While it is not known what they link to, what was found by a link stays.
+    fn still_has(&self, by: &AskedBy) -> bool {
+        match self.by(by.kind, &by.source) {
+            Some((key, _)) => stored_value(&key) == by.value,
+            None => self.mbid.is_some() && self.links.is_none() && by.kind != KeyKind::Artist,
+        }
+    }
+}
+
+impl LookedFor for AlbumCoverInput<'_> {
     fn by(&self, kind: KeyKind, source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)> {
         let matched = self.matched.as_ref();
         Some(match kind {
@@ -255,18 +333,8 @@ impl AlbumCoverInput<'_> {
                 let release = &*linked.find(|of| of.source == source)?.release;
                 (PictureKey::Id(release.edition.clone()), Some(release))
             }
+            KeyKind::Artist | KeyKind::Wikidata | KeyKind::LinkedArtist => return None,
         })
-    }
-
-    fn key(&self, kind: KeyKind, source: &dyn PictureSource) -> Option<CoverKey> {
-        let name = source.description().key;
-        let (by, names) = self.by(kind, name)?;
-        // Its pictures came with its credits.
-        let told = names.filter(|_| kind == KeyKind::LinkedRelease);
-        let told = told.map(|release| source.offers_in(release));
-        let is_usable = told.is_some() || source.takes(&by);
-        let rule = Rule { source: name, kind };
-        is_usable.then(|| CoverKey::new(rule, by, names, told))
     }
 }
 
@@ -288,8 +356,8 @@ mod tests {
     use std::time::Duration;
 
     use ritornel_source::{
-        BoxFuture, Contributor, Description, Details, Download, Error, ExternalId, Pressing,
-        Priority,
+        BoxFuture, Contributor, Description, Details, Download, Error, Pressing, Priority,
+        SubjectKind,
     };
 
     use super::*;
@@ -443,7 +511,7 @@ mod tests {
         formats: &[Option<String>],
         linked: &[LinkedRelease],
         change: impl FnOnce(&mut AlbumCoverInput<'_>),
-    ) -> Vec<CoverKey> {
+    ) -> Vec<ArtworkKey> {
         let (edition, album) = (
             id("musicbrainz:release", "1"),
             id("musicbrainz:release-group", "2"),
@@ -460,14 +528,18 @@ mod tests {
             }),
         };
         change(&mut input);
-        cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources())
+        artwork_keys(
+            &input,
+            &ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap(),
+            &sources(),
+        )
     }
 
-    fn names(keys: &[CoverKey]) -> Vec<&'static str> {
+    fn names(keys: &[ArtworkKey]) -> Vec<&'static str> {
         keys.iter().map(|of| of.key.kind.name()).collect()
     }
 
-    fn cassettes(keys: &[CoverKey]) -> Vec<&'static str> {
+    fn cassettes(keys: &[ArtworkKey]) -> Vec<&'static str> {
         let cassettes = keys.iter().filter(|of| of.key.cassette_only);
         cassettes.map(|of| of.key.kind.name()).collect()
     }
@@ -556,7 +628,11 @@ mod tests {
                 }),
                 ..AlbumCoverInput::default()
             };
-            let keys = cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources());
+            let keys = artwork_keys(
+                &input,
+                &ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap(),
+                &sources(),
+            );
             assert_eq!(names(&keys), ["release_group", "barcode"]);
             let by = ExternalId::new("musicbrainz:release-group", value);
             assert_eq!(keys[0].by, PictureKey::Id(by));
@@ -575,7 +651,11 @@ mod tests {
                 }),
                 ..AlbumCoverInput::default()
             };
-            let keys = cover_keys(&input, &CoverPolicy::shipped().unwrap(), &sources());
+            let keys = artwork_keys(
+                &input,
+                &ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap(),
+                &sources(),
+            );
             names(&keys) == ["barcode"]
         };
         assert!(has_one(|_| ()));
@@ -600,8 +680,8 @@ mod tests {
             artist: "Moss Arcade",
             title: "Tin Weather",
         };
-        let policy = CoverPolicy::shipped().unwrap();
-        let of = |sources: &[_]| names(&cover_keys(&input, &policy, sources));
+        let policy = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
+        let of = |sources: &[_]| names(&artwork_keys(&input, &policy, sources));
         assert_eq!(of(&sources()), ["names", "linked_release"]);
         // One that the settings turn off is not given.
         assert_eq!(of(&sources()[1..]), ["names"]);
@@ -626,7 +706,7 @@ mod tests {
         let linked = [linked(&cd(), 1).unwrap()];
         let asked: Vec<_> = keys_of(&cd(), &linked, |_| ())
             .iter()
-            .map(CoverKey::asked_by)
+            .map(ArtworkKey::asked_by)
             .collect();
         let held = |change: fn(&mut AlbumCoverInput<'_>)| {
             let mut held = Vec::new();
@@ -667,7 +747,7 @@ mod tests {
             offer("", "z"),
             offer("b", ""),
         ];
-        let [stored] = &stored_offers(&offers)[..] else {
+        let [stored] = &stored_offers(ArtworkRole::Cover, &offers)[..] else {
             panic!("not one");
         };
         assert_eq!((stored.address.as_str(), stored.size), ("x", None));
@@ -700,14 +780,14 @@ mod tests {
                 size: None,
                 credit: Some(given),
             };
-            let stored = stored_offers(&[offer]).remove(0);
-            assert_eq!(key.picture(&stored).credit, kept);
+            let stored = stored_offers(ArtworkRole::Cover, &[offer]).remove(0);
+            assert_eq!(key.picture(ArtworkRole::Cover, &stored).credit, kept);
         }
     }
 
     #[test]
     fn linked_release_is_never_asked_about() {
-        let policy = CoverPolicy::shipped().unwrap();
+        let policy = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
         for (pictures, answer, step) in [
             (0, Answer::NotThere { at_ms: NOW }, NextStep::Done(None)),
             (
@@ -729,6 +809,7 @@ mod tests {
             let asked = Asked {
                 answer: key.first_answer(NOW),
                 key: key.key,
+                pixels: None,
             };
             assert_eq!(policy.next_step(&[asked], NOW), step);
         }
@@ -764,6 +845,46 @@ mod tests {
             media([Some("Cassette"), Some("12\" Vinyl")]),
         ] {
             assert!(!is_all_cassette(&of), "{of:?}");
+        }
+    }
+
+    /// Each service is asked by an ID, and nobody by a name.
+    #[test]
+    fn artist_is_looked_for_by_ids() {
+        let mbid = id(ARTIST, "0000000A-0000-4000-8000-000000000000");
+        let links = SubjectLinks {
+            kind: SubjectKind::Person,
+            wikidata: Some("Q42".to_owned()),
+            discogs: Some("72".to_owned()),
+        };
+        let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
+        let by = |artist: &ArtistInput<'_>| -> Vec<String> {
+            let keys = policy.rules().filter_map(|rule| artist.key_of(rule));
+            keys.map(|key| key.asked_by().value).collect()
+        };
+        let lower = "0000000a-0000-4000-8000-000000000000";
+        let mut artist = ArtistInput {
+            mbid: Some(&mbid),
+            links: Some(&links),
+        };
+        assert_eq!(by(&artist), [lower, lower, "Q42", "72"]);
+        let commons = AskedBy {
+            source: "wikimedia".to_owned(),
+            kind: KeyKind::Wikidata,
+            value: "Q41".to_owned(),
+        };
+        // They link to another item by now.
+        assert!(!artist.still_has(&commons));
+        artist.links = None;
+        assert_eq!(by(&artist), [lower, lower]);
+        assert!(artist.still_has(&commons));
+        assert_eq!(by(&ArtistInput::default()), [""; 0]);
+        for nobody in ["89ad4ac3-39f7-470e-963a-56509c546377", "no ID"] {
+            let nobody = ArtistInput {
+                mbid: Some(&id(ARTIST, nobody)),
+                links: Some(&links),
+            };
+            assert_eq!(by(&nobody), [""; 0]);
         }
     }
 }

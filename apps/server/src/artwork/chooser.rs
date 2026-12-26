@@ -1,96 +1,109 @@
-//! What a listener who chooses an album's cover is shown: the pictures there are,
+//! What a listener who chooses a picture is shown: the pictures there are,
 //! and how far each service is. It asks nobody. See "The chooser" in
 //! docs/internals/artwork.md.
 
-use ritornel_contract::{AlbumRef, ArtworkKeyState};
+use ritornel_contract::{ArtworkKeyState, ArtworkSubject};
 use ritornel_engine::artwork::{
-    CoverChoices, CoverKey, CoverPolicy, KeyKind, MissingPick, Picture, Rule, StoredAnswer,
-    cover_keys,
+    ArtworkChoices, ArtworkKey, ArtworkPolicy, ArtworkRole, KeyKind, KnownBy, MissingPick, Picture,
+    Rule, StoredAnswer, artwork_keys,
 };
-use ritornel_engine::cover_tiles::{Tiles, tiles};
+use ritornel_engine::artwork_tiles::{Tiles, tiles};
 use ritornel_engine::covers::CoverError;
-use ritornel_engine::{Error, LibraryStore, ServerStore};
+use ritornel_engine::{LibraryStore, ServerStore};
 use tokio::time::Instant;
 
-use super::{Album, look, one, pick_opens};
+use super::{Wanted, learnt_by, look, one, pick_opens};
+use crate::ArtworkRun;
 use crate::dispatch::{Core, lock};
 
-/// All that there is to choose from for one album.
+/// All that there is to choose from for one album or artist.
 #[derive(Debug)]
 pub(crate) struct Chooser {
     /// What is stored of it, and the choice in force.
-    pub(crate) choices: CoverChoices,
+    pub(crate) choices: ArtworkChoices,
     pub(crate) tiles: Tiles,
     /// Each source, what it is asked by, and how far it is.
     pub(crate) keys: Vec<(String, KeyKind, ArtworkKeyState)>,
-    /// Why a picked cover does not show, where the cache does not have it.
+    /// Why a picked picture does not show, where the cache does not have it.
     pub(crate) pick_state: Option<ArtworkKeyState>,
 }
 
-/// The chooser of this album, or of the release that its group shows. `None` when the
-/// library has no such album.
+/// The chooser of this, which for a group is that of the release that it shows. `None`
+/// when the library has no such album or artist.
 pub(crate) fn chooser(
     core: &Core,
     server: &ServerStore,
     library: &LibraryStore,
-    album: AlbumRef,
+    subject: ArtworkSubject,
 ) -> Result<Option<Chooser>, CoverError> {
-    let Some(choices) = library.cover_choices(album)? else {
+    let Some(choices) = library.artwork_choices(subject)? else {
         return Ok(None);
     };
-    let Some(album) = one(core, library, choices.record.clone())? else {
+    let Some(wanted) = one(core, library, choices.record.clone())? else {
         return Ok(None);
     };
-    let policy = match &core.services.cover_policy {
-        Some(policy) => policy.clone(),
-        None => CoverPolicy::shipped()
-            .map_err(|_| Error::Corrupt("the shipped policy of covers cannot be read"))?,
+    let shipped;
+    let policies = match &core.services.artwork_policies {
+        Some(policies) => policies,
+        None => {
+            let policies = ArtworkRun::default().policies();
+            shipped = policies.map_err(|error| CoverError::Failed(error.to_string()))?;
+            &shipped
+        }
     };
+    let policy = policies.of(wanted.of().role);
     let downloaded = choices.pictures.values().map(|picture| picture.hash);
     let pixels = core.covers().pixel_hashes(server, downloaded)?;
-    let tiles = tiles(&album.input(), &policy, &choices, &pixels);
+    let tiles = tiles(&*wanted.input(), policy, &choices, &pixels);
     let chosen = choices.chosen.as_ref();
     let pick = chosen
         .filter(|chosen| chosen.shown.is_none())
         .and_then(|chosen| {
             Some(MissingPick {
-                release: choices.record.of.release,
+                of: choices.record.of.of,
                 decision: chosen.id,
                 picked: chosen.picked.clone()?,
             })
         });
     Ok(Some(Chooser {
         tiles,
-        keys: keys(core, &album, &policy),
+        keys: keys(core, &wanted, policy),
         pick_state: pick.map(|pick| pick_state(core, &pick)),
         choices,
     }))
 }
 
-/// How far each source is with what the album can be looked for by, in the order of
+/// How far each source is with what this can be looked for by, in the order of
 /// the policy.
 fn keys(
     core: &Core,
-    album: &Album,
-    policy: &CoverPolicy,
+    wanted: &Wanted,
+    policy: &ArtworkPolicy,
 ) -> Vec<(String, KeyKind, ArtworkKeyState)> {
-    let input = album.input();
-    let services = core.services.covers.as_ref();
-    let sources = services.map(|of| &of.sources[..]).unwrap_or_default();
-    let open = cover_keys(&input, policy, sources);
+    let input = wanted.input();
+    let services = core.services.artwork.as_ref();
+    let sources = services.map(|of| of.sources_for(wanted.of().role));
+    let open = artwork_keys(&*input, policy, sources.unwrap_or_default());
+    // Nobody is asked for a picture of an artist before that is known.
+    let learns = learns(core, wanted);
+    let role = wanted.of().role;
     let state = |rule: Rule<'_>| {
+        if let Some(state) = &learns {
+            return Some(state.clone());
+        }
         let is_of =
-            |key: &&CoverKey| (key.key.source.as_str(), key.key.kind) == (rule.source, rule.kind);
+            |key: &&ArtworkKey| (key.key.source.as_str(), key.key.kind) == (rule.source, rule.kind);
         let asked = open.iter().find(is_of);
         if let Some(key) = asked {
-            return Some(state_of(core, album, key, policy, true));
+            return Some(state_of(core, wanted, key, policy, true));
         }
         if let Some(key) = input.key_of(rule) {
-            return Some(state_of(core, album, &key, policy, false));
+            return Some(state_of(core, wanted, &key, policy, false));
         }
         // Nothing leads to a linked release that nobody may ask about.
-        let is_unlinked = rule.kind == KeyKind::LinkedRelease && input.matched.is_some();
-        is_unlinked.then(|| in_the_way(core, rule.source, true))?
+        let is_matched = wanted.record.of.matched().is_some();
+        let is_unlinked = rule.kind == KeyKind::LinkedRelease && is_matched;
+        is_unlinked.then(|| in_the_way(core, (role, rule.source), true))?
     };
     let keys = policy
         .rules()
@@ -100,9 +113,9 @@ fn keys(
 
 fn state_of(
     core: &Core,
-    album: &Album,
-    key: &CoverKey,
-    policy: &CoverPolicy,
+    wanted: &Wanted,
+    key: &ArtworkKey,
+    policy: &ArtworkPolicy,
     is_taken: bool,
 ) -> ArtworkKeyState {
     use ArtworkKeyState as State;
@@ -111,10 +124,10 @@ fn state_of(
     let by = key.asked_by();
     let now_ms = core.clock_ms();
     let artwork = core.artwork();
-    let tried = artwork.looks.tried(album.record.of.release, source);
+    let tried = artwork.looks.tried(wanted.of(), source);
     // Another key of the source may be what it is asked by.
     let tried = tried.filter(|_| is_taken);
-    if tried.is_some_and(|tried| look::left(album, key, policy, &tried, now_ms).is_some()) {
+    if tried.is_some_and(|tried| look::left(wanted, key, policy, &tried, now_ms).is_some()) {
         return State::Asking;
     }
     let has_any = |answer: &StoredAnswer| {
@@ -122,30 +135,64 @@ fn state_of(
         pictures.any(|picture| picture != Picture::Dropped)
     };
     // What was said before counts, whoever may be asked now.
-    match (album.stored(&by), key.told.as_deref()) {
+    match (wanted.stored(&by), key.told.as_deref()) {
         (Some(answer), _) if has_any(answer) => return State::There,
         (_, Some([])) => return State::NotThere,
-        (Some(_), _) if look::left(album, key, policy, &Default::default(), now_ms).is_none() => {
+        (Some(_), _) if look::left(wanted, key, policy, &Default::default(), now_ms).is_none() => {
             return State::NotThere;
         }
         _ => {}
     }
-    let tried = lock(&artwork.tried)
-        .get(&(album.record.of.release, by))
-        .copied();
+    let tried = lock(&artwork.tried).get(&(wanted.of(), by)).copied();
     let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > Instant::now());
-    match in_the_way(core, source, is_taken) {
+    match in_the_way(core, (wanted.of().role, source), is_taken) {
         Some(state) => state,
         None if is_waiting => State::NotNow,
         None => State::NotAsked,
     }
 }
 
+/// How far it is to know what an artist links to, while nobody can be asked for a
+/// picture of them for want of that. While a listener has that asked, all wait for it,
+/// also where it was known before: what was found by it may change, and they are asked
+/// next.
+fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
+    use ArtworkKeyState as State;
+
+    if !matches!(wanted.record.of.known_by, KnownBy::Artist(_)) {
+        return None;
+    }
+    let services = core.services.artwork.as_ref()?;
+    let source = services.links.as_ref()?.description().key;
+    let artwork = core.artwork();
+    if artwork.looks.tried(wanted.of(), source).is_some() {
+        return Some(State::Asking);
+    }
+    if wanted.links.is_some() {
+        return None;
+    }
+    let (_, id) = wanted.to_learn(services, core.clock_ms())?;
+    let now = Instant::now();
+    let opens = lock(&core.crediting().trouble).opens(now, source);
+    let tried = (wanted.of(), learnt_by(source, &id));
+    let tried = lock(&artwork.tried).get(&tried).copied();
+    let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > now);
+    Some(if opens == Some(now) && !is_waiting {
+        State::NotAsked
+    } else {
+        State::NotNow
+    })
+}
+
 /// Why a source is not to be asked now, if it is not. `is_taken` says whether it may
 /// be asked by the key that is meant.
-fn in_the_way(core: &Core, source: &str, is_taken: bool) -> Option<ArtworkKeyState> {
-    let services = core.services.covers.as_ref();
-    let Some(service) = services.and_then(|services| services.by_key(source)) else {
+fn in_the_way(
+    core: &Core,
+    (role, source): (ArtworkRole, &str),
+    is_taken: bool,
+) -> Option<ArtworkKeyState> {
+    let services = core.services.artwork.as_ref();
+    let Some(service) = services.and_then(|services| services.by_key(role, source)) else {
         let lacks_token = core.services.lookups.lacks_token(source);
         return Some(if lacks_token {
             ArtworkKeyState::NoToken
@@ -162,10 +209,10 @@ fn in_the_way(core: &Core, source: &str, is_taken: bool) -> Option<ArtworkKeySta
     }
 }
 
-/// Why a picked cover does not show.
+/// Why a picked picture does not show.
 fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     let source = &pick.picked.source;
-    let looked_for = core.artwork().looks.tried(pick.release, source);
+    let looked_for = core.artwork().looks.tried(pick.of, source);
     if looked_for.is_some_and(|tried| !tried.contains(&look::Tried::pick(pick))) {
         return ArtworkKeyState::Asking;
     }
@@ -173,10 +220,10 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     if tried.is_some_and(|tried| tried.is_gone) {
         return ArtworkKeyState::NotThere;
     }
-    if let Some(state) = in_the_way(core, source, true) {
+    if let Some(state) = in_the_way(core, (pick.of.role, source), true) {
         return state;
     }
-    let services = core.services.covers.as_ref();
+    let services = core.services.artwork.as_ref();
     let now = Instant::now();
     match services.and_then(|services| pick_opens(core, services, pick, now)) {
         Some(at) if at > now => ArtworkKeyState::NotNow,

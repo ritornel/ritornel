@@ -17,7 +17,7 @@ use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::artwork_store::settle;
+use crate::artwork_store::{SubjectRow, settle};
 use crate::identification::{Evidence, EvidenceHashes, Releases, public_id};
 use crate::library_store::Write;
 use crate::match_decisions::{ByHand, as_seen, by_hand};
@@ -299,7 +299,7 @@ fn settle_covers<'a>(
     for release in releases {
         let row = rows.query_row([release.as_bytes()], |row| row.get("id"));
         if let Some(row) = row.optional()? {
-            settle(write, row)?;
+            settle(write, SubjectRow::cover(row))?;
         }
     }
     Ok(())

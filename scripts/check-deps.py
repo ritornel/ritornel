@@ -117,6 +117,10 @@ only("ritornel-wikimedia", "ritornel-source")
 forbid("ritornel-wikimedia", "rusqlite")
 forbid("ritornel-engine", "ritornel-wikimedia")
 
+# The faces are found in the server alone, so that the catalog, which the iOS player
+# is built with, has no model.
+forbid("ritornel-engine", "ritornel-crop")
+
 # Nor does a client build on a source of pictures.
 PICTURE_SOURCES = ("ritornel-itunes", "ritornel-fanarttv", "ritornel-theaudiodb", "ritornel-wikimedia")
 forbid("ritornelctl", *PICTURE_SOURCES)
@@ -184,13 +188,13 @@ def server_built_with(*features: str) -> list[str]:
 
 # The headless hub has no Last.fm code, no media session and no audio output, so
 # on Linux it builds with no ALSA or D-Bus library installed.
-hub = server_built_with("--features", "musicbrainz,discogs,itunes,portable-sync,extra-image-formats")
+hub = server_built_with("--features", "artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats")
 for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "souvlaki", "zbus", "windows", "cpal", "alsa", "alsa-sys", "mdns-sd"):
     if crate in hub:
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True
 
-for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
+for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", *PICTURE_SOURCES, "gif", "image-webp"):
     if crate not in hub:
         print(f"error: the headless hub is missing {crate}", file=sys.stderr)
         failed = True

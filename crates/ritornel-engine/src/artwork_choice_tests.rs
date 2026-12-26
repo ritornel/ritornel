@@ -3,17 +3,17 @@
 
 use std::collections::HashMap;
 
-use ritornel_contract::AlbumRef;
+use ritornel_contract::{AlbumRef, ArtworkSubject};
 use ritornel_domain::artwork::KeyKind;
 
 use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::artwork::{
-    AlbumCoverInput, CoverAnswer, CoverChoice, CoverChoices, CoverOffer, CoverPolicy, OfferId,
-    PickedCover,
+    AlbumCoverInput, ArtworkAnswer, ArtworkChoices, ArtworkOf, ArtworkOffer, ArtworkPolicy,
+    ArtworkRole, LookedFor as _, NewChoice, OfferId, PickedPicture,
 };
 use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, store, subject};
-use crate::cover_tiles::tiles;
+use crate::artwork_tiles::tiles;
 use crate::covers::{Covers, FetchedPicture};
 use crate::proposal_tests::{aiff, write};
 use crate::scan_tests::Rig;
@@ -49,28 +49,29 @@ fn album(references: &[&str]) -> (Rig, Covers, Id) {
     (rig, covers, of)
 }
 
-fn choices(rig: &Rig, release: Id) -> CoverChoices {
-    let of = AlbumRef::Release { id: release.into() };
-    rig.library.cover_choices(of).unwrap().unwrap()
+fn choices(rig: &Rig, release: Id) -> ArtworkChoices {
+    let album = AlbumRef::Release { id: release.into() };
+    let of = ArtworkSubject::AlbumCover { album };
+    rig.library.artwork_choices(of).unwrap().unwrap()
 }
 
-fn choose(rig: &Rig, release: Id, choice: CoverChoice) -> Result<(), Error> {
+fn choose(rig: &Rig, release: Id, choice: NewChoice) -> Result<(), Error> {
     let request = WriteRequest {
         method: "test.choose",
         command: None,
         client: None,
     };
-    let shown = (release, choices(rig, release).seen);
+    let shown = (ArtworkOf::cover(release), choices(rig, release).seen);
     let chosen = rig
         .library
-        .choose_cover(request, shown, choice, None, |_, _| String::new());
+        .choose_artwork(request, shown, choice, None, |_, _| String::new());
     chosen.map(drop)
 }
 
 /// The picture of this name that iTunes has.
-fn picked(reference: &str, bytes: Option<Vec<u8>>) -> CoverChoice {
+fn picked(reference: &str, bytes: Option<Vec<u8>>) -> NewChoice {
     let picture = bytes.map(|bytes| FetchedPicture::decode(bytes).unwrap());
-    CoverChoice::Picture(PickedCover {
+    NewChoice::Picture(PickedPicture {
         source: "itunes".to_owned(),
         asset: reference.to_owned(),
         address: format!("https://pictures.invalid/{reference}"),
@@ -150,7 +151,7 @@ fn other_art_of_the_files_goes_before_a_choice() {
     has(&mut rig, Some(&blue));
     let own = "SELECT display_image_id FROM release";
     let before = rig.rows(own);
-    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    choose(&rig, of, NewChoice::Nothing).unwrap();
     assert_eq!(
         (on_the_wall(&rig), chosen(&rig)),
         (None, vec!["-".to_owned()])
@@ -190,7 +191,7 @@ fn pick_shows_once_its_offer_is_downloaded() {
     choose(&rig, of, picked("back", None)).unwrap();
     assert_eq!(chosen(&rig), ["-"]);
     let missing = rig.library.missing_picks().unwrap();
-    assert_eq!((missing.len(), missing[0].release), (1, of));
+    assert_eq!((missing.len(), missing[0].of), (1, ArtworkOf::cover(of)));
     let back = offer(of, KeyKind::Names, "back");
     let art = store(&rig, &covers, &back, png(90, [20, 200, 30]));
     assert_eq!(on_the_wall(&rig), art);
@@ -243,7 +244,7 @@ fn restored_choice_shows_nothing_until_it_has_its_picture() {
     );
     let missing = rig.library.missing_picks().unwrap().remove(0);
     let picture = FetchedPicture::decode(png(80, RED)).unwrap();
-    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture);
+    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture, false);
     assert_eq!(on_the_wall(&rig), stored.unwrap());
     // Its offer has it too.
     let status = "SELECT status FROM artwork_offer WHERE key_kind = 'names'";
@@ -279,9 +280,9 @@ fn picture_of_an_earlier_pick_is_not_shown() {
     let (rig, covers, of) = album(&["front", "back"]);
     choose(&rig, of, picked("back", None)).unwrap();
     let missing = rig.library.missing_picks().unwrap().remove(0);
-    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    choose(&rig, of, NewChoice::Nothing).unwrap();
     let picture = FetchedPicture::decode(png(90, [20, 200, 30])).unwrap();
-    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture);
+    let stored = covers.store_picked_picture(&rig.library, &rig.server, &missing, &picture, false);
     assert_eq!(stored.unwrap(), None);
     assert_eq!(on_the_wall(&rig), None);
 }
@@ -294,8 +295,8 @@ fn choice_of_a_cover_is_no_evidence() {
     assert!(mark.is_some());
     let catalog = "SELECT catalog_revision, projected_catalog_revision FROM library_meta";
     let before = rig.rows(catalog);
-    choose(&rig, of, CoverChoice::Nothing).unwrap();
-    choose(&rig, of, CoverChoice::Automatic).unwrap();
+    choose(&rig, of, NewChoice::Nothing).unwrap();
+    choose(&rig, of, NewChoice::Automatic).unwrap();
     assert_eq!(rig.library.identification_mark().unwrap(), mark);
     assert_eq!(rig.rows(catalog), before);
 }
@@ -308,7 +309,7 @@ fn undo(rig: &Rig, decision: Id, automatic: Vec<(String, OfferId)>) -> Result<()
     };
     let undone = rig
         .library
-        .undo_cover_choice(request, decision, automatic, |_| String::new());
+        .undo_artwork_choice(request, decision, automatic, |_| String::new());
     undone.map(drop)
 }
 
@@ -353,9 +354,9 @@ fn undo_is_stale_once_a_file_of_what_it_puts_back_has_another_choice() {
     choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
     part(&mut rig, "Copper Hours");
     let (one, other) = (release(&rig, "Tin Weather"), release(&rig, "Copper Hours"));
-    choose(&rig, one, CoverChoice::Nothing).unwrap();
+    choose(&rig, one, NewChoice::Nothing).unwrap();
     let first = decision(&rig, one);
-    choose(&rig, other, CoverChoice::Nothing).unwrap();
+    choose(&rig, other, NewChoice::Nothing).unwrap();
     let undone = undo(&rig, first, Vec::new());
     assert!(matches!(undone, Err(Error::PlanStale)), "{undone:?}");
     part(&mut rig, "Tin Weather");
@@ -367,11 +368,11 @@ fn undo_puts_back_each_choice_that_was_replaced() {
     let (mut rig, _, _) = album(&["front"]);
     part(&mut rig, "Copper Hours");
     for title in ["Tin Weather", "Copper Hours"] {
-        choose(&rig, release(&rig, title), CoverChoice::Nothing).unwrap();
+        choose(&rig, release(&rig, title), NewChoice::Nothing).unwrap();
     }
     part(&mut rig, "Tin Weather");
     let both = release(&rig, "Tin Weather");
-    choose(&rig, both, CoverChoice::Nothing).unwrap();
+    choose(&rig, both, NewChoice::Nothing).unwrap();
     undo(&rig, decision(&rig, both), Vec::new()).unwrap();
     assert_eq!(chosen(&rig), [""; 0]);
     part(&mut rig, "Copper Hours");
@@ -384,7 +385,7 @@ fn undo_shows_an_automatic_cover_only_as_it_was_seen() {
     let (rig, _, of) = album(&["front"]);
     let front = || offer(of, KeyKind::Names, "front");
     for (is_seen, shows) in [(false, false), (true, true)] {
-        choose(&rig, of, CoverChoice::Nothing).unwrap();
+        choose(&rig, of, NewChoice::Nothing).unwrap();
         let mut seen = choices(&rig, of).seen;
         if !is_seen {
             seen.clear();
@@ -515,7 +516,7 @@ fn picture_goes_with_the_choice_that_alone_had_it() {
         (chosen(&rig), images(&rig)),
         (vec!["front".into()], "1".into())
     );
-    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    choose(&rig, of, NewChoice::Nothing).unwrap();
     assert_eq!(images(&rig), "0");
     lose_pictures(&rig, &covers);
     undo(&rig, decision(&rig, of), Vec::new()).unwrap();
@@ -529,7 +530,7 @@ fn pick_that_is_put_back_shows_from_the_cache() {
     let (rig, covers, of) = album(&["front"]);
     choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
     answer(&rig.library, of, KeyKind::Names, &[]);
-    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    choose(&rig, of, NewChoice::Nothing).unwrap();
     undo(&rig, decision(&rig, of), Vec::new()).unwrap();
     covers.show_held_picks(&rig.library, &rig.server).unwrap();
     let art = on_the_wall(&rig).unwrap();
@@ -541,7 +542,7 @@ fn pick_that_is_put_back_shows_from_the_cache() {
 fn replaced_pick(rig: &Rig, of: Id) -> Id {
     choose(rig, of, picked("front", Some(png(80, RED)))).unwrap();
     answer(&rig.library, of, KeyKind::Names, &[]);
-    choose(rig, of, CoverChoice::Nothing).unwrap();
+    choose(rig, of, NewChoice::Nothing).unwrap();
     assert_eq!(images(rig), "0");
     decision(rig, of)
 }
@@ -634,7 +635,7 @@ fn picture_that_only_a_waiting_pick_has_is_no_automatic_cover() {
     rig.scan();
     assert!(!is_in_force(&rig, of));
     let front = offer(of, KeyKind::Names, "front");
-    let shown = covers.show_fetched_cover(&rig.library, &rig.server, front);
+    let shown = covers.show_fetched_picture(&rig.library, &rig.server, front);
     assert!(shown.unwrap());
     answer(&rig.library, of, KeyKind::Names, &[]);
     assert_eq!(on_the_wall(&rig), None);
@@ -660,23 +661,23 @@ fn credit_without_a_link_stays_with_a_pick() {
         title: "Tin Weather",
         matched: None,
     };
-    let policy = CoverPolicy::shipped().unwrap();
+    let policy = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
     let by = policy.rules().find_map(|rule| input.key_of(rule));
     let by = by.unwrap().asked_by();
-    let answer = CoverAnswer {
+    let answer = ArtworkAnswer {
         of: subject(&rig.library, of),
         by: by.clone(),
         cassette_only: false,
-        offers: vec![CoverOffer {
+        offers: vec![ArtworkOffer {
             reference: "back".to_owned(),
             address: "https://pictures.invalid/back".to_owned(),
             size: None,
             credit: Some(("Fanart.tv".to_owned(), None)),
         }],
     };
-    assert!(rig.library.store_cover_answer(answer).unwrap());
+    assert!(rig.library.store_artwork_answer(answer).unwrap());
     let back = OfferId {
-        release: of,
+        of: ArtworkOf::cover(of),
         by,
         reference: "back".to_owned(),
     };
@@ -688,7 +689,7 @@ fn credit_without_a_link_stays_with_a_pick() {
     let credit = (source.credit.as_deref(), source.credit_url.as_deref());
     assert_eq!(credit, (Some("Fanart.tv"), None));
     let pick = tile.pick.unwrap();
-    choose(&rig, of, CoverChoice::Picture(pick.clone())).unwrap();
+    choose(&rig, of, NewChoice::Picture(pick.clone())).unwrap();
     let kept = choices(&rig, of).chosen.unwrap().picked;
     assert_eq!(kept, Some(pick));
     let shown = "SELECT credit_line, credit_url IS NULL FROM artwork_display";

@@ -160,13 +160,16 @@ enum Cover {
     /// One that the listener picked before it was downloaded, and that turned out to be
     /// the picture in its folder.
     PickedFromFolder,
+    /// The automatic one, beside a portrait of the artist that was downloaded, and a
+    /// header that the listener picked.
+    WithArtist,
 }
 
 /// Has this cover show for the only release of the stopped hub in `data_dir`.
 fn cover(data_dir: &Path, cover: Cover) {
-    use ritornel_contract::AlbumRef;
     use ritornel_engine::artwork::{
-        AskedBy, CoverAnswer, CoverChoice, CoverOffer, KeyKind, OfferId, PickedCover,
+        ArtworkAnswer, ArtworkOf, ArtworkOffer, ArtworkRole, AskedBy, KeyKind, NewChoice, OfferId,
+        PickedPicture,
     };
     use ritornel_engine::covers::{Covers, FetchedPicture};
 
@@ -175,36 +178,46 @@ fn cover(data_dir: &Path, cover: Cover) {
     let server = ServerStore::open(&path, clock.clone(), entropy.clone()).unwrap();
     let hub = server.identity().unwrap().unwrap().server_id;
     let library = LibraryStore::open(&data_dir.join("library.db"), hub, clock, entropy).unwrap();
-    let release = library.identifiable().unwrap().unwrap().releases[0].0;
-    let by = AskedBy {
-        source: "invented".to_owned(),
-        kind: KeyKind::Names,
-        value: "names".to_owned(),
+    let release = ArtworkOf::cover(library.identifiable().unwrap().unwrap().releases[0].0);
+    let covers = Covers::new(&data_dir.join("cache")).unwrap();
+    // Has a picture offered, and gives what names it.
+    let offered = |of: ArtworkOf, kind: KeyKind| {
+        let by = AskedBy {
+            source: "invented".to_owned(),
+            kind,
+            value: "key".to_owned(),
+        };
+        let offer = ArtworkOffer {
+            reference: "front".to_owned(),
+            address: "https://pictures.invalid/front".to_owned(),
+            size: None,
+            credit: None,
+        };
+        let answer = ArtworkAnswer {
+            of: library.artwork_record(of).unwrap().unwrap().of,
+            by: by.clone(),
+            cassette_only: false,
+            offers: vec![offer],
+        };
+        assert!(library.store_artwork_answer(answer).unwrap());
+        let reference = "front".to_owned();
+        OfferId { of, by, reference }
     };
-    let offer = CoverOffer {
-        reference: "front".to_owned(),
-        address: "https://pictures.invalid/front".to_owned(),
-        size: None,
-        credit: None,
+    let store = |of: &OfferId, picture: &FetchedPicture| {
+        let state = library.artwork_record(of.of).unwrap().unwrap().of;
+        let stored = covers.store_fetched_picture(&library, &server, &state, of.clone(), picture);
+        assert!(stored.unwrap().is_some());
     };
-    let answer = CoverAnswer {
-        of: library.cover_record(release).unwrap().unwrap().of,
-        by: by.clone(),
-        cassette_only: false,
-        offers: vec![offer],
-    };
-    library.store_cover_answer(answer).unwrap();
-    let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
-    let pick = |hash: Option<String>| {
-        let of = AlbumRef::Release { id: release.into() };
-        let seen = library.cover_choices(of).unwrap().unwrap().seen;
-        let picked = PickedCover {
+    let pick = |of: ArtworkOf, picture: Option<&FetchedPicture>| {
+        let subject = ritornel_contract::ArtworkTarget::from(of).into();
+        let seen = library.artwork_choices(subject).unwrap().unwrap().seen;
+        let picked = PickedPicture {
             source: "invented".to_owned(),
             asset: "front".to_owned(),
             address: "https://pictures.invalid/front".to_owned(),
             credit: None,
             link: None,
-            hash,
+            hash: picture.map(|of| ritornel_contract::hex::encode(&of.content_hash())),
             width: None,
             height: None,
             found_by: None,
@@ -215,31 +228,39 @@ fn cover(data_dir: &Path, cover: Cover) {
             command: None,
             client: None,
         };
-        let (seen, choice) = ((release, seen), CoverChoice::Picture(picked));
-        let chosen = library.choose_cover(request, seen, choice, None, |_, _| String::new());
+        let (seen, choice) = ((of, seen), NewChoice::Picture(picked));
+        let chosen = library.choose_artwork(request, seen, choice, None, |_, _| String::new());
         chosen.unwrap();
     };
+    let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
+    let front = offered(release, KeyKind::Names);
     if cover == Cover::PickedFromFolder {
-        pick(None);
+        pick(release, None);
     }
-    let front = OfferId {
-        release,
-        by,
-        reference: "front".to_owned(),
-    };
-    let covers = Covers::new(&data_dir.join("cache")).unwrap();
-    let album = library.cover_record(release).unwrap().unwrap().of;
-    let of = front.clone();
-    let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture);
-    assert!(stored.unwrap().is_some());
+    store(&front, &picture);
     if cover != Cover::PickedFromFolder {
-        let shown = covers.show_fetched_cover(&library, &server, front);
+        let shown = covers.show_fetched_picture(&library, &server, front);
         assert!(shown.unwrap());
     }
     if cover == Cover::Picked {
-        pick(Some(ritornel_contract::hex::encode(
-            &picture.content_hash(),
-        )));
+        pick(release, Some(&picture));
+    }
+    if cover == Cover::WithArtist {
+        let artists = library.list_artists(&ListParams::default()).unwrap();
+        let id = artists.items[0].artist_id.into();
+        let of = |role| ArtworkOf { role, id };
+        // Each is a picture of its own, as crops are.
+        let cut = |made_by| {
+            let whole = ritornel_engine::covers::decode(PICTURE).unwrap();
+            FetchedPicture::cut_out(PICTURE, &whole, (9, 9), made_by).unwrap()
+        };
+        let portrait = offered(of(ArtworkRole::Portrait), KeyKind::Names);
+        store(&portrait, &cut("portrait"));
+        let shown = covers.show_fetched_picture(&library, &server, portrait);
+        assert!(shown.unwrap());
+        let (header, picture) = (of(ArtworkRole::Header), cut("header"));
+        store(&offered(header, KeyKind::Names), &picture);
+        pick(header, Some(&picture));
     }
 }
 
@@ -398,6 +419,11 @@ async fn restored_pick_matches_documented_allowances() {
 #[tokio::test]
 async fn restored_pick_shows_from_a_file() {
     restore_matches(Cover::PickedFromFolder).await;
+}
+
+#[tokio::test]
+async fn restored_hub_with_pictures_of_an_artist_matches() {
+    restore_matches(Cover::WithArtist).await;
 }
 
 async fn restore_matches(shows: Cover) {
@@ -608,6 +634,7 @@ async fn restore_matches(shows: Cover) {
 
         let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
+        let has_artist = shows == Cover::WithArtist;
         let kept = |what: &str| {
             let kept = format!("SELECT count(*) FROM artwork_display WHERE {what}");
             count(&read_only(&restored_dir.join("library.db")), &kept)
@@ -618,11 +645,13 @@ async fn restore_matches(shows: Cover) {
         );
         assert_eq!(kept("image_id IS NOT NULL"), i64::from(is_in_folder));
         // What says which picture the picked cover is, is an offer of its own.
-        let picks = usize::from(shows == Cover::Picked);
+        let picks = usize::from(matches!(shows, Cover::Picked | Cover::WithArtist));
+        // Of the artist there are a portrait and a header besides.
+        let pictures = if has_artist { 3 } else { 1 };
         let mut expected = BTreeMap::from([
-            ("library.artwork_display", 1),
-            ("library.artwork_offer", 1 + picks),
-            ("library.image", 1),
+            ("library.artwork_display", pictures),
+            ("library.artwork_offer", pictures + picks),
+            ("library.image", pictures),
             ("library.library_meta", 1),
             ("library.library_revision", 2),
             ("library.library_setting", 3),

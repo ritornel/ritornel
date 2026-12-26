@@ -282,12 +282,12 @@ pub(crate) struct CoreServices {
     pub(crate) online: Option<crate::identifying::Online>,
     /// Who is asked who made the library's albums. None when `online` is.
     pub(crate) credits: Option<crate::crediting::CreditServices>,
-    /// Who is asked for covers. None when online lookups are off for this run, or
+    /// Who is asked for pictures. None when online lookups are off for this run, or
     /// nobody may be asked.
-    pub(crate) covers: Option<crate::artwork::CoverServices>,
-    /// Which cover comes before which, also with lookups off. None is the policy as
-    /// shipped.
-    pub(crate) cover_policy: Option<ritornel_engine::artwork::CoverPolicy>,
+    pub(crate) artwork: Option<crate::artwork::ArtworkServices>,
+    /// Which picture comes before which, also with lookups off. None are the policies
+    /// as shipped.
+    pub(crate) artwork_policies: Option<crate::covers::ArtworkPolicies>,
     /// What the settings have of all three.
     pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is
@@ -1608,8 +1608,8 @@ impl Core {
         if let Some(credits) = &self.services.credits {
             credits.stop();
         }
-        if let Some(covers) = &self.services.covers {
-            covers.stop();
+        if let Some(artwork) = &self.services.artwork {
+            artwork.stop();
         }
         for session in sessions.open.values() {
             session.close();
@@ -6773,6 +6773,7 @@ mod tests {
         // next hello advances revision and reflects both fields consistently.
         uplink.answered_for_test(crate::uplink::HubInfo {
             permissions: vec![Permission::LibraryRead],
+            image_sizes: IMAGE_SIZES.to_vec(),
             contract_version: CONTRACT_VERSION,
             min_contract_version: MIN_CONTRACT_VERSION,
             capabilities: vec![capability::LINK.to_owned()],
