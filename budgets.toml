@@ -154,9 +154,9 @@
 # shared UI to release modal focus on dismissal.
 # Reading the ID3 chunk of a WAV file, keeping a file without its album artist
 # with the rest of its album, telling the file before a disc's first track, and
-# suggesting albums by the logs of discs ripped without their gaps add 268: 134
-# in the domain, 70 in the audio reader, 61 in the catalogue and 3 in the engine.
-max_shipped_loc = 245751
+# suggesting albums by the logs of discs ripped without their gaps add 284: 142
+# in the domain, 71 in the audio reader, 68 in the catalogue and 3 in the engine.
+max_shipped_loc = 245767
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -369,10 +369,10 @@ shipped = true
 # numbered 0 add 233.
 # The search by name in the policy, what it searches for and the order of what it
 # finds, and the comparison of files with tracks add 449.
-# An album artist taken from the rest of the album adds 77, layouts of files
-# without their gaps and with one before the first track 47, and one artist
+# An album artist taken from the rest of the album adds 82, layouts of files
+# without their gaps and with one before the first track 50, and one artist
 # written in several ways 10.
-max_loc = 14424
+max_loc = 14432
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -387,8 +387,8 @@ shipped = true
 # What a release can be compared with, the state of its match, the filter of
 # albums by that, and the media of a stored match add 227.
 # Discs whose files lack their gaps, and the file before a disc's first track,
-# add 61.
-max_loc = 16740
+# add 68.
+max_loc = 16747
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

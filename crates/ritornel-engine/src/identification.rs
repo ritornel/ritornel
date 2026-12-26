@@ -620,7 +620,8 @@ async fn by_toc(
     let mut complete = true;
     for disc in &evidence.discs {
         // Those of one disc have the same lengths, which are what is compared.
-        // One that no disc can have is not sent.
+        // Only those of files without their gaps may differ, and then the first
+        // is sent. One that no disc can have is not.
         let Some(toc) = disc.tocs.iter().find(|toc| toc.disc_id().is_some()) else {
             continue;
         };

@@ -877,34 +877,30 @@ fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
 /// the folder, where these are more and all name the same one. A file before
 /// track 1 whose album artist is [`UNKNOWN`] lacks one. Any other takes it only
 /// if the files are plainly one album: their numbers make up whole discs, or the
-/// album is of various artists and the file says it is on a compilation. What an
-/// answer or a correction gave a file stays.
+/// album is of various artists and the file says it is on a compilation. A file
+/// with the ID of another album artist takes none, and what an answer or a
+/// correction gave a file stays.
 fn adopt_credits(items: &[&Item], own: &mut [Option<CreditSpec>]) {
-    let mut albums: BTreeMap<(&str, String), Vec<usize>> = BTreeMap::new();
+    let mut albums: BTreeMap<(&str, String), Vec<(usize, &Item)>> = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
         if let Some(album) = &item.facts.album {
             let key = (item.folder.as_str(), normalize(album));
-            albums.entry(key).or_default().push(index);
+            albums.entry(key).or_default().push((index, item));
         }
     }
     let unknown = normalize(UNKNOWN);
     for members in albums.into_values() {
-        let members: Vec<(usize, &Item)> = members
-            .into_iter()
-            .filter_map(|index| Some((index, *items.get(index)?)))
-            .collect();
+        let numbers = numbers_on_discs(&members);
         let mut lacking = Vec::new();
         let mut given = Vec::new();
-        for (index, item) in &members {
+        for ((index, item), (_, number)) in members.iter().zip(&numbers) {
             let is_held = item.held.contains(&"album_artist");
             match own.get(*index).and_then(Option::as_ref) {
-                None if !is_held => lacking.push((*index, false, item.facts.compilation)),
+                None if !is_held => lacking.push((*index, false, &item.facts)),
                 Some(credit)
-                    if !is_held
-                        && is_before_first(&item.facts)
-                        && normalize(&credit.text) == unknown =>
+                    if !is_held && *number == Some(0) && normalize(&credit.text) == unknown =>
                 {
-                    lacking.push((*index, true, item.facts.compilation));
+                    lacking.push((*index, true, &item.facts));
                 }
                 Some(credit) => given.push(credit),
                 None => {}
@@ -921,10 +917,14 @@ fn adopt_credits(items: &[&Item], own: &mut [Option<CreditSpec>]) {
         let Some(credit) = shared_credit(given.into_iter().cloned().collect()) else {
             continue;
         };
-        let is_various = names::is_various(&names::letters(&credit.text));
-        let is_whole = are_whole_discs(members.iter().map(|(_, item)| &item.facts));
-        for (index, is_unknown, compilation) in lacking {
-            if (is_unknown || is_whole || is_various && compilation)
+        let ids = artist_ids(&credit);
+        let is_various = names::is_various(&names::plain(&credit.text));
+        let is_whole = are_whole_discs(&numbers);
+        for (index, is_unknown, facts) in lacking {
+            let is_another =
+                !facts.album_artist_mbids.is_empty() && facts.album_artist_mbids != ids;
+            if !is_another
+                && (is_unknown || is_whole || is_various && facts.compilation)
                 && let Some(own) = own.get_mut(index)
             {
                 *own = Some(credit.clone());
@@ -933,24 +933,33 @@ fn adopt_credits(items: &[&Item], own: &mut [Option<CreditSpec>]) {
     }
 }
 
-/// Whether a file holds what a disc has before its first track. It is numbered
-/// 0, though some rippers do that in its name alone and tag it as track 1.
-fn is_before_first(facts: &Facts) -> bool {
-    facts.track == Some(0) || (facts.track, facts.track_inferred) == (Some(1), Some(0))
+/// The disc and the track number of each of an album's files. One that names no
+/// disc is on the first. A file before the first track is numbered 0. Some
+/// rippers do that in its name alone and tag it as track 1, so it is one only
+/// beside the disc's real track 1, and not where a correction gave the number.
+fn numbers_on_discs(files: &[(usize, &Item)]) -> Vec<(i64, Option<i64>)> {
+    let disc = |facts: &Facts| facts.disc.unwrap_or(1);
+    let is_named_0 = |item: &Item| {
+        (item.facts.track, item.facts.track_inferred) == (Some(1), Some(0))
+            && !item.held.contains(&"track_number")
+    };
+    let firsts = files.iter().map(|(_, item)| item);
+    let firsts = firsts.filter(|item| item.facts.track == Some(1) && !is_named_0(item));
+    let with_first: BTreeSet<i64> = firsts.map(|item| disc(&item.facts)).collect();
+    let numbered = files.iter().map(|(_, item)| {
+        let disc = disc(&item.facts);
+        let is_before = is_named_0(item) && with_first.contains(&disc);
+        (disc, if is_before { Some(0) } else { item.facts.track })
+    });
+    numbered.collect()
 }
 
 /// Whether files are numbered as all of the tracks of one or more discs, each
-/// once and from 1 with none missing. One before the first may be there too. A
-/// file that names no disc is on the first.
-fn are_whole_discs<'a>(mut files: impl Iterator<Item = &'a Facts>) -> bool {
+/// once and from 1 with none missing. One before the first may be there too.
+fn are_whole_discs(numbers: &[(i64, Option<i64>)]) -> bool {
     let mut discs: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
-    let each_once = files.all(|facts| {
-        let number = if is_before_first(facts) {
-            Some(0)
-        } else {
-            facts.track
-        };
-        let disc = discs.entry(facts.disc.unwrap_or(1)).or_default();
+    let each_once = numbers.iter().all(|(disc, number)| {
+        let disc = discs.entry(*disc).or_default();
         number.is_some_and(|number| disc.insert(number))
     });
     each_once
@@ -960,27 +969,27 @@ fn are_whole_discs<'a>(mut files: impl Iterator<Item = &'a Facts>) -> bool {
         })
 }
 
+/// The MusicBrainz IDs of the artists a credit names.
+fn artist_ids(spec: &CreditSpec) -> Vec<&str> {
+    let ids = spec.names.iter().filter_map(|(key, ..)| match key {
+        ArtistKey::Mbid(id) => Some(id.as_str()),
+        ArtistKey::Name(_) => None,
+    });
+    ids.collect()
+}
+
 /// The credit an album's files share, given each file's track credit, all
 /// written alike, in first-seen order. Files whose credits name artists by
 /// ID must name the same IDs, or they share none: a file with no IDs only
 /// lacks them. Of the credits with IDs, or else of all, the most usual is
 /// shared, and among equals the first-seen.
 fn shared_credit(specs: Vec<CreditSpec>) -> Option<CreditSpec> {
-    fn ids(spec: &CreditSpec) -> Vec<&str> {
-        spec.names
-            .iter()
-            .filter_map(|(key, ..)| match key {
-                ArtistKey::Mbid(id) => Some(id.as_str()),
-                ArtistKey::Name(_) => None,
-            })
-            .collect()
-    }
     let (backed, bare): (Vec<CreditSpec>, Vec<CreditSpec>) = specs.into_iter().partition(|spec| {
         spec.names
             .iter()
             .any(|(key, ..)| matches!(key, ArtistKey::Mbid(_)))
     });
-    let mut known = backed.iter().map(ids);
+    let mut known = backed.iter().map(artist_ids);
     if let Some(first) = known.next()
         && known.any(|other| other != first)
     {

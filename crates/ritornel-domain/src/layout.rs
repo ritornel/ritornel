@@ -330,14 +330,28 @@ pub struct Layout {
     /// The file at each position of a rip log's layout, if the folder has as
     /// many files as it has tracks and some lack the gap at their end. A drive
     /// may leave the gaps out and still log the whole disc. Such lengths only
-    /// suggest a disc, so `tracks` is empty then, and this is empty where any
-    /// layout of the folder has its files exactly.
+    /// suggest a disc, so `tracks` is empty then, and this is empty where a
+    /// layout beside it that is not provisional has its files exactly.
     pub gapless: Vec<SourceItemKey>,
     /// The file of the audio before the first track, if that and the tracks'
     /// files are there: the one file as long as that audio that is numbered 0,
     /// by its name or its tags. Its name counts first, as some rippers tag it as
     /// track 1.
     pub pregap: Option<SourceItemKey>,
+}
+
+impl Layout {
+    /// Whether it surely is the disc's and has its files to the sector.
+    fn is_exact(&self) -> bool {
+        !self.provisional && (!self.tracks.is_empty() || self.whole_file.is_some())
+    }
+
+    /// Whether it says where on the disc this file is.
+    fn has(&self, file: SourceItemKey) -> bool {
+        let of_tracks = self.tracks.iter().chain(&self.gapless);
+        let mut placed = of_tracks.chain(&self.whole_file).chain(&self.pregap);
+        placed.any(|item| *item == file)
+    }
 }
 
 /// The layouts of one folder's files.
@@ -417,20 +431,14 @@ pub fn layouts(
         {
             let items: Vec<&Sidecar> = items.iter().collect();
             let any_present = folder.files.iter().any(|file| file.present);
-            let covers_folder = |placed: &[SourceItemKey]| {
-                !placed.is_empty()
-                    && folder
-                        .files
-                        .iter()
-                        .all(|file| (any_present && !file.present) || placed.contains(&file.item))
+            let any_exact = layouts.iter().any(Layout::is_exact);
+            let covers_folder = |layout: &Layout| {
+                let mut files = folder.files.iter();
+                (layout.is_exact() || !any_exact && !layout.gapless.is_empty())
+                    && files.all(|file| any_present && !file.present || layout.has(file.item))
             };
             for layout in describe(&folder.files, &items) {
-                let fits = covers_folder(&layout.tracks)
-                    || layout
-                        .whole_file
-                        .is_some_and(|whole| covers_folder(&[whole]));
-                if fits
-                    && !layout.provisional
+                if covers_folder(&layout)
                     && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
                 {
                     layouts.push(layout);
@@ -599,8 +607,7 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
             _ => None,
         };
     }
-    let is_exact = |layout: &Layout| !layout.tracks.is_empty() || layout.whole_file.is_some();
-    let any_exact = layouts.iter().any(is_exact);
+    let any_exact = layouts.iter().any(Layout::is_exact);
     for layout in &mut layouts {
         layout.pregap = pregap_file(files, &layout.toc);
         let of_log = layout.found.iter().any(|(of, _)| *of == Method::Log);

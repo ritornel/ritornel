@@ -139,6 +139,85 @@ fn hidden_track_tagged_as_the_first_is_none_of_another_length() {
 }
 
 #[test]
+fn file_of_another_album_is_not_the_hidden_track() {
+    let mut rig = with_hidden(&[("TPE2", "Moss Arcade"), ("TRCK", "1")], &[]);
+    let tags = [("TALB", "Copper Hours"), ("TRCK", "1")];
+    let path = format!("{FOLDER}/00 - Tin Overture.aiff");
+    write(&mut rig, &path, &aiff(320, 40, &tags));
+    rig.scan();
+    let other = &evidence(&rig)["Copper Hours"].album.files[0];
+    assert_eq!((other.hidden, other.number), (false, Some(1)));
+}
+
+/// These files, and one of 320 sectors that is named as if before them and
+/// tagged as track 1, all of the release that [`tagged`] has, with a sidecar.
+fn beside_a_first(songs: &[Song], sidecar: &str, text: &str) -> Evidence {
+    let mut rig = Rig::new();
+    let id = format!("MusicBrainz Album Id\0{TAGGED}");
+    let tags = [("TALB", "Tin Weather"), ("TXXX", &*id)];
+    files(&mut rig, FOLDER, songs, 10, &tags);
+    let first = [
+        ("TIT2", "Tin Overture"),
+        ("TPE1", "Moss Arcade"),
+        ("TRCK", "1"),
+    ];
+    let path = format!("{FOLDER}/00 - Tin Overture.aiff");
+    write(
+        &mut rig,
+        &path,
+        &aiff(320, 40, &[&first[..], &tags].concat()),
+    );
+    write(&mut rig, &format!("{FOLDER}/{sidecar}"), text.as_bytes());
+    rig.scan();
+    only(&rig)
+}
+
+fn any_hidden(evidence: &Evidence) -> bool {
+    evidence.album.files.iter().any(|of| of.hidden)
+}
+
+/// The log only suggests a disc, so it may not make four files fit a release of
+/// three tracks, which the files' own ID would then attach.
+#[tokio::test]
+async fn disc_without_its_gaps_tells_no_hidden_track() {
+    let (_, fake) = tagged(&LOGGED);
+    let by_id = "disc_id.on = false\ntoc.on = false";
+    let logged = log(&LOGGED, 320);
+    for text in ["", &logged] {
+        let evidence = beside_a_first(&GAPLESS, "rip.log", text);
+        assert_eq!(evidence.discs.len(), usize::from(!text.is_empty()));
+        assert!(!any_hidden(&evidence));
+        let found = found_by(by_id, &evidence, &fake).await.unwrap();
+        let misfit = nothing(Some("file_identifier"), Misfit::TrackCount);
+        assert_eq!(found, misfit, "{text}");
+    }
+    // It does where the files have their gaps.
+    let exact = beside_a_first(&LOGGED, "rip.log", &logged);
+    assert!(any_hidden(&exact));
+    let found = found_by(by_id, &exact, &fake).await.unwrap();
+    assert_eq!(attached(found).0, "file_identifier");
+}
+
+#[test]
+fn sheet_of_another_disc_tells_no_hidden_track() {
+    let mut sheet = String::new();
+    for (number, (title, _)) in (1..).zip(FIRST) {
+        let gap = if number == 1 {
+            "    PREGAP 00:04:20\n"
+        } else {
+            ""
+        };
+        sheet.push_str(&format!(
+            "FILE \"{number:0>2} {title}.aiff\" WAVE\n  TRACK {number:0>2} AUDIO\n\
+             {gap}    INDEX 01 00:00:00\n"
+        ));
+    }
+    assert!(any_hidden(&beside_a_first(&FIRST, "a.cue", &sheet)));
+    let other = format!("REM DISCID 12345678\n{sheet}");
+    assert!(!any_hidden(&beside_a_first(&FIRST, "a.cue", &other)));
+}
+
+#[test]
 fn compilation_that_lacks_one_album_artist_keeps_its_disc() {
     let mut rig = Rig::new();
     let artists = ["Ada Wren", "Ninefold", "Fern Depot"];

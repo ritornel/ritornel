@@ -901,20 +901,14 @@ fn reference_quadratic_layouts(
         {
             let items: Vec<&Sidecar> = items.iter().collect();
             let any_present = folder.files.iter().any(|file| file.present);
-            let covers_folder = |placed: &[SourceItemKey]| {
-                !placed.is_empty()
-                    && folder
-                        .files
-                        .iter()
-                        .all(|file| (any_present && !file.present) || placed.contains(&file.item))
+            let any_exact = layouts.iter().any(Layout::is_exact);
+            let covers_folder = |layout: &Layout| {
+                let mut files = folder.files.iter();
+                (layout.is_exact() || !any_exact && !layout.gapless.is_empty())
+                    && files.all(|file| any_present && !file.present || layout.has(file.item))
             };
             for layout in describe(&folder.files, &items) {
-                let fits = covers_folder(&layout.tracks)
-                    || layout
-                        .whole_file
-                        .is_some_and(|whole| covers_folder(&[whole]));
-                if fits
-                    && !layout.provisional
+                if covers_folder(&layout)
                     && !layouts.iter().any(|had| had.disc_id == layout.disc_id)
                 {
                     layouts.push(layout);
@@ -1148,13 +1142,52 @@ mod gapless {
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|layout| layout.gapless.is_empty()));
     }
+
+    /// The sheet has these files to the sector, but prints another disc's ID.
+    #[test]
+    fn sheet_of_another_disc_does_not_count_as_exact() {
+        let files = short_by(GAPS);
+        let sheet =
+            cue_per_track(&files).replacen("    INDEX", "    PREGAP 00:04:20\n    INDEX", 1);
+        let beside = |sheet: &str| {
+            let log = sidecar(1, "a.log", &eac_table(320));
+            let sheet = sidecar(2, "a.cue", sheet);
+            let found = one("a", files.clone(), vec![("a", log), ("a", sheet)]);
+            let [log, cue] = <[_; 2]>::try_from(found).unwrap();
+            assert_eq!((cue.toc.starts[0], cue.tracks.len()), (320, 6));
+            (cue.provisional, log.gapless.len())
+        };
+        let other = format!("REM DISCID 12345678\n{sheet}");
+        assert_eq!(beside(&other), (true, 6));
+        assert_eq!(beside(&sheet), (false, 0));
+    }
+
+    #[test]
+    fn log_above_the_folder_counts() {
+        let above = || ("Set", sidecar(1, "Set.log", &eac_table(0)));
+        let found = one("Set/CD1", short_by(GAPS), vec![above()]);
+        assert_eq!((found.len(), found[0].gapless.len()), (1, 6));
+        // Not beside a sheet that has the files exactly.
+        let sheet = sidecar(2, "a.cue", &cue_per_track(&short_by(GAPS)));
+        let found = one("Set/CD1", short_by(GAPS), vec![above(), ("Set/CD1", sheet)]);
+        assert_eq!((found.len(), found[0].tracks.len()), (1, 6));
+    }
 }
 
 mod pregap {
     use super::*;
 
     /// The spec's files with one before them, named and numbered so.
-    fn with(name: &str, track: Option<u64>, sectors: u64, mut files: Vec<AudioFile>) -> Layout {
+    fn with(name: &str, track: Option<u64>, sectors: u64, files: Vec<AudioFile>) -> Layout {
+        logged(after(name, track, sectors, files), 320)
+    }
+
+    fn after(
+        name: &str,
+        track: Option<u64>,
+        sectors: u64,
+        mut files: Vec<AudioFile>,
+    ) -> Vec<AudioFile> {
         let before = AudioFile {
             item: item_key(100),
             name: name.to_owned(),
@@ -1164,7 +1197,18 @@ mod pregap {
             present: true,
         };
         files.insert(0, before);
-        logged(files, 320)
+        files
+    }
+
+    #[test]
+    fn log_above_the_folder_covers_it() {
+        for files in [spec_files(), short_by([75; 6])] {
+            let files = after("00 - Hidden Track.flac", Some(1), 320, files);
+            let above = |shift| vec![("Set", sidecar(1, "Set.log", &eac_table(shift)))];
+            let found = one("Set/CD1", files.clone(), above(320));
+            assert_eq!((found.len(), found[0].pregap), (1, Some(item_key(100))));
+            assert_eq!(one("Set/CD1", files, above(321)), []);
+        }
     }
 
     #[test]

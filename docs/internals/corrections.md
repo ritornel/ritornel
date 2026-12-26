@@ -21,7 +21,7 @@ Bytes are stored as found. Rip logs come as UTF-16 with a byte order mark, as UT
 
 ### Reading a layout
 
-`layout::layouts` (`LAYOUT_VERSION = 4`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
+`layout::layouts` (`LAYOUT_VERSION = 4`) is a pure function from each folder's audio files and the sidecars near it to that folder's layouts. A folder's own sidecars count, and those in a folder inside it that holds no audio. The sidecars of a folder above it that holds no audio count only for a layout that covers every present audio file in the folder (or every audio file when none are present — either placing every file at a track position or as the pregap, or matching a single whole-disc image), as one log of a two-disc set does. Each layout is found in one or more ways (`Method`):
 
 | Method | From | Checked by |
 |---|---|---|
@@ -37,8 +37,8 @@ Two layouts of one folder's files that disagree are both kept, such as a drive's
 
 Two more things are read for identification alone, and no proposal rests on them:
 
-- **Files without their gaps (`Layout::gapless`).** A drive may leave out the gaps between tracks and still log the whole disc, whose table counts each gap with the track before it. When no layout of the folder has its files exactly, a log's layout places files that are each as long as their track or up to 600 sectors (8 seconds) shorter. There must be as many files as tracks, besides one of the pregap, and exactly one for each position. The gaps that a log lists are not read: not every log has them, and their lines are in the language of the program.
-- **The file before the first track (`Layout::pregap`).** A layout's sectors count from the start of the disc's audio, without the lead-in, so what is before the first track is as long as that track's start. It is the one file of just that length whose name begins with `00`, or whose tag numbers it 0. Its name counts whatever its tag says, as some rippers tag it as track 1. The files of the tracks must be there as well.
+- **Files without their gaps (`Layout::gapless`).** A drive may leave out the gaps between tracks and still log the whole disc, whose table counts each gap with the track before it. When no layout of the folder has its files exactly, not counting a provisional one, a log's layout places files that are each as long as their track or up to 600 sectors (8 seconds) shorter. There must be as many files as tracks, besides one of the pregap, and exactly one for each position. The gaps that a log lists are not read: not every log has them, and their lines are in the language of the program.
+- **The file before the first track (`Layout::pregap`).** A layout's sectors count from the start of the disc's audio, without the lead-in, so what is before the first track is as long as that track's start. It is the one file of just that length whose name begins with `00`, or whose tag numbers it 0. Its name counts whatever its tag says, as some rippers tag it as track 1. The files of the tracks must be there as well. Identification goes by it only where the layout has those files exactly and is not provisional.
 
 ### Derivation
 

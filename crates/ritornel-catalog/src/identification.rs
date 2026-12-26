@@ -179,7 +179,7 @@ impl Releases {
         let (library, _) = load_in(connection)?;
         let mut numbers = file_numbers(&library);
         let layouts = read_discs(connection)?;
-        let pregaps = pregaps(&layouts, &library);
+        let pregaps = pregaps(&layouts, &library, &files);
         for (file, first) in &pregaps {
             let disc = numbers.get(first).and_then(|(disc, _)| *disc);
             numbers.insert(*file, (disc, Some(0)));
@@ -344,34 +344,42 @@ fn most_first(names: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// The files of what is before the first track of their disc, each with the file
-/// of that track. The layout tells them, whatever number their tags have. One
-/// that a listener gave a number keeps it.
-fn pregaps(layouts: &[InRamDisc], library: &Library) -> HashMap<SourceItemKey, SourceItemKey> {
+/// of that track. The layout tells them, whatever number their tags have. Only
+/// one that is surely the disc's and has its files to the sector does, as a file
+/// so marked may let its album be attached. One of another release than the first
+/// track stays as it is, and so does one that a listener gave a number.
+fn pregaps(
+    layouts: &[InRamDisc],
+    library: &Library,
+    files: &BTreeMap<Id, Vec<Track>>,
+) -> BTreeMap<SourceItemKey, SourceItemKey> {
     let numbered = library.items.iter();
     let numbered = numbered.filter(|item| item.held.contains(&"track_number"));
-    let numbered: HashSet<SourceItemKey> = numbered.map(|item| item.id).collect();
-    let found = layouts.iter().filter_map(|layout| {
-        let exact = layout.items.first().map(|(_, item)| item);
-        let first = exact.or(layout.gapless.first())?;
-        let [file, first] = [layout.pregap?, *first].map(SourceItemKey::from_raw);
-        (!numbered.contains(&file)).then_some((file, first))
+    let numbered: HashSet<i64> = numbered.map(|item| item.id.raw()).collect();
+    let releases = files.iter().flat_map(|(release, tracks)| {
+        let files = tracks.iter().flat_map(|track| &track.files);
+        files.map(move |file| (*file, *release))
     });
+    let releases: HashMap<i64, Id> = releases.collect();
+    let known = layouts.iter().filter(|layout| !layout.provisional);
+    let found = known.filter_map(|layout| {
+        let (file, (_, first)) = (layout.pregap?, *layout.items.first()?);
+        let is_beside = releases.get(&file)? == releases.get(&first)?;
+        (is_beside && !numbered.contains(&file)).then_some([file, first])
+    });
+    let found = found.map(|both| both.map(SourceItemKey::from_raw).into());
     found.collect()
 }
 
 /// Puts each of the `pregaps` right before the first track of its disc, where
-/// both are among these files of a release.
-fn put_before_first(files: &mut Vec<Copies>, pregaps: &HashMap<SourceItemKey, SourceItemKey>) {
-    let place_of = |files: &[Copies], file: SourceItemKey| {
-        files.iter().position(|copies| copies.contains(&file.raw()))
-    };
-    let mut there: Vec<_> = pregaps
-        .iter()
-        .filter(|(file, _)| place_of(files, **file).is_some())
-        .collect();
-    there.sort_unstable();
-    for (file, first) in there {
-        let (Some(from), Some(to)) = (place_of(files, *file), place_of(files, *first)) else {
+/// they are among these files of a release.
+fn put_before_first(files: &mut Vec<Copies>, pregaps: &BTreeMap<SourceItemKey, SourceItemKey>) {
+    for (file, first) in pregaps {
+        let place_of = |file: &SourceItemKey| {
+            let mut files = files.iter();
+            files.position(|copies| copies.contains(&file.raw()))
+        };
+        let (Some(from), Some(to)) = (place_of(file), place_of(first)) else {
             continue;
         };
         if from != to {
@@ -401,11 +409,12 @@ fn discs(files: &BTreeMap<Id, Vec<Copies>>, layouts: &[InRamDisc]) -> HashMap<Id
         let layouts = layouts.iter();
         layouts.filter(|of| !of.provisional && !of.whole_file)
     };
-    let exact = known().map(|of| {
+    let exact = known().filter(|of| !of.items.is_empty()).map(|of| {
         let files = of.items.iter().map(|(_, item)| *item);
         (of, files.collect::<Vec<_>>(), false)
     });
-    let gapless = known().map(|of| (of, of.gapless.clone(), true));
+    let gapless = known().filter(|of| !of.gapless.is_empty());
+    let gapless = gapless.map(|of| (of, of.gapless.clone(), true));
     // By their files, in the order of the disc.
     let mut found: HashMap<Id, BTreeMap<Vec<usize>, Disc>> = HashMap::new();
     for (layout, items, gapless) in exact.chain(gapless) {

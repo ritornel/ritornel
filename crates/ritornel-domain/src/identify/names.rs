@@ -10,7 +10,7 @@ use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
 /// A name by its letters and digits alone: without accents, capitals,
 /// spaces, a "the" before other words, or the number in brackets that some
 /// services tell artists of one name apart by.
-pub(super) fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let text = without_number(text).replace('&', "and").replace('$', "s");
     // The iota that some Greek vowels carry is an accent here, and a "&" or
     // "_" that another character stands for is no letter.

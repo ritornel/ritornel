@@ -5275,10 +5275,12 @@ mod adopted_album_artist {
 
     #[test]
     fn track_that_says_it_is_on_a_compilation_needs_no_whole_disc() {
-        let others = || [2, 3, 5].map(|number| track(number).by("Various"));
-        let flagged = track(1).with(|facts| facts.compilation = true);
-        assert_eq!(credits([flagged].into_iter().chain(others())), ["Various"]);
-        let bare = [track(1)].into_iter().chain(others());
+        let by = |artist| [2, 3, 5].map(|number| track(number).by(artist));
+        for artist in ["Various", "Various_Artists"] {
+            let flagged = track(1).with(|facts| facts.compilation = true);
+            assert_eq!(credits([flagged].into_iter().chain(by(artist))), [artist]);
+        }
+        let bare = [track(1)].into_iter().chain(by("Various"));
         assert_eq!(credits(bare), ["Ada Wren", "Various"]);
     }
 
@@ -5349,6 +5351,53 @@ mod adopted_album_artist {
         for file in [before(4, 4, "Unknown Artist"), before(0, 0, "Ninefold")] {
             assert_eq!(with(file).len(), 2);
         }
+    }
+
+    /// Nothing but its name says that it is not track 1 itself.
+    #[test]
+    fn only_first_track_is_no_hidden_one() {
+        let rest = [2, 3].map(|number| track(number).by("Moss Arcade"));
+        let files = [before(1, 0, "Unknown Artist")].into_iter().chain(rest);
+        assert_eq!(credits(files), ["Moss Arcade", "Unknown Artist"]);
+    }
+
+    #[test]
+    fn file_with_the_id_of_another_artist_stays_apart() {
+        let by_id = |file: File, id: &str| {
+            file.with(|facts| {
+                facts.album = Some("Greatest Hits".to_owned());
+                facts.album_artist_mbids = vec![id.to_owned()];
+            })
+        };
+        let blue_gull = |number| by_id(track(number).by("Blue Gull"), "art-b");
+        let hidden = || before(1, 0, "Unknown Artist");
+        // Track 1 of the album, the same named as if before it, and one that is.
+        for (what, file, numbers) in [
+            ("no name", track(1), &[2, 3][..]),
+            ("unknown", hidden(), &[2, 3]),
+            ("unknown before track 1", hidden(), &[1, 2, 3]),
+        ] {
+            let others = numbers.iter().map(|number| blue_gull(*number));
+            let found = credits([by_id(file, "art-a")].into_iter().chain(others));
+            assert_eq!(found.len(), 2, "{what}: {found:?}");
+        }
+        for (file, numbers) in [(track(1), &[2, 3][..]), (hidden(), &[1, 2, 3])] {
+            let others = numbers.iter().map(|number| blue_gull(*number));
+            let found = credits([by_id(file, "art-b")].into_iter().chain(others));
+            assert_eq!(found, ["Blue Gull"]);
+        }
+    }
+
+    #[test]
+    fn number_that_a_correction_gave_makes_no_hidden_track() {
+        let mut world = World::default();
+        world.add(before(1, 0, "Unknown Artist"));
+        for number in 1..=3 {
+            world.add(track(number).by("Moss Arcade"));
+        }
+        assert_eq!(world.clone().settle().releases.len(), 1);
+        world.library.items[0].held = vec!["track_number"];
+        assert_eq!(world.settle().releases.len(), 2);
     }
 
     #[test]

@@ -16,7 +16,7 @@ const MAX_TAG_BYTES: u64 = crate::MAX_PICTURE_BYTES as u64;
 
 /// The first ID3 chunk of a WAV file that has a tag or a picture, wherever in
 /// the file it is. `None` for any other file, and where a chunk before it does
-/// not end within the file. It leaves `source` at any place.
+/// not end within the file. `source` must be seekable, and is left at any place.
 pub(crate) fn id3(source: &mut dyn MediaSource) -> std::io::Result<Option<MetadataRevision>> {
     match find(source) {
         // The file is shorter than it was.
@@ -26,8 +26,7 @@ pub(crate) fn id3(source: &mut dyn MediaSource) -> std::io::Result<Option<Metada
 }
 
 fn find(source: &mut dyn MediaSource) -> Result<Option<MetadataRevision>, Error> {
-    let total = source.byte_len().filter(|_| source.is_seekable());
-    let Some(total) = total.filter(|total| *total >= 12) else {
+    let Some(total) = source.byte_len().filter(|total| *total >= 12) else {
         return Ok(None);
     };
     let mut header = [0; 12];
@@ -39,12 +38,11 @@ fn find(source: &mut dyn MediaSource) -> Result<Option<MetadataRevision>, Error>
     ) {
         return Ok(None);
     }
-    let mut at = 12;
+    let mut at = 12_u64;
     for _ in 0..MAX_CHUNKS {
-        let body = at + 8;
-        if body > total {
+        let Some(body) = at.checked_add(8).filter(|body| *body <= total) else {
             break;
-        }
+        };
         let mut chunk = [0; 8];
         source.seek(SeekFrom::Start(at))?;
         source.read_exact(&mut chunk)?;
@@ -66,7 +64,10 @@ fn find(source: &mut dyn MediaSource) -> Result<Option<MetadataRevision>, Error>
             }
         }
         // A chunk of an odd size is followed by a byte that its size leaves out.
-        at = body + size + size % 2;
+        let Some(next) = body.checked_add(size + size % 2) else {
+            break;
+        };
+        at = next;
     }
     Ok(None)
 }
