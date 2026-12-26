@@ -19,7 +19,7 @@ use crate::{DISC_INCLUDES, MAX_PAGES, MAX_REPLY_BYTES, MusicBrainz, PAGE_LIMIT, 
 /// The sectors before a disc's audio, which a table of contents counts.
 const LEAD_IN: u64 = 150;
 
-/// The most releases that MusicBrainz finds close to a table of contents.
+/// At this many releases the reported count may still be a lower bound.
 const CLOSEST: usize = 25;
 
 /// Raised when [`read_disc`] or [`read_close`] would read the same reply
@@ -35,8 +35,8 @@ struct Disc {
     releases: Vec<Release>,
 }
 
-/// A page of the releases close to a table of contents, how many there are in
-/// all, and how many come before the page.
+/// A page of the releases close to a table of contents, how many are known
+/// so far, and how many come before the page.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Close {
@@ -102,7 +102,7 @@ pub fn read_disc(disc_id: &str, reply: &Reply) -> Result<Vec<DiscRelease>, Error
 }
 
 /// Reads one page of the reply to a lookup by a table of contents: how many
-/// releases there are in all, how many come before the page, and those on it.
+/// releases are known so far, how many come before the page, and those on it.
 /// With none close there is a page of none, and no 404.
 pub fn read_close(reply: &Reply) -> Result<(usize, usize, Vec<DiscRelease>), Error> {
     let close: Close = parsed(reply)?;
@@ -223,11 +223,9 @@ impl MusicBrainz {
         )
     }
 
-    /// A page ends early when its releases have many tracks, so it is the
-    /// count that says whether another follows. MusicBrainz stops looking at
-    /// the 25 closest releases, and counts no more than those: a count of that
-    /// many may have left some out, and no page has them. So may a higher one,
-    /// should the limit ever be raised.
+    /// A page can end early when its releases have many tracks. The count can
+    /// grow with the offset, so follow it even across short pages. A full
+    /// window of results cannot establish that no other release fits.
     async fn ask_close(&self, toc: &Toc, priority: Priority) -> Result<CloseReleases, Error> {
         if !can_be_a_disc(toc) {
             return Err(Error::source(
@@ -236,36 +234,44 @@ impl MusicBrainz {
         }
         let mut lookup = self.client.join(priority);
         let mut releases: Vec<DiscRelease> = Vec::new();
-        let mut all = None;
+        let mut editions = HashSet::new();
+        let mut seen_count = 0;
         let mut budget = MAX_REPLY_BYTES;
         for _ in 0..MAX_PAGES {
             let path = Self::close_path(toc, releases.len());
-            let reply = lookup.get(&path, budget).await?;
-            budget = budget.saturating_sub(reply.body.len());
+            let reply = match lookup.get(&path, budget).await {
+                Err(error) if error.is_too_large() && !releases.is_empty() => break,
+                reply => reply?,
+            };
+            budget -= reply.body.len();
             let (count, offset, page) = tokio::task::spawn_blocking(move || read_close(&reply))
                 .await
                 .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
-            let ended = page.is_empty();
-            // Each page is of the answer that the first began.
-            if offset != releases.len() || *all.get_or_insert(count) != count {
-                break;
+            if offset != releases.len()
+                || count < seen_count
+                || page.len() > PAGE_LIMIT
+                || offset + page.len() > count
+                || page.is_empty() && offset < count
+                || page.iter().any(|of| !editions.insert(of.edition.clone()))
+            {
+                return Err(unexpected("pages that do not add up"));
             }
+            seen_count = count;
             releases.extend(page);
             if releases.len() == count {
-                let editions: HashSet<_> = releases.iter().map(|of| &of.edition).collect();
-                if editions.len() < count {
-                    break;
-                }
                 return Ok(CloseReleases {
                     releases,
                     complete: count < CLOSEST,
                 });
             }
-            if ended || releases.len() > count {
+            if budget == 0 {
                 break;
             }
         }
-        Err(unexpected("pages that do not add up"))
+        Ok(CloseReleases {
+            releases,
+            complete: false,
+        })
     }
 }
 
@@ -632,12 +638,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sliding_count_reaches_every_reported_release() {
+        let pages = [
+            (0, 25, 3),
+            (3, 28, 2),
+            (5, 30, 2),
+            (7, 32, 8),
+            (15, 40, 9),
+            (24, 49, 11),
+            (35, 59, 22),
+            (57, 59, 2),
+        ];
+        let pages = pages.map(|(at, count, len)| (at, page(count, at, at..at + len)));
+        let (close, asked) = close_in(&pages).await;
+        let close = close.unwrap();
+        let ids: HashSet<_> = close.releases.iter().map(|of| &of.edition).collect();
+        assert_eq!((asked, close.releases.len(), ids.len()), (8, 59, 59));
+        assert!(!close.complete);
+    }
+
+    #[tokio::test]
     async fn pages_that_do_not_go_together_are_a_failure() {
         for (first, second) in [
-            // The count changes: to what there is, or to what there was.
+            // The count falls, even to the number already read.
             (page(25, 0, 0..20), page(24, 20, 20..24)),
             (page(25, 0, 0..20), page(20, 20, 0..0)),
-            (page(25, 0, 0..20), page(26, 20, 20..26)),
+            (page(25, 0, 0..20), page(28, 20, 19..22)),
             // The page is from another place.
             (page(24, 0, 0..20), page(24, 21, 20..24)),
             (page(24, 0, 0..20), page(24, 0, 20..24)),
@@ -656,6 +682,7 @@ mod tests {
             );
             assert_eq!(asked, 2);
         }
+        close_in(&[(0, page(26, 0, 0..26))]).await.0.unwrap_err();
         // Nor does the first start anywhere else.
         close_in(&[(0, page(1, 1, 0..1))]).await.0.unwrap_err();
     }
@@ -668,8 +695,9 @@ mod tests {
             (at, page.to_string())
         };
         let (close, _) = close_in(&[padded(0, 0..2), padded(2, 2..4)]).await;
-        let why = close.unwrap_err().to_string();
-        assert_eq!(why, "MusicBrainz's reply was too large");
+        let close = close.unwrap();
+        assert_eq!(close.releases.len(), 2);
+        assert!(!close.complete);
     }
 
     #[tokio::test]
@@ -692,8 +720,9 @@ mod tests {
             (MAX_PAGES, MAX_PAGES)
         );
         let (close, asked) = close_in(&pages(MAX_PAGES + 1).collect::<Vec<_>>()).await;
-        close.unwrap_err();
-        assert_eq!(asked, MAX_PAGES);
+        let close = close.unwrap();
+        assert_eq!((close.releases.len(), asked), (MAX_PAGES, MAX_PAGES));
+        assert!(!close.complete);
     }
 
     #[tokio::test]

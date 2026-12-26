@@ -156,7 +156,10 @@
 # with the rest of its album, telling the file before a disc's first track, and
 # suggesting albums by the logs of discs ripped without their gaps add 284: 142
 # in the domain, 71 in the audio reader, 68 in the catalogue and 3 in the engine.
-max_shipped_loc = 245771
+# Search cooldowns and reply limits (76), MusicBrainz paging and search (6),
+# fit and upgrade rules (19), identification decisions (11) and job warnings
+# (10) add 122 lines.
+max_shipped_loc = 245893
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -372,7 +375,8 @@ shipped = true
 # An album artist taken from the rest of the album adds 82, layouts of files
 # without their gaps and with one before the first track 54, and one artist
 # written in several ways 10.
-max_loc = 14436
+# Medium rejections, direct link lengths and version 7 suggestions add 19.
+max_loc = 14455
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -399,7 +403,8 @@ shipped = true
 # The step that searches by name, a suggestion that ends no search, and what a
 # listener picks an album from add 378 (12320 -> 12698).
 # Only suggesting an album by a disc whose files lack their gaps adds 3.
-max_loc = 12701
+# Skipping redundant searches and retaining earlier rejections add 11.
+max_loc = 12712
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -437,7 +442,8 @@ shipped = true
 # Its key and its name add 2, and which IDs are of its releases 3.
 # The search by name, the list of an album's editions, their readers and how a
 # query is written add 223.
-max_loc = 1227
+# Following rising counts and queuing name searches separately add 6.
+max_loc = 1233
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -487,7 +493,8 @@ shipped = true
 # A release's disambiguation, apart from its album's notes, adds 2.
 # Finding an album by name and listing its editions, and telling a busy service
 # from another failure, add 51.
-max_loc = 997
+# Search cooldowns and distinguishing oversized replies add 76.
+max_loc = 1073
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

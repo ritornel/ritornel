@@ -438,7 +438,11 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
             let Some((end, failed)) = carry(pass, state).await else {
                 return;
             };
-            let named = |(id, why)| (ReleaseId::from(id).to_string(), "failed", why);
+            warn_failures(&failed);
+            let named = |(id, (album, Failed { step, error }))| {
+                let why = format!("{album}: {error} ({step})");
+                (ReleaseId::from(id).to_string(), "failed", why)
+            };
             unanswered = failed.into_iter().map(named).collect();
             end
         }
@@ -448,9 +452,18 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
     finish(core, (job.id, job.public_id), end, unanswered).await;
 }
 
+/// Keep album names in the job detail. Only the service error goes in the log.
+type Failures = BTreeMap<Id, (String, Failed)>;
+
+fn warn_failures(failures: &Failures) {
+    if let Some((_, Failed { step, error })) = failures.values().next() {
+        warn!(failed = failures.len(), step, %error, "some albums could not be identified");
+    }
+}
+
 /// Carries out a pass, and remembers what it left. Returns how it ended, and
 /// the releases that a lookup failed for, or nothing as the server stops.
-async fn carry(pass: Pass, state: &mut State) -> Option<(End, BTreeMap<Id, String>)> {
+async fn carry(pass: Pass, state: &mut State) -> Option<(End, Failures)> {
     let (end, failed) = match carried(pass.run()).await {
         (End::Stopping, None) => return None,
         (end, None) => (end, BTreeMap::new()),
@@ -488,7 +501,7 @@ struct Pass {
     pending: BTreeMap<Id, EvidenceHashes>,
     /// The releases that a lookup failed for, and why. They are not tried
     /// again by this pass.
-    failed: BTreeMap<Id, String>,
+    failed: Failures,
     /// The decisions that are yet to be stored.
     batch: Arc<BTreeMap<Id, StoredDecision>>,
     /// When decisions were last stored, or this began.
@@ -604,12 +617,12 @@ impl Pass {
             Err(Failed { step, error }) => {
                 debug!(release = %release, step, %error, "a release was not identified");
                 let album = evidence.album.names.first().map_or("", String::as_str);
-                self.failed
-                    .insert(release, format!("{album}: {error} ({step})"));
                 self.running.progress.failed += 1;
                 if *unanswered >= UNANSWERED_IN_A_ROW {
                     end = Err(End::Failed(error.to_string()));
                 }
+                self.failed
+                    .insert(release, (album.to_owned(), Failed { step, error }));
             }
         }
         self.running.save_progress().await?;

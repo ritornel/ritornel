@@ -240,8 +240,10 @@ mod tests {
         };
         let none = json!({"release-count": 0, "release-offset": 0, "releases": []});
         fake.reply("-", 200, &none.to_string());
-        let unknown = said("search", "nothing", json!("no_candidate"));
+        // An empty name search adds nothing to the earlier TOC result.
+        let unknown = said("toc", "nothing", json!("no_candidate"));
         assert_eq!(only(identified(&data, &fake)), unknown);
+        assert!(fake.seen().last().unwrap().path.contains("?query="));
 
         let mut tie = reply();
         let mut other = tie["releases"][0].clone();

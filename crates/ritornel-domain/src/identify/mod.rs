@@ -439,6 +439,8 @@ struct Edition {
     told: Candidate,
     /// Whether all of it fits.
     whole: Result<Fitted, Misfit>,
+    /// Why the closest medium named by a disc ID failed to fit on its own.
+    medium_misfit: Misfit,
     /// The discs it has, by their order.
     discs: BTreeSet<usize>,
     /// The discs whose files fit a medium of it alone, each with that medium.
@@ -492,14 +494,19 @@ impl<'a> DiscSearch<'a> {
             let told = &edition.told;
             // Only an ID says which medium a disc is.
             let named = is_disc.iter().flatten().filter(|_| limits.named);
-            let fits = named.filter(|of| fit(&disc, &told.part(&[**of]), limits).is_ok());
-            let alone: Vec<_> = fits.map(|medium| (place, *medium)).collect();
+            for &medium in named {
+                match fit(&disc, &told.part(&[medium]), limits) {
+                    Ok(_) => {
+                        edition.alone.insert((place, medium));
+                    }
+                    Err(why) => edition.medium_misfit = edition.medium_misfit.max(why),
+                }
+            }
             let may_be = is_disc.unwrap_or_else(|| (0..told.media.len()).collect());
             let is_on = |whole| may_be.iter().any(|of| told.on(*of, whole) == files);
             if edition.whole.as_ref().is_ok_and(is_on) {
                 edition.discs.insert(place);
             }
-            edition.alone.extend(alone);
         }
         self.discs.push(files.to_vec());
         Ok(())
@@ -529,6 +536,7 @@ impl<'a> DiscSearch<'a> {
             Entry::Occupied(had) => Ok(had.into_mut()),
             Entry::Vacant(new) => Ok(new.insert(Edition {
                 whole: fitted(self.album, &told, self.step.limits()),
+                medium_misfit: Misfit::NoCandidate,
                 told,
                 discs: BTreeSet::new(),
                 alone: BTreeSet::new(),
@@ -587,6 +595,9 @@ impl<'a> DiscSearch<'a> {
                 return Ok((whole.fit, edition.told.clone()));
             }
             Ok(_) => Misfit::Discs,
+            Err(Misfit::TrackCount) if edition.told.media.len() > 1 => {
+                Misfit::TrackCount.max(edition.medium_misfit)
+            }
             Err(misfit) => *misfit,
         };
         let part = self.part(edition, &[]).ok_or(misfit)?;

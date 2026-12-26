@@ -309,6 +309,7 @@ pub struct Error {
 enum Lasting {
     Denied,
     Unreadable,
+    TooLarge,
 }
 
 /// What failed.
@@ -396,7 +397,12 @@ impl Error {
 
     /// Whether the reply came and cannot be read by this version of its reader.
     pub fn is_unreadable(&self) -> bool {
-        self.lasting == Some(Lasting::Unreadable)
+        matches!(self.lasting, Some(Lasting::Unreadable | Lasting::TooLarge))
+    }
+
+    /// Whether the reply exceeded the caller's byte allowance.
+    pub fn is_too_large(&self) -> bool {
+        self.lasting == Some(Lasting::TooLarge)
     }
 }
 
