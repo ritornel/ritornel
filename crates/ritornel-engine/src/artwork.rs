@@ -7,6 +7,9 @@ use std::sync::Arc;
 pub use ritornel_catalog::artwork_store::{
     AskedBy, CoverAnswer, CoverOffer, CoverRecord, CoverSubject, OfferId, StoredAnswer,
 };
+pub use ritornel_catalog::cover_decisions::{
+    ChosenCover, CoverChoice, CoverChoices, MissingPick, PickedCover, StoredPicture,
+};
 pub use ritornel_domain::artwork::{
     Answer, Asked, At, CoverPolicy, Key, KeyKind, NextStep, Picture, Rule,
 };
@@ -191,8 +194,7 @@ pub fn kept_keys(
     };
     let left = policy.rules().filter(|rule| !is_asked(rule));
     let keys = left.filter_map(|rule| {
-        let (by, names) = album.by(rule.kind, rule.source)?;
-        let key = CoverKey::new(rule, by, names, None);
+        let key = album.key_of(rule)?;
         let stored = answers.iter().find(|of| of.by == key.asked_by())?;
         let mut pictures = stored.offers.iter().map(|(_, picture)| *picture);
         pictures.any(|of| of == Picture::Stored).then_some(key)
@@ -207,6 +209,12 @@ impl AlbumCoverInput<'_> {
     pub fn still_has(&self, by: &AskedBy) -> bool {
         let key = self.by(by.kind, &by.source);
         key.is_some_and(|(key, _)| stored_value(&key) == by.value)
+    }
+
+    /// The key of a rule, whether its source may be asked or not.
+    pub fn key_of(&self, rule: Rule<'_>) -> Option<CoverKey> {
+        let (by, names) = self.by(rule.kind, rule.source)?;
+        Some(CoverKey::new(rule, by, names, None))
     }
 
     /// What a source is asked by, and the release that this names, where it names

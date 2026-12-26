@@ -30,6 +30,7 @@
 #[macro_use]
 mod open;
 mod album_credits;
+mod artwork;
 mod command;
 mod corrections;
 mod device;
@@ -56,6 +57,11 @@ pub mod transcode;
 pub use album_credits::{
     AlbumCredits, CreditEntry, CreditHeading, CreditPage, CreditProvider, CreditRole,
     CreditSection, CreditState, MAX_CREDITS_BYTES, MAX_ENTRY_ROLES, TrackSpan,
+};
+pub use artwork::{
+    ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce, ArtworkKeyProgress,
+    ArtworkKeyState, ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkTile,
+    ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ArtworkUndone,
 };
 pub use transcode::{
     JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome, TranscodeParams,

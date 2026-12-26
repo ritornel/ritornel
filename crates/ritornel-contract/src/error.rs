@@ -149,7 +149,8 @@ open_enum! {
         ScanRunning = "scan_running",
         /// MusicBrainz lookups are turned off.
         LookupsOff = "lookups_off",
-        /// That album is chosen for the release already. Since contract 21.
+        /// That album is chosen for the release already, or that cover. Since
+        /// contract 21.
         AlreadyChosen = "already_chosen",
         /// No disc is there to look up.
         NoDiscs = "no_discs",

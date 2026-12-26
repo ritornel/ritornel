@@ -1,0 +1,414 @@
+//! What a listener has an album show, and what becomes of that.
+
+use ritornel_contract::{ErrorCode, RpcError};
+
+use super::*;
+
+impl Rig {
+    fn chooser(&self, n: u32) -> Value {
+        self.call("artwork.offers", json!({"ref": self.tile(n)["ref"]}))
+    }
+
+    /// Has every service asked about the album number `n`, and waits for them.
+    pub(super) async fn looked(&self, n: u32) -> Value {
+        self.look(n);
+        self.look_is_over(n).await;
+        self.chooser(n)
+    }
+
+    pub(super) fn look(&self, n: u32) -> bool {
+        let params = json!({"commandId": self.command(),
+            "releaseId": ritornel_contract::ReleaseId::from(self.page(n).release_id)});
+        self.call("artwork.look", params)["looking"] == true
+    }
+
+    pub(super) async fn look_is_over(&self, n: u32) {
+        until("looked", || {
+            let is_asking = |key: &Value| key["state"] == "asking";
+            !self.chooser(n)["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(is_asking)
+        })
+        .await;
+    }
+
+    fn command(&self) -> CommandId {
+        self.core.new_id().unwrap().into()
+    }
+
+    /// Chooses for an album whose covers were seen like this.
+    fn choose_cover(&self, seen: &Value, choice: Value) -> Result<Value, RpcError> {
+        let params = json!({"commandId": self.command(), "releaseId": seen["releaseId"],
+            "seen": seen["seen"], "choice": choice});
+        let chosen = self.answer("artwork.choose", params)?;
+        assert!(chosen["libraryRevision"].is_u64(), "{chosen}");
+        Ok(chosen["decisionId"].clone())
+    }
+
+    /// The same as the covers of the album number 1 are now.
+    fn chooses(&self, choice: Value) -> Value {
+        self.choose_cover(&self.chooser(1), choice).unwrap()
+    }
+
+    /// Picks the cover of the album number 1 that this service has, as nth.
+    fn picks(&self, source: &str, nth: usize) -> Value {
+        let offers = self.chooser(1);
+        let tiles = offers["tiles"].as_array().unwrap().iter();
+        let mut of_source = tiles.filter(|tile| tile["sources"][0]["key"] == source);
+        let tile = of_source.nth(nth).unwrap();
+        self.chooses(json!({"type": "tile", "tileId": tile["tileId"]}))
+    }
+
+    fn undoes(&self, decision: &Value) -> Result<Value, RpcError> {
+        let params = json!({"commandId": self.command(), "decisionId": decision,
+            "seen": self.chooser(1)["seen"]});
+        self.answer("artwork.undo", params)
+    }
+
+    /// What is in force, and which tiles are chosen.
+    fn in_force(&self) -> (String, Vec<bool>) {
+        let offers = self.chooser(1);
+        let tiles = offers["tiles"].as_array().unwrap().iter();
+        let chosen = tiles.map(|tile| tile["isChosen"] == true).collect();
+        (offers["inForce"].as_str().unwrap().to_owned(), chosen)
+    }
+
+    fn own_art(&self) -> Vec<String> {
+        self.rows(
+            "SELECT coalesce(hex(p.content_hash), 'none') FROM release r
+             LEFT JOIN image p ON p.id = r.display_image_id",
+        )
+    }
+
+    async fn scanned_until(&self, what: &str, is_so: impl Fn(&Self) -> bool) {
+        self.rescan();
+        until(what, || !self.core.is_scanning() && is_so(self)).await;
+    }
+
+    fn cover_file(&self) -> std::path::PathBuf {
+        self.scratch.path().join("music/Album 1/cover.png")
+    }
+}
+
+fn is_stale(answer: Result<Value, RpcError>) -> bool {
+    answer.is_err_and(|error| error.known_kind() == ErrorCode::PlanStale)
+}
+
+/// An album that the archive has two covers for and iTunes another, each downloaded.
+/// The first shows.
+async fn choosing() -> Rig {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let fronts = [("1", RED), ("2", GREEN)];
+    fakes.has_fronts(&format!("release/{}", release_id(1)), &fronts);
+    fakes.has_fronts(&format!("release-group/{}", group_id(1)), &fronts[..1]);
+    fakes.has_albums("search", &[("Album 1", BLUE)]);
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    rig.settled().await;
+    rig.looked(1).await;
+    rig.settled().await;
+    rig
+}
+
+#[tokio::test]
+async fn each_act_is_undone() {
+    let mut rig = choosing().await;
+    let shows = async |colour| is_near(rig.colour(1).await, colour);
+    assert!(shows(RED).await);
+    assert_eq!(rig.in_force(), ("automatic".into(), vec![false; 3]));
+    let tiles = rig.chooser(1)["tiles"].clone();
+    let sizes = tiles.as_array().unwrap().iter();
+    let sizes = sizes.map(|of| (of["width"].clone(), of["isAutomatic"].clone()));
+    let expected = [true, false, false].map(|is_first| (json!(80), json!(is_first)));
+    assert_eq!(sizes.collect::<Vec<_>>(), expected);
+
+    let before = rig.chooser(1);
+    let second = rig.picks("coverartarchive", 1);
+    assert!(shows(GREEN).await);
+    let page = rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
+    let source = json!({"source": "coverartarchive", "editionUnsure": false});
+    assert_eq!(page["coverSource"], source);
+    let offers = rig.chooser(1);
+    let art = json!(rig.page(1).tile.image_id);
+    assert_eq!(art, offers["tiles"][1]["imageId"]);
+    assert_eq!(offers["decisionId"], second);
+    assert_eq!(rig.in_force(), ("picked".into(), vec![false, true, false]));
+    // It was another state that this one was shown.
+    let none = json!({"type": "none"});
+    assert!(is_stale(rig.choose_cover(&before, none.clone())));
+    rig.undoes(&second).unwrap();
+    assert!(shows(RED).await);
+    assert_eq!(rig.in_force().0, "automatic");
+    let twice = rig.undoes(&second).unwrap_err();
+    assert_eq!(twice.known_kind(), ErrorCode::Invalid);
+
+    // One choice in place of another, which its undo puts back.
+    rig.picks("itunes", 0);
+    assert!(shows(BLUE).await);
+    let nothing = rig.chooses(none);
+    assert_eq!(rig.page(1).tile.image_id, None);
+    assert_eq!(rig.page(1).cover_source, None);
+    assert_eq!(rig.in_force(), ("none".into(), vec![false; 3]));
+    rig.undoes(&nothing).unwrap();
+    assert!(shows(BLUE).await);
+    assert_eq!(rig.in_force(), ("picked".into(), vec![false, false, true]));
+
+    let automatic = rig.chooses(json!({"type": "automatic"}));
+    assert!(shows(RED).await);
+    assert_eq!(rig.in_force().0, "automatic");
+    rig.undoes(&automatic).unwrap();
+    assert!(shows(BLUE).await);
+    // What came after it stands.
+    assert!(is_stale(rig.undoes(&automatic)));
+    assert!(is_stale(rig.undoes(&nothing)));
+    assert_eq!(rig.in_force().0, "picked");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn what_is_chosen_already_is_refused() {
+    let mut rig = choosing().await;
+    let refused = |choice: Value| {
+        let answer = rig.choose_cover(&rig.chooser(1), choice).unwrap_err();
+        assert_eq!(answer.known_kind(), ErrorCode::Conflict);
+    };
+    refused(json!({"type": "automatic"}));
+    rig.chooses(json!({"type": "none"}));
+    refused(json!({"type": "none"}));
+    rig.picks("itunes", 0);
+    let tile = rig.chooser(1)["tiles"][2]["tileId"].clone();
+    refused(json!({"type": "tile", "tileId": tile}));
+    let unknown = json!({"type": "tile", "tileId": "0"});
+    let unknown = rig.choose_cover(&rig.chooser(1), unknown).unwrap_err();
+    assert_eq!(unknown.known_kind(), ErrorCode::Invalid);
+    rig.stop().await;
+}
+
+/// A client that lost the reply sends the same command again.
+#[tokio::test]
+async fn command_sent_again_is_answered_as_before() {
+    let mut rig = choosing().await;
+    let seen = rig.chooser(1);
+    let params = json!({"commandId": rig.command(), "releaseId": seen["releaseId"],
+        "seen": seen["seen"], "choice": {"type": "none"}});
+    let first = rig.call("artwork.choose", params.clone());
+    assert_eq!(rig.call("artwork.choose", params), first);
+    let undo = json!({"commandId": rig.command(), "decisionId": first["decisionId"],
+        "seen": rig.chooser(1)["seen"]});
+    let undone = rig.call("artwork.undo", undo.clone());
+    assert_eq!(rig.call("artwork.undo", undo), undone);
+    let choices = "SELECT kind FROM curation_decision ORDER BY id";
+    assert_eq!(rig.rows(choices), ["cover_choice", "withdraw"]);
+    rig.stop().await;
+}
+
+/// With lookups off nothing looks for a cover, and what shows without a choice does
+/// all the same.
+#[tokio::test]
+async fn automatic_cover_comes_back_while_lookups_are_off() {
+    let mut rig = choosing().await;
+    rig.reopen(OFF, "").await;
+    rig.start();
+    let pick = rig.picks("itunes", 0);
+    rig.chooses(json!({"type": "automatic"}));
+    assert!(is_near(rig.colour(1).await, RED));
+    rig.chooses(json!({"type": "none"}));
+    assert!(is_stale(rig.undoes(&pick)));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn choice_over_own_art_is_for_display_alone() {
+    let mut rig = choosing().await;
+    std::fs::write(rig.cover_file(), png([90, 90, 10])).unwrap();
+    rig.scanned_until("own art", |rig| rig.page(1).cover_source.is_none())
+        .await;
+    let own = rig.own_art();
+    let offers = rig.chooser(1);
+    let first = &offers["tiles"][0];
+    assert_eq!(
+        (&first["tileId"], &first["kind"]),
+        (&json!("own"), &json!("own"))
+    );
+    assert_eq!(
+        (&first["isAutomatic"], &first["sources"]),
+        (&json!(true), &json!([]))
+    );
+    assert_eq!(rig.in_force(), ("own".into(), vec![false; 4]));
+    rig.picks("itunes", 0);
+    assert!(is_near(rig.colour(1).await, BLUE));
+    assert_eq!(rig.own_art(), own);
+    // The files' own is what shows without a choice.
+    rig.chooses(json!({"type": "tile", "tileId": "own"}));
+    assert!(is_near(rig.colour(1).await, [90, 90, 10]));
+    assert_eq!(rig.in_force().0, "own");
+    rig.chooses(json!({"type": "none"}));
+    assert_eq!(rig.page(1).tile.image_id, None);
+    assert_eq!(rig.own_art(), own);
+    rig.stop().await;
+}
+
+/// It is the later word, and the pick waits until it goes.
+#[tokio::test]
+async fn art_that_comes_after_a_pick_goes_before_it() {
+    let mut rig = choosing().await;
+    rig.picks("itunes", 0);
+    std::fs::write(rig.cover_file(), png([90, 90, 10])).unwrap();
+    rig.scanned_until("own art", |rig| rig.in_force().0 == "own")
+        .await;
+    assert!(is_near(rig.colour(1).await, [90, 90, 10]));
+    std::fs::remove_file(rig.cover_file()).unwrap();
+    rig.scanned_until("picked", |rig| rig.in_force().0 == "picked")
+        .await;
+    assert!(is_near(rig.colour(1).await, BLUE));
+    rig.stop().await;
+}
+
+/// The archive and Discogs have the very same file, and iTunes the same pixels in
+/// another.
+#[tokio::test]
+async fn same_picture_from_two_sources_is_one_tile() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    fakes.prints(1, Some(RED));
+    let fronts = [("1", RED), ("2", GREEN)];
+    fakes.has_fronts(&format!("release/{}", release_id(1)), &fronts);
+    fakes.has_fronts(&format!("release-group/{}", group_id(1)), &fronts[..1]);
+    fakes.has_albums("search", &[("Album 1", RED)]);
+    let other_bytes = [png(RED), vec![0; 9]].concat();
+    let file = "image/thumb/search1/1500x1500bb.png";
+    fakes.itunes.reply(file.to_owned(), 200, &[], other_bytes);
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    rig.settled().await;
+    let offers = rig.looked(1).await;
+    let tiles = offers["tiles"].as_array().unwrap();
+    let sources = tiles.iter().map(|tile| {
+        let sources = tile["sources"].as_array().unwrap().iter();
+        let sources = sources.map(|of| (of["name"].clone(), of["editionUnsure"] == true));
+        sources.collect::<Vec<_>>()
+    });
+    let archive = (json!("Cover Art Archive"), false);
+    let merged = vec![
+        archive.clone(),
+        (json!("iTunes"), true),
+        (json!("Discogs"), false),
+    ];
+    assert_eq!(sources.collect::<Vec<_>>(), [merged, vec![archive]]);
+    let discogs = &tiles[0]["sources"][2];
+    assert_eq!(discogs["credit"], "Data provided by Discogs");
+    // The first in the order stands for it.
+    rig.picks("coverartarchive", 0);
+    let record = rig.rows("SELECT record FROM curation_decision");
+    let record: Value = serde_json::from_str(&record[0]).unwrap();
+    assert_eq!(
+        (&record["source"], &record["asset"]),
+        (&json!("coverartarchive"), &json!("1"))
+    );
+    assert_eq!(
+        (&record["foundBy"], &record["width"]),
+        (&json!("release"), &json!(80))
+    );
+    assert_eq!(rig.in_force(), ("picked".into(), vec![true, false]));
+    rig.stop().await;
+}
+
+/// Neither the match that it was found by, nor an offer, nor the bytes are needed for
+/// it to stand.
+#[tokio::test]
+async fn pick_outlasts_its_match_and_a_lost_cache() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.refuse();
+    rig.settled().await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    let offers = rig.chooser(1);
+    let tiles = offers["tiles"].as_array().unwrap();
+    let picked = tiles.last().unwrap();
+    assert_eq!(
+        (&picked["tileId"], &picked["isChosen"]),
+        (&json!("picked"), &json!(true))
+    );
+    assert_eq!(picked["imageId"], json!(rig.page(1).tile.image_id));
+    assert_eq!(tiles.len(), 2);
+
+    // As after a restore, with nobody to ask: nothing takes its place.
+    rig.stop().await;
+    let pictures = rig.scratch.path().join("data/cache/pictures");
+    for file in std::fs::read_dir(&pictures).unwrap() {
+        std::fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    let asked = rig.fakes.asked_archive().len();
+    rig.reopen(OFF, "").await;
+    rig.start();
+    assert_eq!(rig.page(1).tile.image_id, None);
+    assert_eq!(rig.chooser(1)["pickState"], "off");
+    assert_eq!(rig.in_force().0, "picked");
+    let kept = rig.rows("SELECT override_own || ' ' || (image_id IS NULL) FROM artwork_display");
+    assert_eq!(kept, ["1 1"]);
+
+    rig.reopen(ON, "").await;
+    rig.start();
+    until("fetched", || rig.page(1).tile.image_id.is_some()).await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    assert_eq!(rig.chooser(1)["pickState"], Value::Null);
+    let asked_since = rig.fakes.asked_archive().split_off(asked);
+    assert_eq!(asked_since, ["/2.png"]);
+    rig.stop().await;
+}
+
+/// The service has the picture no more. Only the listener goes back to another.
+#[tokio::test]
+async fn pick_that_is_gone_shows_nothing_and_says_why() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.stop().await;
+    let pictures = rig.scratch.path().join("data/cache/pictures");
+    std::fs::remove_dir_all(&pictures).unwrap();
+    rig.fakes
+        .archive
+        .reply("2.png".to_owned(), 404, &[], "gone");
+    rig.reopen(ON, "").await;
+    rig.start();
+    until("asked", || rig.chooser(1)["pickState"] == "not_there").await;
+    rig.settled().await;
+    assert_eq!(rig.page(1).tile.image_id, None);
+    let asked = |rig: &Rig| {
+        let asked = rig.fakes.asked_archive().into_iter();
+        asked.filter(|path| path == "/2.png").count()
+    };
+    let before = asked(&rig);
+    // Another hour changes nothing, and a listener who looks has it asked for again.
+    rig.pass_time(HOUR * 2).await;
+    rig.settled().await;
+    assert_eq!(asked(&rig), before);
+    rig.fakes
+        .archive
+        .reply("2.png".to_owned(), 200, &[], png(GREEN));
+    rig.looked(1).await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    rig.stop().await;
+}
+
+/// It is downloaded once the service can be reached again.
+#[tokio::test]
+async fn pick_waits_for_a_service_that_is_down() {
+    let mut rig = choosing().await;
+    rig.picks("coverartarchive", 1);
+    rig.stop().await;
+    std::fs::remove_dir_all(rig.scratch.path().join("data/cache/pictures")).unwrap();
+    rig.fakes.archive.reply("2.png".to_owned(), 503, &[], "");
+    rig.reopen(ON, "").await;
+    rig.start();
+    until("tried", || rig.chooser(1)["pickState"] == "not_now").await;
+    rig.fakes
+        .archive
+        .reply("2.png".to_owned(), 200, &[], png(GREEN));
+    rig.pass_time(HOUR + Duration::from_secs(60)).await;
+    until("fetched", || rig.page(1).tile.image_id.is_some()).await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    rig.stop().await;
+}

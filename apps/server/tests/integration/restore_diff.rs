@@ -187,13 +187,49 @@ fn cover(data_dir: &Path) {
     };
     let covers = Covers::new(&data_dir.join("cache")).unwrap();
     let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
-    let wanted = std::collections::HashSet::new();
     let album = library.cover_record(release).unwrap().unwrap().of;
     let of = front.clone();
-    let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture, &wanted);
+    let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture);
     assert!(stored.unwrap().is_some());
     let shown = covers.show_fetched_cover(&library, &server, front);
     assert!(shown.unwrap());
+}
+
+/// Has the listener pick the cover that shows for the only release of the stopped hub
+/// in `data_dir`.
+fn pick(data_dir: &Path) {
+    use ritornel_contract::AlbumRef;
+    use ritornel_engine::artwork::{CoverChoice, PickedCover};
+
+    let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
+    let path = data_dir.join("server.db");
+    let server = ServerStore::open(&path, clock.clone(), entropy.clone()).unwrap();
+    let hub = server.identity().unwrap().unwrap().server_id;
+    let library = LibraryStore::open(&data_dir.join("library.db"), hub, clock, entropy).unwrap();
+    let release = library.identifiable().unwrap().unwrap().releases[0].0;
+    let of = AlbumRef::Release { id: release.into() };
+    let choices = library.cover_choices(of).unwrap().unwrap();
+    let picture = choices.pictures.values().next().unwrap();
+    let picked = PickedCover {
+        source: "invented".to_owned(),
+        asset: "front".to_owned(),
+        address: "https://pictures.invalid/front".to_owned(),
+        credit: None,
+        link: None,
+        hash: Some(ritornel_contract::hex::encode(&picture.hash)),
+        width: None,
+        height: None,
+        found_by: None,
+        edition_unsure: true,
+    };
+    let request = WriteRequest {
+        method: "test.pick",
+        command: None,
+        client: None,
+    };
+    let (seen, choice) = ((release, choices.seen), CoverChoice::Picture(picked));
+    let chosen = library.choose_cover(request, seen, choice, None, |_, _| String::new());
+    chosen.unwrap();
 }
 
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
@@ -338,6 +374,16 @@ async fn backup(client: &Client) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_demand_restore_matches_documented_allowances() {
+    restore_matches(false).await;
+}
+
+/// The choice stands, and its row has no picture until it is downloaded again.
+#[tokio::test]
+async fn restored_pick_matches_documented_allowances() {
+    restore_matches(true).await;
+}
+
+async fn restore_matches(is_picked: bool) {
     bounded(async {
         let scratch = Scratch::new("ritornel-restore-diff-");
         let source_dir = scratch.0.join("source");
@@ -466,6 +512,9 @@ async fn on_demand_restore_matches_documented_allowances() {
             .unwrap();
         drop(library);
         cover(&source_dir);
+        if is_picked {
+            pick(&source_dir);
+        }
         decide(&source_dir);
 
         // The idle hub, with no Last.fm credentials, backed up and stopped.
@@ -541,6 +590,9 @@ async fn on_demand_restore_matches_documented_allowances() {
 
         let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
+        let kept = "SELECT count(*) FROM artwork_display WHERE override_own = 1";
+        let kept = count(&read_only(&restored_dir.join("library.db")), kept);
+        assert_eq!(kept, i64::from(is_picked));
         let expected = [
             ("library.artwork_display", 1),
             ("library.artwork_offer", 1),

@@ -181,7 +181,7 @@ A listener can accept a release's match, say that it is not this album, name ano
 - **A choice is in force while one release has exactly its files.** Otherwise it is dormant: the release is looked up as any other, and `identification.list` gives the choice with each release that has some of its files. It is in force again once they are together. **It never stands against a later refusal** of the same release or album, and is dormant until that is undone. A new choice undoes every older one that shares a file with it, in the same write. A release without files takes neither a choice nor a refusal (`invalid`).
 - **A refusal counts for every release that has any of its files.** It blocks the release and its album, by every step.
 
-**A choice ends the search.** `identifiable` leaves the release out, so no job looks it up. The choice deletes its row in `release_identification`, and one that was stored while the choice was dormant is withdrawn by the check. A job that had asked already stores nothing: its `Mark` holds the ledger's newest row, so it reads the library again and finds the release gone from it.
+**A choice ends the search.** `identifiable` leaves the release out, so no job looks it up. The choice deletes its row in `release_identification`, and one that was stored while the choice was dormant is withdrawn by the check. A job that had asked already stores nothing: its `Mark` holds the ledger's newest row, but for those about covers, so it reads the library again and finds the release gone from it.
 
 **A refusal is part of the evidence.** `Evidence::refused` holds what was refused for the release's files, and the steps pass over it. It is in `identifying_hash` too, so making or undoing one has every release that it is about looked up again. Until the check has run, a match that is refused is neither listed nor there to accept (`ByHand::found`). `Catalog::refuse_match` is the one place that writes a refusal, and all that goes with a refused match goes in its transaction, the covers found by it among them (["What is stored" in `docs/internals/artwork.md`](artwork.md#what-is-stored)).
 
@@ -240,7 +240,7 @@ Any other job that asks a service in the background follows the same rule: a row
 
 ## Online lookups
 
-**A hub looks its albums up unless its configuration says not to.** From its first start with this, a new hub, an upgraded one and one put back from a backup alike, it sends MusicBrainz what the steps look a release up by: the release IDs in the files' tags, disc IDs, and the tables of contents of discs. MusicBrainz is sent no name, title or path. **For an album without art of its own, Apple is sent its artist and title by default,** as below. To stop all of it:
+**A hub looks its albums up unless its configuration says not to.** From its first start with this, a new hub, an upgraded one and one put back from a backup alike, it sends MusicBrainz what the steps look a release up by: the release IDs in the files' tags, disc IDs, and the tables of contents of discs. MusicBrainz is sent no name, title or path. **For an album without art of its own, Apple is sent its artist and title by default,** as below, and for any album whose covers a listener has looked for. To stop all of it:
 
 ```toml
 [lookups]
@@ -256,6 +256,8 @@ What a hub sends by itself, and to whom:
 | Cover Art Archive | The MusicBrainz IDs of the matched release and its album. The archive's hosts are sent the addresses of its pictures | Matched ones without art of their own | `coverartarchive` |
 | iTunes (Apple) | The barcode that MusicBrainz has for the matched release | Matched ones without art of their own, once the archive has nothing | `itunes` |
 | iTunes (Apple) | **The album's artist and title, as the library shows them** | Those without art of their own that nothing before found a cover for, matched or not | `itunes_names`, and `itunes` for both |
+
+When a listener has the covers of one album looked for (`artwork.look`), the last three rows hold for that album whether it has art or not, and whatever was found before (["The chooser" in `docs/internals/artwork.md`](artwork.md#the-chooser)).
 
 Each request carries a User-Agent that names Ritornel and its version. To keep names from Apple and leave the rest as it is:
 

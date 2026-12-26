@@ -10,6 +10,7 @@ use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
+use crate::cover_decisions::{picked_pictures, project_choices};
 use crate::covers::{FetchedPicture, image_row};
 use crate::credit_store::{MatchIds, matches};
 use crate::curation_store::release_row;
@@ -120,6 +121,13 @@ const STATUSES: [(&str, Picture); 3] = [
     ("dropped", Picture::Dropped),
 ];
 
+/// The offers of a release that wait for the same download as the one of row `?1`: a
+/// service may tell of one picture by several keys.
+const SAME_PICTURE: &str = "status = 'pending'
+    AND (subject_kind, subject_key, source, reference, address) IN (
+      SELECT subject_kind, subject_key, source, reference, address
+      FROM artwork_offer WHERE rowid = ?1)";
+
 /// The release of this row, with its match.
 fn subject(
     connection: &Connection,
@@ -150,7 +158,7 @@ fn subject(
 }
 
 /// The same, whatever its match is now.
-fn subject_now(connection: &Connection, release: i64) -> Result<CoverSubject, Error> {
+pub(crate) fn subject_now(connection: &Connection, release: i64) -> Result<CoverSubject, Error> {
     let matched = match_in_force(connection, release)?.map(MatchIds::from);
     subject(connection, release, matched.unwrap_or_default())
 }
@@ -167,7 +175,11 @@ fn is_still(connection: &Connection, album: &CoverSubject) -> Result<bool, Error
 }
 
 /// All that is stored of the covers of the release of this row.
-fn record(connection: &Connection, row: i64, of: CoverSubject) -> Result<CoverRecord, Error> {
+pub(crate) fn record(
+    connection: &Connection,
+    row: i64,
+    of: CoverSubject,
+) -> Result<CoverRecord, Error> {
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
@@ -274,8 +286,17 @@ pub(crate) fn settle(write: &Write<'_>, release: i64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Deletes the pictures of these rows that nothing in the library has any more.
-fn prune(connection: &Connection, images: &BTreeSet<i64>) -> Result<(), Error> {
+/// Deletes the pictures of these rows that nothing in the library has any more, and
+/// says how many. One that is `kept`, by its hash, stays.
+fn prune(
+    connection: &Connection,
+    images: &BTreeSet<i64>,
+    kept: &HashSet<ContentHash>,
+) -> Result<usize, Error> {
+    if images.is_empty() {
+        return Ok(0);
+    }
+    let mut hash = connection.prepare_cached("SELECT content_hash FROM image WHERE id = ?1")?;
     let mut unused = connection.prepare_cached(
         "DELETE FROM image AS p
          WHERE p.id = ?1
@@ -285,10 +306,14 @@ fn prune(connection: &Connection, images: &BTreeSet<i64>) -> Result<(), Error> {
            AND NOT EXISTS (SELECT 1 FROM artist_image WHERE image_id = p.id)
            AND NOT EXISTS (SELECT 1 FROM release WHERE display_image_id = p.id)",
     )?;
+    let mut pruned = 0;
     for image in images {
-        unused.execute([image])?;
+        let hash = hash.query_row([image], |row| row.get::<_, ContentHash>("content_hash"));
+        if hash.optional()?.is_some_and(|hash| !kept.contains(&hash)) {
+            pruned += unused.execute([image])?;
+        }
     }
-    Ok(())
+    Ok(pruned)
 }
 
 /// Takes away what was found by a match of a release that is refused now, by the
@@ -320,11 +345,16 @@ pub(crate) fn forget_found_by<'a>(
         )?;
     }
     settle(write, release)?;
-    prune(connection, &images)
+    prune(connection, &images, &picked_pictures(connection)?)?;
+    Ok(())
 }
 
 /// The row of an offer in this state.
-fn offer_row(connection: &Connection, of: &OfferId, status: &str) -> Result<Option<i64>, Error> {
+pub(crate) fn offer_row(
+    connection: &Connection,
+    of: &OfferId,
+    status: &str,
+) -> Result<Option<i64>, Error> {
     let release = release_row(connection, of.release)?;
     let row = connection
         .prepare_cached(
@@ -358,6 +388,33 @@ fn waiting_row(
         return Ok(None);
     }
     offer_row(connection, of, "pending")
+}
+
+/// Has the stored offer of this row show for its release, unless a listener said
+/// what does. Says whether that changed anything.
+pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
+    let changed = write.connection().execute(
+        "INSERT INTO artwork_display
+           (subject_kind, subject_key, entity_id, image_id, source, reference,
+            edition_unsure, credit_line, credit_url, shown_at_ms, rev)
+         SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
+                edition_unsure, credit_line, credit_url, ?2, ?3
+         FROM artwork_offer WHERE rowid = ?1
+         ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
+           image_id = excluded.image_id, source = excluded.source,
+           reference = excluded.reference, edition_unsure = excluded.edition_unsure,
+           credit_line = excluded.credit_line, credit_url = excluded.credit_url,
+           shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
+         WHERE override_own = 0
+           AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
+             IS NOT (excluded.image_id, excluded.source, excluded.reference,
+                     excluded.edition_unsure, excluded.credit_line, excluded.credit_url)",
+        (offer, write.now_ms(), write.rev()),
+    )?;
+    if changed > 0 {
+        write.touch(InvalidationSet::ARTWORK);
+    }
+    Ok(changed > 0)
 }
 
 /// Writes an answer in place of the one that this key had. An offer that is in
@@ -417,6 +474,17 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
             ":cassette": answer.cassette_only, ":now": now, ":rev": rev,
         })?;
     }
+    // What another key found already is not downloaded again.
+    connection.execute(
+        "UPDATE artwork_offer AS o SET (status, image_id) = (s.status, s.image_id)
+         FROM artwork_offer s
+         WHERE (o.subject_kind, o.subject_key, o.source, o.key_kind, o.lookup_key)
+             = ('album_cover', ?1, ?2, ?3, ?4)
+           AND o.status = 'pending' AND s.status <> 'pending'
+           AND (s.subject_kind, s.subject_key, s.source, s.reference, s.address)
+             = (o.subject_kind, o.subject_key, o.source, o.reference, o.address)",
+        (&subject, &by.source, kind, &by.value),
+    )?;
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
     let mut images = BTreeSet::new();
     let mut gone = connection.prepare_cached(
@@ -432,7 +500,8 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
         images.extend(image?);
     }
     settle(write, release)?;
-    prune(connection, &images)
+    prune(connection, &images, &picked_pictures(connection)?)?;
+    Ok(())
 }
 
 impl Catalog {
@@ -440,7 +509,7 @@ impl Catalog {
     /// that changes which one shows, as [`InvalidationSet::ARTWORK`]. The catalog
     /// reads none of it, so its revision stays. `None` where `work` found nothing
     /// to change, and nothing is written.
-    fn write_artwork(
+    pub(crate) fn write_artwork(
         &self,
         work: impl FnOnce(&Write<'_>) -> Result<Option<String>, Error> + Send + 'static,
     ) -> Result<Option<String>, Error> {
@@ -516,8 +585,9 @@ impl Catalog {
         Ok(stored.is_some())
     }
 
-    /// Marks an offer that waits for its picture as one that can never be used,
-    /// unless the `album` is anything else by now than when the picture was asked for.
+    /// Marks an offer that waits for its picture as one that can never be used, with
+    /// every other of the same picture, unless the `album` is anything else by now
+    /// than when the picture was asked for.
     pub fn drop_cover_offer(&self, album: CoverSubject, of: OfferId) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
@@ -525,8 +595,10 @@ impl Catalog {
                 return Ok(None);
             };
             connection.execute(
-                "UPDATE artwork_offer SET status = 'dropped', updated_at_ms = ?2, rev = ?3
-                 WHERE rowid = ?1",
+                &format!(
+                    "UPDATE artwork_offer SET status = 'dropped', updated_at_ms = ?2, rev = ?3
+                     WHERE {SAME_PICTURE}"
+                ),
                 (offer, write.now_ms(), write.rev()),
             )?;
             Ok(Some(String::new()))
@@ -559,10 +631,11 @@ impl Catalog {
         Ok(())
     }
 
-    /// Stores that the cache holds the picture of an offer, and gives the
-    /// picture's ID. `None` when the offer is not waiting for one, or the `album` is
-    /// anything else by now than when it was asked for: its match may have been
-    /// refused while the picture was on its way, or its files got one.
+    /// Stores that the cache holds the picture of an offer, and of every other that
+    /// is the same one, and gives the picture's ID. `None` when the offer is not
+    /// waiting for one, or the `album` is anything else by now than when it was asked
+    /// for: its match may have been refused while the picture was on its way, or its
+    /// files got one.
     pub(crate) fn store_offered_picture(
         &self,
         album: CoverSubject,
@@ -577,11 +650,15 @@ impl Catalog {
             };
             let image = image_row(write, &picture)?;
             connection.execute(
-                "UPDATE artwork_offer
-                 SET status = 'stored', image_id = ?2, updated_at_ms = ?3, rev = ?4
-                 WHERE rowid = ?1",
-                (offer, image, write.now_ms(), write.rev()),
+                &format!(
+                    "UPDATE artwork_offer
+                     SET status = 'stored', image_id = ?4, updated_at_ms = ?2, rev = ?3
+                     WHERE {SAME_PICTURE}"
+                ),
+                (offer, write.now_ms(), write.rev(), image),
             )?;
+            // The listener may have picked it before it was downloaded.
+            project_choices(write)?;
             let art = connection.query_row(
                 "SELECT public_uuid FROM image WHERE id = ?1",
                 [image],
@@ -602,29 +679,7 @@ impl Catalog {
             let Some(offer) = offer_row(connection, &offer, "stored")? else {
                 return Ok(None);
             };
-            let changed = connection.execute(
-                "INSERT INTO artwork_display
-                   (subject_kind, subject_key, entity_id, image_id, source, reference,
-                    edition_unsure, credit_line, credit_url, shown_at_ms, rev)
-                 SELECT subject_kind, subject_key, entity_id, image_id, source, reference,
-                        edition_unsure, credit_line, credit_url, ?2, ?3
-                 FROM artwork_offer WHERE rowid = ?1
-                 ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
-                   image_id = excluded.image_id, source = excluded.source,
-                   reference = excluded.reference, edition_unsure = excluded.edition_unsure,
-                   credit_line = excluded.credit_line, credit_url = excluded.credit_url,
-                   shown_at_ms = excluded.shown_at_ms, rev = excluded.rev
-                 WHERE override_own = 0
-                   AND (image_id, source, reference, edition_unsure, credit_line, credit_url)
-                     IS NOT (excluded.image_id, excluded.source, excluded.reference,
-                             excluded.edition_unsure, excluded.credit_line, excluded.credit_url)",
-                (offer, write.now_ms(), write.rev()),
-            )?;
-            if changed == 0 {
-                return Ok(None);
-            }
-            write.touch(InvalidationSet::ARTWORK);
-            Ok(Some(String::new()))
+            Ok(show(write, offer)?.then(String::new))
         })?;
         self.read(|connection| {
             let Some(offer) = offer_row(connection, &of, "stored")? else {
@@ -643,7 +698,8 @@ impl Catalog {
 
     /// Takes these pictures from every offer and release that has them, in one
     /// write: the cache does not hold them any more. The offers can be downloaded
-    /// again. What sources said stays.
+    /// again, and a release whose picture a listener picked shows none until then,
+    /// unless a file of the library has the same one to serve. What sources said stays.
     pub(crate) fn forget_pictures(&self, lost: Vec<ContentHash>) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
@@ -654,8 +710,19 @@ impl Catalog {
                     .query_row([hash], |row| row.get("id"))
                     .optional()?;
                 let Some(image) = image else { continue };
-                let hidden = connection
-                    .execute("DELETE FROM artwork_display WHERE image_id = ?1", [image])?;
+                let missing = connection.execute(
+                    "UPDATE artwork_display
+                     SET image_id = NULL, source = NULL, reference = NULL, edition_unsure = 0,
+                         credit_line = NULL, credit_url = NULL, shown_at_ms = ?2, rev = ?3
+                     WHERE image_id = ?1 AND override_own = 1
+                       AND image_id NOT IN (SELECT image_id FROM revision_image)",
+                    (image, write.now_ms(), write.rev()),
+                )?;
+                let hidden = missing
+                    + connection.execute(
+                        "DELETE FROM artwork_display WHERE image_id = ?1 AND override_own = 0",
+                        [image],
+                    )?;
                 if hidden > 0 {
                     write.touch(InvalidationSet::ARTWORK);
                 }
@@ -668,7 +735,7 @@ impl Catalog {
                 )?;
                 images.insert(image);
             }
-            prune(connection, &images)?;
+            changed += prune(connection, &images, &HashSet::new())?;
             Ok((changed > 0).then(String::new))
         })?;
         Ok(())
@@ -706,7 +773,8 @@ impl Catalog {
         })
     }
 
-    /// The pictures that show, and with `offered` those of every offer as well.
+    /// The pictures that show or that a listener picked, and with `offered` those of
+    /// every offer as well.
     pub(crate) fn fetched_pictures(&self, offered: bool) -> Result<HashSet<ContentHash>, Error> {
         self.read(|connection| {
             let mut statement = connection.prepare_cached(
@@ -715,7 +783,16 @@ impl Catalog {
                    UNION SELECT image_id FROM artwork_offer WHERE ?1 AND image_id IS NOT NULL)",
             )?;
             let hashes = statement.query_map([offered], |row| row.get("content_hash"))?;
-            Ok(hashes.collect::<Result<_, _>>()?)
+            let mut hashes = hashes.collect::<Result<HashSet<_>, _>>()?;
+            // One that waits has a row for as long as the cache has it.
+            let mut has_row =
+                connection.prepare_cached("SELECT 1 FROM image WHERE content_hash = ?1")?;
+            for picked in picked_pictures(connection)? {
+                if has_row.exists([picked])? {
+                    hashes.insert(picked);
+                }
+            }
+            Ok(hashes)
         })
     }
 

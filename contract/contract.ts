@@ -205,6 +205,10 @@ export const METHODS = {
   "identification.choose": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "identification.refuse": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
   "identification.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 21 },
+  "artwork.offers": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 23 },
+  "artwork.look": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 23 },
+  "artwork.choose": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 23 },
+  "artwork.undo": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 23 },
   "lookups.status": { kind: "query", needs: ["library:read"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "forward", since: 22 },
   "ops.db": { kind: "query", needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
   "ops.table": { kind: "query", needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: "local", since: 18 },
@@ -341,6 +345,10 @@ export type MethodMap = {
   "identification.choose": { params: IdentificationChooseParams; result: MatchChosen };
   "identification.refuse": { params: IdentificationRefuseParams; result: MatchRefused };
   "identification.undo": { params: IdentificationUndoParams; result: MatchUndone };
+  "artwork.offers": { params: AlbumGetParams; result: ArtworkOffers };
+  "artwork.look": { params: ArtworkLookParams; result: ArtworkLookResult };
+  "artwork.choose": { params: ArtworkChooseParams; result: ArtworkChosen };
+  "artwork.undo": { params: ArtworkUndoParams; result: ArtworkUndone };
   "lookups.status": { params: NoParams; result: LookupsStatus };
   "ops.db": { params: NoParams; result: DbInspection };
   "ops.table": { params: OpsTableParams; result: TablePage };
@@ -1258,6 +1266,109 @@ export type ArtistsLocateParams = {
 };
 
 /**
+ * What `artwork.choose` has an album show.
+ */
+export type ArtworkChoice = { "type": "tile",
+  /**
+   * Its `tileId`.
+   */
+  tileId: string, } | { "type": "none", } | { "type": "automatic",
+};
+
+/**
+ * The params of `artwork.choose`.
+ */
+export type ArtworkChooseParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The release of the library.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * The `seen` of its offers, as the listener was shown them. When that is
+   * another by now, nothing is chosen, and the answer is `plan_stale`.
+   */
+  seen: string,
+  /**
+   * What it is to show.
+   */
+  choice: ArtworkChoice,
+};
+
+/**
+ * The result of `artwork.choose`.
+ */
+export type ArtworkChosen = {
+  /**
+   * What `artwork.undo` takes it back by.
+   */
+  decisionId: `decision_${string}`,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * Which cover an album shows, and why.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type ArtworkInForce = "own" | "automatic" | "picked" | "none" | (string & {});
+
+/**
+ * One thing that a service can be asked by for an album's covers.
+ */
+export type ArtworkKeyProgress = {
+  /**
+   * The service, by the `key` of its [`LookupService`](crate::LookupService).
+   */
+  source: string,
+  /**
+   * Its name, to show.
+   */
+  name: string,
+  /**
+   * What it is asked by, as a word such as `release` or `names`.
+   */
+  askedBy: string,
+  /**
+   * How far it is.
+   */
+  state: Open<ArtworkKeyState>,
+};
+
+/**
+ * How far a service is with one thing that it can be asked by.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type ArtworkKeyState = "not_asked" | "asking" | "there" | "not_there" | "not_now" | "off" | "no_token" | "token_refused" | (string & {});
+
+/**
  * What a picture is of.
  *
  * The set is open: a client shows a word a newer server adds as it came.
@@ -1287,6 +1398,99 @@ export type ArtworkKindProgress = {
    * downloaded. One that is `fetched` may be among them.
    */
   outstanding: number,
+};
+
+/**
+ * The params of `artwork.look`.
+ */
+export type ArtworkLookParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * The release of the library.
+   */
+  releaseId: `release_${string}`,
+};
+
+/**
+ * The result of `artwork.look`.
+ */
+export type ArtworkLookResult = {
+  /**
+   * The release.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * Whether anybody is asked now. `artwork.offers` says how far each is, and a
+   * `library` event with `artwork_offers` when to read it again.
+   */
+  looking: boolean,
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
+};
+
+/**
+ * The result of `artwork.offers`: the covers that one album can show.
+ */
+export type ArtworkOffers = {
+  /**
+   * The release that this is about, which the other calls name.
+   */
+  releaseId: `release_${string}`,
+  /**
+   * Stands for all that a choice would rest on. `artwork.choose` and
+   * `artwork.undo` take it.
+   */
+  seen: string,
+  /**
+   * The pictures in order, that of the files first.
+   */
+  tiles: Array<ArtworkTile>,
+  /**
+   * Who can be asked, and by what.
+   */
+  keys: Array<ArtworkKeyProgress>,
+  /**
+   * What shows, and why.
+   */
+  inForce: Open<ArtworkInForce>,
+  /**
+   * The listener's choice, while one is in force.
+   */
+  decisionId?: `decision_${string}`,
+  /**
+   * Why the picture that the listener picked does not show, while the server does
+   * not have it. Nothing shows in its place.
+   */
+  pickState?: Open<ArtworkKeyState>,
+  /**
+   * The library revision that this was read at.
+   */
+  libraryRevision: number,
 };
 
 /**
@@ -1328,6 +1532,133 @@ export type ArtworkStateCount = {
    * How many subjects.
    */
   count: number,
+};
+
+/**
+ * One picture that an album can show. The same picture from two services is one.
+ */
+export type ArtworkTile = {
+  /**
+   * What `artwork.choose` names it by. It has no other meaning.
+   */
+  tileId: string,
+  /**
+   * What it is.
+   */
+  kind: Open<ArtworkTileKind>,
+  /**
+   * The services that have it, the one that stands for it first. None for the
+   * files' own.
+   */
+  sources: Array<ArtworkTileSource>,
+  /**
+   * The picture. It is left out until it was downloaded.
+   */
+  imageId?: `image_${string}`,
+  /**
+   * How many pixels wide the picture is, once it was downloaded.
+   */
+  width?: number,
+  /**
+   * And how high.
+   */
+  height?: number,
+  /**
+   * Whether it was found by a release that is all cassettes.
+   */
+  cassetteOnly: boolean,
+  /**
+   * Whether it is what the album shows without a choice.
+   */
+  isAutomatic: boolean,
+  /**
+   * Whether the listener picked it.
+   */
+  isChosen: boolean,
+};
+
+/**
+ * What a tile is.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type ArtworkTileKind = "own" | "found" | (string & {});
+
+/**
+ * A service that has the picture of a tile.
+ */
+export type ArtworkTileSource = {
+  /**
+   * What it goes by: the `key` of its [`LookupService`](crate::LookupService).
+   */
+  key: string,
+  /**
+   * Its name, to show.
+   */
+  name: string,
+  /**
+   * Whether it may be the cover of another edition: it was found by the album or
+   * by its names, and not by the very release.
+   */
+  editionUnsure: boolean,
+  /**
+   * The line to show with it, where the service asks for one.
+   */
+  credit?: string,
+  /**
+   * The page that this line links to.
+   */
+  creditUrl?: string,
+};
+
+/**
+ * The params of `artwork.undo`.
+ */
+export type ArtworkUndoParams = {
+  /**
+   * The command's ID, made by the client.
+   */
+  commandId: `command_${string}`,
+  /**
+   * What to take back, as `artwork.choose` gave it.
+   */
+  decisionId: `decision_${string}`,
+  /**
+   * The `seen` of the release's offers, read after that choice. When that is
+   * another by now, or another choice was made for its files since, nothing is
+   * undone, and the answer is `plan_stale`.
+   */
+  seen: string,
+};
+
+/**
+ * The result of `artwork.undo`.
+ */
+export type ArtworkUndone = {
+  /**
+   * The command's ID, as it was sent.
+   */
+  commandId: `command_${string}`,
+  /**
+   * How far the command has got.
+   */
+  status: ReceiptStatus,
+  /**
+   * The library revision the command was committed at. It is left out
+   * for a command that changes no library.
+   */
+  libraryRevision?: number,
+  /**
+   * The catalog revision the command's change is projected at, for a
+   * command that changes what the catalog shows.
+   */
+  catalogRevision?: number,
+  /**
+   * Whether the catalog shows the change yet, for a command that changes
+   * what it shows: `false` when the decision is kept but its projection
+   * is still to come.
+   */
+  projected?: boolean,
 };
 
 /**
@@ -7954,7 +8285,7 @@ export type LayoutMethod = "log" | "cue" | "renamed_cue" | "accuraterip" | "cddb
  * What kind of change a library write made, for a client deciding what to
  * read again.
  */
-export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | "credits" | "artwork" | (string & {});
+export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | "credits" | "artwork" | "artwork_offers" | (string & {});
 
 /**
  * The params of `library.create`.

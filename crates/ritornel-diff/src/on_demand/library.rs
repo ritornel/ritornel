@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use ritornel_store::active_curation_rows;
 use rusqlite::Connection;
 
 use crate::Result;
@@ -69,21 +70,50 @@ fn expect_write(
     Ok((rev, stamp))
 }
 
+/// The part of a listener's choice of a cover that says which bytes it was.
+#[derive(serde::Deserialize)]
+struct Picked {
+    hash: Option<String>,
+}
+
 /// No backup has the pictures that were downloaded, so the first start names none
-/// of them any more, in one write before it serves anything.
+/// of them any more, in one write before it serves anything. A cover that a listener
+/// picked keeps its row, without a picture, unless a file has the same one.
 fn expect_no_downloaded_covers(db: &Connection, counts: &mut BTreeMap<&str, usize>) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE downloaded AS
-         SELECT image_id FROM artwork_display WHERE image_id IS NOT NULL
+         SELECT image_id FROM artwork_display
+         WHERE image_id IS NOT NULL
+           AND (override_own=0 OR image_id NOT IN (SELECT image_id FROM revision_image))
          UNION SELECT image_id FROM artwork_offer WHERE image_id IS NOT NULL",
     )?;
+    // One that waits, as its files have other art by now, has a picture all the same.
+    for (_, choice) in active_curation_rows(db, "cover_choice")? {
+        let picked: Picked = serde_json::from_str(&choice)?;
+        db.execute(
+            "INSERT INTO downloaded SELECT id FROM image
+             WHERE lower(hex(content_hash))=?1 AND id NOT IN (SELECT image_id FROM downloaded)
+               AND id NOT IN (SELECT image_id FROM revision_image)
+               AND id NOT IN (SELECT image_id FROM artist_image)",
+            [picked.hash],
+        )?;
+    }
     let any: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM downloaded)", [], |r| r.get(0))?;
     if any {
         let (rev, stamp) = expect_write(db, "library.artwork", counts)?;
-        counts.insert(
-            "artwork_display",
-            db.execute("DELETE FROM artwork_display WHERE image_id IS NOT NULL", [])?,
-        );
+        let gone = db.execute(
+            "DELETE FROM artwork_display WHERE image_id IS NOT NULL AND override_own=0",
+            [],
+        )?;
+        let missing = db.execute(
+            "UPDATE artwork_display
+             SET image_id=NULL,source=NULL,reference=NULL,edition_unsure=0,credit_line=NULL,
+                 credit_url=NULL,shown_at_ms=?1,rev=?2
+             WHERE image_id IS NOT NULL
+               AND image_id NOT IN (SELECT image_id FROM revision_image)",
+            (stamp, rev),
+        )?;
+        counts.insert("artwork_display", gone + missing);
         let offers = db.execute(
             "UPDATE artwork_offer SET status='pending',image_id=NULL,updated_at_ms=?1,rev=?2
              WHERE status='stored'",

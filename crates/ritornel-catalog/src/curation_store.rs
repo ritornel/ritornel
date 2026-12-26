@@ -144,6 +144,8 @@ pub(crate) enum DecisionKind {
     MatchChoice,
     /// This release is not that album.
     MatchRefusal,
+    /// This cover is shown for these files, or none is. See `cover_decisions.rs`.
+    CoverChoice,
     Withdraw,
 }
 
@@ -157,6 +159,7 @@ impl DecisionKind {
             Self::MetadataEdit => "metadata_edit",
             Self::MatchChoice => "match_choice",
             Self::MatchRefusal => "match_refusal",
+            Self::CoverChoice => "cover_choice",
             Self::Withdraw => "withdraw",
         }
     }
