@@ -18,8 +18,8 @@ use ritornel_engine::artist_links::{links_in as artist_links_in, store_links};
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, ArtistInput, ArtworkAnswer, ArtworkKey, ArtworkOf, ArtworkOffer,
     ArtworkRecord, ArtworkRole, AskedBy, At, KeyKind, KnownBy, LinkedRelease, LookedFor,
-    MatchedAlbum, MissingPick, NextStep, OfferId, PersonId, Picture, StoredAnswer, artwork_keys,
-    first_pixels, kept_keys, kind_for, stored_offers,
+    MatchedAlbum, MissingPick, NextStep, OfferId, PersonId, Picture, ShownPicture, StoredAnswer,
+    StoredOffer, artwork_keys, first_pixels, kept_keys, kind_for, stored_offers,
 };
 use ritornel_engine::covers::CoverError;
 use ritornel_engine::credit_page::links_in;
@@ -236,7 +236,7 @@ enum Step {
     Show(OfferId),
     /// Have what shows show no longer: it was found by what its subject is not any
     /// more.
-    Hide((String, String)),
+    Hide(ShownPicture),
 }
 
 /// What is next for an album or an artist.
@@ -338,16 +338,12 @@ impl Wanted {
     }
 
     /// Whether what shows was found by what its subject still is.
-    fn shows_its_own(&self, shown: &(String, String)) -> bool {
+    fn shows_its_own(&self, shown: &ShownPicture) -> bool {
         let input = self.input();
         let mut answers = self.record.answers.iter();
         answers.any(|answer| {
             let mut offers = answer.offers.iter();
-            answer.by.source == shown.0
-                && offers.any(|(offer, picture)| {
-                    offer.reference == shown.1 && *picture == Picture::Stored
-                })
-                && input.still_has(&answer.by)
+            offers.any(|of| shown.is_of(&answer.by.source, of)) && input.still_has(&answer.by)
         })
     }
 
@@ -359,7 +355,7 @@ impl Wanted {
                 at_ms: stored.asked_at_ms,
             },
             Some(stored) => {
-                let pictures = stored.offers.iter().map(|(_, picture)| *picture);
+                let pictures = stored.offers.iter().map(|of| of.picture);
                 Answer::There(pictures.collect())
             }
         };
@@ -375,12 +371,26 @@ impl Wanted {
         }
     }
 
+    /// Whether the source of a key is asked again for what is stored of it, as it would
+    /// tell of a picture otherwise by now. That goes by the offers up to the first that
+    /// was not dropped, as no other is downloaded or shows before that one.
+    fn needs_refresh(&self, key: &ArtworkKey, services: &ArtworkServices) -> bool {
+        let source = services.by_key(self.of().role(), &key.key.source);
+        let stored = source.zip(self.stored(&key.asked_by()));
+        stored.is_some_and(|(source, stored)| {
+            let is_dropped = |of: &StoredOffer| of.picture == Picture::Dropped;
+            let dropped = stored.offers.iter().take_while(|of| is_dropped(of)).count();
+            let mut offers = stored.offers.iter().take(dropped + 1);
+            offers.any(|of| source.needs_refresh(&of.offer.address, is_dropped(of)))
+        })
+    }
+
     /// What is left of what is known by a key that nobody is asked by now: the
     /// pictures that are stored. No other can be had.
     fn kept(&self, key: &ArtworkKey) -> Answer {
         let stored = self.stored(&key.asked_by());
         let pictures = stored.into_iter().flat_map(|stored| &stored.offers);
-        let pictures = pictures.map(|(_, picture)| match picture {
+        let pictures = pictures.map(|of| match of.picture {
             Picture::Stored => Picture::Stored,
             Picture::Pending | Picture::Dropped | Picture::NotNow => Picture::Dropped,
         });
@@ -445,7 +455,7 @@ impl Wanted {
                 .map(|told| stored_offers(self.of().role(), told));
             told.zip(self.stored(&key.asked_by()))
                 .is_some_and(|(told, stored)| {
-                    !told.iter().eq(stored.offers.iter().map(|(offer, _)| offer))
+                    !told.iter().eq(stored.offers.iter().map(|of| &of.offer))
                 })
         };
         if let Some(key) = keys.iter().find(is_changed) {
@@ -464,22 +474,30 @@ impl Wanted {
             answer,
             pixels: self.stored(&key.asked_by()).and_then(first_pixels),
         };
-        let asked = keys.iter();
-        let asked = asked.map(|key| known(key, self.answer(key, again(key).is_some(), now_ms)));
+        let asked = keys.iter().map(|key| {
+            let answer = match (self.needs_refresh(key, services), again(key).is_some()) {
+                (true, true) => Answer::NotNow,
+                (true, false) => Answer::Unasked,
+                (false, is_tried) => self.answer(key, is_tried, now_ms),
+            };
+            known(key, answer)
+        });
         let mut asked: Vec<_> = asked.collect();
         // A cover of a service that is not asked any more keeps its place.
         let kept = kept_keys(&*input, policy, &keys, &self.record.answers);
         asked.extend(kept.iter().map(|key| known(key, self.kept(key))));
         keys.extend(kept);
-        // Has this one show, unless it does already.
+        // Has this one show, unless it does already. What was found by the edition itself
+        // is not said to be unsure, also where the same picture showed by another key.
         let show = |at: Option<At>| {
             let At { key, offer } = at?;
             let by = keys.get(key)?.asked_by();
-            let (offer, _) = self.stored(&by)?.offers.get(offer)?;
-            let is_shown = shown.is_some_and(|(source, reference)| {
-                (source, reference) == (&by.source, &offer.reference)
+            let of_key = self.stored(&by)?.offers.get(offer)?;
+            let is_shown = shown.is_some_and(|shown| {
+                let is_as_sure = by.kind.is_edition_unsure() || !shown.edition_unsure;
+                shown.is_of(&by.source, of_key) && is_as_sure
             });
-            let reference = offer.reference.clone();
+            let reference = of_key.offer.reference.clone();
             (!is_shown).then(|| Next::Do(Box::new(Step::Show(OfferId { of, by, reference }))))
         };
         let (key, step) = match policy.next_step(&asked, now_ms) {
@@ -493,7 +511,7 @@ impl Wanted {
                 };
                 let stored = self.stored(&key.asked_by());
                 match stored.and_then(|stored| stored.offers.get(offer)) {
-                    Some((offer, _)) => (key, Step::Download(key.clone(), offer.clone())),
+                    Some(of) => (key, Step::Download(key.clone(), of.offer.clone())),
                     None => return Next::Do(Box::new(Step::Keep(key.clone()))),
                 }
             }

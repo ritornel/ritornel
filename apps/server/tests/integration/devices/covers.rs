@@ -65,7 +65,7 @@ impl Fakes {
             .reply(format!("release/{RELEASE}"), 200, &JSON, list);
         fakes
             .archive
-            .reply("front.png".to_owned(), 200, &[], picture());
+            .reply("front-1200.jpg".to_owned(), 200, &[], picture());
         fakes
     }
 

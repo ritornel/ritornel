@@ -376,9 +376,41 @@ pub struct StoredAnswer {
     pub by: AskedBy,
     /// When, in Unix milliseconds.
     pub asked_at_ms: i64,
-    /// The pictures that it has, in its own order, and how far the download of each
-    /// is.
-    pub offers: Vec<(ArtworkOffer, Picture)>,
+    /// The pictures that it has, in its own order.
+    pub offers: Vec<StoredOffer>,
+}
+
+/// An offer, as it is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOffer {
+    /// What the source said.
+    pub offer: ArtworkOffer,
+    /// How far its download is.
+    pub picture: Picture,
+    /// The ID of the picture, once it is stored.
+    pub image: Option<Id>,
+}
+
+/// The downloaded picture that shows for something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownPicture {
+    /// The key of its source.
+    pub source: String,
+    /// The source's own name for it, which it keeps where the source has a larger copy.
+    pub reference: String,
+    /// Its ID.
+    pub image: Id,
+    /// Whether it is said that it may be of another edition.
+    pub edition_unsure: bool,
+}
+
+impl ShownPicture {
+    /// Whether it is the stored picture of this offer of `source`.
+    pub fn is_of(&self, source: &str, of: &StoredOffer) -> bool {
+        self.source == source
+            && self.reference == of.offer.reference
+            && of.image == Some(self.image)
+    }
 }
 
 /// An album or an artist, and all that is stored of its pictures for one role.
@@ -388,8 +420,8 @@ pub struct ArtworkRecord {
     pub of: SubjectState,
     /// What sources said about it.
     pub answers: Vec<StoredAnswer>,
-    /// The downloaded picture that shows: its source, and the source's name for it.
-    pub shown: Option<(String, String)>,
+    /// The downloaded picture that shows.
+    pub shown: Option<ShownPicture>,
     /// Whether a listener said what shows.
     pub is_chosen: bool,
     /// What MusicBrainz said of the artist, if it was asked.
@@ -485,9 +517,10 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
     let mut answers: Vec<StoredAnswer> = Vec::new();
     let mut stored = connection.prepare_cached(
         "SELECT l.source, l.key_kind, l.lookup_key, l.asked_at_ms, o.reference, o.address,
-                o.width, o.height, o.credit_line, o.credit_url, o.status
+                o.width, o.height, o.credit_line, o.credit_url, o.status, p.public_uuid
          FROM artwork_lookup l
          LEFT JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
+         LEFT JOIN image p ON p.id = o.image_id
          WHERE l.subject_kind = ?1 AND l.subject_key = ?2
          ORDER BY l.source, l.key_kind, l.lookup_key, o.source_order",
     )?;
@@ -526,17 +559,30 @@ pub(crate) fn record(connection: &Connection, of: SubjectState) -> Result<Artwor
         let status = STATUSES.iter().find(|(name, _)| *name == status);
         let (_, picture) = status.ok_or(Error::Corrupt("the status of a picture's offer"))?;
         if let Some(answer) = answers.last_mut() {
-            answer.offers.push((offer, *picture));
+            answer.offers.push(StoredOffer {
+                offer,
+                picture: *picture,
+                image: row.get::<_, Option<_>>("public_uuid")?.map(Id::from_bytes),
+            });
         }
     }
     let display = connection
         .prepare_cached(
-            "SELECT override_own, source, reference FROM artwork_display
-             WHERE subject_kind = ?1 AND subject_key = ?2",
+            "SELECT d.override_own, d.source, d.reference, d.edition_unsure, p.public_uuid
+             FROM artwork_display d LEFT JOIN image p ON p.id = d.image_id
+             WHERE d.subject_kind = ?1 AND d.subject_key = ?2",
         )?
         .query_row(stored_by, |row| {
-            let shown: (Option<_>, Option<_>) = (row.get("source")?, row.get("reference")?);
-            Ok((row.get("override_own")?, shown.0.zip(shown.1)))
+            let shown = match row.get::<_, Option<_>>("public_uuid")? {
+                None => None,
+                Some(image) => Some(ShownPicture {
+                    source: row.get("source")?,
+                    reference: row.get("reference")?,
+                    image: Id::from_bytes(image),
+                    edition_unsure: row.get("edition_unsure")?,
+                }),
+            };
+            Ok((row.get("override_own")?, shown))
         })
         .optional()?;
     let (is_chosen, shown) = display.unwrap_or_default();
@@ -747,8 +793,9 @@ pub(crate) fn show(write: &Write<'_>, offer: i64) -> Result<bool, Error> {
     Ok(changed > 0)
 }
 
-/// Writes an answer in place of the one that this key had. An offer that is in
-/// both keeps its picture.
+/// Writes an answer in place of the one that this key had. An offer that is in both
+/// keeps its picture and its size, unless its address is another: then it waits for
+/// that one.
 fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> {
     let (connection, rev, now) = (write.connection(), write.rev(), write.now_ms());
     let of = Stored::find(connection, answer.of.of)?;
@@ -778,6 +825,15 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
             role, subject, of.entity, &by.source, kind, &by.value, outcome, scheme, value, now, rev,
         ),
     )?;
+    let asked_by = (role, subject, &by.source, kind, &by.value);
+    let images: BTreeSet<i64> = connection
+        .prepare_cached(
+            "SELECT image_id FROM artwork_offer
+             WHERE (subject_kind, subject_key, source, key_kind, lookup_key) = (?1, ?2, ?3, ?4, ?5)
+               AND image_id IS NOT NULL",
+        )?
+        .query_map(asked_by, |row| row.get("image_id"))?
+        .collect::<Result<_, _>>()?;
     let mut offered = connection.prepare_cached(
         "INSERT INTO artwork_offer
            (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, reference,
@@ -787,8 +843,13 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
                  :address, :width, :height, :line, :url, :unsure, :cassette, 'pending', :now, :rev)
          ON CONFLICT (subject_kind, subject_key, source, key_kind, lookup_key, reference)
          DO UPDATE SET
+           status = CASE WHEN address = excluded.address THEN status ELSE 'pending' END,
+           image_id = CASE WHEN address = excluded.address THEN image_id END,
            source_order = excluded.source_order, address = excluded.address,
-           width = coalesce(excluded.width, width), height = coalesce(excluded.height, height),
+           width = CASE WHEN address = excluded.address
+             THEN coalesce(excluded.width, width) ELSE excluded.width END,
+           height = CASE WHEN address = excluded.address
+             THEN coalesce(excluded.height, height) ELSE excluded.height END,
            credit_line = excluded.credit_line, credit_url = excluded.credit_url,
            cassette_only = excluded.cassette_only, updated_at_ms = excluded.updated_at_ms,
            rev = excluded.rev",
@@ -819,19 +880,14 @@ fn write_answer(write: &Write<'_>, answer: &ArtworkAnswer) -> Result<(), Error> 
         (role, subject, &by.source, kind, &by.value, PICKED),
     )?;
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
-    let mut images = BTreeSet::new();
-    let mut gone = connection.prepare_cached(
+    let references = serde_json::to_string(&references)?;
+    connection.execute(
         "DELETE FROM artwork_offer
          WHERE subject_kind = ?1 AND subject_key = ?2 AND source = ?3
            AND key_kind = ?4 AND lookup_key = ?5
-           AND reference NOT IN (SELECT value FROM json_each(?6))
-         RETURNING image_id",
+           AND reference NOT IN (SELECT value FROM json_each(?6))",
+        (role, subject, &by.source, kind, &by.value, &references),
     )?;
-    let references = serde_json::to_string(&references)?;
-    let gone_from = (role, subject, &by.source, kind, &by.value, &references);
-    for image in gone.query_map(gone_from, |row| row.get::<_, Option<i64>>("image_id"))? {
-        images.extend(image?);
-    }
     let goes_by = match &answer.of.known_by {
         KnownBy::Album { matched, .. } => matched.clone(),
         KnownBy::Artist(id) => id.clone().map(by_id).unwrap_or_default(),
@@ -1047,20 +1103,23 @@ impl Catalog {
     }
 
     /// Has the downloaded picture of a subject show no longer, if it still is this
-    /// one of this source, and no listener picked it.
-    pub fn hide_artwork(
-        &self,
-        of: ArtworkOf,
-        (source, reference): (String, String),
-    ) -> Result<(), Error> {
+    /// one, and no listener picked it.
+    pub fn hide_artwork(&self, of: ArtworkOf, shown: ShownPicture) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
             let subject = Stored::find(connection, of)?;
             let hidden = connection.execute(
                 "DELETE FROM artwork_display
                  WHERE subject_kind = ?1 AND subject_key = ?2 AND override_own = 0
-                   AND source = ?3 AND reference = ?4",
-                (subject.role, subject.key, &source, &reference),
+                   AND source = ?3 AND reference = ?4
+                   AND image_id = (SELECT id FROM image WHERE public_uuid = ?5)",
+                (
+                    subject.role,
+                    subject.key,
+                    &shown.source,
+                    &shown.reference,
+                    shown.image.as_bytes(),
+                ),
             )?;
             if hidden == 0 {
                 return Ok(None);

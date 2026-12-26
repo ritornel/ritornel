@@ -164,7 +164,7 @@ pub(super) fn left(
     if !tried.contains(&Tried::Key(by)) {
         if let Some(told) = &key.told {
             let told = stored_offers(wanted.of().role(), told);
-            if !told.iter().eq(offers.iter().map(|(offer, _)| offer)) {
+            if !told.iter().eq(offers.iter().map(|of| &of.offer)) {
                 return Some(Step::Keep(key.clone()));
             }
         }
@@ -177,11 +177,11 @@ pub(super) fn left(
             return Some(Step::Ask(key.clone()));
         }
     }
-    let mut waiting = offers.iter().filter(|(offer, picture)| {
-        *picture == Picture::Pending && !tried.contains(&Tried::offer(offer))
-    });
-    let (offer, _) = waiting.next()?;
-    Some(Step::Download(key.clone(), offer.clone()))
+    let mut waiting = offers
+        .iter()
+        .filter(|of| of.picture == Picture::Pending && !tried.contains(&Tried::offer(&of.offer)));
+    let of = waiting.next()?;
+    Some(Step::Download(key.clone(), of.offer.clone()))
 }
 
 /// What a source is asked for next.

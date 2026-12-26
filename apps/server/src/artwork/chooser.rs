@@ -131,8 +131,8 @@ fn state_of(
         return State::Asking;
     }
     let has_any = |answer: &StoredAnswer| {
-        let mut pictures = answer.offers.iter().map(|(_, picture)| *picture);
-        pictures.any(|picture| picture != Picture::Dropped)
+        let mut offers = answer.offers.iter();
+        offers.any(|of| of.picture != Picture::Dropped)
     };
     // What was said before counts, whoever may be asked now.
     match (wanted.stored(&by), key.told.as_deref()) {

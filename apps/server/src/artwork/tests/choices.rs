@@ -353,7 +353,7 @@ async fn pick_outlasts_its_match_and_a_lost_cache() {
     assert!(is_near(rig.colour(1).await, GREEN));
     assert_eq!(rig.chooser(1)["pickState"], Value::Null);
     let asked_since = rig.fakes.asked_archive().split_off(asked);
-    assert_eq!(asked_since, ["/2.png"]);
+    assert_eq!(asked_since, ["/2-1200.jpg"]);
     rig.stop().await;
 }
 
@@ -367,7 +367,7 @@ async fn pick_that_is_gone_shows_nothing_and_says_why() {
     std::fs::remove_dir_all(&pictures).unwrap();
     rig.fakes
         .archive
-        .reply("2.png".to_owned(), 404, &[], "gone");
+        .reply("2-1200.jpg".to_owned(), 404, &[], "gone");
     rig.reopen(ON, "").await;
     rig.start();
     until("asked", || rig.chooser(1)["pickState"] == "not_there").await;
@@ -375,7 +375,7 @@ async fn pick_that_is_gone_shows_nothing_and_says_why() {
     assert_eq!(rig.page(1).tile.image_id, None);
     let asked = |rig: &Rig| {
         let asked = rig.fakes.asked_archive().into_iter();
-        asked.filter(|path| path == "/2.png").count()
+        asked.filter(|path| path == "/2-1200.jpg").count()
     };
     let before = asked(&rig);
     // Another hour changes nothing, and a listener who looks has it asked for again.
@@ -384,7 +384,7 @@ async fn pick_that_is_gone_shows_nothing_and_says_why() {
     assert_eq!(asked(&rig), before);
     rig.fakes
         .archive
-        .reply("2.png".to_owned(), 200, &[], png(GREEN));
+        .reply("2-1200.jpg".to_owned(), 200, &[], png(GREEN));
     rig.looked(1).await;
     assert!(is_near(rig.colour(1).await, GREEN));
     rig.stop().await;
@@ -397,13 +397,15 @@ async fn pick_waits_for_a_service_that_is_down() {
     rig.picks("coverartarchive", 1);
     rig.stop().await;
     std::fs::remove_dir_all(rig.scratch.path().join("data/cache/pictures")).unwrap();
-    rig.fakes.archive.reply("2.png".to_owned(), 503, &[], "");
+    rig.fakes
+        .archive
+        .reply("2-1200.jpg".to_owned(), 503, &[], "");
     rig.reopen(ON, "").await;
     rig.start();
     until("tried", || rig.chooser(1)["pickState"] == "not_now").await;
     rig.fakes
         .archive
-        .reply("2.png".to_owned(), 200, &[], png(GREEN));
+        .reply("2-1200.jpg".to_owned(), 200, &[], png(GREEN));
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     until("fetched", || rig.page(1).tile.image_id.is_some()).await;
     assert!(is_near(rig.colour(1).await, GREEN));
@@ -494,7 +496,7 @@ impl Rig {
     async fn lose_second(&mut self) {
         self.stop().await;
         std::fs::remove_dir_all(self.scratch.path().join("data/cache/pictures")).unwrap();
-        let gone = "2.png".to_owned();
+        let gone = "2-1200.jpg".to_owned();
         self.fakes.archive.reply(gone, 404, &[], "gone");
         self.reopen(ON, "").await;
         self.start();
@@ -504,7 +506,7 @@ impl Rig {
 
     fn asked_for_second(&self) -> usize {
         let asked = self.fakes.asked_archive().into_iter();
-        asked.filter(|path| path == "/2.png").count()
+        asked.filter(|path| path == "/2-1200.jpg").count()
     }
 }
 
@@ -530,7 +532,7 @@ async fn pick_that_is_tried_again_is_asked_for() {
     rig.settled().await;
     rig.lose_second().await;
     let before = rig.asked_for_second();
-    let held = rig.fakes.archive.hold("2.png");
+    let held = rig.fakes.archive.hold("2-1200.jpg");
     assert!(rig.look(1));
     until("asked again", || rig.asked_for_second() > before).await;
     assert_eq!(rig.chooser(1)["pickState"], "asking");
