@@ -207,6 +207,9 @@ impl Album {
                 LinkEvent::Server(Event::Library(event))
                     if event.library_revision > page.revision =>
                 {
+                    if crate::covers::have_changed(event) {
+                        page.retry_missing_pictures();
+                    }
                     !event.changed.is_empty()
                         && event
                             .changed
@@ -270,6 +273,14 @@ impl Album {
     fn reset_picture_reads(&mut self) {
         self.large_read.reset();
         self.blur_read.reset();
+    }
+
+    /// Has the pictures that the server had none of asked for again.
+    fn retry_missing_pictures(&mut self) {
+        self.more_covers.retry_missing();
+        if self.row.art.is_some() && self.large.is_none() {
+            self.reset_picture_reads();
+        }
     }
 
     /// Drops every picture this page owns from the sprite atlas. `small` is
@@ -1647,6 +1658,47 @@ mod tests {
                             == Some("Local Change 11")
                 })
         });
+    }
+
+    #[gpui::test]
+    fn downloaded_cover_comes_onto_the_open_page(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::LibraryEvent;
+
+        let art = Id::from_bytes([3; 16]);
+        let mut covered = album_json(4, "Tin Weather");
+        if let Some(page) = covered.as_object_mut() {
+            let image = ritornel_contract::ImageId::from(art);
+            page.insert("imageId".into(), serde_json::json!(image));
+            let source = serde_json::json!({"source": "coverartarchive", "editionUnsure": true});
+            page.insert("coverSource".into(), source);
+        }
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("albums.get".into(), Ok(album_json(3, "Tin Weather"))),
+                ("history.album".into(), Ok(history_json(3, 1))),
+                ("albums.get".into(), Ok(covered)),
+                ("history.album".into(), Ok(history_json(4, 1))),
+            ]);
+        let (client, asked) = crate::places::tests::scripted(answers, None);
+        let (page, link, cx) = open_with_link(Net::satellite(client, true), cx);
+        until(cx, "read", |cx| {
+            page.read_with(cx, |page, _| page.revision == 3)
+        });
+        assert_eq!(page.read_with(cx, |page, _| page.row.art), None);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 4,
+                catalog_revision: 3,
+                changed: vec![LibraryChange::Artwork],
+            })));
+        });
+        until(cx, "show the cover", |cx| {
+            page.read_with(cx, |page, _| page.row.art == Some(art))
+        });
+        assert_eq!(asked.of("albums.get").len(), 2);
     }
 
     #[gpui::test]

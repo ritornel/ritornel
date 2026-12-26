@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ritornel_client::contract::methods::LookupsStatusCall;
 use ritornel_client::contract::{
-    CreditsStage, IdentificationStage, LookupActivity, LookupService, LookupState, LookupToken,
-    LookupsStatus, NoParams, OptionalSetting, SetBy,
+    ArtworkKind, ArtworkStage, CreditsStage, IdentificationStage, LookupActivity, LookupService,
+    LookupState, LookupToken, LookupsStatus, NoParams, OptionalSetting, SetBy,
 };
 use ritornel_client::local;
 
@@ -48,6 +48,10 @@ fn render(status: &LookupsStatus, now_ms: u64) -> String {
     }
     text.push_str(&identification(&status.identification, now_ms));
     text.push_str(&credits(&status.credits, &status.services, now_ms));
+    // A server before contract 23 says nothing of it.
+    if let Some(stage) = &status.artwork {
+        text.push_str(&artwork(stage, now_ms));
+    }
     text
 }
 
@@ -127,6 +131,30 @@ fn credits(stage: &CreditsStage, services: &[LookupService], now_ms: u64) -> Str
     text
 }
 
+fn artwork(stage: &ArtworkStage, now_ms: u64) -> String {
+    let mut text = heading("Artwork", &stage.activity, now_ms);
+    for of in &stage.kinds {
+        let subjects = match &of.kind {
+            ArtworkKind::Cover => plural(
+                of.subjects,
+                "album without art of its own",
+                "albums without art of their own",
+            ),
+            kind => format!("{} {}", of.subjects, said(kind)),
+        };
+        let _ = writeln!(text, "  {subjects}, {} to look for", of.outstanding);
+        for of in &of.states {
+            let _ = writeln!(text, "    {} {}", of.count, said(&of.state));
+        }
+    }
+    if let Some(by_names) = &stage.search_by_names {
+        let is_on = on_or_off(by_names.value).to_owned();
+        let by_names = given(is_on, &by_names.set_by);
+        let _ = writeln!(text, "  iTunes search by artist and title: {by_names}");
+    }
+    text
+}
+
 fn heading(stage: &str, activity: &LookupActivity, now_ms: u64) -> String {
     let next = activity.next_at_ms.map(|at| minutes(at, now_ms));
     let what = match (&activity.state, next) {
@@ -162,6 +190,12 @@ mod tests {
                 {"key": "discogs", "name": "Discogs", "paceMs": 1100, "token": "refused",
                     "on": {"value": true, "setBy": "file"},
                     "url": {"value": "https://api.discogs.com/", "setBy": "default"}},
+                {"key": "coverartarchive", "name": "Cover Art Archive", "paceMs": 1100,
+                    "on": {"value": false, "setBy": "file"},
+                    "url": {"value": "https://coverartarchive.org/", "setBy": "default"}},
+                {"key": "itunes", "name": "iTunes", "paceMs": 3200,
+                    "on": {"value": true, "setBy": "default"}, "url": {"setBy": "default"},
+                    "resting": {"endsAtMs": now + 3_600_000}},
             ],
             "identification": {
                 "releases": 12, "undecided": 3, "outstanding": 2,
@@ -182,12 +216,21 @@ mod tests {
                 ],
                 "activity": {"state": "running"},
             },
+            "artwork": {
+                "kinds": [{"kind": "cover", "subjects": 5, "outstanding": 2, "states": [
+                    {"state": "fetched", "count": 3}, {"state": "failed", "count": 2},
+                ]}],
+                "activity": {"state": "waiting", "nextAtMs": now + 3_600_000},
+                "searchByNames": {"value": false, "setBy": "file"},
+            },
         });
         let mut status: LookupsStatus = serde_json::from_value(status).unwrap();
         let expected = "\
 Online lookups    on (default)
 MusicBrainz       on (default), resting for 2 minutes, address hidden (config.toml)
 Discogs           on (config.toml), token refused, https://api.discogs.com/
+Cover Art Archive off (config.toml), https://coverartarchive.org/
+iTunes            on (default), resting for 60 minutes
 
 Identification: waiting, asks again in 60 minutes
   12 releases, 3 undecided, 2 to look up
@@ -198,8 +241,18 @@ Credits: running
   9 matched albums
     MusicBrainz: 7 fetched, 2 failed, 2 to ask about
     Discogs: 9 token refused, 9 to ask about
+
+Artwork: waiting, asks again in 60 minutes
+  5 albums without art of their own, 2 to look for
+    3 fetched
+    2 failed
+  iTunes search by artist and title: off (config.toml)
 ";
         assert_eq!(render(&status, now), expected);
+        // An older server knows nothing of artwork.
+        let artwork = status.artwork.take();
+        assert!(!render(&status, now).contains("Artwork"));
+        status.artwork = artwork;
         // Nothing is said of what the server does not know yet.
         status.identification.outstanding = None;
         assert!(render(&status, now).contains("12 releases, 3 undecided\n"));

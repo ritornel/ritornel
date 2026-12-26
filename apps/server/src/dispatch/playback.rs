@@ -352,7 +352,7 @@ impl Core {
         }
         if let Ok(Some(mut guard)) = on.try_lock_player() {
             if let Some(player) = guard.as_mut()
-                && player.apply_said_again(display.appearance, display.rating, display.loved)
+                && player.apply_said_again(&display)
             {
                 self.publish_state(on, player);
             }
@@ -2128,9 +2128,9 @@ impl Core {
     }
 
     /// Reads again what the listener said of the playing song, after a local
-    /// hub rating write, and tells the clients if it changed. Never blocks on a
-    /// stalled audio open.
-    pub(super) fn said_again(&self, stores: &Stores) {
+    /// hub rating write, and its cover, and tells the clients if either changed.
+    /// Never blocks on a stalled audio open.
+    pub(crate) fn said_again(&self, stores: &Stores) {
         let Some(library) = self.library_in(stores) else {
             return;
         };

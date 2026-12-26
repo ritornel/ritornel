@@ -339,10 +339,16 @@ impl Artist {
                             || event.changed.iter().any(|change| {
                                 matches!(change, LibraryChange::Stats | LibraryChange::Ratings)
                             });
+                        // Nor does a cover raise the catalog's revision.
+                        let has_newer =
+                            has_history_or_ratings || crate::covers::have_changed(event);
                         (has_catalog && event.catalog_revision > page.catalog_revision)
-                            || (has_history_or_ratings && event.library_revision > page.revision)
+                            || (has_newer && event.library_revision > page.revision)
                     } =>
                 {
+                    if crate::covers::have_changed(event) {
+                        page.covers.retry_missing();
+                    }
                     !event.changed.is_empty()
                         && event
                             .changed
@@ -2653,6 +2659,38 @@ mod tests {
                 page.catalog_revision, 0,
                 "late pre-restore read must not stamp catalog_revision 60 after hub return"
             );
+        });
+    }
+
+    /// A downloaded cover of one of the records raises no catalog revision.
+    #[gpui::test]
+    fn artwork_has_the_page_read_again(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::LibraryEvent;
+
+        let answers = artist_read_answers(50, "Before");
+        let after = std::mem::take(
+            &mut *artist_read_answers(51, "After")
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(after);
+        let (client, _) = crate::places::tests::scripted(answers, None);
+        let (_pictures, address) = Pictures::start();
+        let net = Net::satellite(client, true).with_art(address, SIZES.to_vec());
+        let (page, link, cx) = open(net, cx);
+        until(&page, cx, "read", |page| page.revision == 50);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision: 51,
+                catalog_revision: 50,
+                changed: vec![LibraryChange::Artwork],
+            })));
+        });
+        until(&page, cx, "read again", |page| {
+            page.name.as_ref() == "After"
         });
     }
 

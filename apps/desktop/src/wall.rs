@@ -860,7 +860,14 @@ impl Wall {
             LinkEvent::Server(ritornel_contract::Event::Library(event)) => {
                 wall.heard_library_revision =
                     wall.heard_library_revision.max(event.library_revision);
-                if wall.tracks_changes() && event.library_revision > wall.library_revision {
+                // A cover raises no catalog revision.
+                let has_covers = covers::have_changed(event);
+                if has_covers {
+                    wall.covers.retry_missing();
+                }
+                if (has_covers || wall.tracks_changes())
+                    && event.library_revision > wall.library_revision
+                {
                     if wall.open {
                         wall.schedule_replace(cx);
                     }
@@ -4963,6 +4970,57 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(5));
         draw(&wall, &fake, 5, cx);
         assert_eq!(fake.asked_opens("artists.list"), 2);
+    }
+
+    /// A cover that was downloaded raises no catalog revision. The wall reads its rows
+    /// again where it is, once for a burst, and asks again for what was missing.
+    #[gpui::test]
+    fn artwork_refreshes_the_wall_in_place(cx: &mut gpui::TestAppContext) {
+        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
+
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let (top, missing_epoch) = wall.update(cx, |wall, _| {
+            wall.top = 900.;
+            wall.covers.missing.insert((Id::from_bytes([9; 16]), 64));
+            (wall.top, wall.covers.missing_epoch)
+        });
+        draw(&wall, &fake, 1, cx);
+        let lists = fake.asked_opens("artists.list");
+        let artwork = |library_revision| {
+            LinkEvent::Server(Event::Library(LibraryEvent {
+                library_revision,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::Artwork],
+            }))
+        };
+        fake.library_revision.store(4, Ordering::SeqCst);
+        link.update(cx, |_, cx| (2..=4).for_each(|at| cx.emit(artwork(at))));
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.covers.missing.is_empty());
+            assert_eq!(wall.covers.missing_epoch, missing_epoch + 3);
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| wall.library_revision == 4);
+        // The rest of the burst came while that was scheduled.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| wall.replacing.is_none());
+        let asked = fake.asked_opens("artists.list") - lists;
+        assert!((1..=2).contains(&asked), "{asked}");
+        draw(&wall, &fake, 5, cx);
+        wall.read_with(cx, |wall, _| {
+            assert_eq!(wall.revision, 1);
+            assert!((wall.top - top).abs() < 1., "{} {top}", wall.top);
+        });
+        // One that it has read already is no reason to read again.
+        let asked = fake.asked_opens("artists.list");
+        link.update(cx, |_, cx| cx.emit(artwork(4)));
+        cx.executor().advance_clock(Duration::from_secs(3));
+        draw(&wall, &fake, 3, cx);
+        assert_eq!(fake.asked_opens("artists.list"), asked);
     }
 
     #[gpui::test]

@@ -1019,6 +1019,7 @@ impl Catalog for HubCatalog {
         if let Some(again) = self.track(track.appearance)? {
             track.rating = again.rating;
             track.loved = again.loved;
+            track.art = again.art;
         }
         Ok(())
     }

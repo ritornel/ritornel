@@ -517,6 +517,10 @@ impl LeanBack {
                     lean.read_pictures_again(cx);
                 }
                 LinkEvent::Server(Event::Library(event)) => {
+                    if crate::covers::have_changed(event) {
+                        lean.read_pictures_again(cx);
+                        lean.read_next(cx);
+                    }
                     if let Some(appearance) = lean.appearance
                         && lean
                             .read

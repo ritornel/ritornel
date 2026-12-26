@@ -117,6 +117,26 @@ pub struct AlbumVersion {
     pub shown: bool,
 }
 
+/// Where a cover comes from that is not of the album's own files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct CoverSource {
+    /// The service that has it, by the `key` of its
+    /// [`LookupService`](crate::LookupService).
+    pub source: String,
+    /// Whether it may be the cover of another edition: it was found by the album
+    /// or by its names, and not by the very release.
+    pub edition_unsure: bool,
+    /// The line to show with it, where the service asks for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
+    /// The page that this line links to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_url: Option<String>,
+}
+
 /// The result of `albums.get`: one release, with what an album's page
 /// shows of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +168,10 @@ pub struct AlbumPage {
     /// grey.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dominant_color: Option<DominantColor>,
+    /// Where its cover comes from, when an online service has it. Omitted for
+    /// one of its own files, and when it has none. Since contract 23.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_source: Option<CoverSource>,
     /// The library revision this was read at.
     pub library_revision: u64,
     /// The projected catalog revision this was read at.
@@ -194,6 +218,12 @@ mod tests {
                 hue: 212,
                 saturation: 40,
             }),
+            cover_source: Some(CoverSource {
+                source: "coverartarchive".to_owned(),
+                edition_unsure: true,
+                credit: None,
+                credit_url: None,
+            }),
             library_revision: 9,
             catalog_revision: 8,
         };
@@ -205,6 +235,10 @@ mod tests {
         assert_eq!(wire["releaseId"], json!(ReleaseId::from(id(2))));
         assert!(wire.get("recordType").is_none());
         assert_eq!(wire["shelf"], "albums");
+        assert_eq!(
+            wire["coverSource"],
+            json!({ "source": "coverartarchive", "editionUnsure": true })
+        );
         assert_eq!(wire["libraryRevision"], 9);
         assert_eq!(wire["catalogRevision"], 8);
         assert_eq!(

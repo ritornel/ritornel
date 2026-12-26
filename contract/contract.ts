@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 22;
+export const CONTRACT_VERSION = 23;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -580,6 +580,11 @@ export type AlbumPage = {
    * grey.
    */
   dominantColor?: DominantColor,
+  /**
+   * Where its cover comes from, when an online service has it. Omitted for
+   * one of its own files, and when it has none. Since contract 23.
+   */
+  coverSource?: CoverSource,
   /**
    * The library revision this was read at.
    */
@@ -1253,6 +1258,79 @@ export type ArtistsLocateParams = {
 };
 
 /**
+ * What a picture is of.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type ArtworkKind = "cover" | (string & {});
+
+/**
+ * How far the pictures of one kind are.
+ */
+export type ArtworkKindProgress = {
+  /**
+   * The kind.
+   */
+  kind: Open<ArtworkKind>,
+  /**
+   * What one is wanted for. For covers: the albums that have no art of their
+   * own, and whose cover no listener has chosen.
+   */
+  subjects: number,
+  /**
+   * They by how far each is. The counts add up to `subjects`, and a state that
+   * none is in is left out.
+   */
+  states: Array<ArtworkStateCount>,
+  /**
+   * Those for which a service is still to be asked or a picture to be
+   * downloaded. One that is `fetched` may be among them.
+   */
+  outstanding: number,
+};
+
+/**
+ * Finding pictures for what has none of its own. It has no job.
+ */
+export type ArtworkStage = {
+  /**
+   * Each kind of picture that is looked for.
+   */
+  kinds: Array<ArtworkKindProgress>,
+  /**
+   * What it does now. It is `idle` too while all that is left is to ask again,
+   * weeks later, what had nothing.
+   */
+  activity: LookupActivity,
+  /**
+   * Whether iTunes is asked by an album's artist and title, and not by its
+   * barcode alone. Left out by a build without iTunes.
+   */
+  searchByNames?: Setting<boolean>,
+};
+
+/**
+ * How far the search for a picture is.
+ *
+ * The set is open: a client shows a word a newer server adds as it came.
+ */
+export type ArtworkState = "fetched" | "absent" | "waiting" | "failed" | "lookups_off" | (string & {});
+
+/**
+ * How many subjects are this far.
+ */
+export type ArtworkStateCount = {
+  /**
+   * How far.
+   */
+  state: Open<ArtworkState>,
+  /**
+   * How many subjects.
+   */
+  count: number,
+};
+
+/**
  * Audio pipeline since-boot diagnostic counters and active output state.
  */
 export type AudioRuntime = {
@@ -1656,6 +1734,30 @@ export type Count = {
    * How many.
    */
   count: number,
+};
+
+/**
+ * Where a cover comes from that is not of the album's own files.
+ */
+export type CoverSource = {
+  /**
+   * The service that has it, by the `key` of its
+   * [`LookupService`](crate::LookupService).
+   */
+  source: string,
+  /**
+   * Whether it may be the cover of another edition: it was found by the album
+   * or by its names, and not by the very release.
+   */
+  editionUnsure: boolean,
+  /**
+   * The line to show with it, where the service asks for one.
+   */
+  credit?: string,
+  /**
+   * The page that this line links to.
+   */
+  creditUrl?: string,
 };
 
 /**
@@ -7852,7 +7954,7 @@ export type LayoutMethod = "log" | "cue" | "renamed_cue" | "accuraterip" | "cddb
  * What kind of change a library write made, for a client deciding what to
  * read again.
  */
-export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | "credits" | (string & {});
+export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | "identification" | "credits" | "artwork" | (string & {});
 
 /**
  * The params of `library.create`.
@@ -8877,7 +8979,7 @@ export type LookupRest = {
  */
 export type LookupService = {
   /**
-   * What it goes by: `musicbrainz` or `discogs`. It never changes.
+   * What it goes by, such as `musicbrainz` or `discogs`. It never changes.
    */
   key: string,
   /**
@@ -8903,8 +9005,8 @@ export type LookupService = {
    */
   url: OptionalSetting,
   /**
-   * There while credits leave it alone, as it gave no usable answer to
-   * several requests in a row.
+   * There while credits and artwork leave it alone, as it gave no usable
+   * answer to several requests in a row.
    */
   resting?: LookupRest,
 };
@@ -8945,6 +9047,11 @@ export type LookupsStatus = {
    * Who made each album.
    */
   credits: CreditsStage,
+  /**
+   * Pictures for what has none of its own. A server before contract 23 leaves
+   * it out.
+   */
+  artwork?: ArtworkStage,
 };
 
 /**
@@ -14422,7 +14529,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"18":[{"kind":"artists","sorts":["name"],"predicates":[]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","of_kind","artists","albums","tracks","all"]}],"19":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"20":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"21":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"22":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"23":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

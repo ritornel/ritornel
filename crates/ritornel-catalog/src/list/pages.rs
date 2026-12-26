@@ -2,7 +2,7 @@
 //! row. Their lists (an artist's records and songs) are stateless list
 //! queries like any other; these are the reads that are one entity each.
 
-use ritornel_contract::{AlbumPage, AlbumRef, AlbumVersion, ArtistRow, Id};
+use ritornel_contract::{AlbumPage, AlbumRef, AlbumVersion, ArtistRow, CoverSource, Id};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{discography, for_each_in, rows};
@@ -135,6 +135,29 @@ pub(crate) fn tracks_of(
     Ok(tracks)
 }
 
+/// Where the cover of the release of this row comes from, when it is not of its
+/// own files.
+fn cover_source(connection: &Connection, release: i64) -> Result<Option<CoverSource>, Error> {
+    let source = connection
+        .prepare_cached(
+            "SELECT ad.source, ad.edition_unsure, ad.credit_line, ad.credit_url
+             FROM artwork_display ad JOIN release r ON r.id = ad.entity_id
+             WHERE ad.subject_kind = 'album_cover' AND ad.entity_id = ?1
+               AND ad.image_id IS NOT NULL
+               AND (ad.override_own = 1 OR r.display_image_id IS NULL)",
+        )?
+        .query_row([release], |row| {
+            Ok(CoverSource {
+                source: row.get("source")?,
+                edition_unsure: row.get("edition_unsure")?,
+                credit: row.get("credit_line")?,
+                credit_url: row.get("credit_url")?,
+            })
+        })
+        .optional()?;
+    Ok(source)
+}
+
 /// One album's page: the release `album` names, or the one its group is set
 /// to show, with its tracks and the group's other versions. `None` if the
 /// library has no such record, or no live release of it.
@@ -222,6 +245,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         tracks,
         versions,
         dominant_color: None,
+        cover_source: cover_source(connection, release_key)?,
         library_revision,
         catalog_revision,
     }))

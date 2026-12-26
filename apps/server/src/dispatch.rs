@@ -182,6 +182,7 @@ impl Drop for ScanGuard<'_> {
             self.0.wake_color_fill();
             self.0.identifying.wake();
             self.0.crediting.wake();
+            self.0.artwork.wake();
         }
     }
 }
@@ -280,7 +281,10 @@ pub(crate) struct CoreServices {
     pub(crate) online: Option<crate::identifying::Online>,
     /// Who is asked who made the library's albums. None when `online` is.
     pub(crate) credits: Option<crate::crediting::CreditServices>,
-    /// What the settings have of both.
+    /// Who is asked for covers. None when online lookups are off for this run, or
+    /// nobody may be asked.
+    pub(crate) covers: Option<crate::artwork::CoverServices>,
+    /// What the settings have of all three.
     pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is
     /// the same one, also with lookups off.
@@ -485,7 +489,9 @@ pub(crate) struct Core {
     identifying: Arc<crate::identifying::Identifying>,
     /// What fetches the credits of albums.
     crediting: Arc<crate::crediting::Crediting>,
-    /// What tells clients how far both are.
+    /// What fetches covers.
+    artwork: Arc<crate::artwork::Artwork>,
+    /// What tells clients how far they are.
     lookup_hints: Arc<crate::lookup_hints::LookupHints>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
@@ -610,6 +616,7 @@ impl Core {
         let search_warm = Arc::new(crate::search_warm::SearchWarmer::default());
         let identifying = Arc::new(crate::identifying::Identifying::default());
         let crediting = Arc::new(crate::crediting::Crediting::default());
+        let artwork = Arc::new(crate::artwork::Artwork::default());
         let lookup_hints = Arc::new(crate::lookup_hints::LookupHints::default());
         let fanout = Arc::new(Fanout::telling(
             #[cfg(feature = "portable-sync")]
@@ -617,6 +624,7 @@ impl Core {
             Arc::clone(&search_warm),
             Arc::clone(&identifying),
             Arc::clone(&crediting),
+            Arc::clone(&artwork),
             Arc::clone(&lookup_hints),
         ));
         let signer = stores
@@ -686,6 +694,7 @@ impl Core {
             search_warm,
             identifying,
             crediting,
+            artwork,
             lookup_hints,
             #[cfg(feature = "portable-sync")]
             synced,
@@ -780,7 +789,17 @@ impl Core {
         &self.crediting
     }
 
-    /// What tells clients how far both are.
+    /// What tells the fetching of covers that something may be due.
+    pub(crate) fn artwork(&self) -> &crate::artwork::Artwork {
+        &self.artwork
+    }
+
+    /// The cover cache.
+    pub(crate) fn covers(&self) -> &ritornel_engine::covers::Covers {
+        &self.covers
+    }
+
+    /// What tells clients how far all three are.
     pub(crate) fn lookup_hints(&self) -> &crate::lookup_hints::LookupHints {
         &self.lookup_hints
     }
@@ -790,6 +809,11 @@ impl Core {
     pub(crate) fn lookups_changed(&self) {
         self.lookup_hints.sent();
         self.publish(&Event::Lookups);
+    }
+
+    /// The time by the clock of this run, in Unix milliseconds.
+    pub(crate) fn clock_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 
     /// A new ID.
@@ -1579,6 +1603,9 @@ impl Core {
         }
         if let Some(credits) = &self.services.credits {
             credits.stop();
+        }
+        if let Some(covers) = &self.services.covers {
+            covers.stop();
         }
         for session in sessions.open.values() {
             session.close();

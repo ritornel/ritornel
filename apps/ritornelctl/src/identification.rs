@@ -280,7 +280,8 @@ fn render_lookups(of: &Lookups) -> String {
     let (state, what) = if of.automatic_lookups {
         (
             "on",
-            "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs.",
+            "MusicBrainz is sent release IDs from tags, disc IDs and the track lengths of discs. \
+             `ritornelctl lookups status` lists the other services.",
         )
     } else {
         (

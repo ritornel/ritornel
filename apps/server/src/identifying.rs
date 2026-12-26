@@ -384,6 +384,8 @@ fn check_library(
                 let before = lock(&core.identifying().pending).replace(Arc::clone(&pending));
                 if before != Some(pending) {
                     core.lookup_hints().counted();
+                    // No name is sent for a cover while its album may be found.
+                    core.artwork().wake();
                 }
             }
             return Ok(Some((mark, checked.pending)));

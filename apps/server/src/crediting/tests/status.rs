@@ -8,6 +8,11 @@ fn status(rig: &Rig) -> Value {
     rig.call("lookups.status", json!({}))
 }
 
+fn service(rig: &Rig, key: &str) -> Value {
+    let services = status(rig)["services"].as_array().unwrap().clone();
+    services.into_iter().find(|of| of["key"] == key).unwrap()
+}
+
 /// How many albums each service is still to be asked about.
 fn outstanding(rig: &Rig) -> [u64; 2] {
     let services = status(rig)["credits"]["services"].clone();
@@ -161,12 +166,10 @@ async fn every_service_is_named_whether_it_is_asked_or_not() {
         assert_eq!(activity(&rig), json!({ "state": state }));
         let status = status(&rig);
         assert_eq!(status["enabled"]["value"], with != With::NoLookups);
-        let keys = [0, 1].map(|nth: usize| status["services"][nth]["key"].clone());
-        assert_eq!(keys, ["musicbrainz", "discogs"]);
-        assert_eq!(status["services"][0].get("token"), None);
+        assert_eq!(service(&rig, "musicbrainz").get("token"), None);
         // It is said whether the switches use it or not.
         let token = if with == With::NoToken { "none" } else { "set" };
-        assert_eq!(status["services"][1]["token"], token);
+        assert_eq!(service(&rig, "discogs")["token"], token);
     }
 }
 
@@ -322,13 +325,13 @@ async fn refused_token_is_told_at_once() {
     let held = rig.discogs.hold(edition(1, 1));
     let running = tokio::spawn(pass(&rig).run());
     until("asked", || rig.asked_discogs().len() == 1).await;
-    assert_eq!(status(&rig)["services"][1]["token"], "set");
+    assert_eq!(service(&rig, "discogs")["token"], "set");
     told(&rig);
     drop(held);
     running.await.unwrap();
     assert_eq!(told(&rig), ["lookups"]);
     assert_eq!(rig.core.lookup_hints().rests(), 0);
-    assert_eq!(status(&rig)["services"][1]["token"], "refused");
+    assert_eq!(service(&rig, "discogs")["token"], "refused");
     assert_eq!(states(&rig), ["fetched 1", "token_refused 1"]);
     assert_eq!(outstanding(&rig), [0, 1]);
     rig.start();
@@ -345,7 +348,7 @@ async fn rest_is_told_as_it_starts_and_ends() {
     for n in 1..=5 {
         rig.musicbrainz.refuse(&release_id(n), 400);
     }
-    let resting = |rig: &Rig| status(rig)["services"][0].get("resting").cloned();
+    let resting = |rig: &Rig| service(rig, "musicbrainz").get("resting").cloned();
     let asked = rig.asked().len();
     let last = rig.read().albums[4].to.value.clone();
     let held = rig.musicbrainz.hold(&last);

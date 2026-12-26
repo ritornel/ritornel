@@ -3782,6 +3782,7 @@ fn library_change_kinds_and_unknown_words_handled_without_error(cx: &mut gpui::T
     replies.extend(round(6, Some(img_late)));
     replies.extend(round(7, Some(img_late)));
     replies.extend(round(8, Some(img_late)));
+    replies.extend(round(9, Some(img_late)));
     let (net, asked) = gated_hub(replies, None);
     let net = net.with_art(art_addr, vec![THUMB_PX]);
     let link = cx.update(crate::link::unlinked);
@@ -3868,8 +3869,14 @@ fn library_change_kinds_and_unknown_words_handled_without_error(cx: &mut gpui::T
     cx.refresh().unwrap();
     assert_eq!(cx.debug_bounds("hist-artist-0").unwrap(), bounds_before);
 
-    // Membership and Stats also schedule reloads.
-    for (rev, change) in [(7, LibraryChange::Membership), (8, LibraryChange::Stats)] {
+    // Membership, Stats and Artwork also schedule reloads. The last has what was
+    // missing asked for again too.
+    let changes = [
+        LibraryChange::Membership,
+        LibraryChange::Stats,
+        LibraryChange::Artwork,
+    ];
+    for (rev, change) in (7..).zip(changes) {
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
                 library_revision: rev,
