@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "=0.25.10", default-features = false }
 # Runs the face detector in Rust alone, with no system library. Pinned exactly:
 # another version may move a score across a threshold.
 rten = { version = "=0.28.0", default-features = false, features = ["onnx_format"] }

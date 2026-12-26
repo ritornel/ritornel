@@ -169,8 +169,8 @@
 # token is now read in one place for every source), and credentials and the types in
 # the plugin boundary (121). A credit without a link takes 1 from the engine.
 # Finding the faces in a picture, and where its portrait and header are cut, adds
-# 284 in a crate of its own.
-max_shipped_loc = 249655
+# 303 in a crate of its own.
+max_shipped_loc = 249674
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -350,9 +350,9 @@ max_loc = 10942
 [crates."crates/ritornel-crop"]
 baseline_loc = 0
 shipped = true
-# Set to the count: the face detector (175), the rules for a crop (102) and what
-# the crate gives (7).
-max_loc = 284
+# Set to the count: the face detector (182), the rules for a crop (117) and what
+# the crate gives (4).
+max_loc = 303
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811

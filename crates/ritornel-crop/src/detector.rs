@@ -43,7 +43,14 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::EmptyImage => None,
+            Error::Model(error) => Some(error.as_ref()),
+        }
+    }
+}
 
 fn model_error(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Model(Box::new(error))
@@ -104,8 +111,8 @@ impl Detector {
         })
     }
 
-    /// Where the faces are, the largest first. Some score below
-    /// [`FACE_THRESHOLD`](crate::FACE_THRESHOLD).
+    /// Where the faces are, the largest first. Some score too little to count
+    /// for [`has_face`].
     pub fn detect(&self, image: &DynamicImage) -> Result<Vec<Face>, Error> {
         if image.width() == 0 || image.height() == 0 {
             return Err(Error::EmptyImage);
@@ -233,6 +240,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+    use crate::geometry::FRAMING_THRESHOLD;
 
     /// A plain picture with drawn faces, each 240 by 320 pixels around its middle.
     fn drawn(width: u32, height: u32, middles: &[(f32, f32)]) -> DynamicImage {
@@ -307,6 +315,14 @@ mod tests {
     }
 
     #[test]
+    fn model_error_keeps_its_source() {
+        let error = model_error(fmt::Error);
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.is::<fmt::Error>());
+        assert!(std::error::Error::source(&Error::EmptyImage).is_none());
+    }
+
+    #[test]
     fn drawn_face_is_found_where_it_is() {
         let picture = drawn(1500, 900, &[(1000.0, 400.0)]);
         let detector = Detector::new().unwrap();
@@ -315,7 +331,7 @@ mod tests {
             let [face] = faces.as_slice() else {
                 panic!("one face was drawn: {faces:?}")
             };
-            assert!(face.score >= crate::FRAMING_THRESHOLD, "{face:?}");
+            assert!(face.score >= FRAMING_THRESHOLD, "{face:?}");
             let middle_x = (face.x + face.width / 2.0) * 1500.0;
             let middle_y = (face.y + face.height / 2.0) * 900.0;
             assert!((middle_x - 1000.0).abs() < 25.0, "{middle_x}");

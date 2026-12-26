@@ -31,7 +31,7 @@ A **hub** is the single `ritornel-server` allowed to write a `library.db` (enfor
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds 24 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
+The main Cargo workspace (`Cargo.toml`) holds 25 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
 
 | Path | Role |
 |---|---|
@@ -58,6 +58,7 @@ The main Cargo workspace (`Cargo.toml`) holds 24 shipped library crates, 2 shipp
 | `crates/ritornel-fanarttv` | Fanart.tv plugin implementing `ritornel-source`'s `PictureSource` for artists. The server does not link it yet. |
 | `crates/ritornel-theaudiodb` | TheAudioDB plugin implementing `ritornel-source`'s `PictureSource` for artists. The server does not link it yet. |
 | `crates/ritornel-wikimedia` | Wikimedia Commons plugin implementing `ritornel-source`'s `PictureSource` for artists and credited people, by their Wikidata item or a file's name. The server does not link it yet. |
+| `crates/ritornel-crop` | Finds the faces in a picture with a bundled model (YuNet, run by `rten`), and says where to cut its portrait and header. It recognises nobody. No I/O, system library, or workspace dependency. Nothing links it yet. |
 | `crates/ritornel-windows` | Safe wrappers around the Win32 and WinRT calls the standard library cannot make (byte-range locks, file identity, relative folder traversal, durable renames, interrupt clock, machine GUID/name, locale, hidden shutdown window, and System Media Transport Controls behind `media`). Empty on non-Windows. |
 | `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
 | `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
@@ -86,11 +87,12 @@ ritornel-source   ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wik
 ritornel-device   ◄── ritornel-history (optional), ritornel-engine (optional)
 ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional)
 ritornel-device   ◄── ritornel-device-zune    ◄── ritornel-sync (optional)
+ritornel-crop     (no workspace dependency, and nothing links it yet)
 ```
 
 Key boundary rules:
 
-- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`. `ritornel-client`, `ritornelctl` and `ritornel-desktop-gpui` link no source of pictures either (`ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`).
+- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, `ritornel-crop`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`. `ritornel-client`, `ritornelctl` and `ritornel-desktop-gpui` link no source of pictures either (`ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`).
 - `ritornel-audio` depends directly only on `ritornel-domain` and (behind `confinement`, on Windows) `ritornel-windows`. It has no SQLite, async runtime, or platform audio dependency.
 - `ritornel-store` depends directly only on `ritornel-contract` among workspace crates (`scripts/check-deps.py` caps its workspace dependencies to `ritornel-domain` and `ritornel-contract`). It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-catalog` and `ritornel-history` never depend on each other; both sit over `ritornel-store`, `ritornel-domain`, and `ritornel-contract`.
@@ -98,6 +100,7 @@ Key boundary rules:
 - `ritornel-transcode` depends only on `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract` among workspace crates.
 - `ritornel-playback` never depends on `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, `ritornel-source`, `ritornel-transcode`, device crates, or HTTP/mDNS networking.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
+- `ritornel-crop` depends on no other workspace crate. Neither `ritornel-server` built without features nor the embedded iOS player links it.
 - Neither `ritornel-engine` nor any shipped crate links `ritornel-conformance-server` or `ritornel-diff`.
 - `ritornel-engine` never depends on any plugin or device-family crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb`, `ritornel-wikimedia`, `ritornel-device-rockbox` in normal dependencies, `ritornel-device-zune`, `ritornel-sync`, `scrobl`, `reqwest`). Among workspace crates, a plugin depends only on `ritornel-source` and a device family depends only on `ritornel-device` (plus `ritornel-windows` on Windows), with no `rusqlite`. `ritornel-server` reaches portable device families solely through `ritornel-sync` (never declaring `ritornel-device*` in any `apps/server/Cargo.toml` dependency table).
 - Every shipped crate in the main workspace forbids `unsafe_code` except `ritornel-windows` (where `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` are denied). Unshipped `ritornel-playback-alloc-test` sets `unsafe_code = "deny"` for its counting global allocator integration test. In `apps/desktop`, `ritornel-ui` forbids `unsafe_code`, while `ritornel-desktop-gpui` sets `unsafe_code = "deny"` with scoped allows inside `apps/desktop/src/platform/`.
