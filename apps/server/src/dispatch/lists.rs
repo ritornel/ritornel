@@ -370,6 +370,11 @@ mod tests {
         let (_session, fanout) = watching();
         fanout.changed(commit("library.identify", InvalidationSet::IDENTIFICATION));
         assert!(!fanout.devices.heard_library());
+        // Nor of covers, which no device is sent. No client is told of them yet.
+        fanout.changed(commit("library.artwork", InvalidationSet::ARTWORK));
+        let refused = InvalidationSet::IDENTIFICATION | InvalidationSet::ARTWORK;
+        fanout.changed(commit("identification.refuse", refused));
+        assert!(!fanout.devices.heard_library());
         let both = InvalidationSet::IDENTIFICATION | InvalidationSet::METADATA;
         fanout.changed(commit("library.identify", both));
         assert!(fanout.devices.heard_library());

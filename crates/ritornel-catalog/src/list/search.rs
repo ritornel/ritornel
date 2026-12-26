@@ -640,7 +640,9 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
         connection,
         "SELECT ta.id, p.public_uuid FROM track ta
          JOIN release r ON r.id = ta.release_id
-         JOIN image p ON p.id = r.display_image_id
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
+         JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
          WHERE ta.id IN ({})",
         &songs.keys,
         |row| {

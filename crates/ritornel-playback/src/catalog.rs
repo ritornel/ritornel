@@ -351,7 +351,8 @@ const DISPLAY_JOINS: &str = "FROM track ta
     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
     JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
     LEFT JOIN release rel ON rel.id = ta.release_id
-    LEFT JOIN image pic ON pic.id = rel.display_image_id
+    LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
+    LEFT JOIN image pic ON pic.id = coalesce(rel.display_image_id, ad.image_id)
     LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id";
 
 /// A track as [`DISPLAY_COLUMNS`] reads it. What is said of it is read
@@ -445,7 +446,9 @@ pub fn track_art(library: &LibraryStore, appearance: Id) -> Result<Option<Id>, E
             .query_row(
                 "SELECT p.public_uuid FROM track ta
                  JOIN release r ON r.id = ta.release_id
-                 JOIN image p ON p.id = r.display_image_id
+                 LEFT JOIN artwork_display ad
+                   ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
+                 JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
                  WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                 LEFT JOIN entity_successor s ON s.entity_id = x.id
                                 WHERE x.public_uuid = ?1)",
@@ -683,7 +686,9 @@ pub fn folder_tracks(
                  LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
                  JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
                  LEFT JOIN release rel ON rel.id = ta.release_id
-                 LEFT JOIN image pic ON pic.id = rel.display_image_id
+                 LEFT JOIN artwork_display ad
+                   ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
+                 LEFT JOIN image pic ON pic.id = coalesce(rel.display_image_id, ad.image_id)
                  LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
                  WHERE s.public_uuid = ?2
                    AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))",

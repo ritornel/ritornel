@@ -11,6 +11,11 @@
 //! `cache/covers/`, where [`Covers::cached`] finds it next time. A cover
 //! whose files are all gone is gone too.
 //!
+//! A picture that was downloaded for an album without art of its own is kept
+//! in `cache/pictures/`, which [`Covers::render`] reads when no file has it. A
+//! device is only ever sent a picture of the library's own files
+//! ([`Catalog::original_cover`]).
+//!
 //! Every step here waits on a disk or works the processor, so none of it
 //! runs on an async worker. The server runs it on threads of its own.
 //!
@@ -22,6 +27,8 @@
 //! portrait imports; page open keeps the same measurement path as a fallback.
 //! Previously stored colours and `.color` files stay as they are.
 
+mod pictures;
+
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -29,8 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id};
 use ritornel_store::{InvalidationSet, WriteScope};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
+use self::pictures::Pictures;
+pub use self::pictures::{FetchedPicture, PICTURE_BUDGET};
+use crate::library_store::Write;
 use crate::{Catalog, Error, ServerStore};
 
 /// Why a cover could not be served.
@@ -144,10 +154,11 @@ pub enum ColorOutcome {
     NotFound,
 }
 
-/// The cover cache: `covers/` and `tmp/` under the cache root.
+/// The cover cache: `covers/`, `pictures/` and `tmp/` under the cache root.
 #[derive(Debug, Clone)]
 pub struct Covers {
     covers: PathBuf,
+    pictures: Pictures,
     tmp: PathBuf,
 }
 
@@ -156,8 +167,9 @@ impl Covers {
     /// `tmp/` from a run that stopped part-way is swept.
     pub fn new(cache_root: &Path) -> Result<Self, CoverError> {
         let covers = cache_root.join("covers");
+        let pictures = cache_root.join("pictures");
         let tmp = cache_root.join("tmp");
-        for dir in [&covers, &tmp] {
+        for dir in [&covers, &pictures, &tmp] {
             std::fs::create_dir_all(dir)
                 .map_err(|error| CoverError::Failed(format!("{}: {error}", dir.display())))?;
         }
@@ -166,7 +178,11 @@ impl Covers {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Ok(Self { covers, tmp })
+        Ok(Self {
+            covers,
+            pictures: Pictures::new(pictures),
+            tmp,
+        })
     }
 
     /// Removes every cover and colour kept: they are of a library this
@@ -246,7 +262,7 @@ impl Covers {
     }
 
     /// Resolves `art`'s dominant colour from `library.db`, its cached `.color`
-    /// file, or the hash-verified original picture without writing to
+    /// file, or the hash-verified original picture without writing it to
     /// `library.db`.
     pub fn measure_color(
         &self,
@@ -263,7 +279,7 @@ impl Covers {
             Some(CachedColor::Failed) => return Ok(ColorOutcome::Failed),
             None => {}
         }
-        match self.color_from(art, &servers.roots()?, &library.picture_sources(art)?) {
+        match self.color_in(art, || self.original(library, servers, art, &mut 0)) {
             Ok(Some(color)) => Ok(ColorOutcome::Measured(color)),
             Ok(None) => Ok(ColorOutcome::None),
             Err(CoverError::NotFound) => Ok(ColorOutcome::NotFound),
@@ -305,6 +321,19 @@ impl Covers {
         roots: &[(String, String)],
         sources: &[Source],
     ) -> Result<Option<DominantColor>, CoverError> {
+        self.color_in(art, || {
+            let read = sources.iter().find_map(|source| read_source(roots, source));
+            read.ok_or(CoverError::NotFound)
+        })
+    }
+
+    /// The colour of `art`, as [`color_from`](Self::color_from) has it, from the
+    /// bytes that `read` gives.
+    fn color_in(
+        &self,
+        art: Id,
+        read: impl FnOnce() -> Result<Vec<u8>, CoverError>,
+    ) -> Result<Option<DominantColor>, CoverError> {
         match self.cached_color_state(art) {
             Some(CachedColor::Color(color)) => return Ok(Some(color)),
             Some(CachedColor::None) => return Ok(None),
@@ -315,11 +344,7 @@ impl Covers {
             }
             None => {}
         }
-        let bytes = sources
-            .iter()
-            .find_map(|source| read_source(roots, source))
-            .ok_or(CoverError::NotFound)?;
-        match color_of_bytes(&bytes) {
+        match color_of_bytes(&read()?) {
             Ok(color) => {
                 self.store_color(art, color);
                 Ok(color)
@@ -351,6 +376,29 @@ impl Covers {
         let _ = self.store_file(&self.color_path(art), b"failed\n");
     }
 
+    /// The bytes of `art`: from a file of the library, or else as it was
+    /// downloaded. `lookup_us` is how long it took to find the files.
+    fn original(
+        &self,
+        library: &Catalog,
+        servers: &ServerStore,
+        art: Id,
+        lookup_us: &mut u64,
+    ) -> Result<Vec<u8>, CoverError> {
+        let started = std::time::Instant::now();
+        let sources = library.picture_sources(art)?;
+        *lookup_us = micros(started);
+        if !sources.is_empty() {
+            let roots = servers.roots()?;
+            let mut read = sources.iter();
+            if let Some(bytes) = read.find_map(|source| read_source(&roots, source)) {
+                return Ok(bytes);
+            }
+        }
+        self.fetched(library, servers, art)?
+            .ok_or(CoverError::NotFound)
+    }
+
     /// Makes the cover `art` at `size` from its source, keeps it in the
     /// cache, and returns it.
     pub fn render(
@@ -365,20 +413,8 @@ impl Covers {
         }
         let mut timings = Timings::default();
         let started = std::time::Instant::now();
-        let sources = library.picture_sources(art)?;
-        timings.lookup_us = micros(started);
-        if sources.is_empty() {
-            return Err(CoverError::NotFound);
-        }
-        let started = std::time::Instant::now();
-        let roots = servers.roots()?;
-        let Some(original) = sources
-            .iter()
-            .find_map(|source| read_source(&roots, source))
-        else {
-            return Err(CoverError::NotFound);
-        };
-        timings.read_us = micros(started);
+        let original = self.original(library, servers, art, &mut timings.lookup_us)?;
+        timings.read_us = micros(started).saturating_sub(timings.lookup_us);
         let started = std::time::Instant::now();
         let decoded = decode(&original).map_err(|error| {
             CoverError::Failed(format!("the picture could not be decoded: {error}"))
@@ -578,10 +614,61 @@ fn read_source(roots: &[(String, String)], source: &Source) -> Option<Vec<u8>> {
     }
 }
 
+/// What the `image` row of a picture has.
+#[derive(Debug, Clone)]
+pub(crate) struct NewImage {
+    /// The BLAKE3 hash of its bytes.
+    pub(crate) hash: [u8; 32],
+    pub(crate) mime: String,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) bytes: i64,
+    /// Its colour, [packed](pack_color), where that was worked out.
+    pub(crate) color: Option<i64>,
+}
+
+/// The `image` row of a picture, made if the library has none with its hash. One
+/// without a colour is given it.
+pub(crate) fn image_row(write: &Write<'_>, image: &NewImage) -> Result<i64, Error> {
+    let (connection, rev) = (write.connection(), write.rev());
+    let existing: Option<i64> = connection
+        .prepare_cached("SELECT id FROM image WHERE content_hash = ?1")?
+        .query_row([image.hash], |row| row.get("id"))
+        .optional()?;
+    if let Some(row) = existing {
+        if let Some(color) = image.color {
+            connection
+                .prepare_cached(
+                    "UPDATE image SET dominant_color = ?2, rev = ?3
+                     WHERE id = ?1 AND dominant_color IS NULL",
+                )?
+                .execute((row, color, rev))?;
+        }
+        return Ok(row);
+    }
+    connection
+        .prepare_cached(
+            "INSERT INTO image
+               (public_uuid, content_hash, dominant_color, mime_type, width, height, size_bytes,
+                rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute((
+            write.new_id()?.as_bytes(),
+            image.hash,
+            image.color,
+            &image.mime,
+            image.width,
+            image.height,
+            image.bytes,
+            rev,
+        ))?;
+    Ok(connection.last_insert_rowid())
+}
+
 impl Catalog {
     /// The durable hue and saturation of an image, once measured.
     pub fn image_color(&self, art: Id) -> Result<Option<DominantColor>, Error> {
-        use rusqlite::OptionalExtension;
         self.read(|db| {
             Ok(db
                 .query_row(
@@ -690,6 +777,7 @@ impl Catalog {
     }
 
     /// Read the original bytes of the first available source matching the artwork digest.
+    /// What a device is sent comes from here, so it never reads a downloaded picture.
     pub fn original_cover(
         &self,
         art: Id,

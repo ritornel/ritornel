@@ -83,7 +83,9 @@ pub(super) fn own_records_sql() -> String {
         "SELECT s.artist_id, r.id, r.sort_year, r.plain_title, p.public_uuid
          FROM artist_tile_shelf s
          JOIN release r ON r.tile_key = s.tile_key AND likely(r.listed = 1)
-         LEFT JOIN image p ON p.id = r.display_image_id
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
+         LEFT JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
          WHERE s.artist_id IN ({{}}) AND s.shelf < {}",
         discography::APPEARS_ON
     )
@@ -286,7 +288,10 @@ pub(super) fn albums(
     for_each_in(
         connection,
         "SELECT r.id, r.display_title, r.display_year, r.display_artist_credit_id, p.public_uuid
-         FROM release r LEFT JOIN image p ON p.id = r.display_image_id
+         FROM release r
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
+         LEFT JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
          WHERE r.id IN ({})",
         &shown_keys,
         |row| {

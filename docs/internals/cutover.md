@@ -109,12 +109,15 @@ The report counts the rows that differ for each allowance observed. All other co
 | `server.session` | The copied local-owner row gains `revoked_at_ms`, and exactly one new local-owner row is added (`apps/server/src/credential.rs`). |
 | `server.command_receipt` | A receipt may be missing if `ritornel_store::jobs::prune_receipts` could have deleted it at startup. Every retained receipt must match in full. |
 | `library.library_setting` | Each service account has one `scrobbling.held_until_import.<account>` row: created, or with its `sinceMs` and `rev` stamped again when the source already held one (its `takenAtMs` stays the earlier time). Any `scrobbling.restored.<account>` row is absent. |
-| `library.library_meta` | `rev` is higher by exactly 1 when the library has at least one service account. No other column changes. |
-| `library.library_revision` | Exactly one `history.deliver` row is added, at that revision, when the library has at least one service account. |
+| `library.artwork_display` | Every row is gone: no backup has the downloaded pictures. |
+| `library.artwork_offer` | Each row that was `stored` is `pending`, without its picture and with the time and revision of the write that did it. |
+| `library.image` | A picture that only downloaded covers had is gone. |
+| `library.library_meta` | `rev` is higher by 1 when the library named a downloaded picture, and by 1 when it has at least one service account. No other column changes. |
+| `library.library_revision` | One `history.deliver` row is added when the library has at least one service account, and after it one `library.artwork` row when it named a downloaded picture. |
 
 The restored server issues the owner credential, opens the library, then prunes receipts older than 30 days. It keeps link renewals, receipts referenced by handoff or move markers, and receipts for queued, running or canceling jobs. The server records no prune time. The verifier allows up to five minutes after the new owner session's `created_at_ms` for the library to open. A receipt that expires later still has to be present, however long after the restore the comparison runs.
 
-`hold_sending` writes the holds and removes the post-restore windows in the backup's copy without touching `history_delivery` or adding a revision of its own; marks to send again are cleared per account (`unmark_restored`) when `release_hold` lifts that account's hold. The restored server's first start stamps the holds in one write (`opened_restored`), which is the added revision. `restore_diff` in `apps/server/tests/integration/restore_diff.rs` builds a hub with two Last.fm accounts, scrobbling on, accepted and re-marked deliveries, a dormant hold, a post-restore window, a receipt that expires before the restore, an earlier backup and a failed one after it, and checks this list exactly.
+`hold_sending` writes the holds and removes the post-restore windows in the backup's copy without touching `history_delivery` or adding a revision of its own; marks to send again are cleared per account (`unmark_restored`) when `release_hold` lifts that account's hold. The restored server's first start stamps the holds in one write (`opened_restored`), which is the first added revision. The one after it takes away the downloaded covers (["Lost pictures" in `docs/internals/artwork.md`](artwork.md#lost-pictures)). `restore_diff` in `apps/server/tests/integration/restore_diff.rs` builds a hub with two Last.fm accounts, scrobbling on, accepted and re-marked deliveries, a dormant hold, a post-restore window, a receipt that expires before the restore, an earlier backup, a failed one after it and a downloaded cover, and checks this list exactly.
 
 ## Decisions
 

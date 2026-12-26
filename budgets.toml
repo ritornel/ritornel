@@ -139,7 +139,13 @@
 # Which cover comes first adds 370: the order as a policy and the next step down
 # it in the domain (246), and what an album's covers are looked for by in the
 # engine (124).
-max_shipped_loc = 242452
+# Storing covers, caching their pictures and showing them adds 783: the lookups,
+# the offers and what shows in the library, and the cache with its limit and the
+# check at start (745 in the catalogue, which now writes every `image` row in one
+# place), the migrations and the bit for a change in the store (11), the joins of
+# the history (15) and of playback (5), the check in the server (5), and the types
+# handed on by the engine (2).
+max_shipped_loc = 243235
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -181,11 +187,15 @@ max_desktop_deps = 558
 # tables, and 16 replica tables (+ 1 FTS5).
 # `release_identification`, the decisions about which album each release is,
 # adds one library table. What services say about who made albums adds two:
-# `credit_document` and `credit_album`.
-max_library_tables = 63
+# `credit_document` and `credit_album`. Covers from online services add three:
+# what each service said (`artwork_lookup`), the pictures it offered
+# (`artwork_offer`) and the one that shows (`artwork_display`). Artists' pictures
+# and portraits use the same three.
+max_library_tables = 66
 max_library_virtual_tables = 1
 max_library_views = 0
-max_server_tables = 14
+# `picture_cache`, the index of the downloaded pictures, adds one server table.
+max_server_tables = 15
 replica_schema_required = true
 max_replica_tables = 16
 max_replica_virtual_tables = 1
@@ -342,19 +352,22 @@ shipped = true
 # Reading what an album's credits are made from adds 194.
 # Counting the releases by what is decided about them adds 65.
 # Identifying the copies of a track as one adds 42.
-max_loc = 16433
+# Storing covers from online services and caching their pictures adds 745.
+max_loc = 17178
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
 # What an album's covers are looked for by adds 124 (12290 -> 12414).
-max_loc = 12414
+# Handing on the types that covers are stored by adds 2.
+max_loc = 12416
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
 shipped = true
 # The contract-20 History reads and the search index.
-max_loc = 31429
+# Showing downloaded covers in seven reads adds 15.
+max_loc = 31444
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

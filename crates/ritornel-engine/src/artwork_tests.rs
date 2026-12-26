@@ -1,0 +1,528 @@
+//! Downloaded covers of an invented album without art of its own: what shows
+//! them, what the cache keeps, and what becomes of them when it loses one.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use ritornel_contract::{AlbumRef, IMAGE_SIZES, IdentificationListParams, ListParams};
+use ritornel_domain::artwork::KeyKind;
+use ritornel_domain::identify::Identifier;
+use ritornel_playback::Catalog as _;
+
+use crate::artwork::{AskedBy, CoverAnswer, CoverOffer, OfferId};
+use crate::covers::{CoverError, Covers, FetchedPicture};
+use crate::scan_tests::Rig;
+use crate::testing::{CountingEntropy, FixedClock};
+use crate::{Id, LibraryStore, ServerStore};
+
+/// A PNG of this colour, whose size depends on how large it is.
+pub(crate) fn png(side: u32, colour: [u8; 3]) -> Vec<u8> {
+    let mut written = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(side, side, image::Rgb(colour))
+        .write_to(&mut written, image::ImageFormat::Png)
+        .unwrap();
+    written.into_inner()
+}
+
+/// The cache beside the rig's music.
+pub(crate) fn covers(rig: &Rig) -> Covers {
+    Covers::new(&cache(rig)).unwrap()
+}
+
+fn cache(rig: &Rig) -> PathBuf {
+    rig.scratch.path().join("cache")
+}
+
+fn files_in(rig: &Rig, folder: &str) -> usize {
+    std::fs::read_dir(cache(rig).join(folder)).unwrap().count()
+}
+
+pub(crate) fn id(scheme: &str, value: &str) -> Identifier {
+    Identifier {
+        scheme: scheme.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+/// What a source that is asked by names or a barcode is asked by here.
+pub(crate) fn by(kind: KeyKind) -> AskedBy {
+    let source = match kind {
+        KeyKind::Release | KeyKind::ReleaseGroup => "coverartarchive",
+        KeyKind::Barcode | KeyKind::Names => "itunes",
+        KeyKind::LinkedRelease => "discogs",
+    };
+    AskedBy {
+        source: source.to_owned(),
+        kind,
+        value: format!("the {}", kind.name()),
+    }
+}
+
+/// Stores that the source has these pictures, found by a match where the key
+/// comes from one.
+pub(crate) fn answer(
+    library: &LibraryStore,
+    release: Id,
+    kind: KeyKind,
+    matched: Option<Identifier>,
+    references: &[&str],
+) {
+    let offers = references.iter().map(|reference| CoverOffer {
+        reference: (*reference).to_owned(),
+        address: format!("https://pictures.invalid/{reference}"),
+        size: Some((600, 600)),
+        credit: None,
+    });
+    let answer = CoverAnswer {
+        release,
+        by: by(kind),
+        matched,
+        cassette_only: false,
+        offers: offers.collect(),
+    };
+    library.store_cover_answer(answer).unwrap();
+}
+
+pub(crate) fn offer(release: Id, kind: KeyKind, reference: &str) -> OfferId {
+    OfferId {
+        release,
+        by: by(kind),
+        reference: reference.to_owned(),
+    }
+}
+
+/// Stores the picture of an offer, and has it show.
+pub(crate) fn show(rig: &Rig, covers: &Covers, offer: &OfferId, picture: Vec<u8>) -> Id {
+    let art = store(rig, covers, offer, picture).unwrap();
+    assert!(
+        covers
+            .show_fetched_cover(&rig.library, offer.clone())
+            .unwrap()
+    );
+    art
+}
+
+/// Stores the picture of an offer, if that still waits for one.
+pub(crate) fn store(rig: &Rig, covers: &Covers, of: &OfferId, picture: Vec<u8>) -> Option<Id> {
+    let picture = FetchedPicture::decode(picture).unwrap();
+    covers
+        .store_fetched_picture(
+            &rig.library,
+            &rig.server,
+            of.clone(),
+            &picture,
+            &HashSet::new(),
+        )
+        .unwrap()
+}
+
+/// Albums of one song each without art, in the order of these folders.
+fn albums(folders: &[&str]) -> (Rig, Vec<Id>) {
+    let mut rig = Rig::new();
+    for (seed, folder) in (1..).zip(folders) {
+        let tags = [("TIT2", "Relay"), ("TPE1", "Moss Arcade"), ("TALB", folder)];
+        let bytes = crate::proposal_tests::aiff(75, seed, &tags);
+        crate::proposal_tests::write(&mut rig, &format!("{folder}/1.aiff"), &bytes);
+    }
+    rig.scan();
+    let release = |name: &&str| {
+        let found = rig.library.read(|db| {
+            let of = "SELECT public_uuid FROM release WHERE display_title = ?1";
+            Ok(db.query_row(of, [name], |row| row.get("public_uuid"))?)
+        });
+        Id::from_bytes(found.unwrap())
+    };
+    let releases = folders.iter().map(release).collect();
+    (rig, releases)
+}
+
+fn album() -> (Rig, Id) {
+    let (rig, releases) = albums(&["Tin Weather"]);
+    (rig, releases[0])
+}
+
+/// An album that shows a cover found by its names.
+fn covered() -> (Rig, Covers, Id, Id) {
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    answer(&rig.library, release, KeyKind::Names, None, &["front"]);
+    let front = offer(release, KeyKind::Names, "front");
+    let art = show(&rig, &covers, &front, png(80, [200, 30, 30]));
+    (rig, covers, release, art)
+}
+
+/// The cover that the wall has for the only album.
+fn on_the_wall(rig: &Rig) -> Option<Id> {
+    let page = rig.library.list_albums(&ListParams::default()).unwrap();
+    page.items[0].image_id.map(Into::into)
+}
+
+/// The library's revision, and those of its catalog.
+fn revisions(rig: &Rig) -> Vec<String> {
+    rig.rows("SELECT rev, catalog_revision, projected_catalog_revision FROM library_meta")
+}
+
+#[test]
+fn fetched_cover_shows_wherever_an_album_does() {
+    let (rig, covers, release, art) = covered();
+    let library = &rig.library;
+    assert_eq!(on_the_wall(&rig), Some(art));
+    let page = library.album_page(AlbumRef::Release { id: release.into() });
+    assert_eq!(page.unwrap().unwrap().tile.image_id, Some(art.into()));
+    let found = library.search("Tin", 5).unwrap();
+    assert_eq!(found.albums[0].image_id, Some(art.into()));
+    let found = library.search("Relay", 5).unwrap();
+    assert_eq!(found.tracks[0].image_id, Some(art.into()));
+    // An artist without a portrait has the cover of a record.
+    let artists = library.list_artists(&ListParams::default()).unwrap();
+    assert_eq!(artists.items[0].image_id, Some(art.into()));
+    let tracks = library.list_tracks(&ListParams::default()).unwrap();
+    let track = tracks.items[0].track_id.into();
+    // The queue and the operating system's Now Playing.
+    assert_eq!(library.track(track).unwrap().unwrap().art, Some(art));
+    let now_playing = ritornel_playback::track_art(library, track).unwrap();
+    assert_eq!(now_playing, Some(art));
+    // A folder that is played.
+    let server = rig.rows("SELECT hex(public_uuid) FROM server");
+    let server = ritornel_contract::hex::decode_array(&server[0]).unwrap();
+    let folder =
+        ritornel_playback::folder_tracks(library, "main", "Tin Weather", Id::from_bytes(server));
+    assert_eq!(folder.unwrap()[0].art, Some(art));
+    let params = IdentificationListParams {
+        release_id: Some(release.into()),
+        ..Default::default()
+    };
+    let mut listed = library.identifications(&params, true).unwrap();
+    let listed = listed.identifications.pop().unwrap().release.unwrap();
+    assert_eq!(listed.image_id, Some(art.into()));
+    assert_eq!(library.stats().unwrap().releases_with_cover, 1);
+
+    let rendered = covers.render(library, &rig.server, art, 64).unwrap();
+    let decoded = image::load_from_memory(&rendered.bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (64, 64));
+}
+
+#[test]
+fn colour_is_stored_with_the_picture() {
+    let (rig, covers, _, art) = covered();
+    let colour = rig.library.image_color(art).unwrap().unwrap();
+    assert_eq!(colour.hue, 0);
+    // It can be worked out again from the bytes that the cache holds.
+    crate::invent::testing::tamper(&rig.library, "UPDATE image SET dominant_color = NULL");
+    std::fs::remove_file(cache(&rig).join(format!("covers/{art}.color"))).unwrap();
+    let again = covers.color(&rig.library, &rig.server, art).unwrap();
+    assert_eq!(again, Some(colour));
+}
+
+#[test]
+fn own_art_goes_before_a_fetched_cover() {
+    let (mut rig, covers, _, art) = covered();
+    let own = png(50, [20, 30, 220]);
+    std::fs::write(rig.root().join("Tin Weather/cover.png"), &own).unwrap();
+    rig.scan();
+    let shown = on_the_wall(&rig).unwrap();
+    assert_ne!(shown, art);
+    assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "1");
+    let roots = rig.server.roots().unwrap();
+    assert_eq!(
+        rig.library.original_cover(shown, &roots).unwrap(),
+        Some(own)
+    );
+    covers.render(&rig.library, &rig.server, shown, 64).unwrap();
+}
+
+/// What a device is sent is read from the library's own files.
+#[test]
+fn fetched_cover_is_no_original_for_a_device() {
+    let (rig, covers, _, art) = covered();
+    covers.render(&rig.library, &rig.server, art, 64).unwrap();
+    let roots = rig.server.roots().unwrap();
+    assert_eq!(rig.library.original_cover(art, &roots).unwrap(), None);
+    assert_eq!(
+        rig.one("SELECT count(*) FROM release WHERE display_image_id IS NOT NULL"),
+        "0"
+    );
+}
+
+#[test]
+fn covers_leave_the_catalog_where_it_is() {
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    let revision = |column: &str| rig.one(&format!("SELECT {column} FROM library_meta"));
+    let catalog = || {
+        let of = ["catalog_revision", "projected_catalog_revision"];
+        of.map(revision)
+    };
+    let (before, at) = (catalog(), rig.revision());
+    answer(&rig.library, release, KeyKind::Names, None, &["front"]);
+    let front = offer(release, KeyKind::Names, "front");
+    show(&rig, &covers, &front, png(80, [200, 30, 30]));
+    assert_eq!(rig.revision(), at + 3);
+    assert_eq!(catalog(), before);
+    // Nothing is due for the resolver.
+    let wait = rig.library.catch_up_catalog().unwrap();
+    assert_eq!(wait.resolved, crate::Resolved::default());
+    assert_eq!(rig.revision(), at + 3);
+}
+
+/// Bytes that a file of the library has too are one picture, which stays when
+/// the offer goes.
+#[test]
+fn picture_that_a_file_has_too_is_one_row() {
+    let (mut rig, releases) = albums(&["Tin Weather", "Copper Hours"]);
+    let same = png(80, [200, 30, 30]);
+    std::fs::write(rig.root().join("Copper Hours/cover.png"), &same).unwrap();
+    rig.scan();
+    let covers = covers(&rig);
+    answer(&rig.library, releases[0], KeyKind::Names, None, &["front"]);
+    show(
+        &rig,
+        &covers,
+        &offer(releases[0], KeyKind::Names, "front"),
+        same,
+    );
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
+    answer(&rig.library, releases[0], KeyKind::Names, None, &[]);
+    assert_eq!(rig.one("SELECT count(*) FROM artwork_display"), "0");
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
+}
+
+#[test]
+fn new_answer_takes_the_place_of_the_old() {
+    let (rig, covers, release, art) = covered();
+    // The one that shows is offered still, and keeps its picture.
+    answer(
+        &rig.library,
+        release,
+        KeyKind::Names,
+        None,
+        &["back", "front"],
+    );
+    let offers = "SELECT reference, status, source_order FROM artwork_offer ORDER BY source_order";
+    assert_eq!(rig.rows(offers), ["back|pending|0", "front|stored|1"]);
+    assert_eq!(on_the_wall(&rig), Some(art));
+    // It is not any more, and the other one is stored.
+    let back = offer(release, KeyKind::Names, "back");
+    let other = store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
+    assert_eq!(on_the_wall(&rig), Some(art));
+    answer(&rig.library, release, KeyKind::Names, None, &["back"]);
+    assert_eq!(on_the_wall(&rig), Some(other));
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "1");
+    answer(&rig.library, release, KeyKind::Names, None, &[]);
+    assert_eq!(on_the_wall(&rig), None);
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
+    assert_eq!(rig.one("SELECT outcome FROM artwork_lookup"), "not_there");
+}
+
+#[test]
+fn answer_names_its_match_when_its_key_has_one() {
+    let (rig, release) = album();
+    let kinds = [
+        (KeyKind::Release, None),
+        (KeyKind::Names, Some(id("a", "b"))),
+    ];
+    for (kind, matched) in kinds {
+        let answer = CoverAnswer {
+            release,
+            by: by(kind),
+            matched,
+            cassette_only: false,
+            offers: Vec::new(),
+        };
+        let refused = rig.library.store_cover_answer(answer);
+        assert!(matches!(refused, Err(crate::Error::Invalid(_))));
+    }
+}
+
+/// The databases are as a backup has them, and the cache is another machine's.
+#[test]
+fn restored_library_names_no_picture_that_is_not_there() {
+    let (rig, covers, _, art) = covered();
+    covers.render(&rig.library, &rig.server, art, 64).unwrap();
+    let restored = Covers::new(&rig.scratch.path().join("restored/cache")).unwrap();
+    let server = ServerStore::open_in_memory(
+        std::sync::Arc::new(FixedClock::at(0)),
+        std::sync::Arc::new(CountingEntropy::default()),
+    )
+    .unwrap();
+    let (before, asked) = (rig.revision(), rig.rows("SELECT * FROM artwork_lookup"));
+    let check = || restored.reconcile_displayed_artwork(&rig.library, &server);
+    check().unwrap();
+    assert_eq!(rig.revision(), before + 1);
+    assert_eq!(on_the_wall(&rig), None);
+    let offers = rig.rows("SELECT status, image_id FROM artwork_offer");
+    assert_eq!(offers, ["pending|-"]);
+    assert_eq!(rig.rows("SELECT * FROM artwork_lookup"), asked);
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
+    for size in IMAGE_SIZES {
+        let served = restored.render(&rig.library, &server, art, *size);
+        assert!(matches!(served, Err(CoverError::NotFound)), "{served:?}");
+    }
+    // There is nothing left to write.
+    check().unwrap();
+    assert_eq!(rig.revision(), before + 1);
+}
+
+#[test]
+fn whole_cache_is_checked_without_a_write() {
+    let (rig, covers, _, art) = covered();
+    let before = revisions(&rig);
+    let check = || covers.reconcile_displayed_artwork(&rig.library, &rig.server);
+    check().unwrap();
+    assert_eq!(revisions(&rig), before);
+    assert_eq!(on_the_wall(&rig), Some(art));
+    // A file that no row counts would never be removed, so it goes now.
+    let stray = cache(&rig).join("pictures/stray");
+    std::fs::write(&stray, b"cut short").unwrap();
+    let folder = cache(&rig).join("pictures/folder");
+    std::fs::create_dir(&folder).unwrap();
+    check().unwrap();
+    assert!(!stray.exists());
+    std::fs::remove_dir(&folder).unwrap();
+    assert_eq!(revisions(&rig), before);
+    assert_eq!(files_in(&rig, "pictures"), 1);
+}
+
+/// The file is gone, or holds other bytes, while the hub runs.
+#[test]
+fn picture_that_is_lost_is_not_found_and_shows_no_longer() {
+    for cut_short in [false, true] {
+        let (rig, covers, release, art) = covered();
+        let mut files = std::fs::read_dir(cache(&rig).join("pictures")).unwrap();
+        let file = files.next().unwrap().unwrap().path();
+        if cut_short {
+            std::fs::write(&file, b"cut short").unwrap();
+        } else {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let before = rig.revision();
+        let served = covers.render(&rig.library, &rig.server, art, 64);
+        assert!(matches!(served, Err(CoverError::NotFound)), "{served:?}");
+        assert_eq!(rig.revision(), before + 1);
+        assert_eq!(on_the_wall(&rig), None);
+        let kept = "SELECT count(*) FROM picture_cache";
+        let kept = rig
+            .server
+            .read(|db| Ok(db.query_row(kept, [], |row| row.get::<_, i64>(0))?));
+        assert_eq!(kept.unwrap(), 0);
+        // It can be downloaded again.
+        let front = offer(release, KeyKind::Names, "front");
+        let again = show(&rig, &covers, &front, png(80, [200, 30, 30]));
+        assert_eq!(on_the_wall(&rig), Some(again));
+        covers.render(&rig.library, &rig.server, again, 64).unwrap();
+    }
+}
+
+#[test]
+fn offer_without_its_picture_does_not_show() {
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    answer(&rig.library, release, KeyKind::Names, None, &["front"]);
+    let front = offer(release, KeyKind::Names, "front");
+    let show = || covers.show_fetched_cover(&rig.library, front.clone());
+    assert!(!show().unwrap());
+    store(&rig, &covers, &front, png(80, [200, 30, 30])).unwrap();
+    std::fs::remove_dir_all(cache(&rig).join("pictures")).unwrap();
+    assert!(!show().unwrap());
+    assert_eq!(on_the_wall(&rig), None);
+}
+
+/// The picture used longest ago goes first, with its scaled copies. One that
+/// shows stays however old it is, and so does one that is wanted.
+#[test]
+fn eviction_spares_what_shows_and_what_is_wanted() {
+    let (rig, release) = album();
+    let names = ["shown", "wanted", "old", "used", "new"];
+    answer(&rig.library, release, KeyKind::Names, None, &names);
+    let picture = |at: usize| png(80, [200, 40 * u8::try_from(at).unwrap(), 30]);
+    // Room for two, of about one size.
+    let covers = covers(&rig).with_picture_budget(2 * picture(0).len() as u64 + 20);
+    let wanted = FetchedPicture::decode(picture(1)).unwrap().content_hash();
+    let keep = |at: usize| {
+        rig.clock.set(1_000 + i64::try_from(at).unwrap());
+        let picture = FetchedPicture::decode(picture(at)).unwrap();
+        let of = offer(release, KeyKind::Names, names[at]);
+        let wanted = HashSet::from([wanted]);
+        let stored = covers.store_fetched_picture(&rig.library, &rig.server, of, &picture, &wanted);
+        stored.unwrap().unwrap()
+    };
+    let render = |art| covers.render(&rig.library, &rig.server, art, 64);
+    let shown = keep(0);
+    let front = offer(release, KeyKind::Names, "shown");
+    assert!(covers.show_fetched_cover(&rig.library, front).unwrap());
+    let [_, old, used] = [1, 2, 3].map(keep);
+    render(old).unwrap();
+    rig.clock.set(2_000);
+    render(used).unwrap();
+    let stored = || rig.rows("SELECT reference FROM artwork_offer WHERE status = 'stored'");
+    assert_eq!(stored().len(), 4);
+    assert!(covers.cached(old, 64).is_some());
+    // The next two make one too many, and then another.
+    let new = keep(4);
+    rig.clock.set(3_000);
+    render(new).unwrap();
+    answer(
+        &rig.library,
+        release,
+        KeyKind::Release,
+        Some(id("a", "b")),
+        &["last"],
+    );
+    let last = offer(release, KeyKind::Release, "last");
+    store(&rig, &covers, &last, png(80, [9, 9, 200])).unwrap();
+    assert_eq!(covers.cached(old, 64), None);
+    assert!(matches!(render(old), Err(CoverError::NotFound)));
+    let mut left = stored();
+    left.sort();
+    assert_eq!(files_in(&rig, "pictures"), left.len());
+    assert!(left.contains(&"shown".to_owned()), "{left:?}");
+    assert!(!left.contains(&"old".to_owned()), "{left:?}");
+    render(shown).unwrap();
+}
+
+/// The library lets go of a picture's ID with the last offer that has it. Its
+/// scaled copies go later, with its bytes.
+#[test]
+fn copies_of_a_dropped_picture_go_with_its_bytes() {
+    let (rig, covers, release, art) = covered();
+    covers.render(&rig.library, &rig.server, art, 64).unwrap();
+    answer(&rig.library, release, KeyKind::Names, None, &["next"]);
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
+    assert!(covers.cached(art, 64).is_some());
+    let covers = covers.with_picture_budget(0);
+    let next = offer(release, KeyKind::Names, "next");
+    let next = store(&rig, &covers, &next, png(80, [9, 9, 200])).unwrap();
+    assert_eq!(covers.cached(art, 64), None);
+    assert_eq!(files_in(&rig, "pictures"), 1);
+    covers.render(&rig.library, &rig.server, next, 64).unwrap();
+}
+
+/// The same pixels in two files are told by one hash, whatever the bytes are.
+#[test]
+fn pixel_hash_is_of_what_is_seen() {
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    let names = ["plain", "alpha", "wider"];
+    answer(&rig.library, release, KeyKind::Names, None, &names);
+    let write = |picture: image::DynamicImage| {
+        let mut written = std::io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut written, image::ImageFormat::Png)
+            .unwrap();
+        written.into_inner()
+    };
+    let grey = image::DynamicImage::new_rgb8(8, 4);
+    let same = image::DynamicImage::from(grey.to_rgba8());
+    let wider = image::DynamicImage::new_rgb8(4, 8);
+    for (name, picture) in names.iter().zip([grey, same, wider]) {
+        let of = offer(release, KeyKind::Names, name);
+        store(&rig, &covers, &of, write(picture)).unwrap();
+    }
+    let hashes = "SELECT count(*) AS files, count(DISTINCT pixel_hash) AS seen FROM picture_cache";
+    let counted = rig.server.read(|db| {
+        Ok(db.query_row(hashes, [], |row| {
+            Ok((row.get::<_, i64>("files")?, row.get::<_, i64>("seen")?))
+        })?)
+    });
+    assert_eq!(counted.unwrap(), (3, 2));
+}

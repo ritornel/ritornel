@@ -151,7 +151,7 @@ fn server_ops_authorizer(ctx: AuthContext<'_>) -> Authorization {
                 return Authorization::Deny;
             };
             if column_name.is_empty()
-                || column_name == "rowid"
+                || column_name.eq_ignore_ascii_case("rowid")
                 || table.ops_public_columns.contains(&column_name)
             {
                 Authorization::Allow
@@ -1306,7 +1306,7 @@ mod tests {
             let (store, _) = populated_store();
 
             let summary = store.ops_db(None).unwrap();
-            assert_eq!(summary.tables.len(), 14);
+            assert_eq!(summary.tables.len(), 15);
             for table in &summary.tables {
                 assert!(table.browsable, "{} should be browsable", table.name);
                 for col in &table.columns {

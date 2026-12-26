@@ -2355,7 +2355,9 @@ fn play_rows_with_ids(
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(shown.display_artist_credit_id, r.display_artist_credit_id)
          LEFT JOIN release rel ON rel.id = shown.release_id
-         LEFT JOIN image rel_img ON rel_img.id = rel.display_image_id
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
+         LEFT JOIN image rel_img ON rel_img.id = coalesce(rel.display_image_id, ad.image_id)
          {filter}"
     ))?;
     let mut queued = connection.prepare_cached(
@@ -2371,7 +2373,9 @@ fn play_rows_with_ids(
          LEFT JOIN artist_credit ac
            ON ac.id = coalesce(cta.display_artist_credit_id, cr.display_artist_credit_id)
          LEFT JOIN release rel ON rel.id = cta.release_id
-         LEFT JOIN image qimg ON qimg.id = rel.display_image_id
+         LEFT JOIN artwork_display ad
+           ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
+         LEFT JOIN image qimg ON qimg.id = coalesce(rel.display_image_id, ad.image_id)
          WHERE ta.public_uuid = ?1",
     )?;
     struct PendingPlay {

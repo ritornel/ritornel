@@ -1098,6 +1098,30 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
 }
 
 #[test]
+fn fetched_cover_changes_no_plan() {
+    let mut rig = rig();
+    rig.want_everything();
+    let planned = |rig: &mut Rig| {
+        let Looked { plan, inputs, .. } = rig.look();
+        let tracks: std::collections::BTreeMap<_, _> = inputs.tracks.iter().collect();
+        format!("{:?} {tracks:?}", plan.actions)
+    };
+    let before = planned(&mut rig);
+    rig.sql(
+        "INSERT INTO image (id, public_uuid, content_hash, mime_type, size_bytes, rev)
+         VALUES (900, randomblob(16), randomblob(32), 'image/png', 1, 1);
+         INSERT INTO artwork_display
+           (subject_kind, subject_key, entity_id, image_id, source, reference, edition_unsure,
+            shown_at_ms, rev)
+         SELECT 'album_cover', id, id, 900, 'invented', 'a', 0, 1, 1 FROM release;",
+    );
+    assert_eq!(planned(&mut rig), before);
+    // As one of the album's own does.
+    rig.sql("UPDATE release SET display_image_id = 900");
+    assert_ne!(planned(&mut rig), before);
+}
+
+#[test]
 fn plan_from_plays_waits_while_they_are_rebuilt() {
     let at = rig();
     at.rule(

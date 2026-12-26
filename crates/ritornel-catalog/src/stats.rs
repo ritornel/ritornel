@@ -152,7 +152,9 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
         images: one("SELECT count(*) FROM image")?,
         releases_with_cover: live(
             "SELECT count(*) FROM rels JOIN release rel ON rel.id = rels.id
-              WHERE rel.display_image_id IS NOT NULL",
+             LEFT JOIN artwork_display ad
+               ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
+              WHERE coalesce(rel.display_image_id, ad.image_id) IS NOT NULL",
         )?,
     })
 }

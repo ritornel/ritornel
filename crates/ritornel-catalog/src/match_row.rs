@@ -7,7 +7,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ritornel_contract::{Identification, IdentificationOutcome, LibraryRelease, MatchDecision};
+use ritornel_contract::{
+    Identification, IdentificationOutcome, ImageId, LibraryRelease, MatchDecision,
+};
 use ritornel_domain::identify::{Identifier, Summary, shortened};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -78,14 +80,18 @@ struct Beside {
 pub(crate) type Found = Option<(StoredDecision, i64)>;
 
 /// All there is to a release for a listener to decide about it. Its digest is
-/// of every field, so what is added here is compared as well.
+/// of every field but the cover, so what is added here is compared as well.
 #[derive(Debug, Serialize)]
 pub(crate) struct MatchRow {
     /// Its row.
     pub(crate) release: i64,
     /// How the library shows it, if it has it still. Its tracks are counted
-    /// by `files`.
+    /// by `files`. Its cover is apart.
     shown: Option<LibraryRelease>,
+    /// The cover that it shows, which is not compared: one may be downloaded while
+    /// the listener looks, and says nothing about which album this is.
+    #[serde(skip)]
+    cover: Option<ImageId>,
     /// With `folders`, all that [`Evidence`](crate::identification::Evidence)
     /// is made from, but for what was refused.
     files: Vec<RowFile>,
@@ -163,6 +169,7 @@ impl MatchRow {
                 artist: shown.artist.map(shortened),
                 track_count: count(tracks),
                 missing_track_count: count(missing),
+                image_id: self.cover,
                 ..shown
             }),
             outcome: outcome(self.found.as_ref().map(|(found, _)| found), on),
@@ -217,26 +224,33 @@ fn count(many: usize) -> u32 {
     u32::try_from(many).unwrap_or(u32::MAX)
 }
 
-/// How the library shows the release of this row, if it has it still.
-fn shown(connection: &Connection, release: i64) -> Result<Option<LibraryRelease>, Error> {
+/// How the library shows the release of this row, if it has it still, and its
+/// cover.
+fn shown(
+    connection: &Connection,
+    release: i64,
+) -> Result<Option<(LibraryRelease, Option<ImageId>)>, Error> {
     let shown = connection
         .prepare_cached(
             "SELECT r.display_title, r.display_year, c.display_text, p.public_uuid
              FROM release r
              LEFT JOIN artist_credit c ON c.id = r.display_artist_credit_id
-             LEFT JOIN image p ON p.id = r.display_image_id
+             LEFT JOIN artwork_display ad
+               ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
+             LEFT JOIN image p ON p.id = coalesce(r.display_image_id, ad.image_id)
              WHERE r.id = ?1",
         )?
         .query_row([release], |row| {
             let image: Option<[u8; 16]> = row.get("public_uuid")?;
-            Ok(LibraryRelease {
+            let release = LibraryRelease {
                 title: row.get("display_title")?,
                 artist: row.get("display_text")?,
                 year: row.get("display_year")?,
-                image_id: image.map(|id| Id::from_bytes(id).into()),
+                image_id: None,
                 track_count: 0,
                 missing_track_count: 0,
-            })
+            };
+            Ok((release, image.map(|id| Id::from_bytes(id).into())))
         })
         .optional()?;
     Ok(shown)
@@ -262,9 +276,11 @@ impl<'a> RowReader<'a> {
         let folders = folders
             .into_iter()
             .map(|(source, folder)| self.folder(source, folder));
+        let (shown, cover) = shown(self.connection, release)?.unzip();
         Ok(MatchRow {
             release,
-            shown: shown(self.connection, release)?,
+            shown,
+            cover: cover.flatten(),
             folders: folders.collect::<Result<_, _>>()?,
             files,
             found,
