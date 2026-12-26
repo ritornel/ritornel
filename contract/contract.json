@@ -1408,19 +1408,19 @@
               "additionalProperties": false,
               "description": "The cover of a release.",
               "properties": {
-                "kind": {
-                  "const": "album_cover",
-                  "type": "string"
-                },
                 "releaseId": {
                   "description": "The release of the library.",
                   "pattern": "^release_[0-9a-f]{32}$",
                   "type": "string",
                   "x-ritornel-id-prefix": "release"
+                },
+                "type": {
+                  "const": "album_cover",
+                  "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "releaseId"
               ],
               "type": "object"
@@ -19295,13 +19295,13 @@
                   "$ref": "#/$defs/toServer/$defs/AlbumRef",
                   "description": "The release, or the group whose release it is."
                 },
-                "kind": {
+                "type": {
                   "const": "album_cover",
                   "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "album"
               ],
               "type": "object"
@@ -19315,19 +19315,19 @@
               "additionalProperties": false,
               "description": "The cover of a release.",
               "properties": {
-                "kind": {
-                  "const": "album_cover",
-                  "type": "string"
-                },
                 "releaseId": {
                   "description": "The release of the library.",
                   "pattern": "^release_[0-9a-f]{32}$",
                   "type": "string",
                   "x-ritornel-id-prefix": "release"
+                },
+                "type": {
+                  "const": "album_cover",
+                  "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "releaseId"
               ],
               "type": "object"

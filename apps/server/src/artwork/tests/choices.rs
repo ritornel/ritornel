@@ -6,7 +6,7 @@ use super::*;
 
 impl Rig {
     pub(super) fn chooser(&self, n: u32) -> Value {
-        let subject = json!({"kind": "album_cover", "album": self.tile(n)["ref"]});
+        let subject = json!({"type": "album_cover", "album": self.tile(n)["ref"]});
         self.call("artwork.offers", json!({ "subject": subject }))
     }
 
@@ -19,7 +19,7 @@ impl Rig {
 
     pub(super) fn look(&self, n: u32) -> bool {
         let release = ritornel_contract::ReleaseId::from(self.page(n).release_id);
-        let target = json!({"kind": "album_cover", "releaseId": release});
+        let target = json!({"type": "album_cover", "releaseId": release});
         let params = json!({"commandId": self.command(), "target": target});
         self.call("artwork.look", params)["looking"] == true
     }

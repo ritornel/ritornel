@@ -1542,7 +1542,7 @@ export type ArtworkStateCount = {
 /**
  * What `artwork.offers` is asked about: a kind of picture, and whose.
  */
-export type ArtworkSubject = { "kind": "album_cover",
+export type ArtworkSubject = { "type": "album_cover",
   /**
    * The release, or the group whose release it is.
    */
@@ -1552,7 +1552,7 @@ export type ArtworkSubject = { "kind": "album_cover",
 /**
  * The one thing that a choice is made for: a kind of picture, and whose.
  */
-export type ArtworkTarget = { "kind": "album_cover",
+export type ArtworkTarget = { "type": "album_cover",
   /**
    * The release of the library.
    */

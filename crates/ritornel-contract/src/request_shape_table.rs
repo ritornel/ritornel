@@ -91,13 +91,13 @@ static ARTWORK_OFFERS_PARAMS: Shape = Object(&[
     ("subject", &ARTWORK_SUBJECT),
 ]);
 
-static ARTWORK_SUBJECT: Shape = Tagged("kind", &[
+static ARTWORK_SUBJECT: Shape = Tagged("type", &[
     ("album_cover", &Object(&[
         ("album", &ALBUM_REF),
     ])),
 ]);
 
-static ARTWORK_TARGET: Shape = Tagged("kind", &[]);
+static ARTWORK_TARGET: Shape = Tagged("type", &[]);
 
 static AWAKE: Shape = Tagged("type", &[]);
 

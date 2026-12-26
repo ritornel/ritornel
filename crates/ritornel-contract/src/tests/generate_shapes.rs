@@ -79,7 +79,7 @@ impl Table<'_> {
             if branches.iter().all(|b| b["const"].is_string()) {
                 return None;
             }
-            let tag = ["type", "topic", "kind"]
+            let tag = ["type", "topic"]
                 .into_iter()
                 .find(|key| {
                     branches
