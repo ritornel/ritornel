@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn covers_are_listed_with_their_sources() {
         let offers = json!({
-            "target": {"kind": "album_cover",
+            "target": {"type": "album_cover",
                 "releaseId": "release_00000000000070008000000000000001"},
             "seen": "s",
             "tiles": [

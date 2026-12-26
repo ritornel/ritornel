@@ -894,7 +894,7 @@ public enum ArtworkSubject: Codable, Hashable, Sendable {
         }
     }
     case albumCover(AlbumCover)
-    private enum Keys: String, CodingKey { case tag = "kind" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -920,7 +920,7 @@ public enum ArtworkTarget: Codable, Hashable, Sendable {
         }
     }
     case albumCover(AlbumCover)
-    private enum Keys: String, CodingKey { case tag = "kind" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
