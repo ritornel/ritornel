@@ -88,6 +88,7 @@ fn credited(sections: Vec<Value>, providers: Vec<Value>) -> Value {
         "releaseId": release(),
         "identification": {
             "releaseId": release(), "seen": "seen-1", "outcome": "attached",
+            "release": {"title": "Tin Weather", "trackCount": TRACKS, "missingTrackCount": 0},
             "matched": {
                 "edition": {"scheme": "tin:release", "value": "c1"},
                 "album": {"scheme": "tin:album", "value": "a1"},
@@ -1060,6 +1061,56 @@ fn match_of_tracks_not_listed_is_not_refused(cx: &mut TestAppContext) {
     let sent = open.asked.of("identification.refuse");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["seen"], json!("seen-2"));
+}
+
+/// An answer without anybody names no tracks, and only counts them.
+#[gpui::test]
+fn match_of_more_tracks_than_listed_is_not_refused(cx: &mut TestAppContext) {
+    let mut answer = credited(vec![], vec![provider("Discogs", "fetched")]);
+    answer["trackIds"] = json!([]);
+    answer["identification"]["release"]["trackCount"] = json!(TRACKS + 1);
+    let mut open = Open::new(answer.clone(), cx);
+    assert!(open.drawn("page-Tin Weather") && open.drawn("from-discogs"));
+    open.click("not-this-album");
+    let page = open.page.clone();
+    page.update(open.cx, |page, cx| page.refuse_match(cx));
+    open.finished();
+    assert_eq!(open.asked.of("identification.refuse").len(), 0);
+
+    answer["identification"]["release"]["trackCount"] = json!(TRACKS);
+    open.plan("albums.credits", Ok(answer));
+    open.change();
+    open.finished();
+    open.plan("identification.refuse", Ok(done(decision(3))));
+    open.click("not-this-album");
+    open.finished();
+    assert_eq!(open.asked.of("identification.refuse").len(), 1);
+}
+
+#[test]
+fn tracks_are_compared_by_count_where_none_are_named() {
+    let answer = |release: Value| {
+        let mut answer = credited(vec![], vec![]);
+        answer["trackIds"] = json!([]);
+        answer["identification"]["release"] = release;
+        answer
+    };
+    let of = |tracks: u8, missing: u8| json!({"trackCount": tracks, "missingTrackCount": missing});
+    assert!(!shown_of(answer(of(TRACKS, 0))).stale);
+    // The page lists the tracks whose files are missing too.
+    assert!(!shown_of(answer(of(TRACKS, 1))).stale);
+    assert!(shown_of(answer(of(TRACKS + 1, 1))).stale);
+    assert!(shown_of(answer(of(TRACKS - 1, 0))).stale);
+    // The library has the release no longer.
+    assert!(shown_of(answer(Value::Null)).stale);
+}
+
+/// There is nothing to wait for without a match, whatever the tracks.
+#[test]
+fn unmatched_album_of_other_tracks_has_no_section() {
+    let mut answer = unmatched("nothing");
+    answer["identification"]["release"]["trackCount"] = json!(TRACKS + 1);
+    assert!(shown_of(answer).is_empty());
 }
 
 /// What a satellite's hub can do is not known while it is away.

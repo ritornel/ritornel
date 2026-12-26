@@ -160,9 +160,17 @@ impl Entry {
 impl Shown {
     fn of(answer: &AlbumCredits, tracks: &[ritornel_contract::TrackRow]) -> Self {
         // Who is on which tracks is no use for other tracks than the page has.
-        // An answer without sections names none.
         let printed = Printed::of(&answer.track_ids, tracks);
-        let stale = printed.is_none() && !answer.sections.is_empty();
+        let matched = Match::of(answer);
+        // An answer without sections names no tracks, and only counts them. Both
+        // the count and the page have those whose files are missing.
+        let stale = if answer.sections.is_empty() {
+            let release = answer.identification.release.as_ref();
+            let count = release.map(|of| of.track_count as usize);
+            matched.is_some() && count != Some(tracks.len())
+        } else {
+            printed.is_none()
+        };
         let sections = printed.as_ref().map_or_else(Vec::new, |printed| {
             let section = |of: &ritornel_contract::CreditSection| {
                 Some(Section {
@@ -192,7 +200,7 @@ impl Shown {
                 })
                 .collect(),
             discogs: fetched().any(|of| of.key == "discogs"),
-            matched: Match::of(answer),
+            matched,
         }
     }
 
