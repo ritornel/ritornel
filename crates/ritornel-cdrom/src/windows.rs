@@ -1,11 +1,13 @@
 //! Drives on Windows: `D:` and the like, sent commands through the storage
 //! driver's `IOCTL_SCSI_PASS_THROUGH_DIRECT`.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BAD_UNIT, ERROR_CRC, ERROR_DEV_NOT_EXIST,
@@ -82,21 +84,45 @@ fn is_drive(name: &str) -> bool {
 pub(crate) fn drives(busy: &[String]) -> Vec<Found> {
     // SAFETY: the call takes nothing and only answers.
     let letters = unsafe { GetLogicalDrives() };
-    (b'A'..=b'Z')
+    let names: Vec<_> = (b'A'..=b'Z')
         .enumerate()
         .filter(|(at, _)| letters & (1 << at) != 0)
         .map(|(_, letter)| format!("{}:", char::from(letter)))
         .filter(|name| is_drive(name))
-        .map(|name| {
+        .collect();
+
+    // The server also matches by model. Keep the last successful idle
+    // inquiry for each current letter, without locking during device I/O.
+    static KNOWN: Mutex<BTreeMap<String, Found>> = Mutex::new(BTreeMap::new());
+    if let Ok(mut map) = KNOWN.lock() {
+        map.retain(|name, _| names.contains(name));
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            if busy.contains(&name) {
+                let known = KNOWN.lock().ok().and_then(|map| map.get(&name).cloned());
+                return Some(busy_drive(name, known));
+            }
             let device = Device::open(&name);
-            let holds = busy.contains(&name)
-                || match &device {
-                    Ok(drive) => mmc::holds_disc(drive),
-                    Err(why) => matches!(why, Failed::Denied),
-                };
-            let named = device.ok().and_then(|drive| mmc::names(&drive).ok());
+            let holds = match &device {
+                Ok(drive) => mmc::holds_disc(drive),
+                Err(why) => matches!(why, Failed::Denied),
+            };
+            let named = device
+                .as_ref()
+                .ok()
+                .and_then(|drive| mmc::names(drive).ok());
+            let identified = named.is_some();
             let (vendor, product, revision) = named.unwrap_or_default();
-            Found {
+            // A mounted ISO may have taken a physical drive's letter.
+            if (vendor.as_str(), product.as_str()) == MOUNTED_ISO {
+                if let Ok(mut map) = KNOWN.lock() {
+                    map.remove(&name);
+                }
+                return None;
+            }
+            let found = Found {
                 vendor,
                 product: if product.is_empty() {
                     name.clone()
@@ -104,13 +130,29 @@ pub(crate) fn drives(busy: &[String]) -> Vec<Found> {
                     product
                 },
                 revision,
-                disc: holds.then_some(name),
+                serial: device.as_ref().ok().and_then(mmc::serial),
+                stable_id: Some(name.clone()),
+                disc: holds.then(|| name.clone()),
+            };
+            if identified && let Ok(mut map) = KNOWN.lock() {
+                map.insert(name, found.clone());
             }
+            Some(found)
         })
-        // A mounted ISO is a drive of Windows' own making, which can hold no
-        // audio.
-        .filter(|drive| (drive.vendor.as_str(), drive.product.as_str()) != MOUNTED_ISO)
         .collect()
+}
+
+fn busy_drive(name: String, cached: Option<Found>) -> Found {
+    let mut found = cached.unwrap_or_else(|| Found {
+        vendor: String::new(),
+        product: name.clone(),
+        revision: String::new(),
+        serial: None,
+        stable_id: Some(name.clone()),
+        disc: None,
+    });
+    found.disc = Some(name);
+    found
 }
 
 pub(crate) fn eject(disc: &str) -> Result<(), Failed> {
@@ -160,12 +202,12 @@ impl Device {
 
     pub(crate) fn read(
         &self,
-        sector: u32,
+        sector: i32,
         count: u32,
         beside: Beside,
         into: &mut [u8],
     ) -> Result<(), Failed> {
-        mmc::read(self, sector, count, beside, into)
+        mmc::read_cd(self, sector, count, beside, into)
     }
 
     pub(crate) fn set_speed(&self, times: Option<u16>) -> Result<(), Failed> {
@@ -246,6 +288,17 @@ impl mmc::Send for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_drive_keeps_its_model_even_if_last_seen_empty() {
+        let mut cached = busy_drive("D:".into(), None);
+        assert_eq!(cached.disc.as_deref(), Some("D:"));
+        cached.disc = None;
+        cached.product = "Acme".into();
+        let busy = busy_drive("D:".into(), Some(cached));
+        assert_eq!(busy.product, "Acme");
+        assert_eq!(busy.disc.as_deref(), Some("D:"));
+    }
 
     #[test]
     fn drive_that_vanished_is_gone() {

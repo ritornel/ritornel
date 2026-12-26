@@ -14,6 +14,7 @@ use crate::{Beside, Failed, Found, invalid};
 
 /// `struct sg_io_hdr`, from `scsi/sg.h`.
 #[repr(C)]
+#[derive(Default)]
 struct SgIo {
     interface_id: libc::c_int,
     direction: libc::c_int,
@@ -58,9 +59,30 @@ const FROM_DRIVE: libc::c_int = -3;
 const NO_DATA: libc::c_int = -1;
 /// A drive tries a damaged spot for a long while before it gives up.
 const TIMEOUT_MS: u32 = 60_000;
-const COMPLAINT: u16 = 8;
-/// The host's word for a drive that is not connected.
-const NOT_CONNECTED: u16 = 1;
+const DRIVER_SENSE: u16 = 8;
+
+/// A bus fault can have changed the drive or disc. A bad sector cannot.
+fn lost_drive(host: u16, driver: u16) -> bool {
+    const DID_NO_CONNECT: u16 = 1;
+    const DID_BUS_BUSY: u16 = 2;
+    const DID_TIME_OUT: u16 = 3;
+    const DID_BAD_TARGET: u16 = 4;
+    const DID_RESET: u16 = 8;
+    const DID_TRANSPORT_DISRUPTED: u16 = 0x0E;
+    const DID_TRANSPORT_FAILFAST: u16 = 0x0F;
+    const DRIVER_BUSY: u16 = 1;
+    const DRIVER_TIMEOUT: u16 = 6;
+    matches!(
+        host,
+        DID_NO_CONNECT
+            | DID_BUS_BUSY
+            | DID_TIME_OUT
+            | DID_BAD_TARGET
+            | DID_RESET
+            | DID_TRANSPORT_DISRUPTED
+            | DID_TRANSPORT_FAILFAST
+    ) || matches!(driver & 0xF, DRIVER_BUSY | DRIVER_TIMEOUT)
+}
 
 fn failed(error: io::Error) -> Failed {
     match error.raw_os_error() {
@@ -104,6 +126,13 @@ pub(crate) fn drives(busy: &[String]) -> Vec<Found> {
                     product
                 },
                 revision: word("rev"),
+                serial: fs::read(device.join("vpd_pg80"))
+                    .ok()
+                    .and_then(|bytes| mmc::vpd_serial(&bytes)),
+                stable_id: device
+                    .canonicalize()
+                    .ok()
+                    .and_then(|path| path.into_os_string().into_string().ok()),
                 disc: holds.then_some(name),
             }
         })
@@ -152,12 +181,12 @@ impl Device {
 
     pub(crate) fn read(
         &self,
-        sector: u32,
+        sector: i32,
         count: u32,
         beside: Beside,
         into: &mut [u8],
     ) -> Result<(), Failed> {
-        mmc::read(self, sector, count, beside, into)
+        mmc::read_cd(self, sector, count, beside, into)
     }
 
     pub(crate) fn set_speed(&self, times: Option<u16>) -> Result<(), Failed> {
@@ -194,24 +223,12 @@ impl mmc::Send for Device {
             command_length: u8::try_from(command.len())
                 .map_err(|_| invalid("too long a command"))?,
             sense_room: SENSE_BYTES as u8,
-            pieces: 0,
             length: u32::try_from(answer.len()).map_err(|_| invalid("too long an answer"))?,
             data: answer.as_mut_ptr().cast(),
             command: command.as_ptr(),
             sense: sense.as_mut_ptr(),
             timeout_ms: TIMEOUT_MS,
-            flags: 0,
-            pack_id: 0,
-            user: std::ptr::null_mut(),
-            status: 0,
-            masked_status: 0,
-            message_status: 0,
-            sense_length: 0,
-            host_status: 0,
-            driver_status: 0,
-            left_over: 0,
-            duration: 0,
-            info: 0,
+            ..Default::default()
         };
         // SAFETY: the device is a CD drive's. `ask` is laid out as
         // `struct sg_io_hdr`, as checked above, and is writable for the call.
@@ -221,19 +238,75 @@ impl mmc::Send for Device {
         if done < 0 {
             return Err(failed(io::Error::last_os_error()));
         }
-        // The driver's word for a complaint, which is dealt with below.
-        let driver = ask.driver_status & 0xF;
-        match (ask.status, ask.host_status) {
-            (_, NOT_CONNECTED) => Err(Failed::Gone),
-            (0, _) if driver != 0 && driver != COMPLAINT => Err(Failed::Unreadable),
-            (_, host) if host != 0 => Err(Failed::Unreadable),
-            (0, _) => {
-                let left = usize::try_from(ask.left_over).ok();
-                let given = left.and_then(|left| answer.len().checked_sub(left));
-                given.map(Sent::Done).ok_or(Failed::Unreadable)
-            }
-            _ if ask.sense_length > 0 => Ok(Sent::Complaint(sense)),
-            _ => Err(Failed::Unreadable),
+        ask.result(sense, answer.len())
+    }
+}
+
+impl SgIo {
+    fn result(&self, sense: [u8; SENSE_BYTES], length: usize) -> Result<Sent, Failed> {
+        let driver = self.driver_status & 0xF;
+        if lost_drive(self.host_status, driver) {
+            return Err(Failed::Gone);
         }
+        if self.host_status != 0 || !matches!(driver, 0 | DRIVER_SENSE) {
+            return Err(Failed::Unreadable);
+        }
+        // GOOD can carry NO SENSE or RECOVERED ERROR. CHECK CONDITION
+        // still reports a complaint even with the same sense key.
+        if self.status == 0 && (driver == 0 || self.sense_length == 0 || mmc::sense(&sense).0 < 2) {
+            let left = usize::try_from(self.left_over).ok();
+            let given = left.and_then(|left| length.checked_sub(left));
+            given.map(Sent::Done).ok_or(Failed::Unreadable)
+        } else if self.sense_length > 0 {
+            Ok(Sent::Complaint(sense))
+        } else {
+            Err(Failed::Unreadable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_good_status_accepts_benign_driver_sense() {
+        let mut ask = SgIo {
+            driver_status: DRIVER_SENSE,
+            left_over: 3,
+            ..Default::default()
+        };
+        let mut sense = [0; SENSE_BYTES];
+        sense[2] = 3;
+        assert_eq!(ask.result(sense, 10).unwrap(), Sent::Done(7));
+        ask.status = 2;
+        assert!(matches!(ask.result(sense, 10), Err(Failed::Unreadable)));
+
+        ask.sense_length = SENSE_BYTES as u8;
+        for key in [0, 1, 2] {
+            for header in [[0x70, 0, key], [0x72, key, 0]] {
+                sense[..3].copy_from_slice(&header);
+                ask.status = 0;
+                let expected = if key < 2 {
+                    Sent::Done(7)
+                } else {
+                    Sent::Complaint(sense)
+                };
+                assert_eq!(ask.result(sense, 10).unwrap(), expected);
+                ask.status = 2;
+                assert_eq!(ask.result(sense, 10).unwrap(), Sent::Complaint(sense));
+            }
+        }
+    }
+
+    #[test]
+    fn transport_faults_invalidate_the_open_disc() {
+        for host in [1, 2, 3, 4, 8, 0x0E, 0x0F] {
+            assert!(lost_drive(host, DRIVER_SENSE));
+        }
+        assert!(lost_drive(0, 0x16));
+        assert!(lost_drive(0, 1));
+        assert!(!lost_drive(0, DRIVER_SENSE));
+        assert!(!lost_drive(0, 3)); // DRIVER_MEDIA
     }
 }

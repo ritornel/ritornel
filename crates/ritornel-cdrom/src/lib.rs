@@ -43,6 +43,8 @@ pub const MOST_BYTES: u32 = 64 * 1024;
 const AUDIO_BYTES: u32 = 2352;
 const C2_BYTES: u32 = 294;
 const SUBCHANNEL_BYTES: u32 = 96;
+/// Largest even allocation the two-byte TOC length can express.
+const CD_TEXT_BYTES: u16 = 0xFFFE;
 
 /// A drive, and what [`Disc::open`] and [`eject`] take for the disc in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,11 @@ pub struct Found {
     pub vendor: String,
     pub product: String,
     pub revision: String,
+    /// The drive's serial number when reported.
+    pub serial: Option<String>,
+    /// A system identifier independent of the disc. A port or drive letter
+    /// can be reassigned when the drive is disconnected.
+    pub stable_id: Option<String>,
     /// `None` if the drive holds no disc. One that this account may not use is
     /// given as though it held one, and then refuses to have it opened.
     pub disc: Option<String>,
@@ -84,6 +91,19 @@ impl Beside {
     }
 }
 
+/// What the drive advertises and the system lets us ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DriveCaps {
+    pub c2_pointers: bool,
+    pub accurate_stream: bool,
+    pub audio_play: bool,
+    /// Maximum read speed in kilobytes per second, when reported.
+    pub max_read_speed_kbps: Option<u16>,
+    pub buffer_kib: Option<u16>,
+    /// A negative sector can be requested. Reading it still takes a probe.
+    pub lead_in_overread: bool,
+}
+
 /// Why nothing was read.
 #[derive(Debug)]
 pub enum Failed {
@@ -94,6 +114,8 @@ pub enum Failed {
     Gone,
     /// This account may not use the drive.
     Denied,
+    /// The command cannot be issued on this drive or system.
+    Unsupported,
     Other(io::Error),
 }
 
@@ -103,6 +125,9 @@ impl fmt::Display for Failed {
             Self::Unreadable => write!(f, "the drive could not read the disc there"),
             Self::Gone => write!(f, "the drive or its disc went away"),
             Self::Denied => write!(f, "this account is not allowed to use the drive"),
+            Self::Unsupported => {
+                f.write_str("the drive or operating system does not support this operation")
+            }
             Self::Other(error) => error.fmt(f),
         }
     }
@@ -112,6 +137,34 @@ impl std::error::Error for Failed {}
 
 fn invalid(why: &'static str) -> Failed {
     Failed::Other(io::Error::new(io::ErrorKind::InvalidInput, why))
+}
+
+/// A format 5 TOC includes its four-byte header. Its length excludes the
+/// length field itself. Never pass padding or a partial response to the decoder.
+fn cd_text(mut bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Failed> {
+    let &[hi, lo, _, _, ..] = bytes.as_slice() else {
+        return Ok(None);
+    };
+    let length = usize::from(u16::from_be_bytes([hi, lo])) + 2;
+    if length > bytes.len() {
+        return Err(Failed::Unreadable);
+    }
+    bytes.truncate(length);
+    Ok((length > 4).then_some(bytes))
+}
+
+fn mcn(bytes: &[u8]) -> Option<String> {
+    let code = str::from_utf8(bytes.get(..13)?).ok()?;
+    code.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| code.to_owned())
+}
+
+fn isrc(bytes: &[u8]) -> Option<String> {
+    let code = str::from_utf8(bytes.get(..12)?).ok()?;
+    code.bytes()
+        .all(|b| b.is_ascii_alphanumeric())
+        .then(|| code.to_owned())
 }
 
 /// The disc in a drive, open for reading.
@@ -130,14 +183,44 @@ impl Disc {
         self.0.table_of_contents()
     }
 
+    /// Advertised capabilities, if available through this system.
+    pub fn capabilities(&self) -> Result<Option<DriveCaps>, Failed> {
+        self.0.capabilities()
+    }
+
+    /// The raw CD-Text response, including the four-byte TOC header.
+    pub fn cd_text(&self) -> Result<Option<Vec<u8>>, Failed> {
+        self.0.cd_text()
+    }
+
+    /// The disc's thirteen-digit media catalog number, if recorded.
+    pub fn media_catalog_number(&self) -> Result<Option<String>, Failed> {
+        self.0.media_catalog_number()
+    }
+
+    /// The recording code for the given track number, if recorded.
+    pub fn track_isrc(&self, track: u8) -> Result<Option<String>, Failed> {
+        self.0.track_isrc(track)
+    }
+
     /// Reads `count` sectors of audio from `sector` on, with what is wanted
     /// beside each: all of them, or none. At most [`MOST_BYTES`] at once.
     pub fn read(&self, sector: u32, count: u32, beside: Beside) -> Result<Vec<u8>, Failed> {
+        let sector = i32::try_from(sector).map_err(|_| invalid("sector outside the LBA range"))?;
+        self.read_signed(sector, count, beside)
+    }
+
+    /// Like [`Self::read`], allowing negative sectors where the system can
+    /// request them. macOS returns [`Failed::Unsupported`] for those sectors.
+    pub fn read_signed(&self, sector: i32, count: u32, beside: Beside) -> Result<Vec<u8>, Failed> {
         let length = beside
             .sector_bytes()
             .checked_mul(count)
             .filter(|length| (1..=MOST_BYTES).contains(length))
             .ok_or_else(|| invalid("no sectors, or more than one read may ask for"))?;
+        sector
+            .checked_add_unsigned(count - 1)
+            .ok_or_else(|| invalid("sector outside the LBA range"))?;
         let mut bytes = vec![0; length as usize];
         self.0.read(sector, count, beside, &mut bytes)?;
         Ok(bytes)
@@ -184,5 +267,32 @@ mod tests {
         for drive in drives(&[]) {
             assert!(!drive.product.is_empty());
         }
+    }
+
+    #[test]
+    fn unsupported_explains_the_limit() {
+        assert_eq!(
+            Failed::Unsupported.to_string(),
+            "the drive or operating system does not support this operation"
+        );
+    }
+
+    #[test]
+    fn cd_text_header_distinguishes_empty_from_truncated() {
+        assert!(cd_text(vec![0, 2, 0, 0]).unwrap().is_none());
+        assert!(matches!(
+            cd_text(vec![0, 38, 0, 0]),
+            Err(Failed::Unreadable)
+        ));
+    }
+
+    #[test]
+    fn identifiers_ignore_trailing_bytes_but_require_the_entire_code() {
+        assert_eq!(mcn(b"0012345678901\0").as_deref(), Some("0012345678901"));
+        assert_eq!(isrc(b"GB1232412345\0").as_deref(), Some("GB1232412345"));
+        assert!(mcn(b"001234567890").is_none());
+        assert!(isrc(b"GB123241234").is_none());
+        assert!(mcn(b"001234567890\0").is_none());
+        assert!(isrc(b"GB12324123-5").is_none());
     }
 }
