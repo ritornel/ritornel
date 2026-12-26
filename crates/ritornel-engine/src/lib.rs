@@ -39,6 +39,7 @@
 pub mod album_credits;
 #[cfg(test)]
 mod answer_tests;
+pub mod artist_links;
 #[cfg(test)]
 mod artist_pictures_tests;
 pub mod artwork;

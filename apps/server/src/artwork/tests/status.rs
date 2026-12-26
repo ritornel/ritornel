@@ -14,20 +14,16 @@ async fn stage_counts_each_album_once() {
     let failing = format!("release/{}", release_id(3));
     fakes.archive.reply(failing, 500, &JSON, "{}");
     let mut rig = matched(3, fakes).await;
-    let kinds = |states: Value, outstanding: u32| {
-        json!([
-            {"kind": "cover", "subjects": 3, "states": states, "outstanding": outstanding}
-        ])
-    };
+    let kinds = |states: Value, outstanding: u32| json!({"kind": "cover", "subjects": 3, "states": states, "outstanding": outstanding});
     // Nothing runs yet.
     let waiting = json!([{"state": "waiting", "count": 3}]);
-    assert_eq!(rig.status()["kinds"], kinds(waiting, 3));
+    assert_eq!(rig.status()["kinds"][0], kinds(waiting, 3));
     assert_eq!(rig.status()["activity"], json!({"state": "idle"}));
     rig.start();
     rig.settled().await;
     let states = json!([{"state": "fetched", "count": 1}, {"state": "absent", "count": 1},
         {"state": "failed", "count": 1}]);
-    assert_eq!(rig.status()["kinds"], kinds(states, 1));
+    assert_eq!(rig.status()["kinds"][0], kinds(states, 1));
     assert_eq!(rig.status()["activity"]["state"], "waiting");
     assert_eq!(
         rig.status()["searchByNames"],
@@ -36,7 +32,7 @@ async fn stage_counts_each_album_once() {
     // A hub that asks nobody shows what it has.
     rig.reopen(OFF, "").await;
     let states = json!([{"state": "fetched", "count": 1}, {"state": "lookups_off", "count": 2}]);
-    assert_eq!(rig.status()["kinds"], kinds(states, 0));
+    assert_eq!(rig.status()["kinds"][0], kinds(states, 0));
     assert_eq!(rig.status()["activity"], json!({"state": "off"}));
 }
 
@@ -109,7 +105,15 @@ async fn services_are_named_with_their_switches() {
         .collect();
     assert_eq!(
         keys,
-        ["musicbrainz", "coverartarchive", "itunes", "discogs"]
+        [
+            "musicbrainz",
+            "coverartarchive",
+            "itunes",
+            "fanarttv",
+            "theaudiodb",
+            "wikimedia",
+            "discogs"
+        ]
     );
     assert_eq!(
         services[1],
@@ -136,7 +140,7 @@ async fn nothing_there_is_asked_again_after_its_days() {
         rig.status()["kinds"][0]["states"],
         json!([{"state": "absent", "count": 1}])
     );
-    let services = rig.core.services.covers.clone().unwrap();
+    let services = rig.core.services.artwork.clone().unwrap();
     let plan = plan(&rig.core, &services).unwrap();
     let ahead = plan.asks_again.unwrap() - Instant::now();
     let days = Duration::from_secs(30 * 24 * 60 * 60);

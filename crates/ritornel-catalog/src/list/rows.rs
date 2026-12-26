@@ -128,16 +128,20 @@ pub(super) fn artists(
         Ok(())
     })?;
 
-    // Their portraits, by `artist_image`'s own key.
-    let mut portraits: HashMap<i64, Id> = HashMap::new();
+    // Their portraits: what a listener chose, which may be none, or else that of a
+    // picture folder, or else one that was downloaded.
+    let mut portraits: HashMap<i64, Option<Id>> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ap.artist_id, p.public_uuid FROM artist_image ap
-         JOIN image p ON p.id = ap.image_id
-         WHERE ap.kind = 'portrait' AND ap.artist_id IN ({})",
+        "SELECT a.id, p.public_uuid FROM artist a
+         LEFT JOIN artwork_display ad ON ad.subject_kind = 'artist_portrait' AND ad.entity_id = a.id
+         LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
+         LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
+           ELSE coalesce(ap.image_id, ad.image_id) END
+         WHERE a.id IN ({}) AND (p.id IS NOT NULL OR ad.override_own = 1)",
         &live,
         |row| {
-            portraits.insert(row.get(0)?, id(row.get(1)?));
+            portraits.insert(row.get(0)?, row.get::<_, Option<_>>(1)?.map(id));
             Ok(())
         },
     )?;
@@ -164,7 +168,8 @@ pub(super) fn artists(
             });
             // Their portrait, else their earliest record that has a cover:
             // by the year it first came out, then by title, then by which
-            // came into the library first.
+            // came into the library first. A listener who wants no portrait
+            // gets no cover in its place.
             let portrait = portraits.get(key).copied();
             let cover = || {
                 tiles.and_then(|tiles| {
@@ -188,8 +193,8 @@ pub(super) fn artists(
                 sort_name: sort_name.clone(),
                 album_count,
                 track_count,
-                image_id: portrait.or_else(cover).map(Into::into),
-                portrait: portrait.is_some(),
+                image_id: portrait.unwrap_or_else(cover).map(Into::into),
+                portrait: portrait.flatten().is_some(),
             })
         })
         .collect())

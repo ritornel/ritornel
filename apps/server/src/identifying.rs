@@ -22,7 +22,7 @@ use ritornel_engine::identification::{
     Services, StoredDecision, Versions, check, identify, named,
 };
 use ritornel_engine::{Error, Id, Job, JobCancel, LibraryStore, Progress};
-use ritornel_source::{CreditSource, DiscSource, ExternalId};
+use ritornel_source::{CreditSource, DiscSource, ExternalId, SubjectSource};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -52,6 +52,7 @@ const STORE_AT: usize = 200;
 pub(crate) struct Online {
     releases: Arc<dyn CreditSource>,
     discs: Arc<dyn DiscSource>,
+    subjects: Arc<dyn SubjectSource>,
     policy: Arc<Policy>,
     /// What each decision is made with.
     versions: Versions,
@@ -62,6 +63,7 @@ impl Online {
     pub(crate) fn new(
         releases: Arc<dyn CreditSource>,
         discs: Arc<dyn DiscSource>,
+        subjects: Arc<dyn SubjectSource>,
         policy: Arc<Policy>,
     ) -> Self {
         let services = Services {
@@ -72,6 +74,7 @@ impl Online {
         Self {
             releases,
             discs,
+            subjects,
             policy,
             versions,
         }
@@ -114,6 +117,11 @@ impl Online {
         let off = switches.into_iter().filter(|(_, is_on)| !is_on);
         let off = off.map(|(key, _)| key).collect();
         CreditServices::new(sources.collect(), off, Arc::clone(&self.policy))
+    }
+
+    /// Who says what artists are and link to.
+    pub(crate) fn subjects(&self) -> Arc<dyn SubjectSource> {
+        Arc::clone(&self.subjects)
     }
 
     /// What each decision is made with.

@@ -248,8 +248,8 @@ pub(crate) struct EvidenceKey {
     pub(crate) decision_id: i64,
 }
 
-/// How far the library is that evidence is made from. Which cover a listener chose is
-/// no evidence, so those decisions and what withdraws them are passed over.
+/// How far the library is that evidence is made from. Which cover or
+/// picture of an artist a listener chose is no evidence, so those decisions and what withdraws them are passed over.
 pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey), Error> {
     Ok(connection.query_row(
         "SELECT m.rev, m.catalog_revision, m.projected_catalog_revision,
@@ -257,7 +257,7 @@ pub(crate) fn evidence_key(connection: &Connection) -> Result<(i64, EvidenceKey)
                 coalesce((SELECT max(id) FROM lookup_response), 0),
                 coalesce((SELECT d.id FROM curation_decision d
                           LEFT JOIN curation_decision w ON w.id = d.withdraws_id
-                          WHERE coalesce(w.kind, d.kind) <> 'cover_choice'
+                          WHERE coalesce(w.kind, d.kind) NOT IN ('cover_choice', 'picture_choice')
                           ORDER BY d.id DESC LIMIT 1), 0)
          FROM library_meta m WHERE m.id = 1",
         [],

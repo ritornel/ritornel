@@ -1,30 +1,32 @@
-//! What a listener said about which cover a release shows: one of those that were
-//! found, or none. It is kept in the ledger, `curation_decision`, goes by the files
-//! that it was said about as a [match](crate::match_decisions) does, and also by the
-//! art that they had of their own. See "The listener's choice" in
+//! What a listener said about which picture an album or an artist shows: one of those
+//! that were found, or none. It is kept in the ledger, `curation_decision`. That about
+//! a cover goes by the files that it was said about as a
+//! [match](crate::match_decisions) does, and also by the art that they had of their
+//! own. That about an artist goes by their ID alone. See "The listener's choice" in
 //! docs/internals/artwork.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ritornel_contract::{AlbumRef, hex};
-use ritornel_domain::artwork::{KeyKind, Picture};
+use ritornel_contract::{ArtworkSubject, hex};
+use ritornel_domain::artwork::{ArtworkRole, KeyKind, Picture};
+use ritornel_domain::identify::Identifier;
 use ritornel_store::{InvalidationSet, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{
-    ArtworkRecord, AskedBy, ContentHash, OfferId, PICKED, StoredAnswer, offer_row, prune, record,
-    show, subject_now,
+    ArtworkOf, ArtworkRecord, AskedBy, ContentHash, KnownBy, OfferId, PICKED, StoredAnswer,
+    SubjectRow, artist_mbid, offer_row, prune, record, show, state_now,
 };
 use crate::covers::{HAS_A_FILE, NewImage, image_id, image_row};
-use crate::curation_store::{DecisionKind, files_of, insert_decision, release_row, withdraw};
+use crate::curation_store::{DecisionKind, files_of, insert_decision, withdraw};
 use crate::identification::public_id;
 use crate::library_store::Write;
-use crate::list::pages::group_and_release;
+use crate::list::canonical_id;
 use crate::match_decisions::releases_of;
 use crate::{Catalog, Error, Id, WriteRequest, Written};
 
-/// A cover that a listener picked: all that it takes to download and credit it, also
+/// A picture that a listener picked: all that it takes to download and credit it, also
 /// once no source offers it any more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,7 +60,7 @@ pub struct PickedPicture {
     pub edition_unsure: bool,
 }
 
-/// What shows for the files of a choice.
+/// What shows by a choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "choice", rename_all = "camelCase")]
 enum Shows {
@@ -66,19 +68,166 @@ enum Shows {
     None,
 }
 
+/// What a choice is about, and so what has it in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum About {
+    /// The cover of an album.
+    Files {
+        /// The files that it was said about, by their rows and in that order.
+        items: Vec<i64>,
+        /// The release that had them then, by its row. No choice is found by it.
+        release_id: i64,
+        /// The hash of the files' own art that it was chosen over, if they had any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<String>,
+    },
+    /// A picture of an artist.
+    Artist {
+        /// Which of them.
+        role: ArtworkRole,
+        /// The artist: by their MusicBrainz ID, or by [`OURS`] where they had none.
+        artist: Identifier,
+    },
+}
+
+/// The scheme of the ID that the library itself has for an artist.
+const OURS: &str = "ritornel:artist";
+
+/// The row of the artist with this ID, if the library has them.
+fn artist_row(connection: &Connection, artist: &Identifier) -> Result<Option<i64>, Error> {
+    if artist.scheme == OURS {
+        let id = artist.value.parse();
+        let id = id.map_err(|_| Error::Corrupt("the artist of a choice"))?;
+        return canonical_id(connection, "artist", id);
+    }
+    let row = connection
+        .prepare_cached(
+            "SELECT coalesce(s.successor_id, k.artist_id) AS artist
+             FROM artist_key k LEFT JOIN entity_successor s ON s.entity_id = k.artist_id
+             WHERE k.key_kind = 'mbid' AND k.key_value = ?1",
+        )?
+        .query_row([&artist.value], |row| row.get("artist"))
+        .optional()?;
+    Ok(row)
+}
+
+impl About {
+    /// What a choice for this subject is about, if it is made now.
+    fn now(connection: &Connection, subject: SubjectRow) -> Result<Self, Error> {
+        if subject.role != ArtworkRole::Cover {
+            let ours = || -> Result<Identifier, Error> {
+                Ok(Identifier {
+                    scheme: OURS.to_owned(),
+                    value: public_id(connection, subject.id)?.to_string(),
+                })
+            };
+            return Ok(Self::Artist {
+                role: subject.role,
+                artist: artist_mbid(connection, subject.id)?.map_or_else(ours, Ok)?,
+            });
+        }
+        let own: Option<ContentHash> = subject
+            .own_image(connection)?
+            .map(|image| {
+                connection
+                    .prepare_cached("SELECT content_hash FROM image WHERE id = ?1")?
+                    .query_row([image], |row| row.get("content_hash"))
+            })
+            .transpose()?;
+        Ok(Self::Files {
+            items: files_of(connection, subject.id)?,
+            release_id: subject.id,
+            over: own.map(|hash| hex::encode(&hash)),
+        })
+    }
+
+    fn role(&self) -> ArtworkRole {
+        match self {
+            Self::Files { .. } => ArtworkRole::Cover,
+            Self::Artist { role, .. } => *role,
+        }
+    }
+
+    fn kind(&self) -> DecisionKind {
+        match self {
+            Self::Files { .. } => DecisionKind::CoverChoice,
+            Self::Artist { .. } => DecisionKind::PictureChoice,
+        }
+    }
+
+    /// Whether both are about the same picture of one artist, whichever ID of theirs
+    /// each has.
+    fn is_same_artist(&self, connection: &Connection, other: &Self) -> Result<bool, Error> {
+        let (
+            Self::Artist { role, artist },
+            Self::Artist {
+                role: of,
+                artist: is,
+            },
+        ) = (self, other)
+        else {
+            return Ok(false);
+        };
+        if role != of || artist == is {
+            return Ok(role == of);
+        }
+        let row = artist_row(connection, artist)?;
+        Ok(row.is_some() && row == artist_row(connection, is)?)
+    }
+
+    /// Whether a choice about this is in force for what is `now` so. One about files
+    /// waits until they are on one release again, with the art that they had.
+    fn is_met_by(&self, connection: &Connection, now: &Self) -> Result<bool, Error> {
+        match (self, now) {
+            (
+                Self::Files { items, over, .. },
+                Self::Files {
+                    items: files,
+                    over: own,
+                    ..
+                },
+            ) => Ok((items, over) == (files, own)),
+            _ => self.is_same_artist(connection, now),
+        }
+    }
+
+    /// Whether a choice about the one takes the place of a choice about the other.
+    fn shares(&self, connection: &Connection, other: &Self) -> Result<bool, Error> {
+        match (self, other) {
+            (Self::Files { items, .. }, Self::Files { items: files, .. }) => {
+                Ok(items.iter().any(|item| files.contains(item)))
+            }
+            _ => self.is_same_artist(connection, other),
+        }
+    }
+
+    /// What there is of it in the library now: the releases that have any of the
+    /// files, or the artist.
+    fn subjects(&self, connection: &Connection) -> Result<Vec<SubjectRow>, Error> {
+        match self {
+            Self::Files { items, .. } => {
+                let releases = releases_of(connection, items)?.into_iter();
+                Ok(releases.map(SubjectRow::cover).collect())
+            }
+            Self::Artist { role, artist } => {
+                let id = artist_row(connection, artist)?;
+                Ok(id
+                    .map(|id| SubjectRow { role: *role, id })
+                    .into_iter()
+                    .collect())
+            }
+        }
+    }
+}
+
 /// What a row of the ledger has. It is never written again, so this form is its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Record {
-    /// The files that it was said about, by their rows and in that order.
-    items: Vec<i64>,
-    /// The release that had them then, by its row. No choice is found by it.
-    release_id: i64,
+    #[serde(flatten)]
+    about: About,
     #[serde(flatten)]
     shows: Shows,
-    /// The hash of the files' own art that it was chosen over, if they had any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    over: Option<String>,
 }
 
 /// A choice that is not withdrawn.
@@ -97,22 +246,17 @@ impl Standing {
             record: serde_json::from_str(&row.get::<_, String>("record")?)?,
         })
     }
-
-    fn shares_a_file(&self, files: &[i64]) -> bool {
-        let mut items = self.record.items.iter();
-        items.any(|item| files.contains(item))
-    }
 }
 
 /// The choices that stand, the oldest first.
 fn standing(connection: &Connection) -> Result<Vec<Standing>, Error> {
     let mut all = connection.prepare_cached(
         "SELECT d.id, d.public_uuid, d.record FROM curation_decision d
-         WHERE d.kind = ?1
+         WHERE d.kind IN ('cover_choice', 'picture_choice')
            AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
          ORDER BY d.id",
     )?;
-    let mut rows = all.query([DecisionKind::CoverChoice.as_str()])?;
+    let mut rows = all.query([])?;
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
         all.push(Standing::read(row)?);
@@ -120,40 +264,15 @@ fn standing(connection: &Connection) -> Result<Vec<Standing>, Error> {
     Ok(all)
 }
 
-/// The files of a release, and the hash of the art that they have of their own: what
-/// a choice goes by.
-#[derive(Debug)]
-struct Now {
-    files: Vec<i64>,
-    own: Option<String>,
-}
-
-impl Now {
-    fn of(connection: &Connection, release: i64) -> Result<Self, Error> {
-        let own: Option<ContentHash> = connection
-            .prepare_cached(
-                "SELECT p.content_hash FROM release r JOIN image p ON p.id = r.display_image_id
-                 WHERE r.id = ?1",
-            )?
-            .query_row([release], |row| row.get("content_hash"))
-            .optional()?;
-        Ok(Self {
-            files: files_of(connection, release)?,
-            own: own.map(|hash| hex::encode(&hash)),
-        })
+/// The choice in force for the subject of this row.
+fn in_force(connection: &Connection, subject: SubjectRow) -> Result<Option<Standing>, Error> {
+    let now = About::now(connection, subject)?;
+    for choice in standing(connection)?.into_iter().rev() {
+        if choice.record.about.is_met_by(connection, &now)? {
+            return Ok(Some(choice));
+        }
     }
-
-    /// Whether a choice is in force. Until both are as they were it waits.
-    fn is_met_by(&self, choice: &Record) -> bool {
-        self.files == choice.items && self.own == choice.over
-    }
-}
-
-/// The choice in force for the release of this row.
-fn in_force(connection: &Connection, release: i64) -> Result<Option<Standing>, Error> {
-    let now = Now::of(connection, release)?;
-    let mut newest_first = standing(connection)?.into_iter().rev();
-    Ok(newest_first.find(|choice| now.is_met_by(&choice.record)))
+    Ok(None)
 }
 
 /// The pictures of picks that the cache or a file has, each by the ID of its choice.
@@ -171,17 +290,18 @@ fn held(connection: &Connection) -> Result<BTreeMap<Id, i64>, Error> {
 }
 
 /// Keeps which picture there is for a pick, by its choice. So it is known for as
-/// long as both last, whatever becomes of its offer. `release` is any that it was
+/// long as both last, whatever becomes of its offer. `subject` is any that it was
 /// found for.
 fn hold(
     write: &Write<'_>,
-    release: i64,
+    subject: SubjectRow,
     (choice, picked): (Id, &PickedPicture),
     image: i64,
 ) -> Result<(), Error> {
     let connection = write.connection();
+    let (role, entity) = (subject.role.name(), subject.id);
     let (subject, choice) = (
-        public_id(connection, release)?.to_string(),
+        public_id(connection, entity)?.to_string(),
         choice.to_string(),
     );
     connection
@@ -189,11 +309,12 @@ fn hold(
             "INSERT INTO artwork_lookup
                (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, outcome,
                 asked_at_ms, rev)
-             VALUES ('album_cover', ?1, ?2, ?3, ?4, ?5, 'there', ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'there', ?7, ?8)",
         )?
         .execute((
+            role,
             &subject,
-            release,
+            entity,
             &picked.source,
             PICKED,
             &choice,
@@ -206,11 +327,12 @@ fn hold(
                (subject_kind, subject_key, entity_id, source, key_kind, lookup_key, reference,
                 source_order, address, edition_unsure, cassette_only, status, image_id,
                 updated_at_ms, rev)
-             VALUES ('album_cover', :subject, :release, :source, :kind, :choice, :reference, 0,
+             VALUES (:role, :subject, :entity, :source, :kind, :choice, :reference, 0,
                      :address, :unsure, 0, 'stored', :image, :now, :rev)",
         )?
         .execute(named_params! {
-            ":subject": subject, ":release": release, ":source": picked.source, ":kind": PICKED,
+            ":role": role, ":subject": subject, ":entity": entity, ":source": picked.source,
+            ":kind": PICKED,
             ":choice": choice, ":reference": picked.asset, ":address": picked.address,
             ":unsure": picked.edition_unsure, ":image": image, ":now": write.now_ms(),
             ":rev": write.rev(),
@@ -222,22 +344,23 @@ fn hold(
 /// offer of it, which is held from now on, or else the same one in a file.
 fn picture_of(
     write: &Write<'_>,
+    role: ArtworkRole,
     (choice, picked): (Id, &PickedPicture),
 ) -> Result<Option<i64>, Error> {
     let connection = write.connection();
     let offered = connection
         .prepare_cached(
             "SELECT entity_id, image_id FROM artwork_offer
-             WHERE subject_kind = 'album_cover' AND source = ?1 AND reference = ?2
+             WHERE subject_kind = ?1 AND source = ?2 AND reference = ?3
                AND image_id IS NOT NULL
              LIMIT 1",
         )?
-        .query_row((&picked.source, &picked.asset), |row| {
+        .query_row((role.name(), &picked.source, &picked.asset), |row| {
             Ok((row.get("entity_id")?, row.get("image_id")?))
         })
         .optional()?;
-    if let Some((release, image)) = offered {
-        hold(write, release, (choice, picked), image)?;
+    if let Some((id, image)) = offered {
+        hold(write, SubjectRow { role, id }, (choice, picked), image)?;
         return Ok(Some(image));
     }
     let hash: Option<ContentHash> = picked.hash.as_deref().and_then(hex::decode_array);
@@ -250,12 +373,12 @@ fn picture_of(
     Ok(in_a_file)
 }
 
-/// Has a release show what a choice says, before its own art. A picked picture whose
+/// Has a subject show what a choice says, before a picture of its own. A picked picture whose
 /// bytes are missing shows as none, and nothing takes its place. Says whether that
 /// changed anything.
 fn show_choice(
     write: &Write<'_>,
-    release: i64,
+    subject: SubjectRow,
     shows: &Shows,
     image: Option<i64>,
 ) -> Result<bool, Error> {
@@ -269,7 +392,7 @@ fn show_choice(
             "INSERT INTO artwork_display
                (subject_kind, subject_key, entity_id, override_own, image_id, source, reference,
                 edition_unsure, credit_line, credit_url, shown_at_ms, rev)
-             VALUES ('album_cover', :subject, :release, 1, :image, :source, :reference, :unsure,
+             VALUES (:role, :subject, :entity, 1, :image, :source, :reference, :unsure,
                      :line, :url, :now, :rev)
              ON CONFLICT (subject_kind, subject_key) DO UPDATE SET
                override_own = 1, image_id = excluded.image_id, source = excluded.source,
@@ -282,7 +405,8 @@ fn show_choice(
                        excluded.edition_unsure, excluded.credit_line, excluded.credit_url)",
         )?
         .execute(named_params! {
-            ":subject": public_id(connection, release)?.to_string(), ":release": release,
+            ":role": subject.role.name(), ":entity": subject.id,
+            ":subject": public_id(connection, subject.id)?.to_string(),
             ":image": picked.and(image), ":source": picked.map(|of| &of.source),
             ":reference": picked.map(|of| &of.asset),
             ":unsure": picked.is_some_and(|of| of.edition_unsure),
@@ -295,44 +419,39 @@ fn show_choice(
 
 /// Brings what shows into line with the choices in force. It runs in the transaction
 /// of each write that changes a choice, and of each catalog projection, which may
-/// change the files of a release or their art. A picture that only a choice had which
-/// stands no longer goes from the library.
+/// change the files of a release or their art, or which artist has an ID. A picture
+/// that only a choice had which stands no longer goes from the library.
 pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
     let connection = write.connection();
-    let mut shown: BTreeSet<i64> = connection
-        .prepare_cached(
-            "SELECT entity_id FROM artwork_display
-             WHERE subject_kind = 'album_cover' AND override_own = 1",
-        )?
-        .query_map([], |row| row.get("entity_id"))?
-        .collect::<Result<_, _>>()?;
+    let mut shown = overridden(connection, false)?;
     let (mut wanted, mut held) = (BTreeMap::new(), held(connection)?);
     for Standing { id, record, .. } in standing(connection)? {
         // Also of one that waits, whose offer may be gone by the time it is in force.
         let image = match &record.shows {
             Shows::Picture(picked) => match held.remove(&id) {
                 Some(image) => Some(image),
-                None => picture_of(write, (id, picked))?,
+                None => picture_of(write, record.about.role(), (id, picked))?,
             },
             Shows::None => None,
         };
-        for release in releases_of(connection, &record.items)? {
-            if Now::of(connection, release)?.is_met_by(&record) {
-                wanted.insert(release, (record.shows.clone(), image));
+        for subject in record.about.subjects(connection)? {
+            let now = About::now(connection, subject)?;
+            if record.about.is_met_by(connection, &now)? {
+                wanted.insert(subject, (record.shows.clone(), image));
             }
         }
     }
-    shown.retain(|release| !wanted.contains_key(release));
+    shown.retain(|subject| !wanted.contains_key(subject));
     let mut is_changed = !shown.is_empty();
-    for release in shown {
+    for subject in shown {
         connection.execute(
             "DELETE FROM artwork_display
-             WHERE subject_kind = 'album_cover' AND entity_id = ?1 AND override_own = 1",
-            [release],
+             WHERE subject_kind = ?1 AND entity_id = ?2 AND override_own = 1",
+            (subject.role.name(), subject.id),
         )?;
     }
-    for (release, (shows, image)) in wanted {
-        is_changed |= show_choice(write, release, &shows, image)?;
+    for (subject, (shows, image)) in wanted {
+        is_changed |= show_choice(write, subject, &shows, image)?;
     }
     if is_changed {
         write.touch(InvalidationSet::ARTWORK);
@@ -347,10 +466,27 @@ pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// What a listener said what shows for, or of those the ones that show nothing.
+fn overridden(connection: &Connection, only_empty: bool) -> Result<BTreeSet<SubjectRow>, Error> {
+    let mut all = connection.prepare_cached(
+        "SELECT subject_kind, entity_id FROM artwork_display
+         WHERE override_own = 1 AND entity_id IS NOT NULL AND (image_id IS NULL OR NOT ?1)",
+    )?;
+    let mut rows = all.query([only_empty])?;
+    let mut all = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let role = ArtworkRole::from_name(&row.get::<_, String>("subject_kind")?);
+        let role = role.ok_or(Error::Corrupt("what a picture is of"))?;
+        let id = row.get("entity_id")?;
+        all.insert(SubjectRow { role, id });
+    }
+    Ok(all)
+}
+
 /// Keeps a picture that the cache has for a pick, and for the offers of it that wait.
 fn keep(
     write: &Write<'_>,
-    release: i64,
+    subject: SubjectRow,
     (choice, picked): (Id, &PickedPicture),
     picture: &NewImage,
 ) -> Result<i64, Error> {
@@ -358,18 +494,19 @@ fn keep(
     write.connection().execute(
         "UPDATE artwork_offer
          SET status = 'stored', image_id = ?4, updated_at_ms = ?5, rev = ?6
-         WHERE subject_kind = 'album_cover' AND entity_id = ?1 AND source = ?2
+         WHERE subject_kind = ?7 AND entity_id = ?1 AND source = ?2
            AND reference = ?3 AND status = 'pending'",
         (
-            release,
+            subject.id,
             &picked.source,
             &picked.asset,
             image,
             write.now_ms(),
             write.rev(),
+            subject.role.name(),
         ),
     )?;
-    hold(write, release, (choice, picked), image)?;
+    hold(write, subject, (choice, picked), image)?;
     Ok(image)
 }
 
@@ -403,21 +540,21 @@ impl StoredPicture {
 pub struct ChosenPicture {
     /// The ID of the decision.
     pub id: Id,
-    /// The cover that was picked, or none is to show.
+    /// The picture that was picked, or none is to show.
     pub picked: Option<PickedPicture>,
     /// The picture, while the cache has it.
     pub shown: Option<StoredPicture>,
 }
 
-/// All that a listener's choice of a cover rests on, for one release.
+/// All that a listener's choice of a picture rests on, for one album or artist.
 #[derive(Debug, Clone)]
 pub struct ArtworkChoices {
-    /// The release, and what sources said about it.
+    /// What it is, and what sources said about it.
     pub record: ArtworkRecord,
     /// The downloaded pictures among the offers, by what found each and the source's
     /// name for it.
     pub pictures: HashMap<(AskedBy, String), StoredPicture>,
-    /// The art that its files have of their own.
+    /// The picture that it has of its own.
     pub own: Option<StoredPicture>,
     /// The choice in force.
     pub chosen: Option<ChosenPicture>,
@@ -427,17 +564,17 @@ pub struct ArtworkChoices {
     pub seen: String,
 }
 
-/// The same for the release of this row, read in one transaction.
-fn choices(connection: &Connection, release: i64) -> Result<ArtworkChoices, Error> {
-    let record = record(connection, release, subject_now(connection, release)?)?;
+/// The same for the subject of this row, read in one transaction.
+fn choices(connection: &Connection, subject: SubjectRow) -> Result<ArtworkChoices, Error> {
+    let record = record(connection, subject, state_now(connection, subject)?)?;
     let mut pictures = HashMap::new();
     let mut stored = connection.prepare_cached(
         "SELECT o.source, o.key_kind, o.lookup_key, o.reference,
                 p.public_uuid, p.content_hash, p.width, p.height
          FROM artwork_offer o JOIN image p ON p.id = o.image_id
-         WHERE o.subject_kind = 'album_cover' AND o.entity_id = ?1",
+         WHERE o.subject_kind = ?1 AND o.entity_id = ?2",
     )?;
-    let mut stored = stored.query([release])?;
+    let mut stored = stored.query((subject.role.name(), subject.id))?;
     while let Some(row) = stored.next()? {
         let Some(kind) = KeyKind::from_name(&row.get::<_, String>("key_kind")?) else {
             continue;
@@ -449,25 +586,30 @@ fn choices(connection: &Connection, release: i64) -> Result<ArtworkChoices, Erro
         };
         pictures.insert((by, row.get("reference")?), StoredPicture::read(row)?);
     }
-    let own = connection
+    let picture = |image: i64| {
+        connection
+            .prepare_cached(
+                "SELECT public_uuid, content_hash, width, height FROM image WHERE id = ?1",
+            )?
+            .query_row([image], StoredPicture::read)
+    };
+    let own = subject.own_image(connection)?.map(picture).transpose()?;
+    let shown: Option<Option<i64>> = connection
         .prepare_cached(
-            "SELECT p.public_uuid, p.content_hash, p.width, p.height
-             FROM release r JOIN image p ON p.id = r.display_image_id WHERE r.id = ?1",
+            "SELECT image_id FROM artwork_display
+             WHERE subject_kind = ?1 AND entity_id = ?2 AND override_own = 1",
         )?
-        .query_row([release], StoredPicture::read)
+        .query_row((subject.role.name(), subject.id), |row| row.get("image_id"))
         .optional()?;
-    let shown = connection
-        .prepare_cached(
-            "SELECT p.public_uuid, p.content_hash, p.width, p.height
-             FROM artwork_display d JOIN image p ON p.id = d.image_id
-             WHERE d.subject_kind = 'album_cover' AND d.entity_id = ?1 AND d.override_own = 1",
-        )?
-        .query_row([release], StoredPicture::read)
-        .optional()?;
-    let files = files_of(connection, release)?;
-    let chosen = in_force(connection, release)?;
-    let mut others = standing(connection)?;
-    others.retain(|choice| choice.shares_a_file(&files));
+    let shown = shown.flatten().map(picture).transpose()?;
+    let now = About::now(connection, subject)?;
+    let chosen = in_force(connection, subject)?;
+    let mut others = Vec::new();
+    for choice in standing(connection)? {
+        if choice.record.about.shares(connection, &now)? {
+            others.push(choice.row);
+        }
+    }
     let mut offers = Vec::new();
     for StoredAnswer { by, offers: of, .. } in &record.answers {
         for (offer, picture) in of {
@@ -482,22 +624,28 @@ fn choices(connection: &Connection, release: i64) -> Result<ArtworkChoices, Erro
             ));
         }
     }
-    let of = &record.of;
+    let known_by = match &record.of.known_by {
+        KnownBy::Album {
+            artist,
+            title,
+            matched,
+        } => (Some((artist, title)), &matched.edition, &matched.album),
+        KnownBy::Artist(id) => (None, id, &None),
+    };
     let rests_on = serde_json::to_vec(&(
         (
-            release,
-            &files,
+            subject.id,
+            &now,
             own.as_ref().map(|own| hex::encode(&own.hash)),
         ),
-        (&of.artist, &of.title),
-        (&of.matched.edition, &of.matched.album),
+        known_by,
         offers,
         // The picture of a pick may come or go with no offer of it left.
         chosen.as_ref().map(|choice| {
             let shown = shown.as_ref().map(|shown| hex::encode(&shown.hash));
             (choice.row, shown)
         }),
-        others.iter().map(|choice| choice.row).collect::<Vec<_>>(),
+        others,
     ))?;
     let seen = blake3::hash(&rests_on).to_hex().to_string();
     let (library_revision, _) = list_catalog_revisions(connection)?;
@@ -518,40 +666,40 @@ fn choices(connection: &Connection, release: i64) -> Result<ArtworkChoices, Erro
     })
 }
 
-/// What a listener has a release show.
+/// What a listener has an album or an artist show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewChoice {
-    /// This picture, before the files' own art.
+    /// This picture, before its own.
     Picture(PickedPicture),
-    /// None, not even the files' own.
+    /// None, not even its own.
     Nothing,
-    /// The files' own art, or else what is found: what shows without a choice.
+    /// Its own picture, or else what is found: what shows without a choice.
     Automatic,
 }
 
-/// A picked cover whose picture the cache does not have.
+/// A picked picture that the cache does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingPick {
-    /// The release that is to show it.
-    pub release: Id,
+    /// What is to show it.
+    pub of: ArtworkOf,
     /// The ID of the choice.
     pub decision: Id,
-    /// The cover.
+    /// The picture.
     pub picked: PickedPicture,
 }
 
-/// The row of the release, if all that a choice rests on is what the listener was
+/// The row of the subject, if all that a choice rests on is what the listener was
 /// shown.
-fn as_seen(connection: &Connection, (release, seen): (Id, &str)) -> Result<i64, Error> {
-    let release = release_row(connection, release)?;
-    if choices(connection, release)?.seen != seen {
+fn as_seen(connection: &Connection, (of, seen): (ArtworkOf, &str)) -> Result<SubjectRow, Error> {
+    let subject = SubjectRow::find(connection, of)?;
+    if choices(connection, subject)?.seen != seen {
         return Err(Error::PlanStale);
     }
-    Ok(release)
+    Ok(subject)
 }
 
-/// Shows the choices as they are now, and for a release without one or art of its own
-/// its `automatic` cover, which the policy says and whose bytes are held.
+/// Shows the choices as they are now, and for a subject without one or a picture of
+/// its own its `automatic` picture, which the policy says and whose bytes are held.
 fn project(write: &Write<'_>, automatic: &[OfferId]) -> Result<(), Error> {
     project_choices(write)?;
     // Also when what shows stays, as a chooser shows what is chosen.
@@ -565,13 +713,17 @@ fn project(write: &Write<'_>, automatic: &[OfferId]) -> Result<(), Error> {
 }
 
 impl Catalog {
-    /// All that a choice of an album's cover rests on: of this release, or of the
-    /// one that its group is set to show. `None` when the library has no such album.
-    pub fn artwork_choices(&self, album: AlbumRef) -> Result<Option<ArtworkChoices>, Error> {
+    /// All that a choice of a picture rests on. For the cover of a group that is of the
+    /// release that it is set to show. `None` when the library has no such album or
+    /// artist.
+    pub fn artwork_choices(
+        &self,
+        subject: ArtworkSubject,
+    ) -> Result<Option<ArtworkChoices>, Error> {
         self.read_snapshot(|connection| {
-            let found = group_and_release(connection, album)?;
+            let found = SubjectRow::asked(connection, subject)?;
             found
-                .map(|(_, release)| choices(connection, release))
+                .map(|subject| choices(connection, subject))
                 .transpose()
         })
     }
@@ -581,21 +733,22 @@ impl Catalog {
         self.read(list_catalog_revisions)
     }
 
-    /// Keeps what a listener has the release show, in place of every choice that
-    /// shares a file with it, and gives the ID of that decision. `automatic` is the
-    /// cover to show where the files have none and no choice is left.
+    /// Keeps what a listener has an album or an artist show, in place of every choice
+    /// about the same artist or any of the same files, and gives the ID of that
+    /// decision. `automatic` is the picture to show where there is none of its own and
+    /// no choice is left.
     pub fn choose_artwork(
         &self,
         request: WriteRequest,
-        (release, seen): (Id, String),
+        (of, seen): (ArtworkOf, String),
         choice: NewChoice,
         automatic: Option<OfferId>,
         finish: impl FnOnce(i64, Id) -> String + Send + 'static,
     ) -> Result<Written, Error> {
         self.decide(request, InvalidationSet::ARTWORK, move |write, request| {
             let connection = write.connection();
-            let release = as_seen(connection, (release, &seen))?;
-            let chosen = in_force(connection, release)?;
+            let subject = as_seen(connection, (of, &seen))?;
+            let chosen = in_force(connection, subject)?;
             let shows = match choice {
                 NewChoice::Picture(picked) => Shows::Picture(picked),
                 NewChoice::Nothing => Shows::None,
@@ -609,46 +762,39 @@ impl Catalog {
             if chosen.is_some_and(|chosen| is_same(&chosen.record.shows, &shows)) {
                 return Err(Error::AlreadyChosen);
             }
-            let now = Now::of(connection, release)?;
-            if now.files.is_empty() {
+            let about = About::now(connection, subject)?;
+            if matches!(&about, About::Files { items, .. } if items.is_empty()) {
                 return Err(Error::Invalid("that release has no files"));
             }
             for other in standing(connection)? {
-                if other.shares_a_file(&now.files) {
+                if other.record.about.shares(connection, &about)? {
                     withdraw(write, request, other.row)?;
                 }
             }
-            let record = Record {
-                items: now.files,
-                release_id: release,
-                shows,
-                over: now.own,
-            };
-            let (_, id) =
-                insert_decision(write, DecisionKind::CoverChoice, request, &record, None)?;
+            let kind = about.kind();
+            let record = Record { about, shows };
+            let (_, id) = insert_decision(write, kind, request, &record, None)?;
             project(write, &[])?;
             Ok(finish(write.rev(), id))
         })
     }
 
-    /// The releases that have files a decision about covers was made for, which may
-    /// be a withdrawal.
-    pub fn subjects_of_choice(&self, decision: Id) -> Result<Vec<Id>, Error> {
+    /// What a decision about pictures was made for, which may be a withdrawal: the
+    /// releases that have any of its files, or the artist.
+    pub fn subjects_of_choice(&self, decision: Id) -> Result<Vec<ArtworkOf>, Error> {
         self.read_snapshot(|connection| {
             let (_, about) = decided(connection, decision)?;
-            let releases = releases_of(connection, &about.record.items)?.into_iter();
-            releases
-                .map(|release| public_id(connection, release))
-                .collect()
+            let subjects = about.record.about.subjects(connection)?.into_iter();
+            subjects.map(|subject| subject.of(connection)).collect()
         })
     }
 
     /// Takes back what [`choose_artwork`](Self::choose_artwork) did: the choices that it
     /// withdrew are written again, as the ledger takes nothing back. It is refused as
-    /// stale once another choice was made for any file of these. `automatic` has the
-    /// cover to show for each of its [releases](Self::subjects_of_choice) where
-    /// the files have none and no choice is left, with the `seen` that it goes by. One
-    /// that is another by now is left for whoever looks for covers.
+    /// stale once another choice was made for any file of these, or for the artist.
+    /// `automatic` has the picture to show for each of its
+    /// [subjects](Self::subjects_of_choice) that has none of its own and no choice left, with the `seen` that it goes by. One
+    /// that is another by now is left for whoever looks for pictures.
     pub fn undo_artwork_choice(
         &self,
         request: WriteRequest,
@@ -660,15 +806,15 @@ impl Catalog {
             let connection = write.connection();
             let (row, about) = decided(connection, decision)?;
             let is_choice = row == about.row;
-            let mut files = about.record.items.clone();
+            let mut abouts = vec![about.record.about.clone()];
             let again = if is_choice {
                 withdrawn_with(connection, row)?
             } else {
                 vec![about.record]
             };
             // One of those may have been about files that this one was not.
-            files.extend(again.iter().flat_map(|record| &record.items));
-            if is_overtaken(connection, row, &files)? {
+            abouts.extend(again.iter().map(|record| record.about.clone()));
+            if is_overtaken(connection, row, &abouts)? {
                 return Err(Error::PlanStale);
             }
             if is_choice && !is_standing(connection, row)? {
@@ -676,7 +822,7 @@ impl Catalog {
             }
             let mut shows = Vec::new();
             for (seen, offer) in automatic {
-                match as_seen(connection, (offer.release, &seen)) {
+                match as_seen(connection, (offer.of, &seen)) {
                     Ok(_) => shows.push(offer),
                     Err(Error::PlanStale | Error::NotFound(_)) => {}
                     Err(error) => return Err(error),
@@ -686,7 +832,7 @@ impl Catalog {
                 withdraw(write, request, row)?;
             }
             for record in again {
-                insert_decision(write, DecisionKind::CoverChoice, request, &record, None)?;
+                insert_decision(write, record.about.kind(), request, &record, None)?;
             }
             project(write, &shows)?;
             Ok(finish(write.rev()))
@@ -721,8 +867,9 @@ impl Catalog {
             for Standing { id, record, .. } in standing(connection)? {
                 if let (Shows::Picture(picked), Some(picture)) = (&record.shows, found.get(&id))
                     && !held.contains_key(&id)
+                    && let Some(subject) = subject_then(connection, &record.about)?
                 {
-                    keep(write, record.release_id, (id, picked), picture)?;
+                    keep(write, subject, (id, picked), picture)?;
                 }
             }
             project_choices(write)?;
@@ -731,25 +878,18 @@ impl Catalog {
         projected.map(drop)
     }
 
-    /// The covers in force that listeners picked and that cannot show, as the cache
+    /// The pictures in force that listeners picked and that cannot show, as the cache
     /// does not have them.
     pub fn missing_picks(&self) -> Result<Vec<MissingPick>, Error> {
         self.read_snapshot(|connection| {
-            let mut releases = connection.prepare_cached(
-                "SELECT entity_id FROM artwork_display
-                 WHERE subject_kind = 'album_cover' AND override_own = 1 AND image_id IS NULL",
-            )?;
-            let releases: Vec<i64> = releases
-                .query_map([], |row| row.get("entity_id"))?
-                .collect::<Result<_, _>>()?;
             let mut missing = Vec::new();
-            for release in releases {
-                let Some(Standing { id, record, .. }) = in_force(connection, release)? else {
+            for subject in overridden(connection, true)? {
+                let Some(Standing { id, record, .. }) = in_force(connection, subject)? else {
                     continue;
                 };
                 if let Shows::Picture(picked) = record.shows {
                     missing.push(MissingPick {
-                        release: public_id(connection, release)?,
+                        of: subject.of(connection)?,
                         decision: id,
                         picked,
                     });
@@ -759,7 +899,7 @@ impl Catalog {
         })
     }
 
-    /// Has a picked cover show once the cache holds its picture, and gives the ID of
+    /// Has a picked picture show once the cache holds its picture, and gives the ID of
     /// that. `None` when the pick is not in force any more, or has a picture by now. An
     /// offer of the same picture has it too.
     pub(crate) fn store_picked_picture(
@@ -770,17 +910,17 @@ impl Catalog {
         let (of, picture) = (of.clone(), picture.clone());
         let art = self.write_artwork(move |write| {
             let connection = write.connection();
-            let release = match release_row(connection, of.release) {
+            let subject = match SubjectRow::find(connection, of.of) {
                 Err(Error::NotFound(_)) => return Ok(None),
-                release => release?,
+                subject => subject?,
             };
-            let chosen = in_force(connection, release)?;
+            let chosen = in_force(connection, subject)?;
             if chosen.is_none_or(|chosen| chosen.id != of.decision)
                 || held(connection)?.contains_key(&of.decision)
             {
                 return Ok(None);
             }
-            let image = keep(write, release, (of.decision, &of.picked), &picture)?;
+            let image = keep(write, subject, (of.decision, &of.picked), &picture)?;
             project_choices(write)?;
             write.touch(InvalidationSet::ARTWORK);
             Ok(Some(image_id(connection, image)?.to_string()))
@@ -799,29 +939,42 @@ fn is_same(a: &Shows, b: &Shows) -> bool {
     }
 }
 
-/// The row of a decision about covers, and the choice that it is, or that it
+/// What a choice was about when it was made, which may show something else by now: the
+/// release then, or the artist.
+fn subject_then(connection: &Connection, about: &About) -> Result<Option<SubjectRow>, Error> {
+    match about {
+        About::Files { release_id, .. } => Ok(Some(SubjectRow::cover(*release_id))),
+        About::Artist { .. } => Ok(about.subjects(connection)?.pop()),
+    }
+}
+
+/// The row of a decision about pictures, and the choice that it is, or that it
 /// withdrew.
 fn decided(connection: &Connection, decision: Id) -> Result<(i64, Standing), Error> {
     let mut found = connection.prepare_cached(
         "SELECT d.id AS decision, c.id, c.public_uuid, c.record
          FROM curation_decision d JOIN curation_decision c ON c.id = coalesce(d.withdraws_id, d.id)
-         WHERE d.public_uuid = ?1 AND c.kind = ?2",
+         WHERE d.public_uuid = ?1 AND c.kind IN ('cover_choice', 'picture_choice')",
     )?;
-    let mut found = found.query((decision.as_bytes(), DecisionKind::CoverChoice.as_str()))?;
+    let mut found = found.query([decision.as_bytes()])?;
     let row = found.next()?;
-    let row = row.ok_or(Error::NotFound("no such choice of a cover"))?;
+    let row = row.ok_or(Error::NotFound("no such choice of a picture"))?;
     Ok((row.get("decision")?, Standing::read(row)?))
 }
 
-/// Whether a choice was made for any of these files after the decision of this row.
-fn is_overtaken(connection: &Connection, decision: i64, files: &[i64]) -> Result<bool, Error> {
+/// Whether a choice was made for any of these after the decision of this row.
+fn is_overtaken(connection: &Connection, decision: i64, abouts: &[About]) -> Result<bool, Error> {
     let mut later = connection.prepare_cached(
-        "SELECT id, public_uuid, record FROM curation_decision WHERE kind = ?1 AND id > ?2",
+        "SELECT id, public_uuid, record FROM curation_decision
+         WHERE kind IN ('cover_choice', 'picture_choice') AND id > ?1",
     )?;
-    let mut later = later.query((DecisionKind::CoverChoice.as_str(), decision))?;
+    let mut later = later.query([decision])?;
     while let Some(row) = later.next()? {
-        if Standing::read(row)?.shares_a_file(files) {
-            return Ok(true);
+        let later = Standing::read(row)?.record.about;
+        for about in abouts {
+            if later.shares(connection, about)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -898,12 +1051,41 @@ mod tests {
             (Shows::Picture(bare), None, bare_json),
             (Shows::None, None, none_json),
         ] {
-            let record = Record {
+            let about = About::Files {
                 items: vec![4, 9],
                 release_id: 7,
-                shows,
                 over,
             };
+            let record = Record { about, shows };
+            assert_eq!(serde_json::to_value(&record).unwrap(), json);
+            assert_eq!(serde_json::from_value::<Record>(json).unwrap(), record);
+        }
+    }
+
+    /// The same for the pictures of artists.
+    #[test]
+    fn record_about_an_artist_is_kept_as_this_json() {
+        let about = |role, scheme: &str| About::Artist {
+            role,
+            artist: Identifier {
+                scheme: scheme.to_owned(),
+                value: "7".to_owned(),
+            },
+        };
+        for (about, json) in [
+            (
+                about(ArtworkRole::Portrait, "musicbrainz:artist"),
+                json!({"role": "artist_portrait", "choice": "none",
+                    "artist": {"scheme": "musicbrainz:artist", "value": "7"}}),
+            ),
+            (
+                about(ArtworkRole::Header, OURS),
+                json!({"role": "artist_header", "choice": "none",
+                    "artist": {"scheme": "ritornel:artist", "value": "7"}}),
+            ),
+        ] {
+            let shows = Shows::None;
+            let record = Record { about, shows };
             assert_eq!(serde_json::to_value(&record).unwrap(), json);
             assert_eq!(serde_json::from_value::<Record>(json).unwrap(), record);
         }

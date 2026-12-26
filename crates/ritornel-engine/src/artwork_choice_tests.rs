@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 
-use ritornel_contract::AlbumRef;
+use ritornel_contract::{AlbumRef, ArtworkSubject};
 use ritornel_domain::artwork::KeyKind;
 
 use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::artwork::{
-    AlbumCoverInput, ArtworkAnswer, ArtworkChoices, ArtworkOffer, ArtworkPolicy, NewChoice,
-    OfferId, PickedPicture,
+    AlbumCoverInput, ArtworkAnswer, ArtworkChoices, ArtworkOf, ArtworkOffer, ArtworkPolicy,
+    ArtworkRole, LookedFor as _, NewChoice, OfferId, PickedPicture,
 };
 use crate::artwork_tests::{answer, covers, offer, on_the_wall, png, store, subject};
 use crate::artwork_tiles::tiles;
@@ -50,7 +50,8 @@ fn album(references: &[&str]) -> (Rig, Covers, Id) {
 }
 
 fn choices(rig: &Rig, release: Id) -> ArtworkChoices {
-    let of = AlbumRef::Release { id: release.into() };
+    let album = AlbumRef::Release { id: release.into() };
+    let of = ArtworkSubject::AlbumCover { album };
     rig.library.artwork_choices(of).unwrap().unwrap()
 }
 
@@ -60,7 +61,7 @@ fn choose(rig: &Rig, release: Id, choice: NewChoice) -> Result<(), Error> {
         command: None,
         client: None,
     };
-    let shown = (release, choices(rig, release).seen);
+    let shown = (ArtworkOf::cover(release), choices(rig, release).seen);
     let chosen = rig
         .library
         .choose_artwork(request, shown, choice, None, |_, _| String::new());
@@ -190,7 +191,7 @@ fn pick_shows_once_its_offer_is_downloaded() {
     choose(&rig, of, picked("back", None)).unwrap();
     assert_eq!(chosen(&rig), ["-"]);
     let missing = rig.library.missing_picks().unwrap();
-    assert_eq!((missing.len(), missing[0].release), (1, of));
+    assert_eq!((missing.len(), missing[0].of), (1, ArtworkOf::cover(of)));
     let back = offer(of, KeyKind::Names, "back");
     let art = store(&rig, &covers, &back, png(90, [20, 200, 30]));
     assert_eq!(on_the_wall(&rig), art);
@@ -660,7 +661,7 @@ fn credit_without_a_link_stays_with_a_pick() {
         title: "Tin Weather",
         matched: None,
     };
-    let policy = ArtworkPolicy::shipped().unwrap();
+    let policy = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
     let by = policy.rules().find_map(|rule| input.key_of(rule));
     let by = by.unwrap().asked_by();
     let answer = ArtworkAnswer {
@@ -676,7 +677,7 @@ fn credit_without_a_link_stays_with_a_pick() {
     };
     assert!(rig.library.store_artwork_answer(answer).unwrap());
     let back = OfferId {
-        release: of,
+        of: ArtworkOf::cover(of),
         by,
         reference: "back".to_owned(),
     };

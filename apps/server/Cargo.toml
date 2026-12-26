@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "discogs", "itunes", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
+default = ["artist-pictures", "audio-output", "discogs", "itunes", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
@@ -44,6 +44,10 @@ discogs = ["dep:ritornel-discogs"]
 # iTunes: its covers of albums, by barcode or by names, through
 # `ritornel-itunes`. See "Pictures" in docs/internals/plugins.md.
 itunes = ["dep:ritornel-itunes"]
+# Portraits and headers of artists: Fanart.tv, TheAudioDB and Wikimedia Commons, each
+# asked by an ID, and the face detector that their pictures are cut with. The IDs come
+# from MusicBrainz. See "Pictures" in docs/internals/plugins.md.
+artist-pictures = ["musicbrainz", "dep:ritornel-crop", "dep:ritornel-fanarttv", "dep:ritornel-theaudiodb", "dep:ritornel-wikimedia"]
 # The system's media session: Now Playing and the media keys on macOS,
 # with `main` blocking in the platform run loop, MPRIS on the session bus
 # on Linux, and the system's media transport controls on Windows. The hub is built without it. See "OS integration" in
@@ -61,7 +65,7 @@ invent = ["ritornel-engine/invent"]
 # the fail points that abort the server as a crash would. Off in every
 # shipped build, whose binary holds neither. The tests turn it on through
 # the dev-dependency on this package below.
-test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake", "ritornel-itunes?/fake"]
+test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake", "ritornel-itunes?/fake", "ritornel-fanarttv?/fake", "ritornel-theaudiodb?/fake", "ritornel-wikimedia?/fake"]
 
 [build-dependencies]
 ritornel-build.workspace = true
@@ -74,11 +78,15 @@ ritornel-contract.workspace = true
 ritornel-engine = { workspace = true, default-features = false }
 ritornel-playback = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
+ritornel-crop = { workspace = true, optional = true }
 ritornel-discogs = { workspace = true, optional = true }
+ritornel-fanarttv = { workspace = true, optional = true }
 ritornel-itunes = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
+ritornel-theaudiodb = { workspace = true, optional = true }
 ritornel-transcode = { workspace = true, optional = true }
+ritornel-wikimedia = { workspace = true, optional = true }
 # The players and folders the library is synced to, and every device family,
 # through sync. A mounted volume needs no system library, so the hub links none
 # for it.

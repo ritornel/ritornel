@@ -1,21 +1,27 @@
-//! The order that covers are looked for in, as data.
+//! The order that pictures are looked for in, as data.
 
 use std::collections::HashSet;
 
 use serde::Deserialize;
 use toml::{Table, Value};
 
-use super::KeyKind;
+use super::{ArtworkRole, KeyKind};
 use crate::identify::PolicyError;
 
-/// The policy as shipped.
-const SHIPPED: &str = include_str!("policy.toml");
+/// The policy of each role as shipped.
+fn shipped(role: ArtworkRole) -> &'static str {
+    match role {
+        ArtworkRole::Cover => include_str!("covers.toml"),
+        ArtworkRole::Portrait => include_str!("portraits.toml"),
+        ArtworkRole::Header => include_str!("headers.toml"),
+    }
+}
 
 const DAY_MS: i64 = 86_400_000;
 
-/// Where covers are looked for, in order. `policy.toml` beside this file says
-/// what each setting is for. There is none that [`ArtworkPolicy::effective`] did
-/// not check.
+/// Where pictures of one role are looked for, in order. `covers.toml` and
+/// `portraits.toml` beside this file say what each setting is for. There is none
+/// that [`ArtworkPolicy::effective`] did not check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtworkPolicy(Settings);
 
@@ -32,6 +38,8 @@ pub struct Rule<'a> {
 #[serde(deny_unknown_fields)]
 struct Settings {
     not_there_days: u32,
+    #[serde(default)]
+    larger_first: Vec<String>,
     #[serde(rename = "rule")]
     rules: Vec<RuleSettings>,
 }
@@ -53,8 +61,8 @@ impl RuleSettings {
 
 impl ArtworkPolicy {
     /// The policy as shipped.
-    pub fn shipped() -> Result<Self, PolicyError> {
-        Self::effective(&Table::new())
+    pub fn shipped(role: ArtworkRole) -> Result<Self, PolicyError> {
+        Self::effective(role, &Table::new())
     }
 
     /// The policy in force: the shipped one with `overrides` laid over it.
@@ -70,8 +78,8 @@ impl ArtworkPolicy {
     /// ]
     /// coverartarchive.release_group.on = false
     /// ```
-    pub fn effective(overrides: &Table) -> Result<Self, PolicyError> {
-        Self::read(SHIPPED, overrides)
+    pub fn effective(role: ArtworkRole, overrides: &Table) -> Result<Self, PolicyError> {
+        Self::read(shipped(role), overrides)
     }
 
     fn read(policy: &str, overrides: &Table) -> Result<Self, PolicyError> {
@@ -84,6 +92,10 @@ impl ArtworkPolicy {
                     policy.not_there_days = days.unwrap_or(0);
                 }
                 "order" => policy.put_in_order(change)?,
+                "larger_first" => {
+                    let names = change.clone().try_into();
+                    policy.larger_first = names.map_err(PolicyError::unreadable)?;
+                }
                 source => policy.change(source, change)?,
             }
         }
@@ -100,13 +112,29 @@ impl ArtworkPolicy {
         })
     }
 
+    /// The same, each with its rank. Those next to each other that are to be tried
+    /// together share one.
+    pub(super) fn ranked_rules(&self) -> impl Iterator<Item = (usize, Rule<'_>)> {
+        let is_shared = |rule: &Rule<'_>| {
+            let name = format!("{}.{}", rule.source, rule.kind.name());
+            self.0.larger_first.contains(&name)
+        };
+        let mut last = (0, false);
+        self.rules().map(move |rule| {
+            let is_shared = is_shared(&rule);
+            let rank = last.0 + usize::from(!(last.1 && is_shared));
+            last = (rank, is_shared);
+            (rank, rule)
+        })
+    }
+
     /// Whether word of `at_ms` that a source has nothing is too old by now.
-    pub(super) fn is_outdated(&self, at_ms: i64, now_ms: i64) -> bool {
+    pub fn is_outdated(&self, at_ms: i64, now_ms: i64) -> bool {
         self.outdated_at(at_ms) <= now_ms
     }
 
     /// When it is.
-    pub(super) fn outdated_at(&self, at_ms: i64) -> i64 {
+    pub fn outdated_at(&self, at_ms: i64) -> i64 {
         at_ms.saturating_add(i64::from(self.0.not_there_days) * DAY_MS)
     }
 }
@@ -159,6 +187,9 @@ impl Settings {
         if !self.rules.iter().all(|rule| names.insert(rule.name())) {
             return refused("there are two rules of one name");
         }
+        if !self.larger_first.iter().all(|name| names.contains(name)) {
+            return refused("`larger_first` names rules that there are");
+        }
         Ok(())
     }
 }
@@ -176,7 +207,7 @@ mod tests {
     ];
 
     fn effective(overrides: &str) -> Result<ArtworkPolicy, PolicyError> {
-        ArtworkPolicy::effective(&overrides.parse().unwrap())
+        ArtworkPolicy::effective(ArtworkRole::Cover, &overrides.parse().unwrap())
     }
 
     fn names(policy: &ArtworkPolicy) -> Vec<String> {
@@ -188,9 +219,36 @@ mod tests {
 
     #[test]
     fn shipped_policy_goes_from_the_release_to_its_link() {
-        let shipped = ArtworkPolicy::shipped().unwrap();
+        let shipped = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
         assert_eq!(names(&shipped), ORDER);
         assert_eq!(shipped.0.not_there_days, 30);
+    }
+
+    #[test]
+    fn artists_are_looked_for_by_ids_alone() {
+        let rules = |role| names(&ArtworkPolicy::shipped(role).unwrap());
+        let headers = ["fanarttv.artist", "theaudiodb.artist", "wikimedia.wikidata"];
+        assert_eq!(rules(ArtworkRole::Header), headers);
+        let portraits = [&headers[..], &["discogs.linked_artist"]].concat();
+        assert_eq!(rules(ArtworkRole::Portrait), portraits);
+    }
+
+    #[test]
+    fn larger_picture_goes_first_only_between_neighbours() {
+        let ranks = |overrides: &str| -> Vec<usize> {
+            let overrides = overrides.parse().unwrap();
+            let policy = ArtworkPolicy::effective(ArtworkRole::Portrait, &overrides).unwrap();
+            policy.ranked_rules().map(|(rank, _)| rank).collect()
+        };
+        assert_eq!(ranks(""), [1, 1, 2, 3]);
+        assert_eq!(ranks("larger_first = []"), [1, 2, 3, 4]);
+        let apart = r#"order = ["fanarttv.artist", "wikimedia.wikidata", "theaudiodb.artist",
+            "discogs.linked_artist"]"#;
+        assert_eq!(ranks(apart), [1, 2, 3, 4]);
+        for wrong in ["larger_first = [\"itunes.names\"]", "larger_first = 1"] {
+            let wrong = wrong.parse().unwrap();
+            ArtworkPolicy::effective(ArtworkRole::Portrait, &wrong).unwrap_err();
+        }
     }
 
     #[test]
@@ -203,7 +261,7 @@ mod tests {
         }
         assert_eq!(
             effective("itunes.names.on = true"),
-            Ok(ArtworkPolicy::shipped().unwrap())
+            Ok(ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap())
         );
     }
 
@@ -273,8 +331,9 @@ mod tests {
             ("\"names\"", "\"title\"", "unknown variant `title`"),
             ("\"names\"", "\"barcode\"", "two rules of one name"),
         ] {
-            assert!(SHIPPED.contains(from));
-            let changed = SHIPPED.replacen(from, to, 1);
+            let covers = shipped(ArtworkRole::Cover);
+            assert!(covers.contains(from));
+            let changed = covers.replacen(from, to, 1);
             let error = ArtworkPolicy::read(&changed, &Table::new()).unwrap_err();
             assert!(error.to_string().contains(why), "{to}: {error}");
         }

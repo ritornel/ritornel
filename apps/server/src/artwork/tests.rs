@@ -1,4 +1,4 @@
-//! Fetching covers for an invented library, against fakes of the four services.
+//! Fetching pictures for an invented library, against fakes of the services.
 
 use std::path::Path;
 use std::time::Duration;
@@ -24,6 +24,7 @@ use crate::jobs::Worker;
 use crate::session::Session;
 use crate::testing::Scratch;
 
+mod artists;
 mod changes;
 mod choices;
 mod looks;
@@ -48,6 +49,9 @@ struct Fakes {
     discogs: FakeDiscogs,
     archive: Fake,
     itunes: Fake,
+    fanarttv: Fake,
+    theaudiodb: Fake,
+    wikimedia: Fake,
 }
 
 /// The album number `n` of its own at MusicBrainz.
@@ -64,7 +68,27 @@ impl Fakes {
             discogs: FakeDiscogs::start(),
             archive: Fake::start("/", |path| vec![path.to_owned()]),
             itunes: Fake::start("/", itunes),
+            fanarttv: Fake::start("/", |path| vec![path.to_owned()]),
+            theaudiodb: Fake::start("/", |path| {
+                let is_question = path.contains("artist-mb.php");
+                vec![if is_question { "artist" } else { path }.to_owned()]
+            }),
+            wikimedia: Fake::start("/", |path| {
+                let key = match path {
+                    _ if path.contains("wbgetclaims") => "claims",
+                    _ if path.contains("action=query") => "file",
+                    _ => path,
+                };
+                vec![key.to_owned()]
+            }),
         };
+        let nobody = r#"{"artists": null}"#;
+        fakes
+            .theaudiodb
+            .reply("artist".to_owned(), 200, &JSON, nobody);
+        fakes
+            .wikimedia
+            .reply("claims".to_owned(), 200, &JSON, r#"{"claims": {}}"#);
         for kind in ["lookup", "search"] {
             fakes.has_albums(kind, &[]);
         }
@@ -147,15 +171,31 @@ impl Fakes {
             policy: policy.parse().unwrap(),
             coverartarchive_url: Some(self.archive.base_url()),
             itunes_url: Some(self.itunes.base_url()),
+            fanarttv_url: Some(self.fanarttv.base_url()),
+            theaudiodb_url: Some(self.theaudiodb.base_url()),
+            wikimedia_url: Some(self.wikimedia.base_url()),
+            ..ArtworkRun::default()
         }
+    }
+
+    fn keys() -> ArtistKeys {
+        let key = |name: &str| (name == "RITORNEL_FANARTTV_KEY").then(|| "SENTINEL".to_owned());
+        ArtistKeys::find(key, Path::new(""))
     }
 
     /// Those of a listener who has no token for Discogs.
     fn services_without_token(&self) -> CoreServices {
         let (musicbrainz, discogs) = (MusicBrainzServer::default(), DiscogsRun::default());
         CoreServices {
-            covers: ArtworkServices::new(ON, &self.artwork(""), None).unwrap(),
-            lookups: LookupRun::new(ON, &musicbrainz, &discogs, &Origins::default()),
+            artwork: ArtworkServices::new(ON, &self.artwork(""), &Self::keys(), None, None)
+                .unwrap(),
+            lookups: LookupRun::new(
+                ON,
+                &musicbrainz,
+                &discogs,
+                &Self::keys(),
+                &Origins::default(),
+            ),
             ..self.services(ON, "")
         }
     }
@@ -172,16 +212,19 @@ impl Fakes {
         let (editions, pictures) = discogs.service().unwrap();
         let credits = online.credits(Some(editions), lookups);
         let run = self.artwork(policy_of);
+        let links = lookups.musicbrainz.then(|| online.subjects());
         CoreServices {
             catalogue: Some(catalogue),
             online: (lookups.enabled && lookups.musicbrainz).then_some(online),
             credits: lookups.enabled.then_some(credits),
-            covers: ArtworkServices::new(lookups, &run, Some(pictures)).unwrap(),
-            cover_policy: Some(run.policy().unwrap()),
+            artwork: ArtworkServices::new(lookups, &run, &Self::keys(), Some(pictures), links)
+                .unwrap(),
+            artwork_policies: Some(run.policies().unwrap()),
             lookups: LookupRun::new(
                 lookups,
                 &MusicBrainzServer::default(),
                 &discogs,
+                &Self::keys(),
                 &Origins::default(),
             ),
             policy: Some(policy("")),
@@ -197,6 +240,9 @@ const ON: Lookups = Lookups {
     coverartarchive: true,
     itunes: true,
     itunes_names: true,
+    fanarttv: true,
+    theaudiodb: true,
+    wikimedia: true,
 };
 const OFF: Lookups = Lookups {
     enabled: false,
@@ -220,11 +266,17 @@ impl Rig {
     }
 
     fn with(albums: u32, fakes: Fakes, lookups: Lookups, policy: &str) -> Self {
+        Self::over(fakes, lookups, policy, |music| {
+            for n in 1..=albums {
+                write_tagged(music, &format!("Album {n}"), &release_id(n));
+            }
+        })
+    }
+
+    /// The same over the music that `write` puts there.
+    fn over(fakes: Fakes, lookups: Lookups, policy: &str, write: impl FnOnce(&Path)) -> Self {
         let scratch = Scratch::new();
-        for n in 1..=albums {
-            let folder = scratch.path().join("music");
-            write_tagged(&folder, &format!("Album {n}"), &release_id(n));
-        }
+        write(&scratch.path().join("music"));
         let services = fakes.services(lookups, policy);
         let (core, scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
         Self {
@@ -353,7 +405,7 @@ impl Rig {
             };
             let credits = status["credits"]["services"].as_array().unwrap();
             let is_owed = |of: &Value| of["outstanding"] != 0;
-            let services = self.core.services.covers.clone();
+            let services = self.core.services.artwork.clone();
             let is_left = services.is_some_and(|of| {
                 let plan = plan(&self.core, &of).unwrap();
                 !plan.now.is_empty() || !plan.picks.is_empty()
@@ -689,9 +741,9 @@ async fn names_wait_until_the_album_is_identified() {
         !rig.fakes.musicbrainz.seen().is_empty()
     })
     .await;
-    let waiting = json!([{"kind": "cover", "subjects": 1, "outstanding": 1,
-        "states": [{"state": "waiting", "count": 1}]}]);
-    assert_eq!(rig.status()["kinds"], waiting);
+    let waiting = json!({"kind": "cover", "subjects": 1, "outstanding": 1,
+        "states": [{"state": "waiting", "count": 1}]});
+    assert_eq!(rig.status()["kinds"][0], waiting);
     // Nor is it for one that somebody looks at.
     rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
     let looked = rig.core.in_flight_rx();

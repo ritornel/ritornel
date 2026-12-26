@@ -8,6 +8,9 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::{DynamicImage, ImageEncoder as _, ImageFormat};
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id, hex};
 use rusqlite::OptionalExtension;
 use tracing::warn;
@@ -17,7 +20,7 @@ use crate::artwork_decisions::MissingPick;
 use crate::artwork_store::{ContentHash, OfferId, SubjectState};
 use crate::{Catalog, Error, ServerStore};
 
-/// How many bytes of pictures that no release shows are kept, unless
+/// How many bytes of pictures that nothing shows are kept, unless
 /// [`Covers::with_picture_budget`] says otherwise.
 pub const PICTURE_BUDGET: u64 = 512 << 20;
 
@@ -73,6 +76,22 @@ fn unusable(error: impl std::fmt::Display) -> CoverError {
     CoverError::Failed(format!("the picture cache: {error}"))
 }
 
+/// The quality of a crop's JPEG. It is scaled and encoded again for clients.
+const CROP_QUALITY: u8 = 92;
+
+/// EXIF that says what software made a file, and nothing else.
+fn software(name: &str) -> Vec<u8> {
+    let text = [name.as_bytes(), &[0]].concat();
+    let count = u32::try_from(text.len()).unwrap_or(u32::MAX);
+    // One entry, whose text starts after it and after the end of the list.
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x31\x01\x02\0".to_vec();
+    exif.extend(count.to_le_bytes());
+    exif.extend(26_u32.to_le_bytes());
+    exif.extend(0_u32.to_le_bytes());
+    exif.extend(text);
+    exif
+}
+
 /// A picture that was downloaded, and all that is stored of it.
 #[derive(Debug, Clone)]
 pub struct FetchedPicture {
@@ -80,6 +99,8 @@ pub struct FetchedPicture {
     facts: NewImage,
     pixels: blake3::Hash,
     color: Option<DominantColor>,
+    /// How wide and high the picture is that it was cut from, if it was.
+    cut_from: Option<(u32, u32)>,
 }
 
 impl FetchedPicture {
@@ -107,11 +128,48 @@ impl FetchedPicture {
             pixels: pixels.finalize(),
             color,
             bytes,
+            cut_from: None,
         })
+    }
+
+    /// A picture that was cut from another of this `size`: a PNG of what came as one,
+    /// and a JPEG of all else. `made_by` goes into the file, so what another version of
+    /// that cuts is another picture.
+    pub fn cut_out(
+        original: &[u8],
+        cut: &DynamicImage,
+        size: (u32, u32),
+        made_by: &str,
+    ) -> Result<Self, CoverError> {
+        let unwritable = |error| CoverError::Failed(format!("a crop cannot be written: {error}"));
+        let mut bytes = Vec::new();
+        if image::guess_format(original).ok() == Some(ImageFormat::Png) {
+            let mut png = PngEncoder::new(&mut bytes);
+            // Only a format that has no EXIF refuses it.
+            let _ = png.set_exif_metadata(software(made_by));
+            cut.write_with_encoder(png).map_err(unwritable)?;
+        } else {
+            let mut jpeg = JpegEncoder::new_with_quality(&mut bytes, CROP_QUALITY);
+            let _ = jpeg.set_exif_metadata(software(made_by));
+            let cut = cut.to_rgb8();
+            cut.write_with_encoder(jpeg).map_err(unwritable)?;
+        }
+        let mut picture = Self::decode(bytes)?;
+        picture.cut_from = Some(size);
+        Ok(picture)
+    }
+
+    pub(crate) fn cut_from(&self) -> Option<(u32, u32)> {
+        self.cut_from
     }
 
     pub(crate) fn facts(&self) -> &NewImage {
         &self.facts
+    }
+
+    /// The file.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The hash of its bytes, which it is kept by.
@@ -121,7 +179,7 @@ impl FetchedPicture {
 }
 
 impl Covers {
-    /// Keeps up to this many bytes of pictures that no release shows.
+    /// Keeps up to this many bytes of pictures that nothing shows.
     #[must_use]
     pub fn with_picture_budget(mut self, bytes: u64) -> Self {
         self.pictures.budget = bytes;
@@ -131,17 +189,17 @@ impl Covers {
     /// Keeps the picture of an offer, and gives its ID. Room is made by letting go
     /// of the pictures that were used longest ago. One that shows or that a listener
     /// picked never goes. `None` when the offer is not waiting for a picture any more,
-    /// or the `album` is anything else by now than when it was asked for.
+    /// or its subject is anything else by now than when it was asked for.
     pub fn store_fetched_picture(
         &self,
         library: &Catalog,
         servers: &ServerStore,
-        album: &SubjectState,
+        state: &SubjectState,
         offer: OfferId,
         picture: &FetchedPicture,
     ) -> Result<Option<Id>, CoverError> {
         self.store_picture(library, servers, picture, || {
-            library.store_offered_picture(album.clone(), offer, picture)
+            library.store_offered_picture(state.clone(), offer, picture)
         })
     }
 
@@ -247,7 +305,7 @@ impl Covers {
         Ok(art)
     }
 
-    /// Has the picture of a stored offer show for its release, where that has none
+    /// Has the picture of a stored offer show for its subject, where that has none
     /// of its own. Says whether it does. When the cache has lost it, or a part of
     /// it, it does not, and the offer waits for a download again.
     pub fn show_fetched_picture(

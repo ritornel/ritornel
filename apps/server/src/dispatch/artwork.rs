@@ -1,4 +1,5 @@
-//! The calls by which a listener chooses an album's cover. See "The listener's
+//! The calls by which a listener chooses an album's cover, or an artist's portrait or
+//! header. See "The listener's
 //! choice" in docs/internals/artwork.md.
 
 use ritornel_contract::methods::{ArtworkChoose, ArtworkLook, ArtworkUndo, Method};
@@ -22,48 +23,65 @@ use super::{Core, Stores, command_write, revision};
 use crate::artwork::{Chooser, chooser, start_look};
 use crate::session::Session;
 
-/// The cover that shows without a choice, after the `seen` that it goes by.
+/// The picture that shows without a choice, after the `seen` that it goes by.
 type Automatic = (String, OfferId);
 
-fn cover_refused(error: ritornel_engine::Error) -> RpcError {
+fn choice_refused(error: ritornel_engine::Error) -> RpcError {
     match error {
         ritornel_engine::Error::PlanStale => RpcError::new(
             ErrorCode::PlanStale,
-            "the album's covers have changed since they were read: read them again",
+            "the pictures have changed since they were read: read them again",
         ),
-        ritornel_engine::Error::AlreadyChosen => RpcError::new(
-            ErrorCode::Conflict,
-            "that is what is chosen for the album already",
-        )
-        .with_reason(ErrorReason::AlreadyChosen),
+        ritornel_engine::Error::AlreadyChosen => {
+            RpcError::new(ErrorCode::Conflict, "that is what is chosen already")
+                .with_reason(ErrorReason::AlreadyChosen)
+        }
         other => refused(other),
     }
 }
 
 fn unreadable(error: CoverError) -> RpcError {
     match error {
-        CoverError::Engine(error) => cover_refused(error),
+        CoverError::Engine(error) => choice_refused(error),
         error => RpcError::new(ErrorCode::Internal, error.to_string()),
     }
 }
 
+/// What a target is asked about by.
+fn subject_of(target: ArtworkTarget) -> ArtworkSubject {
+    match target {
+        ArtworkTarget::AlbumCover { release_id } => ArtworkSubject::AlbumCover {
+            album: AlbumRef::Release { id: release_id },
+        },
+        ArtworkTarget::ArtistPortrait { artist_id } => ArtworkSubject::ArtistPortrait { artist_id },
+        ArtworkTarget::ArtistHeader { artist_id } => ArtworkSubject::ArtistHeader { artist_id },
+    }
+}
+
+/// The refusal for what the library does not have.
+fn missing(subject: ArtworkSubject) -> RpcError {
+    not_found(match subject {
+        ArtworkSubject::AlbumCover { .. } => "album",
+        ArtworkSubject::ArtistPortrait { .. } | ArtworkSubject::ArtistHeader { .. } => "artist",
+    })
+}
+
 impl Core {
-    /// `artwork.offers`: the covers that one album can show.
+    /// `artwork.offers`: the pictures that one album or artist can show.
     pub(super) fn artwork_offers(
         &self,
         stores: &Stores,
         params: &ArtworkOffersParams,
     ) -> Result<ArtworkOffers, RpcError> {
-        let ArtworkSubject::AlbumCover { album } = params.subject;
         let found = self.library(stores, |library| {
-            chooser(self, stores.server(), library, album).map_err(unreadable)
+            chooser(self, stores.server(), library, params.subject).map_err(unreadable)
         })?;
         let Chooser {
             choices,
             tiles,
             keys,
             pick_state,
-        } = found.ok_or_else(|| not_found("album"))?;
+        } = found.ok_or_else(|| missing(params.subject))?;
         let name = |key: &str| self.services.lookups.name_of(key).to_owned();
         let source = |of: TileSource| ArtworkTileSource {
             name: name(&of.key),
@@ -95,10 +113,7 @@ impl Core {
                 state,
             });
         Ok(ArtworkOffers {
-            target: ArtworkTarget::AlbumCover {
-                release_id: choices.record.of.release.into(),
-            }
-            .into(),
+            target: ArtworkTarget::from(choices.record.of.of).into(),
             seen: tiles.seen,
             tiles: tiles.tiles.into_iter().map(tile).collect(),
             keys: keys.collect(),
@@ -114,7 +129,7 @@ impl Core {
         })
     }
 
-    /// `artwork.look`: has every service asked about one album. Its state is read
+    /// `artwork.look`: has every service asked about one album or artist. Its state is read
     /// with `artwork.offers`.
     pub(super) fn artwork_look(
         &self,
@@ -124,10 +139,14 @@ impl Core {
     ) -> Result<ArtworkLookResult, RpcError> {
         // It keeps nothing for the command: sent again, it joins the look under way.
         let _ = command_write::<ArtworkLook>(params.command_id, params, session)?;
-        let ArtworkTarget::AlbumCover { release_id } = params.target;
         self.library(stores, |library| {
-            let record = library.artwork_record(release_id.into()).map_err(refused)?;
-            let of = record.ok_or_else(|| not_found("album"))?.of.release;
+            let record = library
+                .artwork_record(params.target.into())
+                .map_err(refused)?;
+            let of = record
+                .ok_or_else(|| missing(subject_of(params.target)))?
+                .of
+                .of;
             Ok(ArtworkLookResult {
                 receipt: Receipt::done(params.command_id, None),
                 looking: start_look(self, library, of).map_err(refused)?,
@@ -135,7 +154,7 @@ impl Core {
         })
     }
 
-    /// `artwork.choose`: what one release shows from now on.
+    /// `artwork.choose`: what one release or artist shows from now on.
     pub(super) fn artwork_choose(
         &self,
         stores: &Stores,
@@ -143,7 +162,7 @@ impl Core {
         params: &ArtworkChooseParams,
     ) -> Result<ArtworkChosen, RpcError> {
         let key = params.command_id;
-        let ArtworkTarget::AlbumCover { release_id } = params.target;
+        let subject = subject_of(params.target);
         let request = command_write::<ArtworkChoose>(key, params, session)?;
         let finish = move |rev, decision: Id| {
             let done = ArtworkChosen {
@@ -156,11 +175,10 @@ impl Core {
             if let Some(done) = done_before(library, &request)? {
                 return Ok(done);
             }
-            let album = AlbumRef::Release { id: release_id };
-            let shown = chooser(self, stores.server(), library, album).map_err(unreadable)?;
-            let shown = shown.ok_or_else(|| not_found("album"))?;
+            let shown = chooser(self, stores.server(), library, subject).map_err(unreadable)?;
+            let shown = shown.ok_or_else(|| missing(subject))?;
             if shown.tiles.seen != params.seen {
-                return Err(cover_refused(ritornel_engine::Error::PlanStale));
+                return Err(choice_refused(ritornel_engine::Error::PlanStale));
             }
             let choice = match &params.choice {
                 ArtworkChoice::None {} => NewChoice::Nothing,
@@ -168,11 +186,11 @@ impl Core {
                 ArtworkChoice::Tile { tile_id } => {
                     let mut tiles = shown.tiles.tiles.iter();
                     let tile = tiles.find(|tile| tile.id == *tile_id).ok_or_else(|| {
-                        RpcError::new(ErrorCode::Invalid, "the album has no such tile")
+                        RpcError::new(ErrorCode::Invalid, "there is no such tile")
                     })?;
                     match &tile.pick {
                         Some(pick) => NewChoice::Picture(pick.clone()),
-                        // The files' own art shows once nothing is chosen.
+                        // Its own shows once nothing is chosen.
                         None => NewChoice::Automatic,
                     }
                 }
@@ -182,11 +200,11 @@ impl Core {
             let pictures: Vec<_> = shown.choices.pictures.values().map(|of| of.hash).collect();
             let covers = self.covers();
             let written = covers.while_held(library, stores.server(), &pictures, || {
-                let seen = (release_id.into(), shown.choices.seen);
+                let seen = (params.target.into(), shown.choices.seen);
                 library.choose_artwork(request, seen, choice, shown.tiles.automatic, finish)
             });
             let written = written.map_err(unreadable)?;
-            written.ok_or_else(|| cover_refused(ritornel_engine::Error::PlanStale))
+            written.ok_or_else(|| choice_refused(ritornel_engine::Error::PlanStale))
         })?;
         stored(ArtworkChoose::NAME, &written.result_json)
     }
@@ -221,27 +239,27 @@ impl Core {
                 }
             };
             if let Err(error) = covers.show_held_picks(library, stores.server()) {
-                warn!(%error, "a cover that was put back is to be downloaded again");
+                warn!(%error, "a picture that was put back is to be downloaded again");
             }
             Ok(undone)
         })?;
         stored(ArtworkUndo::NAME, &written.result_json)
     }
 
-    /// The automatic cover of each release that this decision is about, with the `seen`
-    /// that it goes by, and the hashes of those pictures. The files of a choice may be on
-    /// several releases by now, or on none.
+    /// The automatic picture of each release or artist that this decision is about, with
+    /// the `seen` that it goes by, and the hashes of those pictures. The files of a choice
+    /// may be on several releases by now, or on none.
     fn automatic_after(
         &self,
         stores: &Stores,
         library: &LibraryStore,
         decision: Id,
     ) -> Result<(Vec<Automatic>, Vec<[u8; 32]>), RpcError> {
-        let releases = library.subjects_of_choice(decision);
+        let subjects = library.subjects_of_choice(decision);
         let (mut automatic, mut pictures) = (Vec::new(), Vec::new());
-        for release in releases.map_err(cover_refused)? {
-            let album = AlbumRef::Release { id: release.into() };
-            let found = chooser(self, stores.server(), library, album).map_err(unreadable)?;
+        for of in subjects.map_err(choice_refused)? {
+            let subject = subject_of(of.into());
+            let found = chooser(self, stores.server(), library, subject).map_err(unreadable)?;
             let Some(Chooser { choices, tiles, .. }) = found else {
                 continue;
             };
@@ -255,7 +273,7 @@ impl Core {
     }
 
     /// Tells every subscribed session that what `artwork.offers` gives is another for
-    /// an album that is looked at. Nothing in the server goes by it.
+    /// an album or an artist that is looked at. Nothing in the server goes by it.
     pub(crate) fn offers_changed(&self, library: u64, catalog: u64) {
         self.publish(&Event::Library(LibraryEvent {
             library_revision: library,

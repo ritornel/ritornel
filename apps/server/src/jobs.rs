@@ -68,6 +68,8 @@ pub struct Run {
     pub identification: crate::Identification,
     /// How this run looks for pictures, by its settings.
     pub artwork: crate::ArtworkRun,
+    /// What it asks for pictures of artists with.
+    pub artist_keys: crate::ArtistKeys,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held
     /// open.

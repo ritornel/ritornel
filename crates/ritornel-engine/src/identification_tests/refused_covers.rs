@@ -6,7 +6,7 @@ use ritornel_store::InvalidationSet;
 
 use super::by_hand::{attached_match, seen};
 use super::*;
-use crate::artwork::{ArtworkAnswer, ArtworkOffer, AskedBy, OfferId};
+use crate::artwork::{ArtworkAnswer, ArtworkOf, ArtworkOffer, AskedBy, OfferId};
 use crate::artwork_tests::{answer, by, covers, id, offer, png, show, store as fetch, subject};
 use crate::{WriteRequest, Written};
 
@@ -203,7 +203,7 @@ async fn undone_match_does_not_keep_a_cover() {
         };
         rig.library.store_artwork_answer(answer.clone()).unwrap();
         let of = OfferId {
-            release,
+            of: ArtworkOf::cover(release),
             by: key,
             reference: "a".to_owned(),
         };

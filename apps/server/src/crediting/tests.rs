@@ -127,6 +127,7 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
             lookups,
             &MusicBrainzServer::default(),
             &discogs_run,
+            &crate::ArtistKeys::default(),
             &Origins::default(),
         ),
         policy: Some(policy("")),

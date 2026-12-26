@@ -1,22 +1,22 @@
-//! Has every service asked about the covers of one album while a listener looks at
-//! them, ahead of the background task: also for an album that has art of its own.
+//! Has every service asked about the pictures of one album or artist while a listener
+//! looks at them, ahead of the background task: also where there is one of its own.
 //! See "The chooser" in docs/internals/artwork.md.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ritornel_engine::artwork::{
-    ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, MissingPick, NextStep, Picture,
-    cover_keys, stored_offers,
+    ArtworkKey, ArtworkOf, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, MissingPick, NextStep,
+    Picture, artwork_keys, stored_offers,
 };
-use ritornel_engine::{Error, Id, LibraryStore};
+use ritornel_engine::{Error, LibraryStore};
 use ritornel_source::Priority;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::warn;
 
-use super::{Album, ArtworkServices, Asking, Step, one};
+use super::{ArtworkServices, Asking, Step, Wanted, learnt_by, one};
 use crate::dispatch::{Core, lock, stopped};
 
 /// The key of a source.
@@ -52,11 +52,11 @@ impl Tried {
     }
 }
 
-/// The albums that a listener looks at the covers of.
+/// What a listener looks at the pictures of.
 #[derive(Debug, Default)]
 pub(super) struct Looks {
     /// Each with the sources that are still asked about it.
-    under_way: Mutex<BTreeMap<Id, BTreeMap<Source, Lane>>>,
+    under_way: Mutex<BTreeMap<ArtworkOf, BTreeMap<Source, Lane>>>,
     /// How many there are. It changes with each that begins or ends.
     count: watch::Sender<usize>,
 }
@@ -77,9 +77,9 @@ impl Looks {
 
     /// Has these sources asked. One that is being asked goes on, and tries again
     /// what it failed at.
-    fn begin(&self, release: Id, sources: Vec<Source>) {
+    fn begin(&self, of: ArtworkOf, sources: Vec<Source>) {
         let mut looks = lock(&self.under_way);
-        let lanes = looks.entry(release).or_default();
+        let lanes = looks.entry(of).or_default();
         for source in sources {
             lanes.entry(source).or_default().tried.clear();
         }
@@ -87,43 +87,43 @@ impl Looks {
     }
 
     /// The lanes that nobody runs yet.
-    fn new_lanes(&self) -> Vec<(Id, Source)> {
+    fn new_lanes(&self) -> Vec<(ArtworkOf, Source)> {
         let mut new = Vec::new();
-        for (release, lanes) in lock(&self.under_way).iter_mut() {
+        for (of, lanes) in lock(&self.under_way).iter_mut() {
             for (source, lane) in lanes {
                 if !std::mem::replace(&mut lane.is_begun, true) {
-                    new.push((*release, *source));
+                    new.push((*of, *source));
                 }
             }
         }
         new
     }
 
-    /// What a source was asked for in the look at this album. `None` when it is asked
+    /// What a source was asked for in the look at this. `None` when it is asked
     /// for nothing more.
-    pub(super) fn tried(&self, release: Id, source: &str) -> Option<HashSet<Tried>> {
+    pub(super) fn tried(&self, of: ArtworkOf, source: &str) -> Option<HashSet<Tried>> {
         let looks = lock(&self.under_way);
-        Some(looks.get(&release)?.get(source)?.tried.clone())
+        Some(looks.get(&of)?.get(source)?.tried.clone())
     }
 
-    fn note(&self, (release, source): (Id, Source), tried: Tried) {
+    fn note(&self, (of, source): (ArtworkOf, Source), tried: Tried) {
         let mut looks = lock(&self.under_way);
-        let lane = looks.get_mut(&release).and_then(|of| of.get_mut(source));
+        let lane = looks.get_mut(&of).and_then(|lanes| lanes.get_mut(source));
         if let Some(lane) = lane {
             lane.tried.insert(tried);
         }
     }
 
     /// Ends a lane, if this holds of it still. Says whether it is over.
-    fn end(&self, (release, source): (Id, Source), is_over: impl Fn(&Lane) -> bool) -> bool {
+    fn end(&self, (of, source): (ArtworkOf, Source), is_over: impl Fn(&Lane) -> bool) -> bool {
         let mut looks = lock(&self.under_way);
-        if let Some(lanes) = looks.get_mut(&release) {
+        if let Some(lanes) = looks.get_mut(&of) {
             if lanes.get(source).is_some_and(|lane| !is_over(lane)) {
                 return false;
             }
             lanes.remove(source);
             if lanes.is_empty() {
-                looks.remove(&release);
+                looks.remove(&of);
             }
         }
         self.count.send_replace(looks.len());
@@ -134,7 +134,7 @@ impl Looks {
 /// Ends a lane however it is left, as the background task waits for it.
 struct Ends<'a> {
     core: &'a Core,
-    lane: (Id, Source),
+    lane: (ArtworkOf, Source),
     /// Whether it has ended already. Another may be in its place by now.
     is_over: bool,
 }
@@ -152,25 +152,26 @@ impl Drop for Ends<'_> {
 
 /// What is left to do by one key, but for what was `tried`.
 pub(super) fn left(
-    album: &Album,
+    wanted: &Wanted,
     key: &ArtworkKey,
     policy: &ArtworkPolicy,
     tried: &HashSet<Tried>,
     now_ms: i64,
 ) -> Option<Step> {
     let by = key.asked_by();
-    let stored = album.stored(&by);
+    let stored = wanted.stored(&by);
     let offers = stored.map(|answer| &answer.offers[..]).unwrap_or_default();
     if !tried.contains(&Tried::Key(by)) {
         if let Some(told) = &key.told {
-            let told = stored_offers(told);
+            let told = stored_offers(wanted.of().role, told);
             if !told.iter().eq(offers.iter().map(|(offer, _)| offer)) {
                 return Some(Step::Keep(key.clone()));
             }
         }
         let asked = Asked {
             key: key.key.clone(),
-            answer: album.answer(key, false, now_ms),
+            answer: wanted.answer(key, false, now_ms),
+            pixels: None,
         };
         if let NextStep::Ask(_) = policy.next_step(&[asked], now_ms) {
             return Some(Step::Ask(key.clone()));
@@ -186,60 +187,110 @@ pub(super) fn left(
 /// What a source is asked for next.
 enum Ahead {
     Pick(Box<MissingPick>),
-    Step(Box<(Album, Step)>),
+    Step(Box<(Wanted, Step)>),
 }
 
-/// What this source is to be asked for next about an album. The cover that the
-/// listener picked goes first.
+/// What this source is to be asked for next about an album or an artist. The picture
+/// that the listener picked goes first.
 fn ahead(
     core: &Core,
     library: &LibraryStore,
     services: &ArtworkServices,
-    (release, source): (Id, &str),
+    (of, source): (ArtworkOf, &str),
     tried: &HashSet<Tried>,
 ) -> Result<Option<Ahead>, Error> {
     let mut picks = library.missing_picks()?.into_iter();
-    let pick = picks.find(|pick| pick.release == release && pick.picked.source == source);
+    let pick = picks.find(|pick| pick.of == of && pick.picked.source == source);
     if let Some(pick) = pick.filter(|pick| !tried.contains(&Tried::pick(pick))) {
         return Ok(Some(Ahead::Pick(Box::new(pick))));
     }
-    let record = library.artwork_record(release)?;
-    let album = record.map(|record| one(core, library, record));
-    let Some(album) = album.transpose()?.flatten() else {
+    let record = library.artwork_record(of)?;
+    let wanted = record.map(|record| one(core, library, record));
+    let Some(wanted) = wanted.transpose()?.flatten() else {
         return Ok(None);
     };
-    let of_source = services.by_key(source).cloned();
-    let keys = cover_keys(&album.input(), &services.policy, of_source.as_slice());
     let now_ms = core.clock_ms();
+    if let Some((from, id)) = wanted.to_learn(services, now_ms)
+        && from == source
+        && !tried.contains(&Tried::Key(learnt_by(from, &id)))
+    {
+        return Ok(Some(Ahead::Step(Box::new((wanted, Step::Learn(from, id))))));
+    }
+    let mut of_source = services.sources_for(of.role).iter();
+    let of_source = of_source.find(|of| of.description().key == source).cloned();
+    let policy = services.policies.of(of.role);
+    let keys = artwork_keys(&*wanted.input(), policy, of_source.as_slice());
     let step = keys
         .iter()
-        .find_map(|key| left(&album, key, &services.policy, tried, now_ms));
-    Ok(step.map(|step| Ahead::Step(Box::new((album, step)))))
+        .find_map(|key| left(&wanted, key, policy, tried, now_ms));
+    Ok(step.map(|step| Ahead::Step(Box::new((wanted, step)))))
 }
 
-/// Has every service that may be asked now, and has anything left to say about this
-/// release, asked. Says whether one is. While the release is looked at already, what is
-/// under way is not asked for again, and what failed is.
-pub(crate) fn start_look(core: &Core, library: &LibraryStore, release: Id) -> Result<bool, Error> {
-    let Some(services) = &core.services.covers else {
+/// Has every service that may be asked now, and has anything left to say about this,
+/// asked. Says whether one is. While it is looked at already, what is under way is not
+/// asked for again, and what failed is.
+///
+/// What an artist links to is asked for first, and alone: the others are asked by it,
+/// and [once that is known](start_rest).
+pub(crate) fn start_look(
+    core: &Core,
+    library: &LibraryStore,
+    of: ArtworkOf,
+) -> Result<bool, Error> {
+    let Some(services) = &core.services.artwork else {
         return Ok(false);
     };
-    let now = Instant::now();
+    if let Some(links) = &services.links {
+        let key = links.description().key;
+        if can_say(core, library, services, (of, key))? {
+            core.artwork().looks.begin(of, vec![key]);
+            return Ok(true);
+        }
+    }
+    start_rest(core, library, services, of)
+}
+
+/// The same for all who have pictures. None of them is asked while what an artist links
+/// to is still to be had.
+fn start_rest(
+    core: &Core,
+    library: &LibraryStore,
+    services: &ArtworkServices,
+    of: ArtworkOf,
+) -> Result<bool, Error> {
+    let wanted = library.artwork_record(of)?.map(Wanted::new);
+    let is_unknown = wanted.is_some_and(|wanted| {
+        wanted.links.is_none() && wanted.to_learn(services, core.clock_ms()).is_some()
+    });
+    if is_unknown {
+        return Ok(false);
+    }
     let mut sources = Vec::new();
     for source in &services.sources {
         let key = source.description().key;
-        let opens = lock(&core.crediting().trouble).opens(now, key);
-        let nothing = HashSet::new();
-        if opens == Some(now) && ahead(core, library, services, (release, key), &nothing)?.is_some()
-        {
+        if can_say(core, library, services, (of, key))? {
             sources.push(key);
         }
     }
     let is_any = !sources.is_empty();
     if is_any {
-        core.artwork().looks.begin(release, sources);
+        core.artwork().looks.begin(of, sources);
     }
     Ok(is_any)
+}
+
+/// Whether a service may be asked now, and has anything left to say.
+fn can_say(
+    core: &Core,
+    library: &LibraryStore,
+    services: &ArtworkServices,
+    lane: (ArtworkOf, &str),
+) -> Result<bool, Error> {
+    let now = Instant::now();
+    if lock(&core.crediting().trouble).opens(now, lane.1) != Some(now) {
+        return Ok(false);
+    }
+    Ok(ahead(core, library, services, lane, &HashSet::new())?.is_some())
 }
 
 /// Runs the looks that listeners begin, until the server stops.
@@ -262,7 +313,7 @@ pub(crate) async fn looks(core: Arc<Core>) {
     while lanes.join_next().await.is_some() {}
 }
 
-async fn run_lane(core: Arc<Core>, lane: (Id, Source)) {
+async fn run_lane(core: Arc<Core>, lane: (ArtworkOf, Source)) {
     {
         let mut ends = Ends {
             core: &core,
@@ -271,7 +322,7 @@ async fn run_lane(core: Arc<Core>, lane: (Id, Source)) {
         };
         match ask_all(&core, lane).await {
             Ok(is_over) => ends.is_over = is_over,
-            Err(error) => warn!(%error, "an album's covers cannot be looked for now"),
+            Err(error) => warn!(%error, "pictures cannot be looked for now"),
         }
     }
     tell(&core).await;
@@ -279,8 +330,8 @@ async fn run_lane(core: Arc<Core>, lane: (Id, Source)) {
 
 /// Asks one source for all that is left, and tells clients of each answer. Says whether
 /// it has ended the lane, as nothing is.
-async fn ask_all(core: &Arc<Core>, (release, source): (Id, Source)) -> Result<bool, Error> {
-    let Some(services) = core.services.covers.clone() else {
+async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<bool, Error> {
+    let Some(services) = core.services.artwork.clone() else {
         return Ok(false);
     };
     let asking = Asking {
@@ -290,19 +341,30 @@ async fn ask_all(core: &Arc<Core>, (release, source): (Id, Source)) -> Result<bo
     };
     let looks = &core.artwork().looks;
     // What was asked for before this one's turn came is seen after it.
+    let is_of_links = services.links.as_ref().map(|of| of.description().key) == Some(source);
     while let Some(_turn) = asking.turn(source).await {
-        let Some(tried) = looks.tried(release, source) else {
+        let Some(tried) = looks.tried(of, source) else {
             return Ok(true);
         };
         let had_tried = tried.clone();
         let next = move |core: &Core, _: &_, library: &LibraryStore| {
-            let services = core.services.covers.as_ref();
+            let services = core.services.artwork.as_ref();
             let next =
-                services.map(|services| ahead(core, library, services, (release, source), &tried));
+                services.map(|services| ahead(core, library, services, (of, source), &tried));
             next.transpose()
         };
-        let tried = match asking.library(next).await?.flatten().flatten() {
-            None if looks.end((release, source), |lane| lane.tried == had_tried) => {
+        let next = asking.library(next).await?.flatten().flatten();
+        if next.is_none() && is_of_links {
+            // Before this one ends, so that the look goes on.
+            let rest = asking.library(move |core, _, library| {
+                let services = core.services.artwork.as_ref();
+                let rest = services.map(|services| start_rest(core, library, services, of));
+                rest.transpose()
+            });
+            rest.await?;
+        }
+        let tried = match next {
+            None if looks.end((of, source), |lane| lane.tried == had_tried) => {
                 return Ok(true);
             }
             // The listener has looked again since.
@@ -313,17 +375,18 @@ async fn ask_all(core: &Arc<Core>, (release, source): (Id, Source)) -> Result<bo
                 tried
             }
             Some(Ahead::Step(step)) => {
-                let (album, step) = *step;
+                let (wanted, step) = *step;
                 let tried = match &step {
                     Step::Download(_, offer) => Tried::offer(offer),
                     Step::Ask(key) | Step::Keep(key) => Tried::Key(key.asked_by()),
+                    Step::Learn(source, id) => Tried::Key(learnt_by(source, id)),
                     Step::Show(_) | Step::Hide(_) => return Ok(false),
                 };
-                asking.take(&album, step).await?;
+                asking.take(&wanted, step).await?;
                 tried
             }
         };
-        looks.note((release, source), tried);
+        looks.note((of, source), tried);
         tell(core).await;
     }
     Ok(false)
@@ -348,21 +411,22 @@ mod tests {
     /// on, and what failed is asked for again.
     #[test]
     fn lane_that_is_looked_at_again_does_not_end() {
-        let (looks, release) = (Looks::default(), Id::from_bytes([7; 16]));
-        let (lane, count) = ((release, "tin"), looks.count());
-        looks.begin(release, vec!["tin"]);
+        let of = ArtworkOf::cover(ritornel_engine::Id::from_bytes([7; 16]));
+        let looks = Looks::default();
+        let (lane, count) = ((of, "tin"), looks.count());
+        looks.begin(of, vec!["tin"]);
         assert_eq!(looks.new_lanes(), [lane]);
         let (reference, address) = ("7".to_owned(), "https://tin.example/7".to_owned());
         looks.note(lane, Tried::Picture { reference, address });
-        let had_tried = looks.tried(release, "tin").unwrap();
-        looks.begin(release, vec!["tin"]);
+        let had_tried = looks.tried(of, "tin").unwrap();
+        looks.begin(of, vec!["tin"]);
         // It is the same lane.
         assert_eq!(looks.new_lanes(), []);
         let ends = |tried: &HashSet<Tried>| looks.end(lane, |lane| lane.tried == *tried);
         assert!(!ends(&had_tried));
-        let tried = looks.tried(release, "tin").unwrap();
+        let tried = looks.tried(of, "tin").unwrap();
         assert!(tried.is_empty());
         assert!(ends(&tried));
-        assert_eq!((looks.tried(release, "tin"), *count.borrow()), (None, 0));
+        assert_eq!((looks.tried(of, "tin"), *count.borrow()), (None, 0));
     }
 }

@@ -26,8 +26,9 @@ use std::fmt;
 
 use ritornel_contract::{
     AlbumLocateTarget, AlbumPage, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget,
-    ArtistRow, ArtistsLocateParams, Filter, Id, ListKind, ListParams, Located, Page, Query,
-    QueryCollection, Section, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
+    ArtistPage, ArtistRow, ArtistsLocateParams, Filter, Id, ListKind, ListParams, Located, Page,
+    Query, QueryCollection, Section, SortKey, TrackId, TrackLocateTarget, TrackRow,
+    TracksLocateParams,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -308,10 +309,9 @@ impl Catalog {
         self.read_snapshot(move |connection| pages::album(connection, album))
     }
 
-    /// The artist with this ID, as the Artists list has them, with the
-    /// library and projected catalog revisions they were read at. `None` if
-    /// the library has no such artist.
-    pub fn artist_row(&self, artist: Id) -> Result<Option<(ArtistRow, u64, u64)>, Error> {
+    /// The page of the artist with this ID, without the colour of their picture.
+    /// `None` if the library has no such artist.
+    pub fn artist_page(&self, artist: Id) -> Result<Option<ArtistPage>, Error> {
         self.read_snapshot(move |connection| pages::artist(connection, artist))
     }
 }
@@ -424,7 +424,7 @@ pub fn album_tiles(
 
 /// Canonical entity key for a catalog table row by public ID, following
 /// `entity_successor` when present.
-pub(super) fn canonical_id(
+pub(crate) fn canonical_id(
     connection: &Connection,
     table: &str,
     id: Id,

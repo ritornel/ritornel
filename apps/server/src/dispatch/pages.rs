@@ -86,18 +86,16 @@ impl Core {
         params: &ArtistGetParams,
     ) -> Result<ArtistPage, RpcError> {
         self.library(stores, |library| {
-            let (artist, library_revision, catalog_revision) = library
-                .artist_row(params.artist_id.into())
+            let mut page = library
+                .artist_page(params.artist_id.into())
                 .map_err(failed)?
                 .ok_or_else(|| not_found("artist"))?;
-            let dominant_color =
-                self.dominant_color(stores, library, artist.image_id.map(Into::into));
-            Ok(ArtistPage {
-                artist,
-                dominant_color,
-                library_revision,
-                catalog_revision,
-            })
+            page.dominant_color =
+                self.dominant_color(stores, library, page.artist.image_id.map(Into::into));
+            if !page.artist.portrait || page.header_image_id.is_none() {
+                self.artwork().look_at(page.artist.artist_id.into());
+            }
+            Ok(page)
         })
     }
 

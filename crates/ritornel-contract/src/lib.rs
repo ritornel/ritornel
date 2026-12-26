@@ -198,8 +198,8 @@ pub use methods::{
 };
 pub use open::{OpenEnum, OpenValue};
 pub use pages::{
-    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, CoverSource,
-    DominantColor, RecordType,
+    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, ArtworkSource,
+    CoverSource, DominantColor, RecordType,
 };
 pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};
