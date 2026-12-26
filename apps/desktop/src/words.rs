@@ -437,6 +437,50 @@ pub(crate) mod credits {
         }
     }
 
+    pub(crate) fn reason(code: &str) -> Option<&'static str> {
+        Some(match code {
+            "no_evidence" => "Not enough information in the files",
+            "no_candidate" => "Album not found",
+            "too_few_files" => "Too few files to identify the album",
+            "unknown_length" => "Track lengths unknown",
+            "track_count" => "Different number of tracks",
+            "lengths" => "Track lengths differ",
+            "titles" => "Track titles differ",
+            "artist" => "Different artist",
+            "album" => "Different album title",
+            "version" => "Different version",
+            "discs" => "Different disc layout",
+            "refused" => "Previous match removed",
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn match_status(row: &ritornel_contract::Identification) -> String {
+        use ritornel_contract::MatchState;
+        match row.state {
+            Some(MatchState::Looking) => "Looking up album…".into(),
+            Some(MatchState::Review) => {
+                if let Some(album) = &row.matched {
+                    let mut line = format!("Suggested · {}", album.title);
+                    let facts = facts(album);
+                    if !facts.is_empty() {
+                        line.push_str(" · ");
+                        line.push_str(&facts);
+                    }
+                    line
+                } else {
+                    plural(row.tied.len() as u64, "possible album")
+                }
+            }
+            Some(MatchState::Unmatched) => row
+                .reason
+                .as_deref()
+                .and_then(reason)
+                .map_or_else(|| "No match".into(), |why| format!("No match · {why}")),
+            _ => "Match unavailable".into(),
+        }
+    }
+
     /// What tells an album at a service from another, after its title.
     pub(crate) fn facts(of: &MatchedRelease) -> String {
         [
@@ -478,6 +522,31 @@ pub(crate) mod credits {
             }
         }
         (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    pub(crate) fn identify_error(error: &Error) -> String {
+        let Error::Call(call) = error else {
+            return HUB_SILENT.into();
+        };
+        match call.reason() {
+            Some(ErrorReason::LookupsOff) => "MusicBrainz lookups are off.".into(),
+            Some(ErrorReason::NotBuilt) => "MusicBrainz lookups aren’t available.".into(),
+            Some(ErrorReason::Busy) => {
+                let retry = call
+                    .data
+                    .details
+                    .get("retryAfterMs")
+                    .and_then(|ms| ms.as_u64());
+                let wait = retry.map_or_else(
+                    || "Try again later.".into(),
+                    |ms| format!("Try again in {}.", plural(ms.div_ceil(1000), "second")),
+                );
+                format!("MusicBrainz is busy. {wait}")
+            }
+            _ if call.kind() == ErrorCode::Invalid => "Check the artist and album names.".into(),
+            _ if call.kind() == ErrorCode::Unavailable => HUB_SILENT.into(),
+            _ => failure("Couldn’t identify the album", error),
+        }
     }
 
     pub(crate) fn not_removed(error: &Error) -> String {

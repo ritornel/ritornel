@@ -12,10 +12,14 @@ use gpui::{
     Styled, Task, div, prelude::FluentBuilder, px,
 };
 use ritornel_client::Error;
-use ritornel_contract::methods::{AlbumsCredits, IdentificationRefuse, IdentificationUndo, Method};
+use ritornel_contract::methods::{
+    AlbumsCredits, IdentificationChoose, IdentificationCompare, IdentificationRefuse,
+    IdentificationUndo, Method,
+};
 use ritornel_contract::{
     AlbumCredits, AlbumGetParams, AlbumPage, CommandId, CreditEntry, CreditState, DecisionId,
-    IdentificationRefuseParams, IdentificationUndoParams, NamedId, ReleaseId,
+    Identification, IdentificationChooseParams, IdentificationRefuseParams,
+    IdentificationUndoParams, MatchState, NamedId, ReleaseId,
 };
 use ritornel_ui::InteractiveExt as _;
 
@@ -108,6 +112,7 @@ struct Trouble {
 enum Subject {
     Match(Named),
     Refusal(Removed),
+    Album(ReleaseId),
 }
 
 struct Section {
@@ -167,7 +172,8 @@ impl Shown {
         let stale = if answer.sections.is_empty() {
             let release = answer.identification.release.as_ref();
             let count = release.map(|of| of.track_count as usize);
-            matched.is_some() && count != Some(tracks.len())
+            (matched.is_some() || answer.identification.state.is_some())
+                && count != Some(tracks.len())
         } else {
             printed.is_none()
         };
@@ -181,7 +187,7 @@ impl Shown {
             };
             answer.sections.iter().filter_map(section).collect()
         });
-        let looking = stale.then(|| words::LOOKING.to_owned());
+        let looking = (stale && matched.is_some()).then(|| words::LOOKING.to_owned());
         let fetched = || {
             let providers = answer.providers.iter();
             providers.filter(|of| of.state == CreditState::Fetched)
@@ -330,6 +336,7 @@ impl Album {
                 let Ok(Ok(answer)) = answer else {
                     // What is shown stays as it was, until the next visit.
                     page.credits.missed = true;
+                    cx.notify();
                     return;
                 };
                 page.credits.answer = Some(answer);
@@ -355,6 +362,65 @@ impl Album {
         }
     }
 
+    pub(super) fn identification(&self) -> Option<&Identification> {
+        let answer = self.credits.answer.as_ref()?;
+        let row = &answer.identification;
+        (self.page.as_ref()?.release_id == answer.release_id
+            && row.release_id == answer.release_id
+            && row.state.is_some()
+            && !self.net.predates::<IdentificationCompare>())
+        .then_some(row)
+    }
+
+    pub(super) fn deciding(&self) -> bool {
+        self.credits.deciding.is_some()
+    }
+
+    pub(super) fn can_pick(&self, release: ReleaseId) -> bool {
+        self.net.changes_library
+            && !self.deciding()
+            && self.credits.shown.as_ref().is_some_and(|of| !of.stale)
+            && self
+                .identification()
+                .is_some_and(|of| of.release_id == release)
+    }
+
+    pub(super) fn pick(&mut self, refuse: bool, cx: &mut Context<Self>) {
+        let Some(sheet) = &self.identify else { return };
+        let release = sheet.release;
+        if !self.can_pick(release) {
+            return;
+        }
+        let Some((id, mode, can_refuse)) = sheet.choice() else {
+            return;
+        };
+        let seen = sheet.seen.clone();
+        let named = Named { release, id };
+        let about = Subject::Album(release);
+        if refuse {
+            if can_refuse {
+                self.refuse(named, seen, about, cx);
+            }
+        } else {
+            self.decide::<IdentificationChoose>(
+                about,
+                |command_id| IdentificationChooseParams {
+                    command_id,
+                    release_id: release,
+                    named: named.id,
+                    seen,
+                    mode,
+                },
+                |credits, _| {
+                    credits.answer = None;
+                    credits.removed = None;
+                },
+                words::identify_error,
+                cx,
+            );
+        }
+    }
+
     /// The match is not this album.
     fn refuse_match(&mut self, cx: &mut Context<Self>) {
         let shown = self.credits.shown.as_ref().filter(|of| !of.stale);
@@ -364,9 +430,18 @@ impl Album {
         let Some(named) = matched.named.clone() else {
             return;
         };
-        let (release, id, seen) = (named.release, named.id.clone(), matched.seen.clone());
-        self.decide::<IdentificationRefuse>(
+        self.refuse(
+            named.clone(),
+            matched.seen.clone(),
             Subject::Match(named),
+            cx,
+        );
+    }
+
+    fn refuse(&mut self, named: Named, seen: String, about: Subject, cx: &mut Context<Self>) {
+        let Named { release, id } = named;
+        self.decide::<IdentificationRefuse>(
+            about,
             |command_id| IdentificationRefuseParams {
                 command_id,
                 release_id: release,
@@ -384,9 +459,32 @@ impl Album {
         );
     }
 
+    fn undo_choice(&mut self, release: ReleaseId, decision: DecisionId, cx: &mut Context<Self>) {
+        if !self.can_pick(release)
+            || self.identification().and_then(|row| row.choice_decision_id) != Some(decision)
+        {
+            return;
+        }
+        self.decide::<IdentificationUndo>(
+            Subject::Album(release),
+            |command_id| IdentificationUndoParams {
+                command_id,
+                decision_id: decision,
+            },
+            |credits, _| credits.answer = None,
+            words::not_undone,
+            cx,
+        );
+    }
+
     /// Takes the refusal back. The match does not return with it: the hub looks
     /// for the album again, if it looks albums up.
     fn undo_refusal(&mut self, removed: Removed, cx: &mut Context<Self>) {
+        if self.credits.removed != Some(removed)
+            || self.page.as_ref().map(|p| p.release_id) != Some(removed.release)
+        {
+            return;
+        }
         self.decide::<IdentificationUndo>(
             Subject::Refusal(removed),
             |command_id| IdentificationUndoParams {
@@ -413,7 +511,10 @@ impl Album {
         M::Params: Send + Sync + 'static,
         M::Result: Send + 'static,
     {
-        if self.credits.deciding.is_some() {
+        if self.deciding()
+            || !self.net.changes_library
+            || self.credits.shown.as_ref().is_some_and(|shown| shown.stale)
+        {
             return;
         }
         self.credits.trouble = None;
@@ -440,6 +541,7 @@ impl Album {
             let answer = answer.unwrap_or_else(|join| Err(Error::Transport(join.to_string())));
             let _ = page.update(cx, |page, cx| {
                 page.credits.deciding = None;
+                page.identify = None;
                 match answer {
                     Ok(answer) => done(&mut page.credits, answer),
                     Err(error) => page.credits.trouble = trouble(&error),
@@ -451,8 +553,7 @@ impl Album {
         }));
     }
 
-    /// The section, `width` points across, or nothing for an album without a
-    /// match and credits.
+    /// A new hub always has a match line, even while the first read is pending.
     pub(super) fn credits_section(
         &self,
         page: &AlbumPage,
@@ -463,7 +564,9 @@ impl Album {
         let shown = shown.filter(|shown| !shown.is_empty());
         let removed = self.credits.removed;
         let removed = removed.filter(|of| of.release == page.release_id);
-        if shown.is_none() && removed.is_none() {
+        let awaiting =
+            self.credits.answer.is_none() && self.net.client.can::<IdentificationCompare>();
+        if shown.is_none() && removed.is_none() && self.identification().is_none() && !awaiting {
             return None;
         }
         Some(
@@ -484,6 +587,8 @@ impl Album {
     fn match_line(&self, removed: Option<Removed>, cx: &mut Context<Self>) -> Div {
         let credits = &self.credits;
         let may_change = self.net.changes_library;
+        let row = self.identification();
+        let stale = credits.shown.as_ref().is_some_and(|of| of.stale);
         let line = div()
             .mt(px(2.))
             .flex()
@@ -498,7 +603,17 @@ impl Album {
         };
         // Its ground under the pointer keeps clear of the words beside it.
         let apart = |button: Button| div().mx(px(theme::space::SM)).child(button);
+        let identify = |label: &'static str| {
+            apart(
+                button("identify-album", label)
+                    .expanded(self.identify.is_some())
+                    .disabled(stale)
+                    .on_click(cx.listener(|page, _, window, cx| page.open_identify(window, cx))),
+            )
+        };
         let shown = credits.shown.as_ref();
+        let attached =
+            row.is_none_or(|row| row.outcome == ritornel_contract::IdentificationOutcome::Attached);
         let line = if let Some(of) = shown.and_then(|of| of.matched.as_ref()) {
             line.child(of.how)
                 .child(dot())
@@ -512,23 +627,50 @@ impl Album {
                     line.child(dot())
                         .child(div().max_w_full().child(of.facts.clone()))
                 })
-                .when(may_change && of.named.is_some(), |line| {
+                .when(may_change && row.is_some(), |mut line| {
+                    if let Some(row) = row
+                        && let Some(decision) = row.choice_decision_id
+                    {
+                        let release = row.release_id;
+                        let undo = button("undo-choice", words::UNDO).disabled(stale).on_click(
+                            cx.listener(move |page, _, _, cx| {
+                                page.undo_choice(release, decision, cx);
+                            }),
+                        );
+                        line = line.child(apart(undo));
+                    }
+                    line.child(identify("Change"))
+                })
+                .when(may_change && of.named.is_some() && attached, |line| {
                     let button = button("not-this-album", words::NOT_THIS)
-                        .disabled(shown.is_some_and(|of| of.stale))
+                        .disabled(stale)
                         .on_click(cx.listener(|page, _, _, cx| page.refuse_match(cx)));
                     line.child(apart(button))
                 })
-        } else if let Some(removed) = removed {
-            line.child(words::REMOVED).when(may_change, |line| {
-                let button = button("undo-not-this-album", words::UNDO);
-                line.child(apart(button.on_click(cx.listener(
-                    move |page, _, _, cx| {
-                        page.undo_refusal(removed, cx);
-                    },
-                ))))
-            })
         } else {
-            line
+            let line = if let Some(removed) = removed {
+                line.child(words::REMOVED).when(may_change, |line| {
+                    let undo = button("undo-not-this-album", words::UNDO).disabled(stale);
+                    line.child(apart(undo.on_click(cx.listener(move |page, _, _, cx| {
+                        page.undo_refusal(removed, cx);
+                    }))))
+                })
+            } else if let Some(row) = row {
+                line.child(div().max_w_full().child(words::match_status(row)))
+            } else if credits.answer.is_none() {
+                line.child(if credits.missed {
+                    "Match unavailable"
+                } else {
+                    "Reading match…"
+                })
+            } else {
+                line
+            };
+            match row.and_then(|row| row.state.as_ref()) {
+                Some(MatchState::Review) => line.child(identify("Review")),
+                Some(MatchState::Unmatched) if may_change => line.child(identify("Identify album")),
+                _ => line,
+            }
         };
         line.children(credits.trouble.as_ref().map(|trouble| {
             div()
@@ -675,6 +817,7 @@ impl Credits {
         // What went wrong is said for as long as what it was about is there.
         let matched = self.shown.as_ref().and_then(|of| of.matched.as_ref());
         let is_there = |about: &Subject| match about {
+            Subject::Album(release) => *release == page.release_id,
             Subject::Match(named) => matched.and_then(|of| of.named.as_ref()) == Some(named),
             Subject::Refusal(removed) => {
                 removed.release == page.release_id && self.removed.as_ref() == Some(removed)

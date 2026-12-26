@@ -3,7 +3,7 @@ use super::*;
 use crate::icons::icon;
 use crate::library_header::{CHIP_HEIGHT, TERMS, term_remove, terms_row, tint, tinted_text};
 use jiff::ZonedDateTime;
-use ritornel_contract::{ArtistId, ListKind, ListSupport, PredicateName};
+use ritornel_contract::{ArtistId, ListKind, ListSupport, MatchState, PredicateName};
 mod motion;
 mod panel;
 use crate::input::{Field, FieldEvent};
@@ -19,6 +19,8 @@ pub(crate) enum Rule {
     Released(u16, u16),
     Type(RecordType),
     Loose,
+    NeedsReview,
+    Unmatched,
     Artist(ArtistId),
     Stars(u8),
     Added(u32),
@@ -54,6 +56,8 @@ impl Rule {
             Released(a, b) => format!("{a}–{b}"),
             Type(kind) => words::release_type(kind).to_owned(),
             Loose => "No album".into(),
+            NeedsReview => "Needs review".into(),
+            Unmatched => "Unmatched".into(),
             Artist(_) => "Artist".into(),
             Stars(100) => "5 stars".into(),
             Stars(20) => "1 star or more".into(),
@@ -101,6 +105,12 @@ impl Rule {
             },
             Type(kind) => Predicate::OfKind { kind },
             Loose => Predicate::NoRecord,
+            NeedsReview => Predicate::Match {
+                state: MatchState::Review,
+            },
+            Unmatched => Predicate::Match {
+                state: MatchState::Unmatched,
+            },
             Artist(artist_id) => Predicate::ByArtist { artist_id },
             Stars(rating) => Predicate::RatedAtLeast { rating },
             Added(days) => Predicate::AddedWithin { days },
@@ -120,10 +130,11 @@ enum Group {
     Performer,
     Rating,
     AddedOn,
+    Match,
 }
 use Group::*;
-const GROUPS: [Group; 8] = [
-    Listening, Count, Period, Year, Performer, Kind, AddedOn, Rating,
+const GROUPS: [Group; 9] = [
+    Listening, Count, Period, Year, Performer, Kind, Match, AddedOn, Rating,
 ];
 const LEGACY: [Group; 4] = [Listening, AddedOn, Kind, Rating];
 
@@ -135,6 +146,7 @@ impl Group {
             During(..) => Period,
             Released(..) => Year,
             Type(_) | Loose => Kind,
+            NeedsReview | Unmatched => Match,
             Artist(_) => Performer,
             Stars(_) => Rating,
             Added(_) => AddedOn,
@@ -172,8 +184,13 @@ impl Rules {
     pub(super) fn needs_listening(self) -> bool {
         self.shows_plays() || self.choice(Year).is_some()
     }
+    pub(super) fn by_match(self) -> bool {
+        self.choice(Match).is_some()
+    }
     pub(super) fn live(self) -> bool {
-        self.shows_plays() || self.active().any(|r| matches!(r, Played(_) | Stars(_)))
+        self.by_match()
+            || self.shows_plays()
+            || self.active().any(|r| matches!(r, Played(_) | Stars(_)))
     }
     fn conflicts(self, rule: Rule) -> bool {
         match rule {
@@ -244,6 +261,24 @@ impl Counts {
 }
 
 impl Wall {
+    pub(super) fn matches_changed(&mut self, revision: u64, cx: &mut Context<Self>) {
+        if self.kind != WallKind::Albums {
+            return;
+        }
+        if self.rules.by_match() {
+            self.heard_library_revision = self.heard_library_revision.max(revision);
+            if self.open && revision > self.library_revision {
+                self.schedule_replace(cx);
+            }
+        } else {
+            // A count from before the event can still be on its way. Keep
+            // unrelated totals, including when the drawer is closed.
+            self.counts.generation += 1;
+            self.counts.values.retain(|rules, _| !rules.by_match());
+            self.count_options(cx);
+        }
+    }
+
     pub(crate) fn filter_typing(&self, window: &Window, cx: &gpui::App) -> bool {
         self.filter_search
             .as_ref()
@@ -461,7 +496,11 @@ impl Wall {
                         && let Ok(Ok(page)) = result
                     {
                         if page.catalog_revision == wall.revision
-                            && (!rules.live() || page.library_revision == wall.library_revision)
+                            && (!rules.live()
+                                || page.library_revision == wall.library_revision
+                                || (!wall.rules.by_match()
+                                    && page.library_revision >= wall.library_revision
+                                    && page.library_revision <= wall.match_revision))
                         {
                             wall.counts.values.insert(rules, page.total);
                             cx.notify();
@@ -581,6 +620,13 @@ impl Panel {
         }
     }
 
+    pub(super) fn supports_match(&self, kind: WallKind) -> bool {
+        kind == WallKind::Albums
+            && self.lists.iter().any(|list| {
+                list.kind == ListKind::Albums && list.predicates.contains(&PredicateName::Match)
+            })
+    }
+
     pub(super) fn supports_listening(&self, kind: WallKind) -> bool {
         let kind = match kind {
             WallKind::Artists => ListKind::Artists,
@@ -615,6 +661,30 @@ mod tests {
             for kind in WallKind::ALL {
                 assert_eq!(panel.supports_listening(kind), enabled);
             }
+        }
+    }
+
+    #[test]
+    fn only_album_lists_with_match_offer_the_two_states() {
+        let mut panel = Panel::default();
+        assert!(!panel.supports_match(WallKind::Albums));
+        panel.lists = ListSupport::for_server(ServerRole::Satellite, 23, Some(22));
+        assert!(!panel.supports_match(WallKind::Albums));
+        panel.lists = ListSupport::all();
+        assert!(panel.supports_match(WallKind::Albums));
+        assert!(!panel.supports_match(WallKind::Artists));
+        assert!(!panel.supports_match(WallKind::Songs));
+        let review = Rules::default().toggle(NeedsReview, 0);
+        let unmatched = review.toggle(Unmatched, 0);
+        for (rules, state) in [
+            (review, MatchState::Review),
+            (unmatched, MatchState::Unmatched),
+        ] {
+            assert!(rules.live());
+            assert_eq!(
+                rules.filter().map(|f| f.predicate),
+                Some(Predicate::Match { state })
+            );
         }
     }
 

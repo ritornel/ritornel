@@ -259,6 +259,9 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        model.update(cx, |model, cx| {
+            model.show_library(section == Section::Library, cx)
+        });
         let followed = cx.observe(&model, |_, _, cx| cx.notify());
         let appearance = cx.observe_window_appearance(window, |_, window, _| {
             theme::follow(window.appearance());
@@ -320,7 +323,8 @@ impl Settings {
     pub(crate) fn go(&mut self, to: Section, cx: &mut Context<Self>) {
         if self.section != to {
             // Reset the zones list state whenever the section is revisited.
-            self.model.update(cx, |model, _| {
+            self.model.update(cx, |model, cx| {
+                model.show_library(to == Section::Library, cx);
                 model.chosen = None;
                 model.adding = None;
             });

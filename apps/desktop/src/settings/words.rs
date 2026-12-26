@@ -17,6 +17,65 @@ use ritornel_contract::{
 
 use crate::words::thousands;
 
+pub(super) fn lookups(status: &ritornel_contract::LookupsStatus, clock: &Clock) -> String {
+    use ritornel_contract::{IdentificationOutcome as Outcome, LookupState};
+
+    let stage = &status.identification;
+    let activity = &stage.activity;
+    if activity.state == LookupState::Off {
+        return "Off".into();
+    }
+    let rest = status
+        .services
+        .iter()
+        .find(|service| service.key == "musicbrainz")
+        .and_then(|service| service.resting.as_ref());
+    if activity.state == LookupState::Waiting || rest.is_some() {
+        let retry = activity
+            .next_at_ms
+            .or_else(|| rest.map(|rest| rest.ends_at_ms));
+        let mut line = String::from("MusicBrainz not answering");
+        if let Some(at) = retry
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+        {
+            let at = at.to_zoned_datetime(clock.zone.clone());
+            line.push_str(&format!(
+                " · next try at {:02}:{:02}",
+                at.hour(),
+                at.minute()
+            ));
+        }
+        return line;
+    }
+    let number = |n: u32| thousands(u64::from(n));
+    if let Some(left) = stage
+        .outstanding
+        .filter(|n| *n > 0 || activity.state == LookupState::Running)
+    {
+        return format!("Looking up albums · {} to go", number(left));
+    }
+    // Before the first check the hub has no count of pending releases.
+    if stage.outstanding.is_none() {
+        return "Looking up albums…".into();
+    }
+    let (mut matched, mut review) = (0, 0);
+    for decision in &stage.decisions {
+        match decision.outcome {
+            Outcome::Attached | Outcome::Chosen => matched += decision.count,
+            Outcome::Suggested | Outcome::Tie => review += decision.count,
+            _ => {}
+        }
+    }
+    let unmatched = stage.releases.saturating_sub(matched + review);
+    format!(
+        "{} matched · {} need review · {} unmatched",
+        number(matched),
+        number(review),
+        number(unmatched)
+    )
+}
+
 /// How a locale writes a time and a day, as far as these lines show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Style {

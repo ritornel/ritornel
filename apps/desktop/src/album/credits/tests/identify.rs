@@ -1,0 +1,375 @@
+//! The page, sheet and calls over one in-memory session.
+use super::*;
+
+fn album(state: &str, outcome: &str) -> Value {
+    let mut answer = match state {
+        "looking" | "unmatched" => unmatched(outcome),
+        _ => credited(vec![], vec![]),
+    };
+    let row = &mut answer["identification"];
+    row["state"] = json!(state);
+    row["outcome"] = json!(outcome);
+    row["release"]["artist"] = json!("Moss Arcade");
+    if outcome == "chosen" {
+        row["choiceDecisionId"] = json!(decision(6));
+    }
+    if outcome == "tie" {
+        let a = row["matched"].take();
+        let mut b = a.clone();
+        b["edition"]["value"] = json!("c2");
+        row["tied"] = json!([a, b]);
+    }
+    answer
+}
+
+fn comparisons() -> Value {
+    let a = credited(vec![], vec![])["identification"]["matched"].clone();
+    let mut b = a.clone();
+    b["edition"]["value"] = json!("c2");
+    b["country"] = json!("FR");
+    let track = json!({"title":"Ink Parade","disc":1,"number":1,"lengthMs":150000});
+    let extra = json!({"title":"Dusty Sky","disc":2,"number":1});
+    let other = json!({"title":"Warm Lights","disc":1,"number":1,"lengthMs":170000});
+    json!({"libraryRevision":5, "more":3, "comparisons":[
+        {"candidate":a, "pressings":2, "rows":[
+            {"local":track,"candidate":other,"titleDiffers":true,"lengthDiffers":true},
+            {"candidate":extra,"titleDiffers":false,"lengthDiffers":false}
+        ]},
+        {"candidate":b, "pressings":1, "misfit":"track_count", "rows":[
+            {"local":track,"candidate":track,"titleDiffers":false,"lengthDiffers":false},
+            {"local":extra,"titleDiffers":false,"lengthDiffers":false}
+        ]}
+    ]})
+}
+
+fn results() -> Value {
+    json!({"albums":[{
+        "album":{"scheme":"tin:album","value":"a1"},
+        "title":"Tin Weather","artist":"Moss Arcade","year":1987,
+        "kinds":["Album"],"trackCounts":[TRACKS,12],"editions":5
+    }]})
+}
+
+impl Open<'_> {
+    fn wait_for(&mut self, selector: &'static str) {
+        self.until(selector, |page| {
+            page.identify.as_ref().is_some_and(|s| s.ready())
+        });
+        assert!(self.drawn(selector), "missing {selector}");
+    }
+
+    fn read_only(&mut self) {
+        self.page.update(self.cx, |page, cx| {
+            let mut net = Net::test_session(page.net.client.clone(), ServerRole::Hub);
+            net.changes_library = false;
+            page.net = Arc::new(net);
+            cx.notify();
+        });
+        self.draw();
+    }
+
+    fn check_no_writes(&self) {
+        for method in [
+            "identification.refuse",
+            "identification.choose",
+            "identification.undo",
+        ] {
+            assert!(self.asked.of(method).is_empty(), "{method}");
+        }
+    }
+}
+
+#[gpui::test]
+fn pending_and_unmatched_have_a_section(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("looking", "pending"), cx);
+    assert!(open.drawn("credits"));
+    assert!(!open.drawn("identify-album"));
+    let mut next = album("unmatched", "nothing");
+    next["identification"]["reason"] = json!("lengths");
+    open.plan("albums.credits", Ok(next));
+    open.change();
+    open.finished();
+    assert!(open.drawn("identify-album"));
+    open.read_only();
+    assert!(!open.drawn("identify-album"));
+    assert!(open.drawn("credits"));
+}
+
+#[gpui::test]
+fn manual_choice_has_undo_instead_of_refuse(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("matched", "chosen"), cx);
+    assert!(open.drawn("undo-choice") && open.drawn("identify-album"));
+    assert!(!open.drawn("not-this-album"));
+    open.plan("identification.undo", Ok(done(decision(6))));
+    open.plan("albums.credits", Ok(album("matched", "attached")));
+    open.click("undo-choice");
+    open.finished();
+    assert_eq!(
+        open.asked.of("identification.undo")[0]["decisionId"],
+        json!(decision(6))
+    );
+    assert!(open.drawn("not-this-album") && open.drawn("identify-album"));
+    open.read_only();
+    assert!(!open.drawn("not-this-album") && !open.drawn("identify-album"));
+}
+
+#[gpui::test]
+fn review_accepts_the_selected_tie_offline(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "tie"), cx);
+    open.plan("identification.compare", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("edition-1");
+    assert!(open.drawn("diagnosis-0"));
+    assert!(open.drawn("different-title") && open.drawn("different-length"));
+    assert!(open.drawn("Missing file") && open.drawn("unknown-length"));
+    open.click("edition-1");
+    assert!(!open.drawn("different-title") && !open.drawn("different-length"));
+    assert!(open.drawn("Not on this edition") && open.drawn("unknown-length"));
+    assert!(open.drawn("diagnosis-1") && open.drawn("compare-disc-2"));
+    assert_eq!(open.asked.of("identification.compare").len(), 1);
+    assert!(open.asked.of("identification.editions").is_empty());
+    assert!(open.asked.of("identification.search").is_empty());
+    open.plan("identification.choose", Ok(done(decision(6))));
+    open.plan("albums.credits", Ok(album("matched", "chosen")));
+    open.click("confirm-match");
+    open.finished();
+    let picked = open.asked.of("identification.choose");
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0]["mode"], "accept");
+    assert_eq!(picked[0]["seen"], "seen-1");
+    assert_eq!(picked[0]["named"]["value"], "c2");
+    assert!(!open.drawn("identify-sheet"));
+    assert!(open.drawn("undo-choice"));
+}
+
+#[gpui::test]
+fn search_looks_up_edition_with_an_extra_file(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("unmatched", "nothing"), cx);
+    open.plan("identification.search", Ok(results()));
+    open.click("identify-album");
+    open.wait_for("album-result-0");
+    assert_eq!(
+        open.asked.of("identification.search")[0],
+        json!({"releaseId":release()})
+    );
+    open.plan("identification.editions", Ok(comparisons()));
+    open.click("album-result-0");
+    open.wait_for("edition-1");
+    open.click("edition-1");
+    assert!(!open.drawn("refuse-edition"));
+    assert_eq!(open.asked.of("identification.editions").len(), 1);
+    open.plan("identification.choose", Ok(done(decision(6))));
+    open.plan("albums.credits", Ok(album("matched", "chosen")));
+    open.click("confirm-match");
+    open.finished();
+    let sent = open.asked.of("identification.choose");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["mode"], "look_up");
+    assert_eq!(sent[0]["named"]["value"], "c2");
+    assert_eq!(sent[0]["releaseId"], json!(release()));
+}
+
+#[gpui::test]
+fn back_from_change_is_only_navigation(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("matched", "attached"), cx);
+    open.plan("identification.editions", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("refuse-edition");
+    assert_eq!(
+        open.asked.of("identification.editions")[0]["album"]["value"],
+        "a1"
+    );
+    open.click("edition-1");
+    assert!(!open.drawn("refuse-edition"));
+    open.click("back-albums");
+    assert!(open.asked.of("identification.search").is_empty());
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    let sent = open.asked.of("identification.search");
+    assert_eq!(sent[0]["artist"], "Moss Arcade");
+    assert_eq!(sent[0]["title"], "Tin Weather");
+    open.cx.simulate_keystrokes("escape");
+    open.draw();
+    assert!(!open.drawn("identify-sheet"));
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn refusing_suggestion_keeps_undo_on_page(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "suggested"), cx);
+    open.plan("identification.compare", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("refuse-edition");
+    open.plan("identification.refuse", Ok(done(decision(3))));
+    let mut next = refused_row(&[decision(3)], 0);
+    next["identification"]["state"] = json!("unmatched");
+    open.plan("albums.credits", Ok(next));
+    open.click("refuse-edition");
+    open.finished();
+    assert!(open.drawn("undo-not-this-album"));
+    assert!(!open.drawn("identify-sheet"));
+    let sent = open.asked.of("identification.refuse");
+    assert_eq!(sent[0]["seen"], "seen-1");
+    assert_eq!(sent[0]["named"]["value"], "c1");
+}
+
+#[gpui::test]
+fn stale_plan_reads_again_without_replaying_choice(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "suggested"), cx);
+    open.plan("identification.compare", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("confirm-match");
+    open.plan(
+        "identification.choose",
+        refused(ErrorCode::PlanStale, "stale"),
+    );
+    open.plan("albums.credits", Ok(album("looking", "pending")));
+    open.click("confirm-match");
+    open.finished();
+    assert_eq!(open.reads(), 2);
+    assert_eq!(open.asked.of("identification.choose").len(), 1);
+    assert!(!open.drawn("identify-sheet") && !open.drawn("identify-album"));
+    assert!(
+        open.trouble()
+            .is_some_and(|why| why.contains("match changed"))
+    );
+}
+
+#[gpui::test]
+fn read_only_review_has_no_writes_or_online_search(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "suggested"), cx);
+    open.read_only();
+    open.plan("identification.compare", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("edition-0");
+    assert!(!open.drawn("confirm-match") && !open.drawn("refuse-edition"));
+    assert!(!open.drawn("back-albums"));
+    open.click("close-identify");
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn search_reports_disabled_and_busy_without_losing_inputs(cx: &mut TestAppContext) {
+    cx.update(crate::input::bind_keys);
+    let mut open = Open::new(album("unmatched", "nothing"), cx);
+    let error = |why| RpcError::new(ErrorCode::Unavailable, "detail").with_reason(why);
+    open.plan("identification.search", Err(error(ErrorReason::LookupsOff)));
+    open.click("identify-album");
+    open.wait_for("identify-error");
+    let busy = error(ErrorReason::Busy).with_detail("retryAfterMs", 1200);
+    open.plan("identification.search", Err(busy));
+    open.cx.simulate_keystrokes("enter");
+    open.wait_for("identify-error");
+    let sent = open.asked.of("identification.search");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["title"], "Tin Weather");
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    assert!(!open.drawn("identify-error"));
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn changing_release_dismisses_the_old_comparison(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "tie"), cx);
+    open.plan("identification.compare", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("confirm-match");
+    let other = about(other_release(), album("matched", "attached"));
+    open.show(other_release(), 6, Ok(other));
+    assert!(!open.drawn("identify-sheet"));
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn confirming_twice_sends_only_one_choice(cx: &mut TestAppContext) {
+    let gate = Gate::on("identification.choose", 0);
+    let mut open = Open::gated(album("review", "suggested"), Some(&gate), cx);
+    open.plan("identification.compare", Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("confirm-match");
+    open.plan("identification.choose", Ok(done(decision(6))));
+    open.plan("albums.credits", Ok(album("matched", "chosen")));
+    open.click("confirm-match");
+    open.click("confirm-match");
+    open.click("refuse-edition");
+    gate.release_and_flush(&open.client, open.cx);
+    open.finished();
+    assert_eq!(open.asked.of("identification.choose").len(), 1);
+    assert!(open.asked.of("identification.refuse").is_empty());
+}
+
+#[gpui::test]
+fn long_lists_leave_the_comparison_and_footer_reachable(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("unmatched", "nothing"), cx);
+    let mut found = results();
+    found["albums"] = json!(vec![found["albums"][0].clone(); 25]);
+    open.plan("identification.search", Ok(found));
+    open.click("identify-album");
+    open.wait_for("album-result-0");
+    open.cx
+        .simulate_window_resize(open.cx.window_handle(), size(px(860.), px(580.)));
+    open.draw();
+    let bounds =
+        |open: &mut Open<'_>, id| open.cx.debug_bounds(id).unwrap_or_else(|| unreachable!());
+    let card = bounds(&mut open, "identify-sheet");
+    let results = bounds(&mut open, "album-results");
+    assert!(
+        card.contains(&results.bottom_right()),
+        "{card:?} {results:?}"
+    );
+    let mut many = comparisons();
+    let mut one = many["comparisons"][0].clone();
+    one["rows"] = json!(vec![one["rows"][0].clone(); 100]);
+    many["comparisons"] = json!(vec![one; 15]);
+    open.plan("identification.editions", Ok(many));
+    open.click("album-result-0");
+    open.wait_for("confirm-match");
+    let card = bounds(&mut open, "identify-sheet");
+    let tracks = bounds(&mut open, "track-comparison");
+    let confirm = bounds(&mut open, "confirm-match");
+    assert!(tracks.size.height > px(60.), "{tracks:?}");
+    assert!(tracks.bottom() <= confirm.top(), "{tracks:?} {confirm:?}");
+    assert!(
+        card.contains(&confirm.bottom_right()),
+        "{card:?} {confirm:?}"
+    );
+    open.click("close-identify");
+    open.check_no_writes();
+}
+
+#[test]
+fn labels_explain_states_without_internal_codes() -> Result<(), serde_json::Error> {
+    let line = |answer: Value| {
+        serde_json::from_value::<AlbumCredits>(answer)
+            .map(|of| words::match_status(&of.identification))
+    };
+    assert_eq!(line(album("looking", "pending"))?, "Looking up album…");
+    assert_eq!(line(album("review", "tie"))?, "2 possible albums");
+    assert_eq!(
+        line(album("review", "suggested"))?,
+        "Suggested · Tin Weather · Moss Arcade · 1987 · JP · CD"
+    );
+    let mut next = album("unmatched", "nothing");
+    next["identification"]["reason"] = json!("track_count");
+    assert_eq!(line(next.clone())?, "No match · Different number of tracks");
+    next["identification"]["reason"] = json!("future_reason");
+    assert_eq!(line(next)?, "No match");
+    Ok(())
+}
+
+#[test]
+fn retry_hint_rounds_up() {
+    let rpc = RpcError::new(ErrorCode::Unavailable, "later")
+        .with_reason(ErrorReason::Busy)
+        .with_detail("retryAfterMs", 1200);
+    let line = words::identify_error(&Error::Call(Box::new(rpc)));
+    assert_eq!(line, "MusicBrainz is busy. Try again in 2 seconds.");
+    let denied = RpcError::new(ErrorCode::Forbidden, "library:write");
+    let line = words::identify_error(&Error::Call(Box::new(denied)));
+    assert!(line.contains("permission") && !line.contains("library:write"));
+    let line = words::identify_error(&Error::Transport("closed".into()));
+    assert_eq!(line, crate::words::HUB_SILENT);
+}

@@ -19,19 +19,20 @@ use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{
     HealthDismiss, HistorySetTimeZones, HistoryTimeZones, ImagesFolders, ImagesImport, JobsCancel,
     JobsList, LastfmSetScrobbling, LastfmSignInFinish, LastfmSignInStart, LastfmSignOut,
-    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryScan, ServerStatus as StatusCall,
-    SourcesAdd, SourcesList, SourcesSetWatching,
+    LastfmStatusCall, LastfmSync, LibraryCreate, LibraryScan, LookupsStatusCall,
+    ServerStatus as StatusCall, SourcesAdd, SourcesList, SourcesSetWatching,
 };
 use ritornel_contract::{
     DismissParams, ErrorCode, Event, Id, ImageFolders, ImportImagesParams, Job, JobCancelParams,
-    JobState, JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryCreateParams,
-    LibraryCreated, Method, NoParams, OpenValue, ReceiptStatus, ScanStartParams, ScrobblingParams,
-    SecretUrl, ServerRole, ServerStatus, SetTimeZonesParams, SignInFinishParams, Source,
-    SourceAdded, SourcesAddParams, TimeZonePeriod, TimeZonePeriods, WatchingParams,
+    JobState, JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryChange,
+    LibraryCreateParams, LibraryCreated, LookupsStatus, Method, NoParams, OpenValue, ReceiptStatus,
+    ScanStartParams, ScrobblingParams, SecretUrl, ServerRole, ServerStatus, SetTimeZonesParams,
+    SignInFinishParams, Source, SourceAdded, SourcesAddParams, TimeZonePeriod, TimeZonePeriods,
+    Topic, WatchingParams,
 };
 
 use crate::input::{Field, FieldEvent};
-use crate::link::{Link, LinkEvent};
+use crate::link::{CreditsChanged, Link, LinkEvent};
 use crate::net::{Net, no_library};
 use crate::settings::words::{self, folder_name, is_ended};
 
@@ -118,6 +119,11 @@ pub(crate) struct Model {
     /// The newest scan of each source, by its ID.
     pub scans: HashMap<Id, Job>,
     sources_read: u64,
+    pub lookups: Option<LookupsStatus>,
+    library_open: bool,
+    lookup_read: Option<Task<()>>,
+    lookup_again: bool,
+    _matches: Subscription,
     pub pictures: Option<ImageFolders>,
     pub lastfm: Option<LastfmStatus>,
     pub zones: Zones,
@@ -327,6 +333,11 @@ fn keep_scan(scans: &mut HashMap<Id, Job>, source: Id, job: Job, from_list: bool
 impl Model {
     /// Starts reading from the app's connection, now and each time it connects again.
     pub(crate) fn new(link: Entity<Link>, quiet: bool, cx: &mut Context<Self>) -> Self {
+        let matches = cx.subscribe(&link, |model: &mut Self, _, hint: &CreditsChanged, cx| {
+            if hint.identification.is_some() {
+                model.read_lookups(false, cx);
+            }
+        });
         let followed = cx.subscribe(&link, |model, _, event: &LinkEvent, cx| match event {
             LinkEvent::Connected(_) => {
                 model.scans.clear();
@@ -352,6 +363,12 @@ impl Model {
                 model.chosen = None;
                 model.adding = None;
                 cx.notify();
+            }
+            LinkEvent::Server(Event::Lookups) => model.read_lookups(false, cx),
+            LinkEvent::Server(Event::Library(event))
+                if event.changed.contains(&LibraryChange::Identification) =>
+            {
+                model.read_lookups(false, cx);
             }
             LinkEvent::Server(Event::Jobs(event)) => model.heard_job(event.job.clone(), cx),
             LinkEvent::Server(_) => cx.notify(),
@@ -384,6 +401,11 @@ impl Model {
             link,
             sources: None,
             scans: HashMap::new(),
+            library_open: false,
+            lookups: None,
+            lookup_read: None,
+            lookup_again: false,
+            _matches: matches,
             sources_read: 0,
             pictures: None,
             lastfm: None,
@@ -439,6 +461,48 @@ impl Model {
         self.read_lastfm(cx);
         self.read_zones(cx);
         self.read_status(cx);
+        self.read_lookups(true, cx);
+    }
+
+    pub(super) fn show_library(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.library_open = open;
+        self.read_lookups(true, cx);
+    }
+
+    /// Subscribe before the first snapshot. Collapse hints during a read
+    /// into one follow-up, even while the job reports every few files.
+    fn read_lookups(&mut self, subscribe: bool, cx: &mut Context<Self>) {
+        let Some(net) = self.net(cx) else { return };
+        if !self.library_open || !net.holds || !net.client.can::<LookupsStatusCall>() {
+            self.lookups = None;
+            self.lookup_read = None;
+            return;
+        }
+        if !subscribe && self.lookup_read.is_some() {
+            self.lookup_again = true;
+            return;
+        }
+        self.lookup_again = false;
+        let client = net.client.clone();
+        let read = net.rt().spawn(async move {
+            if subscribe {
+                let _ = client.subscribe(&[Topic::Lookups]).await;
+            }
+            client.call::<LookupsStatusCall>(&NoParams {}).await
+        });
+        self.lookup_read = Some(cx.spawn(async move |model, cx| {
+            let answer = read.await;
+            let _ = model.update(cx, |model, cx| {
+                model.lookup_read = None;
+                if let Ok(Ok(status)) = answer {
+                    model.lookups = Some(status);
+                    cx.notify();
+                }
+                if model.lookup_again {
+                    model.read_lookups(false, cx);
+                }
+            });
+        }));
     }
 
     /// Runs `work` against the server, and hands what it found to `then`.
@@ -630,6 +694,8 @@ impl Model {
     /// Forgets what was read through a session that has ended, so none of
     /// it stands for the next server if a read of it fails or is late.
     fn forget_reads(&mut self) {
+        self.lookups = None;
+        self.lookup_read = None;
         self.sources = None;
         self.pictures = None;
         self.lastfm = None;
@@ -637,7 +703,9 @@ impl Model {
     }
 
     fn heard_job(&mut self, job: Job, cx: &mut Context<Self>) {
-        if let Some(source) = scanned(&job) {
+        if job.kind == "identify" {
+            self.read_lookups(false, cx);
+        } else if let Some(source) = scanned(&job) {
             let prior = self.scans.get(&source);
             let new_job = prior.is_none_or(|kept| kept.job_id != job.job_id);
             let tied = prior.is_some_and(|kept| new_job && kept.created_at_ms == job.created_at_ms);
@@ -1728,6 +1796,17 @@ mod tests {
                 };
                 let outcome = match request.method.as_str() {
                     "server.status" => Self::status_now(&state),
+                    "server.hello" => Ok(json!(crate::history::tests::descriptor_with_contract(
+                        ServerRole::Hub,
+                        if state.has_library {
+                            CONTRACT_VERSION
+                        } else {
+                            21
+                        },
+                        None,
+                    ))),
+                    "events.subscribe" => Ok(json!({"topics":["lookups"]})),
+                    "lookups.status" => Ok(lookup_status()),
                     "sources.setWatching" => {
                         let params = request
                             .params
@@ -1951,6 +2030,98 @@ mod tests {
                 now: 1_763_391_600_000,
                 zone: jiff::tz::TimeZone::UTC,
                 style: words::Style::BRITISH,
+            }
+        }
+
+        fn lookup_status() -> Value {
+            json!({
+                "enabled":{"value":true, "setBy":"default"}, "services":[],
+                "identification":{
+                    "releases":1019, "undecided":3, "outstanding":0,
+                    "decisions":[
+                        {"outcome":"attached","count":1000}, {"outcome":"chosen","count":2},
+                        {"outcome":"suggested","count":4}, {"outcome":"tie","count":3},
+                        {"outcome":"nothing","count":7}
+                    ],
+                    "activity":{"state":"idle"}
+                },
+                "credits":{"albums":0,"services":[],"activity":{"state":"idle"}}
+            })
+        }
+
+        #[test]
+        fn lookup_lines_count_releases() -> Result<(), serde_json::Error> {
+            use ritornel_contract::LookupState;
+            let mut status: LookupsStatus = serde_json::from_value(lookup_status())?;
+            let line = |status: &LookupsStatus| words::lookups(status, &test_clock());
+            assert_eq!(
+                line(&status),
+                "1,002 matched · 7 need review · 10 unmatched"
+            );
+            status.identification.activity.state = LookupState::Running;
+            status.identification.outstanding = Some(1003);
+            assert_eq!(line(&status), "Looking up albums · 1,003 to go");
+            status.identification.activity.state = LookupState::Waiting;
+            assert_eq!(line(&status), "MusicBrainz not answering");
+            status.identification.activity.next_at_ms = Some(3_660_000);
+            assert_eq!(
+                line(&status),
+                "MusicBrainz not answering · next try at 01:01"
+            );
+            status.identification.activity.state = LookupState::Off;
+            assert_eq!(line(&status), "Off");
+            Ok(())
+        }
+
+        #[gpui::test]
+        fn lookup_events_only_read_in_library_on_supported_hubs(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            for supported in [false, true] {
+                let fake = FakeServer::new(supported);
+                let (net, events) = fake.connect(ServerRole::Hub);
+                let hello =
+                    crate::net::rt().block_on(net.client.hello(&ritornel_contract::HelloParams {
+                        presence: None,
+                        name: "Test".to_owned(),
+                        kind: ritornel_contract::ClientKind::Desktop,
+                        version: "0.1.0".to_owned(),
+                        contract_version: CONTRACT_VERSION,
+                        min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+                    }));
+                assert!(hello.is_ok());
+                let link = cx.update(crate::link::unlinked);
+                link.update(cx, |link, cx| link.connect(net, events, cx));
+                let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+                model.update(cx, |m, cx| m.show_library(true, cx));
+                let settled = |cx: &mut gpui::TestAppContext| {
+                    model.read_with(cx, |m, _| m.lookup_read.is_none())
+                };
+                wait_until(cx, "first lookup status", settled);
+                assert_eq!(fake.asked("lookups.status"), usize::from(supported));
+                assert_eq!(fake.asked("events.subscribe"), usize::from(supported));
+                assert_eq!(model.read_with(cx, |m, _| m.lookups.is_some()), supported);
+                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(Event::Lookups)));
+                wait_until(cx, "lookup hint", settled);
+                link.update(cx, |_, cx| {
+                    cx.emit(CreditsChanged {
+                        identification: Some(2),
+                    })
+                });
+                wait_until(cx, "match hint", settled);
+                let job = serde_json::from_value::<Event>(json!({
+                    "topic":"jobs", "job":{
+                        "jobId":JobId::from(Id::from_bytes([4;16])), "kind":"identify",
+                        "state":"running", "createdAtMs":1, "done":1, "failed":0,
+                        "skipped":0, "bytes":0
+                    }
+                }))
+                .unwrap_or_else(|_| unreachable!());
+                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(job)));
+                wait_until(cx, "identification job", settled);
+                model.update(cx, |m, cx| m.show_library(false, cx));
+                link.update(cx, |_, cx| cx.emit(LinkEvent::Server(Event::Lookups)));
+                wait_until(cx, "closed section", settled);
+                assert_eq!(fake.asked("lookups.status"), if supported { 4 } else { 0 });
             }
         }
 
