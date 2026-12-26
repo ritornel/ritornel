@@ -42,6 +42,22 @@ fn comparisons() -> Value {
     ]})
 }
 
+const EDITIONS: &str = "identification.editions";
+
+fn first_page() -> Value {
+    let mut page = comparisons();
+    page["nextOffset"] = json!(25);
+    page["comparisons"][0]["pressings"] = json!(24);
+    page
+}
+
+fn last_page() -> Value {
+    let mut page = comparisons();
+    page["more"] = json!(0);
+    page["comparisons"][1]["candidate"]["edition"]["value"] = json!("c3");
+    page
+}
+
 fn results() -> Value {
     json!({"albums":[{
         "album":{"scheme":"tin:album","value":"a1"},
@@ -167,6 +183,296 @@ fn search_looks_up_edition_with_an_extra_file(cx: &mut TestAppContext) {
     assert_eq!(sent[0]["mode"], "look_up");
     assert_eq!(sent[0]["named"]["value"], "c2");
     assert_eq!(sent[0]["releaseId"], json!(release()));
+}
+
+#[gpui::test]
+fn paging_keeps_the_selection_and_skips_repeated_editions(cx: &mut TestAppContext) {
+    let gate = Gate::on(EDITIONS, 1);
+    let mut open = Open::gated(album("matched", "attached"), Some(&gate), cx);
+    open.plan(EDITIONS, Ok(first_page()));
+    open.click("identify-album");
+    open.wait_for("more-editions");
+    let mut params = json!({"releaseId":release(), "album":results()["albums"][0]["album"]});
+    assert_eq!(open.asked.of(EDITIONS), [params.clone()]);
+    open.click("edition-1");
+    let mut next = last_page();
+    next["nextOffset"] = json!(50);
+    next["comparisons"][0]["pressings"] = json!(24);
+    next["more"] = json!(1);
+    open.plan(EDITIONS, Ok(next));
+    open.click("more-editions");
+    until(open.cx, "second page requested", |_| {
+        open.asked.of(EDITIONS).len() == 2
+    });
+    open.click("more-editions");
+    assert!(open.drawn("diagnosis-1") && open.drawn("edition-0"));
+    assert!(!open.drawn("edition-2"));
+    gate.release_and_flush(&open.client, open.cx);
+    open.wait_for("edition-2");
+    params["offset"] = json!(25);
+    assert_eq!(open.asked.of(EDITIONS).len(), 2);
+    assert_eq!(open.asked.of(EDITIONS)[1], params);
+    assert!(!open.drawn("edition-3") && open.drawn("diagnosis-1"));
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("more-editions");
+    open.wait_for("diagnosis-1");
+    params["offset"] = json!(50);
+    assert_eq!(open.asked.of(EDITIONS)[2], params);
+    assert!(!open.drawn("more-editions") && !open.drawn("edition-3"));
+    assert!(!open.drawn("remaining-editions"));
+    open.click("edition-2");
+    open.plan("identification.choose", Ok(done(decision(7))));
+    open.plan("albums.credits", Ok(album("matched", "chosen")));
+    open.click("confirm-match");
+    open.finished();
+    assert_eq!(
+        open.asked.of("identification.choose")[0]["named"]["value"],
+        "c3"
+    );
+}
+
+#[gpui::test]
+fn omitted_editions_survive_the_last_page_but_not_a_new_search(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("matched", "attached"), cx);
+    let mut first = first_page();
+    first["comparisons"][0]["pressings"] = json!(14);
+    first["more"] = json!(13);
+    open.plan(EDITIONS, Ok(first));
+    open.click("identify-album");
+    open.wait_for("remaining-editions");
+    let remaining = |open: &mut Open<'_>| {
+        open.page.read_with(open.cx, |page, _| {
+            page.identify
+                .as_ref()
+                .map(|sheet| sheet.remaining_editions())
+        })
+    };
+    assert_eq!(remaining(&mut open), Some(13));
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("more-editions");
+    open.wait_for("edition-2");
+    assert!(open.drawn("remaining-editions") && !open.drawn("more-editions"));
+    assert_eq!(remaining(&mut open), Some(10));
+
+    open.click("back-albums");
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("album-result-0");
+    open.wait_for("edition-1");
+    assert!(!open.drawn("remaining-editions"));
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn retry_keeps_loaded_editions(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("unmatched", "nothing"), cx);
+    open.plan("identification.search", Ok(results()));
+    open.click("identify-album");
+    open.wait_for("album-result-0");
+    open.plan(EDITIONS, Ok(first_page()));
+    open.click("album-result-0");
+    open.wait_for("more-editions");
+    open.click("edition-1");
+    open.plan(EDITIONS, refused(ErrorCode::Unavailable, "offline"));
+    open.click("more-editions");
+    open.wait_for("edition-error");
+    assert!(open.drawn("edition-0") && open.drawn("diagnosis-1"));
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("more-editions");
+    open.wait_for("edition-2");
+    assert!(!open.drawn("edition-error") && open.drawn("diagnosis-1"));
+    let sent = open.asked.of(EDITIONS);
+    assert_eq!(sent[1]["offset"], 25);
+    assert_eq!(sent[1], sent[2]);
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn late_editions_cannot_follow_a_new_search_or_release(cx: &mut TestAppContext) {
+    for change_release in [false, true] {
+        let gate = Gate::on(EDITIONS, 1);
+        let mut open = Open::gated(album("matched", "attached"), Some(&gate), cx);
+        open.plan(EDITIONS, Ok(first_page()));
+        open.click("identify-album");
+        open.wait_for("more-editions");
+        open.plan(EDITIONS, Ok(last_page()));
+        open.click("more-editions");
+        until(open.cx, "page pending", |_| {
+            open.asked.of(EDITIONS).len() == 2
+        });
+        if change_release {
+            let other = about(other_release(), album("matched", "attached"));
+            open.show(other_release(), 6, Ok(other));
+            assert!(!open.drawn("identify-sheet"));
+            open.plan(EDITIONS, Ok(comparisons()));
+            open.click("identify-album");
+        } else {
+            open.click("back-albums");
+            let mut found = results();
+            found["albums"][0]["album"]["value"] = json!("a2");
+            open.plan("identification.search", Ok(found));
+            open.click("search-albums");
+            open.wait_for("album-result-0");
+            open.plan(EDITIONS, Ok(comparisons()));
+            open.click("album-result-0");
+        }
+        open.wait_for("edition-1");
+        assert!(!open.drawn("more-editions"));
+        open.click("edition-1");
+        gate.release_and_flush(&open.client, open.cx);
+        open.draw();
+        assert!(open.drawn("diagnosis-1") && !open.drawn("edition-2"));
+        open.check_no_writes();
+        open.click("close-identify");
+    }
+}
+
+#[gpui::test]
+fn suggestion_explains_an_incomplete_lookup_with_matching_tracks(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "suggested"), cx);
+    let mut result = comparisons();
+    let row = result["comparisons"][1]["rows"][0].clone();
+    result["comparisons"][0]["rows"] = json!([row]);
+    result["step"] = json!("disc_id");
+    result["reason"] = json!("incomplete_answer");
+    result["localArtist"] = json!("The Night Charts");
+    result["localHasDiscLayout"] = json!(true);
+    result["comparisons"][0]["candidate"]["formats"] = json!(["Digital Media"]);
+    open.plan("identification.compare", Ok(result));
+    open.click("identify-album");
+    open.wait_for("lookup-note");
+    assert!(open.drawn("diagnosis-0") && open.drawn("confirm-match"));
+    assert!(!open.drawn("different-title") && !open.drawn("different-length"));
+    open.check_no_writes();
+}
+
+#[gpui::test]
+fn summary_keeps_artist_details_without_an_empty_track_list(cx: &mut TestAppContext) {
+    let mut open = Open::new(album("review", "suggested"), cx);
+    let mut result = comparisons();
+    result["localArtist"] = json!("The Night Charts");
+    result["comparisons"][0]["rows"] = json!([]);
+    open.plan("identification.compare", Ok(result));
+    open.click("identify-album");
+    open.wait_for("diagnosis-0");
+    assert!(open.drawn("comparison-headings") && !open.drawn("track-comparison"));
+    open.click("edition-1");
+    assert!(open.drawn("track-comparison"));
+}
+
+#[test]
+fn artist_comparison_ignores_case_apostrophes_and_conjunctions() -> Result<(), serde_json::Error> {
+    let mut result: ritornel_contract::MatchComparisons = serde_json::from_value(comparisons())?;
+    let mut candidate = result.comparisons[0].candidate.clone();
+    for (local, credit) in [
+        ("Björk", "BJÖRK"),
+        ("Guns N' Roses", "Guns N’ Roses"),
+        ("Simon & Garfunkel", "Simon and Garfunkel"),
+    ] {
+        result.local_artist = Some(format!(" {local} "));
+        candidate.artist = format!(" {credit} ");
+        assert_eq!(
+            words::comparison_details(&result, &candidate),
+            None,
+            "{local}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Error> {
+    let mut result: ritornel_contract::MatchComparisons = serde_json::from_value(comparisons())?;
+    let mut candidate = result.comparisons[0].candidate.clone();
+    candidate.formats = vec!["Digital Media".into()];
+    assert_eq!(words::lookup(&result), None);
+    assert_eq!(words::comparison_details(&result, &candidate), None);
+    result.step = Some("toc".into());
+    assert_eq!(
+        words::lookup(&result).as_deref(),
+        Some("Compared CD track lengths")
+    );
+    result.step = Some("disc_id".into());
+    result.reason = Some("incomplete_answer".into());
+    assert_eq!(
+        words::lookup(&result).as_deref(),
+        Some("Looked up the CD · MusicBrainz results may be incomplete")
+    );
+    result.step = Some("unknown_step".into());
+    result.reason = Some("artist".into());
+    assert_eq!(words::lookup(&result).as_deref(), Some("Different artist"));
+    result.local_artist = Some(" The Night Charts ".into());
+    candidate.artist = " Moss Arcade ".into();
+    result.local_has_disc_layout = Some(true);
+    assert_eq!(
+        words::comparison_details(&result, &candidate),
+        Some((
+            "Your files · CD rip · The Night Charts".into(),
+            "MusicBrainz · Digital Media · Moss Arcade".into()
+        ))
+    );
+    candidate.formats = vec!["CD".into()];
+    assert_eq!(
+        words::comparison_details(&result, &candidate),
+        Some((
+            "Your files · The Night Charts".into(),
+            "MusicBrainz · Moss Arcade".into()
+        ))
+    );
+    result.local_artist = Some(" moss arcade ".into());
+    for cd in [
+        "CD",
+        "cd-R",
+        "HDCD",
+        "SHM-CD",
+        "Blu-spec CD",
+        "SACD",
+        "Hybrid SACD",
+        "Copy Control CD",
+        "Data CD",
+        "Enhanced CD",
+        "DualDisc",
+        " HQCD ",
+        "8cm CD",
+        "8cm CD+G",
+        "UHQCD",
+        "Blu-spec CD2",
+        "CD+G",
+        "DTS CD",
+        "Mixed Mode CD",
+        "MiniMax CD",
+        "Hybrid SACD (CD layer)",
+        "SHM-SACD",
+        "DualDisc (CD side)",
+        "VinylDisc",
+    ] {
+        candidate.formats = vec!["Vinyl".into(), cd.into()];
+        assert_eq!(words::comparison_details(&result, &candidate), None, "{cd}");
+    }
+    for format in ["VCD", "SVCD", "DualDisc (DVD-Audio side)", "Compact Disc"] {
+        candidate.formats = vec!["".into(), format!(" {format} "), "  ".into()];
+        assert_eq!(
+            words::comparison_details(&result, &candidate),
+            Some((
+                "Your files · CD rip".into(),
+                format!("MusicBrainz · {format}")
+            ))
+        );
+    }
+    candidate.formats = vec![" ".into(), "".into()];
+    assert_eq!(words::comparison_details(&result, &candidate), None);
+    candidate.formats.clear();
+    assert_eq!(words::comparison_details(&result, &candidate), None);
+    candidate.formats.push("Vinyl".into());
+    assert_eq!(
+        words::comparison_details(&result, &candidate),
+        Some(("Your files · CD rip".into(), "MusicBrainz · Vinyl".into()))
+    );
+    result.local_has_disc_layout = Some(false);
+    assert_eq!(words::comparison_details(&result, &candidate), None);
+    Ok(())
 }
 
 #[gpui::test]
@@ -322,10 +628,16 @@ fn long_lists_leave_the_comparison_and_footer_reachable(cx: &mut TestAppContext)
         card.contains(&results.bottom_right()),
         "{card:?} {results:?}"
     );
-    let mut many = comparisons();
+    let mut many = first_page();
     let mut one = many["comparisons"][0].clone();
     one["rows"] = json!(vec![one["rows"][0].clone(); 100]);
-    many["comparisons"] = json!(vec![one; 15]);
+    many["comparisons"] = (0..15)
+        .map(|n| {
+            let mut edition = one.clone();
+            edition["candidate"]["edition"]["value"] = json!(format!("pressing-{n}"));
+            edition
+        })
+        .collect();
     open.plan("identification.editions", Ok(many));
     open.click("album-result-0");
     open.wait_for("confirm-match");
@@ -338,6 +650,23 @@ fn long_lists_leave_the_comparison_and_footer_reachable(cx: &mut TestAppContext)
         card.contains(&confirm.bottom_right()),
         "{card:?} {confirm:?}"
     );
+    let list = bounds(&mut open, "edition-list");
+    let position =
+        |open: &mut Open<'_>| bounds(open, "edition-2").top() - bounds(open, "edition-list").top();
+    let start = position(&mut open);
+    open.cx.simulate_event(gpui::ScrollEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    open.draw();
+    let scrolled = position(&mut open);
+    assert!(scrolled < start);
+    open.plan(EDITIONS, Ok(last_page()));
+    open.click("more-editions");
+    open.wait_for("diagnosis-0");
+    assert!(!open.drawn("more-editions"));
+    assert_eq!(position(&mut open), scrolled);
     open.click("close-identify");
     open.check_no_writes();
 }
@@ -542,7 +871,7 @@ fn offline_service_and_invalid_choice_have_specific_errors() {
     let error = Error::Call(Box::new(unavailable.clone()));
     assert_eq!(
         words::identify_error(&error),
-        "MusicBrainz isn't answering."
+        "MusicBrainz isn’t answering."
     );
     let hub = Error::Call(Box::new(
         unavailable.with_reason(ErrorReason::HubUnreachable),

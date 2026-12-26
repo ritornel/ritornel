@@ -280,7 +280,7 @@ pub(crate) mod credits {
     use ritornel_client::Error;
     use ritornel_contract::{
         CreditEntry, CreditHeading, CreditProvider, CreditState, ErrorCode, ErrorReason,
-        IdentificationOutcome, MatchedRelease, TrackId, TrackRow, TrackSpan,
+        IdentificationOutcome, MatchComparisons, MatchedRelease, TrackId, TrackRow, TrackSpan,
     };
 
     use super::{HUB_SILENT, plural};
@@ -439,6 +439,7 @@ pub(crate) mod credits {
 
     pub(crate) fn reason(code: &str) -> Option<&'static str> {
         Some(match code {
+            "incomplete_answer" => "MusicBrainz results may be incomplete",
             "no_evidence" => "Not enough information in the files",
             "no_candidate" => "Album not found",
             "too_few_files" => "Too few files to identify the album",
@@ -453,6 +454,93 @@ pub(crate) mod credits {
             "refused" => "Previous match removed",
             _ => return None,
         })
+    }
+
+    pub(crate) fn lookup(result: &MatchComparisons) -> Option<String> {
+        let how = match result.step.as_deref() {
+            Some("file_identifier") => Some("Checked the file tags"),
+            Some("disc_id") => Some("Looked up the CD"),
+            Some("toc") => Some("Compared CD track lengths"),
+            Some("search") => Some("Searched by artist and album"),
+            _ => None,
+        };
+        let why = result.reason.as_deref().and_then(reason);
+        match (how, why) {
+            (Some(how), Some(why)) => Some(format!("{how} · {why}")),
+            _ => how.or(why).map(str::to_owned),
+        }
+    }
+
+    fn cd(format: &str) -> bool {
+        matches!(
+            format.to_ascii_lowercase().as_str(),
+            "cd" | "cd-r"
+                | "8cm cd"
+                | "8cm cd+g"
+                | "hdcd"
+                | "hqcd"
+                | "uhqcd"
+                | "shm-cd"
+                | "blu-spec cd"
+                | "blu-spec cd2"
+                | "cd+g"
+                | "dts cd"
+                | "mixed mode cd"
+                | "minimax cd"
+                | "copy control cd"
+                | "data cd"
+                | "enhanced cd"
+                | "sacd"
+                | "hybrid sacd"
+                | "hybrid sacd (cd layer)"
+                | "shm-sacd"
+                | "dualdisc"
+                | "dualdisc (cd side)"
+                | "vinyldisc"
+        )
+    }
+
+    fn artist_key(name: &str) -> String {
+        name.to_lowercase()
+            .replace('’', "'")
+            .replace(" & ", " and ")
+    }
+
+    /// Extra context for the two columns, only where the artist or format differs.
+    pub(crate) fn comparison_details(
+        result: &MatchComparisons,
+        candidate: &MatchedRelease,
+    ) -> Option<(String, String)> {
+        let credit = candidate.artist.trim();
+        let artist = result
+            .local_artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| {
+                !name.is_empty() && !credit.is_empty() && artist_key(name) != artist_key(credit)
+            });
+        let formats = candidate
+            .formats
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let different_format = result.local_has_disc_layout == Some(true)
+            && formats.clone().next().is_some()
+            && !formats.clone().any(cd);
+        if artist.is_none() && !different_format {
+            return None;
+        }
+        let mut local = vec!["Your files"];
+        let mut theirs = vec!["MusicBrainz"];
+        if different_format {
+            local.push("CD rip");
+            theirs.extend(formats);
+        }
+        if let Some(name) = artist {
+            local.push(name);
+            theirs.push(credit);
+        }
+        Some((local.join(" · "), theirs.join(" · ")))
     }
 
     pub(crate) fn match_status(row: &ritornel_contract::Identification) -> String {
@@ -554,7 +642,7 @@ pub(crate) mod credits {
                 format!("MusicBrainz is busy. {wait}")
             }
             _ if call.kind() == ErrorCode::Invalid => "Check the selected edition.".into(),
-            _ if call.kind() == ErrorCode::Unavailable => "MusicBrainz isn't answering.".into(),
+            _ if call.kind() == ErrorCode::Unavailable => "MusicBrainz isn’t answering.".into(),
             _ => failure("Couldn’t identify the album", error),
         }
     }

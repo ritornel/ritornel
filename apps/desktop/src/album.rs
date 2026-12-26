@@ -516,7 +516,14 @@ impl Album {
             self.reset_picture_reads();
             self.release_cover(cx);
             self.small = None;
-            self.row = Arc::new(TileRow::of_album(read.page.tile.clone()));
+            // A new cover still travels back to the tile that opened this copy.
+            let mut row = TileRow::of_album(read.page.tile.clone());
+            if self.row.shown_release_id.is_some() {
+                row.subject = self.row.subject;
+                row.id = self.row.id;
+                row.shown_release_id = self.row.shown_release_id;
+            }
+            self.row = Arc::new(row);
         }
         self.page = Some(read.page);
         self.arrange_credits();
@@ -1653,6 +1660,7 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         let row = TileRow {
             subject: crate::wall::Subject::Album(AlbumRef::ReleaseGroup { id: id.into() }),
+            shown_release_id: None,
             id,
             title: "Invented Album".into(),
             artist: "Invented Artist".into(),

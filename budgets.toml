@@ -169,7 +169,9 @@
 # its own fit (6 in the engine), and reading nothing for a release without files,
 # only the sidecars right above and one match state for a list (9 in the
 # catalogue), add 15.
-max_shipped_loc = 246238
+# Paging editions, counting omitted pressings, comparing artists and formats,
+# and opening and playing the copy picked by a Match filter add 207 desktop lines.
+max_shipped_loc = 246445
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -282,7 +284,9 @@ shipped = true
 # Live lookup counts, album match actions and the two-stage picker with
 # track comparisons add 1,284 desktop lines.
 # Naming the release that an album tile shows and the page of editions adds 3 lines.
-max_loc = 62621
+# Edition paging and omissions, comparison details and Match-filtered
+# navigation and playback add 207 lines.
+max_loc = 62828
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

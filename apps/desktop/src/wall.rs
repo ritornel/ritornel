@@ -357,6 +357,8 @@ fn saved_order(kind: WallKind, sort: &str) -> Order {
 
 pub(crate) struct TileRow {
     pub subject: Subject,
+    /// The copy picked by a Match filter. Selection and returning artwork use the group.
+    pub shown_release_id: Option<ritornel_contract::ReleaseId>,
     /// The ID a selection names it by.
     pub id: Id,
     pub title: SharedString,
@@ -380,6 +382,13 @@ pub(crate) struct TileRow {
 }
 
 impl TileRow {
+    pub(crate) fn destination(&self) -> Subject {
+        match self.shown_release_id {
+            Some(id) => Subject::Album(AlbumRef::Release { id }),
+            None => self.subject,
+        }
+    }
+
     /// A record as a wall's tile has it: what a page it opens is made from.
     pub(crate) fn of_album(tile: ritornel_contract::AlbumTile) -> Self {
         let title = tile.title.unwrap_or_else(|| "Untitled".to_owned());
@@ -395,6 +404,7 @@ impl TileRow {
         let no_cover = tile.image_id.is_none().then(|| name.clone());
         Self {
             subject: Subject::Album(tile.album),
+            shown_release_id: None,
             id: tile.album.id(),
             names: (Some(artist.clone()), Some(title.clone())),
             initial: SharedString::default(),
@@ -520,6 +530,7 @@ struct Query {
     kind: WallKind,
     sort: SortKey,
     filter: Option<Filter>,
+    by_match: bool,
     at: Option<i64>,
 }
 
@@ -563,7 +574,13 @@ impl Query {
                 read_wall::<AlbumsList, _>(client, &params, |items| {
                     items
                         .into_iter()
-                        .map(|t| Some(Row::Tile(Arc::new(TileRow::of_album(t)))))
+                        .map(|tile| {
+                            let row = TileRow {
+                                shown_release_id: tile.shown_release_id.filter(|_| self.by_match),
+                                ..TileRow::of_album(tile)
+                            };
+                            Some(Row::Tile(Arc::new(row)))
+                        })
                         .collect()
                 })
                 .await
@@ -2942,6 +2959,7 @@ fn artist_rows(artists: Vec<ArtistRow>) -> Vec<Option<Row>> {
             let soft_name = format!("{name}{sub}");
             Some(Row::Tile(Arc::new(TileRow {
                 subject: Subject::Artist(artist.artist_id.into()),
+                shown_release_id: None,
                 id: artist.artist_id.into(),
                 title: name.clone().into(),
                 artist: sub.into(),
@@ -4456,18 +4474,20 @@ mod tests {
             .map(|index| {
                 let mut id = [0; 16];
                 id[..8].copy_from_slice(&index.to_be_bytes());
+                let mut release = [9; 16];
+                release[..8].copy_from_slice(&index.to_be_bytes());
                 ritornel_contract::AlbumTile {
                     play_count: None,
                     album: AlbumRef::ReleaseGroup {
                         id: Id::from_bytes(id).into(),
                     },
-                    shown_release_id: None,
+                    shown_release_id: Some(Id::from_bytes(release).into()),
                     title: Some(format!("Invented Album {index:04}")),
                     artist_credit: None,
                     year: None,
                     track_count: 1,
                     duration_ms: 0,
-                    version_count: 1,
+                    version_count: 2,
                     image_id: None,
                     quality: None,
                 }
@@ -5572,6 +5592,75 @@ mod tests {
             w.library_revision == 2 && w.replacing.is_none()
         });
         wall.read_with(cx, |w, _| assert_eq!(w.revision, 1));
+    }
+
+    #[gpui::test]
+    fn opening_a_filtered_copy_keeps_the_group_selected(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
+        let net = wall
+            .read_with(cx, |w, _| w.session_net())
+            .unwrap_or_else(|| unreachable!());
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
+        wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        until(&wall, &fake, cx, |w| w.open && read(w) > 0);
+        let opened = Rc::new(Cell::new(None));
+        let heard = opened.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, event: &OpenAlbum, _| {
+                heard.set(Some((event.row.subject, event.row.destination())));
+            })
+        });
+        let tile = albums(0, 1).remove(0);
+        let group = Subject::Album(tile.album);
+        let copy = AlbumRef::Release {
+            id: tile.shown_release_id.unwrap_or_else(|| unreachable!()),
+        };
+        let mut expected = Vec::new();
+        for album in [tile.album, copy] {
+            let target = Subject::Album(album);
+            if album == copy {
+                wall.update(cx, |w, cx| {
+                    w.panel.lists = ritornel_contract::ListSupport::all();
+                    w.edit(&Choice::Filter(Some(Rule::NeedsReview)), cx);
+                });
+                until(&wall, &fake, cx, |w| w.open && w.total == 7);
+            }
+            draw(&wall, &fake, 1, cx);
+            let actions = ["Play", "Play Next", "Play Last", "Shuffle"];
+            wall.update(cx, |w, cx| {
+                let row = w.row(0).unwrap_or_else(|| unreachable!());
+                for action in actions {
+                    crate::menu::act(w, &row, action, cx);
+                }
+            });
+            let requests = || {
+                fake.queries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter(|(method, _)| method == "albums.get")
+                    .map(|(_, params)| params["ref"].clone())
+                    .collect::<Vec<_>>()
+            };
+            expected.extend(actions.map(|_| json!(album)));
+            until(&wall, &fake, cx, |_| requests().len() >= expected.len());
+            assert_eq!(requests(), expected);
+            let art = wall
+                .read_with(cx, |w, _| w.art_bounds(0))
+                .unwrap_or_default();
+            cx.simulate_click(art.center(), gpui::Modifiers::none());
+            assert_eq!(opened.take(), Some((group, target)));
+            wall.update_in(cx, |w, window, cx| {
+                w.step(layout::Step::Right, window, cx);
+                w.open_selected(window, cx);
+                let visit = w.leave(cx);
+                w.restore(&visit, cx);
+                assert_eq!(w.selected.as_ref().map(|s| s.subject), Some(group));
+                assert_eq!(w.index_of(group), Some(0));
+            });
+            assert_eq!(opened.take(), Some((group, target)));
+        }
     }
 
     #[gpui::test]

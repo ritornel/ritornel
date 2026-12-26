@@ -1454,7 +1454,7 @@ impl Shell {
         let Some(net) = self.link.read(cx).net() else {
             return;
         };
-        let album_ref = match row.subject {
+        let album_ref = match row.destination() {
             Subject::Song(_) => return,
             crate::wall::Subject::Album(album) => album,
             crate::wall::Subject::Artist(artist) => {
@@ -5405,6 +5405,7 @@ pub(crate) mod reopen_tests {
         let album_ref = AlbumRef::ReleaseGroup { id: id.into() };
         Arc::new(TileRow {
             subject: Subject::Album(album_ref),
+            shown_release_id: None,
             id,
             title: title.to_owned().into(),
             artist: "Invented Artist".into(),
