@@ -38,6 +38,7 @@ use ritornel_contract::{
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
+use crate::artwork::credit;
 use crate::banner::{self, Actions, Banner};
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, NoArt};
@@ -197,6 +198,13 @@ impl Unread {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PortraitBox {
+    width: u32,
+    height: u32,
+    round: bool,
+}
+
 pub(crate) struct Artist {
     net: Arc<Net>,
     player: Entity<Player>,
@@ -211,6 +219,8 @@ pub(crate) struct Artist {
     tracks: Entity<Tracks>,
     history: Option<HistoryOf>,
     covers: crate::covers::ImageCache,
+    /// The header keeps its full width, unlike square shelf covers.
+    header: crate::covers::ImageCache,
     fetches: crate::covers::FetchBag,
     /// Generation bumped whenever in-flight fetches are aborted so late
     /// cancellation callbacks cannot mark cancelled work as failed.
@@ -233,16 +243,17 @@ pub(crate) struct Artist {
     portrait: Option<Arc<image::RgbaImage>>,
     /// The portrait made for the banner's box (`banner::melted`): the box's
     /// size in device pixels, the picture, and when the first was shown.
-    melted: Option<((u32, u32), Arc<RenderImage>, Instant)>,
+    melted: Option<(PortraitBox, Arc<RenderImage>, Instant)>,
     /// Whether the portrait is away while a copy of it travels.
     pub portrait_away: bool,
     /// Whether the banner's picture could not be read: then there is none
     /// to wait for, or to land on.
     picture_failed: bool,
+    missing_blur: bool,
     /// Whether a portrait is being made now: one at a time.
     melting: bool,
     /// The size its box has now, in device pixels: what is made next.
-    wanted: Option<(u32, u32)>,
+    wanted: Option<PortraitBox>,
     /// Their picture blurred for the wash, and for the banner.
     pub blur: crate::blur::Shown,
     banner_blur: crate::blur::Shown,
@@ -313,6 +324,7 @@ impl Artist {
                     page.reset_revision_line();
                     // What could not be read is asked for again at once.
                     page.covers.reset_session();
+                    page.header.reset_session();
                     page.returns += 1;
                     page.read_unread = page.unread;
                     false
@@ -328,6 +340,7 @@ impl Artist {
                     }
                     page.reset_revision_line();
                     page.covers.reset_retries();
+                    page.header.reset_retries();
                     page.returns += 1;
                     page.read_unread = page.unread;
                     false
@@ -350,6 +363,13 @@ impl Artist {
                 {
                     if crate::covers::have_changed(event) {
                         page.covers.retry_missing();
+                        page.header.retry_missing();
+                        // The portrait and its blurs bypass the cover cache.
+                        // Supersede an outstanding 404 as well as a known one.
+                        page.read_unread.portrait |=
+                            page.picture_failed || page.in_flight_pictures.portrait;
+                        page.read_unread.blurs |=
+                            page.missing_blur || page.in_flight_pictures.blurs;
                     }
                     !event.changed.is_empty()
                         && event
@@ -377,6 +397,7 @@ impl Artist {
             tracks: cx.new(|cx| Tracks::new(player, cx)),
             history: None,
             covers: crate::covers::ImageCache::by_bytes(MAX_COVER_BYTES, 1),
+            header: crate::covers::ImageCache::scans(),
             fetches: crate::covers::FetchBag::default(),
             fetch_gen: 0,
             in_flight_pictures: Unread::default(),
@@ -392,6 +413,7 @@ impl Artist {
             melting: false,
             portrait_away: false,
             picture_failed: false,
+            missing_blur: false,
             wanted: None,
             blur: None,
             banner_blur: None,
@@ -427,6 +449,7 @@ impl Artist {
     }
 
     fn drop_images(&mut self, reset_covers: bool, cx: &mut gpui::App) {
+        self.header.reset(None, cx);
         let drained = if reset_covers {
             self.covers.reset(None, cx)
         } else {
@@ -481,6 +504,7 @@ impl Artist {
             self.fetch_gen = self.fetch_gen.wrapping_add(1);
             self.fetches.clear();
             self.covers.cancel();
+            self.header.cancel();
             self.melting = false;
             let cancelled = std::mem::take(&mut self.in_flight_pictures);
             self.read_unread.portrait |= cancelled.portrait;
@@ -632,6 +656,9 @@ impl Artist {
             if let Some(name) = &artist.artist.name {
                 self.name = name.clone().into();
             }
+            if self.page.as_ref().and_then(|p| p.header_image_id) != artist.header_image_id {
+                self.header.reset(None, cx);
+            }
             self.page = Some(artist);
         }
         if let Some(shelves) = read.shelves {
@@ -667,7 +694,7 @@ impl Artist {
     /// from a portrait since replaced, is let go and the next is made for the
     /// size the box has then; so is the one a new one replaces, so a window
     /// resized narrow does not leave one behind at every width.
-    fn melt(&mut self, size: (u32, u32), cx: &mut Context<Self>) {
+    fn melt(&mut self, size: PortraitBox, cx: &mut Context<Self>) {
         self.wanted = Some(size);
         let Some(source) = &self.portrait else { return };
         if self.melting || self.melted.as_ref().is_some_and(|made| made.0 == size) {
@@ -678,7 +705,11 @@ impl Artist {
         let source = Arc::clone(source);
         let from = Arc::clone(&source);
         let made = self.net.rt().spawn(crate::covers::decode(move || {
-            Some(crate::banner::melted(&source, size.0, size.1))
+            Some(if size.round {
+                banner::round(&source, size.width, size.height)
+            } else {
+                banner::melted(&source, size.width, size.height)
+            })
         }));
         self.fetches.push(made.abort_handle());
         cx.spawn(async move |this, cx| {
@@ -765,6 +796,7 @@ impl Artist {
         // A portrait of another picture, or of none, is not kept meanwhile.
         self.forget_portrait(Some(window), cx);
         self.picture_failed = false;
+        self.missing_blur = false;
         let Some(art) = art else {
             self.blur_read += 1;
             self.soft_blurs(blur_radii(window), Some(window), cx);
@@ -822,6 +854,7 @@ impl Artist {
                     return;
                 }
                 page.in_flight_pictures.blurs = false;
+                page.missing_blur = blurs == Err(NoArt::Missing);
                 page.came_back(Picture::Blurs, blurs == Err(NoArt::Failed), since);
                 match blurs {
                     Ok(images) => {
@@ -849,13 +882,21 @@ impl Artist {
         .detach();
     }
 
+    // Allow for a picture twice as tall as it is wide in the 380-point box.
+    // Reserve the 2048-pixel bucket for wide headers.
+    fn portrait_bucket(&self, scale: f32) -> u32 {
+        let sizes = &self.net.image_sizes;
+        let end = sizes.partition_point(|&size| size <= 1024);
+        crate::net::bucket_in(sizes.split_at(end).0, (2. * 380. * scale).ceil() as u32)
+    }
+
     /// Fetch a sharper portrait only when the scale needs a different image bucket.
     fn sharpen(&mut self, art: Option<Id>, scale: f32, cx: &mut Context<Self>) -> bool {
         let before = self.pictured_scale;
         self.pictured_scale = scale;
         let Some(art) = art else { return false };
-        let portrait_px = |scale: f32| self.net.bucket((2. * 380. * scale).ceil() as u32);
-        let sharper = !self.picture_failed && portrait_px(before) != portrait_px(scale);
+        let sharper =
+            !self.picture_failed && self.portrait_bucket(before) != self.portrait_bucket(scale);
         if sharper {
             self.read_portrait(art, scale, cx);
         }
@@ -875,15 +916,8 @@ impl Artist {
         {
             self.pictures_in_flight += 1;
         }
-        // Their portrait stands at most 380 points wide at the banner's right
-        // end; with none, the cover their picture is stands in for it, so that
-        // every artist's circle on the wall has somewhere to fly to. It is
-        // kept at its own shape, and cropped to its box as it is made. It is
-        // asked for at twice the box's widest, so that a picture up to twice
-        // as tall as it is wide still covers the box sharply, as far as the
-        // server's largest size allows.
         let http = Arc::clone(&self.net.art);
-        let bucket = self.net.bucket((2. * 380. * scale).ceil() as u32);
+        let bucket = self.portrait_bucket(scale);
         let read = self.net.rt().spawn(async move {
             let bytes = http.get(art, bucket).await?;
             crate::covers::decode(move || crate::covers::decode_picture(&bytes))
@@ -916,7 +950,7 @@ impl Artist {
                         // The same picture read sharper is made again from
                         // this at the next render; the one shown stays until then.
                         if let Some(made) = page.melted.as_mut().filter(|_| again) {
-                            made.0 = (0, 0);
+                            made.0.width = 0;
                         }
                         page.portrait = Some(Arc::new(source));
                         page.picture_failed = false;
@@ -1099,6 +1133,7 @@ impl Artist {
     /// side by side as fit across `area` points.
     fn records(
         &mut self,
+        start: f32,
         area: f32,
         viewport: f32,
         window: &Window,
@@ -1132,8 +1167,8 @@ impl Artist {
         let head = scroll
             .head()
             .filter(|_| (self.measured_area - area).abs() <= 1.);
-        let mut y_min = banner::HEIGHT + banner::BELOW;
-        let mut y_max = banner::HEIGHT + banner::BELOW;
+        let mut y_min = start;
+        let mut y_max = start;
         let mut out = div().flex().flex_col().gap(px(PART_GAP));
         for line in lines {
             let mut row = div().flex().items_start().gap(px(SHELF_GAP));
@@ -1396,12 +1431,23 @@ impl Render for Artist {
         self.pictures(window, cx);
         self.menued = crate::menu::marked(window, cx);
         let (width, viewport) = viewport_of(window);
+        let header_id = self.page.as_ref().and_then(|p| p.header_image_id);
+        let header = header_id.and_then(|id| {
+            let bucket = self
+                .net
+                .bucket((width.max(3. * banner::HEIGHT) * pixels).ceil() as u32);
+            self.header.set_sizes(&[bucket]);
+            self.header
+                .fetch(&self.net, id.into(), bucket, cx, |page| &mut page.header);
+            self.header.get_any(id.into())
+        });
         // The portrait for its box in the banner, made again when that changes.
         self.melt(
-            (
-                (banner::portrait_wide(width) * pixels).round() as u32,
-                (banner::HEIGHT * pixels).round() as u32,
-            ),
+            PortraitBox {
+                width: (banner::portrait_wide(width) * pixels).round() as u32,
+                height: (banner::HEIGHT * pixels).round() as u32,
+                round: header.is_some(),
+            },
             cx,
         );
         // With Up next moving the page over, the page keeps to the room left
@@ -1415,6 +1461,10 @@ impl Render for Artist {
         let mut animating = frame.animating;
         let top = frame.shown;
 
+        let credits = self.page.as_ref().map_or_else(Vec::new, |page| {
+            credit::artist(page.portrait_source.as_ref(), page.header_source.as_ref())
+        });
+        let start = banner::HEIGHT + banner::BELOW + credit::HEIGHT * credits.len() as f32;
         let mut body = div()
             .pl(px(gutter))
             .pr(px(gutter + rail))
@@ -1441,7 +1491,7 @@ impl Render for Artist {
             } else {
                 content
             };
-            let records = self.records(area, viewport, window, cx);
+            let records = self.records(start, area, viewport, window, cx);
             let songs = if self.tracks.read(cx).is_empty() {
                 None
             } else {
@@ -1470,9 +1520,8 @@ impl Render for Artist {
             if beside {
                 // The column stays under the banner's strip as the records
                 // scroll, until what it stands beside has gone by.
-                let natural = banner::HEIGHT + banner::BELOW;
                 let room = (self.beside_height.get() - self.column.get()).max(0.);
-                let stays = (frame.top + STAYS_AT - natural).clamp(0., room);
+                let stays = (frame.top + STAYS_AT - start).clamp(0., room);
                 let column_height = Rc::clone(&self.column);
                 let left_height = Rc::clone(&self.beside_height);
                 body = body.child(
@@ -1529,7 +1578,21 @@ impl Render for Artist {
         let page_content = div()
             .flex()
             .flex_col()
-            .child(div().h(px(banner::HEIGHT + banner::BELOW)).flex_none())
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .h(px(start))
+                    .pt(px(banner::HEIGHT + 4.))
+                    .pl(px(gutter))
+                    .pr(px(gutter + rail))
+                    .children(
+                        credits
+                            .into_iter()
+                            .map(|c| ritornel_ui::reveal_focus(c.line())),
+                    ),
+            )
             .child(body)
             .child(div().h(px(48.)).flex_none());
 
@@ -1551,7 +1614,8 @@ impl Render for Artist {
             playable: artist.is_some_and(|artist| artist.artist.track_count > 0),
             backdrop: self.banner_blur.clone(),
             color: theme::deep(artist.and_then(|artist| artist.dominant_color)),
-            artist: true,
+            artist: Some(artist.map_or(self.artist_id.into(), |p| p.artist.artist_id)),
+            header,
             expects_portrait: self.expects_portrait(),
             portrait: self
                 .melted
@@ -1624,6 +1688,7 @@ mod tests {
     const PICTURE: Id = Id::from_bytes([2; 16]);
     /// A picture the pictures' server has none of.
     const NONE: Id = Id::from_bytes([3; 16]);
+    const HEADER: Id = Id::from_bytes([4; 16]);
     /// Portraits and blurs use separate buckets. No thumbnail is needed.
     const SIZES: [u32; 3] = [64, crate::blur::SIDE, 1024];
     const FACE: u32 = 64;
@@ -1702,7 +1767,7 @@ mod tests {
                 } else if lock(&self.failing).contains(&size) {
                     ("503 Service Unavailable", Vec::new())
                 } else {
-                    ("200 OK", jpeg())
+                    ("200 OK", jpeg(art == ImageId::from(HEADER).to_string()))
                 };
                 let mut held = self.held.subscribe();
                 self.unanswered.fetch_add(1, Ordering::SeqCst);
@@ -1748,9 +1813,9 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A small square picture, as the server makes them.
-    fn jpeg() -> Vec<u8> {
-        let picture = image::RgbImage::from_pixel(64, 64, image::Rgb([180, 110, 70]));
+    fn jpeg(wide: bool) -> Vec<u8> {
+        let width = if wide { 192 } else { 64 };
+        let picture = image::RgbImage::from_pixel(width, 64, image::Rgb([180, 110, 70]));
         let mut bytes = Vec::new();
         let encoded = image::codecs::jpeg::JpegEncoder::new(&mut bytes).encode_image(&picture);
         assert!(encoded.is_ok(), "the picture could not be made");
@@ -2663,6 +2728,174 @@ mod tests {
                 "late pre-restore read must not stamp catalog_revision 60 after hub return"
             );
         });
+    }
+
+    fn picture_answers(pages: &[(Option<Id>, Option<Id>)]) -> crate::places::tests::Answers {
+        let answers = crate::places::tests::Answers::default();
+        for (index, &(portrait, header)) in pages.iter().enumerate() {
+            let next = artist_read_answers(index as u64 + 1, "Ink");
+            let mut next = lock(&next);
+            for (method, answer) in next.iter_mut() {
+                if method == "artists.get"
+                    && let Ok(page) = answer
+                {
+                    let Some(page) = page.as_object_mut() else {
+                        unreachable!()
+                    };
+                    if let Some(id) = portrait {
+                        page.insert("imageId".into(), json!(ImageId::from(id)));
+                        page.insert("portrait".into(), json!(true));
+                        page.insert(
+                            "portraitSource".into(),
+                            json!({
+                                "source":"commons", "credit":"A. Ink · CC BY",
+                                "creditUrl":"https://example.org/face"
+                            }),
+                        );
+                    }
+                    if let Some(id) = header {
+                        page.insert("headerImageId".into(), json!(ImageId::from(id)));
+                        page.insert(
+                            "headerSource".into(),
+                            json!({
+                                "source":"fanarttv", "credit":"Fanart.tv",
+                                "creditUrl":"http://example.org/band"
+                            }),
+                        );
+                    }
+                }
+            }
+            lock(&answers).append(&mut next);
+        }
+        answers
+    }
+
+    fn changed(link: &Entity<Link>, revision: u64, cx: &mut gpui::VisualTestContext) {
+        link.update(cx, |l, cx| {
+            l.forward(
+                Event::Library(ritornel_contract::LibraryEvent {
+                    library_revision: revision,
+                    catalog_revision: 1,
+                    changed: vec![LibraryChange::Artwork],
+                }),
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn artist_header_tracks_the_open_page(cx: &mut gpui::TestAppContext) {
+        let answers = picture_answers(&[
+            (Some(PICTURE), None),
+            (Some(PICTURE), Some(HEADER)),
+            (None, Some(HEADER)),
+            (None, None),
+        ]);
+        let (client, calls) = crate::places::tests::scripted(answers, None);
+        let (pictures, address) = Pictures::start();
+        let sizes = ritornel_contract::IMAGE_SIZES.to_vec();
+        let net = Net::satellite(client, true).with_art(address, sizes);
+        let (page, link, cx) = open(net, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(850.)));
+        until(&page, cx, "made the portrait", |p| p.ready());
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("banner-blur").is_some());
+        assert!(cx.debug_bounds("banner-portrait").is_some());
+        assert!(cx.debug_bounds("artist-header").is_none());
+        assert!(cx.debug_bounds("header-credit").is_none());
+
+        changed(&link, 2, cx);
+        until(&page, cx, "made the wide header", |p| {
+            p.header.contains(HEADER, 2048) && p.melted.as_ref().is_some_and(|m| m.0.round)
+        });
+        assert!(cx.refresh().is_ok());
+        assert_eq!(pictures.asked(HEADER, 2048), 1);
+        let image = page.read_with(cx, |p, _| p.header.get_any(HEADER));
+        let size = image.unwrap_or_else(|| unreachable!()).size(0);
+        assert_eq!(size.width.0, 3 * size.height.0);
+        let banner = cx.debug_bounds("banner").unwrap_or_default();
+        assert_eq!(cx.debug_bounds("artist-header"), Some(banner));
+        assert!(cx.debug_bounds("banner-blur").is_none());
+        assert!(cx.debug_bounds("banner-portrait").is_some());
+        let mut bottom = banner.bottom();
+        for (id, url) in [
+            ("portrait-credit", "https://example.org/face"),
+            ("header-credit", "http://example.org/band"),
+        ] {
+            let line = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| unreachable!("missing {id}"));
+            assert!(line.top() >= bottom && line.size.width < banner.size.width);
+            bottom = line.bottom();
+            cx.simulate_click(line.center(), gpui::Modifiers::none());
+            assert_eq!(cx.opened_url().as_deref(), Some(url));
+        }
+
+        changed(&link, 3, cx);
+        until(&page, cx, "removed the portrait", |p| p.revision == 3);
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("banner-portrait").is_none());
+        assert!(cx.debug_bounds("portrait-credit").is_none());
+        assert!(cx.debug_bounds("artist-header").is_some());
+        assert!(cx.debug_bounds("header-credit").is_some());
+        assert_eq!(pictures.asked(HEADER, 2048), 1);
+
+        changed(&link, 4, cx);
+        until(&page, cx, "removed the header", |p| p.revision == 4);
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("banner-portrait").is_none());
+        assert!(cx.debug_bounds("artist-header").is_none());
+        assert!(cx.debug_bounds("header-credit").is_none());
+        assert!(cx.debug_bounds("banner-blur").is_some());
+        assert_eq!(calls.of("artists.get").len(), 4);
+    }
+
+    #[gpui::test]
+    fn missing_header_keeps_the_blended_portrait(cx: &mut gpui::TestAppContext) {
+        let answers = picture_answers(&[(Some(PICTURE), Some(NONE))]);
+        let (client, _) = crate::places::tests::scripted(answers, None);
+        let (pictures, address) = Pictures::start();
+        let sizes = ritornel_contract::IMAGE_SIZES.to_vec();
+        let net = Net::satellite(client, true).with_art(address, sizes);
+        let (page, _, cx) = open(net, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(850.)));
+        until(&page, cx, "settled the missing header", |p| {
+            pictures.asked(NONE, 2048) > 0 && !p.header.has_in_flight() && p.ready()
+        });
+        page.read_with(cx, |p, _| {
+            assert!(p.melted.as_ref().is_some_and(|m| !m.0.round));
+            assert_eq!(p.portrait_bucket(2.), 1024);
+        });
+        assert!(cx.refresh().is_ok());
+        assert!(cx.debug_bounds("banner-blur").is_some());
+    }
+
+    #[gpui::test]
+    fn artwork_retries_both_missing_pictures(cx: &mut gpui::TestAppContext) {
+        let answers = picture_answers(&[(Some(NONE), Some(NONE)); 2]);
+        let (client, _) = crate::places::tests::scripted(answers, None);
+        let (pictures, address) = Pictures::start();
+        let net = Net::satellite(client, true).with_art(address, SIZES.to_vec());
+        let (page, link, cx) = open(net, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(850.)));
+        for revision in [1, 2] {
+            if revision == 2 {
+                changed(&link, revision, cx);
+            }
+            until(&page, cx, "settled both 404s", |p| {
+                p.revision == revision
+                    && p.picture_failed
+                    && p.missing_blur
+                    && !p.header.has_in_flight()
+                    && p.pictures_in_flight == 0
+                    && pictures.all() >= 3 * revision as usize
+            });
+            assert!(cx.refresh().is_ok());
+            assert_eq!(pictures.asked(NONE, 1024), 2 * revision as usize);
+            assert_eq!(pictures.asked(NONE, BLURS), revision as usize);
+            assert!(cx.debug_bounds("banner-portrait").is_none());
+            assert!(cx.debug_bounds("artist-header").is_none());
+        }
     }
 
     /// A downloaded cover of one of the records raises no catalog revision.

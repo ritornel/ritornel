@@ -3,6 +3,7 @@
 //! the notice and the page have gone away.
 
 mod card;
+pub(crate) mod credit;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +18,7 @@ use gpui::{
 use ritornel_client::{Error, idempotency_key};
 use ritornel_contract::methods::{ArtworkChoose, ArtworkLook, ArtworkOffersCall, ArtworkUndo};
 use ritornel_contract::{
-    AlbumRef, ArtworkChoice, ArtworkChooseParams, ArtworkInForce, ArtworkKeyState,
+    AlbumRef, ArtistId, ArtworkChoice, ArtworkChooseParams, ArtworkInForce, ArtworkKeyState,
     ArtworkLookParams, ArtworkOffers, ArtworkOffersParams, ArtworkSubject, ArtworkTile,
     ArtworkTileKind, ArtworkUndoParams, DecisionId, ErrorCode, ReleaseId,
 };
@@ -29,6 +30,9 @@ use crate::notices::Notices;
 
 #[derive(Clone, Copy)]
 struct Labels {
+    choose: &'static str,
+    undo: &'static str,
+    own: &'static str,
     heading: &'static str,
     empty: &'static str,
     automatic: &'static str,
@@ -39,6 +43,9 @@ struct Labels {
 }
 
 const COVER: Labels = Labels {
+    choose: "Choose Cover",
+    undo: "Undo Cover Change",
+    own: "Files",
     heading: "Choose cover",
     empty: "No cover",
     automatic: "Use automatic cover",
@@ -46,6 +53,31 @@ const COVER: Labels = Labels {
     restored: "Automatic cover restored",
     picked: "Cover set to",
     changed: "Cover changed",
+};
+
+const PORTRAIT: Labels = Labels {
+    choose: "Choose Portrait",
+    undo: "Undo Portrait Change",
+    own: "Picture folder",
+    heading: "Choose portrait",
+    empty: "No picture",
+    automatic: "Use automatic portrait",
+    removed: "Portrait removed",
+    restored: "Automatic portrait restored",
+    picked: "Portrait set to",
+    changed: "Portrait changed",
+};
+
+const HEADER: Labels = Labels {
+    choose: "Choose Header",
+    undo: "Undo Header Change",
+    heading: "Choose header",
+    automatic: "Use automatic header",
+    removed: "Header removed",
+    restored: "Automatic header restored",
+    picked: "Header set to",
+    changed: "Header changed",
+    ..PORTRAIT
 };
 
 pub(crate) struct Artwork {
@@ -131,23 +163,58 @@ impl Artwork {
         entries: &mut Vec<Option<crate::menu::Entry>>,
         cx: &App,
     ) {
+        // Name the release on the page even if a group later changes its default.
+        let subject = ArtworkSubject::AlbumCover {
+            album: AlbumRef::Release { id: release },
+        };
+        Self::picture_menu(artwork, subject, entries, cx);
+    }
+
+    pub(crate) fn artist_menu(
+        artwork: Entity<Self>,
+        artist_id: ArtistId,
+        cx: &App,
+    ) -> Vec<Option<crate::menu::Entry>> {
+        let mut entries = Vec::new();
+        for subject in [
+            ArtworkSubject::ArtistPortrait { artist_id },
+            ArtworkSubject::ArtistHeader { artist_id },
+        ] {
+            Self::picture_menu(artwork.clone(), subject, &mut entries, cx);
+        }
+        entries
+    }
+
+    fn picture_menu(
+        artwork: Entity<Self>,
+        subject: ArtworkSubject,
+        entries: &mut Vec<Option<crate::menu::Entry>>,
+        cx: &App,
+    ) {
         use crate::menu::{SEPARATOR, item};
 
         let state = artwork.read(cx);
         if state.available(cx).is_none() {
             return;
         }
-        // Name the release on the page even if a group later changes its default.
-        let subject = ArtworkSubject::AlbumCover {
-            album: AlbumRef::Release { id: release },
+        let labels = match subject {
+            ArtworkSubject::AlbumCover { .. } => COVER,
+            ArtworkSubject::ArtistPortrait { .. } => PORTRAIT,
+            ArtworkSubject::ArtistHeader { .. } => HEADER,
         };
         let open = artwork.clone();
-        entries.push(SEPARATOR);
-        entries.push(item("Choose Cover", move |window, cx| {
-            open.update(cx, |state, cx| state.open(subject, COVER, window, cx));
+        let undo = state.decisions.iter().find(|(of, _)| *of == subject);
+        let adjacent_choices = matches!(subject, ArtworkSubject::ArtistHeader { .. })
+            && entries.len() == 1
+            && undo.is_none();
+        if !entries.is_empty() && !adjacent_choices {
+            entries.push(SEPARATOR);
+        }
+        entries.push(item(labels.choose, move |window, cx| {
+            open.update(cx, |state, cx| state.open(subject, labels, window, cx));
         }));
-        if let Some(&(_, id)) = state.decisions.iter().find(|(of, _)| *of == subject) {
-            entries.push(item("Undo Cover Change", move |_, cx| {
+        if let Some(&(_, id)) = undo {
+            entries.push(item(labels.undo, move |_, cx| {
                 artwork.update(cx, |state, cx| state.undo(subject, id, cx));
             }));
         }
