@@ -203,10 +203,10 @@
 # choice to keep the small one, in the catalogue (96), which own cover is small and gives way
 # to what in the domain (25), and what those take in the engine (4), the server (4), the
 # history (7), playback (5) and the desktop's chooser (1).
-# Finding artist pictures by release credits adds 489 lines. The catalog resolves
+# Finding artist pictures by release credits adds 493 lines. The catalog resolves
 # IDs and updates displays and choices (445), the engine reads release artists (35),
-# the domain checks placeholder names (4), and the server schedules lookups (5).
-max_shipped_loc = 253365
+# the domain checks placeholder names (8), and the server schedules lookups (5).
+max_shipped_loc = 253369
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -452,8 +452,8 @@ shipped = true
 # Which roles are a company's, who may have a portrait, and their policy add 89.
 # The search for a cover that is neither small nor far from square adds 131.
 # Which cover of the files is small, and that it gives way to no other small one, add 25.
-# Checking artist names against the identification placeholders adds 4.
-max_loc = 14217
+# Checking artist names against the artist placeholders adds 8.
+max_loc = 14221
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
