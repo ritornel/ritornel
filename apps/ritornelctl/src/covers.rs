@@ -19,6 +19,10 @@ use crate::cli::{AlbumCoverCommand, CoverArgs, CoverChooseArgs, CoverUndoArgs, E
 use crate::identification::on_same;
 use crate::server::{self, safe_text};
 
+/// The server says in a newer way what it is that shows a cover.
+const UNREADABLE: Error =
+    Error::Nothing("this version cannot read what the covers are for; use a newer version");
+
 pub(crate) fn cover(
     command: &AlbumCoverCommand,
     env: local::Env<'_>,
@@ -57,12 +61,16 @@ fn offers(args: &CoverArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<
 fn look(args: &CoverArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     let album = album(&args.album)?;
     let done = server::ask(&args.server, env, async |client| {
+        let Some(&target) = read(client, album).await?.target.known() else {
+            return Ok(None);
+        };
         let params = ArtworkLookParams {
             command_id: client::idempotency_key()?.into(),
-            target: read(client, album).await?.target,
+            target,
         };
-        client.call::<ArtworkLook>(&params).await
+        client.call::<ArtworkLook>(&params).await.map(Some)
     })?;
+    let done = done.ok_or(UNREADABLE)?;
     server::print(&args.server, out, &done, |done: &ArtworkLookResult| {
         if done.looking {
             let (album, on) = (&args.album, on_same(&args.server));
@@ -84,14 +92,18 @@ fn choose(args: &CoverChooseArgs, env: local::Env<'_>, out: &mut dyn Write) -> R
     };
     let done = server::ask(&args.server, env, async |client| {
         let ArtworkOffers { target, seen, .. } = read(client, album).await?;
+        let Some(&target) = target.known() else {
+            return Ok(None);
+        };
         let params = ArtworkChooseParams {
             command_id: client::idempotency_key()?.into(),
             target,
             seen,
             choice,
         };
-        client.call::<ArtworkChoose>(&params).await
+        client.call::<ArtworkChoose>(&params).await.map(Some)
     })?;
+    let done = done.ok_or(UNREADABLE)?;
     server::print(&args.server, out, &done, |done: &ArtworkChosen| {
         let (decision, on) = (done.decision_id, on_same(&args.server));
         format!("Chosen.\nUndo: ritornelctl album cover undo {decision}{on}\n")

@@ -166,15 +166,20 @@ pub fn tiles(
         (None, own)
     }));
     let picked = choices.chosen.as_ref().and_then(|of| of.picked.as_ref());
+    let shown = choices.chosen.as_ref().and_then(|of| of.shown.as_ref());
     let mut has_chosen = false;
     for at in policy.in_order(&asked) {
-        let Some(of) = offered(at) else { continue };
+        let Some(mut of) = offered(at) else { continue };
         // One tile stands for it, also while two offers of it are to be downloaded.
         let is_chosen = !has_chosen
             && picked.is_some_and(|picked| {
                 (&picked.source, &picked.asset) == (&of.by.source, &of.offer.reference)
             });
         has_chosen |= is_chosen;
+        if is_chosen {
+            // It may show from a file while its offer is to be downloaded again.
+            of.picture = of.picture.or(shown);
+        }
         let is_automatic = automatic == Some(at);
         let hash = of.picture.map(|of| of.hash);
         let seen_as = hash.map(|hash| *pixels.get(&hash).unwrap_or(&hash));
@@ -206,10 +211,9 @@ pub fn tiles(
     if let Some(picked) = picked
         && !has_chosen
     {
-        let shown = choices.chosen.as_ref().and_then(|of| of.shown.clone());
         tiles.push(Tile {
             id: PICKED.to_owned(),
-            picture: shown,
+            picture: shown.cloned(),
             pick: Some(picked.clone()),
             sources: vec![TileSource {
                 key: picked.source.clone(),
@@ -283,6 +287,16 @@ mod tests {
     /// The tiles of a matched album, on this medium, with these offers: each with the
     /// bytes and the pixels of its picture, or to be downloaded.
     fn of(medium: &str, offers: &[(Of, Option<(u8, u8)>)], picked: Option<Of>) -> Vec<Tile> {
+        showing(medium, offers, picked, None)
+    }
+
+    /// The same while the picked picture shows, which has these bytes.
+    fn showing(
+        medium: &str,
+        offers: &[(Of, Option<(u8, u8)>)],
+        picked: Option<Of>,
+        shown: Option<u8>,
+    ) -> Vec<Tile> {
         let id = |scheme: &str, value: &str| Identifier {
             scheme: scheme.to_owned(),
             value: value.to_owned(),
@@ -369,7 +383,7 @@ mod tests {
             chosen: picked.map(|picked| ChosenCover {
                 id: Id::from_bytes([2; 16]),
                 picked: Some(picked),
-                shown: None,
+                shown: shown.map(picture),
             }),
             library_revision: 1,
             seen: String::new(),
@@ -432,6 +446,20 @@ mod tests {
         ];
         let tiles = of("CD", &offers, Some((KeyKind::Release, "front")));
         assert_eq!(chosen(&tiles), [true, false]);
+    }
+
+    /// The cache has lost it, and a file of another album is the same picture.
+    #[test]
+    fn chosen_tile_has_the_picture_that_shows_while_its_offer_waits() {
+        let offers = [
+            ((KeyKind::Release, "front"), None),
+            ((KeyKind::Release, "back"), None),
+        ];
+        let tiles = showing("CD", &offers, Some((KeyKind::Release, "back")), Some(7));
+        assert_eq!(assets(&tiles), ["front", "back"]);
+        assert_eq!(chosen(&tiles), [false, true]);
+        let pictures: Vec<_> = tiles.into_iter().map(|tile| tile.picture).collect();
+        assert_eq!(pictures, [None, Some(picture(7))]);
     }
 
     /// Another source stands for the tile, and what was picked is no tile of its own.

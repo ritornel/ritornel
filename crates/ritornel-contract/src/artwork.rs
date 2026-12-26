@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumRef, CommandId, DecisionId, ImageId, Receipt, ReleaseId};
+use crate::{AlbumRef, CommandId, DecisionId, ImageId, OpenValue, Receipt, ReleaseId};
 
 open_enum! {
     /// Which cover an album shows, and why.
@@ -179,8 +179,10 @@ pub struct ArtworkOffersParams {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct ArtworkOffers {
-    /// What this is about, which `artwork.look` and `artwork.choose` take.
-    pub target: ArtworkTarget,
+    /// What this is about, which `artwork.look` and `artwork.choose` take. It is kept
+    /// whole when it is one that this side cannot read, which neither call can be made
+    /// for.
+    pub target: OpenValue<ArtworkTarget>,
     /// Stands for all that a choice would rest on. `artwork.choose` takes it.
     pub seen: String,
     /// The pictures in order, that of the files first.

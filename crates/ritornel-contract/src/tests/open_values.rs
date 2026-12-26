@@ -11,6 +11,7 @@ use super::{FROM_SERVER, SUPPORT_ROOTS, TO_SERVER, document};
 /// The types an answer holds only through an `OpenValue`, and what they are
 /// made of that nothing else in an answer holds.
 const WRAPPED: &[&str] = &[
+    "ArtworkTarget",
     "DeviceFormat",
     "DeviceHiRes",
     "DeviceLossyTarget",
@@ -165,6 +166,7 @@ fn every_wrapped_type_is_reached_only_through_an_open_value() {
 fn open_values_sit_at_the_outermost_answer_positions_only() {
     let document = document(false);
     let expected = [
+        "ArtworkOffers.target",
         "DeviceDetail.rules",
         "DeviceFormatOffer.format",
         "DeviceSettings.format",
@@ -236,9 +238,9 @@ fn reach_rule_stops_at_open_values_and_follows_everything_else() {
     assert_eq!(positions, set(&["Answer.list", "Answer.open"]));
 }
 
-/// What a later server answers `devices.get`, `jobs.list`, `server.settings`
-/// and `server.status` with, holding a codec, an MP3 mode, a predicate, a
-/// rule's role and a job's target this contract does not know.
+/// What a later server answers `artwork.offers`, `devices.get`, `jobs.list`,
+/// `server.settings` and `server.status` with, holding a kind of picture, a codec, an
+/// MP3 mode, a predicate, a rule's role and a job's target this contract does not know.
 /// `scripts/tests/contract-swift.swift` reads the same file.
 const LATER_ANSWERS: &str = include_str!("later-answers.json");
 
@@ -252,9 +254,10 @@ fn whole<T: serde::de::DeserializeOwned + serde::Serialize>(answer: &Value) -> T
 #[test]
 fn later_answers_read_and_written_back_whole() {
     use crate::transcode::Profile;
-    use crate::{DeviceDetail, JobsList, ServerSettings, ServerStatus};
+    use crate::{ArtworkOffers, DeviceDetail, JobsList, ServerSettings, ServerStatus};
     let later: Value = serde_json::from_str(LATER_ANSWERS).unwrap();
     for (method, result) in [
+        ("artwork.offers", "ArtworkOffers"),
         ("devices.get", "DeviceDetail"),
         ("jobs.list", "JobsList"),
         ("server.settings", "ServerSettings"),
@@ -267,6 +270,9 @@ fn later_answers_read_and_written_back_whole() {
         let targets = profiles.values().map(|profile| profile.target.known());
         targets.map(|target| target.is_some()).collect()
     };
+
+    let offers: ArtworkOffers = whole(&later["artwork.offers"]);
+    assert_eq!(offers.target.known(), None);
 
     let device: DeviceDetail = whole(&later["devices.get"]);
     assert_eq!(device.settings.format.known(), None);

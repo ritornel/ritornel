@@ -156,13 +156,13 @@
 # when a source is asked again in the domain (24), the replica's table and the word
 # for the change in the store (8), and the two services' own descriptions (4).
 # Reading the playing song again in one place takes 4 from playback.
-# Choosing an album's cover adds 2,410: the look at one album ahead of all else, how
+# Choosing an album's cover adds 2,463: the look at one album ahead of all else, how
 # far each service is, the download of a picked cover and the four calls in the
-# server (906), the choices in the ledger, what shows by them and what a choice
-# rests on in the catalogue (835), one tile for each picture in the engine (209),
-# the types of the calls (213), the commands in ritornelctl (222), and what runs at
+# server (907), the choices in the ledger, what shows by them and what a choice
+# rests on in the catalogue (874), one tile for each picture in the engine (212),
+# the types of the calls (213), the commands in ritornelctl (232), and what runs at
 # the end of a catalog projection in the store (25).
-max_shipped_loc = 247171
+max_shipped_loc = 247224
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -294,15 +294,15 @@ shipped = true
 # Showing who made an album adds 176.
 # Showing how far the online lookups are adds 135.
 # Showing how far the covers are adds 28.
-# Listing and choosing the covers of an album adds 222.
-max_loc = 9739
+# Listing and choosing the covers of an album adds 232.
+max_loc = 9749
 
 [crates."apps/server"]
 baseline_loc = 37911
 shipped = true
 # Fetching covers adds 905 (46281 -> 47186), which takes the rest of the allowance.
-# Choosing a cover adds 906: the look, the states, picked covers and the calls.
-max_loc = 48092
+# Choosing a cover adds 907: the look, the states, picked covers and the calls.
+max_loc = 48093
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -387,8 +387,8 @@ shipped = true
 # Which albums a cover is wanted for, the check of a late answer or picture,
 # hiding a cover, also when its match is undone or replaced, where one comes from,
 # and which releases are still to be identified add 286.
-# Choices of a cover, what shows by them, and one download for one picture add 835.
-max_loc = 18348
+# Choices of a cover, what shows by them, and one download for one picture add 874.
+max_loc = 18387
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -397,8 +397,8 @@ shipped = true
 # Handing on the types that covers are stored by adds 2.
 # What an album still is that a cover was found by, and what is stored of an offer,
 # add 54, and the covers of a service that is not asked any more 29.
-# The tiles of the pictures that an album can show add 209.
-max_loc = 12708
+# The tiles of the pictures that an album can show add 212.
+max_loc = 12711
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0

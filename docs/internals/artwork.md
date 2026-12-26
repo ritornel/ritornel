@@ -37,7 +37,7 @@ itunes.barcode.on = false
 
 A listener can see every cover that there is for an album, also for one with art of its own, and choose one. `artwork.offers`, `artwork.look`, `artwork.choose` and `artwork.undo` are the calls (["Choosing a cover" in `docs/internals/contract.md`](contract.md#choosing-a-cover)), and `ritornelctl album cover` makes them.
 
-**One picture is one tile** (`cover_tiles::tiles`). The files' own art is the first and is never joined with another. The offers follow in the order of `CoverPolicy::in_order`. Those whose pictures have the same size and pixels (`picture_cache.pixel_hash`) are one tile, which names every source once. The first offer in the order stands for the tile: its picture is shown, and picking the tile picks it. Pictures that only look alike stay apart, as do offers that were not downloaded, whose pixels nobody knows. Where two of those are the picked picture, the first is the chosen one. An offer that was dropped has no tile, and neither has one that was found by what the album is not any more. A picked cover that is offered no longer has a tile of its own at the end.
+**One picture is one tile** (`cover_tiles::tiles`). The files' own art is the first and is never joined with another. The offers follow in the order of `CoverPolicy::in_order`. Those whose pictures have the same size and pixels (`picture_cache.pixel_hash`) are one tile, which names every source once. The first offer in the order stands for the tile: its picture is shown, and picking the tile picks it. Pictures that only look alike stay apart, as do offers that were not downloaded, whose pixels nobody knows. Where two of those are the picked picture, the first is the chosen one, and it has the picture that shows if a file has the same. An offer that was dropped has no tile, and neither has one that was found by what the album is not any more. A picked cover that is offered no longer has a tile of its own at the end.
 
 **`artwork.look` asks everybody** (`artwork/look.rs`). The background task stops at the first cover and passes over an album that has art. A look asks by every key that has no answer, or one that is too old, and downloads every picture that was offered, so that its size is the picture's own and the same picture is known as such.
 
@@ -56,7 +56,7 @@ A choice is a row of `curation_decision` of the kind `cover_choice`, written as 
 | In the record | What it is for |
 |---|---|
 | `items` | The files it was said about: every file of the release that is not retired, by its `source_item` row |
-| `releaseId` | The release that had them then. Nothing goes by it |
+| `releaseId` | The release that had them then. No choice is found by it |
 | `choice` | `picture`, or `none` for no cover |
 | `over` | The hash of the files' own art that it was made over. Left out where they had none |
 | `source`, `asset`, `address` | The service, its own name for the picture, and where that is. They are enough to download it again with no offer left |
@@ -68,14 +68,14 @@ A choice is a row of `curation_decision` of the kind `cover_choice`, written as 
 **What shows is projected** into `artwork_display`, as a row with `override_own = 1` (`project_choices`): in the transaction of every choice, in that of every catalog projection (`ProjectedHook`), as a scan may have changed the files or their art, and at start.
 
 - **Nothing replaces a pick.** While the cache does not have its bytes, the row names no picture and the album shows none. The task downloads it by what the record says, whether its match stands and its offer is there or not. A service that cannot be reached is tried again after an hour. One that has the picture no more is not asked again in this run, unless a listener looks. `pickState` of `artwork.offers` says what is in the way.
-- **The cache keeps what was picked,** also while the choice waits. Which picture that is stands in an offer of its own, with the `key_kind` `picked` and the ID of the choice as its key (`PICKED`), for as long as the choice stands and the cache has the bytes. So a pick finds its picture again also when its record has no hash and its offer is gone. That offer is no tile, and no automatic cover rests on it.
+- **The cache keeps what was picked,** also while the choice waits. Which picture that is stands in an offer of its own, with the `key_kind` `picked` and the ID of the choice as its key (`PICKED`), for as long as the choice stands and the cache or a file has the bytes. So a pick finds its picture again also when its record has no hash and its offer is gone. That offer is no tile, and no automatic cover rests on it. A choice that stands without one, in force or not, gets it back at start and after an undo if the cache has the bytes in its record (`Covers::show_held_picks`).
 - **A picture is had from the cache or from a file as it is now.** An `image` row that only an earlier revision of a file still has does not count (`HAS_A_FILE`).
 - **A refused match,** another one, or an offer that goes leaves the choice as it is.
 - **It is no evidence.** The mark that says whether albums are to be identified again passes over these rows (`evidence_key`).
 
 **Going back to the automatic cover** withdraws the choice. So does picking the files' own art. Where they have none, the first downloaded cover in the order shows from the same write on, also with lookups off.
 
-**Undo puts back what an act changed.** It withdraws a choice and writes again those that this one had withdrawn, or writes again the one that going back to the automatic cover withdrew. It is refused as `plan_stale` once another choice was made for any of the files, also for one that only a choice to be put back was about. What was found since is no reason to refuse it. A pick that is put back shows from the cache if that still has the bytes in its record, and is downloaded otherwise.
+**Undo puts back what an act changed.** It withdraws a choice and writes again those that this one had withdrawn, or writes again the one that going back to the automatic cover withdrew. It is refused as `plan_stale` once another choice was made for any of the files, also for one that only a choice to be put back was about. What was found since is no reason to refuse it. A pick that is put back shows from the cache if that still has the bytes in its record, also when it waits first or the server stops right after the undo, and is downloaded otherwise.
 
 **A listener acts on what they were shown.** `seen` stands for the release, its files, its names and match, their own art, the offers with their pictures, the choices that share a file, the picture of a pick in force, and the tiles with their sources (`CoverChoices::seen`, `Tiles::seen`). The write of a choice compares it in its transaction, all but the tiles, which are worked out from the rest.
 
@@ -86,7 +86,7 @@ Three tables in `library.db` have it. Each row goes by a subject: what the pictu
 | Table | A row is | Goes when |
 |---|---|---|
 | `artwork_lookup` | What a source said when it was asked by one key: it has pictures, or none. A source that could not say has no row. | The match that the key came from is refused. Its offers go with it |
-| `artwork_offer` | One picture of such an answer: its reference, address, credit, and how far its download is (`pending`, `stored` or `dropped`) | Its lookup goes, or a new answer to the same key is without it. That of a pick goes with its choice, or once the cache has lost the picture |
+| `artwork_offer` | One picture of such an answer: its reference, address, credit, and how far its download is (`pending`, `stored` or `dropped`) | Its lookup goes, or a new answer to the same key is without it. That of a pick goes with its choice, or once the cache has lost the picture and no file has it |
 | `artwork_display` | The downloaded picture that shows for a subject, or that a listener chose what does (`override_own`) | No stored offer that counts has its picture any more, or the cache has lost the bytes. An override goes only with its choice |
 
 What is wanted and what shows are apart. The first two say what there is to download, and are the same whatever the cache holds. A row of `artwork_display` names a picture only once the cache has a file of the right length for it (`Covers::show_fetched_cover`), and showing what shows already writes nothing.
@@ -116,7 +116,7 @@ A picture that was downloaded has an `image` row, as any other has, with its col
 
 No backup has the cache or its index, so a restored hub has every row and none of the bytes.
 
-- **At start,** before anything is served, `Covers::reconcile_displayed_artwork` compares the pictures that the library names with those that the cache holds. The missing ones are taken from `artwork_display` and their offers wait again, in one write of the library. The row of a picked cover stays, without its picture, unless a file that is there or an artist's portrait is the same one, which is served from there. When none is missing, nothing is written.
+- **At start,** before anything is served, `Covers::reconcile_displayed_artwork` compares the pictures that the library names with those that the cache holds. The missing ones are taken from `artwork_display` and their offers wait again, in one write of the library. The row of a picked cover stays, without its picture, unless a file that is there or an artist's portrait is the same one, which is served from there. Its `picked` offer stays too, as the record may not say which bytes were picked. When none is missing and every pick has the picture that the cache has for it, nothing is written.
 - **While running,** a render that finds a picture's file gone, or with other bytes, does the same for that one and answers that there is no such cover. That is a 404 and not a failure. So does `Covers::show_fetched_cover` for a picture that was stored and is gone before it shows.
 
 What the sources said stays in both cases, so with lookups on only the pictures are asked for again. `ritornel-diff on-demand` expects the write of the first start (["Comparing an on-demand backup" in `docs/internals/cutover.md`](cutover.md#comparing-an-on-demand-backup)).

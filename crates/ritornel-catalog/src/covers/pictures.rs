@@ -159,19 +159,25 @@ impl Covers {
         })
     }
 
-    /// Has each pick show that names no picture and whose bytes are held all the same:
-    /// one that was put back once nothing else in the library had them.
+    /// Has the picks that stand keep their pictures where the cache has them all the
+    /// same, and those in force show: one that was put back once nothing else in the
+    /// library had its picture. One that waits has it for when it is in force.
     pub fn show_held_picks(
         &self,
         library: &Catalog,
         servers: &ServerStore,
     ) -> Result<(), CoverError> {
         let _using = self.pictures.using()?;
-        for pick in library.missing_picks()? {
-            let hash = pick.picked.hash.as_deref().and_then(hex::decode_array);
-            let Some(hash) = hash.filter(|hash| self.holds(servers, hash).unwrap_or(false)) else {
+        self.project_picks(library, servers)
+    }
+
+    /// The same, with [`Pictures::using`] or [`Pictures::changing`] held.
+    fn project_picks(&self, library: &Catalog, servers: &ServerStore) -> Result<(), CoverError> {
+        let mut found = HashMap::new();
+        for (choice, hash) in library.unheld_picks()? {
+            if !self.holds(servers, &hash)? {
                 continue;
-            };
+            }
             let facts = servers.read(|connection| {
                 let facts = connection.query_row(
                     "SELECT mime_type, width, height, size_bytes FROM picture_cache
@@ -190,9 +196,9 @@ impl Covers {
                 )?;
                 Ok(facts)
             })?;
-            library.store_picked_picture(&pick, &facts)?;
+            found.insert(choice, facts);
         }
-        Ok(())
+        Ok(library.project_cover_choices(found)?)
     }
 
     /// Keeps a picture, which the library is told of by `name`.
@@ -323,8 +329,9 @@ impl Covers {
     /// Checks every downloaded picture that the library names against the cache,
     /// before the hub serves any. One whose bytes are gone, as after a restore,
     /// shows no longer and can be downloaded again, and nothing takes the place of one
-    /// that a listener picked. The library is written once for all of them, and not at
-    /// all when none is gone.
+    /// that a listener picked. The library is written once for all of them. A pick whose
+    /// picture is there and that the library names none for has it again, in another
+    /// write. Nothing is written where all is as it should be.
     pub fn reconcile_displayed_artwork(
         &self,
         library: &Catalog,
@@ -361,7 +368,7 @@ impl Covers {
         lost.extend(indexed.into_keys());
         lost.retain(|hash| !held.contains(hash));
         self.let_go(library, servers, lost.into_iter().collect())?;
-        Ok(library.project_cover_choices()?)
+        self.project_picks(library, servers)
     }
 
     /// The bytes of the picture `art`, if it was downloaded and is held. When the

@@ -1060,14 +1060,14 @@ async fn cover_is_chosen_through_a_satellite() {
         let offers = desk_client.call::<ArtworkOffersCall>(&of).await.unwrap();
         let look = ArtworkLookParams {
             command_id: key().into(),
-            target: offers.target,
+            target: *offers.target.known().unwrap(),
         };
         let looked = desk_client.call::<ArtworkLook>(&look).await.unwrap();
         // The hub of a test may ask nobody.
         assert!(!looked.looking);
         let choose = ArtworkChooseParams {
             command_id: key().into(),
-            target: offers.target,
+            target: *offers.target.known().unwrap(),
             seen: offers.seen,
             choice: ArtworkChoice::None {},
         };

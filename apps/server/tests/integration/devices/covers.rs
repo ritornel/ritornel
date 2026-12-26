@@ -284,7 +284,7 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         let offers = rig.offers().await;
         let look = ArtworkLookParams {
             command_id: key().into(),
-            target: offers.target,
+            target: *offers.target.known().unwrap(),
         };
         assert!(rig.client.call::<ArtworkLook>(&look).await.unwrap().looking);
         let offers = loop {
@@ -303,7 +303,7 @@ async fn choice_over_own_art_leaves_devices_as_they_are() {
         ] {
             let choose = ArtworkChooseParams {
                 command_id: key().into(),
-                target: offers.target,
+                target: *offers.target.known().unwrap(),
                 seen: rig.offers().await.seen,
                 choice,
             };

@@ -72,7 +72,7 @@ enum Shows {
 struct Record {
     /// The files that it was said about, by their rows and in that order.
     items: Vec<i64>,
-    /// The release that had them then, by its row. Nothing goes by it.
+    /// The release that had them then, by its row. No choice is found by it.
     release_id: i64,
     #[serde(flatten)]
     shows: Shows,
@@ -156,7 +156,7 @@ fn in_force(connection: &Connection, release: i64) -> Result<Option<Standing>, E
     Ok(newest_first.find(|choice| now.is_met_by(&choice.record)))
 }
 
-/// The pictures of picks that the cache has, each by the ID of its choice.
+/// The pictures of picks that the cache or a file has, each by the ID of its choice.
 fn held(connection: &Connection) -> Result<BTreeMap<Id, i64>, Error> {
     let mut held = BTreeMap::new();
     let mut all = connection
@@ -170,7 +170,7 @@ fn held(connection: &Connection) -> Result<BTreeMap<Id, i64>, Error> {
     Ok(held)
 }
 
-/// Keeps which picture the cache has for a pick, by its choice. So it is known for as
+/// Keeps which picture there is for a pick, by its choice. So it is known for as
 /// long as both last, whatever becomes of its offer. `release` is any that it was
 /// found for.
 fn hold(
@@ -345,6 +345,32 @@ pub(crate) fn project_choices(write: &Write<'_>) -> Result<(), Error> {
     }
     prune(connection, &held.into_values().collect())?;
     Ok(())
+}
+
+/// Keeps a picture that the cache has for a pick, and for the offers of it that wait.
+fn keep(
+    write: &Write<'_>,
+    release: i64,
+    (choice, picked): (Id, &PickedCover),
+    picture: &NewImage,
+) -> Result<i64, Error> {
+    let image = image_row(write, picture)?;
+    write.connection().execute(
+        "UPDATE artwork_offer
+         SET status = 'stored', image_id = ?4, updated_at_ms = ?5, rev = ?6
+         WHERE subject_kind = 'album_cover' AND entity_id = ?1 AND source = ?2
+           AND reference = ?3 AND status = 'pending'",
+        (
+            release,
+            &picked.source,
+            &picked.asset,
+            image,
+            write.now_ms(),
+            write.rev(),
+        ),
+    )?;
+    hold(write, release, (choice, picked), image)?;
+    Ok(image)
 }
 
 /// A picture that the library has a row of.
@@ -667,12 +693,40 @@ impl Catalog {
         })
     }
 
-    /// Has what shows follow the choices, where it does not. Nothing is written where
-    /// it does.
-    pub(crate) fn project_cover_choices(&self) -> Result<(), Error> {
-        let projected = self.write_artwork(|write| {
+    /// The picks that stand, also those that wait, of which it is not kept which picture
+    /// there is: the ID of each choice, and the hash in its record.
+    pub(crate) fn unheld_picks(&self) -> Result<Vec<(Id, ContentHash)>, Error> {
+        self.read_snapshot(|connection| {
+            let held = held(connection)?;
+            let mut unheld = standing(connection)?;
+            unheld.retain(|choice| !held.contains_key(&choice.id));
+            let unheld = unheld.into_iter().filter_map(|choice| {
+                let Shows::Picture(picked) = choice.record.shows else {
+                    return None;
+                };
+                Some((choice.id, hex::decode_array(&picked.hash?)?))
+            });
+            Ok(unheld.collect())
+        })
+    }
+
+    /// Has what shows follow the choices, where it does not, once `found` is kept: the
+    /// pictures that the cache has for [some of them](Self::unheld_picks). Nothing is
+    /// written where all is as it should be.
+    pub(crate) fn project_cover_choices(&self, found: HashMap<Id, NewImage>) -> Result<(), Error> {
+        let projected = self.write_artwork(move |write| {
+            let connection = write.connection();
+            let before = connection.total_changes();
+            let held = held(connection)?;
+            for Standing { id, record, .. } in standing(connection)? {
+                if let (Shows::Picture(picked), Some(picture)) = (&record.shows, found.get(&id))
+                    && !held.contains_key(&id)
+                {
+                    keep(write, record.release_id, (id, picked), picture)?;
+                }
+            }
             project_choices(write)?;
-            Ok((!write.touched().is_empty()).then(String::new))
+            Ok((connection.total_changes() > before).then(String::new))
         });
         projected.map(drop)
     }
@@ -726,22 +780,7 @@ impl Catalog {
             {
                 return Ok(None);
             }
-            let image = image_row(write, &picture)?;
-            connection.execute(
-                "UPDATE artwork_offer
-                 SET status = 'stored', image_id = ?4, updated_at_ms = ?5, rev = ?6
-                 WHERE subject_kind = 'album_cover' AND entity_id = ?1 AND source = ?2
-                   AND reference = ?3 AND status = 'pending'",
-                (
-                    release,
-                    &of.picked.source,
-                    &of.picked.asset,
-                    image,
-                    write.now_ms(),
-                    write.rev(),
-                ),
-            )?;
-            hold(write, release, (of.decision, &of.picked), image)?;
+            let image = keep(write, release, (of.decision, &of.picked), &picture)?;
             project_choices(write)?;
             write.touch(InvalidationSet::ARTWORK);
             Ok(Some(image_id(connection, image)?.to_string()))

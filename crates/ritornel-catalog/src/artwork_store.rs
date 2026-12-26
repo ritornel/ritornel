@@ -11,7 +11,7 @@ use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
 use crate::cover_decisions::project_choices;
-use crate::covers::{FetchedPicture, image_id, image_row};
+use crate::covers::{FetchedPicture, HAS_A_FILE, image_id, image_row};
 use crate::credit_store::{MatchIds, matches};
 use crate::curation_store::release_row;
 use crate::identification::public_id;
@@ -123,8 +123,8 @@ const STATUSES: [(&str, Picture); 3] = [
 ];
 
 /// What the picture of a listener's pick is stored by, in place of the name of a
-/// [`KeyKind`]. The cache has it, whether a source still offers it or not. No other
-/// read of the offers has it, so it is no tile and no cover to fall back on.
+/// [`KeyKind`]. The cache or a file has it, whether a source still offers it or not. No
+/// other read of the offers has it, so it is no tile and no cover to fall back on.
 pub(crate) const PICKED: &str = "picked";
 
 /// The offers of a release that wait for the same download as the one of row `?1`: a
@@ -301,9 +301,8 @@ pub(crate) fn settle(write: &Write<'_>, release: i64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Deletes the pictures of these rows that nothing in the library has any more, and
-/// says how many.
-pub(crate) fn prune(connection: &Connection, images: &BTreeSet<i64>) -> Result<usize, Error> {
+/// Deletes the pictures of these rows that nothing in the library has any more.
+pub(crate) fn prune(connection: &Connection, images: &BTreeSet<i64>) -> Result<(), Error> {
     let mut unused = connection.prepare_cached(
         "DELETE FROM image AS p
          WHERE p.id = ?1
@@ -313,11 +312,10 @@ pub(crate) fn prune(connection: &Connection, images: &BTreeSet<i64>) -> Result<u
            AND NOT EXISTS (SELECT 1 FROM artist_image WHERE image_id = p.id)
            AND NOT EXISTS (SELECT 1 FROM release WHERE display_image_id = p.id)",
     )?;
-    let mut pruned = 0;
     for image in images {
-        pruned += unused.execute([image])?;
+        unused.execute([image])?;
     }
-    Ok(pruned)
+    Ok(())
 }
 
 /// Takes away what was found by a match of a release that is refused now, by the
@@ -701,12 +699,13 @@ impl Catalog {
     /// Takes these pictures from every offer and release that has them, in one
     /// write: the cache does not hold them any more. The offers can be downloaded
     /// again, and a release whose picture a listener picked shows none until then,
-    /// unless a file of the library has the same one to serve. What sources said
-    /// stays.
+    /// unless a file of the library has the same one to serve: the pick keeps it, as
+    /// its record may not say which bytes it is. What sources said stays.
     pub(crate) fn forget_pictures(&self, lost: Vec<ContentHash>) -> Result<(), Error> {
         self.write_artwork(move |write| {
             let connection = write.connection();
-            let (mut images, mut changed) = (BTreeSet::new(), 0);
+            let before = connection.total_changes();
+            let mut images = BTreeSet::new();
             for hash in &lost {
                 let image: Option<i64> = connection
                     .prepare_cached("SELECT id FROM image WHERE content_hash = ?1")?
@@ -714,10 +713,14 @@ impl Catalog {
                     .optional()?;
                 let Some(image) = image else { continue };
                 // Its offer goes with it.
-                changed += connection.execute(
-                    "DELETE FROM artwork_lookup
-                     WHERE key_kind = ?2 AND lookup_key IN (
-                       SELECT lookup_key FROM artwork_offer WHERE image_id = ?1 AND key_kind = ?2)",
+                connection.execute(
+                    &format!(
+                        "DELETE FROM artwork_lookup
+                         WHERE key_kind = ?2 AND lookup_key IN (
+                           SELECT o.lookup_key FROM artwork_offer o
+                           JOIN image p ON p.id = o.image_id
+                           WHERE p.id = ?1 AND o.key_kind = ?2 AND NOT {HAS_A_FILE})"
+                    ),
                     (image, PICKED),
                 )?;
                 let hidden = connection.execute(
@@ -727,18 +730,18 @@ impl Catalog {
                 if hidden > 0 {
                     write.touch(InvalidationSet::ARTWORK);
                 }
-                changed += hidden;
-                changed += connection.execute(
+                connection.execute(
                     "UPDATE artwork_offer
                      SET status = 'pending', image_id = NULL, updated_at_ms = ?2, rev = ?3
-                     WHERE image_id = ?1",
-                    (image, write.now_ms(), write.rev()),
+                     WHERE image_id = ?1 AND key_kind <> ?4",
+                    (image, write.now_ms(), write.rev(), PICKED),
                 )?;
                 images.insert(image);
             }
             project_choices(write)?;
-            changed += prune(connection, &images)?;
-            Ok((changed > 0).then(String::new))
+            prune(connection, &images)?;
+            // Also where only the choices had something to write.
+            Ok((connection.total_changes() > before).then(String::new))
         })?;
         Ok(())
     }

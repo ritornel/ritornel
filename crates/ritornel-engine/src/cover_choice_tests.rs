@@ -412,29 +412,90 @@ fn picture_of_an_earlier_revision_does_not_stand_in_for_a_lost_pick() {
     is_missing(&rig);
 }
 
+fn execute(rig: &Rig, sql: &'static str) {
+    let request = WriteRequest {
+        method: "test.execute",
+        command: None,
+        client: None,
+    };
+    let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    let written = rig.library.write(scoped, move |write| {
+        assert_eq!(write.connection().execute(sql, [])?, 1);
+        Ok(String::new())
+    });
+    written.unwrap();
+}
+
+/// The picture of the pick is an artist's portrait too, in a folder of those.
+fn portray(rig: &Rig) {
+    execute(
+        rig,
+        "INSERT INTO artist_image (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+         SELECT (SELECT min(id) FROM artist), 'portrait', d.image_id,
+                (SELECT min(id) FROM source), 'portrait.png', 'name', d.rev
+         FROM artwork_display d WHERE d.override_own = 1",
+    );
+}
+
 /// It is in a folder of portraits, and served from there.
 #[test]
 fn pick_that_is_a_portrait_too_outlasts_the_cache() {
     let (rig, covers, of) = album(&["front"]);
     choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
-    let request = WriteRequest {
-        method: "test.portrait",
-        command: None,
-        client: None,
-    };
-    let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
-    let portrait = rig.library.write(scoped, |write| {
-        write.connection().execute(
-            "INSERT INTO artist_image
-               (artist_id, kind, image_id, folder_id, path, matched_by, rev)
-             SELECT (SELECT min(id) FROM artist), 'portrait', (SELECT id FROM image),
-                    (SELECT min(id) FROM source), 'portrait.png', 'name', ?1",
-            [write.rev()],
-        )?;
-        Ok(String::new())
-    });
-    portrait.unwrap();
+    portray(&rig);
     lose_pictures(&rig, &covers);
+    assert_eq!(chosen(&rig), ["front"]);
+}
+
+/// It was picked before it was downloaded, so the choice does not say that a file of the
+/// album has the very picture.
+#[test]
+fn hashless_pick_that_a_file_has_too_outlasts_the_cache() {
+    let (mut rig, covers, of) = album(&["front", "back"]);
+    let green = png(90, [20, 200, 30]);
+    std::fs::write(rig.root().join("Tin Weather/cover.png"), &green).unwrap();
+    rig.scan();
+    choose(&rig, of, picked("back", None)).unwrap();
+    let art = store(&rig, &covers, &offer(of, KeyKind::Names, "back"), green);
+    assert!(art.is_some());
+    lose_pictures(&rig, &covers);
+    let at = rig.revision();
+    lose_pictures(&rig, &covers);
+    assert_eq!(rig.revision(), at);
+    assert_eq!(
+        (on_the_wall(&rig), chosen(&rig)),
+        (art, vec!["back".into()])
+    );
+    // Its offer is to be downloaded again all the same.
+    let status = "SELECT status FROM artwork_offer WHERE key_kind = 'names'";
+    assert_eq!(rig.rows(status), ["pending", "pending"]);
+}
+
+/// Once the portrait is gone as well, nobody has its bytes.
+#[test]
+fn hashless_pick_is_a_portrait_for_as_long_as_that_lasts() {
+    let (rig, covers, of) = album(&["front", "back"]);
+    choose(&rig, of, picked("back", None)).unwrap();
+    let back = offer(of, KeyKind::Names, "back");
+    let art = store(&rig, &covers, &back, png(90, [20, 200, 30])).unwrap();
+    portray(&rig);
+    lose_pictures(&rig, &covers);
+    assert_eq!(on_the_wall(&rig), Some(art));
+    execute(&rig, "DELETE FROM artist_image");
+    let served = covers.render(&rig.library, &rig.server, art, 64);
+    assert!(served.is_err());
+    assert_eq!(chosen(&rig), ["-"]);
+    assert_eq!(rig.library.missing_picks().unwrap().len(), 1);
+}
+
+/// What shows was behind the choices, and the lost picture is one that no offer has.
+#[test]
+fn choices_are_projected_when_only_they_have_something_to_write() {
+    let (rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    execute(&rig, "DELETE FROM artwork_display");
+    let lost = covers.while_held(&rig.library, &rig.server, &[[7; 32]], || Ok(()));
+    assert_eq!(lost.unwrap(), None);
     assert_eq!(chosen(&rig), ["front"]);
 }
 
@@ -468,6 +529,68 @@ fn pick_that_is_put_back_shows_from_the_cache() {
     let art = on_the_wall(&rig).unwrap();
     let served = covers.render(&rig.library, &rig.server, art, 64);
     served.unwrap();
+}
+
+/// The pick was replaced, and nothing in the library has its picture.
+fn replaced_pick(rig: &Rig, of: Id) -> Id {
+    choose(rig, of, picked("front", Some(png(80, RED)))).unwrap();
+    answer(&rig.library, of, KeyKind::Names, &[]);
+    choose(rig, of, CoverChoice::Nothing).unwrap();
+    assert_eq!(images(rig), "0");
+    decision(rig, of)
+}
+
+fn is_served(rig: &Rig, covers: &Covers) {
+    let art = on_the_wall(rig).unwrap();
+    let served = covers.render(&rig.library, &rig.server, art, 64);
+    served.unwrap();
+    assert_eq!(chosen(rig), ["front"]);
+}
+
+/// The album has got art of its own by the time that the pick is put back.
+#[test]
+fn pick_that_is_put_back_while_it_waits_shows_from_the_cache() {
+    let (mut rig, covers, of) = album(&["front"]);
+    let none = replaced_pick(&rig, of);
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(50, [20, 30, 220])).unwrap();
+    rig.scan();
+    undo(&rig, none, Vec::new()).unwrap();
+    covers.show_held_picks(&rig.library, &rig.server).unwrap();
+    assert!(!is_in_force(&rig, of));
+    std::fs::remove_file(&file).unwrap();
+    rig.scan();
+    is_served(&rig, &covers);
+}
+
+/// The server stopped right after the undo was written.
+#[test]
+fn pick_that_is_put_back_shows_from_the_cache_after_a_restart() {
+    let (rig, covers, of) = album(&["front"]);
+    undo(&rig, replaced_pick(&rig, of), Vec::new()).unwrap();
+    assert_eq!(chosen(&rig), ["-"]);
+    let check = || covers.reconcile_displayed_artwork(&rig.library, &rig.server);
+    check().unwrap();
+    is_served(&rig, &covers);
+    let at = rig.revision();
+    check().unwrap();
+    assert_eq!(rig.revision(), at);
+}
+
+/// The same while the album has art of its own.
+#[test]
+fn waiting_pick_that_is_put_back_is_kept_by_a_restart() {
+    let (mut rig, covers, of) = album(&["front"]);
+    let none = replaced_pick(&rig, of);
+    let file = rig.root().join("Tin Weather/cover.png");
+    std::fs::write(&file, png(50, [20, 30, 220])).unwrap();
+    rig.scan();
+    undo(&rig, none, Vec::new()).unwrap();
+    let check = covers.reconcile_displayed_artwork(&rig.library, &rig.server);
+    check.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    rig.scan();
+    is_served(&rig, &covers);
 }
 
 /// It was picked before it was downloaded, so the choice does not say which bytes it
