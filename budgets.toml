@@ -162,7 +162,8 @@
 # rests on in the catalogue (874), one tile for each picture in the engine (212),
 # the types of the calls (213), the commands in ritornelctl (232), and what runs at
 # the end of a catalog projection in the store (25).
-max_shipped_loc = 247224
+# The desktop artwork chooser, Undo and the album page's source credit add 946.
+max_shipped_loc = 248170
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -271,7 +272,8 @@ shipped = true
 # Passing over changed credits adds 5.
 # Marking the app when it runs on a development sandbox adds 63.
 # Reading covers again once others were downloaded adds 69.
-max_loc = 60491
+# Choosing a cover, undoing the choice and crediting its source add 946.
+max_loc = 61437
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

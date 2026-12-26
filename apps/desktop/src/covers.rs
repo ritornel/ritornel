@@ -656,6 +656,16 @@ pub(crate) fn decode_picture(jpeg: &[u8]) -> Option<image::RgbaImage> {
     )
 }
 
+/// Keep both dimensions and hand GPUI the pixels in BGRA order.
+fn decode_scan(jpeg: &[u8]) -> Option<(RenderImage, usize)> {
+    let mut pixels = decode_picture(jpeg)?;
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let bytes = pixels.len();
+    Some((RenderImage::new(vec![image::Frame::new(pixels)]), bytes))
+}
+
 /// A picture cut square as `object-fit: cover` shows it in a square: at the
 /// middle across, and `down` of the way down (0.3 for `center 30%`, as the
 /// artist's banner cuts their portrait, so that a tall portrait keeps its
@@ -983,7 +993,7 @@ enum Bound {
     Bytes { max: usize, guard: u64 },
 }
 
-/// Shared on-demand square-cover cache with per-request in-flight tokens,
+/// Shared on-demand picture cache with per-request in-flight tokens,
 /// backoff or immediate retry, DPI-variant cleanup, protected-set retention,
 /// and explicit eviction bounds.
 #[derive(Default)]
@@ -1004,9 +1014,18 @@ pub(crate) struct ImageCache {
     bound: Bound,
     immediate_retry: bool,
     reject_unkept: bool,
+    uncropped: bool,
 }
 
 impl ImageCache {
+    /// The chooser shows the entire scan, even when it is not square.
+    pub(crate) fn scans() -> Self {
+        Self {
+            uncropped: true,
+            ..Self::default()
+        }
+    }
+
     /// Entry-count bounded tick-LRU cache with backoff retries.
     pub(crate) fn lru_count(max_entries: usize) -> Self {
         Self {
@@ -1354,9 +1373,19 @@ impl ImageCache {
         };
         let http = Arc::clone(&net.art);
         let sizes = net.image_sizes.clone();
-        let read = net
-            .rt()
-            .spawn(async move { fetch_square(&http, &sizes, art, px).await });
+        let uncropped = self.uncropped;
+        let read = net.rt().spawn(async move {
+            if uncropped {
+                let bytes = http.get(art, crate::net::bucket_in(&sizes, px)).await?;
+                decode(move || decode_scan(&bytes))
+                    .await
+                    .ok_or(NoArt::Missing)
+            } else {
+                fetch_square(&http, &sizes, art, px)
+                    .await
+                    .map(|(image, _, bytes)| (image, bytes))
+            }
+        });
         self.fetches.push(read.abort_handle());
         cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -1366,7 +1395,7 @@ impl ImageCache {
                         art,
                         px,
                         token,
-                        res.map(|(image, _, bytes)| (Arc::new(image), bytes)),
+                        res.map(|(image, bytes)| (Arc::new(image), bytes)),
                         Instant::now(),
                     ),
                     Err(_) => {
@@ -2272,6 +2301,22 @@ mod shape_tests {
 
     fn green(pixel: Option<[u8; 4]>) -> bool {
         matches!(pixel, Some([b, g, r, _]) if g > 200 && r < 60 && b < 60)
+    }
+
+    #[test]
+    fn scans_keep_both_edges() {
+        for (w, h) in [(100, 300), (300, 100)] {
+            let decoded = decode_scan(&banded(w, h));
+            assert!(decoded.is_some());
+            let Some((image, bytes)) = decoded else {
+                return;
+            };
+            let size = image.size(0);
+            assert_eq!((size.width.0, size.height.0), (w as i32, h as i32));
+            assert_eq!(bytes, (w * h * 4) as usize);
+            assert!(green(at(&image, w as usize, 10, 2)));
+            assert!(red(at(&image, w as usize, 10, h as usize / 2)));
+        }
     }
 
     #[test]
