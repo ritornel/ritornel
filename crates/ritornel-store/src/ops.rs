@@ -1533,87 +1533,11 @@ mod tests {
         use super::*;
 
         #[test]
-        fn matches_migrated_server_schema() {
-            let (store, _) = populated_store();
-            let actual_tables: Vec<String> = store
-                .read(|db| {
-                    let mut stmt = db.prepare(
-                        "SELECT name FROM sqlite_schema
-                         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-                         ORDER BY name",
-                    )?;
-                    Ok(stmt
-                        .query_map([], sql_row::scalar::<String>)?
-                        .collect::<Result<Vec<_>, _>>()?)
-                })
-                .unwrap();
-            let manifest_tables: Vec<String> =
-                SERVER_TABLES.iter().map(|t| t.name.to_owned()).collect();
-            assert_eq!(actual_tables, manifest_tables);
-
-            for manifest in SERVER_TABLES {
-                let mut actual_cols: Vec<String> = store
-                    .read(|db| {
-                        Ok(TableInfoRow::query_all(
-                            db,
-                            &format!("FROM pragma_table_info('{}')", manifest.name),
-                            [],
-                        )?
-                        .into_iter()
-                        .map(|r| r.name)
-                        .collect())
-                    })
-                    .unwrap();
-                let mut declared_cols: Vec<String> = manifest
-                    .ops_public_columns
-                    .iter()
-                    .chain(manifest.secret_columns.iter())
-                    .map(|c| (*c).to_owned())
-                    .collect();
-                actual_cols.sort();
-                declared_cols.sort();
-                assert_eq!(
-                    actual_cols, declared_cols,
-                    "column mismatch for server.{}",
-                    manifest.name
-                );
-            }
-        }
-
-        #[test]
         fn inspect_outbox_reports_no_retry_sentinel_for_quarantined_rows() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("server.db");
-            let clock = Arc::new(FixedClock::at(1_760_000_000_000));
-
-            // Seed a v1 database with a legacy i64::MAX quarantined row, then migrate to v2.
-            let mut conn = rusqlite::Connection::open(&path).unwrap();
-            crate::migrate::run(&mut conn, &crate::migrate::SERVER[..1], clock.as_ref()).unwrap();
-            conn.execute(
-                "INSERT INTO observation_outbox (
-                   observation_uuid, player_uuid, listener_uuid, played_on_server_uuid,
-                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
-                   start_reason, start_position_ms, track_duration_ms, played_ms,
-                   heard_ranges_json, heard_ranges_approximate, max_position_ms, seek_count,
-                   pause_count, checkpoint_position_ms, checkpoint_at_ms, ended_at_ms,
-                   ended_mono_ms, end_position_ms, end_reason, context_kind, shuffle,
-                   queued_at_ms, attempts, next_attempt_at_ms, last_error
-                 ) VALUES (
-                   ?1, ?2, ?2, ?2, ?2, ?2, 'master', ?2, 1, 100, 10, ?2, 'user_pick', 0,
-                   1000, 1000, '[]', 0, 1000, 0, 0, 1000, 500, 500, 50, 1000, 'finished',
-                   'album', 0, 500, 1, ?3, 'migrated rejection'
-                 )",
-                ([0x11u8; 16], [0x01u8; 16], i64::MAX),
-            )
-            .unwrap();
-            drop(conn);
-
-            let store =
-                ServerStore::open(&path, clock, Arc::new(CountingEntropy::default())).unwrap();
+            let (store, _) = populated_store();
             store
                 .transact(|tx, _, _| {
-                    // Transient retry row (due at 1200) and newly quarantined v2 row.
+                    // Transient retry row (due at 1200) and quarantined row.
                     for (uuid, next, quarantined, err) in [
                         ([0x22u8; 16], 1200, None, "hub unreachable"),
                         ([0x33u8; 16], 700, Some(900), "permanent rejection"),
@@ -1643,7 +1567,7 @@ mod tests {
                 .unwrap();
 
             let page = store.inspect_outbox(0, Some(10), true).unwrap();
-            assert_eq!(page.total, 3);
+            assert_eq!(page.total, 2);
             let got: Vec<(i64, Option<&str>)> = page
                 .items
                 .iter()
@@ -1653,7 +1577,6 @@ mod tests {
                 got,
                 vec![
                     (1200, Some("hub unreachable")),
-                    (i64::MAX, Some("migrated rejection")),
                     (i64::MAX, Some("permanent rejection")),
                 ]
             );

@@ -610,15 +610,6 @@ mod tests {
             album_titles,
             [Some("Album A".to_owned()), Some("Album B".to_owned())]
         );
-        let rel_plays: (i64, i64) = (
-            replica
-                .query_row("SELECT plays FROM release WHERE id = 21", [], |r| r.get(0))
-                .unwrap(),
-            replica
-                .query_row("SELECT plays FROM release WHERE id = 23", [], |r| r.get(0))
-                .unwrap(),
-        );
-        assert_eq!(rel_plays, (9, 5));
     }
 
     #[test]

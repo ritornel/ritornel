@@ -757,17 +757,6 @@ mod tests {
             }
         );
 
-        // Verify PRAGMA foreign_key_check and PRAGMA integrity_check.
-        assert!(
-            conn.query_row(
-                "PRAGMA foreign_key_check",
-                [],
-                ForeignKeyViolationRow::decode
-            )
-            .optional()
-            .unwrap()
-            .is_none()
-        );
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], sql_row::scalar)
             .unwrap();

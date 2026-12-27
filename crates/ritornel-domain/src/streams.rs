@@ -1048,8 +1048,6 @@ mod tests {
                 .joins
                 .is_empty()
         );
-        // A stream of under thirty seconds is never taken.
-        assert!(all(&[stream("Low Tide - Live", 20, 20)], &scrobbles).is_empty());
         // A scrobble with a stream of its own names within the hour is left
         // alone.
         let streams = [

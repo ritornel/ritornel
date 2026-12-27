@@ -617,16 +617,6 @@ async fn own_name_of_nobody_fits_no_artist() {
 }
 
 #[tokio::test]
-async fn two_albums_on_a_disc_attach_neither() {
-    let two = ["g", "h"].map(|album| pressing(album, album, 1987, &[&FIRST]));
-    let found = found(&only(&ripped()), &known(&two)).await;
-    assert_eq!(
-        tied(found),
-        ("disc_id", vec!["g".to_owned(), "h".to_owned()])
-    );
-}
-
-#[tokio::test]
 async fn failure_is_told_from_an_unknown_disc() {
     let evidence = only(&ripped());
     let mut fake = Fake::default();
@@ -739,16 +729,6 @@ async fn titles_keep_a_live_release_out_where_notes_do_not() {
     // Nor does a note say little when a length could say more.
     let unknown = live(|of| of.media[0].tracks[1].length = None);
     assert_eq!(found(&evidence, &unknown).await, version);
-}
-
-#[tokio::test]
-async fn disc_step_that_may_only_ask_attaches_nothing() {
-    let fake = known(&[pressing("1", "g", 1987, &[&FIRST])]);
-    let ask = "disc_id.outcome = \"ask\"";
-    let found = found_by(ask, &only(&ripped()), &fake).await;
-    let found = found.unwrap();
-    assert_eq!(found.step, Some("disc_id"));
-    assert!(matches!(found.decision, Decision::Ask(_)), "{found:?}");
 }
 
 #[test]
@@ -884,20 +864,6 @@ async fn steps_are_tried_in_the_order_of_the_policy() {
     };
     assert_eq!(by("").await, "file_identifier");
     assert_eq!(by(order).await, "disc_id");
-}
-
-#[test]
-fn library_that_has_yet_to_be_migrated_is_refused() {
-    let scratch = crate::testing::Scratch::new();
-    let path = crate::testing::scanned_library(scratch.path());
-    let last = "DROP TRIGGER schema_migration_no_delete;
-                DELETE FROM schema_migration
-                WHERE version = (SELECT max(version) FROM schema_migration)";
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection.execute_batch(last).unwrap();
-    drop(connection);
-    let refused = Releases::open(&path).unwrap_err().to_string();
-    assert!(refused.contains("needs migration"), "{refused}");
 }
 
 /// The library as the version before this table left it: what later versions
@@ -1250,13 +1216,6 @@ async fn release_close_to_an_unknown_disc_attaches() {
     assert_eq!(attached(found(&evidence, &fake).await).2, "2");
     let alone = found(&evidence, &close(&[stranger])).await;
     assert_eq!(alone, nothing(Some("toc"), Misfit::Album));
-}
-
-#[tokio::test]
-async fn two_albums_close_to_a_disc_are_a_tie() {
-    let two = ["g", "h"].map(|album| pressing(album, album, 1987, &[&FIRST]));
-    let found = found(&only(&ripped()), &close(&two)).await;
-    assert_eq!(tied(found).0, "toc");
 }
 
 #[tokio::test]

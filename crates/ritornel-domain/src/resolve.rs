@@ -2,13 +2,8 @@
 //! resolution" in docs/internals/identity.md.
 //!
 //! One ladder serves every policy; a [`Policy`] is the numbers and switches
-//! it decides by. Policy 2 is policy 1 with four
-//! values changed after it was tuned on a real library: accents folded,
-//! both disc rules on, and a match on tags alone bound across two albums
-//! only when the lengths agree almost exactly
-//! ([`Policy::tags_bind_across_albums`],
-//! [`Policy::across_albums_within_ms`]). Policy 3 weighs eligible runner-ups
-//! independently and reads part numbers as version markers only on songs.
+//! it decides by. Each field of [`Policy`] says what it switches, and scans use
+//! [`Policy::current`].
 //!
 //! Items are taken in first-seen order, and each sees only what the items
 //! before it said. A recording is made by the first item that binds to
@@ -215,7 +210,7 @@ impl Policy {
         }
     }
 
-    /// Policy 2: policy 1 with the four choices its tuning on a real
+    /// Policy 2: policy 1 with the choices its tuning on a real
     /// library recommended. The free duration band stays at 2 s.
     pub fn v2() -> Self {
         Self {

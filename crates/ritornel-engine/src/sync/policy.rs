@@ -135,7 +135,6 @@ impl Policy {
 pub struct PurposeDefaults {
     /// The codecs it is taken to play.
     pub plays: Vec<&'static str>,
-    /// Its format.
     pub format: DeviceFormat,
     /// The longest side of its pictures.
     pub cover_px: u32,

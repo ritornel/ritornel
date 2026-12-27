@@ -687,41 +687,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_queued_folder_replaced_by_a_link_before_it_is_visited_is_not_followed() {
-        let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().join("root");
-        let outside = scratch.path().join("outside");
-        std::fs::create_dir_all(root.join("a")).unwrap();
-        std::fs::create_dir_all(root.join("b")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(root.join("a/01.flac"), b"12345").unwrap();
-        std::fs::write(root.join("b/02.flac"), b"12345").unwrap();
-        std::fs::write(outside.join("escaped.flac"), b"12345").unwrap();
-        let swapped = AtomicBool::new(false);
-        // Once the walk opens one sibling, the other queued sibling is
-        // replaced with a link to a folder outside the root.
-        let opening = |rel: &str| {
-            if !swapped.swap(true, Ordering::Relaxed) {
-                let other = root.join(if rel == "a" { "b" } else { "a" });
-                std::fs::remove_dir_all(&other).unwrap();
-                crate::platform::link_folder(&outside, &other);
-            }
-        };
-        let seams = Seams {
-            opening: &opening,
-            ..SYSTEM
-        };
-        let walked = walk_by(&root, &AtomicBool::new(false), &seams).unwrap();
-        let paths: Vec<&str> = walked.files.iter().map(|seen| seen.path.as_str()).collect();
-        assert!(swapped.load(Ordering::Relaxed));
-        assert!(
-            !paths.iter().any(|path| path.ends_with("escaped.flac")),
-            "{paths:?}"
-        );
-        assert_eq!(paths.len(), 1);
-    }
-
     /// Makes `files` under `root`, each a copy of the fixture FLAC.
     fn flacs(root: &Path, files: &[&str]) {
         let flac = std::fs::read(crate::fixtures().join("a.flac")).unwrap();

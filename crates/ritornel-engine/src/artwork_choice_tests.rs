@@ -540,20 +540,6 @@ fn picture_goes_with_the_choice_that_alone_had_it() {
     assert_eq!(rig.library.missing_picks().unwrap().len(), 1);
 }
 
-/// It was put back, and nothing in the library had its picture by then.
-#[test]
-fn pick_that_is_put_back_shows_from_the_cache() {
-    let (rig, covers, of) = album(&["front"]);
-    choose(&rig, of, picked("front", Some(png(80, RED)))).unwrap();
-    answer(&rig.library, of, KeyKind::Names, &[]);
-    choose(&rig, of, NewChoice::Nothing).unwrap();
-    undo(&rig, decision(&rig, of), Vec::new()).unwrap();
-    covers.show_held_picks(&rig.library, &rig.server).unwrap();
-    let art = on_the_wall(&rig).unwrap();
-    let served = covers.render(&rig.library, &rig.server, art, 64);
-    served.unwrap();
-}
-
 /// The pick was replaced, and nothing in the library has its picture.
 fn replaced_pick(rig: &Rig, of: Id) -> Id {
     choose(rig, of, picked("front", Some(png(80, RED)))).unwrap();

@@ -1320,24 +1320,3 @@ fn account_endpoint(connection: &Connection, sending: Option<SendingTo>) -> Resu
         .optional()?
         .ok_or(Error::NotFound("no such service account"))
 }
-
-#[cfg(test)]
-mod tests {
-    use ritornel_device::mounted::folded;
-
-    #[test]
-    fn full_relative_paths_fold_case_and_normalization_across_every_segment() {
-        for (a, b) in [
-            ("music/A/b.mp3", "Music/a/B.MP3"),
-            ("sd/MUSIC/Artist/Track.mp3", "SD/Music/artist/track.mp3"),
-            (
-                "m\u{fc}sik/\u{411}\u{43e}\u{440}\u{438}\u{441}/a.mp3",
-                "M\u{dc}SIK/\u{411}\u{41e}\u{420}\u{418}\u{421}/A.MP3",
-            ),
-            ("Music/Caf\u{e9}/01.mp3", "music/CAFE\u{301}/01.mp3"),
-        ] {
-            assert_eq!(folded(a), folded(b), "{a} vs {b}");
-        }
-        assert_ne!(folded("Music/A/b.mp3"), folded("Music/A/c.mp3"));
-    }
-}

@@ -610,7 +610,6 @@ impl HistorySearchIndex {
         let mut ordered_hids: Vec<i64> = heard_artists.keys().copied().collect();
         ordered_hids.sort_unstable();
 
-        // ---- 1. Artists ----
         check_warm_cancelled(cancel)?;
         let artist_plays = count_keyed_plays(connection, ARTIST_TALLIES_ALL, listener)
             .map_err(|e| map_interrupted(e, cancel))?;
@@ -672,7 +671,6 @@ impl HistorySearchIndex {
         let artist_exact = artist_eb.finish();
         let artist_by_ha_id = IdMap::from_pairs(artist_hid_pairs, NO_IDX);
 
-        // ---- 2. Albums ----
         check_warm_cancelled(cancel)?;
         let album_targets =
             load_heard_album_targets(connection).map_err(|e| map_interrupted(e, cancel))?;
@@ -802,7 +800,6 @@ impl HistorySearchIndex {
         let album_exact = album_eb.finish();
         let album_by_hid = IdMap::from_pairs(album_hid_pairs, NO_IDX);
 
-        // ---- 3. Songs ----
         check_warm_cancelled(cancel)?;
         let (row_to_artist_slot, slot_artist_is_unbound, slot_hids) =
             build_artist_slots(&heard_artists, &ordered_hids);
@@ -1888,7 +1885,6 @@ fn hydrate_song_winners(
     }
     let need_when = filter.when.is_some();
 
-    // 1. Bound winners via `SONGS_BOUND_PAGE_DETAIL`.
     if !bound_rec_to_slot.is_empty() {
         let mut query_recs: Vec<i64> = bound_rec_to_slot.keys().copied().collect();
         query_recs.sort_unstable();
@@ -1931,7 +1927,6 @@ fn hydrate_song_winners(
         }
     }
 
-    // 2. Unbound winners with artists via `SONGS_UNBOUND_ARTIST_DETAIL`.
     if !needed_slots.is_empty() {
         let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ARTIST_DETAIL)?;
         let c_pe = stmt.column_index("pe_id")?;
@@ -1995,7 +1990,7 @@ fn hydrate_song_winners(
         }
     }
 
-    // 3. Resolve non-`scrobble_subject` title spellings only for winning plays.
+    // Resolve non-`scrobble_subject` title spellings only for winning plays.
     if !state.fallback_title_pes.is_empty() {
         let mut pe_to_slot: FastHashMap<i64, usize> = FastHashMap::default();
         let mut pe_ids: Vec<i64> = Vec::with_capacity(state.fallback_title_pes.len());
@@ -2031,7 +2026,6 @@ fn hydrate_song_winners(
         }
     }
 
-    // 5. Hydrate recording metadata, album rows, cover art, and unbound artists.
     let bound_meta = load_bound_songs_meta(connection, &bound_cids)?;
     let mut needed_albums: BTreeSet<i64> = BTreeSet::new();
     for counts in &state.albums {

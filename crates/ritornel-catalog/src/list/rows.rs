@@ -62,8 +62,6 @@ fn credits(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, Credit>
     Ok(credits)
 }
 
-// ---------------------------------------------------------------- artists
-
 /// One of an artist's records, as the Albums list shows it.
 struct ArtistTile {
     /// The release it shows.
@@ -226,8 +224,6 @@ pub(super) fn track_counts(
     )?;
     Ok(counts)
 }
-
-// ---------------------------------------------------------------- albums
 
 struct ShownRelease {
     public_id: Id,
@@ -490,8 +486,6 @@ fn for_each_formats(
         },
     )
 }
-
-// ---------------------------------------------------------------- songs
 
 struct Appearance {
     public_id: Id,

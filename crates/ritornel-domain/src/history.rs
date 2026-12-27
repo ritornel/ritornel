@@ -99,7 +99,6 @@ pub struct PlayRule {
     pub longer_than_ms: i64,
     /// The share of the track that must be played, as a fraction.
     pub share_numerator: i64,
-    /// See `share_numerator`.
     pub share_denominator: i64,
     /// Playing this much counts whatever the track's length.
     pub enough_ms: i64,
@@ -145,7 +144,6 @@ macro_rules! text_enum {
         }
 
         impl $name {
-            /// Every value.
             pub const ALL: &[Self] = &[$(Self::$variant,)*];
 
             /// The value as the schema writes it.
@@ -423,7 +421,6 @@ pub struct Received {
 /// One listen, as derivation reads it: its envelope and its detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listen {
-    /// The observation's key.
     pub observation: ObservationKey,
     /// The endpoint that reported it.
     pub endpoint: EndpointKey,
@@ -469,7 +466,6 @@ pub struct Listen {
 /// reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
-    /// The observation's key.
     pub observation: ObservationKey,
     /// The endpoint that reported it.
     pub endpoint: EndpointKey,
@@ -488,14 +484,12 @@ pub struct Import {
     pub key: Vec<u8>,
     /// The artist and the title, as the source spelled them.
     pub artist: String,
-    /// See `artist`.
     pub title: String,
 }
 
 /// One of Spotify's streams in force, as derivation reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamImport {
-    /// The observation's key.
     pub observation: ObservationKey,
     /// The endpoint that reported it.
     pub endpoint: EndpointKey,
@@ -543,7 +537,6 @@ impl LogClock {
 /// and makes no play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceLine {
-    /// The observation's key.
     pub observation: ObservationKey,
     /// The endpoint of the log.
     pub endpoint: EndpointKey,
@@ -578,7 +571,6 @@ pub struct DeviceLine {
 /// One play counted by a device's play counter, as derivation reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceCounter {
-    /// The observation's key.
     pub observation: ObservationKey,
     /// The endpoint of the device.
     pub endpoint: EndpointKey,
@@ -605,7 +597,6 @@ pub struct Binding {
 /// The zone a listener was in over a range of time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeZonePeriod {
-    /// Whose.
     pub listener: ListenerKey,
     /// The zone, by its IANA name.
     pub zone_name: String,
@@ -715,9 +706,7 @@ pub struct RecordingOverride {
 /// One correction: an observation of its own, with what it targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Correction {
-    /// The correction's observation.
     pub observation: ObservationKey,
-    /// What it does.
     pub verb: Verb,
     /// The observations it targets: for `revoke`, the corrections it
     /// undoes.
@@ -803,7 +792,6 @@ pub struct PlayTime {
 pub struct Play {
     /// The observations that support it, the primary first.
     pub observations: Vec<(ObservationKey, Role)>,
-    /// Whose play it is.
     pub listener: ListenerKey,
     /// The recording, when the source item is bound.
     pub recording: Option<RecordingKey>,
@@ -812,7 +800,6 @@ pub struct Play {
     /// The source item of the file that was heard first, or of what an
     /// import names.
     pub source_item: SourceItemKey,
-    /// When.
     pub time: PlayTime,
     /// Audio rendered, over the whole chain. Unknown for an import.
     pub played_ms: Option<i64>,
@@ -820,7 +807,6 @@ pub struct Play {
     pub track_duration_ms: Option<i64>,
     /// What became of it.
     pub outcome: Outcome,
-    /// Whether it counts.
     pub counts: bool,
     /// What decided that.
     pub count_basis: CountBasis,

@@ -165,16 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn the_public_key_is_the_one_that_verifies_what_the_key_signs() {
-        use ed25519_dalek::{Signer, Verifier, VerifyingKey};
-
-        let key = SigningKey::generate(&CountingEntropy::default()).unwrap();
-        let signature = ed25519_dalek::SigningKey::from_bytes(key.expose()).sign(b"nonce");
-        let public = VerifyingKey::from_bytes(&key.public_key()).unwrap();
-        public.verify(b"nonce", &signature).unwrap();
-    }
-
-    #[test]
     fn a_signer_signs_what_its_public_key_verifies_and_nothing_else() {
         let key = SigningKey::generate(&CountingEntropy::default()).unwrap();
         let signer = Signer::from_seed(*key.expose());

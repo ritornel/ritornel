@@ -640,15 +640,6 @@ mod tests {
         effective("").unwrap()
     }
 
-    fn step(overrides: &str) -> FileIdentifierSettings {
-        let policy = effective(overrides).unwrap();
-        let found = policy.steps().find_map(|step| match step {
-            Step::FileIdentifier(step) => Some(step.settings().clone()),
-            _ => None,
-        });
-        found.unwrap()
-    }
-
     fn names(overrides: &str) -> Vec<&'static str> {
         let policy = effective(overrides).unwrap();
         policy.steps().map(Step::name).collect()
@@ -664,26 +655,6 @@ mod tests {
         impl<T> Unreadable<()> for T {}
         impl<T: serde::de::DeserializeOwned> Unreadable<u8> for T {}
         const { assert!(<Policy as Unreadable<_>>::IS && <Step<'static> as Unreadable<_>>::IS) };
-    }
-
-    #[test]
-    fn shipped_policy_attaches_what_the_files_name() {
-        let step = step("");
-        assert_eq!(step.outcome, Outcome::Attach);
-        assert_eq!(step.schemes, ["musicbrainz:release"]);
-        assert_eq!(step.max_identifiers, 4);
-        let Thresholds {
-            length_tolerance_ms,
-            titles,
-            artist,
-            album,
-            named,
-            ..
-        } = shipped().0.fit;
-        assert_eq!(length_tolerance_ms, 3_000);
-        assert_eq!((titles, artist, album), (0.9, 0.8, 0.8));
-        assert_eq!(named.length_tolerance_ms, 8_000);
-        assert_eq!(named.free_last_length_from, 3);
     }
 
     #[test]

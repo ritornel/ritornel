@@ -6513,7 +6513,6 @@ pub(crate) struct UnboundSongAcc {
     pub(crate) artist_row: Option<(bool, i64)>,
 }
 
-/// Song identity emitted by [`for_each_song_play`] for one counted play.
 /// Interned unbound song identity streamed to [`SongPlaySink::on_unbound`].
 #[derive(Clone, Copy)]
 pub(crate) struct UnboundSongPlay {
@@ -8132,10 +8131,6 @@ fn songs_two_pass(
     }
 
     // Pass 2b: Unbound page songs via `SONGS_UNBOUND_ARTIST_DETAIL`.
-    // Stays inline on Pass 1's already-loaded `subjects` `IdMap` and
-    // `slot_to_hids` rather than calling `walk_unbound_song_artists`, avoiding
-    // re-loading `heard_artist` or re-parsing `scrobble_subject` JSON on the
-    // 250k hot path while sharing `for_each_grouped_play`.
     if !needed_artist_slots.is_empty() {
         let mut stmt = connection.prepare_cached(SONGS_UNBOUND_ARTIST_DETAIL)?;
         let c_pe = stmt.column_index("pe_id")?;
@@ -8943,8 +8938,6 @@ pub(crate) fn apply_song_lifetime_stats(
     }
 }
 
-/// Every song heard in the queried period, ranked by recording when bound or
-/// by `(artistKey, titleKey)` when unbound, with every album it was heard on.
 /// One-row ranked song read for `describe_subject`, returning the song's
 /// `HeardSong` row (sharing `for_each_song_play` and `hydrate_song_window`)
 /// when it has at least one counted all-time play.

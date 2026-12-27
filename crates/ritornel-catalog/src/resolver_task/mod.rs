@@ -9,8 +9,7 @@
 //! projection write authorizer.
 //!
 //! Disc layouts and album proposals are derived on demand in RAM from durable
-//! `sidecar`, `lookup_response`, `source_item`, and `curation_decision` rows —
-//! zero SQLite claim, evidence, or proposal tables remain.
+//! `sidecar`, `lookup_response`, `source_item`, and `curation_decision` rows.
 
 mod evidence;
 mod list_columns;

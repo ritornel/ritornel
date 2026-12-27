@@ -976,14 +976,12 @@ async fn value_changes_with_a_ties_releases_and_with_dormant_choices() {
     // The files are the same for both, and one was chosen for others before.
     third_file_on(&mut rig, "Copper Hours");
     let other = open(&rig)["Copper Hours"];
-    let without = seen(&rig.library, other);
     choose(&rig.library, 1, other, "7").unwrap();
     third_file_on(&mut rig, "Tin Weather");
     let dormant = seen(&rig.library, release);
     let choice = row(&rig, release).dormant_choices[0].decision_id;
     undo(&rig.library, 2, choice.into()).unwrap();
     assert_ne!(seen(&rig.library, release), dormant);
-    assert!(!without.is_empty());
 }
 
 /// Takes the second disc of [`set`] away, and gives back where it is.

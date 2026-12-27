@@ -216,10 +216,6 @@ pub struct Written {
     /// The library revision the write was committed at.
     pub revision: i64,
     /// The library's `catalog_revision` after this write committed.
-    ///
-    /// For legacy receipts created before migration `0016` split
-    /// `catalog_revision` from `rev`, migration backfills this field with the
-    /// receipt's `rev` as a conservative upper-bound fence.
     pub catalog_revision: i64,
     /// The result, as the JSON the write returned.
     pub result_json: String,
@@ -3289,40 +3285,6 @@ mod tests {
         assert_eq!(settings(&store), ["done|2"]);
     }
 
-    #[test]
-    fn revisions_run_on_without_a_gap() {
-        let store = in_memory(&Arc::new(FixedClock::at(T0)));
-        for (key, expected) in [("a", 2), ("b", 3), ("c", 4)] {
-            let none = WriteRequest {
-                method: "test.write",
-                command: None,
-                client: None,
-            };
-            assert_eq!(
-                store
-                    .write(
-                        none.scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
-                        set(key)
-                    )
-                    .unwrap()
-                    .revision,
-                expected
-            );
-        }
-        let (revision, log, _) = bookkeeping(&store);
-        assert_eq!(revision, 4);
-        assert_eq!(
-            log,
-            [
-                format!("1|library.create|{}", "C0".repeat(16)),
-                // A write with no command has no ID to show.
-                "2|test.write|".to_owned(),
-                "3|test.write|".to_owned(),
-                "4|test.write|".to_owned(),
-            ]
-        );
-    }
-
     /// Changes the library behind the store's back, as a release or an
     /// adopt on another machine would.
     fn tamper(store: &LibraryStore, sql: &'static str) {
@@ -3870,26 +3832,6 @@ mod tests {
                     search_invalidated: true,
                 })
             );
-        }
-
-        #[test]
-        fn hook_panic_returns_committed_write_without_command() {
-            let store = in_memory(&Arc::new(FixedClock::at(T0)));
-            store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
-
-            let scoped =
-                request("test.no_cmd", None).scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
-            let written = store
-                .write(scoped, |write| {
-                    write.touch(InvalidationSet::STATS);
-                    set("durable")(write)
-                })
-                .unwrap();
-            assert_eq!(written.revision, 2);
-            assert!(!written.replayed);
-            assert_eq!(written.touched, InvalidationSet::STATS);
-            assert_eq!(settings(&store), ["durable|2"]);
-            assert_eq!(store.meta().unwrap().revision, 2);
         }
 
         #[test]

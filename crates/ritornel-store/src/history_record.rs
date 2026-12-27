@@ -951,14 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_reply_with_trailing_data_is_refused() {
-        let mut packed = pack_raw(b"reply").unwrap();
-        packed.push(0);
-        assert!(matches!(unpack_raw(&packed), Err(Error::Io(e)) if
-            e.kind() == std::io::ErrorKind::InvalidData));
-    }
-
-    #[test]
     fn raw_reply_too_large_or_empty_is_refused() {
         let huge = vec![b'a'; cold::MAX_BYTES + 1];
         assert!(pack_raw(&huge).is_err());

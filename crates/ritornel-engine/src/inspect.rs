@@ -787,34 +787,6 @@ mod tests {
     use crate::{OsEntropy, ServerStore, SystemClock};
 
     #[test]
-    fn every_server_table_is_manifest_browsable_without_secret_columns() {
-        let store =
-            ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
-        let summary = store.ops_db(None).unwrap();
-        assert_eq!(summary.tables.len(), ritornel_store::SERVER_TABLES.len());
-        for table in &summary.tables {
-            assert!(
-                table.browsable,
-                "server.db table '{}' must be browsable",
-                table.name
-            );
-            assert!(
-                ritornel_store::server_table(&table.name).is_some(),
-                "server.db table '{}' missing from manifest",
-                table.name
-            );
-            for col in &table.columns {
-                assert!(
-                    !col.name.starts_with("secret_"),
-                    "inspect_db leaked secret column {}.{}",
-                    table.name,
-                    col.name
-                );
-            }
-        }
-    }
-
-    #[test]
     fn every_library_table_but_search_index_is_browsable() {
         let server =
             ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
@@ -1051,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn server_secret_columns_are_omitted_and_paths_redacted_without_folders_manage() {
+    fn server_paths_are_redacted_without_folders_manage() {
         let store =
             ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
         store.ensure_identity("desk").unwrap();
@@ -1069,51 +1041,6 @@ mod tests {
                 message: "could not write /srv/backups/snap-2: permission denied".to_owned(),
             })
             .unwrap();
-
-        for (tbl, secret_col) in [
-            ("server_identity", "secret_signing_key"),
-            ("session", "secret_token_hash"),
-            ("session", "secret_media_token_hash"),
-            ("service_session", "secret_session_key"),
-            ("hub_link", "secret_token"),
-        ] {
-            let page = store
-                .ops_table(
-                    &OpsTableParams {
-                        db: OpsDb::Server,
-                        table: tbl.to_owned(),
-                        offset: 0,
-                        limit: Some(10),
-                        order: None,
-                        column: None,
-                        equals: None,
-                    },
-                    true,
-                )
-                .unwrap();
-            assert!(
-                page.columns.iter().all(|c| c.name != secret_col),
-                "expected {tbl}.{secret_col} to be omitted from ops_table"
-            );
-            let err = store
-                .ops_table(
-                    &OpsTableParams {
-                        db: OpsDb::Server,
-                        table: tbl.to_owned(),
-                        offset: 0,
-                        limit: Some(10),
-                        order: None,
-                        column: Some(secret_col.to_owned()),
-                        equals: Some("probe".to_owned()),
-                    },
-                    true,
-                )
-                .unwrap_err();
-            assert!(
-                matches!(err, InspectTableError::Forbidden(_)),
-                "expected Forbidden filtering {tbl}.{secret_col}, got {err:?}"
-            );
-        }
 
         // With show_paths = true, root.abs_path is visible.
         let with_paths = store

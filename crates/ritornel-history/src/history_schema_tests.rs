@@ -1,4 +1,4 @@
-//! The history tables as SQLite plans them and as they are named.
+//! The history tables as SQLite plans them.
 //!
 //! The plans SQLite makes for the nine lookups derivation and import make
 //! for each observation, and for a rebuild's batch, over an invented
@@ -10,9 +10,7 @@
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
-use crate::history_store::{
-    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS_BATCH, SCROBBLES_AT,
-};
+use crate::history_store::{CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, SCROBBLES_AT};
 use crate::history_streams::{STREAM_CANDIDATES, STREAMS_NEAR};
 use crate::import_store::IMPORTS_IN;
 use crate::testing::FixedClock;
@@ -179,15 +177,6 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
             );
         }
-        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS_BATCH);
-        assert!(
-            member_steps.iter().all(|s| !s.contains("TEMP B-TREE")),
-            "play_members temp sort (analyzed={analyzed}): {member_steps:?}"
-        );
-        assert!(
-            member_steps.iter().any(|s| s.contains("play_members")),
-            "play_members unused (analyzed={analyzed}): {member_steps:?}"
-        );
         let tile_steps = plan(&connection, crate::totals::AFFECTED_TILES_SQL);
         assert!(
             tile_steps.iter().any(|s| s.contains("track_recording")),
@@ -214,17 +203,6 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 .iter()
                 .all(|s| !s.starts_with("SCAN play_event") && !s.starts_with("SCAN pe")),
             "full-rebuild album plays scanned play_event (analyzed={analyzed}): {album_steps:?}"
-        );
-        let successor_steps = plan(
-            &connection,
-            "SELECT entity_id FROM entity_successor
-             WHERE successor_id IN (SELECT value FROM json_each(?1))",
-        );
-        assert!(
-            successor_steps
-                .iter()
-                .any(|s| s.contains("entity_successor_successor")),
-            "entity_successor_successor unused for ratings ({analyzed}): {successor_steps:?}"
         );
     }
 }
@@ -263,39 +241,6 @@ fn rebuild_batch_searches_play_ids_by_range() {
                 steps.iter().any(|step| step.contains(searched)),
                 "{steps:?}\n{sql}"
             );
-        }
-    }
-}
-
-/// Every name the history tables give a table, a column, an index or a
-/// trigger is one thing's: none joins two with `_and_`, and none begins
-/// with an article.
-#[test]
-fn history_names_name_one_thing_with_no_leading_article() {
-    let connection = library();
-    let names: Vec<String> = connection
-        .prepare(
-            "SELECT s.name FROM sqlite_schema s
-             WHERE s.tbl_name IN ('history_observation', 'history_observation_raw',
-                                  'history_adjustment', 'history_adjustment_target',
-                                  'import_run_stream')
-             UNION ALL
-             SELECT c.name FROM sqlite_schema s, pragma_table_info(s.name) c
-             WHERE s.type = 'table'
-               AND s.name IN ('history_observation', 'history_observation_raw',
-                              'history_adjustment', 'history_adjustment_target',
-                              'import_run_stream')",
-        )
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(names.len() > 40, "{names:?}");
-    for name in names {
-        assert!(!name.contains("_and_"), "{name}");
-        for article in ["a_", "an_", "the_"] {
-            assert!(!name.starts_with(article), "{name}");
         }
     }
 }

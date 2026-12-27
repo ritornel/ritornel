@@ -252,7 +252,6 @@ pub struct Choice {
     pub action: Id,
     /// What the device's file was told by.
     pub signature: String,
-    /// The choice.
     pub choice: DeviceChoice,
 }
 
@@ -300,7 +299,6 @@ pub struct Inputs<'a> {
     pub basis: DeviceBasis,
     /// The room there is.
     pub storage: Storage,
-    /// The settings.
     pub settings: Settings,
     /// The choices on conflicts there were.
     pub choices: &'a [Choice],
@@ -372,13 +370,11 @@ pub struct Action {
     pub id: Id,
     /// What it does.
     pub kind: Kind,
-    /// Why.
     pub reason: Reason,
     /// The rule that wants it.
     pub rule: Option<Id>,
     /// The appearance.
     pub appearance: Option<i64>,
-    /// The appearance's ID.
     pub appearance_id: Option<Id>,
     /// The record it is on.
     pub album: Option<Id>,
@@ -392,7 +388,6 @@ pub struct Action {
     pub file: Option<Made>,
     /// Its bytes: of what is written, or of what is removed.
     pub size: FileSize,
-    /// What conflicts.
     pub conflict: Option<Conflict>,
 }
 
@@ -426,7 +421,6 @@ impl EndReason {
 pub struct Closing {
     /// The file's row.
     pub object: i64,
-    /// Why.
     pub reason: EndReason,
 }
 

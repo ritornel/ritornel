@@ -1698,10 +1698,6 @@ impl Catalog {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Read-only identity diagnostics for `ops.identityReview`
-// ---------------------------------------------------------------------------
-
 struct DiagnosticRows {
     revision: u64,
     items: HashMap<SourceItemKey, (Id, String)>,

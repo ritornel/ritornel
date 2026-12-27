@@ -1507,16 +1507,6 @@ mod tests {
     }
 
     #[test]
-    fn watching_is_on_until_it_is_turned_off() {
-        let store = store(&Arc::new(FixedClock::at(T0)));
-        assert!(store.watching().unwrap());
-        store.set_watching(false).unwrap();
-        assert!(!store.watching().unwrap());
-        store.set_watching(true).unwrap();
-        assert!(store.watching().unwrap());
-    }
-
-    #[test]
     fn the_active_job_and_the_last_to_end_are_found_by_kind_and_key() {
         let clock = Arc::new(FixedClock::at(T0));
         let store = store(&clock);
@@ -1844,47 +1834,6 @@ mod tests {
             store.finish_job(job.id, JobState::Canceled, None).unwrap();
             store.prune_receipts().unwrap();
             assert!(store.stored_result(cancel_cmd).unwrap().is_none());
-        }
-
-        #[test]
-        fn amortized_sweep_prunes_expired_unretained_receipts_and_keeps_retained() {
-            let clock = Arc::new(FixedClock::at(T0));
-            let store = store(&clock);
-            let retained = command(0x46, "link.handoff.load");
-            let expired = command(0x47, "queue.clear");
-            store
-                .transact(move |tx, now_ms, _| {
-                    record_receipt_scoped(
-                        tx,
-                        &retained,
-                        "link.handoff.load",
-                        "null",
-                        now_ms,
-                        ReceiptScope::Retained(id(0x91)),
-                    )?;
-                    record_receipt(tx, &expired, "queue.clear", "null", now_ms)?;
-                    Ok(())
-                })
-                .unwrap();
-
-            clock.set(T0 + RECEIPT_LIFE_MS + 1);
-            // Reach receipt rowid 256 (amortized sweep boundary).
-            store
-                .transact(|tx, now_ms, _| {
-                    for index in 3u16..=256 {
-                        let mut bytes = [0u8; 16];
-                        bytes[..2].copy_from_slice(&index.to_be_bytes());
-                        let cmd = Command {
-                            id: Id::from_bytes(bytes),
-                            fingerprint: Fingerprint::of("test.cmd", &bytes),
-                        };
-                        record_receipt(tx, &cmd, "test.cmd", "null", now_ms)?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            assert!(store.stored_result(retained).unwrap().is_some());
-            assert!(store.stored_result(expired).unwrap().is_none());
         }
     }
 

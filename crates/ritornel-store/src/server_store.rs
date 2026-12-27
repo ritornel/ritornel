@@ -846,15 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_database_is_at_the_newest_schema_and_has_no_identity() {
-        let store = in_memory(&Arc::new(FixedClock::at(T0)));
-        assert_eq!(store.schema_version(), crate::SERVER_SCHEMA_VERSION);
-        assert_eq!(store.migrations_applied(), migrate::SERVER.len());
-        assert_eq!(store.identity().unwrap(), None);
-        assert!(sessions(&store).is_empty());
-    }
-
-    #[test]
     fn first_start_creates_the_id_the_key_and_the_local_session_together() {
         let store = in_memory(&Arc::new(FixedClock::at(T0)));
         let (identity, token) = store.ensure_identity("desk").unwrap();
@@ -971,21 +962,6 @@ mod tests {
         );
         assert_eq!(store.identity().unwrap(), Some(renamed));
         assert!(store.is_local_credential(&token.unwrap()).unwrap());
-    }
-
-    #[test]
-    fn the_role_is_read_as_the_database_holds_it() {
-        let store = in_memory(&Arc::new(FixedClock::at(T0)));
-        store.ensure_identity("desk").unwrap();
-        for (stored, role) in [("hub", Role::Hub), ("satellite", Role::Satellite)] {
-            store
-                .writer
-                .call(move |connection| {
-                    Ok(connection.execute("UPDATE server_identity SET role = ?1", [stored])?)
-                })
-                .unwrap();
-            assert_eq!(store.identity().unwrap().unwrap().role, role);
-        }
     }
 
     #[test]

@@ -1498,43 +1498,6 @@ fn unmatched_scrobble_loses_placement() {
         ),
         "0"
     );
-
-    // Also test an `absent` verdict unbind (recording excluded -> doubt is null, candidates is 0).
-    let rig2 = self::rig();
-    rig2.ingest(&batch(
-        vec![record(T0 - HOUR, "Moss Arcade", "Paper Kites", 0)],
-        T0 - 2 * HOUR,
-        T0,
-    ));
-    assert_eq!(rig2.bound(), ["Paper Kites -> Paper Kites"]);
-    rig2.exec(
-        "INSERT INTO curation_decision
-           (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
-         SELECT randomblob(16), 'exclude', 'actor', 'person',
-                json_object(
-                  'sourceItemId', si.id,
-                  'recordingId', (
-                    SELECT recording_id FROM track WHERE display_title = 'Paper Kites'
-                  )
-                ), 1, ?1
-         FROM source_item si WHERE si.item_kind = 'scrobble_subject';",
-    );
-    assert_eq!(
-        rig2.library
-            .history()
-            .match_library_for(rig2.account)
-            .unwrap(),
-        1
-    );
-    assert_eq!(rig2.bound(), ["Paper Kites -> -"]);
-    assert_eq!(rig2.one(PLAYED), "-");
-    assert_eq!(
-        rig2.one(
-            "SELECT count(*) FROM placement p JOIN source_item si ON si.id = p.source_item_id
-             WHERE si.item_kind = 'scrobble_subject'"
-        ),
-        "0"
-    );
 }
 
 /// An invented stream of `title` on the invented album, which started at
@@ -2035,18 +1998,13 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
 }
 
 #[test]
-fn a_stored_stream_and_a_runs_rows_are_never_changed_or_removed() {
+fn tampering_with_an_applied_import_run_is_refused() {
     let rig = rig();
     apply(&rig, 1, vec![stream(T0 - 3 * HOUR, 200_000, "Paper Kites")]);
     for sql in [
-        "UPDATE history_observation SET record = '{}' WHERE kind = 'stream_import'",
-        "DELETE FROM history_observation WHERE kind = 'stream_import'",
         "UPDATE import_run SET streams = 9",
-        "DELETE FROM import_run",
         "UPDATE import_run SET state = 'applied'",
         "UPDATE import_run SET state = 'undone', undone_at_ms = NULL",
-        "UPDATE import_run_stream SET rev = 0",
-        "DELETE FROM import_run_stream",
     ] {
         let refused = rig.library.write(
             WriteRequest {

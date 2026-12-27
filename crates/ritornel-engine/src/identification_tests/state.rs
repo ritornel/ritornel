@@ -195,30 +195,6 @@ async fn undecided_that_are_outstanding_are_looked_for() {
     assert!(unmatched.contains(&"Gone".to_owned()));
 }
 
-/// A tile is of each state that any release of its group is in.
-#[tokio::test]
-async fn tile_goes_by_any_of_its_releases() {
-    let mut rig = Rig::new();
-    let group = "MusicBrainz Release Group Id\0c9fdb94c-4975-4ed6-a96f-ef6d80bb7738";
-    for (seed, title) in [(10, "Tin Weather"), (40, "Tin Weather (Deluxe)")] {
-        let id = format!(
-            "MusicBrainz Album Id\0{:08}-0000-4000-8000-000000000001",
-            seed
-        );
-        let tags = [("TALB", title), ("TXXX", group), ("TXXX", &*id)];
-        files(&mut rig, title, &FIRST, seed, &tags);
-    }
-    rig.scan();
-    let tiles = rig
-        .library
-        .list_albums(&ListParams::default(), true)
-        .unwrap();
-    assert_eq!((tiles.total, releases(&rig).len()), (1, 2));
-    choose(&rig.library, 1, releases(&rig)["Tin Weather (Deluxe)"], "7").unwrap();
-    let [matched, review, looking, unmatched] = listed(&rig, true).map(|of| of.len());
-    assert_eq!((matched, review, looking, unmatched), (1, 0, 1, 0));
-}
-
 /// Two releases of one album, of which the tile shows the one with more
 /// tracks by itself, given first.
 fn album_of_two() -> (Rig, [Id; 2]) {

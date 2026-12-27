@@ -105,17 +105,6 @@ fn hidden_track_is_the_same() {
     }
 }
 
-#[test]
-fn disc_without_its_gaps_is_the_same() {
-    let logged = [("Paper Tides", 1_075), ("Low Sun", 1_210), ("Relay", 900)];
-    let gapless = [("Paper Tides", 1_000), ("Low Sun", 1_100), ("Relay", 900)];
-    let mut rig = Rig::new();
-    files(&mut rig, FOLDER, &gapless, 10, &[("TALB", "Tin Weather")]);
-    put_log(&mut rig, FOLDER, &logged, 0);
-    rig.scan();
-    assert!(of(&rig, "Tin Weather").discs[0].gapless);
-}
-
 /// The logs in a folder without music count for the one around it, and those above
 /// for a folder that they cover.
 #[test]

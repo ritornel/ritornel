@@ -381,8 +381,6 @@ fn spotify_rows(write: &Write<'_>) -> Result<(i64, i64), Error> {
 /// The SHA-256 of an archive's records as they are kept, in an order of
 /// their own and not by their keys: the same archive has the same hash.
 fn records_hash(streams: &[Stream]) -> Vec<u8> {
-    // The archive's own records as they are kept, in an order of their
-    // own, so that the same archive has the same hash whatever is stored.
     let mut order: Vec<SpotifyStream> = streams.iter().map(|stream| kept(&stream.record)).collect();
     order.sort_by(|a, b| {
         (a.ended_at_ms, a.played_ms, &a.track_uri, repeat_order(a)).cmp(&(

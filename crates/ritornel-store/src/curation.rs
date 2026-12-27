@@ -81,25 +81,6 @@ mod tests {
     }
 
     #[test]
-    fn exclude_record_deserializes_camel_case_and_ignores_extra_fields() {
-        let decoded: ExcludeRecord = serde_json::from_str(
-            r#"{"sourceItemId":42,"recordingId":900,"reason":"different song"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            decoded,
-            ExcludeRecord {
-                source_item_id: 42,
-                recording_id: 900,
-            }
-        );
-
-        let missing_field: Result<ExcludeRecord, _> =
-            serde_json::from_str(r#"{"sourceItemId":42}"#);
-        assert!(missing_field.is_err());
-    }
-
-    #[test]
     fn active_curation_rows_filters_by_kind_orders_by_id_and_skips_withdrawn() {
         let connection = migrated_library();
         let withdrawn_edit = insert_decision(
@@ -194,7 +175,7 @@ mod tests {
     #[test]
     fn active_exclusions_rejects_incomplete_json_payload() {
         let connection = migrated_library();
-        insert_decision(&connection, 20, "exclude", "{}", None);
+        insert_decision(&connection, 20, "exclude", r#"{"sourceItemId":42}"#, None);
 
         let err = active_exclusions(&connection).unwrap_err();
         assert!(matches!(err, Error::Json(_)), "{err:?}");

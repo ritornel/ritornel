@@ -985,11 +985,10 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
     Ok(near)
 }
 
-/// Drops the plays these observations support, and every link to them,
-/// which `heard` tidies when it finishes.
-/// Drops every derived play holding any observation in `observations`,
-/// returning `(listener_id, recording_id)` pairs from dropped plays and
-/// whether any dropped play was counted (`counts = 1 AND excluded = 0`).
+/// Drops every derived play holding any observation in `observations`, and
+/// every link to it, which `heard` tidies when it finishes. Returns
+/// `(listener_id, recording_id)` pairs from dropped plays and whether any
+/// dropped play was counted (`counts = 1 AND excluded = 0`).
 fn drop_plays_of(
     connection: &Connection,
     observations: &BTreeSet<i64>,
