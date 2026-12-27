@@ -15,6 +15,8 @@
 //! its state.
 
 mod attach;
+#[cfg(feature = "invent")]
+pub(crate) mod invented;
 mod plan;
 mod read;
 mod run;
@@ -47,6 +49,15 @@ pub(crate) use plan::{
 };
 pub(crate) use read::{Logs, ReadNow};
 pub(crate) use run::{JOB, RunParams, cancelled_unclaimed, run_of, start_job, start_run, stopping};
+
+/// Some players index unsaved changes by the old catalog's track positions.
+pub(crate) fn pending_evidence(target: &SyncTarget) -> bool {
+    target
+        .probe
+        .iter()
+        .flat_map(|p| &p.notes)
+        .any(|n| n == "ipod_pending")
+}
 
 /// The volumes of the machine a server runs on.
 pub trait VolumeHost: fmt::Debug + Send + Sync {

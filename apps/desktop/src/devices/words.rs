@@ -269,6 +269,17 @@ pub(crate) fn state(device: &Device, clock: &Clock) -> State {
 /// says it: a word for how it stands, since the tiles say how much there is to
 /// do.
 pub(crate) fn state_read(detail: &DeviceDetail, skip_retags: bool, clock: &Clock) -> State {
+    if detail.device.connection.attached
+        && detail.device.activity == DeviceActivity::Idle
+        && detail.device.setup != DeviceSetup::Ignored
+        && detail
+            .probe
+            .iter()
+            .flat_map(|p| &p.notes)
+            .any(|n| n.as_str() == "ipod_pending")
+    {
+        return State::new(Mark::here(Status::Need), "Read only");
+    }
     let Some(plan) = &detail.plan else {
         return state_with(
             &detail.device,
@@ -528,6 +539,10 @@ pub(crate) fn note(note: &DeviceProbeNote) -> Option<&'static str> {
         DeviceProbeNote::SidecarsPresent => Some(
             "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those \
              Ritornel didn’t cause are left alone.",
+        ),
+        DeviceProbeNote::Unrecognized(word) if word == "ipod_pending" => Some(
+            "The iPod has play counts or an On-The-Go playlist. This preview can read plays, \
+             but can’t safely clear those files. Music sync is paused to preserve them.",
         ),
         DeviceProbeNote::Unrecognized(_) => None,
     }
@@ -822,6 +837,7 @@ pub(crate) fn layout(family: &DeviceFamily, music_root: &str) -> Option<String> 
     let said = match family {
         DeviceFamily::Zune => "Managed by the device",
         DeviceFamily::Folder | DeviceFamily::Rockbox => "Artist / Album / 01 Title",
+        DeviceFamily::Unrecognized(name) if name.starts_with("ipod_") => "iPod music database",
         DeviceFamily::Unrecognized(_) => return None,
     };
     Some(match music_root.trim_matches('/') {

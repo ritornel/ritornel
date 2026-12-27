@@ -525,6 +525,10 @@ baseline_loc = 1811
 shipped = true
 max_loc = 2100
 
+[crates."crates/ritornel-device-ipod"]
+baseline_loc = 0
+shipped = true
+
 [crates."crates/ritornel-device-rockbox"]
 baseline_loc = 235
 shipped = true

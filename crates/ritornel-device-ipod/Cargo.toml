@@ -1,0 +1,19 @@
+[package]
+name = "ritornel-device-ipod"
+description = "Music catalogs, covers and play counts on mounted click-wheel iPods."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ritornel-device.workspace = true
+blake3.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

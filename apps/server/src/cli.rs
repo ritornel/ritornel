@@ -236,6 +236,10 @@ pub(crate) struct ServeArgs {
     #[cfg(feature = "invent")]
     #[arg(long, hide = true)]
     pub(crate) invent_churn: Option<u32>,
+    /// A developer's disk, reached through the normal portable drivers.
+    #[cfg(all(feature = "invent", feature = "portable-sync"))]
+    #[arg(long, hide = true, requires = "data_dir")]
+    pub(crate) invent_volume: Option<PathBuf>,
     #[arg(long, value_parser = ["default", "null", "none"])]
     pub(crate) output: Option<String>,
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
@@ -422,6 +426,8 @@ mod tests {
             listen: Some("127.0.0.1:5000".to_owned()),
             log_level: Some("debug".to_owned()),
             invent_churn: None,
+            #[cfg(all(feature = "invent", feature = "portable-sync"))]
+            invent_volume: None,
             output: None,
             backup_dir: None,
             name: Some("Workbench Speakers".to_owned()),

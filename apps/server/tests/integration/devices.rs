@@ -2985,6 +2985,72 @@ async fn a_setting_that_changes_as_a_device_is_synced_is_planned_for_once_it_is_
 
 // --------------------------------------------------------------- the player
 
+#[tokio::test]
+async fn stock_ipod_uses_the_registered_driver_and_reads_positional_counts_once() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let root = rig.scratch.0.join("Click Wheel");
+        let control = root.join("iPod_Control");
+        std::fs::create_dir_all(control.join("Device")).unwrap();
+        std::fs::write(control.join("Device/SysInfo"), "ModelNumStr: MA444\n").unwrap();
+        let (id, _) = plugged_at(&rig, root.clone()).await;
+        let first = rig.ready(id).await;
+        assert_eq!(first.device.family.as_str(), "ipod_video");
+        assert!(first.capabilities.eject && !first.capabilities.scrobble);
+        assert_eq!(first.capabilities.cover_sizes, [200]);
+        rig.set(id, |set| {
+            set.rules = Some(vec![everything()]);
+            set.read_plays = Some(true);
+            set.reserve_bytes = Patch::Set(0);
+        })
+        .await;
+        let db = control.join("iTunes/iTunesDB");
+        assert!(!db.exists() && !root.join(".ritornel").exists());
+        let (outcome, after) = rig.synced(id, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, DeviceOutcome::Complete, "{:?}", after.run);
+        assert_eq!(after.facts.tracks, 3);
+        assert_eq!(after.device.to_copy_bytes, Some(0));
+        assert_eq!(files(&control).len(), 3);
+        let catalog = std::fs::read(&db).unwrap();
+        assert!(catalog.starts_with(b"mhbd"));
+        rig.client.call::<DevicesEject>(&command(id)).await.unwrap();
+        rig.until(id, "ejected", |d| !d.device.connection.attached)
+            .await;
+        let mut counts = vec![0; 96 + 3 * 28];
+        counts[..4].copy_from_slice(b"mhdp");
+        for (at, n) in [(4, 96u32), (8, 28), (12, 3), (124, 2), (136, 80)] {
+            counts[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let sidecar = control.join("iTunes/Play Counts");
+        std::fs::write(&sidecar, &counts).unwrap();
+        rig.machine.plug(&root, "1234-ABCD");
+        for _ in 0..2 {
+            let detail = rig.ready(id).await;
+            assert!(!detail.start.can_sync);
+            let plays = rig
+                .client
+                .call::<DevicesPlays>(&DevicePageParams {
+                    device_id: id.into(),
+                    offset: 0,
+                    limit: 10,
+                })
+                .await
+                .unwrap();
+            assert_eq!(plays.total, 2);
+            assert!(
+                plays
+                    .plays
+                    .iter()
+                    .all(|p| p.title.as_deref() == Some("Lanternfish"))
+            );
+            rig.read_again(id).await;
+        }
+        assert_eq!(std::fs::read(db).unwrap(), catalog);
+        assert_eq!(std::fs::read(sidecar).unwrap(), counts);
+    })
+    .await;
+}
+
 /// A player of this test's, on a volume of its own.
 fn player(rig: &Rig) -> PathBuf {
     let root = rig.scratch.0.join("PLAYER");

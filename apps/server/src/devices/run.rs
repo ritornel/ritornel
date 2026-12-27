@@ -721,6 +721,12 @@ impl<'a> Run<'a> {
                 plan::NoPlan::Wrong(why) => Ended::NotStarted(SyncRunErrorCode::BadRule, Some(why)),
                 plan::NoPlan::Engine(error) => error.into(),
             })?;
+        if super::pending_evidence(&computed.target) {
+            return Err(Ended::NotStarted(
+                SyncRunErrorCode::Device,
+                Some("Pending play counts or playlists prevent a catalog change.".to_owned()),
+            ));
+        }
         let set_up = computed.target.setup == DeviceSetup::Ready;
         let Some(state) = computed.state else {
             return Err(Ended::CutOff);

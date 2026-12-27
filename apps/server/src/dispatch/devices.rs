@@ -33,8 +33,7 @@ use ritornel_engine::sync::{
 };
 use ritornel_engine::{Command, LibraryStore, ServerStore, WriteRequest, Written};
 use ritornel_sync::device::{
-    Authority, Close, Description, InventoryScope, Marker, MetadataMode, ObjectKeyKind, ObjectPath,
-    Token, Volume,
+    Authority, Close, InventoryScope, Marker, MetadataMode, ObjectPath, Token, Volume,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -958,6 +957,7 @@ impl Shown<'_> {
                     .filter_map(|note| match note.as_str() {
                         "database_manual" => Some(DeviceProbeNote::DatabaseManual),
                         "sidecars_present" => Some(DeviceProbeNote::SidecarsPresent),
+                        "ipod_pending" => Some(DeviceProbeNote::parse(note)),
                         _ => None,
                     })
                     .collect();
@@ -1011,7 +1011,8 @@ impl Shown<'_> {
                 && plan.is_some()
                 && target.setup != DeviceSetup::Ignored
                 && now.activity == DeviceActivity::Idle
-                && !log_blocks,
+                && !log_blocks
+                && !crate::devices::pending_evidence(target),
             requires_begin_again,
             requires_accept_cut: plan.as_ref().is_some_and(|(stored, _)| !stored.fits)
                 && target.settings.when_full == DeviceWhenFull::Ask,
@@ -1040,7 +1041,7 @@ impl Shown<'_> {
                 id3v1: description.metadata_mode == MetadataMode::Embedded,
                 embedded_cover: description.metadata_mode == MetadataMode::Embedded,
                 removable: target.removable,
-                eject: is_ejectable(target, &description),
+                eject: is_ejectable(target),
                 cover_sizes: description.cover_px,
             },
             probe,
@@ -1067,10 +1068,9 @@ impl Shown<'_> {
 
 /// Whether `target` uses a removable mounted volume that the host can eject.
 /// USB MTP players (persistent keys / MTP identities) are unplugged directly.
-fn is_ejectable(target: &SyncTarget, description: &Description) -> bool {
-    target.removable
-        && description.key_kind == ObjectKeyKind::Path
-        && target.identities.iter().all(|id| id.mtp.is_none())
+fn is_ejectable(target: &SyncTarget) -> bool {
+    // A mounted player can use persistent catalog IDs instead of paths.
+    target.removable && target.identities.iter().all(|id| id.mtp.is_none())
 }
 
 fn rule(
@@ -2251,8 +2251,7 @@ impl Core {
             )
             .with_reason(ErrorReason::NotRemovable));
         }
-        let description = description(self, &target);
-        if !is_ejectable(&target, &description) {
+        if !is_ejectable(&target) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "the device does not use a mounted volume and cannot be ejected",

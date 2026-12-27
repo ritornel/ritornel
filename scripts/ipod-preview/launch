@@ -1,0 +1,68 @@
+#!/bin/bash
+# Run GPUI and the bundled hub together, keeping the preview's library across launches.
+set -euo pipefail
+umask 077
+bin=$(cd "$(dirname "$0")" && pwd)
+res=$bin/../Resources
+folder="$HOME/Library/Application Support/Ritornel iPod Preview"
+data="$folder/Hub"
+demo="$folder/Demo iPod"
+mkdir -p "$folder" "$data"
+log="$folder/launch.log"
+exec >"$log" 2>&1
+source "$res/wait-for-server.sh"
+runlog="$folder/hub.log"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+unset RITORNEL_DATA_DIR RITORNEL_LISTEN RITORNEL_SERVER RITORNEL_BACKUP_DIR
+# Back the demo with its own filesystem and keep it across launches.
+image="$folder/Demo.sparseimage"
+if [[ ! -f $image ]]; then
+    hdiutil create -type SPARSE -size 30g -layout MBRSPUD -fs "MS-DOS FAT32" \
+        -volname "DEMO IPOD" "$image"
+fi
+mkdir -p "$demo"
+hdiutil attach -nobrowse -mountpoint "$demo" "$image"
+trap 'hdiutil detach "$demo"' EXIT
+if [[ ! -d "$demo/iPod_Control" ]]; then
+    mkdir -p "$demo/iPod_Control/Device"
+    printf 'ModelNumStr: MA444\n' > "$demo/iPod_Control/Device/SysInfo"
+fi
+if [[ ! -d "$folder/Samples" ]]; then
+    cp -R "$res/Samples" "$folder/Samples"
+fi
+
+# When the GUI exits the pipe closes, including after a forced quit.
+exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
+(
+    # Detach only this launch's disk, after the hub has released its files.
+    trap 'hdiutil detach "$demo"' EXIT
+    "$bin/ritornel-server" serve --data-dir "$data" --name "iPod Preview" --owned \
+        --listen 127.0.0.1:0 --no-lookups --no-media-session --invent-volume "$demo" \
+        <&3 >"$runlog" 2>&1
+) &
+server=$!
+trap - EXIT
+wait_for_server "$server" "$runlog" 300
+control() {
+    "$bin/ritornelctl" "$@" --data-dir "$data"
+}
+if [[ ! -e "$data/.seeded" ]]; then
+    if ! control library stats >/dev/null 2>&1; then
+        control library create
+    fi
+    control scan "$folder/Samples"
+    # A rule on the sample disk is the only default. Never start a sync.
+    for ((attempt=0; attempt<100; attempt++)); do
+        if control devices get "Demo iPod" >/dev/null 2>&1; then break; fi
+        sleep 0.1
+    done
+    control devices set "Demo iPod" --read-plays on --rules - <<'RULES'
+[{"syncRuleId":"syncrule_0dfbccfd291044fe9b41aff574808a1e","role":"in_order","list":"tracks","query":{"sort":[{"key":"album"}]},"unit":"tracks"}]
+RULES
+    touch "$data/.seeded"
+fi
+script="tab Devices; wait 500; devices choose Demo iPod; devices show changes"
+if [[ -n ${RITORNEL_TEST_DISPLAY:-} ]]; then
+    script="$script; ${RITORNEL_PREVIEW_SCRIPT:-}"
+fi
+exec "$bin/ritornel-desktop" --data-dir "$data" --sandbox "iPod Preview" --script "$script" 3<&-

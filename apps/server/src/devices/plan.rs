@@ -70,6 +70,7 @@ impl Planned {
         self.target.setup == DeviceSetup::Ready
             && self.state.is_some_and(|state| !state.needs_adopting())
             && !self.unread
+            && !super::pending_evidence(&self.target)
             && breakers(&self.plan, &self.inputs.settings.room).is_empty()
             && (self.plan.to_do(false).next().is_some() || !self.plan.close.is_empty())
     }
