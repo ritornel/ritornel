@@ -145,8 +145,20 @@ impl<'a> Open<'a> {
     }
 
     fn gated(credits: Value, gate: Option<&Gate>, cx: &'a mut TestAppContext) -> Self {
+        let mut open = Self::pending(credits, gate, cx);
+        open.until("read the album and its credits", |page| {
+            page.page.is_some() && page.credits.shown.is_some()
+        });
+        open
+    }
+
+    fn pending<'g>(
+        credits: Value,
+        gates: impl IntoIterator<Item = &'g Gate>,
+        cx: &'a mut TestAppContext,
+    ) -> Self {
         let answers = Answers::default();
-        let (client, asked) = scripted(Arc::clone(&answers), gate);
+        let (client, asked) = scripted(Arc::clone(&answers), gates);
         let plan = |method: &str, answer| {
             let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
             answers.push_back((method.to_owned(), Ok(answer)));
@@ -157,18 +169,14 @@ impl<'a> Open<'a> {
         let net = Net::test_session(Arc::clone(&client), ServerRole::Hub);
         let (page, link, cx) = open_with_link(net, cx);
         cx.simulate_window_resize(cx.window_handle(), size(px(1400.), px(3000.)));
-        let mut open = Self {
+        Self {
             page,
             link,
             asked,
             answers,
             client,
             cx,
-        };
-        open.until("read the album and its credits", |page| {
-            page.page.is_some() && page.credits.shown.is_some()
-        });
-        open
+        }
     }
 
     fn plan(&self, method: &str, answer: Result<Value, RpcError>) {
@@ -234,6 +242,14 @@ impl<'a> Open<'a> {
         if hub.is_none() {
             (said.hub_permissions, said.hub_capabilities) = (None, None);
         }
+        self.hello(said);
+        let net = Net::satellite(Arc::clone(&self.client), hub.is_some());
+        self.link
+            .update(self.cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
+        self.finished();
+    }
+
+    fn hello(&self, said: ritornel_contract::Descriptor) {
         self.plan("server.hello", Ok(json!(said)));
         let hello = crate::net::rt().block_on(self.client.hello(&HelloParams {
             presence: None,
@@ -244,10 +260,6 @@ impl<'a> Open<'a> {
             min_contract_version: MIN_CONTRACT_VERSION,
         }));
         assert!(hello.is_ok(), "{hello:?}");
-        let net = Net::satellite(Arc::clone(&self.client), hub.is_some());
-        self.link
-            .update(self.cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
-        self.finished();
     }
 
     fn trouble(&self) -> Option<String> {
@@ -889,6 +901,7 @@ fn read_from_before_a_refusal_is_let_go(cx: &mut TestAppContext) {
     let mut open = Open::gated(credited(vec![], vec![]), Some(&gate), cx);
     open.plan("albums.credits", Ok(credited(vec![], vec![])));
     open.change();
+    open.event(5, vec![LibraryChange::Artwork]);
     open.plan("identification.refuse", Ok(done(decision(3))));
     // Left before the refusal is answered.
     let page = open.page.clone();
@@ -905,6 +918,8 @@ fn read_from_before_a_refusal_is_let_go(cx: &mut TestAppContext) {
     open.finished();
     open.draw();
     assert!(open.drawn("undo-not-this-album"));
+    // The refusal cancelled both the held read and its queued refresh.
+    assert_eq!(open.reads(), 3);
 }
 
 #[gpui::test]

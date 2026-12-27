@@ -50,6 +50,8 @@ pub(super) struct Credits {
     /// shows. A group can be set to show another between two reads.
     shown: Option<Shown>,
     reading: Option<Task<()>>,
+    /// Changes during a read share one follow-up after its answer is shown.
+    again: bool,
     /// Whether the credits are to be read at the next chance: something changed
     /// while nothing could be read, or the last read failed.
     missed: bool,
@@ -282,11 +284,12 @@ fn linked(id: impl Into<gpui::ElementId>, name: SharedString, page: Option<Strin
 
 /// Use the first and last words, keeping combining marks with their letter.
 fn initials(name: &str) -> String {
-    let mut words = name.split_whitespace().filter_map(|word| {
+    fn letter(word: &str) -> Option<&str> {
         word.graphemes(true)
             .find(|g| g.chars().any(char::is_alphanumeric))
-    });
-    let Some(first) = words.next() else {
+    }
+    let mut words = name.split_whitespace();
+    let Some(first) = words.find_map(letter) else {
         return "?".into();
     };
     let upper = |g: &str| {
@@ -298,7 +301,12 @@ fn initials(name: &str) -> String {
         }
     };
     let mut letters = upper(first);
-    if let Some(last) = words.next_back() {
+    // A trailing disambiguator such as "(2)" is not part of the name.
+    if let Some(last) = words
+        .rev()
+        .filter(|word| !word.starts_with('('))
+        .find_map(letter)
+    {
         letters.push_str(&upper(last));
     }
     letters
@@ -362,13 +370,17 @@ fn load_when_visible(id: ImageId, pixels: u32, cx: &Context<Album>) -> gpui::Can
     .size_full()
 }
 
-impl Album {
-    fn portrait_pixels(&self) -> u32 {
-        (PORTRAIT * self.pictured_scale).ceil() as u32
-    }
+#[derive(Clone, Copy)]
+struct Grid {
+    columns: usize,
+    entry_width: f32,
+    pixels: u32,
+}
 
-    fn portrait(&self, entry: &Entry, cx: &Context<Self>) -> Div {
+impl Album {
+    fn portrait(&self, entry: &Entry, pixels: u32, cx: &Context<Self>) -> Div {
         let mut circle = div()
+            .relative()
             .size(px(PORTRAIT))
             .rounded_full()
             .overflow_hidden()
@@ -376,7 +388,6 @@ impl Album {
         let name = entry.name.clone();
         if let Some(id) = entry.image_id {
             let art = id.into();
-            let pixels = self.portrait_pixels();
             let image = self.portraits.peek(art, pixels);
             if image.is_none() {
                 circle = circle.child(load_when_visible(id, pixels, cx));
@@ -384,7 +395,15 @@ impl Album {
             if let Some(image) = image.or_else(|| self.portraits.get_any(art)) {
                 return circle
                     .debug_selector(move || format!("portrait-{name}"))
-                    .child(theme::art_image(image, PORTRAIT, PORTRAIT / 2., 1.));
+                    .child(theme::art_image(image, PORTRAIT, PORTRAIT / 2., 1.))
+                    .child(
+                        div()
+                            .absolute()
+                            .size_full()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme::on_media::art_edge()),
+                    );
             }
         }
         circle
@@ -401,14 +420,16 @@ impl Album {
             .child(entry.initials.clone())
     }
 
-    /// The people under one heading, in rows of `columns`.
-    fn grid(&self, entries: &[Entry], columns: usize, width: f32, cx: &Context<Self>) -> Div {
-        let gaps = (columns - 1) as f32 * ACROSS;
-        let each = ((width - gaps) / columns as f32).floor();
-        let rows = entries.chunks(columns).map(|row| {
-            let people = row
-                .iter()
-                .map(|entry| person(entry, each, self.portrait(entry, cx)));
+    /// The people under one heading, in rows across the grid.
+    fn grid(&self, entries: &[Entry], grid: Grid, cx: &Context<Self>) -> Div {
+        let rows = entries.chunks(grid.columns).map(|row| {
+            let people = row.iter().map(|entry| {
+                person(
+                    entry,
+                    grid.entry_width,
+                    self.portrait(entry, grid.pixels, cx),
+                )
+            });
             div().flex().items_start().gap(px(ACROSS)).children(people)
         });
         div().flex().flex_col().gap(px(DOWN)).children(rows)
@@ -417,9 +438,11 @@ impl Album {
     /// Reads the credits again. While the page is behind another, or the server
     /// is being told about the match, it is kept for afterwards.
     pub(super) fn read_credits(&mut self, cx: &mut Context<Self>) {
-        self.credits.missed = !self.freshness.is_shown()
-            || self.credits.deciding.is_some()
-            || self.credits.reading.is_some();
+        if self.credits.reading.is_some() {
+            self.credits.again = true;
+            return;
+        }
+        self.credits.missed = !self.freshness.is_shown() || self.deciding();
         if self.credits.missed {
             return;
         }
@@ -438,20 +461,17 @@ impl Album {
             let answer = read.await;
             let _ = page.update(cx, |page, cx| {
                 page.credits.reading = None;
-                // Several portraits can arrive during one read. One more
-                // read after it covers them all.
-                if page.credits.missed {
-                    page.read_credits(cx);
-                    return;
-                }
-                let Ok(Ok(answer)) = answer else {
+                let again = std::mem::take(&mut page.credits.again);
+                if let Ok(Ok(answer)) = answer {
+                    page.credits.answer = Some(answer);
+                    page.arrange_credits(cx);
+                } else if !again {
                     // What is shown stays as it was, until the next visit.
                     page.credits.missed = true;
-                    cx.notify();
-                    return;
-                };
-                page.credits.answer = Some(answer);
-                page.arrange_credits(cx);
+                }
+                if again {
+                    page.read_credits(cx);
+                }
                 cx.notify();
             });
         }));
@@ -678,9 +698,11 @@ impl Album {
         &mut self,
         page: &AlbumPage,
         width: f32,
+        scale: f32,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        self.portraits.set_sizes(&[self.portrait_pixels()]);
+        let pixels = (PORTRAIT * scale).ceil() as u32;
+        self.portraits.set_sizes(&[pixels]);
         let shown = self.credits.shown.as_ref();
         let shown = shown.filter(|shown| !shown.is_empty());
         let removed = self.credits.removed;
@@ -699,7 +721,7 @@ impl Album {
                 .border_color(theme::line())
                 .child(theme::text::PANEL_TITLE.tracked(words::TITLE, theme::ink()))
                 .child(self.match_line(removed, cx))
-                .children(shown.map(|shown| self.credited(shown, width, cx))),
+                .children(shown.map(|shown| self.credited(shown, width, pixels, cx))),
         )
     }
 
@@ -779,11 +801,12 @@ impl Album {
             } else if let Some(row) = row {
                 line.child(div().max_w_full().child(words::match_status(row)))
             } else if credits.answer.is_none() {
-                line.child(if credits.missed {
+                let status = if credits.missed {
                     "Match unavailable"
                 } else {
                     "Reading match…"
-                })
+                };
+                line.debug_selector(move || status.into()).child(status)
             } else {
                 line
             };
@@ -803,18 +826,24 @@ impl Album {
     }
 
     /// The headings, what is still to come, and where it is all from.
-    fn credited(&self, shown: &Shown, width: f32, cx: &mut Context<Self>) -> Div {
+    fn credited(&self, shown: &Shown, width: f32, pixels: u32, cx: &mut Context<Self>) -> Div {
         let columns = columns(width);
+        let gaps = (columns - 1) as f32 * ACROSS;
+        let grid = Grid {
+            columns,
+            entry_width: ((width - gaps) / columns as f32).floor(),
+            pixels,
+        };
         let folded = shown.folded_later();
         let first = shown.sections.iter().filter(|section| !section.later);
         let first: Vec<Div> = first
-            .map(|section| self.first_heading(section, columns, width, cx))
+            .map(|section| self.first_heading(section, grid, cx))
             .collect();
         let later = shown.sections.iter().filter(|section| section.later);
         let later = later
             .filter(|_| folded.is_none() || self.credits.later)
             .map(|section| {
-                let people = self.grid(&section.entries, columns, width, cx);
+                let people = self.grid(&section.entries, grid, cx);
                 heading(section.heading, None).child(people)
             });
         let link = folded.map(|count| {
@@ -855,20 +884,20 @@ impl Album {
                 all.child(sources(shown, quiet("credits-sources")))
             })
             .when(!shown.sections.is_empty(), |all| {
-                all.children(crate::artwork::credit::portraits(&shown.portrait_sources))
+                let line = quiet("credits-portraits").when(!shown.sources.is_empty(), |line| {
+                    line.mt(px(theme::space::MD))
+                });
+                all.children(crate::artwork::credit::portraits(
+                    &shown.portrait_sources,
+                    line,
+                ))
             })
     }
 
-    fn first_heading(
-        &self,
-        section: &Section,
-        columns: usize,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn first_heading(&self, section: &Section, grid: Grid, cx: &mut Context<Self>) -> Div {
         let name = section.heading;
         let is_open = self.credits.open.contains(&name);
-        let (count, label) = fold(section.entries.len(), columns, is_open);
+        let (count, label) = fold(section.entries.len(), grid.columns, is_open);
         let entries = section.entries.get(..count).unwrap_or_default();
         let button = label.map(|label| {
             let id = SharedString::from(format!("all-{name}"));
@@ -887,7 +916,7 @@ impl Album {
                     cx.notify();
                 }))
         });
-        heading(name, button).child(self.grid(entries, columns, width, cx))
+        heading(name, button).child(self.grid(entries, grid, cx))
     }
 }
 
@@ -969,6 +998,7 @@ impl Credits {
     /// before what the listener has decided. Another follows.
     fn drop_read(&mut self) {
         self.reading = None;
+        self.again = false;
     }
 
     /// The server or its hub is back, so that it did not answer is of the past.

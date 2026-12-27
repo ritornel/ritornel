@@ -1402,7 +1402,7 @@ impl Render for Album {
             let versions = self.versions(page, cx);
             self.more_pictures(more_columns(content), window.scale_factor(), cx);
             let more = self.more(page, content, window, cx);
-            let credits = self.credits_section(page, content, cx);
+            let credits = self.credits_section(page, content, window.scale_factor(), cx);
             let follows = more.is_some() || credits.is_some();
             let mut part = div()
                 .debug_selector(|| "album-tracks".into())

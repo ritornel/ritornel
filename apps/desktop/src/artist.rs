@@ -1687,7 +1687,7 @@ pub(crate) mod tests {
     const BLURS: u32 = crate::blur::SIDE;
 
     /// A server of pictures on loopback, over HTTP as the app reads them.
-    /// It has a JPEG of every picture but `NONE`, and fails a request for
+    /// By default it has every picture but `NONE`. It fails a request for
     /// a size in `failing` when it comes, as a satellite does whose hub has
     /// gone. It holds its answer to a size in `held` until that size is
     /// let go. It counts the requests for each picture at each size.
@@ -1695,6 +1695,7 @@ pub(crate) mod tests {
     pub(crate) struct Pictures {
         asked: Arc<Mutex<HashMap<(String, u32), usize>>>,
         unanswered: Arc<AtomicUsize>,
+        missing: Arc<Mutex<HashSet<String>>>,
         failing: Arc<Mutex<HashSet<u32>>>,
         held: Arc<tokio::sync::watch::Sender<HashSet<u32>>>,
     }
@@ -1705,9 +1706,11 @@ pub(crate) mod tests {
             let pictures = Self {
                 asked: Arc::default(),
                 unanswered: Arc::default(),
+                missing: Arc::default(),
                 failing: Arc::default(),
                 held: Arc::new(tokio::sync::watch::Sender::new(HashSet::new())),
             };
+            pictures.missing(&[NONE]);
             let rt = crate::net::rt();
             let bound = rt.block_on(async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1753,7 +1756,7 @@ pub(crate) mod tests {
                 // What it answers is settled as the request comes, before
                 // it is counted: a test that sees it counted can change
                 // what the next is answered.
-                let (status, body) = if art == ImageId::from(NONE).to_string() {
+                let (status, body) = if lock(&self.missing).contains(&art) {
                     ("404 Not Found", Vec::new())
                 } else if lock(&self.failing).contains(&size) {
                     ("503 Service Unavailable", Vec::new())
@@ -1775,6 +1778,13 @@ pub(crate) mod tests {
                     return;
                 }
             }
+        }
+
+        pub(crate) fn missing(&self, ids: &[Id]) {
+            *lock(&self.missing) = ids
+                .iter()
+                .map(|&id| ImageId::from(id).to_string())
+                .collect();
         }
 
         pub(crate) fn fail(&self, sizes: &[u32]) {

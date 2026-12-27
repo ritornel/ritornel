@@ -1696,6 +1696,7 @@ pub(crate) mod tests {
     /// Holds one matching RPC response until released, then flushes the same
     /// client via a FIFO barrier call so a late reply crosses `ritornel-client`
     /// and reaches GPUI before assertions run.
+    #[derive(Clone)]
     pub(crate) struct Gate {
         method: &'static str,
         nth: usize,
@@ -1737,11 +1738,11 @@ pub(crate) mod tests {
     }
 
     /// In-memory `Client` answering from `answers` by method name, optionally
-    /// holding one response behind `gate` and always answering `events.unsubscribe`
+    /// holding responses behind `gates` and always answering `events.unsubscribe`
     /// for FIFO barrier flushes.
-    pub(crate) fn scripted(
+    pub(crate) fn scripted<'a>(
         answers: Answers,
-        gate: Option<&Gate>,
+        gates: impl IntoIterator<Item = &'a Gate>,
     ) -> (Arc<ritornel_client::Client>, Asked) {
         let (send, mut calls) = tokio::sync::mpsc::channel::<String>(64);
         let (answer, receive) = tokio::sync::mpsc::channel(64);
@@ -1749,15 +1750,7 @@ pub(crate) mod tests {
         let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
         let asked = Asked::default();
         let heard = asked.clone();
-        let gate = gate.map(|g| {
-            (
-                g.method,
-                g.nth,
-                Arc::clone(&g.release),
-                Arc::clone(&g.sent),
-                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            )
-        });
+        let mut gates: Vec<_> = gates.into_iter().cloned().map(|gate| (gate, 0)).collect();
         crate::net::rt().spawn(async move {
             while let Some(text) = calls.recv().await {
                 let Ok(Frame::Request(request)) = Frame::decode(&text) else {
@@ -1780,17 +1773,15 @@ pub(crate) mod tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push((request.method.clone(), params));
-                let hold = gate
-                    .as_ref()
-                    .and_then(|(method, nth, release, sent, seen)| {
-                        if request.method == *method
-                            && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == *nth
-                        {
-                            Some((Arc::clone(release), Arc::clone(sent)))
-                        } else {
-                            None
+                let mut hold = None;
+                for (gate, seen) in &mut gates {
+                    if request.method == gate.method {
+                        if *seen == gate.nth {
+                            hold = Some((Arc::clone(&gate.release), Arc::clone(&gate.sent)));
                         }
-                    });
+                        *seen += 1;
+                    }
+                }
                 let entry = {
                     let mut queue = answers
                         .lock()

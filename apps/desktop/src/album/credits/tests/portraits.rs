@@ -14,13 +14,17 @@ fn cast() -> Value {
 
 /// Set the scale and the image server before any portraits arrive.
 fn with_pictures(address: std::net::SocketAddr, cx: &mut TestAppContext) -> Open<'_> {
-    let open = Open::new(cast(), cx);
+    let mut open = Open::new(cast(), cx);
+    set_pictures(&mut open, address);
+    open
+}
+
+fn set_pictures(open: &mut Open<'_>, address: std::net::SocketAddr) {
     open.cx.simulate_scale_factor_change(1.);
     open.page.update(open.cx, |page, _| {
         let net = Net::test_session(page.net.client.clone(), ServerRole::Hub);
         page.net = Arc::new(net.with_art(address, vec![64, 96, 128]));
     });
-    open
 }
 
 fn pictured() -> Value {
@@ -39,6 +43,9 @@ fn pictured() -> Value {
 fn initials_keep_whole_letters() {
     for (name, expected) in [
         ("Élan", "É"),
+        ("Ann Lee (2)", "AL"),
+        ("Ann (2)", "A"),
+        ("(Echo)", "E"),
         ("  ‘aimée’ de  la  rive ", "AR"),
         ("e\u{301}cho Δέλτα", "E\u{301}Δ"),
         ("李 明", "李明"),
@@ -152,6 +159,49 @@ fn below_the_viewport_waits_for_room(cx: &mut TestAppContext) {
     assert_eq!(pictures.all(), 1);
 }
 
+fn missing_portrait(open: &mut Open<'_>, pictures: &Pictures) {
+    pictures.missing(&[FACE]);
+    open.plan("albums.credits", Ok(pictured()));
+    open.change();
+    open.until("receive the 404", |p| {
+        pictures.asked(FACE, 64) == 1 && !p.portraits.has_in_flight()
+    });
+    pictures.missing(&[]);
+    open.draw();
+    assert!(open.drawn("initials-performers 1"));
+    open.plan("albums.credits", Ok(pictured()));
+}
+
+#[gpui::test]
+fn artwork_retries_a_missing_picture_under_the_same_id(cx: &mut TestAppContext) {
+    let (pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    missing_portrait(&mut open, &pictures);
+    open.event(5, vec![Artwork]);
+    open.until("replace the initials", |p| p.portraits.contains(FACE, 56));
+    assert_eq!(pictures.asked(FACE, 64), 2);
+    assert!(open.drawn("portrait-performers 1"));
+}
+
+#[gpui::test]
+fn returning_hub_retries_missing_portraits(cx: &mut TestAppContext) {
+    let (pictures, address) = Pictures::start();
+    let mut open = with_pictures(address, cx);
+    let restate = |open: &mut Open<'_>, answers| {
+        let net = Net::satellite(open.client.clone(), answers).with_art(address, vec![64]);
+        open.link
+            .update(open.cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
+    };
+    restate(&mut open, false);
+    missing_portrait(&mut open, &pictures);
+    open.plan("albums.get", Ok(page_of(release(), 5)));
+    open.plan("history.album", Ok(history_json(5, 1)));
+    restate(&mut open, true);
+    open.until("replace the initials", |p| p.portraits.contains(FACE, 56));
+    assert_eq!(pictures.asked(FACE, 64), 2);
+    assert!(open.drawn("portrait-performers 1"));
+}
+
 #[gpui::test]
 fn failed_portrait_retries_on_reconnect(cx: &mut TestAppContext) {
     let (pictures, address) = Pictures::start();
@@ -246,7 +296,11 @@ fn portrait_sources_only_link_web_pages(cx: &mut TestAppContext) {
     ]);
     let mut open = Open::new(answer, cx);
     let mut at = |id| open.cx.debug_bounds(id).unwrap_or_default();
-    assert!(at("credits-portraits").top() > at("credits-sources").bottom());
+    let sources = at("credits-sources");
+    assert_eq!(
+        at("credits-portraits").top() - sources.bottom(),
+        px(theme::space::MD)
+    );
     assert!(at("person-credit-0").right() < at("person-credit-1").left());
     for id in ["person-credit-1", "person-credit-2", "person-credit-3"] {
         open.click(id);
@@ -258,6 +312,19 @@ fn portrait_sources_only_link_web_pages(cx: &mut TestAppContext) {
         open.cx.opened_url().as_deref(),
         Some("https://ink.example/1")
     );
+    let mut alone = cast();
+    alone["providers"] = json!([]);
+    alone["portraitSources"] = pictured()["portraitSources"].take();
+    open.plan("albums.credits", Ok(alone));
+    open.change();
+    open.finished();
+    assert!(!open.drawn("credits-sources"));
+    let line = open
+        .cx
+        .debug_bounds("credits-portraits")
+        .unwrap_or_default();
+    assert_eq!(line.top(), sources.top());
+
     let mut blank = cast();
     blank["portraitSources"] = json!([{"source":"theaudiodb"}, {"source":"other", "credit":" "}]);
     open.plan("albums.credits", Ok(blank));
@@ -275,6 +342,12 @@ fn trimming_preserves_ids_but_changing_release_drops_them(cx: &mut TestAppContex
     open.until("load the portrait", |p| p.portraits.contains(FACE, 56));
     open.seen(false);
     open.page.update(open.cx, |page, cx| page.trim_behind(cx));
+    // The shell can still paint an outgoing page during its fade.
+    open.draw();
+    assert!(open.drawn("initials-performers 1"));
+    open.page.read_with(open.cx, |p, _| {
+        assert!(!p.portraits.has_in_flight() && p.portraits.len() == 0);
+    });
     open.seen(true);
     open.draw();
     open.until("reload the trimmed portrait", |p| {
@@ -294,16 +367,76 @@ fn arrivals_during_a_read_share_one_followup(cx: &mut TestAppContext) {
     let mut open = Open::gated(cast(), Some(&gate), cx);
     open.plan("albums.credits", Ok(cast()));
     open.event(5, vec![Artwork]);
-    let asked = open.asked.clone();
-    open.until("start reading credits", |_| {
-        asked.of("albums.credits").len() == 2
-    });
+    open.wait_for_read(2);
     open.plan("albums.credits", Ok(credited(vec![], vec![])));
     open.event(5, vec![Artwork, Credits]);
     open.event(5, vec![Artwork]);
-    open.page
-        .read_with(open.cx, |page, _| assert!(page.credits.missed));
+    assert_eq!(open.reads(), 2);
     gate.release_and_flush(&open.client, open.cx);
+    open.finished();
+    assert_eq!(open.reads(), 3);
+    assert!(!open.drawn("credit-performers 1"));
+}
+
+impl Open<'_> {
+    fn wait_for_read(&mut self, count: usize) {
+        let asked = self.asked.clone();
+        self.until("start reading credits", |page| {
+            page.page.is_some() && asked.of("albums.credits").len() == count
+        });
+    }
+}
+
+#[gpui::test]
+fn artwork_while_reading_keeps_the_first_match(cx: &mut TestAppContext) {
+    let (_, address) = Pictures::start();
+    let first = Gate::on("albums.credits", 0);
+    let next = Gate::on("albums.credits", 1);
+    let mut open = Open::pending(pictured(), [&first, &next], cx);
+    open.hello(descriptor_with_contract(
+        ServerRole::Hub,
+        CONTRACT_VERSION,
+        None,
+    ));
+    set_pictures(&mut open, address);
+    open.wait_for_read(1);
+    assert!(open.drawn("Reading match…"));
+    open.plan("albums.credits", Ok(cast()));
+    open.event(5, vec![Artwork]);
+    open.draw();
+    assert!(!open.drawn("Match unavailable"));
+    assert!(open.drawn("Reading match…"));
+
+    first.release_and_flush(&open.client, open.cx);
+    open.wait_for_read(2);
+    assert!(open.drawn("credit-performers 1") && open.drawn("credits-portraits"));
+    open.until("show the first portrait", |p| {
+        p.portraits.contains(FACE, 56)
+    });
+    assert!(open.drawn("portrait-performers 1"));
+    next.release_and_flush(&open.client, open.cx);
+    open.finished();
+    assert!(open.drawn("initials-performers 1"));
+}
+
+#[gpui::test]
+fn successive_artwork_changes_show_each_reply(cx: &mut TestAppContext) {
+    let gates = [0, 1, 2].map(|n| Gate::on("albums.credits", n));
+    let mut open = Open::pending(cast(), &gates, cx);
+    let (_, address) = Pictures::start();
+    set_pictures(&mut open, address);
+    open.wait_for_read(1);
+    open.plan("albums.credits", Ok(pictured()));
+    open.plan("albums.credits", Ok(credited(vec![], vec![])));
+    for (index, gate) in gates.iter().take(2).enumerate() {
+        open.event(5, vec![Artwork]);
+        open.event(5, vec![Artwork]);
+        gate.release_and_flush(&open.client, open.cx);
+        open.wait_for_read(index + 2);
+        assert!(open.drawn("credit-performers 1"));
+        assert_eq!(open.drawn("credits-portraits"), index == 1);
+    }
+    gates[2].release_and_flush(&open.client, open.cx);
     open.finished();
     assert_eq!(open.reads(), 3);
     assert!(!open.drawn("credit-performers 1"));
