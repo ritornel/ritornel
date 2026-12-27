@@ -24,7 +24,10 @@ const DAY_MS: i64 = 86_400_000;
 /// `portraits.toml` beside this file say what each setting is for. There is none
 /// that [`ArtworkPolicy::effective`] did not check.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArtworkPolicy(Settings);
+pub struct ArtworkPolicy {
+    role: ArtworkRole,
+    settings: Settings,
+}
 
 /// One rule of a [`ArtworkPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,9 +83,52 @@ impl ArtworkPolicy {
     /// coverartarchive.release_group.on = false
     /// ```
     pub fn effective(role: ArtworkRole, overrides: &Table) -> Result<Self, PolicyError> {
-        Self::read(shipped(role), overrides)
+        let settings = Settings::read(shipped(role), overrides)?;
+        Ok(Self { role, settings })
     }
 
+    /// What the pictures are for.
+    pub(super) fn role(&self) -> ArtworkRole {
+        self.role
+    }
+
+    /// The rules that are on, in the order to try them.
+    pub fn rules(&self) -> impl Iterator<Item = Rule<'_>> {
+        let on = self.settings.rules.iter().filter(|rule| rule.on);
+        on.map(|rule| Rule {
+            source: &rule.source,
+            kind: rule.key,
+        })
+    }
+
+    /// The same, each with its rank. Those next to each other that are to be tried
+    /// together share one.
+    pub(super) fn ranked_rules(&self) -> impl Iterator<Item = (usize, Rule<'_>)> {
+        let is_shared = |rule: &Rule<'_>| {
+            let name = format!("{}.{}", rule.source, rule.kind.name());
+            self.settings.larger_first.contains(&name)
+        };
+        let mut last = (0, false);
+        self.rules().map(move |rule| {
+            let is_shared = is_shared(&rule);
+            let rank = last.0 + usize::from(!(last.1 && is_shared));
+            last = (rank, is_shared);
+            (rank, rule)
+        })
+    }
+
+    /// Whether word of `at_ms` that a source has nothing is too old by now.
+    pub fn is_outdated(&self, at_ms: i64, now_ms: i64) -> bool {
+        self.outdated_at(at_ms) <= now_ms
+    }
+
+    /// When it is.
+    pub fn outdated_at(&self, at_ms: i64) -> i64 {
+        at_ms.saturating_add(i64::from(self.settings.not_there_days) * DAY_MS)
+    }
+}
+
+impl Settings {
     fn read(policy: &str, overrides: &Table) -> Result<Self, PolicyError> {
         let mut policy: Settings = toml::from_str(policy).map_err(PolicyError::unreadable)?;
         for (name, change) in overrides {
@@ -101,46 +147,9 @@ impl ArtworkPolicy {
             }
         }
         policy.check()?;
-        Ok(Self(policy))
+        Ok(policy)
     }
 
-    /// The rules that are on, in the order to try them.
-    pub fn rules(&self) -> impl Iterator<Item = Rule<'_>> {
-        let on = self.0.rules.iter().filter(|rule| rule.on);
-        on.map(|rule| Rule {
-            source: &rule.source,
-            kind: rule.key,
-        })
-    }
-
-    /// The same, each with its rank. Those next to each other that are to be tried
-    /// together share one.
-    pub(super) fn ranked_rules(&self) -> impl Iterator<Item = (usize, Rule<'_>)> {
-        let is_shared = |rule: &Rule<'_>| {
-            let name = format!("{}.{}", rule.source, rule.kind.name());
-            self.0.larger_first.contains(&name)
-        };
-        let mut last = (0, false);
-        self.rules().map(move |rule| {
-            let is_shared = is_shared(&rule);
-            let rank = last.0 + usize::from(!(last.1 && is_shared));
-            last = (rank, is_shared);
-            (rank, rule)
-        })
-    }
-
-    /// Whether word of `at_ms` that a source has nothing is too old by now.
-    pub fn is_outdated(&self, at_ms: i64, now_ms: i64) -> bool {
-        self.outdated_at(at_ms) <= now_ms
-    }
-
-    /// When it is.
-    pub fn outdated_at(&self, at_ms: i64) -> i64 {
-        at_ms.saturating_add(i64::from(self.0.not_there_days) * DAY_MS)
-    }
-}
-
-impl Settings {
     /// Changes the rules of one source, each by what it is asked by.
     fn change(&mut self, source: &str, changes: &Value) -> Result<(), PolicyError> {
         let Value::Table(changes) = changes else {
@@ -222,7 +231,7 @@ mod tests {
     fn shipped_policy_goes_from_the_release_to_its_link() {
         let shipped = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
         assert_eq!(names(&shipped), ORDER);
-        assert_eq!(shipped.0.not_there_days, 30);
+        assert_eq!(shipped.settings.not_there_days, 30);
     }
 
     #[test]
@@ -341,7 +350,7 @@ mod tests {
             let covers = shipped(ArtworkRole::Cover);
             assert!(covers.contains(from));
             let changed = covers.replacen(from, to, 1);
-            let error = ArtworkPolicy::read(&changed, &Table::new()).unwrap_err();
+            let error = Settings::read(&changed, &Table::new()).unwrap_err();
             assert!(error.to_string().contains(why), "{to}: {error}");
         }
     }

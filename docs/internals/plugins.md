@@ -203,13 +203,14 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 `cover_keys` (`ritornel-engine`, `artwork.rs`) gives the keys that an album has for the sources that the settings allow. A key that lacks something, such as a title, or that its source does not take is left out. `ArtworkPolicy::next_step` goes down them and says what to do next: ask, download, wait, or nothing more.
 
-- **The first cover that can be had ends the search.** A key that comes before it and was not asked yet, as when an album is matched later, is still tried, and its cover takes the other's place.
+- **The first cover that can be had ends the search,** unless it is small or far from square (["Size and shape of a cover" in `docs/internals/artwork.md`](artwork.md#size-and-shape-of-a-cover)). A key that comes before it and was not asked yet, as when an album is matched later, is still tried, and its cover takes the other's place.
 - **A failure is waited for.** A source or a download that fails for now stops the search there. So an archive that is down never sends an album's name to Apple.
 - **A picture that can never be used is dropped,** and the next of the same key is tried, then the next key.
 - **A source that had nothing is asked again** after `not_there_days`, which is 30. Discogs is not, as nobody asked it.
 - **Cassettes come last.** A key that names a release whose every medium is stated to be a cassette comes after every other key, as its covers are cut for another shape. So it is not asked, and nothing of it is downloaded, until the others have nothing to give, and a stored cover of another key ends the search before it. The release is the one that the key names, so this goes for the matched release and its barcode by MusicBrainz's media, and for the linked one by Discogs's. A release group and names are of no one release, and never count as a cassette. Nor does a release with a medium whose format is not stated.
 - **A cover that may be another edition's** says so (`KeyKind::is_edition_unsure`), and keeps its place.
 - **A match that is refused** takes with it what was found by every key but the names (`KeyKind::depends_on_match`).
+- **A suggested match counts as none** unless the settings say otherwise. Then it gives the two keys of the archive, and what they find may be another edition's (["Covers of suggested matches" in `docs/internals/artwork.md`](artwork.md#covers-of-suggested-matches)).
 
 What is stored of the answers, and where the pictures are kept, is in [`docs/internals/artwork.md`](artwork.md).
 

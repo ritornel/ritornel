@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::warn;
 
-use super::{ArtworkServices, Asking, Step, Wanted, learnt_by, one};
+use super::{ArtworkServices, Asking, Step, Wanted, is_as_told, learnt_by, one};
 use crate::dispatch::{Core, lock, stopped};
 
 /// The key of a source.
@@ -164,14 +164,13 @@ pub(super) fn left(
     if !tried.contains(&Tried::Key(by)) {
         if let Some(told) = &key.told {
             let told = stored_offers(wanted.of().role(), told);
-            if !told.iter().eq(offers.iter().map(|of| &of.offer)) {
+            if !is_as_told(offers, &told) {
                 return Some(Step::Keep(key.clone()));
             }
         }
         let asked = Asked {
             key: key.key.clone(),
-            answer: wanted.answer(key, false, now_ms),
-            pixels: None,
+            answer: wanted.answer(key, |_| false, now_ms),
         };
         if let NextStep::Ask(_) = policy.next_step(&[asked], now_ms) {
             return Some(Step::Ask(key.clone()));

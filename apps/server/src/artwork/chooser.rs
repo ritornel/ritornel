@@ -101,7 +101,8 @@ fn keys(
             return Some(state_of(core, wanted, &key, policy, false));
         }
         // Nothing leads to a linked release that nobody may ask about.
-        let is_matched = wanted.record.of.matched().is_some();
+        let of = &wanted.record.of;
+        let is_matched = of.matched().is_some() && !of.is_suggested();
         let is_unlinked = rule.kind == KeyKind::LinkedRelease && is_matched;
         is_unlinked.then(|| in_the_way(core, (role, rule.source), true))?
     };
@@ -143,7 +144,7 @@ fn state_of(
         }
         _ => {}
     }
-    let tried = lock(&artwork.tried).get(&(wanted.of(), by)).copied();
+    let tried = lock(&artwork.tried).get(&(wanted.of(), by, None)).copied();
     let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > Instant::now());
     match in_the_way(core, (wanted.of().role(), source), is_taken) {
         Some(state) => state,
@@ -174,7 +175,7 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     let (_, id) = wanted.to_learn(services, core.clock_ms())?;
     let now = Instant::now();
     let opens = lock(&core.crediting().trouble).opens(now, source);
-    let tried = (wanted.of(), learnt_by(source, &id));
+    let tried = (wanted.of(), learnt_by(source, &id), None);
     let tried = lock(&artwork.tried).get(&tried).copied();
     let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > now);
     Some(if opens == Some(now) && !is_waiting {

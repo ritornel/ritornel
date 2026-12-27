@@ -436,6 +436,7 @@ impl Server {
                 credits,
                 artwork,
                 artwork_policies: Some(run.artwork.policies()?),
+                suggested_covers: run.artwork.changes.suggested_covers,
                 lookups,
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
