@@ -3723,6 +3723,46 @@ mod tests {
     }
 
     #[test]
+    fn gaps_read_at_once_fill_the_same_in_any_order() {
+        let srv = SimSubjectServer::build();
+        let ids = |plays: &[HistorySessionPlay]| -> Vec<PlayId> {
+            plays.iter().map(|p| p.play.play.play_id).collect()
+        };
+        for side in [MiddleSide::AfterLeft, MiddleSide::BeforeRight] {
+            for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [2, 0, 1]] {
+                let mut fs = FeedSession::from_wire(srv.wire_session(4)).unwrap();
+                let shown = ids(&fs.session.plays);
+                let row = (1..shown.len())
+                    .find(|&row| fs.middle_gap_at(row).is_some())
+                    .unwrap();
+                let middle = GapTarget::Middle {
+                    left: shown[row - 1],
+                    right: shown[row],
+                    side,
+                };
+                // All three are asked for before any is answered.
+                let answers = [GapTarget::Before, middle, GapTarget::After].map(|gap| {
+                    let (params, anchor) = fs.expand_params(gap, None, 10).unwrap();
+                    (gap, anchor, srv.session_page(&params))
+                });
+                for i in order {
+                    let (gap, anchor, page) = answers[i].clone();
+                    assert_eq!(
+                        fs.apply_page(gap, anchor, page),
+                        ApplyOutcome::Applied,
+                        "{gap:?} in {order:?}"
+                    );
+                }
+                assert_eq!(
+                    ids(&fs.session.plays),
+                    ids(&srv.sessions[4]),
+                    "{side:?} in {order:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scoped_overnight_session_files_under_first_match_and_draws_continuation() {
         let d1 = CalendarDate::parse_ymd("2024-05-01").unwrap();
         let d2 = CalendarDate::parse_ymd("2024-05-02").unwrap();

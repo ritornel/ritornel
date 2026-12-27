@@ -1170,7 +1170,16 @@ fn a_run_takes_the_bar_s_place_stops_and_lists_what_is_left_once_it_has_settled_
             Some(running(4, copying)),
         );
     };
+    // The first event of a run shows its progress before the device is read.
+    open.fake.hold("devices.get", true);
     begin(&mut open, false);
+    open.cx.run_until_parked();
+    let done = open.look(|devices| {
+        let run = devices.open.as_ref().and_then(super::model::Open::running);
+        run.map(|run| run.actions_done)
+    });
+    assert_eq!(done, Some(3));
+    open.fake.hold("devices.get", false);
     open.settle();
     assert!(open.drawn("run-progress") && !open.drawn("room"));
     let whose = |open: &Open| {

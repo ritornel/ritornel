@@ -311,6 +311,9 @@ mod tests {
             ..Remembered::default()
         };
         remembered.layouts.insert("albums".into(), "list".into());
+        remembered
+            .layouts
+            .insert("artists".into(), "compactGrid".into());
         save_to(&path, &remembered)?;
         let raw = std::fs::read(&path)?;
         let parsed: Value = serde_json::from_slice(&raw)?;

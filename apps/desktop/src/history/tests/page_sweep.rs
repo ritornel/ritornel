@@ -1574,7 +1574,7 @@ impl Sweep<'_> {
                 return Ok(());
             }
             let all = hub.library.listed(scoped);
-            feed_matches(&p.feed, &all).map_err(|fault| {
+            feed_matches(&p.feed, &all, scoped).map_err(|fault| {
                 let sessions = |page: &feed::FeedPage| -> Vec<PlayId> {
                     page.sessions.iter().map(|s| s.key).collect()
                 };
@@ -1786,7 +1786,7 @@ fn kept_matches(page: &HistoryPage, library: &Library) -> Result<(), String> {
 
 /// Every loaded session is the hub's, with nothing missing between them, and
 /// every play is on the page or counted in a gap.
-fn feed_matches(feed: &DayFeed, all: &[Session]) -> Result<(), String> {
+fn feed_matches(feed: &DayFeed, all: &[Session], scoped: bool) -> Result<(), String> {
     let loaded: Vec<&FeedSession> = feed.pages.iter().flat_map(|p| &p.sessions).collect();
     let Some(first) = loaded.first() else {
         return if feed.empty_day.is_some() || all.is_empty() {
@@ -1807,7 +1807,7 @@ fn feed_matches(feed: &DayFeed, all: &[Session]) -> Result<(), String> {
         return Err(format!("{end} of {} sessions up to the newest", all.len()));
     }
     for (fs, truth) in loaded.iter().zip(&all[start..]) {
-        session_matches(fs, truth)?;
+        session_matches(fs, truth, scoped)?;
     }
     if end > all.len() {
         return Err("more sessions than the hub has".into());
@@ -1815,13 +1815,22 @@ fn feed_matches(feed: &DayFeed, all: &[Session]) -> Result<(), String> {
     Ok(())
 }
 
-fn session_matches(fs: &FeedSession, truth: &Session) -> Result<(), String> {
+fn session_matches(fs: &FeedSession, truth: &Session, scoped: bool) -> Result<(), String> {
     let key = fs.key;
     if truth[0].play_id() != key {
         return Err(format!("{key:?} stands where {} starts", truth[0].id));
     }
     if fs.session.play_count != Some(truth.len() as u64) {
         return Err(format!("{key:?} counts {:?}", fs.session.play_count));
+    }
+    let matched = scoped.then(|| truth.iter().filter(|p| p.matched).count() as u64);
+    if fs.session.matched_count != matched {
+        let shown = fs.session.matched_count;
+        return Err(format!("{key:?} counts {shown:?} matches of {matched:?}"));
+    }
+    let times = (fs.session.started_at_ms, fs.session.ended_at_ms);
+    if times != (Some(truth[0].ms()), truth.last().map(SimPlay::ms)) {
+        return Err(format!("{key:?} runs over {times:?}"));
     }
     let mut at = fs.session.omitted_before.unwrap_or(0) as usize;
     for (row, play) in fs.session.plays.iter().enumerate() {
@@ -1832,6 +1841,9 @@ fn session_matches(fs: &FeedSession, truth: &Session) -> Result<(), String> {
         let expected = truth.get(at).filter(|t| t.play_id() == p.play_id);
         if expected.is_none_or(|t| p.track.title.as_deref() != Some(t.title().as_str())) {
             return Err(format!("{key:?} row {row} is stale: {:?}", p.track.title));
+        }
+        if play.matched != scoped.then_some(truth[at].matched) {
+            return Err(format!("{key:?} row {row} is matched {:?}", play.matched));
         }
         at += 1;
     }

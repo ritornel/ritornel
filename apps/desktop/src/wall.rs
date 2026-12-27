@@ -5143,7 +5143,7 @@ mod tests {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
                 library_revision: 3,
                 catalog_revision: 2,
-                changed: vec![LibraryChange::Membership, LibraryChange::Metadata],
+                changed: vec![LibraryChange::Metadata],
             })));
         });
         cx.executor().advance_clock(Duration::from_secs(2));

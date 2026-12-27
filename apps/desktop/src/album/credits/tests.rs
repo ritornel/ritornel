@@ -1144,18 +1144,19 @@ fn listener_who_only_reads_is_offered_no_change(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
-    let mut open = Open::new(credited(vec![], vec![]), cx);
+    let sections = vec![section("performers", false, 1)];
+    let mut open = Open::new(credited(sections, vec![]), cx);
     open.plan("albums.credits", refused(ErrorCode::Unavailable, "busy"));
     open.change();
     open.finished();
     assert_eq!(open.reads(), 2);
-    assert!(open.drawn("not-this-album"));
+    assert!(open.drawn("credit-performers 1"));
     open.seen(false);
-    let sections = vec![section("performers", false, 1)];
+    let sections = vec![section("writing", false, 1)];
     open.plan("albums.credits", Ok(credited(sections, vec![])));
     open.seen(true);
     open.finished();
-    assert!(open.reads() == 3 && open.drawn("credit-performers 1"));
+    assert!(open.reads() == 3 && open.drawn("credit-writing 1"));
     // One that was read is not.
     open.seen(false);
     open.seen(true);

@@ -951,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn river_opens_active_years_and_months_and_blocks_zero_play_periods() {
+    fn river_hover_is_clickable_only_where_there_are_plays() {
         let cal = gap_calendar();
         let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
         let base = river("r", Arc::clone(&cal), palette.clone())
@@ -1111,13 +1111,19 @@ mod tests {
         cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(400.)));
         assert!(cx.refresh().is_ok());
 
-        // Clicking the middle column (silent 2015) must not pick; clicking 2016 must pick 2016.
+        // The middle column (silent 2015) must not pick; those on either side pick their years.
         cx.simulate_mouse_down(
             point(px(450.), px(100.)),
             MouseButton::Left,
             gpui::Modifiers::none(),
         );
         assert_eq!(picked.get(), None);
+        cx.simulate_mouse_down(
+            point(px(150.), px(100.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(picked.get(), Some(HistoryWhen::Year(2014)));
         cx.simulate_mouse_down(
             point(px(750.), px(100.)),
             MouseButton::Left,

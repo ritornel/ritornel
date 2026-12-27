@@ -585,7 +585,11 @@ pub fn css_shadow(y: f32, blur: f32, color: impl Into<gpui::Hsla>) -> gpui::BoxS
 /// What a raised surface casts below it, in each palette: for one edged
 /// with `line` of its own, as the wall's letters and its type-to-find are.
 pub fn drop_shadow() -> BoxShadow {
-    if dark() {
+    drop_shadow_in(dark())
+}
+
+fn drop_shadow_in(dark: bool) -> BoxShadow {
+    if dark {
         css_shadow(14., 40., rgba(0x00000073))
     } else {
         css_shadow(12., 34., rgba(0x1c223029))
@@ -874,6 +878,25 @@ pub mod motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_light_palette_casts_its_own_shadow_and_a_raised_card_wears_it() {
+        let (dark, light) = (drop_shadow_in(true), drop_shadow_in(false));
+        assert_ne!(
+            dark.color, light.color,
+            "the light palette's is not the dark's"
+        );
+        assert!(
+            light.color.a < dark.color.a,
+            "a light window's shadow is the softer"
+        );
+        let shadow = shadow();
+        assert_eq!(shadow.len(), 2);
+        assert_eq!(
+            shadow.first().map(|cast| cast.color),
+            Some(drop_shadow().color)
+        );
+    }
 
     #[test]
     fn a_pressed_control_s_words_still_show_on_the_palette_s_grounds() {

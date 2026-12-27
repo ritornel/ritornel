@@ -4195,19 +4195,19 @@ fn gone_library_subject_cancels_siblings_and_recovers_to_all_music(cx: &mut gpui
 }
 
 #[gpui::test]
-fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(cx: &mut gpui::TestAppContext) {
+fn dormant_warm_stays_all_music_and_older_hub_drops_chosen_subject(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();
     let artist = artist_what("Alder", Some(0x11));
     // Dormant warm never runs when a subject is selected (even on reconnect
     // with no river loaded), and does run when `what` is All music:
     let (fresh_net, asked) = gated_hub(vec![], None);
-    let link2 = cx.update(crate::link::unlinked);
+    let link = cx.update(crate::link::unlinked);
     let dormant = gpui::AppContext::new(cx, |cx| {
-        let mut p = HistoryPage::new_dormant(&link2, cx);
+        let mut p = HistoryPage::new_dormant(&link, cx);
         p.what = artist.clone();
         p
     });
-    link2.update(cx, |_, cx| {
+    link.update(cx, |_, cx| {
         cx.emit(LinkEvent::Connected(Arc::new(fresh_net)));
     });
     cx.background_executor.advance_clock(WARM_DELAY);
@@ -4236,7 +4236,7 @@ fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(cx: &mut gpu
         None,
     );
     dormant.update(cx, |p, _| p.what = HistoryWhat::All);
-    link2.update(cx, |_, cx| {
+    link.update(cx, |_, cx| {
         cx.emit(LinkEvent::Connected(Arc::new(all_net)));
     });
     cx.background_executor.advance_clock(WARM_DELAY);
@@ -4253,35 +4253,31 @@ fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(cx: &mut gpu
     };
     assert!(!with_artist.is_start());
     assert!(!start.same_position(&with_artist));
-    let _ = dormant;
 
-    // Older hub with ONLY a chosen subject (at AllTime) must also drop `what` to All:
-    let old_replies2 = Vec::new();
-    let old_desc2 = descriptor_with_contract(ServerRole::Hub, 19, None);
-    let (old_net2, _) = gated_hub(old_replies2, Some(old_desc2));
-    let link3 = cx.update(crate::link::unlinked);
-    let page3 = gpui::AppContext::new(cx, |cx| shown_page(&link3, cx));
-    let events3: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events3_sub = Arc::clone(&events3);
+    // Older hub with ONLY a chosen subject (at AllTime) must drop `what` to All:
+    let old_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
+    let (old_net, _) = gated_hub(Vec::new(), Some(old_desc));
+    let link = cx.update(crate::link::unlinked);
+    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+    let events: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sub = Arc::clone(&events);
     cx.update(|cx| {
-        cx.subscribe(&page3, move |_, ev: &HistoryEvent, _| {
-            events3_sub.lock().unwrap().push(ev.clone());
+        cx.subscribe(&page, move |_, ev: &HistoryEvent, _| {
+            events_sub.lock().unwrap().push(ev.clone());
         })
         .detach();
     });
-    page3.update(cx, |p, _| {
+    page.update(cx, |p, _| {
         p.what = artist.clone();
         p.when = HistoryWhen::AllTime;
     });
-    link3.update(cx, |_, cx| {
-        cx.emit(LinkEvent::Connected(Arc::new(old_net2)))
-    });
-    wait_for(cx, "old hub subject-only drop", |cx| is_idle(&page3, cx));
-    page3.read_with(cx, |p, _| {
+    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(old_net))));
+    wait_for(cx, "old hub subject-only drop", |cx| is_idle(&page, cx));
+    page.read_with(cx, |p, _| {
         assert_eq!(p.what, HistoryWhat::All);
         assert_eq!(p.when, HistoryWhen::AllTime);
     });
-    assert!(events3.lock().unwrap().iter().any(|e| matches!(
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
         e,
         HistoryEvent::Sync(v) if v.what == HistoryWhat::All && v.when == HistoryWhen::AllTime
     )));
@@ -6280,7 +6276,7 @@ fn changing_month_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestA
             gate: Some(gate_span),
         },
         GatedReply {
-            method: "history.span:day:year",
+            method: "history.span:day:year:2016",
             outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
             gate: Some(gate_year),
         },
@@ -6297,7 +6293,7 @@ fn changing_month_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestA
             span_json(25, 7, 1, serde_json::json!([])),
         ),
         reply(
-            "history.span:day:year",
+            "history.span:day:year:2018",
             span_json(25, 7, 1, serde_json::json!([])),
         ),
         reply("history.artists", rich_artists_json(1, 1, 1)),
@@ -11665,7 +11661,9 @@ fn reload_keeps_subject_river_visible_until_refreshed(cx: &mut gpui::TestAppCont
 }
 
 #[gpui::test]
-fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContext) {
+fn reload_keeps_month_strip_until_refreshed_and_drops_an_older_answer(
+    cx: &mut gpui::TestAppContext,
+) {
     cx.executor().allow_parking();
     let (rel_reload_year, gate_reload_year) = oneshot::channel();
     let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
@@ -11723,6 +11721,7 @@ fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContex
         Some(12)
     );
 
+    let old_epoch = page.read_with(cx, |p, _| p.span_epoch);
     page.update(cx, |p, cx| p.load_all(cx));
     // While year span reload is in flight, the cached year span stays available for the strip:
     assert_eq!(
@@ -11742,6 +11741,20 @@ fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContex
         Some(18),
         "refreshed parent-year span must replace stale entry in place"
     );
+
+    // The month's own answer from before the reload arrives after the newer one.
+    let shown = |page: &Entity<HistoryPage>, cx: &gpui::TestAppContext| {
+        page.read_with(cx, |p, _| {
+            let view = p.view.as_ref().unwrap();
+            view.span_ready().unwrap().plays
+        })
+    };
+    assert_eq!(shown(&page, cx), 18);
+    let stale: HistorySpan = serde_json::from_value(day_bucket(12, 1)).unwrap();
+    page.update(cx, |p, cx| {
+        p.finish_span_read(old_epoch, HistoryWhat::All, march, Ok(stale), cx);
+    });
+    assert_eq!(shown(&page, cx), 18);
 }
 
 #[gpui::test]
