@@ -265,13 +265,10 @@ def lex_rust_lines(lines: list[str]) -> list[tuple[str, list[tuple[int, int, str
                 elif ch == "\\":
                     # Line continuation backslash at end of line
                     j += 1
-                elif ch == '"':
+                else:
                     finished_lits.append((*str_start, "".join(str_buf)))
                     str_buf = []
                     in_string = False
-                    j += 1
-                else:
-                    str_buf.append(ch)
                     j += 1
                 continue
 
