@@ -15,8 +15,13 @@ ignore = [
     "RUSTSEC-2026-0371", # zbus 5 and atspi-common depend on zbus_names.
     "RUSTSEC-2026-0372", # zvariant uses zvariant_derive for its derive macros.
     "RUSTSEC-2026-0543", # gpui-pre still depends on chrono.
-    # A vulnerability, fixed only in zbus 6.9: a bus message with an unknown
-    # header field ends the connection. AccessKit (accesskit_unix 0.24.2) and
-    # atspi 0.30 still require zbus 5, whose last release is 5.19.0.
-    "RUSTSEC-2026-0724",
+    # A vulnerability, fixed only in zbus 6.9. Ignored for the crates that bring
+    # in zbus 5 and no others, so zbus 6 is still checked.
+    { id = "RUSTSEC-2026-0724", reason = "AccessKit (even accesskit_unix 0.24.2) and atspi 0.30 still require zbus 5 (last release 5.19.0), and gpui-pre-linux pins ashpd 0.13 and oo7 0.6.", allow = [
+        "accesskit_unix@0.22",
+        "ashpd@0.13",
+        "atspi-common@0.13",
+        "atspi-proxies@0.13",
+        "oo7@0.6",
+    ] },
 ]
