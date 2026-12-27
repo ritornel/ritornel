@@ -1016,10 +1016,15 @@ impl Pass {
                 }
             }
             // What a cooldown leaves of these is no new work when it ends. What an
-            // outage leaves has a job once the service answers again.
+            // outage or a pause leaves has a job once the service answers again, also
+            // where its first answer begins a cooldown.
             let mut trouble = self.trouble();
             let now = Instant::now();
-            if !trouble.out.contains(first) && trouble.provider_wait(now, first).is_some() {
+            if !was_out
+                && !trouble.out.contains(first)
+                && trouble.hub_opens(now, first).is_some()
+                && trouble.provider_wait(now, first).is_some()
+            {
                 let cut_off = left.now.into_iter().map(|(_, album)| album.to);
                 trouble.deferred.extend(cut_off);
             }

@@ -1035,6 +1035,73 @@ async fn outage_goes_before_a_cooldown() {
     rig.stop().await;
 }
 
+/// The first answer after an outage is the last that Discogs has quota for. What the
+/// outage left still has a job, once the cooldown ends.
+#[tokio::test]
+async fn recovery_that_spends_the_quota_still_has_a_job() {
+    let mut rig = Rig::new(3, With::Token);
+    let spent = [
+        ("Content-Type", "application/json"),
+        ("X-Discogs-Ratelimit-Remaining", "0"),
+        ("Retry-After", "120"),
+    ];
+    for n in 1..=3 {
+        rig.discogs.refuse(edition(n, 1), 404, &spent);
+    }
+    let failed = SourceError::source("Discogs failed");
+    for _ in 0..5 {
+        note_answer(&rig.core, "discogs", false, Some(&failed));
+    }
+    rig.start();
+    rig.settled(3).await;
+    let jobs = rig.jobs().len();
+    assert!(rig.asked_discogs().is_empty());
+    rig.pass_time(HOUR + Duration::from_secs(1)).await;
+    until("answered", || rig.asked_discogs().len() == 1).await;
+    rig.settled(3).await;
+    {
+        let trouble = lock(&rig.core.crediting().trouble);
+        assert!(!trouble.out.contains("discogs") && trouble.deferred.is_empty());
+    }
+    assert_eq!((rig.asked_discogs().len(), rig.jobs().len()), (1, jobs));
+    for n in 1..=3 {
+        let id = edition(n.into(), 1);
+        rig.discogs.release(id, &printed(n, id, 3));
+    }
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
+    rig.settled(3).await;
+    assert_eq!(rig.jobs().len(), jobs + 1);
+    rig.stop().await;
+}
+
+/// The operator pauses Discogs while the request that begins a cooldown is under way.
+#[tokio::test]
+async fn pause_during_a_refusal_defers_no_album() {
+    let mut rig = Rig::new(3, With::Token);
+    let held = [1, 2, 3].map(|n| {
+        rig.discogs
+            .refuse(edition(n, 1), 429, &[("Retry-After", "120")]);
+        rig.discogs.hold(edition(n, 1))
+    });
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    let pause = |on| {
+        let paused = rig
+            .core
+            .with_stores(|stores| stores.server().pause_provider(Some("discogs"), on));
+        paused.unwrap().unwrap();
+    };
+    pause(true);
+    drop(held);
+    rig.settled(3).await;
+    let trouble = &rig.core.crediting().trouble;
+    assert!(lock(trouble).provider.contains_key("discogs"));
+    assert!(lock(trouble).deferred.is_empty());
+    assert_eq!(rig.asked_discogs().len(), 1);
+    rig.stop().await;
+}
+
 /// Failures in a row are counted from one job to the next.
 #[tokio::test]
 async fn failures_are_counted_across_jobs() {
