@@ -2,7 +2,7 @@
 //! epochs, and each run with its frozen actions. A run writes here before it
 //! asks a device for anything, and again once the device has answered.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ritornel_contract::DeviceUnmanagedFile;
 use ritornel_contract::{
@@ -26,6 +26,7 @@ use super::store::{
     target_row,
 };
 use crate::library_store::Write;
+use crate::list::WITH_MERGED;
 use crate::transcode::ProjectionKey;
 use crate::{Error, Id, LibraryStore, WriteRequest, Written};
 
@@ -1344,11 +1345,8 @@ impl LibraryStore {
     /// What every track named is shown by, by its appearance's row.
     pub fn sync_labels(&self, appearances: &[i64]) -> Result<HashMap<i64, SyncLabel>, Error> {
         self.read_snapshot(|connection| {
-            let mut all = shown(connection)?;
-            let mut on_album: HashMap<Id, u64> = HashMap::new();
-            for album in all.values().filter_map(|one| one.album) {
-                *on_album.entry(album).or_default() += 1;
-            }
+            let mut all = shown(connection, appearances)?;
+            let on_album = album_tracks(connection, all.values().filter_map(|one| one.release))?;
             Ok(appearances
                 .iter()
                 .filter_map(|appearance| {
@@ -1361,7 +1359,7 @@ impl LibraryStore {
                             album: one.album_title,
                             album_artist: one.album_artist,
                             art: one.art.map(|(art, _)| art),
-                            album_tracks: one.album.and_then(|album| on_album.get(&album).copied()),
+                            album_tracks: one.release.and_then(|id| on_album.get(&id).copied()),
                         },
                     ))
                 })
@@ -1918,33 +1916,6 @@ impl LibraryStore {
     ) -> Result<Vec<SyncMusicItem>, Error> {
         self.read_snapshot(move |connection| {
             let row = target_row(connection, target)?;
-            let album_counts: HashMap<i64, u64> = if with_album_counts {
-                let mut count_stmt = connection.prepare_cached(
-                    "SELECT coalesce(srel.successor_id, ta.release_id), count(*)
-                     FROM track ta
-                     LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
-                     WHERE ta.release_id IS NOT NULL
-                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
-                       AND coalesce(srel.successor_id, ta.release_id) IN (
-                           SELECT DISTINCT coalesce(s_own.successor_id, snow.release_id)
-                           FROM device_object so
-                           JOIN device_epoch e ON e.id = so.epoch_id AND e.ended_at_ms IS NULL
-                           LEFT JOIN entity_successor s_sta ON s_sta.entity_id = so.track_id
-                           JOIN track snow
-                             ON snow.id = coalesce(s_sta.successor_id, so.track_id)
-                           LEFT JOIN entity_successor s_own ON s_own.entity_id = snow.release_id
-                           WHERE so.device_id = ?1 AND so.ended_at_ms IS NULL
-                             AND snow.release_id IS NOT NULL
-                       )
-                     GROUP BY coalesce(srel.successor_id, ta.release_id)",
-                )?;
-                let rows = count_stmt.query_map([row], |r| {
-                    Ok((r.get::<_, i64>(0)?, unsigned(r.get(1)?).unwrap_or(0)))
-                })?;
-                rows.collect::<Result<_, _>>()?
-            } else {
-                HashMap::new()
-            };
             let mut stmt = connection.prepare_cached(
                 "SELECT now.id, now.public_uuid, rel.id, rel.public_uuid,
                         coalesce(now.display_title, rec.display_title),
@@ -1976,8 +1947,7 @@ impl LibraryStore {
                     .and_then(|n| u32::try_from(n).ok()))
             };
             let rows = stmt.query_map([row], |r| {
-                let rel_row: Option<i64> = r.get(2)?;
-                Ok(SyncMusicItem {
+                let item = SyncMusicItem {
                     appearance_row: r.get(0)?,
                     appearance_id: Id::from_bytes(r.get(1)?),
                     album_id: id_at(r, 3)?,
@@ -1988,12 +1958,20 @@ impl LibraryStore {
                     art_id: id_at(r, 8)?,
                     disc_number: number(r, 9)?,
                     track_number: number(r, 10)?,
-                    album_tracks: rel_row.and_then(|id| album_counts.get(&id).copied()),
+                    album_tracks: None,
                     bytes: unsigned(r.get(11)?).unwrap_or(0),
                     written_at_ms: r.get(12)?,
-                })
+                };
+                Ok((r.get::<_, Option<i64>>(2)?, item))
             })?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let mut found: Vec<_> = rows.collect::<Result<_, _>>()?;
+            if with_album_counts {
+                let on_album = album_tracks(connection, found.iter().filter_map(|one| one.0))?;
+                for (release, item) in &mut found {
+                    item.album_tracks = release.and_then(|id| on_album.get(&id).copied());
+                }
+            }
+            Ok(found.into_iter().map(|(_, item)| item).collect())
         })
     }
 
@@ -2214,6 +2192,26 @@ impl LibraryStore {
         )?;
         Ok(())
     }
+}
+
+/// How many tracks each of these albums has, by the album's row.
+fn album_tracks(
+    connection: &Connection,
+    albums: impl Iterator<Item = i64>,
+) -> Result<HashMap<i64, u64>, Error> {
+    let albums: BTreeSet<i64> = albums.collect();
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT coalesce(srel.successor_id, ta.release_id), count(*)
+         FROM track ta
+         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+         WHERE ta.release_id IN {WITH_MERGED}
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+         GROUP BY coalesce(srel.successor_id, ta.release_id)"
+    ))?;
+    let rows = statement.query_map([serde_json::to_string(&albums)?], |row| {
+        Ok((row.get(0)?, unsigned(row.get(1)?).unwrap_or(0)))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {

@@ -31,7 +31,7 @@ use super::subset::{Rule, Unit, claim};
 use ritornel_store::{InvalidationSet, ScopedWriteRequest, WriteScope};
 
 use crate::library_store::Write;
-use crate::list::{ListError, row_tracks};
+use crate::list::{ListError, WITH_MERGED, row_tracks};
 use crate::transcode::{
     AudioAsset, Codec, GainTags, Mp3, Profile, ProjectionKey, RitornelId, Sent, SourceChoice,
     SourceCopy, Tags, Target, choose_source, out_of_band_projection_key, projection_key,
@@ -157,8 +157,8 @@ pub struct SyncInputs {
 }
 
 impl SyncInputs {
-    /// Whether what an appearance is made from is there now. It looks at the
-    /// files and opens none.
+    /// Whether what a wanted or recorded appearance is made from is there
+    /// now. It looks at the files and opens none.
     pub fn master(&self, appearance: i64) -> Master {
         state_of(
             self.places
@@ -272,30 +272,38 @@ fn facts(size: Option<i64>, mtime_ms: Option<i64>) -> FileFacts {
     }
 }
 
-/// Every copy of every track, by appearance: those in this server's roots
-/// with where they are, and another server's as away.
-fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
-    let mut statement = connection.prepare(
-        "SELECT coalesce(sta.successor_id, ta.id), si.id, aa.id, aa.lossless, aa.sample_rate_hz,
-                aa.bit_depth, aa.bitrate_kbps, si.missing_since_ms IS NOT NULL, aa.codec,
-                sr.container, s.public_uuid = ?1, lr.name,
+/// Every copy of these appearances: those in this server's roots with where
+/// they are, and another server's as away.
+fn copies(
+    connection: &Connection,
+    server: Id,
+    appearances: &[i64],
+) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
+    // `CROSS JOIN` keeps the sources inside, so that the appearances are
+    // looked up once and not once for each root.
+    let mut statement = connection.prepare(&format!(
+        "SELECT coalesce(sta.successor_id, a.track_id), si.id, aa.id, aa.lossless,
+                aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps,
+                si.missing_since_ms IS NOT NULL, aa.codec,
+                sr.container, s.public_uuid = ?2, lr.name,
                 si.provider_key, aa.hash_scheme, aa.audio_hash, si.size_bytes, si.mtime_ms,
                 coalesce(rg.gain_read, 0), rg.track_gain_db, rg.track_peak, rg.album_gain_db,
                 rg.album_peak, si.public_uuid, sr.id, aa.duration_ms
          FROM placement a
-         JOIN track ta ON ta.id = a.track_id
-         LEFT JOIN entity_successor sta ON sta.entity_id = ta.id
+         LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
          JOIN source_item si ON si.id = a.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-         JOIN source src ON src.id = si.source_id
+         CROSS JOIN source src ON src.id = si.source_id
          JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
          LEFT JOIN source_item_facts rg ON rg.revision_id = sr.id
-         WHERE si.retired_at_ms IS NULL
-           AND si.item_kind = 'file'",
-    )?;
-    let rows = statement.query_map([server.as_bytes()], |row| {
+         WHERE a.track_id IN {WITH_MERGED}
+           AND si.retired_at_ms IS NULL
+           AND si.item_kind = 'file'"
+    ))?;
+    let asked = serde_json::to_string(appearances)?;
+    let rows = statement.query_map((asked, server.as_bytes()), |row| {
         let ours: bool = row.get(10)?;
         let codec: String = row.get(8)?;
         let facts = facts(row.get(15)?, row.get(16)?);
@@ -348,6 +356,8 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
 /// What a track shows, which its file is named and tagged with.
 pub(super) struct Shown {
     id: Id,
+    /// Its album's row.
+    pub(super) release: Option<i64>,
     pub(super) album: Option<Id>,
     pub(super) title: Option<String>,
     pub(super) artist: Option<String>,
@@ -360,15 +370,17 @@ pub(super) struct Shown {
     pub(super) art: Option<(Id, blake3::Hash)>,
 }
 
-pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Error> {
+/// What each of these appearances shows, but for one merged into another.
+pub(super) fn shown(
+    connection: &Connection,
+    appearances: &[i64],
+) -> Result<HashMap<i64, Shown>, Error> {
     let mut statement = connection.prepare(
         "SELECT ta.id, ta.public_uuid, rel.public_uuid,
                 coalesce(ta.display_title, rec.display_title),
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
                 ta.display_track_number, rel.display_year, pic.public_uuid, pic.content_hash,
-                (SELECT count(DISTINCT other.display_disc_number) FROM track other
-                 WHERE other.release_id = ta.release_id
-                   AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)) > 1
+                coalesce(discs.several, 0), rel.id
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          JOIN recording rec ON rec.id = coalesce(sr.successor_id, ta.recording_id)
@@ -378,14 +390,21 @@ pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Erro
            ON ac.id = coalesce(ta.display_artist_credit_id, rec.display_artist_credit_id)
          LEFT JOIN artist_credit rac ON rac.id = rel.display_artist_credit_id
          LEFT JOIN image pic ON pic.id = rel.display_image_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
+         LEFT JOIN (SELECT release_id, count(DISTINCT display_disc_number) > 1 AS several
+                    FROM track other
+                    WHERE release_id IN (SELECT release_id FROM track
+                                         WHERE id IN (SELECT value FROM json_each(?1)))
+                      AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)
+                    GROUP BY release_id) discs ON discs.release_id = ta.release_id
+         WHERE ta.id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
     )?;
     let number = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
         Ok(row
             .get::<_, Option<i64>>(at)?
             .and_then(|n| u32::try_from(n).ok()))
     };
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([serde_json::to_string(appearances)?], |row| {
         let art: Option<[u8; 16]> = row.get(10)?;
         let hash: Option<Vec<u8>> = row.get(11)?;
         Ok((
@@ -406,6 +425,7 @@ pub(super) fn shown(connection: &Connection) -> Result<HashMap<i64, Shown>, Erro
                     (Id::from_bytes(art), hash)
                 }),
                 several_discs: row.get(12)?,
+                release: row.get(13)?,
             },
         ))
     })?;
@@ -1986,15 +2006,26 @@ fn read_inputs(
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
         })?;
+    let units = claim(&rules(connection, row, now_ms)?);
+    let baselines = baselines(connection, row, key_kind)?;
+    let wanted: Vec<i64> = units
+        .iter()
+        .flat_map(|unit| &unit.tracks)
+        .copied()
+        .collect();
+    // What is on the device and wanted no more is removed only while its
+    // master is there, so its copies are read as well.
+    let held = baselines.iter().map(|baseline| baseline.appearance);
+    let placed: Vec<i64> = wanted.iter().copied().chain(held).collect();
     Ok(Read {
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
-        units: claim(&rules(connection, row, now_ms)?),
-        baselines: baselines(connection, row, key_kind)?,
         doubted: doubted(connection, row, key_kind)?,
-        copies: copies(connection, server)?,
-        shown: shown(connection)?,
+        copies: copies(connection, server, &placed)?,
+        shown: shown(connection, &wanted)?,
+        units,
+        baselines,
     })
 }
 

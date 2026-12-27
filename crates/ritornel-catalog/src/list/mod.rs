@@ -349,6 +349,12 @@ impl Catalog {
 /// release.
 pub type RowTracks = Vec<(i64, Option<i64>)>;
 
+/// The entities whose rows are the JSON array `?1`, and every one that was
+/// merged into them: what an `IN` takes to find what still names either.
+pub const WITH_MERGED: &str = "(SELECT value FROM json_each(?1)
+     UNION ALL SELECT entity_id FROM entity_successor
+     WHERE successor_id IN (SELECT value FROM json_each(?1)))";
+
 /// The first `limit` rows of a query on a list of albums or songs, each as its
 /// tracks: a song, or the tracks of the release an album's tile shows, in
 /// disc and track order. `connection` is already in a read transaction.
@@ -373,33 +379,43 @@ pub fn row_tracks(
         false,
     )?
     .ids;
-    let mut statement = connection.prepare(
-        "SELECT ta.id,
-                CASE WHEN ta.release_id IS NOT NULL
-                     THEN coalesce(srel.successor_id, ta.release_id) END
-         FROM track ta
-         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
-         WHERE ta.filed_title IS NOT NULL
-         ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
-                  ta.display_track_number IS NULL, ta.display_track_number, ta.id",
-    )?;
-    let tracks: RowTracks = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?;
     if kind == ListKind::Tracks {
-        let releases: HashMap<i64, Option<i64>> = tracks.into_iter().collect();
+        let mut releases: HashMap<i64, Option<i64>> = HashMap::new();
+        for_each_in(
+            connection,
+            "SELECT ta.id, coalesce(srel.successor_id, ta.release_id)
+             FROM track ta
+             LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+             WHERE ta.id IN ({}) AND ta.filed_title IS NOT NULL",
+            &ids,
+            |row| {
+                releases.insert(row.get(0)?, row.get(1)?);
+                Ok(())
+            },
+        )?;
         return Ok(ids
             .into_iter()
             .map(|id| vec![(id, releases.get(&id).copied().flatten())])
             .collect());
     }
-    let mut on: HashMap<i64, RowTracks> = HashMap::new();
-    for (track, release) in tracks {
-        if let Some(release) = release {
-            on.entry(release).or_default().push((track, Some(release)));
-        }
-    }
     let shown = listed_releases(connection, &ids)?;
+    let releases: Vec<i64> = shown.values().copied().collect();
+    let mut statement = connection.prepare(&format!(
+        "SELECT ta.id, coalesce(srel.successor_id, ta.release_id)
+         FROM track ta
+         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
+         WHERE ta.release_id IN {WITH_MERGED} AND ta.filed_title IS NOT NULL
+         ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
+                  ta.display_track_number IS NULL, ta.display_track_number, ta.id"
+    ))?;
+    let mut rows = statement.query([serde_json::to_string(&releases).map_err(Error::from)?])?;
+    let mut on: HashMap<i64, RowTracks> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let release = row.get(1)?;
+        on.entry(release)
+            .or_default()
+            .push((row.get(0)?, Some(release)));
+    }
     Ok(ids
         .into_iter()
         .map(|key| {
