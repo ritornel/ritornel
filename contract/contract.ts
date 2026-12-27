@@ -1406,9 +1406,9 @@ export type ArtworkKindProgress = {
   kind: Open<ArtworkKind>,
   /**
    * What one is wanted for. For covers: the albums that have no art of their
-   * own. For portraits: the artists with a MusicBrainz ID who have none in a
-   * picture folder. For headers: all artists with such an ID. Those that a
-   * listener has chosen for are never among them.
+   * own, or only a small cover. For portraits: the artists with a MusicBrainz
+   * ID who have none in a picture folder. For headers: all artists with such an
+   * ID. Those that a listener has chosen for are never among them.
    */
   subjects: number,
   /**
@@ -1652,7 +1652,8 @@ export type ArtworkTile = {
    */
   cassetteOnly: boolean,
   /**
-   * Whether it is what shows without a choice.
+   * Whether it is what shows without a choice. A small cover of the files never is, though
+   * it shows until a better one is found: picking it is a choice.
    */
   isAutomatic: boolean,
   /**

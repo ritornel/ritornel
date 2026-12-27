@@ -7,7 +7,8 @@ use ritornel_contract::hex;
 
 use crate::artwork::{
     Answer, ArtworkChoices, ArtworkKey, ArtworkOffer, ArtworkPolicy, Asked, AskedBy, At, LookedFor,
-    OfferId, Offered as OfferedPicture, PickedPicture, Picture, StoredOffer, StoredPicture,
+    OfferId, Offered as OfferedPicture, OwnArt, PickedPicture, Picture, Shows, StoredOffer,
+    StoredPicture,
 };
 
 /// The ID of the tile that is the subject's own picture.
@@ -30,7 +31,8 @@ pub struct Tile {
     pub sources: Vec<TileSource>,
     /// Whether it was found by a release that is all cassettes.
     pub cassette_only: bool,
-    /// Whether it is what shows without a choice.
+    /// Whether it is what shows without a choice. A small cover of the files never is, though
+    /// it shows until a better one is found: picking it is a choice.
     pub is_automatic: bool,
     /// Whether the listener picked it.
     pub is_chosen: bool,
@@ -55,7 +57,8 @@ pub struct Tiles {
     /// They, in order: its own picture, then what was found in the order of the
     /// policy, then a picked one that is not among it.
     pub tiles: Vec<Tile>,
-    /// The offer that shows without a choice, where it has no picture of its own.
+    /// The offer that shows without a choice, where it has no picture of its own or only a
+    /// small one.
     pub automatic: Option<OfferId>,
     /// Stands for all that the listener is shown, and for what the choices rest on.
     pub seen: String,
@@ -154,8 +157,7 @@ pub fn tiles(
             picture: stored,
         })
     };
-    let automatic = choices.own.is_none().then(|| policy.automatic(&asked));
-    let automatic = automatic.flatten();
+    let automatic = policy.automatic(&asked, choices.record.of.own_art);
 
     let mut tiles: Vec<(Option<[u8; 32]>, Tile)> = Vec::new();
     tiles.extend(choices.own.clone().map(|own| {
@@ -165,12 +167,15 @@ pub fn tiles(
             pick: None,
             sources: Vec::new(),
             cassette_only: false,
-            is_automatic: true,
-            is_chosen: false,
+            is_automatic: choices.record.of.own_art == OwnArt::Usable,
+            is_chosen: choices
+                .chosen
+                .as_ref()
+                .is_some_and(|of| of.shows == Shows::Own),
         };
         (None, own)
     }));
-    let picked = choices.chosen.as_ref().and_then(|of| of.picked.as_ref());
+    let picked = choices.chosen.as_ref().and_then(|of| of.picked());
     let shown = choices.chosen.as_ref().and_then(|of| of.shown.as_ref());
     let mut has_chosen = false;
     for at in policy.in_order(&asked) {
@@ -381,7 +386,7 @@ mod tests {
                 of: SubjectState {
                     of: ArtworkOf::Cover(Id::from_bytes([1; 16])),
                     known_by: KnownBy::Artist(None),
-                    has_own_art: false,
+                    own_art: OwnArt::None,
                 },
                 links: None,
                 answers,
@@ -392,7 +397,7 @@ mod tests {
             own: None,
             chosen: picked.map(|picked| ChosenPicture {
                 id: Id::from_bytes([2; 16]),
-                picked: Some(picked),
+                shows: Shows::Picture(picked),
                 shown: shown.map(picture),
             }),
             library_revision: 1,

@@ -104,7 +104,11 @@ impl Chooser {
         pixels: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let selected = if manual {
+        let is_own = tile.kind == ArtworkTileKind::Own;
+        let selected = if is_own {
+            let in_force = self.offers.as_ref().map(|offers| &offers.in_force);
+            in_force == Some(&ArtworkInForce::Own)
+        } else if manual {
             tile.is_chosen
         } else {
             tile.is_automatic
@@ -113,9 +117,10 @@ impl Chooser {
         let source = sources(tile, self.labels);
         let caption = details(tile);
         let id = tile.tile_id.clone();
-        let own = tile.kind == ArtworkTileKind::Own;
-        let no_change = tile.is_chosen || (own && !manual);
-        let (choice, message) = if own {
+        // A small cover of the files is a choice, also while nothing better was found.
+        let restores = is_own && tile.is_automatic;
+        let no_change = tile.is_chosen || (restores && !manual);
+        let (choice, message) = if restores {
             (ArtworkChoice::Automatic {}, self.labels.restored.into())
         } else {
             let choice = ArtworkChoice::Tile {

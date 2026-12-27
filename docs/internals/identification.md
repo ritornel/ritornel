@@ -253,9 +253,9 @@ What a hub sends by itself, and to whom:
 |---|---|---|---|
 | MusicBrainz | Release IDs from tags, disc IDs, tables of contents, and the ID of the matched release | All | `musicbrainz` |
 | Discogs | The IDs of releases and masters there, with the listener's token. Its picture host is sent the address of a picture, without the token | Matched ones | `discogs` |
-| Cover Art Archive | The MusicBrainz IDs of the matched release and its album. The archive's hosts are sent the addresses of its pictures | Matched ones without art of their own. With `suggested_covers` in `[artwork]`, also those with a suggested match | `coverartarchive` |
-| iTunes (Apple) | The barcode that MusicBrainz has for the matched release | Matched ones without art of their own, once the archive has nothing or only a small cover | `itunes` |
-| iTunes (Apple) | **The album's artist and title, as the library shows them** | Those without art of their own that nothing before found a cover for, or only a small one, matched or not | `itunes_names`, and `itunes` for both |
+| Cover Art Archive | The MusicBrainz IDs of the matched release and its album. The archive's hosts are sent the addresses of its pictures | Matched ones without art of their own, or with only a cover of fewer than 300 pixels. With `suggested_covers` in `[artwork]`, also those with a suggested match | `coverartarchive` |
+| iTunes (Apple) | The barcode that MusicBrainz has for the matched release | The same matched ones, once the archive has nothing or only a small cover | `itunes` |
+| iTunes (Apple) | **The album's artist and title, as the library shows them** | Those without art of their own, or with only such a small cover, that nothing before found a cover for, or only a small one, matched or not | `itunes_names`, and `itunes` for both |
 | MusicBrainz | The MusicBrainz IDs of artists | Not albums: the artists of the library | `musicbrainz` |
 | Fanart.tv, TheAudioDB | The MusicBrainz ID of an artist, and the key that the service is asked with | Artists | `fanarttv`, `theaudiodb` |
 | Wikidata, Wikimedia Commons | The Wikidata item that MusicBrainz links an artist to, and the names of its files | Artists for whom the two before have too little | `wikimedia` |

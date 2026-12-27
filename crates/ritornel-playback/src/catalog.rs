@@ -15,6 +15,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ritornel_store::shown_cover;
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::arriving::Arriving;
@@ -347,14 +348,16 @@ const REACHED_TA_SQL: &str = "EXISTS (
       AND si.retired_at_ms IS NULL
 )";
 
-const DISPLAY_JOINS: &str = "FROM track ta
+const DISPLAY_JOINS: &str = concat!(
+    "FROM track ta
     LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
     JOIN recording r ON r.id = coalesce(sr.successor_id, ta.recording_id)
     LEFT JOIN release rel ON rel.id = ta.release_id
     LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
-    LEFT JOIN image pic ON pic.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-      ELSE coalesce(rel.display_image_id, ad.image_id) END
-    LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id";
+    LEFT JOIN image pic ON pic.id = ",
+    shown_cover!("rel", "ad"),
+    " LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id"
+);
 
 /// A track as [`DISPLAY_COLUMNS`] reads it. What is said of it is read
 /// after, by [`with_said`].
@@ -445,15 +448,17 @@ pub fn track_art(library: &LibraryStore, appearance: Id) -> Result<Option<Id>, E
     library.read(|connection| {
         Ok(connection
             .query_row(
-                "SELECT p.public_uuid FROM track ta
+                concat!(
+                    "SELECT p.public_uuid FROM track ta
                  JOIN release r ON r.id = ta.release_id
                  LEFT JOIN artwork_display ad
                    ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-                 JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-                   ELSE coalesce(r.display_image_id, ad.image_id) END
-                 WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
+                 JOIN image p ON p.id = ",
+                    shown_cover!("r", "ad"),
+                    " WHERE ta.id = (SELECT coalesce(s.successor_id, x.id) FROM track x
                                 LEFT JOIN entity_successor s ON s.entity_id = x.id
-                                WHERE x.public_uuid = ?1)",
+                                WHERE x.public_uuid = ?1)"
+                ),
                 [appearance.as_bytes()],
                 |row| row.get::<_, [u8; 16]>(0),
             )
@@ -672,7 +677,7 @@ pub fn folder_tracks(
         } else {
             (format!("{prefix}/"), format!("{prefix}0"))
         };
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(concat!(
             "SELECT ta.public_uuid, r.public_uuid, rel.public_uuid, ta.display_title,
                         ac.display_text, rel.display_title, ta.display_disc_number,
                         ta.display_track_number, ta.display_duration_ms, pic.public_uuid, r.id,
@@ -691,12 +696,12 @@ pub fn folder_tracks(
                  LEFT JOIN release rel ON rel.id = ta.release_id
                  LEFT JOIN artwork_display ad
                    ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
-                 LEFT JOIN image pic ON pic.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-                   ELSE coalesce(rel.display_image_id, ad.image_id) END
-                 LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
+                 LEFT JOIN image pic ON pic.id = ",
+            shown_cover!("rel", "ad"),
+            " LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
                  WHERE s.public_uuid = ?2
-                   AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))",
-        )?;
+                   AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))"
+        ))?;
         let mut rows: Vec<(TrackDisplay, String)> = statement
             .query_map((&root, server.as_bytes(), &prefix, &from, &to), |row| {
                 Ok((display(row)?, row.get(11)?))

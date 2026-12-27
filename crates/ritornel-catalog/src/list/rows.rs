@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use ritornel_contract::{
     AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, Id, Quality, TrackCopy, TrackRow,
 };
+use ritornel_store::shown_cover;
 use rusqlite::Connection;
 
 use super::{discography, for_each_in};
@@ -76,10 +77,12 @@ struct ArtistTile {
 }
 
 /// Joins `p`, the picture that release `r` shows, if it shows one.
-pub(super) const COVER_JOIN: &str = "LEFT JOIN artwork_display ad
+pub(super) const COVER_JOIN: &str = concat!(
+    "LEFT JOIN artwork_display ad
            ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-         LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-                                          ELSE coalesce(r.display_image_id, ad.image_id) END";
+         LEFT JOIN image p ON p.id = ",
+    shown_cover!("r", "ad")
+);
 
 /// Artists' own records as the Albums list shows them, by the artists in
 /// `{}`. Most releases are listed: without statistics SQLite could otherwise

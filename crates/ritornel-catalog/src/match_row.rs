@@ -11,6 +11,7 @@ use ritornel_contract::{
     Identification, IdentificationOutcome, ImageId, LibraryRelease, MatchDecision,
 };
 use ritornel_domain::identify::{Identifier, Summary, shortened};
+use ritornel_store::shown_cover;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -232,16 +233,16 @@ fn shown(
     release: i64,
 ) -> Result<Option<(LibraryRelease, Option<ImageId>)>, Error> {
     let shown = connection
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT r.display_title, r.display_year, c.display_text, p.public_uuid
              FROM release r
              LEFT JOIN artist_credit c ON c.id = r.display_artist_credit_id
              LEFT JOIN artwork_display ad
                ON ad.subject_kind = 'album_cover' AND ad.entity_id = r.id
-             LEFT JOIN image p ON p.id = CASE WHEN ad.override_own = 1 THEN ad.image_id
-               ELSE coalesce(r.display_image_id, ad.image_id) END
-             WHERE r.id = ?1",
-        )?
+             LEFT JOIN image p ON p.id = ",
+            shown_cover!("r", "ad"),
+            " WHERE r.id = ?1"
+        ))?
         .query_row([release], |row| {
             let image: Option<[u8; 16]> = row.get("public_uuid")?;
             let release = LibraryRelease {

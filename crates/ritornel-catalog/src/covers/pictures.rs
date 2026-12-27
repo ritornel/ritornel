@@ -307,9 +307,10 @@ impl Covers {
         Ok(art)
     }
 
-    /// Has the picture of a stored offer show for its subject, where that has none
-    /// of its own. Says whether it does. When the cache has lost it, or a part of
-    /// it, it does not, and the offer waits for a download again.
+    /// Has the picture of a stored offer show for its subject, unless a listener said what
+    /// does. Says whether it does. A cover that is misshapen, or as small as the one that
+    /// the album's files have, does not. When the cache has lost it, or a part of it, it
+    /// does not either, and the offer waits for a download again.
     pub fn show_fetched_picture(
         &self,
         library: &Catalog,
