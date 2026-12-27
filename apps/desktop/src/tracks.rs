@@ -328,39 +328,42 @@ impl Tracks {
                 )
         };
         let appearance = song.track_id;
-        let star_row = crate::marks::stars(
-            format!("track-{appearance}").into(),
-            stars,
-            self.star
-                .filter(|(row, _)| *row == at)
-                .map(|(_, star)| star),
-            can_rate,
-            13.,
-            cx,
-            move |list: &mut Self, star, over, _| {
-                if over {
-                    list.star = Some((at, star));
-                } else if list.star == Some((at, star)) {
-                    list.star = None;
-                }
-            },
-            move |list: &mut Self, action, cx| list.rate_song(appearance.into(), action, cx),
-        );
-        let stars_cell = div()
-            .w(px(80.))
-            .h_full()
-            .flex()
-            .items_center()
-            .child(if stars > 0 {
-                star_row
-            } else if can_rate {
-                star_row
-                    .opacity(0.)
-                    .group_hover(group.clone(), |style| style.opacity(1.))
-                    .focus_visible(|s| focus_ring(theme::focus_ring(), s).opacity(1.))
-            } else {
-                star_row.opacity(0.)
-            });
+        let stars_cell =
+            div()
+                .w(px(80.))
+                .h_full()
+                .flex()
+                .items_center()
+                .when(stars > 0 || can_rate, |cell| {
+                    let star_row = crate::marks::stars(
+                        format!("track-{appearance}").into(),
+                        stars,
+                        self.star
+                            .filter(|(row, _)| *row == at)
+                            .map(|(_, star)| star),
+                        can_rate,
+                        13.,
+                        cx,
+                        move |list: &mut Self, star, over, _| {
+                            if over {
+                                list.star = Some((at, star));
+                            } else if list.star == Some((at, star)) {
+                                list.star = None;
+                            }
+                        },
+                        move |list: &mut Self, action, cx| {
+                            list.rate_song(appearance.into(), action, cx)
+                        },
+                    );
+                    cell.child(if stars > 0 {
+                        star_row
+                    } else {
+                        star_row
+                            .opacity(0.)
+                            .group_hover(group.clone(), |style| style.opacity(1.))
+                            .focus_visible(|s| focus_ring(theme::focus_ring(), s).opacity(1.))
+                    })
+                });
         // The + takes the place of the song's time while the pointer is on
         // the row, and says it worked for a moment.
         let mut plus = icon_button(

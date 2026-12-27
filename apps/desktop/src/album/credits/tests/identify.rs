@@ -176,7 +176,7 @@ fn search_looks_up_edition_with_an_extra_file(cx: &mut TestAppContext) {
     open.wait_for("album-result-0");
     assert_eq!(
         open.asked.of("identification.search")[0],
-        json!({"releaseId":release(), "artist":"Moss Arcade", "title":"Tin Weather"})
+        json!({"releaseId":release()})
     );
     open.plan("identification.editions", Ok(comparisons()));
     open.click("album-result-0");
@@ -474,8 +474,7 @@ fn back_from_change_is_only_navigation(cx: &mut TestAppContext) {
     open.click("search-albums");
     open.wait_for("album-result-0");
     let sent = open.asked.of("identification.search");
-    assert_eq!(sent[0]["artist"], "Moss Arcade");
-    assert_eq!(sent[0]["title"], "Tin Weather");
+    assert_eq!(sent[0], json!({"releaseId":release()}));
     open.cx.simulate_keystrokes("escape");
     open.draw();
     assert!(!open.drawn("identify-sheet"));
@@ -550,9 +549,8 @@ fn search_reports_disabled_and_busy_without_losing_inputs(cx: &mut TestAppContex
     open.wait_for("identify-error");
     let sent = open.asked.of("identification.search");
     assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], json!({"releaseId":release()}));
     assert_eq!(sent[0], sent[1]);
-    assert_eq!(sent[0]["artist"], "Moss Arcade");
-    assert_eq!(sent[1]["title"], "Tin Weather");
     open.plan("identification.search", Ok(results()));
     open.click("search-albums");
     open.wait_for("album-result-0");
@@ -883,4 +881,70 @@ fn artwork_keeps_the_selected_edition(cx: &mut TestAppContext) {
     assert_eq!(open.reads(), 2);
     assert_eq!(open.asked.of(EDITIONS).len(), 1);
     assert!(open.drawn("identify-sheet") && !open.drawn("refuse-edition"));
+}
+
+#[gpui::test]
+fn unmodified_prefills_keep_hub_cleanup_and_single_field_edits_override_only_that_field(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::input::bind_keys);
+    // Unknown Artist: open, Search, and Enter omit artist/title so the hub runs SearchTerms::of.
+    let mut unknown = album("unmatched", "nothing");
+    unknown["identification"]["release"]["artist"] = json!("Unknown Artist");
+    unknown["identification"]["release"]["title"] = json!("Untitled");
+    let mut open = Open::new(unknown, cx);
+    open.plan("identification.search", Ok(results()));
+    open.click("identify-album");
+    open.wait_for("album-result-0");
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    open.plan("identification.search", Ok(results()));
+    open.cx.simulate_keystrokes("enter");
+    open.wait_for("album-result-0");
+    let sent = open.asked.of("identification.search");
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0], json!({"releaseId": release()}));
+    assert_eq!(sent[1], sent[0]);
+    assert_eq!(sent[2], sent[0]);
+    open.click("close-identify");
+
+    // Bracketed title: unmodified open/Search omit both; editing one field overrides only it.
+    let mut bracketed = album("unmatched", "nothing");
+    bracketed["identification"]["release"]["artist"] = json!("Moss Arcade");
+    bracketed["identification"]["release"]["title"] = json!("Tin Weather [FLAC] (Disc 2)");
+    let mut open = Open::new(bracketed, cx);
+    open.plan("identification.search", Ok(results()));
+    open.click("identify-album");
+    open.wait_for("album-result-0");
+    assert_eq!(
+        open.asked.of("identification.search")[0],
+        json!({"releaseId": release()})
+    );
+
+    // Edit Artist only: artist is sent while untouched bracketed title stays omitted.
+    open.cx.simulate_input("Moss");
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    assert_eq!(
+        open.asked.of("identification.search")[1],
+        json!({"releaseId": release(), "artist": "Moss"})
+    );
+
+    // Restore Artist to its prefill and edit Album only: only title is sent.
+    let (artist, title) = open.page.read_with(open.cx, |page, _| {
+        let sheet = page.identify.as_ref().unwrap_or_else(|| unreachable!());
+        (sheet.artist(), sheet.title())
+    });
+    artist.update(open.cx, |field, cx| field.fill("Moss Arcade", cx));
+    title.update(open.cx, |field, cx| field.fill("Tin Weather", cx));
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    assert_eq!(
+        open.asked.of("identification.search")[2],
+        json!({"releaseId": release(), "title": "Tin Weather"})
+    );
+    open.check_no_writes();
 }

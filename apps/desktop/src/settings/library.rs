@@ -166,7 +166,7 @@ pub(super) fn render(
 ) -> impl IntoElement {
     let net = model.server(cx);
     let is_satellite = net.as_ref().is_some_and(|net| net.is_satellite());
-    let hub_name = net.as_ref().and_then(|net| net.hub_name());
+    let hub_name = net.as_ref().map_or("the hub", |net| net.hub_name());
     let can_manage_folders = net.as_ref().is_some_and(|net| net.can_manage_folders());
     let can_add_folder = net.as_ref().is_some_and(|net| net.can_add_folder());
     let can_change_library = net.as_ref().is_some_and(|net| net.changes_library);
@@ -222,11 +222,11 @@ pub(super) fn render(
     if model.sources.is_none() {
         rows.push(row().text_color(theme::dim()).child("Reading…"));
     } else if sources.is_empty() {
-        rows.push(
-            row()
-                .text_color(theme::dim())
-                .child("No folders yet. Add the folder your music is in."),
-        );
+        rows.push(row().text_color(theme::dim()).child(if can_add_folder {
+            "No folders yet. Add the folder your music is in."
+        } else {
+            "No folders yet."
+        }));
     }
     for source in sources {
         rows.push(

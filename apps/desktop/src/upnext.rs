@@ -558,6 +558,7 @@ impl UpNextCard {
             name: title.clone(),
         };
         let hovered = self.hovered == Some(index);
+        let show_stars = hovered && (can_rate || shown_stars > 0);
         div()
             .id(("entry", index))
             .group(group.clone())
@@ -644,10 +645,8 @@ impl UpNextCard {
                     .when(entry.failed_reason.is_some(), |words| words.opacity(0.5)),
             )
             // The stars take the place of the time while the pointer is on the row.
-            .when(hovered && (can_rate || shown_stars > 0), |row| {
-                row.child(div().flex_none().child(stars))
-            })
-            .when(!(hovered && (can_rate || shown_stars > 0)), |row| {
+            .when(show_stars, |row| row.child(div().flex_none().child(stars)))
+            .when(!show_stars, |row| {
                 row.child(
                     div()
                         .flex_none()

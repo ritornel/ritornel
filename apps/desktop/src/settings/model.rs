@@ -371,6 +371,8 @@ impl Model {
                 // What was read, and what went wrong, was the last session's.
                 model.forget_reads();
                 model.problems.clear();
+                model.sign_in = None;
+                model.signing_in = SigningIn::Idle;
                 model.zones = Zones::Loading;
                 model.chosen = None;
                 model.adding = None;
@@ -381,9 +383,6 @@ impl Model {
             // was refused for want of one no longer stands.
             LinkEvent::Restated(net) => {
                 model.problems.retain(|_, said| said != NO_LIBRARY_YET);
-                if !net.changes_library {
-                    model.adding = None;
-                }
                 if !net.can_manage_lastfm() {
                     model.sign_in = None;
                     model.signing_in = SigningIn::Idle;
@@ -473,6 +472,18 @@ impl Model {
 
     fn net(&self, cx: &gpui::App) -> Option<Arc<Net>> {
         self.link.read(cx).net()
+    }
+
+    fn may_change(&self, cx: &gpui::App) -> bool {
+        self.net(cx).is_some_and(|net| net.changes_library)
+    }
+
+    fn may_manage_folders(&self, cx: &gpui::App) -> bool {
+        self.net(cx).is_some_and(|net| net.can_manage_folders())
+    }
+
+    fn may_manage_lastfm(&self, cx: &gpui::App) -> bool {
+        self.net(cx).is_some_and(|net| net.can_manage_lastfm())
     }
 
     /// The session's server, while there is one.
@@ -646,7 +657,6 @@ impl Model {
             cx.notify();
             return;
         }
-        self.problems.remove(&Group::Pictures);
         let asked = self.pictures_read;
         self.reading(
             cx,
@@ -864,7 +874,7 @@ impl Model {
 
     /// Scans every music folder on this server. A folder being scanned carries on.
     pub(crate) fn scan_all(&mut self, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.changes_library) {
+        if !self.may_change(cx) {
             return;
         }
         self.problems.remove(&Group::Library);
@@ -897,7 +907,7 @@ impl Model {
 
     /// Stops the scans that are running. What they have done stays.
     pub(crate) fn stop_scans(&mut self, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.changes_library) {
+        if !self.may_change(cx) {
             return;
         }
         let running: Vec<Id> = self
@@ -997,21 +1007,15 @@ impl Model {
                         Err(error) => return Err(error.into()),
                     }
                 };
-                let job = if net.changes_library {
-                    let params = ScanStartParams {
-                        command_id: (key()?).into(),
-                        source_id: added.source_id,
-                    };
-                    Some(ask::<LibraryScan>(&net, params).await?.job)
-                } else {
-                    None
+                let params = ScanStartParams {
+                    command_id: (key()?).into(),
+                    source_id: added.source_id,
                 };
-                Ok((added, job))
+                let started = ask::<LibraryScan>(&net, params).await?;
+                Ok((added, started.job))
             },
             |model, (source, job), cx| {
-                if let Some(job) = job {
-                    model.heard_job(job, cx);
-                }
+                model.heard_job(job, cx);
                 let sources = model.sources.get_or_insert_with(Vec::new);
                 if !sources.iter().any(|row| row.source_id == source.source_id) {
                     sources.push(source);
@@ -1023,7 +1027,7 @@ impl Model {
 
     /// Turns watching the folders for changes on or off, for this machine.
     pub(crate) fn set_watching(&mut self, on: bool, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.can_manage_folders()) {
+        if !self.may_manage_folders(cx) {
             return;
         }
         self.doing(
@@ -1045,7 +1049,7 @@ impl Model {
     /// Sets aside the scrobbles that ended unknown, withdrawn or refused so
     /// far: every scrobble note and warning.
     pub(crate) fn dismiss_record(&mut self, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.changes_library) {
+        if !self.may_change(cx) {
             return;
         }
         self.doing(
@@ -1079,7 +1083,7 @@ impl Model {
 
     /// Asks for the picture folder with the system's picker, and imports from it.
     pub(crate) fn choose_pictures(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.can_manage_folders()) {
+        if !self.may_manage_folders(cx) {
             return;
         }
         cx.spawn(async move |model, cx| {
@@ -1113,7 +1117,7 @@ impl Model {
 
     /// Imports the portraits of the folder at `path`, by default the one there is.
     pub(crate) fn import_pictures(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.can_manage_folders()) {
+        if !self.may_manage_folders(cx) {
             return;
         }
         let Some(folder) = path.or_else(|| self.picture_folder().map(|(_, path)| path)) else {
@@ -1239,7 +1243,7 @@ impl Model {
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.can_manage_lastfm()) {
+        if !self.may_manage_lastfm(cx) {
             return;
         }
         self.doing(
@@ -1259,7 +1263,7 @@ impl Model {
     }
 
     pub(crate) fn set_scrobbling(&mut self, on: bool, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.can_manage_lastfm()) {
+        if !self.may_manage_lastfm(cx) {
             return;
         }
         self.doing(
@@ -1281,7 +1285,7 @@ impl Model {
 
     /// Imports what is new in the account's history now.
     pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.changes_library) {
+        if !self.may_change(cx) {
             return;
         }
         self.doing(
@@ -1307,9 +1311,6 @@ impl Model {
     /// changed somewhere else is shown as it is now instead, and the task
     /// says the zones were not saved, so a form that is open stays so.
     fn set_zones(&mut self, periods: Vec<TimeZonePeriod>, cx: &mut Context<Self>) -> Task<bool> {
-        if !self.net(cx).is_some_and(|net| net.changes_library) {
-            return Task::ready(false);
-        }
         let Zones::Loaded(shown) = &self.zones else {
             return Task::ready(false);
         };
@@ -1370,7 +1371,7 @@ impl Model {
     /// Opens the form for a zone: the system's own, from today, or from
     /// always when it is the first.
     pub(crate) fn start_adding(&mut self, clock: &words::Clock, cx: &mut Context<Self>) {
-        if !self.net(cx).is_some_and(|net| net.changes_library) {
+        if !self.may_change(cx) {
             return;
         }
         let Some(zones) = self.zones.loaded() else {
@@ -1398,7 +1399,7 @@ impl Model {
     /// Adds the zone of the form open, and closes it once the server keeps it.
     /// A date the server would not take is said so here, and nothing is sent.
     pub(crate) fn add(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy(Busy::Zones) || !self.net(cx).is_some_and(|net| net.changes_library) {
+        if self.is_busy(Busy::Zones) || !self.may_change(cx) {
             return;
         }
         let Some(adding) = self.adding.clone() else {
@@ -1435,7 +1436,7 @@ impl Model {
 
     /// Removes the zone chosen, and lets go of it once the server has.
     pub(crate) fn remove(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy(Busy::Zones) || !self.net(cx).is_some_and(|net| net.changes_library) {
+        if self.is_busy(Busy::Zones) || !self.may_change(cx) {
             return;
         }
         let Some(chosen) = self.chosen else { return };
@@ -3218,11 +3219,26 @@ mod tests {
                 model
                     .problems
                     .insert(Group::Pictures, "The folder could not be read.".to_owned());
+                model.signing_in = SigningIn::Waiting {
+                    approval_url: SecretUrl::new("https://last.fm/api/auth/?token=1".to_owned()),
+                };
             });
+            // Restating on the same hub keeps an existing Pictures import/chooser error.
+            let (restated_net, _) = fake.connect(ServerRole::Hub);
+            link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(restated_net)));
+            wait_until(cx, "restated pictures read", |_| {
+                fake.unanswered.load(Ordering::SeqCst) == 0
+            });
+            model.read_with(cx, |model, _| {
+                assert!(model.problems.contains_key(&Group::Pictures));
+            });
+
+            // Reconnecting to a new session clears both prior errors and stale sign-in state.
             let (net, events) = fake.connect(ServerRole::Hub);
             link.update(cx, |link, cx| link.connect(net, events, cx));
             model.read_with(cx, |model, _| {
                 assert!(!model.problems.contains_key(&Group::Pictures));
+                assert_eq!(model.signing_in, SigningIn::Idle);
             });
         }
 
@@ -3313,7 +3329,6 @@ mod tests {
             let mut restricted = Net::test_session(Arc::clone(&base_net.client), ServerRole::Hub);
             restricted.changes_library = false;
             restricted.manages_folders = false;
-            restricted.connects_services = false;
             let link = cx.update(crate::link::unlinked);
             link.update(cx, |link, cx| {
                 link.connect(Arc::new(restricted), events, cx)

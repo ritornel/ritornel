@@ -15,8 +15,8 @@ use super::controls::{
 };
 use super::model::{BAD_DAY, Busy, Group, Model, NO_LIBRARY_YET, SigningIn, Zones};
 use super::words::{
-    Clock, all_zones, last_import, managed_on_hub, next_import, satellite_lastfm_setup, when,
-    zone_name, zone_span,
+    Clock, all_zones, capital, last_import, managed_on_hub, next_import, satellite_lastfm_setup,
+    when, zone_name, zone_span,
 };
 use crate::theme::{self, Status};
 use crate::words::thousands;
@@ -63,7 +63,7 @@ pub(super) fn render(
     let date_focused = model.date.read(cx).focused(window);
     let net = model.server(cx);
     let is_satellite = net.as_ref().is_some_and(|net| net.is_satellite());
-    let hub_name = net.as_ref().and_then(|net| net.hub_name());
+    let hub_name = net.as_ref().map_or("the hub", |net| net.hub_name());
     let can_manage_lastfm = net.as_ref().is_some_and(|net| net.can_manage_lastfm());
     let can_change_library = net.as_ref().is_some_and(|net| net.changes_library);
     let base = div().id("lastfm").flex().flex_col();
@@ -98,10 +98,7 @@ pub(super) fn render(
     };
     if !status.available {
         let unavailable = if is_satellite {
-            match hub_name {
-                Some(name) => format!("{name} was built without Last.fm."),
-                None => "The hub was built without Last.fm.".to_owned(),
-            }
+            format!("{} was built without Last.fm.", capital(hub_name))
         } else {
             "This server was built without Last.fm.".to_owned()
         };
@@ -531,7 +528,6 @@ pub(super) fn render(
                         && model.adding.is_none()
                         && model.zones.is_loaded()
                         && !model.is_busy(Busy::Zones)
-                        && model.server(cx).is_some_and(|net| net.changes_library)
                     {
                         model.remove(cx);
                     }

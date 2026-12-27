@@ -45,6 +45,7 @@ pub(super) struct Sheet {
     focus: FocusHandle,
     artist: Entity<Field>,
     title: Entity<Field>,
+    prefill: (String, String),
     _fields: [Subscription; 2],
     view: View,
     albums: Option<AlbumCandidates>,
@@ -63,6 +64,11 @@ impl Sheet {
     #[cfg(test)]
     pub(super) fn artist(&self) -> Entity<Field> {
         self.artist.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn title(&self) -> Entity<Field> {
+        self.title.clone()
     }
 
     fn selected(&self) -> Option<&Comparison> {
@@ -199,8 +205,8 @@ impl Album {
                 field
             })
         };
-        let artist = input("Artist", name);
-        let title = input("Album", album);
+        let artist = input("Artist", name.clone());
+        let title = input("Album", album.clone());
         let fields = [&artist, &title].map(|field| {
             cx.subscribe_in(
                 field,
@@ -242,6 +248,7 @@ impl Album {
             focus,
             artist,
             title,
+            prefill: (name, album),
             _fields: fields,
             view,
             albums: None,
@@ -282,11 +289,14 @@ impl Album {
         if sheet.view != View::Albums || !self.net.changes_library {
             return;
         }
-        let text = |field: &Entity<Field>| Some(field.read(cx).committed_text().to_string());
+        let edited = |field: &Entity<Field>, initial: &str| {
+            let value = field.read(cx).committed_text();
+            (value.as_ref() != initial).then(|| value.to_string())
+        };
         let params = IdentificationSearchParams {
             release_id: sheet.release,
-            artist: text(&sheet.artist),
-            title: text(&sheet.title),
+            artist: edited(&sheet.artist, &sheet.prefill.0),
+            title: edited(&sheet.title, &sheet.prefill.1),
         };
         sheet.albums = None;
         sheet.read::<IdentificationSearch>(

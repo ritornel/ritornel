@@ -90,10 +90,6 @@ pub(crate) struct Net {
     pub changes_library: bool,
     /// Whether this session may choose folders of the server's.
     pub manages_folders: bool,
-    /// Whether this session may run server-level operations (such as creating a library).
-    pub manages_server: bool,
-    /// Whether this session may connect or configure external services (such as Last.fm).
-    pub connects_services: bool,
 }
 
 /// Whether a session described so may do what `permission` allows, on this
@@ -115,20 +111,14 @@ struct Capabilities {
     reads_library: bool,
     changes_library: bool,
     manages_folders: bool,
-    manages_server: bool,
-    connects_services: bool,
 }
 
 impl Capabilities {
     fn of(descriptor: &Descriptor) -> Self {
         let reads_library = allowed(descriptor, Permission::LibraryRead);
         let changes_library = allowed(descriptor, Permission::LibraryWrite);
-        // Local-only permissions: hub-only calls are refused on satellites regardless.
+        // A folder is this server's own: the link has nothing to do with it.
         let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
-        let manages_server = descriptor.permissions.contains(&Permission::ServerManage);
-        let connects_services = descriptor
-            .permissions
-            .contains(&Permission::ServicesConnect);
         let players = descriptor.server.has(capability::PLAYERS);
         // While a satellite's hub is away, `hub_capabilities` is `None` and the
         // satellite retains its last known `devices` flag in `server.capabilities`.
@@ -144,8 +134,6 @@ impl Capabilities {
             reads_library,
             changes_library,
             manages_folders,
-            manages_server,
-            connects_services,
         }
     }
 }
@@ -240,8 +228,6 @@ impl Net {
                 reads_library: caps.reads_library,
                 changes_library: caps.changes_library,
                 manages_folders: caps.manages_folders,
-                manages_server: caps.manages_server,
-                connects_services: caps.connects_services,
             },
             events,
         ))
@@ -256,8 +242,6 @@ impl Net {
                 reads_library: self.reads_library,
                 changes_library: self.changes_library,
                 manages_folders: self.manages_folders,
-                manages_server: self.manages_server,
-                connects_services: self.connects_services,
             },
             |descriptor| {
                 let mut caps = Capabilities::of(&descriptor);
@@ -290,8 +274,6 @@ impl Net {
             reads_library: caps.reads_library,
             changes_library: caps.changes_library,
             manages_folders: caps.manages_folders,
-            manages_server: caps.manages_server,
-            connects_services: caps.connects_services,
         }
     }
 
@@ -300,12 +282,13 @@ impl Net {
         self.role == ServerRole::Satellite
     }
 
-    /// The hub's name on a satellite, if known and non-empty.
-    pub(crate) fn hub_name(&self) -> Option<&str> {
+    /// The hub's name on a satellite, falling back to `"the hub"`.
+    pub(crate) fn hub_name(&self) -> &str {
         self.hub
             .as_ref()
             .map(|hub| hub.name.as_str().trim())
             .filter(|name| !name.is_empty())
+            .unwrap_or("the hub")
     }
 
     /// Whether this session may manage folders and watching on this server
@@ -316,16 +299,28 @@ impl Net {
     }
 
     /// Whether this session may add a music folder (`sources.add`, plus
-    /// `library.create` when unassigned): refused on satellites.
+    /// `library.create` when unassigned, and `library.scan`): refused on satellites.
     pub(crate) fn can_add_folder(&self) -> bool {
-        self.can_manage_folders() && (self.role != ServerRole::Unassigned || self.manages_server)
+        self.can_manage_folders()
+            && self.changes_library
+            && (self.role != ServerRole::Unassigned
+                || self
+                    .client
+                    .descriptor()
+                    .is_none_or(|desc| desc.permissions.contains(&Permission::ServerManage)))
     }
 
     /// Whether this session may connect Last.fm or toggle scrobbling
     /// (`lastfm.signInStart`, `lastfm.signInFinish`, `lastfm.signOut`,
     /// `lastfm.setScrobbling`): requires `services:connect`, refused on satellites.
     pub(crate) fn can_manage_lastfm(&self) -> bool {
-        !self.is_satellite() && self.connects_services
+        !self.is_satellite()
+            && self
+                .client
+                .descriptor()
+                .map_or(self.manages_folders, |desc| {
+                    desc.permissions.contains(&Permission::ServicesConnect)
+                })
     }
 
     /// Whether the server, or the hub behind a satellite, is known to speak a
@@ -370,8 +365,6 @@ impl Net {
             reads_library: true,
             changes_library: true,
             manages_folders: true,
-            manages_server: true,
-            connects_services: true,
         }
     }
 
@@ -406,8 +399,6 @@ impl Net {
             reads_library: true,
             changes_library: true,
             manages_folders: true,
-            manages_server: true,
-            connects_services: true,
         }
     }
 
@@ -1088,13 +1079,7 @@ mod tests {
             };
 
         let owner = Capabilities::of(&descriptor(ServerRole::Hub, Permission::ALL.to_vec(), None));
-        assert!(
-            owner.reads_library
-                && owner.changes_library
-                && owner.manages_folders
-                && owner.manages_server
-                && owner.connects_services
-        );
+        assert!(owner.reads_library && owner.changes_library && owner.manages_folders);
 
         let personal = Capabilities::of(&descriptor(
             ServerRole::Hub,
@@ -1105,28 +1090,25 @@ mod tests {
             ],
             None,
         ));
-        assert!(personal.reads_library && personal.changes_library);
-        assert!(
-            !personal.manages_folders && !personal.manages_server && !personal.connects_services
-        );
+        assert!(personal.reads_library && personal.changes_library && !personal.manages_folders);
 
         let (base, _) = crate::places::tests::hub(Vec::new(), Default::default());
         let mut hub = Net::test_session(Arc::clone(&base.client), ServerRole::Hub);
-        assert!(!hub.is_satellite() && hub.hub_name().is_none());
+        assert!(!hub.is_satellite() && hub.hub_name() == "the hub");
         assert!(hub.can_manage_folders() && hub.can_add_folder() && hub.can_manage_lastfm());
 
         hub.manages_folders = false;
-        hub.connects_services = false;
         assert!(!hub.can_manage_folders() && !hub.can_add_folder() && !hub.can_manage_lastfm());
 
-        let mut unassigned = Net::test_session(Arc::clone(&base.client), ServerRole::Unassigned);
-        assert!(unassigned.can_add_folder());
-        unassigned.manages_server = false;
-        assert!(unassigned.can_manage_folders() && !unassigned.can_add_folder());
+        let mut ro_hub = Net::test_session(Arc::clone(&base.client), ServerRole::Hub);
+        ro_hub.changes_library = false;
+        assert!(ro_hub.can_manage_folders() && !ro_hub.can_add_folder());
 
-        let sat = Net::satellite(Arc::clone(&base.client), true);
-        assert!(sat.is_satellite() && sat.hub_name() == Some("Studio Mac"));
+        let mut sat = Net::satellite(Arc::clone(&base.client), true);
+        assert!(sat.is_satellite() && sat.hub_name() == "Studio Mac");
         assert!(!sat.can_manage_folders() && !sat.can_add_folder() && !sat.can_manage_lastfm());
         assert!(sat.changes_library);
+        sat.hub = None;
+        assert_eq!(sat.hub_name(), "the hub");
     }
 }

@@ -542,24 +542,16 @@ pub(crate) fn unbroken_paths(text: &str) -> String {
 }
 
 /// Read-only hub-locality wording for controls managed on the library hub.
-pub(crate) fn managed_on_hub(hub: Option<&str>) -> String {
-    match hub {
-        Some(name) => format!("Managed on {name}"),
-        None => "Managed on the hub".to_owned(),
-    }
+pub(crate) fn managed_on_hub(hub: &str) -> String {
+    format!("Managed on {hub}")
 }
 
 /// Guidance for configuring `lastfm.env` when connected to a hub as a satellite.
-pub(crate) fn satellite_lastfm_setup(hub: Option<&str>) -> String {
-    match hub {
-        Some(name) => format!(
-            "Last.fm is configured on {name}. Put a Last.fm API key and secret in lastfm.env in \
-             {name}’s data folder, readable only by you, then restart the hub."
-        ),
-        None => "Last.fm is configured on the library hub. Put a Last.fm API key and secret in \
-                 lastfm.env in the hub’s data folder, readable only by you, then restart the hub."
-            .to_owned(),
-    }
+pub(crate) fn satellite_lastfm_setup(hub: &str) -> String {
+    format!(
+        "Put a Last.fm API key and secret in lastfm.env in {hub}’s data folder, readable only by \
+         you, then restart Ritornel there."
+    )
 }
 
 /// Whether a job has ended.
@@ -899,16 +891,17 @@ mod tests {
 
     #[test]
     fn satellite_wording_names_hub_and_points_lastfm_env_at_hub() {
-        assert_eq!(managed_on_hub(Some("Studio Mac")), "Managed on Studio Mac");
-        assert_eq!(managed_on_hub(None), "Managed on the hub");
+        assert_eq!(managed_on_hub("Studio Mac"), "Managed on Studio Mac");
+        assert_eq!(managed_on_hub("the hub"), "Managed on the hub");
 
-        let named = satellite_lastfm_setup(Some("Studio Mac"));
-        assert!(named.contains("Studio Mac"));
+        let named = satellite_lastfm_setup("Studio Mac");
+        assert!(named.contains("Studio Mac’s data folder"));
         assert!(named.contains("lastfm.env"));
-        assert!(named.contains("restart the hub"));
+        assert!(named.contains("restart Ritornel there"));
+        assert!(!named.contains("is configured"));
 
-        let fallback = satellite_lastfm_setup(None);
-        assert!(fallback.contains("library hub"));
+        let fallback = satellite_lastfm_setup("the hub");
+        assert!(fallback.contains("the hub’s data folder"));
         assert!(fallback.contains("lastfm.env"));
     }
 }
