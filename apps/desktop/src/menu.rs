@@ -53,7 +53,7 @@ pub(crate) fn act(wall: &mut Wall, row: &TileRow, item: &str, cx: &mut Context<W
     let Some(doing) = Doing::named(item) else {
         return;
     };
-    let many = match row.subject {
+    let many = match row.destination() {
         Subject::Song(_) => return,
         Subject::Album(album) => Many::Record {
             album,
