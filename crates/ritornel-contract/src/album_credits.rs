@@ -171,9 +171,9 @@ pub struct AlbumCredits {
     /// How many more entries there are under these headings and the ones after
     /// them, where the answer would have become too large.
     pub more_entries: u32,
-    /// Where the portraits in the sections come from, each once, in the order that
-    /// the sections have them. A client prints them in one line. Omitted when there
-    /// are none. Since contract 23.
+    /// The credits that the portraits in the sections require, each once, in the order
+    /// that the sections have them. A client prints them in one line. Omitted when none
+    /// of their sources asks for one. Since contract 23.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtworkSource>>"))]
     pub portrait_sources: Vec<ArtworkSource>,

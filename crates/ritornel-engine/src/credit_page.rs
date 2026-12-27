@@ -270,7 +270,8 @@ fn fill_to(
         };
         let art = ImageId::from(*art);
         let sources = &mut answer.portrait_sources;
-        let is_new = !sources.contains(source);
+        // A source that asks for no credit is not named.
+        let is_new = source.credit.is_some() && !sources.contains(source);
         let mut more = IMAGE_FIELD.len() + bytes(&art)?;
         if is_new {
             more += bytes(source)? + 1;
@@ -608,6 +609,41 @@ mod tests {
         let links = answer.portrait_sources.iter();
         let links: Vec<_> = links.map(|of| of.credit_url.as_deref().unwrap()).collect();
         assert_eq!(links, ["https://tin.example/1", "https://tin.example/2"]);
+    }
+
+    /// It takes the room of its ID alone, to the byte.
+    #[test]
+    fn portrait_without_a_credit_names_no_source() {
+        let people = || page((1..=2).map(at_discogs).collect(), Vec::new());
+        let mut portraits = portraits(1..3);
+        let (art, uncredited) = portraits.get_mut(&PersonId::Discogs(1)).unwrap();
+        (uncredited.credit, uncredited.credit_url) = (None, None);
+        let art = ImageId::from(*art);
+        let credited = portraits[&PersonId::Discogs(2)].1.clone();
+        let fill_to = |portraits: &PersonPortraits, most| {
+            let mut answer = filled(page(Vec::new(), Vec::new()), 9, usize::MAX);
+            fill_to(&mut answer, track_ids(9), people(), portraits, most).unwrap();
+            answer
+        };
+        let both = fill_to(&portraits, usize::MAX);
+        let entries = &both.sections[0].entries;
+        assert_eq!(entries[0].image_id, Some(art));
+        assert!(entries[1].image_id.is_some());
+        assert_eq!(both.portrait_sources, [credited]);
+
+        portraits.remove(&PersonId::Discogs(2));
+        let shows = |most| fill_to(&portraits, most).sections[0].entries[0].image_id == Some(art);
+        let least = (0..usize::MAX).find(|most| {
+            let answer = fill_to(&portraits, *most);
+            answer
+                .sections
+                .first()
+                .is_some_and(|of| of.entries.len() == 2)
+        });
+        let more = IMAGE_FIELD.len() + bytes(&art).unwrap();
+        // The last entry has to leave a byte, which the portrait may take.
+        let least = least.unwrap() - 1 + more;
+        assert!(shows(least) && !shows(least - 1));
     }
 
     /// No entry is left out for a portrait, and what is there is within the limit.

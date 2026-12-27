@@ -523,9 +523,9 @@ export type AlbumCredits = {
    */
   moreEntries: number,
   /**
-   * Where the portraits in the sections come from, each once, in the order that
-   * the sections have them. A client prints them in one line. Omitted when there
-   * are none. Since contract 23.
+   * The credits that the portraits in the sections require, each once, in the order
+   * that the sections have them. A client prints them in one line. Omitted when none
+   * of their sources asks for one. Since contract 23.
    */
   portraitSources?: Array<ArtworkSource>,
   /**

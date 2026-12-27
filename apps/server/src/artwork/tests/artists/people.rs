@@ -276,11 +276,14 @@ async fn portrait_from_discogs_alone_needs_a_face() {
 
 #[tokio::test]
 async fn commons_comes_first_and_theaudiodb_last() {
-    // Who has a picture, and what is asked at Commons, Discogs and TheAudioDB.
-    for (who, asked) in [
-        ("wikimedia", [3, 0, 0]),
-        ("discogs", [1, 2, 0]),
-        ("theaudiodb", [1, 1, 2]),
+    let commons = "https://commons.example/File:Wren.png";
+    let discogs = "https://www.discogs.com/artist/72";
+    // Who has a picture, what is asked at Commons, Discogs and TheAudioDB, and the page
+    // that the portrait is credited to. TheAudioDB asks for no credit.
+    for (who, asked, page) in [
+        ("wikimedia", [3, 0, 0], Some(commons)),
+        ("discogs", [1, 2, 0], Some(discogs)),
+        ("theaudiodb", [1, 1, 2], None),
     ] {
         let fakes = Fakes::start();
         fakes.knows(WREN, json!("Person"), Some("Q42"), Some(72));
@@ -292,7 +295,12 @@ async fn commons_comes_first_and_theaudiodb_last() {
         }
         let mut rig = produced_by(fakes).await;
         let credits = rig.read_through(1).await;
-        assert_eq!(sources(&credits), [who]);
+        assert_eq!(credited(&credits), [("Wren Calloway", true)], "{who}");
+        let named: Vec<_> = page.map(|_| who).into_iter().collect();
+        assert_eq!(sources(&credits), named);
+        let source = &credits["portraitSources"][0];
+        assert_eq!(source["creditUrl"].as_str(), page);
+        assert_eq!(source["credit"].is_string(), page.is_some(), "{who}");
         let (at_discogs, [musicbrainz, wikimedia, theaudiodb]) = rig.fakes.asked_about_people();
         assert_eq!([wikimedia, at_discogs.len(), theaudiodb], asked, "{who}");
         assert_eq!(musicbrainz, 1);
@@ -742,7 +750,10 @@ async fn rule_that_is_off_is_not_gone_by() {
     services.artwork.as_mut().unwrap().policies.person = policy.unwrap();
     (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
     rig.start();
-    assert_eq!(sources(&rig.read_through(1).await), ["theaudiodb"]);
+    let credits = rig.read_through(1).await;
+    assert_eq!(credited(&credits), [("Wren Calloway", true)]);
+    assert!(credits.get("portraitSources").is_none(), "{credits}");
+    assert!(!rig.fakes.theaudiodb.seen().is_empty());
     assert_eq!(rig.fakes.wikimedia.seen().len(), 0);
     rig.stop().await;
 }

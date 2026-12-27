@@ -94,7 +94,7 @@ An entry of `albums.credits` has a portrait where one is known. It is found, cro
 
 **No choice, no chooser and no counts.** `artwork.offers` is not about them, and `lookups.status` counts none, as nobody is wanted before an album is read.
 
-**Credit.** `portraitSources` of the answer has where the portraits in it come from, each source with its line and link once, in the order of the page.
+**Credit.** `portraitSources` of the answer has the credits that the portraits in it require, each line with its link once, in the order of the page. A portrait from a source that asks for none, as TheAudioDB, shows without an entry there.
 
 ## The chooser
 
@@ -198,7 +198,7 @@ What the sources said stays in both cases, so with lookups on only the pictures 
 
 **A change of which cover shows is told as `InvalidationSet::ARTWORK`,** and to clients as the word `artwork` of the `library` event. It raises the library's revision and not that of its catalog, so albums are not identified again, and it wakes no device. What a service said to the background task, and a picture that is stored and does not show yet, are told to nobody. What it said to a listener who looks is told as `artwork_offers`, which raises no revision and wakes nothing in the server. The song that plays has its cover read again (`artwork::follow`), and a player tells its clients of that as a change of its state.
 
-**Where a cover comes from** is in `coverSource` of `albums.get`: the service, whether it may be another edition's, and the credit line with its link where the service asks for one. Those of an artist are in `portraitSource` and `headerSource` of `artists.get`, and those of the people in an album's credits in `portraitSources` of `albums.credits`.
+**Where a cover comes from** is in `coverSource` of `albums.get`: the service, whether it may be another edition's, and the credit line with its link where the service asks for one. Those of an artist are in `portraitSource` and `headerSource` of `artists.get`, and `portraitSources` of `albums.credits` has the credits that the portraits of the people in it require.
 
 ## Decisions
 

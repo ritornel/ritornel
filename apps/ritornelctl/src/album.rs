@@ -103,12 +103,12 @@ fn render(credits: &AlbumCredits, server: &ServerArgs) -> String {
     text
 }
 
-/// One line that names where the portraits come from, with the pages that they are
+/// One line of the credits that the portraits require, with the pages that they are
 /// credited to under it. A service may ask for the same words with a page for each.
 fn portraits(sources: &[ArtworkSource]) -> String {
     let mut known = BTreeSet::new();
-    let lines = sources.iter();
-    let lines = lines.map(|of| safe_text(of.credit.as_ref().unwrap_or(&of.source)));
+    let lines = sources.iter().filter_map(|of| of.credit.as_deref());
+    let lines = lines.map(safe_text);
     let lines: Vec<_> = lines.filter(|line| known.insert(line.clone())).collect();
     if lines.is_empty() {
         return String::new();
@@ -286,17 +286,20 @@ mod tests {
                 "creditUrl": "https://tin.example/72"},
             {"source": "discogs", "credit": "Data provided by Tin",
                 "creditUrl": "https://tin.example/73"},
-            {"source": "wax"},
+            {"source": "theaudiodb"},
         ]);
         let shown = shown(&answer);
         let expected = format!(
             "Data provided by MusicBrainz.\n  https://tin.example/c1\n\
-             Portraits: {}, Data provided by Tin, wax.\n  \
+             Portraits: {}, Data provided by Tin.\n  \
              https://tin.example/wren\n  https://tin.example/72\n  https://tin.example/73\n",
             safe_text("Wren \u{1b}[2J (Tin Commons)")
         );
         assert!(shown.ends_with(&expected), "{shown}");
         assert!(!shown.contains('\u{1b}'));
+        answer["portraitSources"] = json!([{"source": "theaudiodb"}]);
+        let shown = self::shown(&answer);
+        assert!(!shown.contains("Portraits:"), "{shown}");
     }
 
     #[test]
