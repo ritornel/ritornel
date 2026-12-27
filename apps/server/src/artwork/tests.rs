@@ -25,6 +25,8 @@ use crate::session::Session;
 use crate::testing::Scratch;
 
 mod changes;
+mod choices;
+mod looks;
 mod status;
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -140,6 +142,24 @@ impl Fakes {
         paths.filter(|path| !path.contains("image")).collect()
     }
 
+    fn artwork(&self, policy: &str) -> ArtworkRun {
+        ArtworkRun {
+            policy: policy.parse().unwrap(),
+            coverartarchive_url: Some(self.archive.base_url()),
+            itunes_url: Some(self.itunes.base_url()),
+        }
+    }
+
+    /// Those of a listener who has no token for Discogs.
+    fn services_without_token(&self) -> CoreServices {
+        let (musicbrainz, discogs) = (MusicBrainzServer::default(), DiscogsRun::default());
+        CoreServices {
+            covers: CoverServices::new(ON, &self.artwork(""), None).unwrap(),
+            lookups: LookupRun::new(ON, &musicbrainz, &discogs, &Origins::default()),
+            ..self.services(ON, "")
+        }
+    }
+
     fn services(&self, lookups: Lookups, policy_of: &str) -> CoreServices {
         let asked = MusicBrainz::on_loopback(&self.musicbrainz.base_url()).unwrap();
         let (catalogue, online) = services_over(asked, policy(""));
@@ -151,16 +171,13 @@ impl Fakes {
         };
         let (editions, pictures) = discogs.service().unwrap();
         let credits = online.credits(Some(editions), lookups);
-        let run = ArtworkRun {
-            policy: policy_of.parse().unwrap(),
-            coverartarchive_url: Some(self.archive.base_url()),
-            itunes_url: Some(self.itunes.base_url()),
-        };
+        let run = self.artwork(policy_of);
         CoreServices {
             catalogue: Some(catalogue),
             online: (lookups.enabled && lookups.musicbrainz).then_some(online),
             credits: lookups.enabled.then_some(credits),
             covers: CoverServices::new(lookups, &run, Some(pictures)).unwrap(),
+            cover_policy: Some(run.policy().unwrap()),
             lookups: LookupRun::new(
                 lookups,
                 &MusicBrainzServer::default(),
@@ -229,6 +246,7 @@ impl Rig {
     fn start_covers(&mut self) {
         let (_, tasks) = self.running.as_mut().unwrap();
         tasks.push(tokio::spawn(run(Arc::clone(&self.core))));
+        tasks.push(tokio::spawn(looks(Arc::clone(&self.core))));
     }
 
     fn start_without_covers(&mut self) {
@@ -275,6 +293,10 @@ impl Rig {
     }
 
     fn call(&self, method: &str, params: Value) -> Value {
+        self.answer(method, params).unwrap()
+    }
+
+    fn answer(&self, method: &str, params: Value) -> Result<Value, ritornel_contract::RpcError> {
         let request = Frame::Request(Request {
             id: RequestId::Number(1),
             method: method.to_owned(),
@@ -283,7 +305,7 @@ impl Rig {
         let Some(Frame::Response(response)) = self.core.dispatch(&self.session, request) else {
             panic!("a request gets a response");
         };
-        response.outcome.unwrap()
+        response.outcome
     }
 
     /// The album number `n` on the wall.
@@ -332,7 +354,10 @@ impl Rig {
             let credits = status["credits"]["services"].as_array().unwrap();
             let is_owed = |of: &Value| of["outstanding"] != 0;
             let services = self.core.services.covers.clone();
-            let is_left = services.is_some_and(|of| !plan(&self.core, &of).unwrap().now.is_empty());
+            let is_left = services.is_some_and(|of| {
+                let plan = plan(&self.core, &of).unwrap();
+                !plan.now.is_empty() || !plan.picks.is_empty()
+            });
             // The last change is looked at, as only then it is known what is left.
             let seen = self.core.identifying().pending().map(|(mark, _)| mark);
             let mark = |library: &LibraryStore| library.identification_mark().unwrap();
@@ -949,7 +974,7 @@ impl Rig {
 
     fn rescan(&self) {
         let sources = self.call("sources.list", json!({}));
-        let scan = json!({"commandId": CommandId::from(Id::from_bytes([0xd1; 16])),
+        let scan = json!({"commandId": CommandId::from(self.core.new_id().unwrap()),
             "sourceId": sources["sources"][0]["sourceId"]});
         self.call("library.scan", scan);
     }

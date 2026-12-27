@@ -228,7 +228,7 @@ enum Command {
     /// Review and correct album matches.
     #[command(subcommand)]
     Curation(CurationCommand),
-    /// Show who made an album.
+    /// Show who made an album, and choose its cover.
     #[command(subcommand)]
     Album(AlbumCommand),
     /// Show which online album each release was found to be.
@@ -964,6 +964,54 @@ pub(crate) enum AlbumCommand {
     ///
     /// What the server has yet to ask about this album, it asks next.
     Credits(AlbumCreditsArgs),
+    /// Show and choose which cover an album has here.
+    ///
+    /// What is copied to a portable player stays the art of the files.
+    #[command(subcommand)]
+    Cover(AlbumCoverCommand),
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub(crate) enum AlbumCoverCommand {
+    /// List the covers that were found, and which one shows.
+    Offers(CoverArgs),
+    /// Ask every service for the covers of an album now.
+    Look(CoverArgs),
+    /// Choose the cover that an album shows.
+    Choose(CoverChooseArgs),
+    /// Take a choice back.
+    Undo(CoverUndoArgs),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct CoverArgs {
+    /// The release or its release group, by its ID.
+    #[arg(value_name = "album")]
+    pub(crate) album: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct CoverChooseArgs {
+    /// The release or its release group, by its ID.
+    #[arg(value_name = "album")]
+    pub(crate) album: String,
+    /// The ID that `album cover offers` lists a cover by, `none`, or `automatic` for
+    /// what shows without a choice.
+    #[arg(value_name = "cover")]
+    pub(crate) cover: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct CoverUndoArgs {
+    /// The choice, by the ID that `album cover choose` gave.
+    #[arg(value_name = "choice")]
+    pub(crate) decision: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]

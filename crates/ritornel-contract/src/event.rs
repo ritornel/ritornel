@@ -181,6 +181,9 @@ open_enum! {
         /// gives an `imageId`, and nothing else did. A picture that was missing
         /// may be there now. No device is synced by it. Since contract 23.
         Artwork = "artwork",
+        /// What `artwork.offers` gives changed for an album that `artwork.look` was
+        /// called for, and nothing that any other call does. Since contract 23.
+        ArtworkOffers = "artwork_offers",
     }
 }
 

@@ -666,6 +666,22 @@ pub(crate) fn image_row(write: &Write<'_>, image: &NewImage) -> Result<i64, Erro
     Ok(connection.last_insert_rowid())
 }
 
+/// The ID of the picture of this row, which clients ask for it by.
+pub(crate) fn image_id(connection: &Connection, image: i64) -> Result<Id, Error> {
+    let id = connection
+        .prepare_cached("SELECT public_uuid FROM image WHERE id = ?1")?
+        .query_row([image], |row| row.get("public_uuid"))?;
+    Ok(Id::from_bytes(id))
+}
+
+/// Whether the picture `p` is an artist's portrait, or in a file as that is now. One
+/// that only an earlier revision had, or a file that is gone, can be read nowhere.
+pub(crate) const HAS_A_FILE: &str = "(
+    EXISTS (SELECT 1 FROM artist_image ap WHERE ap.image_id = p.id)
+    OR EXISTS (
+      SELECT 1 FROM revision_image rp JOIN source_item si ON si.current_revision_id = rp.revision_id
+      WHERE rp.image_id = p.id AND si.retired_at_ms IS NULL AND si.missing_since_ms IS NULL))";
+
 impl Catalog {
     /// The durable hue and saturation of an image, once measured.
     pub fn image_color(&self, art: Id) -> Result<Option<DominantColor>, Error> {
@@ -697,27 +713,13 @@ impl Catalog {
     ) -> Result<Vec<(i64, Id)>, Error> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.read(|db| {
-            let mut statement = db.prepare_cached(
+            let mut statement = db.prepare_cached(&format!(
                 "SELECT p.id, p.public_uuid
                  FROM image p
-                 WHERE p.id > ?1
-                   AND p.dominant_color IS NULL
-                   AND (
-                     EXISTS (SELECT 1 FROM artist_image ap WHERE ap.image_id = p.id)
-                     OR EXISTS (
-                       SELECT 1
-                       FROM revision_image rp
-                       JOIN source_item_revision sr ON sr.id = rp.revision_id
-                       JOIN source_item si
-                         ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
-                       WHERE rp.image_id = p.id
-                         AND si.retired_at_ms IS NULL
-                         AND si.missing_since_ms IS NULL
-                     )
-                   )
+                 WHERE p.id > ?1 AND p.dominant_color IS NULL AND {HAS_A_FILE}
                  ORDER BY p.id
                  LIMIT ?2",
-            )?;
+            ))?;
             let mut rows = statement.query((after_id, limit))?;
             let mut pending = Vec::new();
             while let Some(row) = rows.next()? {

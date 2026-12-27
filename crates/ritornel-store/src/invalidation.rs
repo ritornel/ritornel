@@ -30,7 +30,8 @@ impl InvalidationSet {
     pub const IDENTIFICATION: Self = Self(1 << 5);
     /// Which downloaded cover shows changed. It is no part of the catalog and of
     /// nothing that a device is sent, so [`ALL_VISIBLE`](Self::ALL_VISIBLE)
-    /// leaves it out. What services offer is shown nowhere and marks nothing.
+    /// leaves it out. What services offer marks nothing: the server tells of that
+    /// itself, while a listener looks at it.
     pub const ARTWORK: Self = Self(1 << 6);
 
     /// Every user-visible library change (`MEMBERSHIP | METADATA | STATS | RATINGS`).
@@ -102,9 +103,10 @@ mod tests {
         let mut set = InvalidationSet::RATINGS | InvalidationSet::MEMBERSHIP;
         set |= InvalidationSet::STATS | InvalidationSet::PORTRAITS;
         set |= InvalidationSet::IDENTIFICATION | InvalidationSet::ARTWORK;
-        // Changed credits are told by whoever fetched them, with the albums.
+        // Changed credits and offers are told by whoever fetched them.
+        let fetched = [LibraryChange::Credits, LibraryChange::ArtworkOffers];
         let all = LibraryChange::ALL.iter();
-        let all = all.filter(|of| **of != LibraryChange::Credits).cloned();
+        let all = all.filter(|of| !fetched.contains(of)).cloned();
         assert_eq!(set.library_changes(), all.collect::<Vec<_>>());
         assert!(set.contains(InvalidationSet::MEMBERSHIP | InvalidationSet::RATINGS));
     }

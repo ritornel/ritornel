@@ -1011,6 +1011,163 @@
           ],
           "type": "object"
         },
+        "ArtworkChosen": {
+          "description": "The result of `artwork.choose`.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "decisionId": {
+              "description": "What `artwork.undo` takes it back by.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "decisionId"
+          ],
+          "type": "object"
+        },
+        "ArtworkInForce": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "own",
+                  "description": "The art that its files have.",
+                  "type": "string"
+                },
+                {
+                  "const": "automatic",
+                  "description": "The first that was found, if any was, as its files have none.",
+                  "type": "string"
+                },
+                {
+                  "const": "picked",
+                  "description": "The one that the listener picked. It shows none while `pickState` is there.",
+                  "type": "string"
+                },
+                {
+                  "const": "none",
+                  "description": "None, as the listener says, not even the files' own.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Which cover an album shows, and why.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
+        "ArtworkKeyProgress": {
+          "description": "One thing that a service can be asked by for an album's covers.",
+          "properties": {
+            "askedBy": {
+              "description": "What it is asked by, as a word such as `release` or `names`.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Its name, to show.",
+              "type": "string"
+            },
+            "source": {
+              "description": "The service, by the `key` of its [`LookupService`](crate::LookupService).",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkKeyState",
+              "description": "How far it is."
+            }
+          },
+          "required": [
+            "source",
+            "name",
+            "askedBy",
+            "state"
+          ],
+          "type": "object"
+        },
+        "ArtworkKeyState": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "not_asked",
+                  "description": "It was not asked. `artwork.look` has it asked.",
+                  "type": "string"
+                },
+                {
+                  "const": "asking",
+                  "description": "It is being asked, or its pictures downloaded, or either is next. Looking is over once neither a key nor `pickState` is in this state.",
+                  "type": "string"
+                },
+                {
+                  "const": "there",
+                  "description": "It has pictures.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_there",
+                  "description": "It has none.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_now",
+                  "description": "It could not say, or is left alone after an outage. It is asked again later.",
+                  "type": "string"
+                },
+                {
+                  "const": "off",
+                  "description": "The settings say that it is not asked, or not by this.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_token",
+                  "description": "It is asked with a token, and there is none that can be used.",
+                  "type": "string"
+                },
+                {
+                  "const": "token_refused",
+                  "description": "It refused the token, and is not asked again before the server restarts.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How far a service is with one thing that it can be asked by.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
         "ArtworkKind": {
           "anyOf": [
             {
@@ -1061,6 +1218,111 @@
             "subjects",
             "states",
             "outstanding"
+          ],
+          "type": "object"
+        },
+        "ArtworkLookResult": {
+          "description": "The result of `artwork.look`.",
+          "properties": {
+            "catalogRevision": {
+              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "commandId": {
+              "description": "The command's ID, as it was sent.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "libraryRevision": {
+              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "looking": {
+              "description": "Whether anybody is asked now. `artwork.offers` says how far each is, and a `library` event with `artwork_offers` when to read it again.",
+              "type": "boolean"
+            },
+            "projected": {
+              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
+              "type": "boolean"
+            },
+            "status": {
+              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
+              "description": "How far the command has got."
+            }
+          },
+          "required": [
+            "commandId",
+            "status",
+            "looking"
+          ],
+          "type": "object"
+        },
+        "ArtworkOffers": {
+          "description": "The result of `artwork.offers`: the pictures that its subject can show.",
+          "properties": {
+            "decisionId": {
+              "description": "The listener's choice, while one is in force.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            },
+            "inForce": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkInForce",
+              "description": "What shows, and why."
+            },
+            "keys": {
+              "description": "Who can be asked, and by what.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtworkKeyProgress"
+              },
+              "type": "array"
+            },
+            "libraryRevision": {
+              "description": "The library revision that this was read at.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pickState": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkKeyState",
+              "description": "Why the picture that the listener picked does not show, while the server does not have it. Nothing shows in its place."
+            },
+            "seen": {
+              "description": "Stands for all that a choice would rest on. `artwork.choose` takes it.",
+              "type": "string"
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/ArtworkTarget"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "description": "What this is about, which `artwork.look` and `artwork.choose` take. It is kept whole when it is one that this side cannot read, which neither call can be made for.",
+              "x-ritornel-enum-class": "open"
+            },
+            "tiles": {
+              "description": "The pictures in order, that of the files first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtworkTile"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "target",
+            "seen",
+            "tiles",
+            "keys",
+            "inForce",
+            "libraryRevision"
           ],
           "type": "object"
         },
@@ -1144,6 +1406,145 @@
           "required": [
             "state",
             "count"
+          ],
+          "type": "object"
+        },
+        "ArtworkTarget": {
+          "description": "The one thing that a choice is made for: a kind of picture, and whose.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The cover of a release.",
+              "properties": {
+                "releaseId": {
+                  "description": "The release of the library.",
+                  "pattern": "^release_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "release"
+                },
+                "type": {
+                  "const": "album_cover",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "releaseId"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ArtworkTile": {
+          "description": "One picture that an album can show. The same picture from two services is one.",
+          "properties": {
+            "cassetteOnly": {
+              "description": "Whether it was found by a release that is all cassettes.",
+              "type": "boolean"
+            },
+            "height": {
+              "description": "And how high.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "imageId": {
+              "description": "The picture. It is left out until it was downloaded.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "isAutomatic": {
+              "description": "Whether it is what the album shows without a choice.",
+              "type": "boolean"
+            },
+            "isChosen": {
+              "description": "Whether the listener picked it.",
+              "type": "boolean"
+            },
+            "kind": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkTileKind",
+              "description": "What it is."
+            },
+            "sources": {
+              "description": "The services that have it, the one that stands for it first. None for the files' own.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/ArtworkTileSource"
+              },
+              "type": "array"
+            },
+            "tileId": {
+              "description": "What `artwork.choose` names it by. It has no other meaning.",
+              "type": "string"
+            },
+            "width": {
+              "description": "How many pixels wide the picture is, once it was downloaded.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tileId",
+            "kind",
+            "sources",
+            "cassetteOnly",
+            "isAutomatic",
+            "isChosen"
+          ],
+          "type": "object"
+        },
+        "ArtworkTileKind": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "own",
+                  "description": "The art that the album's files have.",
+                  "type": "string"
+                },
+                {
+                  "const": "found",
+                  "description": "A picture that services have.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What a tile is.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "x-ritornel-enum-class": "open"
+        },
+        "ArtworkTileSource": {
+          "description": "A service that has the picture of a tile.",
+          "properties": {
+            "credit": {
+              "description": "The line to show with it, where the service asks for one.",
+              "type": "string"
+            },
+            "creditUrl": {
+              "description": "The page that this line links to.",
+              "type": "string"
+            },
+            "editionUnsure": {
+              "description": "Whether it may be the cover of another edition: it was found by the album or by its names, and not by the very release.",
+              "type": "boolean"
+            },
+            "key": {
+              "description": "What it goes by: the `key` of its [`LookupService`](crate::LookupService).",
+              "type": "string"
+            },
+            "name": {
+              "description": "Its name, to show.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "name",
+            "editionUnsure"
           ],
           "type": "object"
         },
@@ -5621,7 +6022,7 @@
                 },
                 {
                   "const": "already_chosen",
-                  "description": "That album is chosen for the release already. Since contract 21.",
+                  "description": "That album is chosen for the release already, or that cover. Since contract 21.",
                   "type": "string"
                 },
                 {
@@ -10204,6 +10605,11 @@
                 {
                   "const": "artwork",
                   "description": "Which downloaded cover shows for some album changed, wherever a call gives an `imageId`, and nothing else did. A picture that was missing may be there now. No device is synced by it. Since contract 23.",
+                  "type": "string"
+                },
+                {
+                  "const": "artwork_offers",
+                  "description": "What `artwork.offers` gives changed for an album that `artwork.look` was called for, and nothing that any other call does. Since contract 23.",
                   "type": "string"
                 }
               ]
@@ -18768,6 +19174,197 @@
           ],
           "type": "object"
         },
+        "ArtworkChoice": {
+          "description": "What `artwork.choose` has an album show.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The picture of a tile. That of the files is what shows without a choice.",
+              "properties": {
+                "tileId": {
+                  "description": "Its `tileId`.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "tile",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "tileId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "None, not even that of the files.",
+              "properties": {
+                "type": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "What shows without a choice.",
+              "properties": {
+                "type": {
+                  "const": "automatic",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ArtworkChooseParams": {
+          "additionalProperties": false,
+          "description": "The params of `artwork.choose`.",
+          "properties": {
+            "choice": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkChoice",
+              "description": "What it is to show."
+            },
+            "commandId": {
+              "description": "The command's ID, made by the client.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "seen": {
+              "description": "The `seen` of its offers, as the listener was shown them. When that is another by now, nothing is chosen, and the answer is `plan_stale`.",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkTarget",
+              "description": "What it is for, as `artwork.offers` gave it."
+            }
+          },
+          "required": [
+            "commandId",
+            "target",
+            "seen",
+            "choice"
+          ],
+          "type": "object"
+        },
+        "ArtworkLookParams": {
+          "additionalProperties": false,
+          "description": "The params of `artwork.look`.",
+          "properties": {
+            "commandId": {
+              "description": "The command's ID, made by the client.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "target": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkTarget",
+              "description": "What to look for, as `artwork.offers` gave it."
+            }
+          },
+          "required": [
+            "commandId",
+            "target"
+          ],
+          "type": "object"
+        },
+        "ArtworkOffersParams": {
+          "additionalProperties": false,
+          "description": "The params of `artwork.offers`.",
+          "properties": {
+            "subject": {
+              "$ref": "#/$defs/toServer/$defs/ArtworkSubject",
+              "description": "What to give the pictures of."
+            }
+          },
+          "required": [
+            "subject"
+          ],
+          "type": "object"
+        },
+        "ArtworkSubject": {
+          "description": "What `artwork.offers` is asked about: a kind of picture, and whose.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The cover of an album.",
+              "properties": {
+                "album": {
+                  "$ref": "#/$defs/toServer/$defs/AlbumRef",
+                  "description": "The release, or the group whose release it is."
+                },
+                "type": {
+                  "const": "album_cover",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "album"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ArtworkTarget": {
+          "description": "The one thing that a choice is made for: a kind of picture, and whose.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The cover of a release.",
+              "properties": {
+                "releaseId": {
+                  "description": "The release of the library.",
+                  "pattern": "^release_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "release"
+                },
+                "type": {
+                  "const": "album_cover",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "releaseId"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ArtworkUndoParams": {
+          "additionalProperties": false,
+          "description": "The params of `artwork.undo`.",
+          "properties": {
+            "commandId": {
+              "description": "The command's ID, made by the client.",
+              "pattern": "^command_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "command"
+            },
+            "decisionId": {
+              "description": "What to take back, as `artwork.choose` gave it. When another choice was made for any of the same files since, nothing is undone, and the answer is `plan_stale`.",
+              "pattern": "^decision_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "decision"
+            }
+          },
+          "required": [
+            "commandId",
+            "decisionId"
+          ],
+          "type": "object"
+        },
         "Awake": {
           "description": "When a hub keeps its machine from sleeping for its linked servers: a preference of the server's own, set with `server.setSettings` and kept with it. The display may sleep in every mode.",
           "oneOf": [
@@ -26007,6 +26604,82 @@
         "$ref": "#/$defs/fromServer/$defs/Located"
       },
       "since": 18
+    },
+    "artwork.choose": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ArtworkChooseParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/ArtworkChosen"
+      },
+      "since": 23
+    },
+    "artwork.look": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ArtworkLookParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/ArtworkLookResult"
+      },
+      "since": 23
+    },
+    "artwork.offers": {
+      "kind": "query",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:read"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ArtworkOffersParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/ArtworkOffers"
+      },
+      "since": 23
+    },
+    "artwork.undo": {
+      "kind": "command",
+      "linkAccess": "satellite_to_hub",
+      "linkOnly": false,
+      "needs": [
+        "library:write"
+      ],
+      "onSatellite": "forward",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/ArtworkUndoParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": null,
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
+      },
+      "since": 23
     },
     "curation.answer": {
       "kind": "query",
