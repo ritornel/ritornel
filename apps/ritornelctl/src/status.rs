@@ -174,7 +174,7 @@ fn backups(backup: &BackupStatus, lines: &mut Vec<(&str, String)>) {
 
 /// Whether the server notices changes to its folders, and each folder's
 /// line.
-fn watching(watch: &WatchStatus, lines: &mut Vec<(&str, String)>) {
+pub(crate) fn watching(watch: &WatchStatus, lines: &mut Vec<(&str, String)>) {
     lines.push((
         "Watching",
         match &watch.off {
