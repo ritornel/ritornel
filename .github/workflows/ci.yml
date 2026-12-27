@@ -417,8 +417,7 @@ jobs:
 
   # macOS and Windows each have two jobs. The workspace tests are the longest
   # part of a run, so the other checks share the desktop job. A third job each
-  # would make the queue for runners longer: at most 5 macOS jobs, and 20 in
-  # all, run at once across the organisation.
+  # would make the queue for runners longer.
   macos:
     name: macOS tests
     needs: plan
