@@ -24,7 +24,7 @@ Holds everything that belongs to the music library itself:
 
 ### `server.db`
 
-Holds everything private to one `ritornel-server` installation across 14 `STRICT` tables (file mode `0600` on Unix), exhaustively classified in [`schema/tables.toml`](../../schema/tables.toml):
+Holds everything private to one `ritornel-server` installation across 18 `STRICT` tables (file mode `0600` on Unix), exhaustively classified in [`schema/tables.toml`](../../schema/tables.toml):
 
 - **Identity and access:** `schema_migration` (append-only, guarded by `_no_update` and `_no_delete` triggers), `server_identity` (singleton row holding `server_uuid`, Ed25519 `public_key` and `secret_signing_key`, display name, role, and `library_uuid`), `server_setting` (server-wide scalar settings such as `library.watch`, `link.awake`, `backup.last`, `backup.failed`, `health.dismissed`, and `sync.plan_revision_floor`, plus cross-database portable-sync recovery journals under `sync.moving.<target>`), `session` (holds `secret_token_hash`, `secret_media_token_hash`, `actor_kind`, optional `role`, and `permissions_json`; the local owner credential always authenticates as `owner`, while on a hub a satellite's link session records `peer_server_uuid`, the `peer_public_key` it proved when it joined, its granted permissions, and whether that peer last announced a player in `peer_has_player`).
 - **Hub link:** `hub_link`, on a satellite only: a singleton row with the hub's UUID and pinned public key, its name, the library UUID and hub epoch at joining, the routes to try in order, and the link session's `secret_token` in plain text (see ["Link tokens" in `docs/internals/linking.md`](linking.md#link-tokens)).

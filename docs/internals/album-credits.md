@@ -174,7 +174,7 @@ Whenever a match changes, the job looks at whether the album that it asks about 
 - After five operations in a row without a usable answer across all callers, the hub leaves that service alone for an hour. The other goes on, and the job says why as it ends. Replies that cannot be read count here too, as a service that is out of order may send any.
 - When Discogs refuses the token (401 or 403), nothing more is sent to it until the server starts again. The job and the log say so once, without the token. MusicBrainz goes on.
 
-A job ends once nothing can be asked now. **A job is made for new work alone.** What failed is tried again each hour without one (`try_again`), so an outage of a day leaves one job and not one for each hour. The same goes for all that a service is to be asked which was left alone, until it gives a usable answer. Then a job says how far the rest is. A job that a listener cancelled is followed by another after the hour.
+A job ends once nothing can be asked now. **A job is made for new work alone.** What failed is tried again each hour without one (`try_again`), so an outage of a day leaves one job and not one for each hour. The same goes for all that a service is to be asked which was left alone, until it gives a usable answer. Then a job says how far the rest is. An album that a cooldown leaves unfinished is no new work until nothing is left of it (`Trouble::deferred`), so a service that asks for one cooldown after another leaves one job too. A job that a listener cancelled is followed by another after the hour.
 
 ### What is stored
 

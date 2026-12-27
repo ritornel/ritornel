@@ -1242,6 +1242,8 @@ impl Asking<'_> {
         }
     }
 
+    /// `None` when the server stops or the request is on hold, which is no failure of
+    /// the album's or the artist's.
     async fn request<T>(
         &self,
         said: impl Future<Output = Result<T, SourceError>>,

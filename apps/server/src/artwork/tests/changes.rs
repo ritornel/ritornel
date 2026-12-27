@@ -349,6 +349,36 @@ async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
     rig.stop().await;
 }
 
+/// The request that begins a cooldown waits for its end, and not for the hour of what
+/// failed: the list of an album's pictures, and the download of one.
+#[tokio::test]
+async fn refused_request_is_asked_again_when_the_cooldown_ends() {
+    let list = format!("release/{}", release_id(1));
+    for refused in [&list, "1-1200.jpg"] {
+        let fakes = Fakes::start();
+        fakes.describes(1, "CD");
+        fakes.has_fronts(&list, &[("1", RED)]);
+        fakes
+            .archive
+            .refuse_once(refused.to_owned(), 429, &[("Retry-After", "120")]);
+        let mut rig = matched(1, fakes).await;
+        rig.start();
+        let times = || {
+            let asked = rig.fakes.asked_archive();
+            asked.iter().filter(|path| path.ends_with(refused)).count()
+        };
+        until("refused", || times() == 1).await;
+        rig.settled().await;
+        assert!(lock(&rig.core.artwork().tried).is_empty(), "{refused}");
+        assert_eq!((times(), rig.source(1)), (1, None));
+        rig.pass_time(Duration::from_secs(121)).await;
+        until("covered", || rig.source(1).is_some()).await;
+        assert_eq!(times(), 2);
+        assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
+        rig.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn paused_archive_keeps_its_place_without_a_token_error() {
     let fakes = Fakes::start();

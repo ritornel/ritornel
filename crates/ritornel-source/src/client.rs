@@ -97,8 +97,8 @@ enum Failure {
     Retryable {
         zone: Zone,
         message: String,
-        /// How often it is worth sending in all.
-        attempts: usize,
+        /// Whether the service asked to be left alone, and did not fail.
+        is_busy: bool,
         /// How long the service asks to be left alone first, if it says.
         advice: Option<Duration>,
     },
@@ -193,7 +193,7 @@ impl Client {
             base_url,
             credentials: HeaderMap::new(),
             habits: Habits::default(),
-            gate: std::sync::Arc::new(Gate::new(pace, concurrency, backoff, jitter)),
+            gate: std::sync::Arc::new(Gate::new(name, pace, concurrency, backoff, jitter)),
             stopped: watch::Sender::new(false),
         };
         match authorization {
@@ -294,17 +294,13 @@ impl Client {
         max_bytes: usize,
         read: impl FnOnce(Answer) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let latest = match place.priority() {
-            Priority::Interactive => Some(Instant::now() + LISTENER_WAITS),
-            Priority::InView | Priority::Background => None,
-        };
+        let is_listener = place.priority() == Priority::Interactive;
+        let latest = is_listener.then(|| Instant::now() + LISTENER_WAITS);
         let mut why = format!("{} is busy: ask again later", self.name);
-        let (mut sent, mut hops) = (0, 0);
-        loop {
-            self.gate.check()?;
-            let Some(mut turn) = place.turn(latest).await else {
-                self.gate.check()?;
-                break;
+        let (mut sent, mut hops, mut has_failed) = (0, 0, false);
+        let is_spent = loop {
+            let Some(mut turn) = place.turn(latest).await? else {
+                break false;
             };
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
@@ -322,27 +318,30 @@ impl Client {
                     if hops == MOST_HOPS {
                         return Err(self.failed("redirected too often"));
                     }
-                    (url, hops, sent) = (to, hops + 1, 0);
+                    (url, hops, sent, has_failed) = (to, hops + 1, 0, false);
                 }
                 Err(Failure::Retryable {
                     zone,
                     message,
-                    attempts,
+                    is_busy,
                     advice,
                 }) => {
                     turn.refused(zone, advice).await;
-                    why = message;
-                    if sent >= attempts {
-                        break;
+                    (why, has_failed) = (message, !is_busy);
+                    if sent == BUSY_ATTEMPTS || has_failed && sent >= FAILED_ATTEMPTS {
+                        break true;
                     }
                 }
             }
-        }
+        };
         let rest = Some(self.gate.rests(place.zone)).filter(|rest| !rest.is_zero());
-        if sent == 0 && hops == 0 && latest.is_none() {
-            return Err(Error::held(rest));
-        }
-        Err(Error::busy(why, rest))
+        // The only place that tells a cooldown from a failure of what was asked
+        // for. Attempts that are spent within a short one are a failure.
+        let is_held = !has_failed && rest.is_some_and(|rest| !is_spent || rest > LISTENER_WAITS);
+        Err(Error {
+            lasting: is_held.then_some(crate::Lasting::Held { sent: sent > 0 }),
+            ..Error::busy(why, rest)
+        })
     }
 
     /// Sends one request on this turn.
@@ -359,7 +358,7 @@ impl Client {
             }
             Failure::Retryable {
                 message: format!("{} did not answer in time", self.name),
-                attempts: FAILED_ATTEMPTS,
+                is_busy: false,
                 zone: Zone::Global,
                 advice: None,
             }
@@ -391,14 +390,16 @@ impl Client {
             .map_err(|error| no_reply(&error, "could not be reached"))?;
         let status = response.status().as_u16();
         let headers = response.headers();
-        let advice = advice(headers, self.name);
+        let advice = advice(headers);
         let zone = match headers.get("x-ratelimit-zone").map(HeaderValue::as_bytes) {
             Some(b"search") => Zone::Search,
             None => turn.zone(),
             _ => Zone::Global,
         };
-        // Before the body is read: that may fail, or never end.
-        if none_remain(headers) {
+        let is_busy = matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403;
+        // Before the body is read: that may fail, or never end. A refusal starts
+        // the same rest itself.
+        if !is_busy && none_remain(headers) {
             turn.spent(zone, advice).await;
         }
         if matches!(status, 301 | 302 | 307 | 308)
@@ -414,11 +415,11 @@ impl Client {
         }
         match status {
             200 | 404 => {}
-            _ if matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403 => {
+            _ if is_busy => {
                 let limit = limit(headers);
                 return Err(Failure::Retryable {
                     message: format!("{} is busy ({status}{limit}): ask again later", self.name),
-                    attempts: BUSY_ATTEMPTS,
+                    is_busy,
                     zone,
                     advice,
                 });
@@ -426,7 +427,7 @@ impl Client {
             500 | 502 | 504 => {
                 return Err(Failure::Retryable {
                     message: format!("{} failed ({status})", self.name),
-                    attempts: FAILED_ATTEMPTS,
+                    is_busy,
                     zone: Zone::Global,
                     advice,
                 });
@@ -632,7 +633,7 @@ fn is_json(headers: &HeaderMap, or_javascript: bool) -> bool {
 /// when it does. A time is read against the reply's own `Date`, or this
 /// machine's clock when it has none that can be read. No time at all is no
 /// advice, so a `Retry-After` of 0 leaves it to the headers after it.
-fn advice(headers: &HeaderMap, service: &str) -> Option<Duration> {
+fn advice(headers: &HeaderMap) -> Option<Duration> {
     let text = |name: HeaderName| headers.get(name)?.to_str().ok();
     let number = |text: &str| {
         let seconds = match text.parse::<u64>() {
@@ -656,16 +657,7 @@ fn advice(headers: &HeaderMap, service: &str) -> Option<Duration> {
             .and_then(number)
             .and_then(|since| since.checked_sub(replied().duration_since(UNIX_EPOCH).ok()?)),
     ];
-    let mut waits = in_reply.into_iter().flatten();
-    let wait = waits.find(|wait| !wait.is_zero())?;
-    if wait > Gate::MAX_WAIT {
-        tracing::warn!(
-            service,
-            seconds = wait.as_secs(),
-            "provider wait limited to 24 hours"
-        );
-    }
-    Some(wait.min(Gate::MAX_WAIT))
+    in_reply.into_iter().flatten().find(|wait| !wait.is_zero())
 }
 
 /// Whether a reply is in gzip or as it is, or `None` if it is in anything
@@ -1450,7 +1442,7 @@ mod tests {
                     HeaderValue::from_static(value),
                 )
             });
-            advice(&headers.collect(), "Tin Weather").map(|wait| wait.as_secs())
+            advice(&headers.collect()).map(|wait| wait.as_secs())
         };
         let now = ("date", "Wed, 04 Mar 2026 10:00:00 GMT");
         let retry = |after| read(&[now, ("retry-after", after)]);
@@ -1458,9 +1450,9 @@ mod tests {
         assert_eq!(retry("Wed, 04 Mar 2026 10:02:00 GMT"), Some(120));
         // With no date of its own to compare, the reply came now.
         let undated = read(&[("retry-after", "Fri, 01 Jan 2100 00:00:00 GMT")]);
-        assert_eq!(undated, Some(86400));
+        assert!(undated.unwrap() > 365 * 24 * 60 * 60);
         for name in ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-in"] {
-            assert_eq!(read(&[now, (name, "99999999999999999999")]), Some(86400));
+            assert!(read(&[now, (name, "99999999999999999999")]).unwrap() > 1 << 60);
         }
         // No time at all, one that has passed, and what cannot be read.
         for none in [

@@ -330,7 +330,10 @@ pub struct Error {
 /// What asking the same again later would not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lasting {
-    Held,
+    /// `sent` says whether the service itself refused it.
+    Held {
+        sent: bool,
+    },
     Denied,
     Unreadable,
     TooLarge,
@@ -346,19 +349,22 @@ pub enum ErrorKind {
 }
 
 impl Error {
-    /// The hub declined admission before the request could be sent.
+    /// The request is on hold, for this long if that is known: the hub or the
+    /// service's cooldown is in its way.
     pub fn held(retry_after: Option<Duration>) -> Self {
         Self {
-            lasting: Some(Lasting::Held),
+            lasting: Some(Lasting::Held { sent: false }),
             busy: retry_after.is_some(),
             retry_after,
             ..Self::source("lookup on hold")
         }
     }
 
-    /// Admission was withdrawn before sending. This is not a failure of the subject.
+    /// Whether the request is to be asked again once [`retry_after`](Self::retry_after)
+    /// is over. Also the one whose refusal began the cooldown is on hold, so none
+    /// of them is a failure of what was asked for.
     pub fn is_held(&self) -> bool {
-        self.lasting == Some(Lasting::Held)
+        matches!(self.lasting, Some(Lasting::Held { .. }))
     }
 
     /// An error of the source.

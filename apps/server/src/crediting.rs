@@ -330,6 +330,9 @@ pub(crate) struct Trouble {
     /// later, after those that did not fail, so that albums that always fail
     /// keep no other waiting.
     failed: BTreeMap<(Key, Identifier), Instant>,
+    /// The albums that a job left unfinished as a service asked for a rest. What is
+    /// left of them is no new work, however often it asks for another.
+    deferred: BTreeSet<Identifier>,
     /// How many requests in a row each service gave no usable answer to.
     #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
     unanswered: BTreeMap<Key, u32>,
@@ -724,8 +727,9 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
     let Credited {
         albums, artless, ..
     } = credited;
-    let trouble = lock(&core.crediting().trouble);
+    let mut trouble = lock(&core.crediting().trouble);
     let mut left = Left::default();
+    let mut unfinished = BTreeSet::new();
     let now = Instant::now();
     for source in &services.sources {
         let first = left.now.len();
@@ -734,9 +738,11 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
             if !services.is_left(&**source, album, &stored) {
                 continue;
             }
+            unfinished.insert(&album.to);
             match trouble.opens_for(now, key, &album.to) {
                 Some(at) if at <= now => {
                     left.is_new |= !trouble.out.contains(key)
+                        && !trouble.deferred.contains(&album.to)
                         && !trouble.failed.contains_key(&(key, album.to.clone()));
                     left.now.push((Arc::clone(source), album.clone()));
                 }
@@ -754,6 +760,7 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
             });
         }
     }
+    trouble.deferred.retain(|album| unfinished.contains(album));
     let is_looked_at = |album: &Matched| looked_at.as_ref() == Some(&album.to);
     left.now.sort_by_key(|(_, album)| !is_looked_at(album));
     // It keeps the others waiting only while there is something to ask.
@@ -975,7 +982,7 @@ impl Pass {
     async fn fetch_all(&mut self) -> Result<(), End> {
         loop {
             let woken = *self.wakes.borrow_and_update();
-            let (left, there) = self.running.library(left).await?;
+            let (mut left, there) = self.running.library(left).await?;
             self.there = there;
             let progress = &mut self.running.progress;
             progress.total = Some(progress.done + left.now.len() as i64);
@@ -989,16 +996,16 @@ impl Pass {
             let was_out = self.trouble().out.contains(first);
             // What a release says opens its editions, so it is all read again
             // before another source is asked.
-            for (source, album) in left.now {
-                let is_same = key_of(&*source) == first;
-                if !is_same || !self.is_open(&*source) || *self.wakes.borrow() != woken {
+            left.now.retain(|(source, _)| key_of(&**source) == first);
+            for (source, album) in &left.now {
+                if !self.is_open(&**source) || *self.wakes.borrow() != woken {
                     break;
                 }
-                self.fetch(&*source, &album).await?;
+                self.fetch(&**source, album).await?;
                 if self.looked_at().as_ref() == Some(&album.to) {
                     // Whoever looks at it is told at once, and its editions go
                     // before what is left of the other albums.
-                    self.tell(Some(album.to)).await?;
+                    self.tell(Some(album.to.clone())).await?;
                     break;
                 }
                 if self.told_at.elapsed() >= TELL_EVERY {
@@ -1007,6 +1014,12 @@ impl Pass {
                 if was_out && !self.trouble().out.contains(first) {
                     break;
                 }
+            }
+            // Whatever is left of these is no new work once the service may be asked.
+            let mut trouble = self.trouble();
+            if trouble.provider_wait(Instant::now(), first).is_some() {
+                let cut_off = left.now.into_iter().map(|(_, album)| album.to);
+                trouble.deferred.extend(cut_off);
             }
         }
     }
@@ -1335,12 +1348,8 @@ impl Pass {
                 return Err(Cut::Later);
             }
             let now = Instant::now();
-            let key = key_of(source);
-            let trouble = lock(&self.running.core.crediting().trouble);
-            if trouble.hub_opens(now, key) != Some(now) {
+            if self.trouble().hub_opens(now, key_of(source)) != Some(now) {
                 self.outage = Some(error.to_string());
-            } else if error.is_busy() && trouble.provider_wait(now, key).is_some() {
-                return Err(Cut::Later);
             }
         }
         said.map_err(Cut::Failed)

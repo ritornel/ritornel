@@ -949,6 +949,53 @@ async fn provider_cooldown_leaves_credits_pending_until_reset() {
     rig.stop().await;
 }
 
+/// Discogs asks for a rest, again and again, with an album answered in between. What
+/// the first job left of the albums is no new work.
+#[tokio::test]
+async fn repeated_cooldowns_leave_one_job() {
+    let mut rig = Rig::new(3, With::Token);
+    let headers = [("Retry-After", "120")];
+    for n in 1..=3 {
+        rig.discogs.refuse(edition(n, 1), 429, &headers);
+    }
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    rig.settled(3).await;
+    let jobs = rig.jobs().len();
+    let mut asked = rig.asked_discogs().len();
+    assert_eq!(asked, 1);
+    let mut answered = 0;
+    for round in 0..6 {
+        // Every other time the album that was refused is answered, and the next one
+        // is refused.
+        if round % 2 == 1 {
+            let refused = rig.asked_discogs().pop().unwrap();
+            let is_of = |n: &u64| refused == release(edition(*n, 1));
+            let n = (1..=3).find(is_of).unwrap();
+            let of = u32::try_from(n).unwrap();
+            rig.discogs
+                .release(edition(n, 1), &printed(of, edition(n, 1), 3));
+            answered += 1;
+        }
+        rig.pass_time(Duration::from_secs(121)).await;
+        let all_in = answered == 3;
+        until("tried again", || {
+            let is_asked = rig.asked_discogs().len() > asked;
+            let covered = (1..=3).filter(|n| rig.editions(*n).is_some()).count();
+            is_asked && covered == answered
+        })
+        .await;
+        rig.settled(3).await;
+        asked = rig.asked_discogs().len();
+        assert_eq!(rig.jobs().len(), jobs, "round {round}");
+        let failed = lock(&rig.core.crediting().trouble).failed.len();
+        assert_eq!(failed, 0);
+        assert_eq!(is_complete(&rig), all_in);
+    }
+    assert!(lock(&rig.core.crediting().trouble).deferred.is_empty());
+    rig.stop().await;
+}
+
 /// Failures in a row are counted from one job to the next.
 #[tokio::test]
 async fn failures_are_counted_across_jobs() {

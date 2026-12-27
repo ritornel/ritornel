@@ -229,7 +229,8 @@ enum Work {
     None,
     /// Releases that no job has had. A job was started, unless on hold.
     New,
-    /// The shared circuit is open or the operator has paused requests.
+    /// The same, while the shared circuit is open, the service asks for a rest or
+    /// the operator has paused requests.
     Blocked(Option<Instant>),
     /// Only what a job or a retry left.
     Left,
@@ -289,7 +290,7 @@ async fn look_again(core: &Arc<Core>, policy: &Arc<Policy>, state: &mut State) -
             state.seen = Some(mark);
             state.retry_at = match work {
                 Work::None => None,
-                Work::Blocked(until) => until,
+                Work::Blocked(until) => until.max(hold),
                 Work::New => Some(hold.unwrap_or(in_an_hour)),
                 Work::Left => Some(state.retry_at.unwrap_or(in_an_hour)),
             };
@@ -334,14 +335,14 @@ fn look(
     if !lookups || pending.is_empty() {
         return Ok(Some((mark, Work::None)));
     }
-    if let Some(online) = core.services.providers.online.as_ref()
-        && let Some(until) = online.blocked(core)
-    {
-        return Ok(Some((mark, Work::Blocked(until))));
-    }
     for (release, evidence) in &pending {
         let had = left.get(release).map(|of| of.evidence);
         if had != Some(evidence.hashes()?) {
+            if let Some(online) = core.services.providers.online.as_ref()
+                && let Some(until) = online.blocked(core)
+            {
+                return Ok(Some((mark, Work::Blocked(until))));
+            }
             if !hold {
                 start_job(core, JOB)?;
             }
@@ -632,25 +633,18 @@ impl Pass {
                 }
             }
             Err(Failed { step, error }) => {
-                let key = self.online.releases.description().key;
                 let now = Instant::now();
-                let trouble = lock(&self.running.core.crediting().trouble);
-                if trouble.hub_opens(now, key) != Some(now) {
-                    end = Err(End::Failed(error.to_string()));
-                } else if error.is_busy() {
-                    // A search alone may have run out of quota before its first send.
-                    let until = if error.is_held() {
-                        error.retry_after().and_then(|wait| now.checked_add(wait))
-                    } else {
-                        trouble.provider_wait(now, key)
-                    };
-                    if let Some(until) = until {
-                        self.deferred.insert(release, until);
-                        return Ok(());
-                    }
-                }
                 if error.is_held() {
-                    return Err(End::Failed(error.to_string()));
+                    let Some(wait) = error.retry_after() else {
+                        return Err(End::Failed(error.to_string()));
+                    };
+                    self.deferred.insert(release, now + wait);
+                    return Ok(());
+                }
+                let key = self.online.releases.description().key;
+                let opens = lock(&self.running.core.crediting().trouble).hub_opens(now, key);
+                if opens != Some(now) {
+                    end = Err(End::Failed(error.to_string()));
                 }
                 debug!(release = %release, step, %error, "a release was not identified");
                 let album = evidence.album.names.first().map_or("", String::as_str);

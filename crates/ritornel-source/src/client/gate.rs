@@ -25,6 +25,8 @@ pub trait Control: std::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct Gate {
     control: std::sync::OnceLock<std::sync::Arc<dyn Control>>,
+    /// The service's name, for the log.
+    name: &'static str,
     /// The least time between the starts of two requests.
     pace: Duration,
     /// The most requests under way at once.
@@ -129,6 +131,7 @@ impl Gate {
     }
 
     pub(crate) fn new(
+        name: &'static str,
         pace: Duration,
         concurrency: usize,
         backoff: &'static [Duration],
@@ -136,6 +139,7 @@ impl Gate {
     ) -> Self {
         Self {
             control: Default::default(),
+            name,
             pace,
             concurrency,
             backoff,
@@ -198,8 +202,12 @@ impl<'a> Place<'a> {
 
     /// Waits for this lookup's next turn. The request it is for is under
     /// way until the turn is dropped. `None` as soon as it is clear that this
-    /// one cannot start by `latest`, and at `latest` whatever it waits for.
-    pub(crate) async fn turn(&mut self, latest: Option<Instant>) -> Option<Turn<'_, 'a>> {
+    /// one cannot start by `latest`, and at `latest` whatever it waits for. Errs
+    /// when the hub admits nothing.
+    pub(crate) async fn turn(
+        &mut self,
+        latest: Option<Instant>,
+    ) -> Result<Option<Turn<'_, 'a>>, crate::Error> {
         let Gate {
             pace,
             concurrency,
@@ -223,9 +231,7 @@ impl<'a> Place<'a> {
         loop {
             // When to look again if nothing changes: once this lookup may
             // start, if only time is in its way, or else at `latest`.
-            if self.gate.check().is_err() {
-                return None;
-            }
+            self.gate.check()?;
             let mut again = latest;
             let mut too_late = false;
             let started = schedule.send_if_modified(|schedule| {
@@ -261,10 +267,10 @@ impl<'a> Place<'a> {
                 true
             });
             if started {
-                return Some(Turn { place: self });
+                return Ok(Some(Turn { place: self }));
             }
             if too_late {
-                return None;
+                return Ok(None);
             }
             // The sender is in the gate, so it outlives every wait on it.
             if let Some(at) = again {
@@ -312,6 +318,10 @@ impl Turn<'_, '_> {
 
     async fn rest(&self, zone: Zone, advice: Option<Duration>, refused: bool) {
         let gate = self.place.gate;
+        if let Some(wait) = advice.filter(|wait| *wait > Gate::MAX_WAIT) {
+            let (service, seconds) = (gate.name, wait.as_secs());
+            tracing::warn!(service, seconds, "provider wait limited to 24 hours");
+        }
         let mut until = Instant::now();
         gate.schedule.send_modify(|schedule| {
             if zone == Zone::Search {
@@ -359,6 +369,9 @@ struct Operation {
     sent: Option<super::Wanted>,
 }
 
+/// What says nothing of the service, unlike a refusal that is on hold for its cooldown.
+const UNSENT: Option<crate::Lasting> = Some(crate::Lasting::Held { sent: false });
+
 struct Permit(watch::Sender<Schedule>);
 
 impl Drop for Permit {
@@ -395,7 +408,7 @@ impl Gate {
             let result = work.await;
             if let Some(wanted) = LAST.with(|last| last.borrow().sent)
                 && !*stopped.borrow()
-                && !result.as_ref().is_err_and(crate::Error::is_held)
+                && !result.as_ref().is_err_and(|error| error.lasting == UNSENT)
             {
                 let error = result
                     .as_ref()
@@ -420,7 +433,7 @@ mod tests {
 
     use super::*;
     use crate::Priority::*;
-    use crate::client::Client;
+    use crate::client::{Client, Lookup};
     use crate::fake::{Fake, until};
     use crate::{Description, Error};
 
@@ -1326,10 +1339,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shorter_rest_leaves_a_longer_one() {
-        let gate = Gate::new(Duration::ZERO, 1, BACKOFF, Duration::ZERO);
+        let gate = Gate::new("Tin Weather", Duration::ZERO, 1, BACKOFF, Duration::ZERO);
         let mut place = gate.join(Interactive, Zone::Global);
         let began = Instant::now();
-        let mut turn = in_time(place.turn(None)).await.unwrap().unwrap();
+        let mut turn = in_time(place.turn(None)).await.unwrap().unwrap().unwrap();
         turn.refused(Zone::Global, Some(secs(9))).await;
         turn.refused(Zone::Global, Some(secs(2))).await;
         turn.refused(Zone::Global, None).await;
@@ -1337,7 +1350,7 @@ mod tests {
         turn.answered();
         assert_eq!(gate.rests(Zone::Global), secs(9));
         drop(turn);
-        in_time(place.turn(None)).await.unwrap();
+        in_time(place.turn(None)).await.unwrap().unwrap();
         assert_eq!(began.elapsed(), secs(9));
     }
 
@@ -1346,9 +1359,9 @@ mod tests {
         let half = Duration::from_millis(500);
         let mut rests = BTreeSet::new();
         for _ in 0..32 {
-            let gate = Gate::new(Duration::ZERO, 1, &[], half);
+            let gate = Gate::new("Tin Weather", Duration::ZERO, 1, &[], half);
             let mut place = gate.join(Interactive, Zone::Global);
-            let mut turn = in_time(place.turn(None)).await.unwrap().unwrap();
+            let mut turn = in_time(place.turn(None)).await.unwrap().unwrap().unwrap();
             turn.refused(Zone::Global, Some(secs(7))).await;
             let rest = gate.rests(Zone::Global);
             assert!((secs(7)..=secs(7) + half).contains(&rest), "{rest:?}");
@@ -1361,16 +1374,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn turns_run_together_up_to_the_declared_limit() {
-        let gate = Gate::new(Duration::ZERO, 2, &[], Duration::ZERO);
+        let gate = Gate::new("Tin Weather", Duration::ZERO, 2, &[], Duration::ZERO);
         let mut places =
             [Background, Background, Interactive].map(|of| gate.join(of, Zone::Global));
         let [first, second, third] = &mut places;
-        let _third = in_time(third.turn(None)).await.unwrap();
-        let first = in_time(first.turn(None)).await.unwrap();
+        let _third = in_time(third.turn(None)).await.unwrap().unwrap();
+        let first = in_time(first.turn(None)).await.unwrap().unwrap();
         assert!(in_time(second.turn(None)).await.is_none());
         drop(first);
         // Releasing a send frees one slot.
-        in_time(second.turn(None)).await.unwrap();
+        in_time(second.turn(None)).await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1412,9 +1425,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn search_wait_does_not_earn_a_turn_while_ineligible() {
-        let gate = Gate::new(Duration::ZERO, 1, &[], Duration::ZERO);
+        let gate = Gate::new("Tin Weather", Duration::ZERO, 1, &[], Duration::ZERO);
         let mut first = gate.join(Background, Zone::Global);
-        let mut send = first.turn(None).await.unwrap();
+        let mut send = first.turn(None).await.unwrap().unwrap();
         send.refused(Zone::Search, Some(secs(5))).await;
         drop(send);
         let mut search = gate.join(Background, Zone::Search);
@@ -1426,11 +1439,11 @@ mod tests {
         }
         let mut other = gate.join(Interactive, Zone::Global);
         for _ in 0..9 {
-            drop(other.turn(None).await.unwrap());
+            drop(other.turn(None).await.unwrap().unwrap());
         }
         tokio::time::advance(secs(5)).await;
-        drop(in_time(other.turn(None)).await.unwrap().unwrap());
-        drop(waiting.await.unwrap());
+        drop(in_time(other.turn(None)).await.unwrap().unwrap().unwrap());
+        drop(waiting.await.unwrap().unwrap());
     }
 
     #[derive(Debug, Default)]
@@ -1466,6 +1479,141 @@ mod tests {
         }
         assert_eq!(service.fake.seen().len(), 1);
         assert_eq!(*outcomes.0.lock().unwrap(), [false]);
+    }
+
+    /// Asks as a hub does, whose gate has a control, and gives what it was told.
+    async fn hub_asks(service: &Service, zone: Zone, priority: Priority) -> (Error, Vec<bool>) {
+        let outcomes = Arc::new(Outcomes::default());
+        let (client, began) = (Arc::clone(&service.client), service.began);
+        client.gate.bind(outcomes.clone(), began, began);
+        let asking = tokio::spawn(async move {
+            let place = client.gate.join(priority, zone);
+            let mut lookup = Lookup {
+                client: &client,
+                place,
+            };
+            let page = path(MOSS, 1);
+            client.operation(lookup.get(&page, 1024)).await.map(|_| 1)
+        });
+        // The clock moves only while the lookup waits for its next turn.
+        let rests = || service.running() == 0 && service.waiting(priority) == 1;
+        loop {
+            until("ended the request", || asking.is_finished() || rests()).await;
+            if asking.is_finished() {
+                break;
+            }
+            tokio::time::advance(secs(1)).await;
+        }
+        let failed = ended(asking).await.unwrap_err();
+        let counted = outcomes.0.lock().unwrap().clone();
+        (failed, counted)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_that_begins_a_long_cooldown_is_on_hold_and_counted() {
+        for zone in ["global", "search"] {
+            for priority in [Interactive, InView, Background] {
+                let service = Service::start();
+                let headers = [("Retry-After", "120"), ("X-RateLimit-Zone", zone)];
+                service.refuse(MOSS, 429, &headers);
+                let (failed, counted) = hub_asks(&service, Zone::Search, priority).await;
+                assert!(failed.is_held() && failed.is_busy(), "{zone} {priority:?}");
+                assert_eq!(failed.retry_after(), Some(secs(120)));
+                assert!(failed.to_string().contains("is busy (429"), "{failed}");
+                assert_eq!(counted, [false]);
+                // Nothing is sent before it is over, so nothing more is counted.
+                let mut again = service.client.join_search(priority);
+                let held = again.get(&path(FERN, 1), 1024).await.unwrap_err();
+                assert!(held.is_held() && held.is_busy());
+                assert_eq!(held.retry_after(), Some(secs(120)));
+                assert_eq!(service.fake.seen().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_behind_a_spent_quota_is_on_hold_and_not_counted() {
+        let service = Service::start();
+        let outcomes = Arc::new(Outcomes::default());
+        let began = service.began;
+        service.client.gate.bind(outcomes.clone(), began, began);
+        let spent = [
+            JSON[0],
+            ("X-RateLimit-Remaining", "0"),
+            ("Retry-After", "60"),
+        ];
+        service.fake.reply(path(MOSS, 1), 200, &spent, MORE);
+        let client = Arc::clone(&service.client);
+        let pages = async move { client.operation(look_up(&client, MOSS, Background)).await };
+        let failed = ended(tokio::spawn(pages)).await.unwrap_err();
+        assert!(failed.is_held());
+        assert_eq!(failed.retry_after(), Some(secs(60)));
+        assert!(outcomes.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_and_spent_attempts_are_not_on_hold() {
+        for (status, wait, sends) in [(500, "120", 1), (502, "1", 2), (429, "1", 5)] {
+            let service = Service::start();
+            let headers = [("Retry-After", wait)];
+            service.fake.reply(path(MOSS, 1), status, &headers, "");
+            let (failed, counted) = hub_asks(&service, Zone::Global, Background).await;
+            assert!(!failed.is_held() && failed.is_busy(), "{status}");
+            assert_eq!(service.fake.seen().len(), sends, "{status}");
+            assert_eq!(counted, [false]);
+        }
+    }
+
+    /// Counts the warnings of the thread that it is the default of.
+    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+            *of.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The first reply has quota left, so its reset is no wait.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_wait_that_applies_is_said_to_be_limited() {
+        // With another beside it, tracing asks each whether it wants an event, and
+        // not only the default of the thread that comes by first.
+        let _another = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let warned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _logs = tracing::subscriber::set_default(Warnings(warned.clone()));
+        const WEEK: (&str, &str) = ("X-RateLimit-Reset-In", "604800");
+        for (status, left, is_applied, warnings) in [
+            (200, "5", false, 0),
+            (200, "0", true, 1),
+            (429, "0", true, 1),
+        ] {
+            warned.store(0, std::sync::atomic::Ordering::Relaxed);
+            let service = Service::start();
+            let headers = [JSON[0], ("X-RateLimit-Remaining", left), WEEK];
+            service.fake.reply(path(MOSS, 1), status, &headers, "{}");
+            let answer = ended(service.ask(MOSS, Interactive)).await;
+            assert_eq!(answer.is_ok(), status == 200);
+            let rest = service.client.gate.rests(Zone::Global);
+            assert_eq!(rest > secs(3600), is_applied, "{status}, {left}");
+            let warned = warned.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(warned, warnings, "{status}, {left}");
+        }
     }
 
     #[tokio::test]
