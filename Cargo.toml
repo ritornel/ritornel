@@ -124,6 +124,14 @@ opt-level = 3
 [profile.dev.package.rten-gemm]
 opt-level = 3
 
+# Most tests open databases and many hash files. Unoptimised, SQLite takes over
+# twice as long and BLAKE3 over ten times, and both are built only once.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
 # Cross-crate inlining and smaller release binaries. Keep unwinding panics
 # (the default): `ritornel-store` catches writer-thread panics to roll back
 # active transactions. Leave `debug` off so unstripped Linux binaries stay small.
