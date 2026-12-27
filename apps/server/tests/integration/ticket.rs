@@ -19,11 +19,12 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use ritornel_client::Credential;
 use ritornel_client::contract::{SocketTicket, TICKET_PARAM, route};
-use ritornel_server::TICKET_LIFE;
+use ritornel_server::{Bounds, TICKET_LIFE};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -266,6 +267,40 @@ async fn header_is_tried_before_ticket() {
         // The header was accepted first, so the ticket was never tried,
         // and still works.
         with_ticket(endpoint, &ticket, None).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_expired_ticket_is_refused() {
+    bounded(async {
+        // A ticket with no time to wait has run out by the time it is
+        // presented, however soon that is.
+        let running = Running::start_with(
+            "ritornel-server-ticket-",
+            Bounds {
+                ticket_life: Duration::ZERO,
+                ..Bounds::default()
+            },
+        )
+        .await;
+        let endpoint = running.endpoint();
+        let issued = ritornel_client::ticket(endpoint, &running.credential())
+            .await
+            .unwrap();
+        assert_eq!(issued.expires_in_ms, 0);
+
+        assert_eq!(
+            with_ticket(endpoint, issued.ticket.expose(), None)
+                .await
+                .err(),
+            Some(401)
+        );
+        // The credential still opens the socket: only tickets ran out.
+        let authorization = format!("Bearer {}", running.token());
+        upgrade(endpoint, "", &[("authorization", &authorization)])
+            .await
+            .unwrap();
     })
     .await;
 }

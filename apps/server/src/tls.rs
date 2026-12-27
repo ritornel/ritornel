@@ -466,6 +466,10 @@ mod tests {
     fn a_certificate_chain_or_a_stapled_answer_is_refused() {
         let key = signer(7).public_key();
         let pinned = Pinned::new(key);
+        assert_eq!(
+            pinned.supported_verify_schemes(),
+            vec![SignatureScheme::ED25519]
+        );
         let end = CertificateDer::from(spki(&key));
         let name = ServerName::from(std::net::IpAddr::from([127, 0, 0, 1]));
         let now = UnixTime::now();

@@ -3,7 +3,9 @@
 //! "Configuration and logging" in docs/internals/server.md.
 //!
 //! `config.toml` holds only what the server needs as it starts, and a
-//! container needs no file at all.
+//! container needs no file at all. The backup folder is here because a
+//! migration needs it before it opens a database, and the name because a
+//! machine nobody sits at can be given it no other way.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -355,9 +357,8 @@ pub struct Origins {
     pub lookups_musicbrainz: Option<Origin>,
     pub lookups_discogs: Option<Origin>,
     pub lookups_coverartarchive: Option<Origin>,
-    /// The switch of iTunes.
     pub lookups_itunes: Option<Origin>,
-    /// Its switch for the search by names.
+    /// Whether iTunes is also searched by names.
     pub lookups_itunes_names: Option<Origin>,
     pub lookups_fanarttv: Option<Origin>,
     pub lookups_theaudiodb: Option<Origin>,

@@ -525,7 +525,7 @@ struct BackupIdentity {
     library_id: Option<Id>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Manifest {
     // Older manifests can still identify their source path without both IDs.

@@ -1605,6 +1605,17 @@ mod tests {
                 "{line:?}"
             );
         }
+        let line = ["status", "--dismiss", "--json"];
+        assert_eq!(
+            parse(args(&line)).unwrap().command,
+            Command::Status(StatusArgs {
+                dismiss: true,
+                server: ServerArgs {
+                    data_dir: None,
+                    json: true
+                },
+            })
+        );
         assert_eq!(
             parse(args(&["library", "create"])).unwrap().command,
             Command::Library(LibraryCommand::Create(ServerArgs::default()))

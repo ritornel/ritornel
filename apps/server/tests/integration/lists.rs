@@ -705,16 +705,10 @@ struct Answer {
     body: Vec<u8>,
 }
 
-/// Sends one HTTP request with these headers and reads the whole answer.
-async fn request(
-    endpoint: SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-) -> Answer {
+/// Sends one GET with these headers and reads the whole answer.
+async fn get(endpoint: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answer {
     let mut stream = TcpStream::connect(endpoint).await.unwrap();
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n");
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -733,11 +727,6 @@ async fn request(
         head,
         body: answer[split + 4..].to_vec(),
     }
-}
-
-/// Sends one GET with these headers and reads the whole answer.
-async fn get(endpoint: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Answer {
-    request(endpoint, "GET", path, headers).await
 }
 
 /// The art IDs of the first album tiles that have one.

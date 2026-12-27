@@ -533,6 +533,31 @@ mod plain_off_loopback {
     }
 
     #[tokio::test]
+    async fn rejects_ticket_issuance() {
+        let fixture = Fixture::new().await;
+        let owner = fixture.owner_auth();
+        for peer in [TAILNET_PEER, LAN_PEER] {
+            for headers in [&[][..], &[("Authorization", owner.as_str())][..]] {
+                let response = send(
+                    fixture.router.clone(),
+                    peer,
+                    false,
+                    "POST",
+                    route::TICKET,
+                    headers,
+                )
+                .await;
+                assert_eq!(response.status, 403, "{peer}");
+                assert!(
+                    !response.text().contains("\"ticket\""),
+                    "{}",
+                    response.text()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn withdraws_link_join_invite() {
         let fixture = Fixture::new().await;
         let invite = fixture.invite().await;

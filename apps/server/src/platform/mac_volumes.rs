@@ -294,6 +294,7 @@ mod tests {
         assert!(!hidden_removable(&fs, |_| panic!(
             "queried a browsable mount"
         )));
+        assert!(browsable(1), "MNT_RDONLY does not hide a mount");
 
         fs.f_flags = 0x0490_9218; // nobrowse Time Machine volume
         for (fields, refused) in [

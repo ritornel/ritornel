@@ -486,10 +486,8 @@ pub(crate) struct Core {
     artwork: Arc<crate::artwork::Artwork>,
     /// What tells clients how far they are.
     lookup_hints: Arc<crate::lookup_hints::LookupHints>,
-    /// The media tokens sessions hold.
     media_tokens: MediaTokens,
     covers: ritornel_engine::covers::Covers,
-    /// The threads that make covers.
     cover_pool: CoverPool,
     /// Wakes the background colour-fill pass after scans and portrait imports.
     color_fill_wake: Arc<tokio::sync::Notify>,
@@ -5392,6 +5390,18 @@ mod tests {
     }
 
     #[test]
+    fn identity_review_reads_the_library() {
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let refused = call(&core, &session, "ops.identityReview", None).unwrap_err();
+        assert_eq!(refused.0, ErrorCode::Unavailable);
+
+        call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
+        let review = call(&core, &session, "ops.identityReview", None).unwrap();
+        assert_eq!(review["reviews"], json!([]));
+    }
+
+    #[test]
     fn a_hub_renamed_while_it_runs_keeps_the_librarys_registry_in_step() {
         let (core, scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
@@ -5819,6 +5829,23 @@ mod tests {
         let status = call(&core, &session, "server.status", None).unwrap();
         assert_eq!(status["role"], "unassigned");
         assert_eq!(status.get("library"), None);
+    }
+
+    #[test]
+    fn the_list_of_servers_is_this_server() {
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        assert_eq!(
+            call(&core, &session, "servers.list", None).unwrap(),
+            json!({ "servers": [{
+                "serverId": ServerId::from(core.server_id()),
+                "name": "desk",
+                "role": "unassigned",
+                "isThisServer": true,
+                "reachable": true,
+                "revision": 1,
+            }] })
+        );
     }
 
     #[tokio::test]
