@@ -346,3 +346,34 @@ async fn list_goes_by_whether_the_hub_looks() {
         rig.crash_to("", false).await;
     }
 }
+
+#[tokio::test]
+async fn cooled_search_leaves_unasked_albums_pending() {
+    let mut rig = Rig::with("search.on = true", |music| {
+        for (seed, album) in [(10, "Tin Weather"), (20, "Paper Tides")] {
+            let folder = music.join(album);
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in 1..=3 {
+                let number = n.to_string();
+                let tags = [
+                    ("TALB", album),
+                    ("TPE1", "Moss Arcade"),
+                    ("TIT2", "A Song"),
+                    ("TRCK", &number),
+                ];
+                let file = aiff(75, seed + n, &tags);
+                std::fs::write(folder.join(format!("{number}.aiff")), file).unwrap();
+            }
+        }
+    });
+    assert_eq!(rig.read().releases.len(), 2);
+    rig.fake.refuse_search(429, &[("Retry-After", "120")]);
+    rig.start();
+    let jobs = rig.ended(1).await;
+    assert_eq!(rig.asked().len(), 1);
+    assert_eq!(jobs[0].failed, 1);
+    assert!(rig.stored().is_empty());
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("search resumed", || !rig.stored().is_empty()).await;
+    rig.stop().await;
+}

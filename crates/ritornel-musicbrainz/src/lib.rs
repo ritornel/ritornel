@@ -269,15 +269,13 @@ struct PageState {
 }
 
 fn start_paging(first: Reply, disc_id: &str) -> Result<(Reply, Option<PageState>), Error> {
-    let Ok(merged) = serde_json::from_str::<Value>(&first.body) else {
-        return Err(Error::unreadable("MusicBrainz's reply could not be read"));
-    };
-    if merged.get("id").and_then(Value::as_str) != Some(disc_id) {
-        return Err(Error::unreadable("MusicBrainz's reply could not be read"));
-    }
-    let Some(releases) = merged.get("releases").and_then(Value::as_array) else {
-        return Err(Error::unreadable("MusicBrainz's reply could not be read"));
-    };
+    let invalid = || Error::unreadable("MusicBrainz's reply could not be read");
+    let merged: Value = serde_json::from_str(&first.body).map_err(|_| invalid())?;
+    let releases = merged
+        .get("releases")
+        .and_then(Value::as_array)
+        .filter(|_| merged.get("id").and_then(Value::as_str) == Some(disc_id))
+        .ok_or_else(invalid)?;
     if releases.len() < PAGE_LIMIT {
         return Ok((first, None));
     }

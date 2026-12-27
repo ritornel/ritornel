@@ -1300,32 +1300,33 @@ mod tests {
         let source = Arc::new(MusicBrainz::on_loopback(&fake.base_url()).unwrap());
         let disc = |id: &'static str, priority| {
             let source = Arc::clone(&source);
-            tokio::spawn(async move {
+            async move {
                 let catalogue: &dyn ritornel_source::Catalogue = &*source;
                 catalogue.ask(&catalogue.disc(id), priority).await.unwrap();
-            })
+            }
         };
         let release = |number, priority| {
             let source = Arc::clone(&source);
-            tokio::spawn(async move {
+            async move {
                 let release = ExternalId::new(RELEASE, mbid(number));
                 source.release_credits(&release, priority).await.unwrap();
-            })
+            }
         };
-        // All queue behind the first, which has no reply yet.
         let held = fake.hold(MOSS);
-        let mut asked = vec![disc(MOSS, Background)];
+        let first = tokio::spawn(disc(MOSS, Background));
         until("asked for the first", || fake.seen().len() == 1).await;
-        asked.push(release(1, Background));
-        asked.push(disc(FERN, Background));
-        asked.push(release(2, Interactive));
-        // Each joins the queue when first run.
-        tokio::task::yield_now().await;
-        drop(held);
-        for asking in asked {
-            asking.await.unwrap();
-        }
-        let ids = [MOSS, &mbid(2), &mbid(1), FERN];
+        // Poll both background requests and the listener before opening
+        // the queue. The newer background disc precedes the older release.
+        tokio::join!(
+            biased;
+            release(1, Background),
+            disc(FERN, Background),
+            release(2, Interactive),
+            async { drop(held) },
+        );
+        first.await.unwrap();
+        let ids = [MOSS, &mbid(2), FERN, &mbid(1)];
+        assert_eq!(fake.seen().len(), ids.len());
         for (seen, id) in fake.seen().iter().zip(ids) {
             assert!(seen.path.contains(id), "{} is not about {id}", seen.path);
         }

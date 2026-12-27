@@ -368,3 +368,28 @@ async fn paused_archive_keeps_its_place_without_a_token_error() {
     assert!(rig.fakes.asked_itunes().is_empty());
     assert!(rig.fakes.asked_archive().is_empty());
 }
+
+#[tokio::test]
+async fn credit_wake_between_redirects_does_not_restart_the_download() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let path = format!("release/{}", release_id(1));
+    fakes
+        .archive
+        .reply(path.clone(), 302, &[("Location", "/list")], "");
+    fakes.has_fronts("list", &[("1", RED)]);
+    let held = fakes.archive.hold(&path);
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    until("first archive hop", || {
+        !rig.fakes.asked_archive().is_empty()
+    })
+    .await;
+    rig.core.artwork().wake();
+    drop(held);
+    until("cover", || rig.source(1).is_some()).await;
+    let sent = rig.fakes.asked_archive();
+    assert_eq!(sent.iter().filter(|p| p.ends_with(&path)).count(), 1);
+    assert!(sent.iter().any(|p| p == "/list"));
+    rig.stop().await;
+}

@@ -1306,7 +1306,7 @@ mod tests {
             let (store, _) = populated_store();
 
             let summary = store.ops_db(None).unwrap();
-            assert_eq!(summary.tables.len(), 15);
+            assert_eq!(summary.tables.len(), 18);
             for table in &summary.tables {
                 assert!(table.browsable, "{} should be browsable", table.name);
                 for col in &table.columns {

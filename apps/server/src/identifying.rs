@@ -463,10 +463,12 @@ fn warn_failures(failures: &Failures) {
 /// Carries out a pass, and remembers what it left. Returns how it ended, and
 /// the releases that a lookup failed for, or nothing as the server stops.
 async fn carry(pass: Pass, state: &mut State) -> Option<(End, Failures)> {
+    let mut deferred = None;
     let (end, failed) = match carried(pass.run()).await {
         (End::Stopping, None) => return None,
         (end, None) => (end, BTreeMap::new()),
         (end, Some(pass)) => {
+            deferred = pass.deferred.values().copied().min();
             if let Some(mark) = pass.mark {
                 state.seen = Some(mark);
                 let had = std::mem::take(&mut state.left);
@@ -482,7 +484,8 @@ async fn carry(pass: Pass, state: &mut State) -> Option<(End, Failures)> {
         }
     };
     let is_done = matches!(end, End::Done) && failed.is_empty();
-    state.retry_at = (!is_done).then(|| Instant::now() + RETRY_AFTER);
+    let retry = (!is_done).then(|| Instant::now() + RETRY_AFTER);
+    state.retry_at = retry.into_iter().chain(deferred).min();
     Some((end, failed))
 }
 
@@ -501,6 +504,8 @@ struct Pass {
     /// The releases that a lookup failed for, and why. They are not tried
     /// again by this pass.
     failed: Failures,
+    /// A search-only cooldown leaves other ways to identify albums available.
+    deferred: BTreeMap<Id, Instant>,
     /// The decisions that are yet to be stored.
     batch: Arc<BTreeMap<Id, StoredDecision>>,
     /// When decisions were last stored, or this began.
@@ -521,6 +526,7 @@ impl Pass {
             left: BTreeMap::new(),
             pending: BTreeMap::new(),
             failed: BTreeMap::new(),
+            deferred: BTreeMap::new(),
             batch: Arc::default(),
             stored_at: Instant::now(),
         }
@@ -555,7 +561,11 @@ impl Pass {
         loop {
             let (mark, mut pending) = self.read().await?;
             self.have_read(mark, &pending)?;
-            pending.retain(|(id, _)| !self.failed.contains_key(id) && !self.batch.contains_key(id));
+            pending.retain(|(id, _)| {
+                !self.failed.contains_key(id)
+                    && !self.batch.contains_key(id)
+                    && !self.deferred.contains_key(id)
+            });
             self.running.progress.total = Some(self.running.progress.done + pending.len() as i64);
             self.running.save_progress().await?;
             let mut current = true;
@@ -606,6 +616,13 @@ impl Pass {
         if let Ok(Err(failed)) = &found
             && failed.error.is_held()
         {
+            if self.online.blocked(&self.running.core).is_none()
+                && let Some(wait) = failed.error.retry_after()
+                && let Some(until) = Instant::now().checked_add(wait)
+            {
+                self.deferred.insert(release, until);
+                return Ok(());
+            }
             return Err(End::Failed(failed.error.to_string()));
         }
         self.running.progress.done += 1;

@@ -1039,11 +1039,11 @@ pub(crate) async fn run(core: Arc<Core>) {
                     services: &services,
                     priority: Priority::Background,
                 };
-                let pass = Pass { asking };
-                match PASS
-                    .scope((looks.clone(), wakes.clone()), pass.run(plan))
-                    .await
-                {
+                let pass = Pass {
+                    asking,
+                    wakes: &wakes,
+                };
+                match PASS.scope(looks.clone(), pass.run(plan)).await {
                     Ok(()) => continue,
                     Err(error) => Err(Some(error)),
                 }
@@ -1093,23 +1093,23 @@ pub(crate) async fn follow(core: Arc<Core>) {
 // Only a background picture pass is superseded by a new look or plan.
 // Withdraw queued sends at admission without discarding an in-flight reply.
 tokio::task_local! {
-    static PASS: (watch::Receiver<usize>, watch::Receiver<u64>);
+    static PASS: watch::Receiver<usize>;
 }
 
 pub(crate) fn superseded() -> bool {
-    PASS.try_with(|(looks, wakes)| {
-        looks.has_changed().unwrap_or(true) || wakes.has_changed().unwrap_or(true)
-    })
-    .unwrap_or(false)
+    PASS.try_with(|looks| looks.has_changed().unwrap_or(true))
+        .unwrap_or(false)
 }
 
 /// One way through what can be done now.
 struct Pass<'a> {
     asking: Asking<'a>,
+    wakes: &'a watch::Receiver<u64>,
 }
 
 impl Pass<'_> {
-    /// Work through this plan until a change or a listener's look supersedes it.
+    /// A new look can supersede a queued send. Ordinary wakes only stop the
+    /// pass between steps, so a steady stream of credits cannot starve a download.
     async fn run(&self, plan: Plan) -> Result<(), Error> {
         let Asking { core, services, .. } = self.asking;
         for pick in plan.picks {
@@ -1171,7 +1171,7 @@ impl Pass<'_> {
     }
 
     fn is_over(&self) -> bool {
-        self.asking.core.is_stopping() || superseded()
+        self.asking.core.is_stopping() || superseded() || self.wakes.has_changed().unwrap_or(true)
     }
 }
 

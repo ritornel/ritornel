@@ -342,7 +342,7 @@ impl Client {
             }
         }
         let rest = Some(self.gate.rests(place.zone)).filter(|rest| !rest.is_zero());
-        if sent == 0 && hops == 0 && place.zone == Zone::Global && latest.is_none() {
+        if sent == 0 && hops == 0 && latest.is_none() {
             return Err(Error::held(rest));
         }
         Err(Error::busy(why, rest))
