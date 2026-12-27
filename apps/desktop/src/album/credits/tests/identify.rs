@@ -242,40 +242,6 @@ fn paging_keeps_the_selection_and_skips_repeated_editions(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn omitted_editions_survive_the_last_page_but_not_a_new_search(cx: &mut TestAppContext) {
-    let mut open = Open::new(album("matched", "attached"), cx);
-    let mut first = first_page();
-    first["comparisons"][0]["pressings"] = json!(14);
-    first["more"] = json!(13);
-    open.plan(EDITIONS, Ok(first));
-    open.click("identify-album");
-    open.wait_for("remaining-editions");
-    let remaining = |open: &mut Open<'_>| {
-        open.page.read_with(open.cx, |page, _| {
-            page.identify
-                .as_ref()
-                .map(|sheet| sheet.remaining_editions())
-        })
-    };
-    assert_eq!(remaining(&mut open), Some(13));
-    open.plan(EDITIONS, Ok(last_page()));
-    open.click("more-editions");
-    open.wait_for("edition-2");
-    assert!(open.drawn("remaining-editions") && !open.drawn("more-editions"));
-    assert_eq!(remaining(&mut open), Some(10));
-
-    open.click("back-albums");
-    open.plan("identification.search", Ok(results()));
-    open.click("search-albums");
-    open.wait_for("album-result-0");
-    open.plan(EDITIONS, Ok(last_page()));
-    open.click("album-result-0");
-    open.wait_for("edition-1");
-    assert!(!open.drawn("remaining-editions"));
-    open.check_no_writes();
-}
-
-#[gpui::test]
 fn retry_keeps_loaded_editions(cx: &mut TestAppContext) {
     let mut open = Open::new(album("unmatched", "nothing"), cx);
     open.plan("identification.search", Ok(results()));
@@ -446,6 +412,7 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
         "DualDisc",
         " HQCD ",
         "8cm CD",
+        "8cm CD-R",
         "8cm CD+G",
         "UHQCD",
         "Blu-spec CD2",
@@ -457,6 +424,8 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
         "SHM-SACD",
         "DualDisc (CD side)",
         "VinylDisc",
+        "VinylDisc (CD side)",
+        "DVDplus (CD side)",
     ] {
         candidate.formats = vec!["Vinyl".into(), cd.into()];
         assert_eq!(words::comparison_details(&result, &candidate), None, "{cd}");

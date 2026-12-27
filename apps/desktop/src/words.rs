@@ -476,6 +476,7 @@ pub(crate) mod credits {
             format.to_ascii_lowercase().as_str(),
             "cd" | "cd-r"
                 | "8cm cd"
+                | "8cm cd-r"
                 | "8cm cd+g"
                 | "hdcd"
                 | "hqcd"
@@ -497,6 +498,8 @@ pub(crate) mod credits {
                 | "dualdisc"
                 | "dualdisc (cd side)"
                 | "vinyldisc"
+                | "vinyldisc (cd side)"
+                | "dvdplus (cd side)"
         )
     }
 

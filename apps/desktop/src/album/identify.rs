@@ -49,8 +49,6 @@ pub(super) struct Sheet {
     view: View,
     albums: Option<AlbumCandidates>,
     editions: Option<MatchComparisons>,
-    earlier_omitted: u32,
-    page_omitted: u32,
     selected: usize,
     reading: Option<Task<()>>,
     error: Option<String>,
@@ -65,12 +63,6 @@ impl Sheet {
     #[cfg(test)]
     pub(super) fn artist(&self) -> Entity<Field> {
         self.artist.clone()
-    }
-
-    pub(super) fn remaining_editions(&self) -> u32 {
-        self.editions
-            .as_ref()
-            .map_or(0, |page| self.earlier_omitted.saturating_add(page.more))
     }
 
     fn selected(&self) -> Option<&Comparison> {
@@ -138,20 +130,6 @@ impl Sheet {
     }
 
     fn compared(&mut self, result: MatchComparisons) {
-        // The latest page's more already includes its own omissions. Carry them
-        // forward only when another page succeeds, before deduplicating editions.
-        let offset = self.editions.as_ref().and_then(|page| page.next_offset);
-        self.earlier_omitted = match offset {
-            Some(_) => self.earlier_omitted.saturating_add(self.page_omitted),
-            None => 0,
-        };
-        self.page_omitted = result.next_offset.map_or(0, |next| {
-            let span = next.saturating_sub(offset.unwrap_or_default());
-            result
-                .comparisons
-                .iter()
-                .fold(span, |left, of| left.saturating_sub(of.pressings))
-        });
         if let Some(loaded) = &mut self.editions {
             // The hub groups pressings within each page. Keep the first occurrence
             // of each edition across pages so the selected row never moves.
@@ -268,8 +246,6 @@ impl Album {
             view,
             albums: None,
             editions: None,
-            earlier_omitted: 0,
-            page_omitted: 0,
             selected: 0,
             reading: None,
             error: None,
@@ -380,8 +356,6 @@ impl Album {
         sheet.error = None;
         sheet.view = View::Albums;
         sheet.editions = None;
-        sheet.earlier_omitted = 0;
-        sheet.page_omitted = 0;
         sheet
             .artist
             .update(cx, |field, cx| field.focus_all(window, cx));
@@ -640,9 +614,8 @@ impl Sheet {
                     })),
             )
         });
-        let remaining = self.remaining_editions();
-        let more = (remaining > 0).then(|| {
-            let count = words::plural(remaining.into(), "more edition");
+        let more = (editions.more > 0).then(|| {
+            let count = words::plural(editions.more.into(), "more edition");
             div()
                 .debug_selector(|| "remaining-editions".into())
                 .child(format!("{count} on MusicBrainz"))
@@ -695,7 +668,9 @@ impl Sheet {
             );
         }
         match self.selected() {
-            Some(selected) => body.child(tracks::table(selected, self.selected, editions)),
+            Some(selected) => {
+                body.child(tracks::table(selected, self.selected, editions, &self.view))
+            }
             None if !paged => body.child("No editions found"),
             None => body,
         }

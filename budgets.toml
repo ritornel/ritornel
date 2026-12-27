@@ -225,9 +225,9 @@
 # Reading one release, paging editions and explaining matches add 341 lines net.
 # The catalog adds 289, engine 21, contract 16, source 9, MusicBrainz 8 and
 # desktop 3. The domain removes 4 and the server removes 1.
-# Paging editions, counting omitted pressings, comparing artists and formats,
-# and opening and playing the copy picked by a Match filter add 207 desktop lines.
-max_shipped_loc = 258491
+# Paging editions, explaining missing track lists, comparing artists and formats,
+# and opening and playing the copy picked by a Match filter add 194 desktop lines.
+max_shipped_loc = 258478
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -362,9 +362,9 @@ shipped = true
 # track comparisons add 1,287 desktop lines.
 # Naming the release shown by a desktop tile and passing an omitted edition
 # offset add 3.
-# Edition paging and omissions, comparison details and Match-filtered
-# navigation and playback add 207 lines.
-max_loc = 64255
+# Edition paging, comparison details and Match-filtered
+# navigation and playback add 194 lines.
+max_loc = 64242
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

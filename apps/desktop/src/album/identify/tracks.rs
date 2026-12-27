@@ -1,6 +1,7 @@
 //! The hub has already paired and tested the tracks. Keep its order and
 //! highlight only the differences it found.
 
+use super::View;
 use crate::{
     theme,
     words::{self, plural},
@@ -49,9 +50,20 @@ pub(super) fn edition(of: &Comparison, current: bool) -> String {
     facts.join(" · ")
 }
 
-fn diagnosis(of: &Comparison) -> String {
+fn diagnosis(of: &Comparison, view: &View) -> String {
+    let misfit = of
+        .misfit
+        .as_deref()
+        .map(|code| words::credits::reason(code).unwrap_or("Different edition"));
     if of.rows.is_empty() {
-        return "Track list not stored".into();
+        // Both calls can run out of room. Only Review can also lack a saved
+        // track list, and a misfit means the hub did compare the tracks.
+        let omitted = "Track list didn’t fit in this comparison";
+        return match misfit {
+            Some(why) => format!("{why} · {omitted}"),
+            None if *view == View::Review => "Track list unavailable for this suggestion".into(),
+            None => omitted.into(),
+        };
     }
     let mut extras = 0;
     let mut missing = 0;
@@ -74,12 +86,8 @@ fn diagnosis(of: &Comparison) -> String {
     }
     let total = of.rows.len() as u64 - extras;
     if facts.is_empty() {
-        if let Some(reason) = of.misfit.as_deref() {
-            facts.push(
-                words::credits::reason(reason)
-                    .unwrap_or("Different edition")
-                    .into(),
-            );
+        if let Some(why) = misfit {
+            facts.push(why.into());
         } else if agree == total {
             return format!("Fits all {}", plural(total, "track"));
         }
@@ -130,9 +138,9 @@ fn cell(track: Option<&ComparedTrack>, row: &ComparedRow, absent: &'static str) 
     )
 }
 
-pub(super) fn table(of: &Comparison, index: usize, result: &MatchComparisons) -> Div {
+pub(super) fn table(of: &Comparison, index: usize, result: &MatchComparisons, view: &View) -> Div {
     let details = words::credits::comparison_details(result, &of.candidate);
-    let diagnosis = diagnosis(of);
+    let diagnosis = diagnosis(of, view);
     let title = div()
         .flex_none()
         .text_color(theme::ink())
@@ -215,13 +223,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn summary_keeps_the_reason_when_tracks_are_omitted() -> Result<(), serde_json::Error> {
+        let mut of = serde_json::from_value::<Comparison>(serde_json::json!({
+            "candidate":{"title":"Blue Lane", "artist":"The Night Charts", "formats":[],
+                "trackCount":200},
+            "rows":[], "pressings":1
+        }))?;
+        let album = ritornel_contract::ExternalId {
+            scheme: "tin:album".into(),
+            value: "a1".into(),
+        };
+        let editions = View::Editions(album.clone());
+        assert_eq!(
+            diagnosis(&of, &View::Review),
+            "Track list unavailable for this suggestion"
+        );
+        assert_eq!(
+            diagnosis(&of, &editions),
+            "Track list didn’t fit in this comparison"
+        );
+        of.misfit = Some("lengths".into());
+        for view in [View::Review, View::Current(album), editions] {
+            assert_eq!(
+                diagnosis(&of, &view),
+                "Track lengths differ · Track list didn’t fit in this comparison"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn diagnosis_counts_agreements_and_gaps() -> Result<(), serde_json::Error> {
         let mut of = serde_json::from_value::<Comparison>(serde_json::json!({
             "candidate":{"title":"Blue Lane", "artist":"The Night Charts", "formats":[" CD "," "],
                 "country":"FR", "year":2010, "trackCount":2},
             "rows":[], "pressings":3
         }))?;
-        assert_eq!(diagnosis(&of), "Track list not stored");
         assert!(edition(&of, false).starts_with("2010 · FR · CD · 2 tracks · 3 pressings"));
         assert!(edition(&of, true).starts_with("Current · 2010 · FR · CD · 2 tracks"));
         let track = ComparedTrack {
@@ -238,15 +275,21 @@ mod tests {
             length_differs: false,
         };
         of.rows = vec![row.clone(); 2];
-        assert_eq!(diagnosis(&of), "Fits all 2 tracks");
+        assert_eq!(diagnosis(&of, &View::Review), "Fits all 2 tracks");
         of.rows.push(ComparedRow {
             candidate: None,
             ..row.clone()
         });
-        assert_eq!(diagnosis(&of), "1 extra file · 2 of 2 tracks match");
+        assert_eq!(
+            diagnosis(&of, &View::Review),
+            "1 extra file · 2 of 2 tracks match"
+        );
         of.rows.pop();
         of.rows.push(ComparedRow { local: None, ..row });
-        assert_eq!(diagnosis(&of), "1 missing file · 2 of 3 tracks match");
+        assert_eq!(
+            diagnosis(&of, &View::Review),
+            "1 missing file · 2 of 3 tracks match"
+        );
         Ok(())
     }
 }
