@@ -576,3 +576,30 @@ fn an_unmarked_catalog_must_still_match_the_entire_layout() {
     assert_eq!(fs::read(v.root.join(DB)).unwrap(), foreign);
     assert!(!v.root.join(".ritornel").exists());
 }
+
+#[test]
+fn empty_music_directories_may_have_appledouble_metadata() {
+    let (_dir, v, driver) = disk();
+    let music = v.root.join("iPod_Control/MUSIC");
+    fs::create_dir_all(music.join("F01")).unwrap();
+    let sidecar = music.join("._F01");
+    fs::write(&sidecar, b"unrelated").unwrap();
+    assert!(matches!(
+        inventory(&mut *driver.open(&v).unwrap()),
+        Err(DeviceError::Conflict(_))
+    ));
+    let header = [0, 5, 22, 7, 0, 2, 0, 0];
+    fs::write(&sidecar, header).unwrap();
+    let mut session = driver.open(&v).unwrap();
+    assert!(inventory(&mut *session).unwrap().objects.is_empty());
+    let auth = authorise(&mut *session);
+    put_tone(&mut *session, &auth, &Transfer).unwrap();
+    assert_eq!(fs::read(sidecar).unwrap(), header);
+    assert_eq!(
+        inventory(&mut *driver.open(&v).unwrap())
+            .unwrap()
+            .objects
+            .len(),
+        1
+    );
+}

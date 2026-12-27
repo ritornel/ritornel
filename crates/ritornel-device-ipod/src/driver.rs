@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
-use ritornel_device::mounted::{Eject, Family, Files, MountedSession, folded, on_disk};
+use ritornel_device::mounted::{
+    APPLE_DOUBLE, Eject, Family, Files, MountedSession, folded, on_disk,
+};
 use ritornel_device::*;
 
 use crate::art;
@@ -556,13 +558,25 @@ impl DeviceSession for Session {
         }
         // A catalog missing from a non-empty player is not a blank player.
         // Unindexed files left beside our own catalog are never reclaimed.
-        if before.is_none()
-            && files.values().any(|obj| {
-                let p = folded(&obj.path);
-                p.starts_with("IPOD_CONTROL/MUSIC/") || p.starts_with("IPOD_CONTROL/ARTWORK/")
-            })
-        {
-            return Err(DeviceError::Conflict(None));
+        if before.is_none() {
+            for (name, object) in files {
+                if !name.starts_with("IPOD_CONTROL/MUSIC/")
+                    && !name.starts_with("IPOD_CONTROL/ARTWORK/")
+                {
+                    continue;
+                }
+                // On FAT, macOS can leave metadata beside even an empty Fxx
+                // directory. Recognise its signature and leave the file alone.
+                if name
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|part| part.starts_with("._"))
+                    && self.disk.read_range(&object.key, 0, APPLE_DOUBLE.len())? == APPLE_DOUBLE
+                {
+                    continue;
+                }
+                return Err(DeviceError::Conflict(None));
+            }
         }
         self.loaded = Some(before.unwrap_or_default());
         self.unchanged()?;
