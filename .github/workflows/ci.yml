@@ -415,8 +415,12 @@ jobs:
       - name: Desktop debug check
         run: mise run desktop:check
 
+  # macOS and Windows each have two jobs. The workspace tests are the longest
+  # part of a run, so the other checks share the desktop job. A third job each
+  # would make the queue for runners longer: at most 5 macOS jobs, and 20 in
+  # all, run at once across the organisation.
   macos:
-    name: macOS
+    name: macOS tests
     needs: plan
     if: needs.plan.outputs.tier == 'full-matrix'
     runs-on: macos-26
@@ -429,6 +433,27 @@ jobs:
         with:
           workspaces: .
           shared-key: platform-debug
+      - name: Build workspace tests
+        run: cargo nextest run --locked --workspace --all-features --no-run
+      - name: Run workspace tests
+        run: cargo nextest run --locked --workspace --all-features
+
+  macos-desktop:
+    name: macOS lint & desktop
+    needs: plan
+    if: needs.plan.outputs.tier == 'full-matrix'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          workspaces: |
+            .
+            apps/desktop
+          shared-key: macos-desktop
       - name: Workspace lint
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Typecheck the Swift contract
@@ -445,32 +470,11 @@ jobs:
           cargo build --locked --package ritornel-server --target aarch64-apple-ios --no-default-features --features audio-output
       - name: Workspace rustdoc
         run: mise run rustdoc
-      - name: Build workspace tests
-        run: cargo nextest run --locked --workspace --all-features --no-run
-      - name: Run workspace tests
-        run: cargo nextest run --locked --workspace --all-features
-
-  macos-desktop:
-    name: macOS desktop
-    needs: plan
-    if: needs.plan.outputs.tier == 'full-matrix'
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          workspaces: |
-            .
-            apps/desktop
-          shared-key: macos-desktop
       - name: Desktop debug check
         run: mise run desktop:check
 
   windows:
-    name: Windows
+    name: Windows tests
     needs: plan
     if: needs.plan.outputs.tier == 'full-matrix'
     runs-on: windows-latest
@@ -483,10 +487,6 @@ jobs:
         with:
           workspaces: .
           shared-key: platform-debug
-      - name: Workspace lint
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Workspace rustdoc
-        run: mise run rustdoc
       - name: Build workspace tests
         run: cargo nextest run --locked --workspace --all-features --no-run
       - name: Run workspace tests
@@ -498,11 +498,11 @@ jobs:
         run: cargo nextest run --locked --workspace --all-features
 
   windows-desktop:
-    name: Windows desktop
+    name: Windows lint & desktop
     needs: plan
     if: needs.plan.outputs.tier == 'full-matrix'
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -513,6 +513,10 @@ jobs:
             .
             apps/desktop
           shared-key: windows-desktop
+      - name: Workspace lint
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Workspace rustdoc
+        run: mise run rustdoc
       - name: Desktop debug check
         run: mise run desktop:check
 
