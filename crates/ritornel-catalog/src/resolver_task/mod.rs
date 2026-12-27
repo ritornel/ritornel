@@ -179,7 +179,37 @@ fn versions(resolver: i64) -> String {
     )
 }
 
+/// Whether nothing waits for a projection and the library's last one was by
+/// this build's versions, or `unrecorded` where it records none.
+fn projected_as_now(connection: &Connection, unrecorded: bool) -> Result<bool, Error> {
+    Ok(connection.query_row(
+        "SELECT projected_catalog_revision >= catalog_revision
+                AND derived_schema_version = ?1 AND normalizer_version = ?2
+                AND coalesce(
+                  (SELECT value_json = ?3 FROM library_setting WHERE key = ?4), ?5)
+         FROM library_meta WHERE id = 1",
+        (
+            ritornel_store::DERIVED_SCHEMA_VERSION,
+            NORMALIZER_VERSION,
+            versions(RESOLVER_VERSION),
+            VERSIONS_SETTING,
+            unrecorded,
+        ),
+        |r| r.get(0),
+    )?)
+}
+
 impl Catalog {
+    /// Whether nothing derived from files can be stale, told without looking
+    /// at any file. A write that gives a file another revision advances
+    /// `catalog_revision`, and the projection that catches up with it writes
+    /// every current revision's facts and ReplayGain in the transaction that
+    /// records its versions. Where none are recorded, the files must be
+    /// looked at.
+    pub fn catalog_is_current(&self) -> Result<bool, Error> {
+        self.read(|connection| projected_as_now(connection, false))
+    }
+
     test_helper! {
         fn load(&self) -> Result<(Library, Shown), Error> {
             self.read_snapshot(load_in)
@@ -189,29 +219,7 @@ impl Catalog {
     test_helper! {
         fn needs_resolving(&self) -> Result<bool, Error> {
             self.read_snapshot(|conn| {
-                let wm = watermarks(conn)?;
-                if wm.projected_catalog_rev < wm.catalog_rev {
-                    return Ok(true);
-                }
-                let stored: Text = conn
-                    .query_row(
-                        "SELECT value_json FROM library_setting WHERE key = ?1",
-                        [VERSIONS_SETTING],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if stored.is_some_and(|v| v != versions(RESOLVER_VERSION)) {
-                    return Ok(true);
-                }
-                let (derived_ver, norm_ver): (i64, i64) = conn.query_row(
-                    "SELECT derived_schema_version, normalizer_version
-                     FROM library_meta WHERE id = 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                if derived_ver != ritornel_store::DERIVED_SCHEMA_VERSION
-                    || norm_ver != NORMALIZER_VERSION
-                {
+                if !projected_as_now(conn, true)? {
                     return Ok(true);
                 }
                 Ok(conn.query_row(

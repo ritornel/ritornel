@@ -3068,13 +3068,22 @@ impl crate::History<'_> {
         Ok(written.result_json)
     }
 
-    /// Whether any play was derived under an earlier rule or grouper, or a
+    /// Whether any play was derived under another rule or grouper, or a
     /// rebuild was cut off before it finished.
+    ///
+    /// Only the first and last plays by row are looked at. A play's versions
+    /// are never updated, and a play derived again takes a row above every
+    /// other, so whatever a build derived under its own rule beside another's
+    /// plays lies above them. The server marks the rebuild before it derives
+    /// any play under a new rule, so plays are mixed further in only while
+    /// the mark is set.
     pub fn history_needs_rebuild(&self) -> Result<bool, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
                 "SELECT EXISTS (SELECT 1 FROM play_event
-                                WHERE play_rule_version <> ?1 OR grouper_version <> ?2)
+                                WHERE id IN ((SELECT min(id) FROM play_event),
+                                             (SELECT max(id) FROM play_event))
+                                  AND (play_rule_version <> ?1 OR grouper_version <> ?2))
                    OR (SELECT history_rebuild_pending FROM library_meta WHERE id = 1)",
                 [PlayRule::CURRENT.version, derive::GROUPER_VERSION],
                 |row| row.get(0),

@@ -931,6 +931,30 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
 }
 
 #[test]
+fn catalog_is_current_only_as_this_build_left_it_projected() {
+    let (rig, _, _) = two_album_rig();
+    assert!(rig.library.catalog_is_current().unwrap());
+    for stale in [
+        "UPDATE library_meta SET catalog_revision = catalog_revision + 1",
+        "UPDATE library_meta SET derived_schema_version = derived_schema_version + 1",
+        "UPDATE library_meta SET normalizer_version = normalizer_version + 1",
+        "UPDATE library_setting SET value_json = json_set(value_json, '$.extractor', 1)
+         WHERE key = 'identity.versions'",
+        "DELETE FROM library_setting WHERE key = 'identity.versions'",
+    ] {
+        let (rig, _, _) = two_album_rig();
+        let scoped = req("test.stale").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        rig.library
+            .write(scoped, move |write| {
+                write.connection().execute(stale, [])?;
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(!rig.library.catalog_is_current().unwrap(), "{stale}");
+    }
+}
+
+#[test]
 fn catch_up_restores_replay_gain_from_scan_payloads() {
     use lofty::prelude::{ItemKey, TagExt};
     use lofty::tag::{Tag, TagType};

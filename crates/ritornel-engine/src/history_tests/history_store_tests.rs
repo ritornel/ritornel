@@ -376,6 +376,25 @@ fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
 }
 
 #[test]
+fn plays_of_two_rules_need_a_rebuild() {
+    let other = PlayRule {
+        version: PlayRule::CURRENT.version + 1,
+        ..PlayRule::CURRENT
+    };
+    let (now, then) = (PlayRule::CURRENT, other);
+    for rules in [[then, now, now], [now, now, then]] {
+        let at = library();
+        let listens = [0, 5, 10].map(|minute| at.listen(1, 0, T0 + minute * MINUTE, 180_000));
+        for (listen, rule) in listens.iter().zip(rules) {
+            at.send(listen, rule);
+        }
+        assert!(at.library.history().history_needs_rebuild().unwrap());
+        at.rebuild(PlayRule::CURRENT, false);
+        assert!(!at.library.history().history_needs_rebuild().unwrap());
+    }
+}
+
+#[test]
 fn rebuild_that_mends_a_rating_tells_ratings() {
     use ritornel_contract::LibraryChange::{Ratings, Stats};
 

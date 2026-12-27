@@ -260,13 +260,16 @@ impl Server {
             // server does not start on either unfinished: what it would
             // serve is derived under another build's rules, while what it
             // derived from then on would be under this one's.
-            catalog_catch_up(library, &steps).inspect_err(|failed| {
-                error!(
-                    error = %failed,
-                    "the derived catalog projections could not catch up at startup: \
-                     the server does not start on it"
-                );
-            })?;
+            let catalog_current = library.catalog_is_current().map_err(Error::Library)?;
+            if !catalog_current {
+                catalog_catch_up(library, &steps).inspect_err(|failed| {
+                    error!(
+                        error = %failed,
+                        "the derived catalog projections could not catch up at startup: \
+                         the server does not start on it"
+                    );
+                })?;
+            }
             // A rebuild commits in batches and stays marked until its last
             // one, so one cut off is begun again at the next start.
             history_rule(library, &steps).inspect_err(|failed| {
@@ -278,19 +281,22 @@ impl Server {
                 );
             })?;
             // Nothing served today stands on it, and what is not read yet
-            // is said, so the server starts without it.
-            let gain = library.read_replay_gain_with_progress(
-                || steps.begin(PreparingPhase::Gain),
-                |done, total| steps.set_progress(done, total),
-            );
-            steps.end_phase();
-            match gain {
-                Ok(0) => {}
-                Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
-                Err(failed) => warn!(
-                    error = %failed,
-                    "the ReplayGain of files scanned before could not be read"
-                ),
+            // is said, so the server starts without it. A current catalog
+            // has read it all.
+            if !catalog_current {
+                let gain = library.read_replay_gain_with_progress(
+                    || steps.begin(PreparingPhase::Gain),
+                    |done, total| steps.set_progress(done, total),
+                );
+                steps.end_phase();
+                match gain {
+                    Ok(0) => {}
+                    Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
+                    Err(failed) => warn!(
+                        error = %failed,
+                        "the ReplayGain of files scanned before could not be read"
+                    ),
+                }
             }
             // A scrobble a dead run was sending may have arrived: only an
             // import can say.
@@ -809,6 +815,13 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))
 }
 
+/// The write request of a rebuild of the history at startup.
+const HISTORY_REBUILD: ritornel_engine::WriteRequest = ritornel_engine::WriteRequest {
+    method: "history.rebuild",
+    command: None,
+    client: None,
+};
+
 /// Derives history again if any play was judged by a rule other than the
 /// one this program has: the rule changes by rebuilding ("Incremental
 /// updates and rebuilds" in docs/internals/history.md).
@@ -821,15 +834,10 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         return Ok(());
     }
     let _phase = steps.enter(PreparingPhase::History);
-    let request = ritornel_engine::WriteRequest {
-        method: "history.rebuild",
-        command: None,
-        client: None,
-    };
     library
         .history()
         .rebuild_history_with_progress(
-            request,
+            HISTORY_REBUILD,
             false,
             |done, total| steps.set_progress(done, total),
             |rebuilt| format!("{} plays, {} changed", rebuilt.after, rebuilt.changed),
@@ -841,7 +849,21 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
 /// Catches up any unprojected catalog writes (`projected_catalog_revision <
 /// catalog_revision`) before the server starts serving reads, without the
 /// interactive 30-second RPC deadline.
+///
+/// A projection derives the plays of what it moves under this build's rule.
+/// Where the others are under another's, the rebuild that [`history_rule`]
+/// runs next is marked first, so that a start cut off between the two leaves
+/// no plays mixed unmarked.
 fn catalog_catch_up(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Result<(), Error> {
+    if library
+        .history()
+        .history_needs_rebuild()
+        .map_err(Error::Library)?
+    {
+        library
+            .start_history_rebuild(HISTORY_REBUILD, None)
+            .map_err(Error::Library)?;
+    }
     let _phase = steps.end_on_drop();
     let wait = library
         .catch_up_catalog_unbounded_with(
@@ -994,6 +1016,103 @@ mod tests {
         );
         server.await.unwrap().stop().await.unwrap();
         assert_eq!(state(), normal);
+    }
+
+    /// An invented library in `data` whose catalog and plays another build
+    /// left: what a start finds after an upgrade.
+    fn left_by_another_build(
+        data: &std::path::Path,
+        root: &std::path::Path,
+    ) -> rusqlite::Connection {
+        let args = ["invent", "--data-dir", data.to_str().unwrap()]
+            .into_iter()
+            .chain(["--root", root.to_str().unwrap(), "--albums", "3"])
+            .chain(["--cover-min", "100", "--cover-max", "140"])
+            .chain(["--plays", "60", "--years", "1", "--zone", "UTC"]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::run(args.map(Into::into), &|_| None, &mut out, &mut err);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let connection = rusqlite::Connection::open(data.join("library.db")).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO library_setting (key, value_json, rev)
+                   VALUES ('identity.versions', '{\"extractor\":1}', 1);
+                 UPDATE play_event SET grouper_version = 1;",
+            )
+            .unwrap();
+        connection
+    }
+
+    async fn start_and_stop(data: &std::path::Path) {
+        let server = Server::start_run(
+            HeldDir::take(data.to_owned()).unwrap(),
+            Listen::on_port(0),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            Bounds::default(),
+            Run::default(),
+        );
+        server.await.unwrap().stop().await.unwrap();
+    }
+
+    /// The first start after an upgrade derives what another build left. The
+    /// next looks at no file and no play but the first and last: it leaves
+    /// alone a file's facts and a play that no build leaves so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_on_current_marks_checks_no_file_or_play() {
+        let scratch = Scratch::new();
+        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
+        let library = left_by_another_build(&data, &root);
+        let count = |of: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM {of}");
+            library.query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+        start_and_stop(&data).await;
+        let (stale_play, unread) = (
+            "play_event WHERE grouper_version = 1",
+            "source_item_facts WHERE NOT gain_read",
+        );
+        assert_eq!((count(stale_play), count(unread)), (0, 0));
+        assert_eq!(
+            count("library_setting WHERE key = 'identity.versions' AND value_json LIKE '%:1}'"),
+            0
+        );
+        library
+            .execute_batch(
+                "UPDATE source_item_facts SET gain_read = 0, extractor_version = 1
+                   WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts);
+                 UPDATE play_event SET grouper_version = 1
+                   WHERE id = (SELECT min(id) + 1 FROM play_event);",
+            )
+            .unwrap();
+        start_and_stop(&data).await;
+        assert_eq!((count(stale_play), count(unread)), (1, 1));
+    }
+
+    /// A start cut off once the catalog has caught up, which derives plays
+    /// of its own among another build's, has marked the rebuild it owes.
+    #[test]
+    fn catalog_catch_up_marks_plays_of_another_rule() {
+        let scratch = Scratch::new();
+        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
+        let left = left_by_another_build(&data, &root);
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers = ServerStore::open(&data.join("server.db"), clock.clone(), entropy.clone());
+        let servers = servers.unwrap();
+        let hub = servers.ensure_identity("desk").unwrap().0.server_id;
+        let path = data.join("library.db");
+        let library = ritornel_engine::LibraryStore::open(&path, hub, clock, entropy).unwrap();
+        let steps = Steps::with_delay(&data.join("preparing.json"), Duration::from_secs(60));
+        catalog_catch_up(&library, &steps).unwrap();
+        library.close().unwrap();
+        let marked: bool = left
+            .query_row(
+                "SELECT history_rebuild_pending FROM library_meta",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(marked);
     }
 
     #[test]
