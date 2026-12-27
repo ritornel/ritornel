@@ -316,6 +316,34 @@ fn library_create_prints_its_receipt_as_json_when_asked() {
 }
 
 #[test]
+fn library_watch_is_kept_until_changed() {
+    let scratch = scratch();
+    let data_dir = scratch.data_dir();
+    let dir = data_dir.to_str().unwrap();
+    let server = start(&data_dir);
+    let created = run(ritornelctl(&["library", "create", "--data-dir", dir]));
+    assert_eq!(created.code, Some(0), "{created:?}");
+
+    let watch = |state: &str| run(ritornelctl(&["library", "watch", state, "--data-dir", dir]));
+    let off = watch("off");
+    let [("Watching", said)] = facts(&off)[..] else {
+        panic!("{off:?}");
+    };
+    assert!(said.starts_with("off: "), "{said}");
+    let shown = |of: &str| -> Value {
+        let read = status(&data_dir, &["--json"]);
+        serde_json::from_str::<Value>(&read.stdout).unwrap()["watch"][of].clone()
+    };
+    assert_eq!(shown("enabled"), false);
+
+    let on = watch("on");
+    assert_eq!(facts(&on)[0], ("Watching", "on"));
+    assert_eq!(shown("enabled"), true);
+    let stopped = server.end("TERM");
+    assert_eq!(stopped.code, Some(0), "{stopped:?}");
+}
+
+#[test]
 fn with_no_server_status_says_so_and_starts_none() {
     let scratch = scratch();
     let data_dir = scratch.data_dir();

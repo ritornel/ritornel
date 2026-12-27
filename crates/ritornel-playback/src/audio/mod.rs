@@ -1725,8 +1725,10 @@ impl LocalAudioBackend {
             Box::new(running),
         ));
         // A stepped test output only advances when driven by `StepDriver`, so
-        // disable wall-clock stall detection.
+        // however long a test takes to drive it, it is neither stalled nor
+        // stale. A stale one would be let go for an output nobody steps.
         opened.stall_after = Duration::MAX;
+        opened.stale_after = Duration::MAX;
         (backend, driver)
     }
 

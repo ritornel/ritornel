@@ -5,17 +5,22 @@
 //! `ritornelctl library stats`: what the library holds and what the scans
 //! made of it. Until there is something to browse with, this is how to see
 //! what a scan produced.
+//!
+//! `ritornelctl library watch`: whether the server notices changes to the
+//! library's folders on its own. See "Watching" in docs/internals/identity.md.
 
 use std::io::Write;
 
-use ritornel_client::contract::methods::{LibraryCreate, LibraryStats as LibraryStatsCall};
+use ritornel_client::contract::methods::{
+    LibraryCreate, LibraryStats as LibraryStatsCall, SourcesSetWatching,
+};
 use ritornel_client::contract::{
-    Count, LibraryCreateParams, LibraryCreated, LibraryStats, NoParams,
+    Count, LibraryCreateParams, LibraryCreated, LibraryStats, NoParams, WatchingParams, WatchingSet,
 };
 use ritornel_client::local;
 
-use crate::cli::{Error, ServerArgs};
-use crate::server;
+use crate::cli::{Error, ServerArgs, WatchArgs};
+use crate::{server, status};
 
 pub(crate) fn create(
     args: &ServerArgs,
@@ -56,6 +61,31 @@ pub(crate) fn stats(
         client.call::<LibraryStatsCall>(&NoParams {}).await
     })?;
     server::print(args, out, &stats, render_stats)
+}
+
+pub(crate) fn watch(
+    args: &WatchArgs,
+    env: local::Env<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let on = match args.state.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => return Err(Error::Usage("watch is `on` or `off`")),
+    };
+    let set = server::ask(&args.server, env, async |client| {
+        client
+            .call::<SourcesSetWatching>(&WatchingParams {
+                command_id: (ritornel_client::idempotency_key()?).into(),
+                on,
+            })
+            .await
+    })?;
+    server::print(&args.server, out, &set, |set: &WatchingSet| {
+        let mut lines = Vec::new();
+        status::watching(&set.watch, &mut lines);
+        server::facts(&lines)
+    })
 }
 
 /// A count, and the share of `whole` that it is.
