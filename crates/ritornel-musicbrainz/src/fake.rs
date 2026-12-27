@@ -2,6 +2,7 @@
 //! disc, release, album and artist lookups by ID, searches by name and what it
 //! was asked. Without a reply, a lookup finds no such ID and a search finds nothing.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::SyncSender;
 
 use ritornel_source::fake::Fake;
@@ -28,7 +29,7 @@ fn whole_key(id: &str) -> String {
 /// The key of a search, whatever for.
 const SEARCH: &str = "search";
 
-/// The key of a request for the releases of this release group.
+/// The key of a request for the releases of this release group, at any offset.
 fn album_key(id: &str) -> String {
     format!("{id} editions")
 }
@@ -37,13 +38,16 @@ fn album_key(id: &str) -> String {
 /// whole, its ID and offset, then its ID alone.
 fn keys(path: &str) -> Vec<String> {
     if let Some(query) = path.strip_prefix("release?") {
-        let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
-        let key = pairs.find_map(|(key, value)| match key {
-            "query" => Some(SEARCH.to_owned()),
-            "release-group" => Some(album_key(value)),
-            _ => None,
-        });
-        return key.into_iter().collect();
+        let pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        let pairs: BTreeMap<_, _> = pairs.collect();
+        if pairs.contains_key("query") {
+            return vec![SEARCH.to_owned()];
+        }
+        let Some(album) = pairs.get("release-group").map(|id| album_key(id)) else {
+            return Vec::new();
+        };
+        let offset = pairs.get("offset").and_then(|offset| offset.parse().ok());
+        return vec![page_key(&album, offset.unwrap_or(0)), album];
     }
     let id = path
         .strip_prefix("discid/")
@@ -88,6 +92,12 @@ impl FakeMusicBrainz {
     /// from now on.
     pub fn album(&self, id: &str, releases: &Value) {
         self.reply(&album_key(id), 200, &releases.to_string());
+    }
+
+    /// Answers such a request at `offset` with this from now on.
+    pub fn album_page(&self, id: &str, offset: u32, releases: &Value) {
+        let key = page_key(&album_key(id), offset as usize);
+        self.reply(&key, 200, &releases.to_string());
     }
 
     /// The root to point a client at.

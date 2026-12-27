@@ -12,6 +12,18 @@ use crate::match_decisions::by_hand_about;
 use crate::match_row::found;
 use crate::{Catalog, Error, Id};
 
+/// What the files of a release say that are there.
+#[derive(Debug)]
+pub struct About {
+    /// It.
+    pub evidence: Evidence,
+    /// The release at a service that is its match, or that was suggested or chosen
+    /// for it.
+    pub matched: Option<Identifier>,
+    /// The library revision that this was read at.
+    pub library_revision: u64,
+}
+
 /// A release of the library, and the releases at a service that it may be.
 #[derive(Debug)]
 pub struct Held {
@@ -19,6 +31,8 @@ pub struct Held {
     pub evidence: Evidence,
     /// The step that found them, where one did.
     pub step: Option<String>,
+    /// Why they are not its match, where there is more to say.
+    pub reason: Option<String>,
     /// The releases.
     pub found: Vec<HeldRelease>,
     /// The library revision that this was read at.
@@ -51,20 +65,29 @@ fn said_of(connection: &Connection, id: &Identifier) -> Result<Option<Document>,
 
 /// What the files of the release of this row say that are there.
 pub(crate) fn evidence_there(connection: &Connection, release: i64) -> Result<Evidence, Error> {
-    let release = public_id(connection, release)?;
-    let evidence = Releases::read(connection)?.evidence_there(release);
+    let releases = Releases::read_of(connection, Some(release))?;
+    let evidence = releases.evidence_there(public_id(connection, release)?);
     Ok(evidence.unwrap_or_default())
 }
 
 impl Catalog {
-    /// What the files of this release say that are there, and the library
-    /// revision that they were read at.
-    pub fn evidence_about(&self, release: Id) -> Result<(Evidence, u64), Error> {
+    /// What the files of this release say that are there, and its match.
+    pub fn evidence_about(&self, release: Id) -> Result<About, Error> {
         let _ = self.catch_up_catalog()?;
         self.read_snapshot(|connection| {
             let row = release_row(connection, release)?;
+            let on = by_hand_about(connection, row)?;
+            let matched = match &on.chosen {
+                Some(choice) => Some(choice.record.summary()),
+                None => found(connection, row, &on)?
+                    .and_then(|(decision, _)| Some(decision.matched?.summary())),
+            };
             let (library_revision, _) = list_catalog_revisions(connection)?;
-            Ok((evidence_there(connection, row)?, library_revision))
+            Ok(About {
+                evidence: evidence_there(connection, row)?,
+                matched: matched.and_then(|of| of.edition),
+                library_revision,
+            })
         })
     }
 
@@ -79,7 +102,9 @@ impl Catalog {
             let on = by_hand_about(connection, row)?;
             let decided = found(connection, row, &on)?.map(|(decision, _)| decision);
             let decided = decided.filter(|_| on.chosen.is_none());
-            let step = decided.as_ref().and_then(|of| of.step.clone());
+            let why = decided.as_ref();
+            let why = why.map(|of| (of.step.clone(), of.reason.clone()));
+            let (step, reason) = why.unwrap_or_default();
             let shown = |of: Summary| {
                 let said = of.id().map(|id| said_of(connection, id)).transpose()?;
                 Ok::<_, Error>(HeldRelease::Shown(of, said.flatten()))
@@ -108,6 +133,7 @@ impl Catalog {
             Ok(Held {
                 evidence,
                 step,
+                reason,
                 found: held,
                 library_revision,
             })

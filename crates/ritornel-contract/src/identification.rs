@@ -32,7 +32,8 @@ open_enum! { in_params
         /// A listener said that it is this album. The hub looks for no other.
         Chosen = "chosen",
         /// The hub has yet to look, or to look again. Such a release is listed
-        /// for what a listener decided about its files, or by its ID.
+        /// for what a listener decided about its files, by its ID, or where this
+        /// outcome is asked for.
         Pending = "pending",
     }
 }
@@ -193,7 +194,7 @@ pub struct Identification {
     /// For a `tie`: what fits, one of each album when a disc named them, and
     /// ten at most.
     pub tied: Vec<MatchedRelease>,
-    /// When it was decided, as Unix milliseconds.
+    /// When it was decided, as Unix milliseconds: 0 when nothing was.
     pub decided_at_ms: u64,
     /// For a `chosen` release: the listener's choice, which
     /// `identification.undo` takes.
@@ -223,7 +224,8 @@ pub struct IdentificationListParams {
     /// about it, as `pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<ReleaseId>,
-    /// Only decisions of this outcome.
+    /// Only releases of this outcome. With `pending` those are given too that
+    /// nothing was found or decided about, which are left out without it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -421,27 +423,55 @@ pub struct IdentificationSearchParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct IdentificationEditionsParams {
     /// The release of the library.
     pub release_id: ReleaseId,
     /// The album at MusicBrainz, as `identification.search` gives it: a
     /// `musicbrainz:release-group`.
     pub album: NamedId,
+    /// The `nextOffset` of the page before: 0 for the first when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// The result of `identification.compare` and of `identification.editions`: the
 /// files of one release beside the track list of each candidate, the best
-/// first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// first. What says how the release stands is given by `identification.compare`
+/// alone, and `nextOffset` by `identification.editions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct MatchComparisons {
     /// The library revision that the files were read at.
     pub library_revision: u64,
     /// The candidates.
     pub comparisons: Vec<Comparison>,
-    /// How many more there are that are not listed.
+    /// How many more there are that are not listed. Of an album's editions, those
+    /// on the pages before are not counted.
     pub more: u32,
+    /// The `offset` that reads the next of an album's editions, while there are
+    /// any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+    /// How the hub looked the release up, as `step` of `identification.list`
+    /// has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Why no album was found, or why this one is only suggested, as `reason`
+    /// of `identification.list` has it. A suggestion may differ in no row and
+    /// have one, such as `incomplete_answer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Who the album is by as the files have it, to show beside the `artist` of
+    /// a candidate. Left out when they do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_artist: Option<String>,
+    /// Whether a rip log or CUE sheet shows that files of the release are the
+    /// tracks of a CD, to show beside the `formats` of a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_has_disc_layout: Option<bool>,
 }
 
 /// The files of a release beside the track list of one candidate.
@@ -561,5 +591,40 @@ mod tests {
         let read: Identification = serde_json::from_value(row.clone()).unwrap();
         assert!(matches!(read.state, Some(MatchState::Unrecognized(_))));
         assert_eq!(serde_json::to_value(read).unwrap(), row);
+    }
+
+    /// Whoever knows no pages asks for the first, and what says how a release stands
+    /// is left out where it is not known.
+    #[test]
+    fn comparisons_need_no_more_than_before() {
+        let release = ReleaseId::from(Id::from_bytes([1; 16]));
+        let mut params = json!({
+            "releaseId": release, "album": {"scheme": "musicbrainz:release-group", "value": "g"},
+        });
+        let read: IdentificationEditionsParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(read.offset, None);
+        assert_eq!(serde_json::to_value(read).unwrap(), params);
+        params["offset"] = json!(-1);
+        serde_json::from_value::<IdentificationEditionsParams>(params).unwrap_err();
+
+        let mut answer = json!({"libraryRevision": 1, "comparisons": [], "more": 0});
+        let read: MatchComparisons = serde_json::from_value(answer.clone()).unwrap();
+        let expected = MatchComparisons {
+            library_revision: 1,
+            ..Default::default()
+        };
+        assert_eq!(read, expected);
+        assert_eq!(serde_json::to_value(read).unwrap(), answer);
+        for (field, value) in [
+            ("nextOffset", json!(25)),
+            ("step", json!("toc")),
+            ("reason", json!("incomplete_answer")),
+            ("localArtist", json!("Moss Arcade")),
+            ("localHasDiscLayout", json!(true)),
+        ] {
+            answer[field] = value;
+        }
+        let read: MatchComparisons = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), answer);
     }
 }

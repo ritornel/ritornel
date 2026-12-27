@@ -22,6 +22,7 @@ use crate::identification_store::{DecisionOutcome, StoredDecision, decision_abou
 use crate::match_decisions::{ByHand, Standing, by_hand_about};
 use crate::match_state::state;
 use crate::resolver_task::unsigned;
+use crate::walk::folder_of;
 use crate::{Error, Id, SuggestedCovers};
 
 /// How many dormant choices, and how many refusals, a row lists among others.
@@ -419,18 +420,13 @@ impl<'a> RowReader<'a> {
     }
 }
 
-/// The folder of a file, or of a folder.
-fn folder_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(folder, _)| folder)
-}
-
 /// The folder that a folder is in: none for the root.
-fn parent(folder: &str) -> Option<&str> {
+pub(crate) fn parent(folder: &str) -> Option<&str> {
     (!folder.is_empty()).then(|| folder_of(folder))
 }
 
 /// The first path in a folder, and one after the last.
-fn within(folder: &str) -> (String, String) {
+pub(crate) fn within(folder: &str) -> (String, String) {
     if folder.is_empty() {
         return (String::new(), char::MAX.to_string());
     }

@@ -4479,6 +4479,7 @@ mod tests {
                     album: AlbumRef::ReleaseGroup {
                         id: Id::from_bytes(id).into(),
                     },
+                    shown_release_id: None,
                     title: Some(format!("Invented Album {index:04}")),
                     artist_credit: None,
                     year: None,

@@ -799,6 +799,7 @@ mod tests {
                         album: AlbumRef::ReleaseGroup {
                             id: (Id::from_bytes([at as u8; 16])).into(),
                         },
+                        shown_release_id: None,
                         title: Some("Night".to_owned()),
                         artist_credit: None,
                         year: None,

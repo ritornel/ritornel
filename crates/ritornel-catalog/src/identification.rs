@@ -11,11 +11,12 @@ use ritornel_domain::layout::Toc;
 use ritornel_domain::library::Library;
 use ritornel_domain::{Facts, SourceItemKey, file_numbers};
 use ritornel_store::{cold, migrate, sqlite};
-use rusqlite::Connection;
+use rusqlite::{Connection, params_from_iter};
 use serde::Serialize;
 
-use crate::match_decisions::{ByHand, by_hand};
-use crate::resolver_task::{InRamDisc, load_in, read_discs, rows};
+use crate::match_decisions::{ByHand, by_hand, by_hand_about};
+use crate::one_release::library_of;
+use crate::resolver_task::{InRamDisc, load_in, read_discs};
 use crate::{Error, Id};
 
 /// The scheme of the release IDs that files are tagged with.
@@ -131,14 +132,28 @@ impl Releases {
 
     /// Reads them on `connection`, which writes nothing.
     pub fn read(connection: &Connection) -> Result<Self, Error> {
+        Self::read_of(connection, None)
+    }
+
+    /// Reads the release of this row alone, or all of them. What is told of one is
+    /// the same either way.
+    pub(crate) fn read_of(connection: &Connection, only: Option<i64>) -> Result<Self, Error> {
         let mut files: BTreeMap<Id, Vec<Track>> = BTreeMap::new();
         // Another file of a track may be there when one is missing, as after
         // an album was ripped again.
         let mut tracks: BTreeMap<(Id, i64), bool> = BTreeMap::new();
         // Tracks without a number come last, in the order they were found:
         // scan by scan, and in one scan by the names of their files.
-        for (release, track, file, is_there) in rows(
-            connection,
+        let mut there = BTreeSet::new();
+        let of_release = match only {
+            None => "",
+            Some(_) => {
+                "AND (ta.release_id = ?1 OR ta.release_id IN (
+                        SELECT entity_id FROM entity_successor
+                        WHERE successor_id = ?1 AND kind = 'release'))"
+            }
+        };
+        let mut statement = connection.prepare_cached(&format!(
             "SELECT r.public_uuid, ta.id AS track_id, si.id,
                     si.missing_since_ms IS NULL AS is_there
              FROM placement a
@@ -147,18 +162,18 @@ impl Releases {
              LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
              JOIN release r ON r.id = coalesce(srel.successor_id, ta.release_id)
              WHERE si.item_kind = 'file'
-               AND si.retired_at_ms IS NULL
+               AND si.retired_at_ms IS NULL {of_release}
              ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
-                      ta.display_track_number IS NULL, ta.display_track_number, ta.id, si.id",
-            |row| {
-                let release: [u8; 16] = row.get("public_uuid")?;
-                let (track, file): (i64, i64) = (row.get("track_id")?, row.get("id")?);
-                let is_there: bool = row.get("is_there")?;
-                Ok((Id::from_bytes(release), track, file, is_there))
-            },
-        )? {
+                      ta.display_track_number IS NULL, ta.display_track_number, ta.id, si.id"
+        ))?;
+        let mut found = statement.query(params_from_iter(only))?;
+        while let Some(row) = found.next()? {
+            let release = Id::from_bytes(row.get("public_uuid")?);
+            let (track, file): (i64, i64) = (row.get("track_id")?, row.get("id")?);
+            let is_there: bool = row.get("is_there")?;
             *tracks.entry((release, track)).or_default() |= is_there;
             if is_there {
+                there.insert(file);
                 let tracks = files.entry(release).or_default();
                 match tracks.last_mut().filter(|last| last.id == track) {
                     Some(last) => last.files.push(file),
@@ -171,14 +186,22 @@ impl Releases {
         }
         let incomplete = tracks.into_iter().filter(|(_, is_there)| !is_there);
         let incomplete = incomplete.map(|((release, _), _)| release).collect();
+        // With the corrections made to the files' tags.
+        let (by_hand, (library, layouts)) = match only {
+            None => {
+                let library = load_in(connection)?.0;
+                (by_hand(connection)?, (library, read_discs(connection)?))
+            }
+            Some(release) => {
+                let on = by_hand_about(connection, release)?;
+                ([(release, on)].into(), library_of(connection, &there)?)
+            }
+        };
         let mut decided = BTreeMap::new();
-        for (row, on) in by_hand(connection)? {
+        for (row, on) in by_hand {
             decided.insert(public_id(connection, row)?, on);
         }
-        // With the corrections made to the files' tags.
-        let (library, _) = load_in(connection)?;
         let mut numbers = file_numbers(&library);
-        let layouts = read_discs(connection)?;
         let pregaps = pregaps(&layouts, &library, &files);
         for (file, first) in &pregaps {
             let disc = numbers.get(first).and_then(|(disc, _)| *disc);
@@ -238,7 +261,7 @@ impl Releases {
 
     /// What the files of a release say that are there, also when it misses
     /// others.
-    pub(crate) fn evidence_there(&self, release: Id) -> Option<Evidence> {
+    pub fn evidence_there(&self, release: Id) -> Option<Evidence> {
         let files = self.files.get(&release)?;
         let all = || files.iter().flatten().filter_map(|id| self.facts.get(id));
         let first = files.iter().filter_map(|copies| copies.first());
