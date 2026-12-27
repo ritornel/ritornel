@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use ritornel_source::client::{Client, Habits};
 use ritornel_source::{
-    BoxFuture, Description, Download, Error, PictureCredit, PictureKey, PictureKind, PictureOffer,
-    PictureSource, Priority,
+    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
+    Priority,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -197,10 +197,7 @@ fn read_pictures(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Erro
                 reference: format!("{name}/{id}"),
                 address,
                 size: None,
-                credit: Some(PictureCredit {
-                    line: DESCRIPTION.name.to_owned(),
-                    link: None,
-                }),
+                credit: None,
             })
         }));
     }

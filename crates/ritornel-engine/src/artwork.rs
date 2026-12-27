@@ -682,11 +682,8 @@ mod tests {
         };
         let key = keys_of(&cd(), &[], |_| ()).remove(0);
         for (given, kept) in [
-            (credit("Fanart.tv", None), Some(credit("Fanart.tv", None))),
-            (
-                credit("Fanart.tv", Some("")),
-                Some(credit("Fanart.tv", None)),
-            ),
+            (credit("Moss", None), Some(credit("Moss", None))),
+            (credit("Moss", Some("")), Some(credit("Moss", None))),
             (
                 credit("Wren", Some("https://w.example")),
                 Some(credit("Wren", Some("https://w.example"))),

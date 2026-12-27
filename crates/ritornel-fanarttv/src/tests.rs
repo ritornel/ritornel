@@ -63,10 +63,7 @@ async fn most_liked_of_each_kind_comes_first() {
         reference: format!("{name}/{id}"),
         address: address(name, id),
         size: None,
-        credit: Some(PictureCredit {
-            line: "Fanart.tv".to_owned(),
-            link: None,
-        }),
+        credit: None,
     };
     let mut expected: Vec<_> = [10, 4, 7, 3, 5, 6, 9]
         .map(|id| offer(PictureKind::ArtistPortrait, thumb, id))

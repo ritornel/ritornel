@@ -314,14 +314,14 @@ fn new_answer_takes_the_place_of_the_old() {
 #[test]
 fn credit_without_a_link_is_stored_and_shown() {
     let (rig, release) = album();
-    let credit = Some(("Fanart.tv".to_owned(), None));
+    let credit = Some(("Moss".to_owned(), None));
     let answer = CoverAnswer {
         of: subject(&rig.library, release),
         by: by(KeyKind::Names),
         cassette_only: false,
         offers: vec![CoverOffer {
             reference: "front".to_owned(),
-            address: "https://pictures.invalid/front".to_owned(),
+            address: Some("https://pictures.invalid/front".to_owned()),
             size: None,
             credit: credit.clone(),
         }],
@@ -335,7 +335,7 @@ fn credit_without_a_link_is_stored_and_shown() {
     let page = rig.library.album_page(album).unwrap().unwrap();
     let source = page.cover_source.unwrap();
     let shown = (source.credit.as_deref(), source.credit_url);
-    assert_eq!(shown, (Some("Fanart.tv"), None));
+    assert_eq!(shown, (Some("Moss"), None));
 }
 
 #[test]

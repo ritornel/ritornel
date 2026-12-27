@@ -700,9 +700,9 @@ fn credit_without_a_link_stays_with_a_pick() {
         cassette_only: false,
         offers: vec![CoverOffer {
             reference: "back".to_owned(),
-            address: "https://pictures.invalid/back".to_owned(),
+            address: Some("https://pictures.invalid/back".to_owned()),
             size: None,
-            credit: Some(("Fanart.tv".to_owned(), None)),
+            credit: Some(("Moss".to_owned(), None)),
         }],
     };
     assert!(rig.library.store_cover_answer(answer).unwrap());
@@ -717,11 +717,11 @@ fn credit_without_a_link_stays_with_a_pick() {
         .remove(0);
     let source = &tile.sources[0];
     let credit = (source.credit.as_deref(), source.credit_url.as_deref());
-    assert_eq!(credit, (Some("Fanart.tv"), None));
+    assert_eq!(credit, (Some("Moss"), None));
     let pick = tile.pick.unwrap();
     choose(&rig, of, CoverChoice::Picture(pick.clone())).unwrap();
     let kept = choices(&rig, of).chosen.unwrap().picked;
     assert_eq!(kept, Some(pick));
     let shown = "SELECT credit_line, credit_url IS NULL FROM artwork_display";
-    assert_eq!(rig.rows(shown), ["Fanart.tv|1"]);
+    assert_eq!(rig.rows(shown), ["Moss|1"]);
 }

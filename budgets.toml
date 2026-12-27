@@ -163,12 +163,12 @@
 # the types of the calls (213), the commands in ritornelctl (232), and what runs at
 # the end of a catalog projection in the store (25).
 # The desktop artwork chooser, Undo and the album page's source credit add 1,064.
-# Portraits and headers of artists add 1,083: crates for Fanart.tv (234),
-# TheAudioDB (191) and Wikimedia Commons (446), what an artist is and their links in
+# Portraits and headers of artists add 1,077: crates for Fanart.tv (231),
+# TheAudioDB (188) and Wikimedia Commons (446), what an artist is and their links in
 # MusicBrainz's crate (85), Discogs's pictures of an artist (7, as the file of its
 # token is now read in one place for every source), and credentials and the types in
 # the plugin boundary (121). A credit without a link takes 1 from the engine.
-max_shipped_loc = 249371
+max_shipped_loc = 249388
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -481,13 +481,13 @@ max_loc = 239
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its two keys are found.
-max_loc = 234
+max_loc = 231
 
 [crates."crates/ritornel-theaudiodb"]
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its key is found.
-max_loc = 191
+max_loc = 188
 
 [crates."crates/ritornel-wikimedia"]
 baseline_loc = 0

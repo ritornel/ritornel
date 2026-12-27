@@ -63,7 +63,7 @@ pub struct PictureOffer {
 pub struct PictureCredit {
     /// The line to print.
     pub line: String,
-    /// The page that it links to, unless the source is credited by name alone.
+    /// The page that it links to, if there is one.
     pub link: Option<String>,
 }
 

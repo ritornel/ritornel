@@ -55,10 +55,7 @@ async fn portrait_and_headers_are_offered() {
         reference: format!("media/artist/{name}.jpg"),
         address: address(name),
         size: None,
-        credit: Some(PictureCredit {
-            line: "TheAudioDB".to_owned(),
-            link: None,
-        }),
+        credit: None,
     };
     let expected = [
         offer(PictureKind::ArtistPortrait, "thumb"),

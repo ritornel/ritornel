@@ -143,8 +143,8 @@ A source is asked by a `PictureKey`: an ID, a barcode with the artist and title 
 | iTunes (`ITunes` in `ritornel-itunes`) | A barcode, or an artist and title | The cover of each album that agrees | The album's ID and the path of the artwork | Not stated | None |
 | Discogs (`Discogs` in `ritornel-discogs`), for a cover | Nothing: `offers_in` reads a release that it told of before | The one that Discogs shows | Its address | Where it is stated | "Data provided by Discogs", linked to the release |
 | Discogs, for an artist | The artist's Discogs ID | Every picture as a portrait, the main one first | Its address | Where it is stated | "Data provided by Discogs", linked to the artist |
-| Fanart.tv (`FanartTv` in `ritornel-fanarttv`) | The artist's MusicBrainz ID | Portraits and headers, the most liked of each first | The kind and Fanart.tv's number for it | Not stated | "Fanart.tv", without a link |
-| TheAudioDB (`TheAudioDb` in `ritornel-theaudiodb`) | The artist's MusicBrainz ID | One portrait and up to four headers | The path of its address | Not stated | "TheAudioDB", without a link |
+| Fanart.tv (`FanartTv` in `ritornel-fanarttv`) | The artist's MusicBrainz ID | Portraits and headers, the most liked of each first | The kind and Fanart.tv's number for it | Not stated | None |
+| TheAudioDB (`TheAudioDb` in `ritornel-theaudiodb`) | The artist's MusicBrainz ID | One portrait and up to four headers | The path of its address | Not stated | None |
 | Wikimedia Commons (`Wikimedia` in `ritornel-wikimedia`) | A Wikidata item, or a file's name | Each file as a portrait, and as a header too where it is wide enough | What it is offered as, and the file's title | That of the copy | The author and the licence, linked to the file's page |
 
 #### Cover Art Archive
