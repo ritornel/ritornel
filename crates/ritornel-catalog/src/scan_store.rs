@@ -12,6 +12,7 @@ use ritornel_contract::DominantColor;
 use ritornel_domain::payload::{FolderImage, Payload, Picture};
 use rusqlite::OptionalExtension;
 
+use crate::covers::{NewImage, image_row, pack_color};
 use crate::library_store::Write;
 use crate::{Catalog, Error, Id, InvalidationSet, WriteRequest, Written};
 
@@ -207,46 +208,17 @@ impl<'a> Recorder<'a> {
     }
 
     fn picture(&self, picture: &Picture) -> Result<i64, Error> {
-        let (connection, hash) = (self.write.connection(), unhex(&picture.hash, HASH_BYTES)?);
-        let color = self
-            .picture_colors
-            .get(&picture.hash)
-            .copied()
-            .flatten()
-            .map(crate::covers::pack_color);
-        let existing: Option<i64> = connection
-            .prepare_cached("SELECT id FROM image WHERE content_hash = ?1")?
-            .query_row([&hash], |row| row.get(0))
-            .optional()?;
-        if let Some(row) = existing {
-            if let Some(packed) = color {
-                connection
-                    .prepare_cached(
-                        "UPDATE image SET dominant_color = ?2, rev = ?3
-                         WHERE id = ?1 AND dominant_color IS NULL",
-                    )?
-                    .execute((row, packed, self.write.rev()))?;
-            }
-            return Ok(row);
-        }
-        connection
-            .prepare_cached(
-                "INSERT INTO image
-                  (public_uuid, content_hash, dominant_color, mime_type, width, height,
-                   size_bytes, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?
-            .execute((
-                self.write.new_id()?.as_bytes(),
-                &hash,
-                color,
-                &picture.mime,
-                picture.width,
-                picture.height,
-                signed(picture.size),
-                self.write.rev(),
-            ))?;
-        Ok(connection.last_insert_rowid())
+        let color = self.picture_colors.get(&picture.hash).copied().flatten();
+        let image = NewImage {
+            hash: ritornel_contract::hex::decode_array(&picture.hash)
+                .ok_or(Error::Corrupt("a hash that is not hex of its length"))?,
+            mime: picture.mime.clone(),
+            width: picture.width,
+            height: picture.height,
+            bytes: signed(picture.size),
+            color: color.map(pack_color),
+        };
+        image_row(self.write, &image)
     }
 
     /// Records the payload as the item's current revision, with its asset and

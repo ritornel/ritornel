@@ -132,6 +132,15 @@ secret_columns = []
 ops_public_columns = ["id", "cache_key", "present", "codec", "size_bytes", "file_hash", "sampled_hash", "created_at_ms", "last_used_at_ms"]
 path_redacted_columns = []
 
+[server.picture_cache]
+role = "durable_mutable"
+layer = "rebuildable"
+backup = false
+replica = false
+secret_columns = []
+ops_public_columns = ["content_hash", "pixel_hash", "mime_type", "width", "height", "size_bytes", "created_at_ms", "last_used_at_ms"]
+path_redacted_columns = []
+
 # --- library.db base tables (excluding FTS5 shadow tables `search_text_*`) ---
 
 [library.schema_migration]
@@ -273,6 +282,24 @@ replica = false
 [library.credit_album]
 role = "durable_mutable"
 layer = "evidence"
+backup = true
+replica = false
+
+[library.artwork_lookup]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.artwork_offer]
+role = "durable_mutable"
+layer = "evidence"
+backup = true
+replica = false
+
+[library.artwork_display]
+role = "durable_mutable"
+layer = "rebuildable"
 backup = true
 replica = false
 

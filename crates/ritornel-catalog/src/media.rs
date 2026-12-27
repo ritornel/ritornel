@@ -332,11 +332,12 @@ fn folder_image(
 
 /// Reads the audio of the file at `rel` under `root` into `payload`: the
 /// container, the tags, the pictures and the audio with its hash, under the
-/// size and time the open file has. A file that cannot be opened, as [`open_under`](crate::walk::open_under) opens
-/// it, is unavailable: it was not reached, so nothing is known of it. The
-/// file is opened once, and the tags and the hash are both read from that
-/// open file, so a file replaced while it is read cannot give one revision
-/// the tags of one file and the audio of another.
+/// size and time the open file has. A file that cannot be opened, as
+/// [`open_under`](crate::walk::open_under) opens it, is unavailable: it was
+/// not reached, so nothing is known of it. The file is opened once, and the
+/// tags and the hash are both read from that open file, so a file replaced
+/// while it is read cannot give one revision the tags of one file and the
+/// audio of another.
 fn read_audio(
     root: &Path,
     rel: &str,

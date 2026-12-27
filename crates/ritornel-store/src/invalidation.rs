@@ -28,6 +28,11 @@ impl InvalidationSet {
     /// What is found or decided about which album a release is changed. Nothing
     /// else shows it, so [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out.
     pub const IDENTIFICATION: Self = Self(1 << 5);
+    /// What is offered as a cover, or which downloaded one shows, changed. It is no
+    /// part of the catalog and of nothing that a device is sent, so
+    /// [`ALL_VISIBLE`](Self::ALL_VISIBLE) leaves it out. No
+    /// [`LibraryChange`] tells of it yet.
+    pub const ARTWORK: Self = Self(1 << 6);
 
     /// Every user-visible library change (`MEMBERSHIP | METADATA | STATS | RATINGS`).
     pub const ALL_VISIBLE: Self =
@@ -100,6 +105,13 @@ mod tests {
         let all = all.filter(|of| **of != LibraryChange::Credits).cloned();
         assert_eq!(set.library_changes(), all.collect::<Vec<_>>());
         assert!(set.contains(InvalidationSet::MEMBERSHIP | InvalidationSet::RATINGS));
+    }
+
+    #[test]
+    fn artwork_is_told_by_no_library_change() {
+        assert!(!InvalidationSet::ARTWORK.is_empty());
+        assert!(!InvalidationSet::ALL_VISIBLE.contains(InvalidationSet::ARTWORK));
+        assert!(InvalidationSet::ARTWORK.library_changes().is_empty());
     }
 
     #[test]

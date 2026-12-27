@@ -41,6 +41,8 @@ mod answer_tests;
 #[cfg(test)]
 mod artist_pictures_tests;
 pub mod artwork;
+#[cfg(test)]
+mod artwork_tests;
 pub mod backup;
 #[cfg(test)]
 mod covers_tests;

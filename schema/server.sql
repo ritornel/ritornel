@@ -6,6 +6,7 @@
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  53e3c3c9ff63344087fbf7b005326110661c290d26aac6bd5fb82335f4b2a96b
 --   0002_server_typed_columns  997f433c9e65f62f4d9334bf6cb106d9cbce3d6568bc77112c353197adb4b242
+--   0003_picture_cache  8858a0579759194ecc6fecabd26fc7c537641a4bb47a2e5cada925d073618998
 
 CREATE TABLE schema_migration (
   version       INTEGER PRIMARY KEY,
@@ -329,3 +330,16 @@ CREATE INDEX command_receipt_retained
 CREATE INDEX command_receipt_pending_move
   ON command_receipt (command_uuid)
   WHERE pending_move_json IS NOT NULL;
+
+CREATE TABLE picture_cache (
+  content_hash     BLOB PRIMARY KEY CHECK (length(content_hash) = 32),   -- as in `image.content_hash`
+  pixel_hash       BLOB NOT NULL CHECK (length(pixel_hash) = 32),   -- of its size and its pixels as they are shown, so that one picture from two sources is known
+  mime_type        TEXT NOT NULL CHECK (length(mime_type) > 0),
+  width            INTEGER NOT NULL CHECK (width > 0),
+  height           INTEGER NOT NULL CHECK (height > 0),
+  size_bytes       INTEGER NOT NULL CHECK (size_bytes > 0),
+  created_at_ms    INTEGER NOT NULL,
+  last_used_at_ms  INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX picture_cache_lru ON picture_cache (last_used_at_ms, content_hash);

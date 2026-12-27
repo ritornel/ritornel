@@ -671,6 +671,12 @@ impl Core {
             path: cache.clone(),
             source: std::io::Error::other(error.to_string()),
         })?;
+        // Before anything is served, so that no cover is named that is not there.
+        if let Topology::Hub(library) = &topology
+            && let Err(error) = covers.reconcile_displayed_artwork(library, &stores.server)
+        {
+            warn!(%error, "the downloaded covers could not be checked");
+        }
         let core = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             shutdown: tokio_watch::Sender::new(false),

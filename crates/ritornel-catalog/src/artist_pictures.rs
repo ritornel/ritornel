@@ -24,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::covers::{NewImage, image_row};
 use crate::platform::refused;
 use crate::resolver_task::{artist_mbids, rows};
 use crate::{Catalog, Error, Id, WriteRequest, Written};
@@ -156,7 +157,7 @@ struct Found {
     by_mbid: bool,
     /// Relative to the folder.
     path: String,
-    hash: Vec<u8>,
+    hash: [u8; 32],
     mime: &'static str,
     size: Option<(u32, u32)>,
     bytes: i64,
@@ -574,7 +575,7 @@ impl Catalog {
                     found.push(Found {
                         artist: artist.id,
                         by_mbid,
-                        hash: blake3::hash(&read.bytes).as_bytes().to_vec(),
+                        hash: blake3::hash(&read.bytes).into(),
                         mime,
                         size: image_size(&read.bytes),
                         bytes: i64::try_from(read.bytes.len()).unwrap_or(i64::MAX),
@@ -739,33 +740,18 @@ impl Catalog {
     }
 }
 
-/// The `picture` row of a portrait's bytes, made if the library has none.
+/// The `image` row of a portrait's bytes, made if the library has none.
 fn picture_row(write: &crate::library_store::Write<'_>, portrait: &Found) -> Result<i64, Error> {
-    let connection = write.connection();
-    if let Some(row) = connection
-        .query_row(
-            "SELECT id FROM image WHERE content_hash = ?1",
-            [&portrait.hash],
-            |row| row.get(0),
-        )
-        .optional()?
-    {
-        return Ok(row);
-    }
-    connection.execute(
-        "INSERT INTO image (public_uuid, content_hash, mime_type, width, height, size_bytes, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        (
-            write.new_id()?.as_bytes(),
-            &portrait.hash,
-            portrait.mime,
-            portrait.size.map(|(width, _)| width),
-            portrait.size.map(|(_, height)| height),
-            portrait.bytes,
-            write.rev(),
-        ),
-    )?;
-    Ok(connection.last_insert_rowid())
+    let (width, height) = portrait.size.unzip();
+    let image = NewImage {
+        hash: portrait.hash,
+        mime: portrait.mime.to_owned(),
+        width,
+        height,
+        bytes: portrait.bytes,
+        color: None,
+    };
+    image_row(write, &image)
 }
 
 #[cfg(test)]

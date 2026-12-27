@@ -183,15 +183,15 @@ A listener can accept a release's match, say that it is not this album, name ano
 
 **A choice ends the search.** `identifiable` leaves the release out, so no job looks it up. The choice deletes its row in `release_identification`, and one that was stored while the choice was dormant is withdrawn by the check. A job that had asked already stores nothing: its `Mark` holds the ledger's newest row, so it reads the library again and finds the release gone from it.
 
-**A refusal is part of the evidence.** `Evidence::refused` holds what was refused for the release's files, and the steps pass over it. It is in `identifying_hash` too, so making or undoing one has every release that it is about looked up again. Until the check has run, a match that is refused is neither listed nor there to accept (`ByHand::found`). `Catalog::refuse_match` is the one place that writes a refusal, and all that goes with a refused match goes in its transaction.
+**A refusal is part of the evidence.** `Evidence::refused` holds what was refused for the release's files, and the steps pass over it. It is in `identifying_hash` too, so making or undoing one has every release that it is about looked up again. Until the check has run, a match that is refused is neither listed nor there to accept (`ByHand::found`). `Catalog::refuse_match` is the one place that writes a refusal, and all that goes with a refused match goes in its transaction, the covers found by it among them (["What is stored" in `docs/internals/artwork.md`](artwork.md#what-is-stored)).
 
 ### What was seen
 
 **A listener can only act on exactly what they were shown.** Each row of `identification.list` has a value, `seen`, which `identification.choose` and `identification.refuse` send back. The transaction that keeps the decision makes the value again of the release as it is then, by the same function (`MatchRow::seen`), and answers `plan_stale` when it is another. For a release that was looked up, that is once the lookup has returned. There is no other test of whether anything is out of date, and no value that matches more than one state.
 
-`seen` is a BLAKE3 digest of a whole `MatchRow`, so a field that is added there is compared as well:
+`seen` is a BLAKE3 digest of a whole `MatchRow`, so a field that is added there is compared as well. Only the cover is not, as one may be downloaded while the listener looks:
 
-- the release's row, and how the library shows it: title, artist, year and cover;
+- the release's row, and how the library shows it: title, artist and year;
 - each of its files in playing order: its `source_item` and path, its track, the disc and track number, whether it is missing, the revision that its tags and its audio were last read as, and the listener's answers that correct its tags;
 - what its discs are told by, for each folder that has a file of it: the other files in that folder, and the rip logs and CUE sheets in it, in the folder above and in those inside it;
 - what was found in the background, whole: outcome, step, reason, the `Candidate` or the releases of a tie, the evidence and the versions it was made by, and when;

@@ -22,14 +22,14 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
 
-const TODAY: Today = Today {
+pub(super) const TODAY: Today = Today {
     now_ms: NOW,
     year: 2026,
     month: 11,
     date: 20261115,
 };
 
-fn set_zone(library: &crate::LibraryStore, listener: Id, zone: &str) {
+pub(super) fn set_zone(library: &crate::LibraryStore, listener: Id, zone: &str) {
     library
         .history()
         .set_zone_periods(
@@ -50,7 +50,13 @@ fn set_zone(library: &crate::LibraryStore, listener: Id, zone: &str) {
         .unwrap();
 }
 
-fn scrobble(at_ms: i64, artist: &str, album: Option<&str>, title: &str, n: u64) -> ImportRecord {
+pub(super) fn scrobble(
+    at_ms: i64,
+    artist: &str,
+    album: Option<&str>,
+    title: &str,
+    n: u64,
+) -> ImportRecord {
     let mut key = b"hr".to_vec();
     key.extend_from_slice(&at_ms.to_be_bytes());
     key.extend_from_slice(&n.to_be_bytes());

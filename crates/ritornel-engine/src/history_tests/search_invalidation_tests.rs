@@ -36,6 +36,7 @@ const TODAY: Today = Today {
 /// a write that can leave a stale index is one of these.
 const WHEN_MARKED: &[&str] = &[
     "crates/ritornel-catalog/src/artist_pictures.rs import_pictures",
+    "crates/ritornel-catalog/src/artwork_store.rs write_artwork",
     "crates/ritornel-catalog/src/covers/mod.rs remember_image_colors",
     "crates/ritornel-catalog/src/credit_store.rs write_credits",
     "crates/ritornel-catalog/src/curation_store.rs confirm",
@@ -202,7 +203,7 @@ fn set_zone(library: &LibraryStore, listener: Id, zone: &str) {
         .unwrap();
 }
 
-fn listen_record(
+pub(super) fn listen_record(
     library: &LibraryStore,
     obs_id: u8,
     listener: Id,
