@@ -1661,7 +1661,7 @@ impl Render for Artist {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ritornel_contract::{ArtistId, ImageId};
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
@@ -1692,7 +1692,7 @@ mod tests {
     /// gone. It holds its answer to a size in `held` until that size is
     /// let go. It counts the requests for each picture at each size.
     #[derive(Clone)]
-    struct Pictures {
+    pub(crate) struct Pictures {
         asked: Arc<Mutex<HashMap<(String, u32), usize>>>,
         unanswered: Arc<AtomicUsize>,
         failing: Arc<Mutex<HashSet<u32>>>,
@@ -1701,7 +1701,7 @@ mod tests {
 
     impl Pictures {
         /// Starts it, and says where it listens.
-        fn start() -> (Self, std::net::SocketAddr) {
+        pub(crate) fn start() -> (Self, std::net::SocketAddr) {
             let pictures = Self {
                 asked: Arc::default(),
                 unanswered: Arc::default(),
@@ -1777,23 +1777,23 @@ mod tests {
             }
         }
 
-        fn fail(&self, sizes: &[u32]) {
+        pub(crate) fn fail(&self, sizes: &[u32]) {
             *lock(&self.failing) = sizes.iter().copied().collect();
         }
 
-        fn hold(&self, sizes: &[u32]) {
+        pub(crate) fn hold(&self, sizes: &[u32]) {
             self.held.send_replace(sizes.iter().copied().collect());
         }
 
         /// How often `art` was asked for at `size`.
-        fn asked(&self, art: Id, size: u32) -> usize {
+        pub(crate) fn asked(&self, art: Id, size: u32) -> usize {
             lock(&self.asked)
                 .get(&(ImageId::from(art).to_string(), size))
                 .copied()
                 .unwrap_or(0)
         }
 
-        fn all(&self) -> usize {
+        pub(crate) fn all(&self) -> usize {
             lock(&self.asked).values().sum()
         }
     }

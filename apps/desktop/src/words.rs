@@ -293,6 +293,7 @@ pub(crate) mod credits {
     pub(crate) const REMOVED: &str = "Match removed";
     pub(crate) const UNDO: &str = "Undo";
     pub(crate) const SOURCES: &str = "Sources:";
+    pub(crate) const PORTRAITS: &str = "Portraits:";
     /// Discogs's terms ask for this sentence beside what came from it.
     pub(crate) const FROM_DISCOGS: &str = "Data provided by Discogs.";
     /// Discogs's terms ask for this notice in an application that uses its API.

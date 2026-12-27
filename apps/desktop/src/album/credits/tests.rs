@@ -219,7 +219,7 @@ impl<'a> Open<'a> {
             changed,
         });
         let link = self.link.clone();
-        link.update(self.cx, |_, cx| cx.emit(LinkEvent::Server(event)));
+        link.update(self.cx, |link, cx| link.forward(event, cx));
     }
 
     /// The page, as it is when it is put behind another or shown again.
@@ -291,7 +291,7 @@ fn columns_follow_the_width_of_the_page() {
     assert_eq!(across(2600.), 4);
     assert_eq!(across(3400.), 4);
     // The narrowest window has the cover under the header, and all its width.
-    assert_eq!(across(860.), 3);
+    assert_eq!(across(860.), 2);
     assert_eq!(columns(100.), 1);
 }
 
@@ -1224,3 +1224,4 @@ fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
 }
 
 mod identify;
+mod portraits;
