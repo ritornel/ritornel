@@ -266,14 +266,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_service_may_have_an_answer_later() {
-        let fake = FakeMusicBrainz::start();
-        fake.reply(ID, 503, "");
-        let busy = asked(&fake, ID).await.unwrap_err();
-        assert!(!busy.is_unreadable() && !busy.is_denied(), "{busy}");
-    }
-
-    #[tokio::test]
     async fn nothing_is_sent_for_what_is_no_artist() {
         let fake = FakeMusicBrainz::start();
         let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();

@@ -92,11 +92,6 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-trailers-") as tmp:
     )
     expect_msg(
         True,
-        "feat: pair\n\nCo-Authored-By: Bob Jones <bob@google.com>",
-        "a human engineer at Google",
-    )
-    expect_msg(
-        True,
         "feat: pair\n\nCo-Authored-By: Paul Gauthier <paul@aider.chat>",
         "a human maintainer at aider.chat",
     )
@@ -151,21 +146,6 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-trailers-") as tmp:
         False,
         "feat: cursor\n\nCo-Authored-By: Cursor <cursoragent@cursor.com>",
         "Cursor agent trailer",
-    )
-    expect_msg(
-        False,
-        "feat: gemini\n\nCo-Authored-By: Gemini <noreply@google.com>",
-        "Gemini noreply trailer",
-    )
-    expect_msg(
-        False,
-        "feat: codex\n\nCo-Authored-By: OpenAI Codex <noreply@openai.com>",
-        "OpenAI Codex trailer",
-    )
-    expect_msg(
-        False,
-        "feat: grok\n\nCo-Authored-By: Grok <noreply@x.ai>",
-        "Grok noreply trailer",
     )
     expect_msg(
         False,

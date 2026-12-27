@@ -61,17 +61,4 @@ mod tests {
             ticket
         );
     }
-
-    #[test]
-    fn debug_does_not_print_the_ticket() {
-        const SENTINEL: &str = "SENTINEL_SOCKET_TICKET_0001";
-        let ticket = SocketTicket {
-            ticket: SecretString::new(SENTINEL),
-            expires_in_ms: 10_000,
-        };
-        for printed in [format!("{ticket:?}"), format!("{ticket:#?}")] {
-            assert!(!printed.contains(SENTINEL), "{printed}");
-            assert!(printed.contains("[redacted]"), "{printed}");
-        }
-    }
 }

@@ -41,7 +41,6 @@ pub struct ApiCredentials {
 }
 
 impl ApiCredentials {
-    /// Made from the two values.
     pub fn new(key: impl Into<String>, secret: impl Into<String>) -> Self {
         Self {
             key: ApiKey::new(key),

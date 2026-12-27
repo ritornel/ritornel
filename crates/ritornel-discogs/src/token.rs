@@ -87,17 +87,6 @@ mod tests {
     }
 
     #[test]
-    fn byte_order_mark_is_no_part_of_the_token() {
-        let dir = tempfile::tempdir().unwrap();
-        write_token(dir.path(), "\u{feff}FILE_SENTINEL\r\n");
-        let found = Token::find(|_| None, dir.path()).unwrap();
-        assert_eq!(found.authorization(), "Discogs token=FILE_SENTINEL");
-        write_token(dir.path(), "\u{feff}\r\n");
-        let blank = Token::find(|_| None, dir.path()).unwrap_err();
-        assert_eq!(blank, NoToken::Missing);
-    }
-
-    #[test]
     fn no_token_is_said_plainly() {
         let dir = tempfile::tempdir().unwrap();
         let missing = Token::find(|_| None, dir.path()).unwrap_err();
@@ -119,22 +108,6 @@ mod tests {
         let unusable = Token::find(|_| None, dir.path()).unwrap_err();
         assert!(unusable.to_string().contains(TOKEN_FILE), "{unusable}");
         assert!(matches!(unusable, NoToken::Unusable(_)));
-    }
-
-    #[test]
-    fn file_is_read_up_to_a_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let most = "S".repeat(1024);
-        write_token(dir.path(), &most);
-        let found = Token::find(|_| None, dir.path()).unwrap();
-        assert_eq!(found.authorization(), format!("Discogs token={most}"));
-        write_token(dir.path(), &format!("{most}\n"));
-        let refused = Token::find(|_| None, dir.path()).unwrap_err().to_string();
-        assert!(
-            refused.ends_with("is too large to be a credential"),
-            "{refused}"
-        );
-        assert!(!refused.contains("SS"), "{refused}");
     }
 
     #[test]

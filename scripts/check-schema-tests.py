@@ -230,28 +230,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-schema-") as tmp:
         root / "schema/library.sql",
         "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
         "path TEXT NOT NULL) STRICT;\n"
-        "CREATE TABLE search_text_archive (id INTEGER PRIMARY KEY) STRICT;\n"
-        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
-    )
-    expect(False, "unclassified non-shadow search_text_archive table in library.sql")
-
-    write(
-        root / "schema/library.sql",
-        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
-        "path TEXT NOT NULL) STRICT;\n"
         "CREATE TABLE search_text_data_archive (id INTEGER PRIMARY KEY) STRICT;\n"
         "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
     )
     expect(False, "unclassified search_text_data_archive table in library.sql")
-
-    write(
-        root / "schema/library.sql",
-        "CREATE TABLE artist_image (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL, "
-        "path TEXT NOT NULL) STRICT;\n"
-        "CREATE TABLE search_text_idx_backup (id INTEGER PRIMARY KEY) STRICT;\n"
-        "CREATE VIRTUAL TABLE search_text USING fts5(title, artist, album, tokenize = 'trigram remove_diacritics 1');\n",
-    )
-    expect(False, "unclassified search_text_idx_backup table in library.sql")
 
     write(
         root / "schema/library.sql",

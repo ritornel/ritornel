@@ -3072,7 +3072,6 @@
               "description": "What a sync would do, where a plan says."
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -3100,7 +3099,6 @@
               "description": "Its last run."
             },
             "name": {
-              "description": "Its name.",
               "type": "string"
             },
             "setup": {
@@ -3157,7 +3155,6 @@
           "description": "How many albums and tracks, and their bytes.",
           "properties": {
             "albums": {
-              "description": "Albums.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -3169,7 +3166,6 @@
               "type": "integer"
             },
             "tracks": {
-              "description": "Tracks.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -3625,13 +3621,11 @@
           "description": "How many tracks, and their bytes.",
           "properties": {
             "bytes": {
-              "description": "Bytes.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "tracks": {
-              "description": "Tracks.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -3844,7 +3838,6 @@
               "description": "What a sync would do, where a plan says."
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -3876,7 +3869,6 @@
               "description": "Its last run."
             },
             "name": {
-              "description": "Its name.",
               "type": "string"
             },
             "plan": {
@@ -3921,8 +3913,7 @@
               "description": "The run under way, or the last."
             },
             "settings": {
-              "$ref": "#/$defs/fromServer/$defs/DeviceSettings",
-              "description": "Its settings."
+              "$ref": "#/$defs/fromServer/$defs/DeviceSettings"
             },
             "setup": {
               "$ref": "#/$defs/fromServer/$defs/DeviceSetup",
@@ -3993,15 +3984,12 @@
               "type": "integer"
             },
             "filesystem": {
-              "description": "Its filesystem.",
               "type": "string"
             },
             "firmware": {
-              "description": "Its firmware.",
               "type": "string"
             },
             "model": {
-              "description": "Its model.",
               "type": "string"
             },
             "musicRoot": {
@@ -4211,7 +4199,6 @@
               "type": "integer"
             },
             "artist": {
-              "description": "The artist.",
               "type": "string"
             },
             "bytes": {
@@ -4253,7 +4240,6 @@
               "description": "Where it is."
             },
             "title": {
-              "description": "The title.",
               "type": "string"
             },
             "tracks": {
@@ -4576,7 +4562,6 @@
               "type": "integer"
             },
             "artist": {
-              "description": "The artist.",
               "type": "string"
             },
             "bytes": {
@@ -4604,7 +4589,6 @@
               "description": "What is still to be done to this group, pending adds for tracks of the same group included, where anything is pending."
             },
             "title": {
-              "description": "The title.",
               "type": "string"
             },
             "tracks": {
@@ -4640,7 +4624,6 @@
             },
             {
               "$ref": "#/$defs/fromServer/$defs/DeviceMusicTrackRow",
-              "description": "A track.",
               "properties": {
                 "type": {
                   "const": "track",
@@ -4658,11 +4641,9 @@
           "description": "One track of `devices.music`: a track Ritornel wrote that is on the device.\n\nThere is at most one row per canonical appearance (`trackId`). If two files are of one appearance, their bytes are summed and the newest `writtenAtMs` is reported.",
           "properties": {
             "album": {
-              "description": "The album.",
               "type": "string"
             },
             "artist": {
-              "description": "The artist.",
               "type": "string"
             },
             "bytes": {
@@ -4672,7 +4653,6 @@
               "type": "integer"
             },
             "discNumber": {
-              "description": "The disc number.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -4692,7 +4672,6 @@
               "description": "What is still to be done to this track, where anything is pending."
             },
             "title": {
-              "description": "The title.",
               "type": "string"
             },
             "trackId": {
@@ -4702,7 +4681,6 @@
               "x-ritornel-id-prefix": "track"
             },
             "trackNumber": {
-              "description": "The track number.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -5019,8 +4997,7 @@
           "description": "What keeps a device that is there from being reached.",
           "properties": {
             "reason": {
-              "$ref": "#/$defs/fromServer/$defs/DeviceProblemReason",
-              "description": "Why."
+              "$ref": "#/$defs/fromServer/$defs/DeviceProblemReason"
             }
           },
           "required": [
@@ -5191,7 +5168,6 @@
             },
             {
               "$ref": "#/$defs/fromServer/$defs/DeviceTrackRow",
-              "description": "A track.",
               "properties": {
                 "type": {
                   "const": "track",
@@ -5402,8 +5378,7 @@
               "x-ritornel-id-prefix": "command"
             },
             "job": {
-              "$ref": "#/$defs/fromServer/$defs/Job",
-              "description": "Its job."
+              "$ref": "#/$defs/fromServer/$defs/Job"
             },
             "libraryRevision": {
               "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
@@ -5420,7 +5395,6 @@
               "description": "How far the command has got."
             },
             "syncRunId": {
-              "description": "The run.",
               "pattern": "^syncrun_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "syncrun"
@@ -5438,7 +5412,6 @@
           "description": "One track of `devices.actions`.",
           "properties": {
             "artist": {
-              "description": "The artist.",
               "type": "string"
             },
             "bytes": {
@@ -5504,7 +5477,6 @@
               "x-ritornel-id-prefix": "syncrule"
             },
             "title": {
-              "description": "The title.",
               "type": "string"
             },
             "to": {
@@ -5608,8 +5580,7 @@
               "x-ritornel-id-prefix": "command"
             },
             "device": {
-              "$ref": "#/$defs/fromServer/$defs/Device",
-              "description": "The device."
+              "$ref": "#/$defs/fromServer/$defs/Device"
             },
             "libraryRevision": {
               "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
@@ -5659,7 +5630,6 @@
               "type": "array"
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -15107,7 +15077,7 @@
           "type": "object"
         },
         "Receipt": {
-          "description": "What a command returns: that its intent was recorded, and what is known of it so far. A command's own result has these fields and whatever else the command returns.\n\nThe job a command started and the outcome of each item it covered join with the first commands that have them.",
+          "description": "What a command returns: that its intent was recorded, and what is known of it so far. A command's own result has these fields and whatever else the command returns.",
           "properties": {
             "catalogRevision": {
               "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
@@ -17152,8 +17122,7 @@
           "description": "How an action failed.",
           "properties": {
             "code": {
-              "$ref": "#/$defs/fromServer/$defs/SyncActionErrorCode",
-              "description": "Why."
+              "$ref": "#/$defs/fromServer/$defs/SyncActionErrorCode"
             },
             "detail": {
               "description": "What the server said. It names no path on a server, unless the session holds `folders:manage`.",
@@ -17492,8 +17461,7 @@
               "type": "integer"
             },
             "figures": {
-              "$ref": "#/$defs/fromServer/$defs/DeviceFigures",
-              "description": "Its figures."
+              "$ref": "#/$defs/fromServer/$defs/DeviceFigures"
             },
             "figuresSkippingRetags": {
               "$ref": "#/$defs/fromServer/$defs/DeviceFigures",
@@ -17533,7 +17501,6 @@
           "description": "One rule, with what it comes to.",
           "properties": {
             "albums": {
-              "description": "Albums.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -17573,7 +17540,6 @@
               "x-ritornel-id-prefix": "syncrule"
             },
             "tracks": {
-              "description": "Tracks.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -17667,7 +17633,6 @@
               "type": "array"
             },
             "syncRunId": {
-              "description": "The run.",
               "pattern": "^syncrun_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "syncrun"
@@ -17822,8 +17787,7 @@
               "description": "Where it is."
             },
             "step": {
-              "$ref": "#/$defs/fromServer/$defs/SyncStepName",
-              "description": "The step."
+              "$ref": "#/$defs/fromServer/$defs/SyncStepName"
             }
           },
           "required": [
@@ -20271,7 +20235,6 @@
               "x-ritornel-id-prefix": "command"
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -20445,7 +20408,6 @@
           "description": "The params of `devices.music`.",
           "properties": {
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -20528,7 +20490,6 @@
           "description": "The params of `devices.unmanaged` and `devices.plays`.",
           "properties": {
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -20558,7 +20519,6 @@
           "description": "The params of a call about one device.",
           "properties": {
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -20661,7 +20621,6 @@
               "x-ritornel-id-prefix": "command"
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -25534,7 +25493,6 @@
               "x-ritornel-id-prefix": "command"
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -25641,7 +25599,6 @@
               "x-ritornel-patch": true
             },
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"
@@ -25674,8 +25631,7 @@
                 {
                   "type": "null"
                 }
-              ],
-              "description": "Its format."
+              ]
             },
             "iconKey": {
               "description": "Its picture, or `null` for the default.",
@@ -25721,7 +25677,6 @@
               "description": "Which clock its play log is written in. Logging devices only."
             },
             "name": {
-              "description": "Its name.",
               "type": [
                 "string",
                 "null"
@@ -26351,7 +26306,6 @@
           "description": "The params of `devices.actions`. Exactly one of `planRevision` and `runId` is given.",
           "properties": {
             "deviceId": {
-              "description": "The device.",
               "pattern": "^device_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "device"

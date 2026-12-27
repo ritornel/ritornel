@@ -37,9 +37,7 @@ pub struct OutputSpec {
 pub struct Format {
     /// The codec, as the decoder names it.
     pub codec: String,
-    /// Its sample rate.
     pub sample_rate_hz: u32,
-    /// Its channels.
     pub channels: u32,
     /// Its bit depth, where it has one.
     pub bits: Option<u32>,
@@ -372,13 +370,11 @@ impl MediaSource for Held {
 }
 
 impl Source {
-    /// Opens the file at `path` to play or decode from `start_ms`.
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn open(path: &Path, start_ms: u64) -> Result<Self, DecodeError> {
         Self::of(&Opened::open(path, None)?, start_ms)
     }
 
-    /// Opens a decoder over `opened` starting at `start_ms`.
     pub fn of(opened: &Opened, start_ms: u64) -> Result<Self, DecodeError> {
         arrived(opened.bytes.as_ref(), Self::at(opened, start_ms))
     }

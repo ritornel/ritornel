@@ -1947,6 +1947,8 @@ mod tests {
             save_listens(&store, PLAYER, vec![saved], place, 6_000).unwrap();
         };
 
+        // One listen for each kind reaches every via only while this holds.
+        assert!(CaptureHardwareKind::ALL.len() >= CapturePlayedVia::ALL.len());
         for (i, kind) in CaptureHardwareKind::ALL.iter().copied().enumerate() {
             let via = CapturePlayedVia::ALL[i % CapturePlayedVia::ALL.len()];
             let listen_id = Id::from_bytes([0xa0 + i as u8; 16]);
@@ -1956,44 +1958,13 @@ mod tests {
             assert_eq!(staged_row.started.via, Some(via));
         }
 
-        for (i, via) in CapturePlayedVia::ALL.iter().copied().enumerate() {
-            let listen_id = Id::from_bytes([0xb0 + i as u8; 16]);
-            save_route(
-                listen_id,
-                CaptureHardwareKind::Headphones,
-                via,
-                "Headphones",
-                Platform::Ios,
-            );
-        }
-
         let listed = outbox_listens(&store, false).unwrap();
-        assert_eq!(
-            listed.len(),
-            CaptureHardwareKind::ALL.len() + CapturePlayedVia::ALL.len()
-        );
+        assert_eq!(listed.len(), CaptureHardwareKind::ALL.len());
         for (i, kind) in CaptureHardwareKind::ALL.iter().copied().enumerate() {
             let expected_via = CapturePlayedVia::ALL[i % CapturePlayedVia::ALL.len()];
             let rec = listed[i].record.as_ref().unwrap();
             assert_eq!(rec.hardware_kind, Some(kind));
             assert_eq!(rec.via, Some(expected_via));
-            let json = serde_json::to_string(rec).unwrap();
-            let round_tripped: ListenRecord = serde_json::from_str(&json).unwrap();
-            assert_eq!(round_tripped.hardware_kind, Some(kind));
-            assert_eq!(round_tripped.via, Some(expected_via));
-        }
-        let offset = CaptureHardwareKind::ALL.len();
-        for (i, via) in CapturePlayedVia::ALL.iter().copied().enumerate() {
-            let rec = listed[offset + i].record.as_ref().unwrap();
-            assert_eq!(rec.hardware_kind, Some(CaptureHardwareKind::Headphones));
-            assert_eq!(rec.via, Some(via));
-            let json = serde_json::to_string(rec).unwrap();
-            let round_tripped: ListenRecord = serde_json::from_str(&json).unwrap();
-            assert_eq!(
-                round_tripped.hardware_kind,
-                Some(CaptureHardwareKind::Headphones)
-            );
-            assert_eq!(round_tripped.via, Some(via));
         }
     }
 

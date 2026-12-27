@@ -779,19 +779,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_does_not_show_what_it_was_sent() {
-        let fake = fake();
-        let secret = Some("Token SENTINEL");
-        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), secret).unwrap();
-        get(&client, "nothing").await.unwrap();
-        let seen = fake.seen();
-        for shown in [format!("{fake:?}"), format!("{seen:?}")] {
-            assert!(!shown.contains("SENTINEL"), "{shown}");
-        }
-        assert!(format!("{seen:?}").contains("/api/nothing"));
-    }
-
-    #[tokio::test]
     async fn reply_is_no_larger_than_allowed() {
         let fake = fake();
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();

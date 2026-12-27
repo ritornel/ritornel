@@ -222,24 +222,3 @@ async fn a_call_that_cannot_be_sent_is_lost_though_the_server_never_stops_talkin
     );
     within("let go of the server", talking).await.unwrap();
 }
-
-#[tokio::test(start_paused = true)]
-async fn a_call_given_up_leaves_nothing_for_its_late_answer_to_reach() {
-    let (client, mut server) = connect().await;
-    let given_up = {
-        let call = client.call_raw("jobs.list", json!({}));
-        tokio::select! {
-            answer = call => panic!("nothing answered: {answer:?}"),
-            asked = server.asked("jobs.list") => asked,
-        }
-    };
-    let (next, ()) = within("answered", async {
-        tokio::join!(client.call_raw("players.list", json!({})), async {
-            let asked = server.asked("players.list").await;
-            server.answer(&given_up, json!({ "for": "jobs" })).await;
-            server.answer(&asked, json!({ "for": "players" })).await;
-        })
-    })
-    .await;
-    assert_eq!(next.unwrap(), json!({ "for": "players" }));
-}

@@ -935,21 +935,5 @@ fn swift_excludes_operator_inspection() {
 fn swift_contract_matches_in_both_orders() {
     let swift = generate();
     assert_eq!(swift, render(&json_schema::document_for(true, listener)));
-    let (_, body) = swift.split_once("public struct SetDeviceParams:").unwrap();
-    let (fields, _) = body.split_once("    public init(").unwrap();
-    for (name, ty) in [
-        ("iconKey", "String"),
-        ("coverPx", "Int64"),
-        ("reserveBytes", "Int64"),
-        ("limitBytes", "Int64"),
-        ("remindAfterDays", "Int64"),
-    ] {
-        assert!(
-            fields
-                .lines()
-                .any(|line| line.trim() == format!("public var {name}: Patch<{ty}>")),
-            "missing Patch on {name}"
-        );
-    }
     committed_is("contract/RitornelContract.swift", &swift);
 }

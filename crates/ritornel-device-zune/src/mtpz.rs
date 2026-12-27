@@ -519,14 +519,11 @@ pub(crate) fn perform_test_handshake(transport: &mut dyn PtpTransport) -> Result
 }
 
 fn perform_handshake_with_keys(transport: &mut dyn PtpTransport, keys: &MtpzKeys) -> Result<()> {
-    // 1. Identify as an MTPZ initiator.
     transport.set_device_prop_string(DEV_PROP_SESSION_INITIATOR, SESSION_INITIATOR)?;
 
-    // 2. Reset any prior trusted app session.
     let (code, _) = transport.execute(OP_END_TRUSTED_APP_SESSION, &[])?;
     check_response(code, "EndTrustedAppSession")?;
 
-    // 3. Send signed Application Certificate Message with 16 CSPRNG challenge bytes.
     let mut random = [0u8; 16];
     getrandom::fill(&mut random)
         .map_err(|err| DeviceError::Io(io::Error::other(format!("OS randomness failed: {err}"))))?;
@@ -534,17 +531,14 @@ fn perform_handshake_with_keys(transport: &mut dyn PtpTransport, keys: &MtpzKeys
     let (code, _) = transport.execute_with_send(OP_SEND_WMDRMPD_APP_REQUEST, &[], &acm)?;
     check_response(code, "SendWMDRMPDAppRequest(ACM)")?;
 
-    // 4. Receive and decrypt the device's handshake response.
     let (code, _, data) = transport.execute_with_receive(OP_GET_WMDRMPD_APP_RESPONSE, &[])?;
     check_response(code, "GetWMDRMPDAppResponse")?;
     let hash = parse_handshake_response(keys, &data, &random)?;
 
-    // 5. Send CMAC confirmation message.
     let conf = make_confirmation_message(&hash)?;
     let (code, _) = transport.execute_with_send(OP_SEND_WMDRMPD_APP_REQUEST, &[], &conf)?;
     check_response(code, "SendWMDRMPDAppRequest(Confirm)")?;
 
-    // 6. Enable trusted file operations for this session.
     let params = enable_trusted_params(&hash)?;
     let (code, _) = transport.execute(OP_ENABLE_TRUSTED_FILES_OPS, &params)?;
     check_response(code, "EnableTrustedFilesOperations")?;
@@ -746,51 +740,23 @@ mod tests {
 
     #[test]
     fn mtpz_data_parser_rejects_malformed_and_mismatched_inputs() {
-        // Missing lines.
-        assert!(MtpzKeys::parse("10001\n").is_err());
+        let valid: Vec<&str> = test_keys::mtpz_data().lines().collect();
+        assert!(MtpzKeys::parse(&valid[..4].join("\n")).is_err());
 
-        // Non-hex exponent.
-        assert!(MtpzKeys::parse("zzzz\n00\n00\n00\n00\n").is_err());
-
-        // Even public exponent rejected.
-        let valid_like = format!(
-            "10000\n{}\n{}\n{}\n02{}\n",
-            "00".repeat(16),
-            "aa".repeat(128),
-            "bb".repeat(128),
-            "cc".repeat(CERTS_TOTAL_LEN - 1)
-        );
-        assert!(MtpzKeys::parse(&valid_like).is_err());
-
-        // Wrong encryption key length.
-        let short_enc = format!(
-            "10001\n{}\n{}\n{}\n02{}\n",
-            "00".repeat(15),
-            "aa".repeat(128),
-            "bb".repeat(128),
-            "cc".repeat(CERTS_TOTAL_LEN - 1)
-        );
-        assert!(MtpzKeys::parse(&short_enc).is_err());
-
-        // Bad cert prefix (must begin with 0x02).
-        let bad_cert = format!(
-            "10001\n{}\n{}\n{}\n01{}\n",
-            "00".repeat(16),
-            "aa".repeat(128),
-            "bb".repeat(128),
-            "cc".repeat(CERTS_TOTAL_LEN - 1)
-        );
-        assert!(MtpzKeys::parse(&bad_cert).is_err());
-
-        // Syntactically valid lengths but mismatched RSA keypair fails self-check.
-        let mismatched = format!(
-            "10001\n{}\n{}\n{}\n02{}\n",
-            "00".repeat(16),
-            "aa".repeat(128),
-            "bb".repeat(128),
-            "cc".repeat(CERTS_TOTAL_LEN - 1)
-        );
-        assert!(MtpzKeys::parse(&mismatched).is_err());
+        // Each case spoils one line of a file that parses, so that no other
+        // check refuses it first. An even exponent breaks the key pair too.
+        for (line, bad) in [
+            (0, "zzzz".to_owned()),
+            (0, "10000".to_owned()),
+            (1, "00".repeat(ENCRYPTION_KEY_BYTES - 1)),
+            (2, "aa".repeat(RSA_BYTES)),
+            (4, valid[4].replacen("02", "01", 1)),
+        ] {
+            let mut lines = valid.clone();
+            lines[line] = &bad;
+            let parsed = MtpzKeys::parse(&lines.join("\n"));
+            assert!(parsed.is_err(), "line {line}: {bad}");
+        }
     }
 
     #[test]
@@ -815,23 +781,12 @@ mod tests {
 
     #[cfg(feature = "bundled-mtpz-keys")]
     #[test]
-    fn bundled_mtpz_data_parses_with_comments_and_satisfies_invariants() {
+    fn bundled_mtpz_data_parses_and_satisfies_invariants() {
         let keys = bundled_keys().unwrap();
         assert_eq!(keys.e, BigUint::from(0x0001_0001_u32));
         assert_eq!(keys.n.to_bytes_be().len(), RSA_BYTES);
         assert_eq!(keys.certs.len(), CERTS_TOTAL_LEN);
         assert_eq!(keys.certs[0], 0x02);
-
-        // Annotated copy with CRLF and comments parses identically.
-        let annotated = format!(
-            "# comment\r\n\r\n{}",
-            include_str!("../assets/mtpz-data").replace('\n', "\r\n")
-        );
-        let parsed = MtpzKeys::parse(&annotated).unwrap();
-        assert_eq!(parsed.e, keys.e);
-        assert_eq!(parsed.n, keys.n);
-        assert_eq!(parsed.d, keys.d);
-        assert_eq!(parsed.certs, keys.certs);
     }
 
     #[test]

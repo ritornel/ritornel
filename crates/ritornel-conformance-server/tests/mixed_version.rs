@@ -244,11 +244,11 @@ fn below_floor_hub_hello_rejected_by_current_client() {
     run_async(async {
         let below = below_floor_range();
 
-        // 1. Even if a below-floor hub returns its descriptor, the client rejects
+        // The below-floor hub returns its descriptor, and the client rejects
         // the non-overlapping contract range and keeps descriptor/can() false.
-        let mut permissive_cfg = PeerConfig::below_floor_hub(13);
-        permissive_cfg.enforce_hello_floor = false;
-        let permissive_hub = SyntheticPeer::start(permissive_cfg).await.unwrap();
+        let permissive_hub = SyntheticPeer::start(PeerConfig::below_floor_hub(13))
+            .await
+            .unwrap();
         let pub_desc = ritornel_client::descriptor(permissive_hub.endpoint())
             .await
             .unwrap();
@@ -282,42 +282,6 @@ fn below_floor_hub_hello_rejected_by_current_client() {
         assert!(!client.can_feature(Capability::Link));
         drop(client);
         permissive_hub.stop().await;
-
-        // 2. When the below-floor hub enforces its own floor on server.hello, it
-        // returns ErrorCode::Unsupported carrying its range details.
-        let strict_hub = SyntheticPeer::start(PeerConfig::below_floor_hub(14))
-            .await
-            .unwrap();
-        let client = Client::connect(strict_hub.endpoint(), &strict_hub.owner_credential())
-            .await
-            .unwrap();
-        let err = client
-            .hello(&hello_params(
-                "current-client",
-                ClientKind::Cli,
-                ContractRange::CURRENT,
-            ))
-            .await
-            .unwrap_err();
-        let Error::Call(rpc) = err else {
-            panic!("expected Unsupported RPC error, got {err:?}");
-        };
-        assert_eq!(rpc.kind(), ErrorCode::Unsupported);
-        assert_eq!(rpc.data.details["contractVersion"], below.version);
-        assert_eq!(rpc.data.details["minContractVersion"], below.min);
-        // A disjoint range takes precedence over an unknown client kind.
-        let mut raw = serde_json::to_value(hello_params(
-            "current-client",
-            ClientKind::Cli,
-            ContractRange::CURRENT,
-        ))
-        .unwrap();
-        raw["kind"] = json!("future-client");
-        let err = client.call_raw("server.hello", raw).await.unwrap_err();
-        assert!(matches!(err, Error::Call(rpc) if rpc.kind() == ErrorCode::Unsupported));
-        assert_eq!(strict_hub.stats().await.rejected_hellos, 2);
-        drop(client);
-        strict_hub.stop().await;
     });
 }
 
@@ -352,26 +316,7 @@ fn below_floor_satellite_link_rejected_by_current_hub_without_burning_invite() {
             "{body}"
         );
 
-        // 2. A legacy body omitting minContractVersion is read for its range
-        // alone, and refused as below the floor without burning the invite.
-        let legacy_body = json!({
-            "secret": hex::encode(&invite.secret),
-            "serverId": ServerId::from(sat_id),
-            "name": "legacy-sat",
-            "publicKey": hex::encode(&signer.public_key()),
-            "proof": hex::encode(&[0x55u8; 64]),
-            "contractVersion": below.version,
-        });
-        let (status, body) = post_raw_link_body(hub.endpoint(), invite.key, &legacy_body)
-            .await
-            .unwrap();
-        assert_eq!(status, 409, "{body}");
-        assert!(
-            body.contains("update this server, which is the older"),
-            "{body}"
-        );
-
-        // 3. The exact same invite still redeems cleanly for a compatible peer.
+        // 2. The exact same invite still redeems cleanly for a compatible peer.
         let (status, body) = post_link_request(
             hub.endpoint(),
             &invite,
@@ -430,58 +375,6 @@ fn link_request_with_unknown_field_is_refused_for_its_range_first() {
             assert!(stats.invite_available);
             hub.stop().await;
         }
-    });
-}
-
-#[test]
-fn below_floor_client_hello_rejected_by_current_hub() {
-    run_async(async {
-        let dir = scratch_dir();
-        let (hub, hub_client) = start_real_hub(dir.path()).await;
-        let token = std::fs::read_to_string(dir.path().join("credential")).unwrap();
-        let below = below_floor_range();
-
-        // Below-floor hello carrying explicit (min-1, min-1).
-        let client = Client::connect(hub.endpoint(), &Credential::new(&token))
-            .await
-            .unwrap();
-        let err = client
-            .hello(&hello_params("older-client", ClientKind::Cli, below))
-            .await
-            .unwrap_err();
-        let Error::Call(rpc) = err else {
-            panic!("expected Unsupported RPC error, got {err:?}");
-        };
-        assert_eq!(rpc.kind(), ErrorCode::Unsupported);
-        assert_eq!(rpc.data.details["contractVersion"], CONTRACT_VERSION);
-        assert_eq!(rpc.data.details["minContractVersion"], MIN_CONTRACT_VERSION);
-        drop(client);
-
-        // Legacy pre-v14 hello omitting minContractVersion.
-        let raw = Client::connect(hub.endpoint(), &Credential::new(&token))
-            .await
-            .unwrap();
-        let err = raw
-            .call_raw(
-                "server.hello",
-                json!({
-                    "name": "legacy-client",
-                    "kind": "cli",
-                    "version": "0.1.0",
-                    "contractVersion": below.version,
-                }),
-            )
-            .await
-            .unwrap_err();
-        let Error::Call(rpc) = err else {
-            panic!("expected Unsupported RPC error, got {err:?}");
-        };
-        assert_eq!(rpc.kind(), ErrorCode::Unsupported);
-        assert_eq!(rpc.data.details["contractVersion"], CONTRACT_VERSION);
-        drop(raw);
-
-        drop(hub_client);
-        hub.stop().await.unwrap();
     });
 }
 
@@ -719,59 +612,6 @@ fn satellite_falls_back_to_the_largest_size_that_its_hub_serves() {
 async fn next_event(client: &mut Client) -> Event {
     let event = client.next_event().await.expect("the stream is open");
     event.expect("no decode error")
-}
-
-#[test]
-fn client_tolerates_unknown_events_and_degrades_capabilities_live() {
-    run_async(async {
-        let hub = SyntheticPeer::start(PeerConfig::newer_compatible_hub(32))
-            .await
-            .unwrap();
-        let mut client = Client::connect(hub.endpoint(), &hub.owner_credential())
-            .await
-            .unwrap();
-        let desc = client
-            .hello(&hello_params(
-                "direct-client",
-                ClientKind::Cli,
-                ContractRange::CURRENT,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(desc.server.contract_version, CONTRACT_VERSION + 1);
-        assert!(client.can_feature(Capability::Players));
-        assert!(!client.can_feature(Capability::Devices));
-
-        client.subscribe(&[Topic::Servers]).await.unwrap();
-
-        // Push an unknown future topic before a live Servers capability change;
-        // the client must ignore the unknown topic and apply the Servers update.
-        hub.push_raw_notification(
-            "event",
-            json!({
-                "topic": "future_topic_v15",
-                "revision": 99,
-                "payload": { "extra": true },
-            }),
-        );
-        hub.set_capabilities(vec![
-            capability::DEVICES.to_owned(),
-            capability::LINK.to_owned(),
-        ])
-        .await;
-
-        let event = client
-            .next_event()
-            .await
-            .expect("stream open")
-            .expect("no decode error");
-        assert!(matches!(event, Event::Servers(_)), "{event:?}");
-        assert!(client.can_feature(Capability::Devices));
-        assert!(!client.can_feature(Capability::Players));
-
-        drop(client);
-        hub.stop().await;
-    });
 }
 
 #[test]

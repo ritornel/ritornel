@@ -229,7 +229,6 @@ pub struct PlayerSetup {
 /// The track in an entry, with the copy that was opened for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NowPlaying {
-    /// The entry.
     pub entry_id: Id,
     /// Its place in the queue, from 0.
     pub index: usize,
@@ -244,7 +243,6 @@ pub struct NowPlaying {
 pub struct PlayerState {
     /// Counts the changes to this state.
     pub revision: u64,
-    /// What it is doing.
     pub status: Status,
     /// The entry it is on.
     pub current: Option<NowPlaying>,
@@ -258,7 +256,6 @@ pub struct PlayerState {
     pub queue_length: usize,
     /// Whether the queue plays in its stored shuffled order.
     pub shuffle: bool,
-    /// Repeat.
     pub repeat: Repeat,
     /// The output: its name, rate and channels.
     pub output: (String, u32, u32),
@@ -268,7 +265,6 @@ pub struct PlayerState {
     pub output_failing: Option<OutputFailing>,
     /// The player's own volume, 0 to 1.
     pub volume: f64,
-    /// Whether it is muted.
     pub muted: bool,
     /// Counts the jumps within an entry that were asked for: a seek, or a
     /// previous that starts the track again. Not kept across a restart.
@@ -305,11 +301,9 @@ pub enum PlayerEvent {
     State,
     /// Where the playing entry is, about once a second.
     Progress {
-        /// The entry.
         entry: Id,
         /// Where in it.
         position_ms: i64,
-        /// Whether it is playing.
         playing: bool,
     },
     /// The queue changed.
@@ -327,7 +321,6 @@ pub enum PlayerEvent {
     ListenClosed,
     /// A track could not be played, or stopped before its end.
     Failed {
-        /// The entry.
         entry: Id,
         /// Why, for the log.
         reason: String,
@@ -380,7 +373,6 @@ pub struct Done {
     pub answer: String,
     /// Whether it was carried out before and nothing was done now.
     pub replayed: bool,
-    /// The events to send.
     pub events: Vec<PlayerEvent>,
 }
 
@@ -713,7 +705,6 @@ impl Phase {
     }
 }
 
-/// The player.
 #[derive(Debug)]
 pub struct Player {
     setup: PlayerSetup,

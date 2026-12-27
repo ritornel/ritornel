@@ -156,7 +156,6 @@ impl Arriving {
             .map_err(|_| Error::other("arriving state poisoned"))
     }
 
-    /// Its length in bytes.
     pub fn size_bytes(&self) -> u64 {
         self.len
     }

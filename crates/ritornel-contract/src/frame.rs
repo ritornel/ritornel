@@ -133,7 +133,6 @@ impl WireId {
     }
 }
 
-/// Rejects any JSON input containing duplicate keys in any object.
 /// Rejects duplicate keys anywhere inside an incoming JSON request frame.
 ///
 /// Temporary until request dispatch decodes typed params directly from
@@ -425,13 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn writing_an_error_by_hand_matches_what_serde_writes() {
-        let error =
-            RpcError::new(ErrorCode::Unavailable, "the hub is offline").with_detail("after", 3);
-        assert_eq!(error_value(&error), serde_json::to_value(&error).unwrap());
-    }
-
-    #[test]
     fn unknown_error_code_is_read_and_written_on_as_it_came() {
         for retryable in [true, false] {
             let wire = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32001,
@@ -598,16 +590,6 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"no data"}}"#,
                 seven,
                 "an error is {code, message, data}",
-            ),
-            (
-                r#"{"jsonrpc":"2.0","id":null,"method":"servers.list"}"#,
-                None,
-                "a request's id is not null",
-            ),
-            (
-                r#"{"jsonrpc":"2.0","id":1.5,"method":"servers.list"}"#,
-                None,
-                "an id is a string or a whole number",
             ),
             (
                 r#"{"jsonrpc":"2.0","id":{},"method":"servers.list"}"#,

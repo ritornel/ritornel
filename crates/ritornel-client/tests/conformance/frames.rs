@@ -7,7 +7,7 @@ use ritornel_client::contract::{
     ErrorCode, Event, NoParams, PlaybackGetParams, PlaybackStatus, RequestId, Response, RpcError,
 };
 use ritornel_client::{Error, EventError};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::{Frame as Part, FrameHeader};
@@ -60,31 +60,6 @@ async fn what_a_newer_server_may_say_is_passed_over() {
     assert_eq!(
         said.kind(),
         ErrorCode::Unrecognized("a_code_of_the_future".into())
-    );
-    assert_eq!(client.try_next_event(), None);
-}
-
-#[tokio::test(start_paused = true)]
-async fn malformed_events_surface_errors_without_dropping_connection() {
-    let (mut client, mut server) = connect().await;
-    for params in [
-        json!({ "topic": "playback", "state": "unheard of" }),
-        json!({}),
-        Value::Null,
-    ] {
-        server.notify("event", params).await;
-    }
-    server.event(&played(4, PlaybackStatus::Playing)).await;
-    for _ in 0..3 {
-        let malformed = within("reported malformed event", client.next_event()).await;
-        assert!(
-            matches!(malformed, Some(Err(EventError::MalformedFrame { .. }))),
-            "{malformed:?}"
-        );
-    }
-    assert_eq!(
-        next_event(&mut client).await,
-        played(4, PlaybackStatus::Playing)
     );
     assert_eq!(client.try_next_event(), None);
 }

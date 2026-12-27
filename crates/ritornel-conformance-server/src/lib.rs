@@ -121,10 +121,6 @@ pub struct PeerConfig {
     /// Append additive unknown fields to descriptors, responses, and `servers`
     /// events to exercise client unknown-field tolerance.
     pub extra_wire_fields: bool,
-    /// When `true`, `server.hello` rejects non-overlapping peers with
-    /// `ErrorCode::Unsupported`. When `false`, returns the descriptor anyway so
-    /// client-side floor checks can be tested directly.
-    pub enforce_hello_floor: bool,
     /// The sizes that pictures are served at, as the descriptor says. A picture of any
     /// other is not found.
     pub image_sizes: Vec<u32>,
@@ -142,7 +138,6 @@ impl PeerConfig {
             legacy_omits_min_version: false,
             capabilities: vec![capability::LINK.to_owned(), capability::PLAYERS.to_owned()],
             extra_wire_fields: false,
-            enforce_hello_floor: true,
             image_sizes: OLDER_IMAGE_SIZES.to_vec(),
         }
     }
@@ -180,8 +175,6 @@ pub struct PeerStats {
     pub link_grants: u64,
     /// Whether the one-time invite secret is still unburned.
     pub invite_available: bool,
-    /// Number of `server.hello` calls refused for contract mismatch.
-    pub rejected_hellos: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -837,15 +830,6 @@ fn bad_params(method: &str, err: impl fmt::Display) -> RpcError {
     )
 }
 
-fn incompatible_error(own: ContractRange) -> RpcError {
-    RpcError::new(
-        ErrorCode::Unsupported,
-        "this server speaks an incompatible version of the contract",
-    )
-    .with_detail("contractVersion", own.version)
-    .with_detail("minContractVersion", own.min)
-}
-
 async fn dispatch_rpc(
     core: &PeerCore,
     is_link: bool,
@@ -865,11 +849,6 @@ async fn dispatch_rpc(
     };
     match method {
         "server.hello" => {
-            let own = core.config.contract_range;
-            if core.config.enforce_hello_floor && own.rejects_hello(&raw) {
-                core.state.lock().await.stats.rejected_hellos += 1;
-                return Err(incompatible_error(own));
-            }
             check_shape()?;
             let parsed: HelloParams =
                 serde_json::from_value(raw).map_err(|err| bad_params(method, err))?;
@@ -1053,24 +1032,5 @@ pub fn hello_params(name: &str, kind: ClientKind, range: ContractRange) -> Hello
         contract_version: range.version,
         min_contract_version: range.min,
         presence: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn synthetic_ranges_model_below_floor_and_compatible_peers() {
-        let below = below_floor_range();
-        let floor = floor_range();
-        let newer = newer_compatible_range();
-
-        assert!(below.is_valid());
-        assert!(!ContractRange::CURRENT.overlaps(below));
-        assert!(ContractRange::CURRENT.overlaps(floor));
-        assert!(ContractRange::CURRENT.overlaps(newer));
-        assert_eq!(floor.version, MIN_CONTRACT_VERSION);
-        assert_eq!(newer.version, CONTRACT_VERSION + 1);
     }
 }

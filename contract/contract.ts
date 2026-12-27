@@ -2740,11 +2740,7 @@ export type Descriptor = {
 /**
  * One device, as the list has it.
  */
-export type Device = {
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+export type Device = { deviceId: `device_${string}`,
   /**
    * What sort it is.
    */
@@ -2752,11 +2748,7 @@ export type Device = {
   /**
    * The software it is synced through.
    */
-  family: DeviceFamily,
-  /**
-   * Its name.
-   */
-  name: string,
+  family: DeviceFamily, name: string,
   /**
    * Its picture.
    */
@@ -2807,15 +2799,7 @@ export type DeviceActivity = "idle" | "reading" | "syncing" | "ejecting";
 /**
  * How many albums and tracks, and their bytes.
  */
-export type DeviceAmount = {
-  /**
-   * Albums.
-   */
-  albums: number,
-  /**
-   * Tracks.
-   */
-  tracks: number,
+export type DeviceAmount = { albums: number, tracks: number,
   /**
    * Bytes, in the device's format.
    */
@@ -2968,11 +2952,7 @@ export type DeviceCommandParams = {
   /**
    * The command's ID, made by the client.
    */
-  commandId: `command_${string}`,
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+  commandId: `command_${string}`, deviceId: `device_${string}`,
 };
 
 /**
@@ -3056,15 +3036,7 @@ export type DeviceConnection = {
 /**
  * How many tracks, and their bytes.
  */
-export type DeviceCount = {
-  /**
-   * Tracks.
-   */
-  tracks: number,
-  /**
-   * Bytes.
-   */
-  bytes: number,
+export type DeviceCount = { tracks: number, bytes: number,
 };
 
 /**
@@ -3140,11 +3112,7 @@ export type DeviceDetail = {
   /**
    * How much room it has.
    */
-  room?: DeviceRoom,
-  /**
-   * Its settings.
-   */
-  settings: DeviceSettings,
+  room?: DeviceRoom, settings: DeviceSettings,
   /**
    * What it holds, in order, each rule this side cannot read kept whole
    * in its place.
@@ -3170,11 +3138,7 @@ export type DeviceDetail = {
   /**
    * The plays read from it.
    */
-  plays?: DevicePlayCounts,
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+  plays?: DevicePlayCounts, deviceId: `device_${string}`,
   /**
    * What sort it is.
    */
@@ -3182,11 +3146,7 @@ export type DeviceDetail = {
   /**
    * The software it is synced through.
    */
-  family: DeviceFamily,
-  /**
-   * Its name.
-   */
-  name: string,
+  family: DeviceFamily, name: string,
   /**
    * Its picture.
    */
@@ -3246,19 +3206,7 @@ export type DeviceEncoder = {
 /**
  * What is known of a device.
  */
-export type DeviceFacts = {
-  /**
-   * Its model.
-   */
-  model?: string,
-  /**
-   * Its firmware.
-   */
-  firmware?: string,
-  /**
-   * Its filesystem.
-   */
-  filesystem?: string,
+export type DeviceFacts = { model?: string, firmware?: string, filesystem?: string,
   /**
    * Its size.
    */
@@ -3393,15 +3341,7 @@ export type DeviceGroupRow = {
   /**
    * Why, where they are all there for the same reason.
    */
-  reason?: SyncActionReason,
-  /**
-   * The title.
-   */
-  title?: string,
-  /**
-   * The artist.
-   */
-  artist?: string,
+  reason?: SyncActionReason, title?: string, artist?: string,
   /**
    * The cover for album groups, or the artist's portrait (falling back to a
    * track's cover) for artist groups.
@@ -3577,15 +3517,7 @@ export type DeviceMusicGroupRow = {
   /**
    * The group it is in.
    */
-  parentKey?: string,
-  /**
-   * The title.
-   */
-  title?: string,
-  /**
-   * The artist.
-   */
-  artist?: string,
+  parentKey?: string, title?: string, artist?: string,
   /**
    * The cover for album groups, or the artist's portrait (falling back to a
    * track's cover) for artist groups.
@@ -3613,11 +3545,7 @@ export type DeviceMusicGroupRow = {
 /**
  * The params of `devices.music`.
  */
-export type DeviceMusicParams = {
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+export type DeviceMusicParams = { deviceId: `device_${string}`,
   /**
    * What the rows are grouped by. Left out, each row is a track. With
    * `rule`, each track is placed in the first current rule that claims
@@ -3659,31 +3587,11 @@ export type DeviceMusicTrackRow = {
   /**
    * The group it is in.
    */
-  parentKey?: string,
-  /**
-   * The title.
-   */
-  title?: string,
-  /**
-   * The artist.
-   */
-  artist?: string,
-  /**
-   * The album.
-   */
-  album?: string,
+  parentKey?: string, title?: string, artist?: string, album?: string,
   /**
    * The cover.
    */
-  imageId?: `image_${string}`,
-  /**
-   * The disc number.
-   */
-  discNumber?: number,
-  /**
-   * The track number.
-   */
-  trackNumber?: number,
+  imageId?: `image_${string}`, discNumber?: number, trackNumber?: number,
   /**
    * Its bytes on the device.
    */
@@ -3721,11 +3629,7 @@ export type DeviceOutcome = "complete" | "cut_off" | "failed_in_part" | "failed"
 /**
  * The params of `devices.unmanaged` and `devices.plays`.
  */
-export type DevicePageParams = {
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+export type DevicePageParams = { deviceId: `device_${string}`,
   /**
    * The index of the first row.
    */
@@ -3739,11 +3643,7 @@ export type DevicePageParams = {
 /**
  * The params of a call about one device.
  */
-export type DeviceParams = {
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+export type DeviceParams = { deviceId: `device_${string}`,
 };
 
 /**
@@ -3881,11 +3781,7 @@ export type DeviceProbeNote = "database_manual" | "sidecars_present" | (string &
 /**
  * What keeps a device that is there from being reached.
  */
-export type DeviceProblem = {
-  /**
-   * Why.
-   */
-  reason: DeviceProblemReason,
+export type DeviceProblem = { reason: DeviceProblemReason,
 };
 
 /**
@@ -4097,15 +3993,7 @@ export type DeviceStart = {
 /**
  * The result of `devices.sync`: the receipt, the run and its job.
  */
-export type DeviceStarted = {
-  /**
-   * The run.
-   */
-  syncRunId: `syncrun_${string}`,
-  /**
-   * Its job.
-   */
-  job: Job,
+export type DeviceStarted = { syncRunId: `syncrun_${string}`, job: Job,
   /**
    * The command's ID, as it was sent.
    */
@@ -4139,11 +4027,7 @@ export type DeviceSyncParams = {
   /**
    * The command's ID, made by the client.
    */
-  commandId: `command_${string}`,
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+  commandId: `command_${string}`, deviceId: `device_${string}`,
   /**
    * The plan that was shown. A run that comes to another ends as
    * `plan_stale`.
@@ -4192,15 +4076,7 @@ export type DeviceTrackRow = {
   /**
    * The rule that wants it.
    */
-  syncRuleId?: `syncrule_${string}`,
-  /**
-   * The title.
-   */
-  title?: string,
-  /**
-   * The artist.
-   */
-  artist?: string,
+  syncRuleId?: `syncrule_${string}`, title?: string, artist?: string,
   /**
    * The cover.
    */
@@ -4284,11 +4160,7 @@ export type DeviceUnmanagedFile = {
  * The result of a command that changes a device: the receipt, and the
  * device as it then is.
  */
-export type DeviceUpdated = {
-  /**
-   * The device.
-   */
-  device: Device,
+export type DeviceUpdated = { device: Device,
   /**
    * The command's ID, as it was sent.
    */
@@ -4324,11 +4196,7 @@ export type DeviceWhenFull = "ask" | "fill";
  * What an event on the `devices` topic carries: at most four a second for
  * one device.
  */
-export type DevicesEvent = {
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+export type DevicesEvent = { deviceId: `device_${string}`,
   /**
    * Its revision after the change.
    */
@@ -12105,9 +11973,6 @@ export type RatingSetParams = {
  * What a command returns: that its intent was recorded, and what is known
  * of it so far. A command's own result has these fields and whatever else
  * the command returns.
- *
- * The job a command started and the outcome of each item it covered join
- * with the first commands that have them.
  */
 export type Receipt = {
   /**
@@ -12284,11 +12149,7 @@ export type ResolveDeviceParams = {
   /**
    * The command's ID, made by the client.
    */
-  commandId: `command_${string}`,
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+  commandId: `command_${string}`, deviceId: `device_${string}`,
   /**
    * The plan the conflicts are of. One that is no longer the plan is
    * refused as `plan_stale`.
@@ -12982,15 +12843,7 @@ export type SetDeviceParams = {
   /**
    * The command's ID, made by the client.
    */
-  commandId: `command_${string}`,
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
-  /**
-   * Its name.
-   */
-  name?: string,
+  commandId: `command_${string}`, deviceId: `device_${string}`, name?: string,
   /**
    * Its picture, or `null` for the default.
    */
@@ -13008,11 +12861,7 @@ export type SetDeviceParams = {
    * given, the server refuses with `conflict` (`details.currentRevision`)
    * when the device's `rulesRevision` moved since the client read it.
    */
-  expectedRulesRevision?: number,
-  /**
-   * Its format.
-   */
-  format?: DeviceFormat,
+  expectedRulesRevision?: number, format?: DeviceFormat,
   /**
    * What a folder is for.
    */
@@ -13861,11 +13710,7 @@ export type Subscriptions = {
 /**
  * How an action failed.
  */
-export type SyncActionError = {
-  /**
-   * Why.
-   */
-  code: SyncActionErrorCode,
+export type SyncActionError = { code: SyncActionErrorCode,
   /**
    * What the server said. It names no path on a server, unless the
    * session holds `folders:manage`.
@@ -13915,11 +13760,7 @@ export type SyncActions = {
  * The params of `devices.actions`. Exactly one of `planRevision` and
  * `runId` is given.
  */
-export type SyncActionsParams = {
-  /**
-   * The device.
-   */
-  deviceId: `device_${string}`,
+export type SyncActionsParams = { deviceId: `device_${string}`,
   /**
    * The plan whose actions are read. One that is no longer the plan is
    * refused as `plan_stale`.
@@ -13982,11 +13823,7 @@ export type SyncPlan = {
   /**
    * Whether it is from an inventory taken now.
    */
-  basis: DeviceBasis,
-  /**
-   * Its figures.
-   */
-  figures: DeviceFigures,
+  basis: DeviceBasis, figures: DeviceFigures,
   /**
    * Its figures with replaces for tags or a picture alone left out.
    */
@@ -14053,15 +13890,7 @@ export type SyncRule = {
   /**
    * How many rows of the query it takes, from the first.
    */
-  limit?: number,
-  /**
-   * Albums.
-   */
-  albums: number,
-  /**
-   * Tracks.
-   */
-  tracks: number,
+  limit?: number, albums: number, tracks: number,
   /**
    * Bytes, in the device's format.
    */
@@ -14101,11 +13930,7 @@ export type SyncRuleSpec<L = ListKind, K = SortKey> = {
 /**
  * A run of a device.
  */
-export type SyncRun = {
-  /**
-   * The run.
-   */
-  syncRunId: `syncrun_${string}`,
+export type SyncRun = { syncRunId: `syncrun_${string}`,
   /**
    * Its job, which `jobs.cancel` stops.
    */
@@ -14188,11 +14013,7 @@ export type SyncRunState = "running" | "stopping" | "ended";
 /**
  * A step of a run, and where it is.
  */
-export type SyncStep = {
-  /**
-   * The step.
-   */
-  step: SyncStepName,
+export type SyncStep = { step: SyncStepName,
   /**
    * Where it is.
    */

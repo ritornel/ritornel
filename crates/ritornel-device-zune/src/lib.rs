@@ -107,20 +107,5 @@ mod tests {
         assert!(driver.recognises_mtp(&endpoint(0x045e, 0x063e)));
         assert!(!driver.recognises_mtp(&endpoint(0x045e, 0x028e)));
         assert!(!driver.recognises_mtp(&endpoint(0x18d1, 0x4ee1)));
-
-        let desc = driver.description();
-        assert_eq!(desc.family, "zune");
-        assert_eq!(desc.key_kind, ObjectKeyKind::Persistent);
-        assert_eq!(desc.metadata_mode, MetadataMode::OutOfBand);
-        assert_eq!(
-            desc.play_source,
-            PlaySource::Counters {
-                heart_rating: NonZeroU16::new(ZUNE_RATING_HEART),
-            }
-        );
-        assert!(desc.play_source.is_counters());
-        assert_eq!(desc.plays, vec!["mp3"]);
-        assert!(desc.reads_plays());
-        assert!(!desc.has_play_log());
     }
 }

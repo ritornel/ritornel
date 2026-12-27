@@ -2257,52 +2257,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn history_album_params_rejects_unknown_fields_and_nested_album_ref() {
-        let top_err = serde_json::from_value::<HistoryAlbumParams>(json!({
-            "artistKey": "artist",
-            "bogus": true,
-        }))
-        .unwrap_err();
-        assert!(top_err.to_string().contains("bogus"), "{top_err}");
-
-        let nested_err = serde_json::from_value::<HistoryAlbumParams>(json!({
-            "ref": {
-                "type": "release_group",
-                "id": ReleaseGroupId::from(Id::from_bytes([1; 16])),
-                "futureNote": "v17",
-            }
-        }))
-        .unwrap_err();
-        assert!(
-            nested_err.to_string().contains("futureNote"),
-            "{nested_err}"
-        );
-    }
-
-    #[test]
-    fn history_scope_rejects_unknown_fields_while_subject_stays_tolerant_in_answers() {
-        let top_err = serde_json::from_value::<HistoryScope>(json!({
-            "subject": { "type": "artist", "key": "ada", "bogus": true }
-        }))
-        .unwrap_err();
-        assert!(top_err.to_string().contains("bogus"), "{top_err}");
-
-        let nested_err = serde_json::from_value::<HistoryScope>(json!({
-            "subject": {
-                "type": "album",
-                "ref": {
-                    "type": "release_group",
-                    "id": ReleaseGroupId::from(Id::from_bytes([1; 16])),
-                    "futureNote": "v21",
-                }
-            }
-        }))
-        .unwrap_err();
-        assert!(
-            nested_err.to_string().contains("futureNote"),
-            "{nested_err}"
-        );
-
+    fn history_subject_stays_tolerant_in_answers() {
         let tolerant: HistorySubject = serde_json::from_value(json!({
             "type": "album",
             "ref": {

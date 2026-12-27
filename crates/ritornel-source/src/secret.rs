@@ -121,6 +121,9 @@ mod tests {
     #[test]
     fn unusable_file_is_named_and_not_quoted() {
         let dir = tempfile::tempdir().unwrap();
+        let most = "S".repeat(1024);
+        write_secret(dir.path(), most.as_bytes());
+        assert_eq!(in_file(dir.path()), Ok(Secret::new(&most)));
         for (text, why) in [
             (
                 "S".repeat(1025).into_bytes(),

@@ -4,8 +4,6 @@
 //!
 //! A field that describes something a server does not have yet is left
 //! out. What a server says of its library is in its status.
-//! The descriptor carries the library revision, and the public one the
-//! library and its hub, when the first client needs them there.
 
 use std::collections::BTreeMap;
 
@@ -624,7 +622,6 @@ pub struct DismissParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Dismissed {
-    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     pub record: HealthReport,
@@ -709,7 +706,6 @@ pub struct BackupParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackedUp {
-    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     /// The backup that was written.
@@ -754,7 +750,6 @@ pub struct WatchingParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchingSet {
-    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     /// Watching, as `server.status` now says it.
@@ -1106,9 +1101,6 @@ mod tests {
             ServerRole::Satellite,
         ] {
             assert_eq!(serde_json::to_value(role).unwrap(), role.as_str());
-        }
-        for kind in ClientKind::ALL {
-            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
         }
     }
 

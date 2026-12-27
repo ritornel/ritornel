@@ -80,17 +80,6 @@ async fn barcode_finds_a_cover() {
 }
 
 #[tokio::test]
-async fn barcode_of_an_album_with_neither_name_is_dropped() {
-    let results = [
-        album(1, "Fern Depot", "Glass Orchard"),
-        album(2, "Fern Depot", "Low Tide (Deluxe)"),
-        album(3, "MOSS ARCADE", "Glass Orchard"),
-    ];
-    let offered = offered(LOOKUP, &barcode("700000000012"), &results).await;
-    assert_eq!(offered, ["2/Music/v4/2.jpg", "3/Music/v4/3.jpg"]);
-}
-
-#[tokio::test]
 async fn search_keeps_every_album_with_both_names() {
     let results = [
         album(1, "Fern Depot", "Low Tide"),

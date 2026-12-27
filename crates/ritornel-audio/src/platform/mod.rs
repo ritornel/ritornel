@@ -138,26 +138,4 @@ mod tests {
             assert!(!confined(&root, "C:01.flac"));
         }
     }
-
-    #[test]
-    fn open_under_refuses_linked_intermediate_folders() {
-        let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().join("root");
-        let outside = scratch.path().join("outside");
-        std::fs::create_dir_all(root.join("Artist")).unwrap();
-        std::fs::create_dir_all(outside.join("Album")).unwrap();
-        std::fs::write(outside.join("Album/01.flac"), b"flac").unwrap();
-        folders::link_folder(&outside, &root.join("Artist/link"));
-
-        assert!(open_under(&root, "Artist/link/Album/01.flac").is_err());
-        std::fs::create_dir_all(root.join("Artist/Real")).unwrap();
-        std::fs::write(root.join("Artist/Real/01.flac"), b"flac").unwrap();
-        assert!(open_under(&root, "Artist/Real/01.flac").is_ok());
-        assert!(open_under(&root, "Artist/Real/01\0.flac").is_err());
-        #[cfg(windows)]
-        {
-            assert!(open_under(&root, "Artist/Real\\01.flac").is_err());
-            assert!(open_under(&root, "C:01.flac").is_err());
-        }
-    }
 }

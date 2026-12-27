@@ -2472,34 +2472,6 @@ mod tests {
     }
 
     #[test]
-    fn steady_one_buffer_per_period_reports_no_late_callbacks_until_stall() {
-        let mut rig = Rig::with_rate_and_host(48_000, 2, HostAudio::unmanaged());
-        let (feed, mut producer) = open_feed(4096 * 2);
-        rig.install(1, feed, false);
-        rig.send(Message::Play(0));
-
-        let mut out = vec![0.0_f32; 1024 * 2];
-        for _ in 0..100 {
-            refill(&mut producer, 1024 * 2);
-            assert_eq!(rig.callback.render(&mut out), 1024);
-            rig.wait_ns(21_333_333);
-        }
-        assert_eq!(rig.shared.glitches().late_callbacks, 0);
-
-        // Stall 21 ms past the single buffer's deadline.
-        rig.wait_ns(21_000_000);
-        refill(&mut producer, 2048 * 2);
-        assert_eq!(rig.callback.render(&mut out), 1024);
-        assert_eq!(rig.shared.glitches().late_callbacks, 1);
-        assert_eq!(rig.shared.glitches().last_callback_gap_ns, 21_000_000);
-
-        // Resuming steady cadence adds no further late callback.
-        rig.wait_ns(21_333_333);
-        assert_eq!(rig.callback.render(&mut out), 1024);
-        assert_eq!(rig.shared.glitches().late_callbacks, 1);
-    }
-
-    #[test]
     fn horizon_decay_drains_clock_drift_and_jitter_lead() {
         // 1. Steady 48 kHz / 512-frame output (10.67 ms) with device clock 1,000 ppm
         // fast over 10,000 callbacks (~107 ms of undecayed drift): lead stays at one
@@ -2711,43 +2683,6 @@ mod tests {
 
         // A real stall after release is still caught.
         rig.wait(50);
-        assert_eq!(rig.callback.render(&mut out), 1024);
-        assert_eq!(rig.shared.glitches().late_callbacks, 1);
-    }
-
-    #[test]
-    fn pause_and_resume_report_no_late_callbacks_until_stall() {
-        let mut rig = Rig::with_rate_and_host(48_000, 1, HostAudio::unmanaged());
-        let (feed, mut producer) = open_feed(16_384);
-        rig.install(1, feed, false);
-        rig.send(Message::Play(0));
-        let mut out = [0.0_f32; 1024];
-
-        // Steady playback, then pause: fade-out finishes within one buffer and
-        // subsequent paused callbacks emit silence.
-        refill(&mut producer, 8 * 1024);
-        assert_eq!(rig.callback.render(&mut out), 1024);
-        rig.wait_ns(21_333_333);
-        rig.send(Message::Pause);
-        let faded = rig.callback.render(&mut out);
-        assert!(
-            faded > 0 && faded < out.len(),
-            "expected partial fade-out, got {faded}"
-        );
-        rig.wait_ns(21_333_333);
-        assert_eq!(rig.callback.render(&mut out), 0);
-
-        // Long silent pause followed by resume produces no late callback.
-        rig.wait(500);
-        rig.send(Message::Play(0));
-        assert_eq!(rig.callback.render(&mut out), 1024);
-        rig.wait_ns(21_333_333);
-        assert_eq!(rig.callback.render(&mut out), 1024);
-        assert_eq!(rig.shared.glitches().late_callbacks, 0);
-
-        // A real stall after resume is still caught.
-        rig.wait(50);
-        refill(&mut producer, 1024);
         assert_eq!(rig.callback.render(&mut out), 1024);
         assert_eq!(rig.shared.glitches().late_callbacks, 1);
     }

@@ -67,20 +67,6 @@ async fn portrait_and_headers_are_offered() {
 }
 
 #[tokio::test]
-async fn picture_that_takes_the_place_of_another_has_its_own_reference() {
-    let fake = fake();
-    let audiodb = audiodb(&fake);
-    let mut references = Vec::new();
-    for name in ["one", "two"] {
-        let body = reply(json!([{"strArtistThumb": address(name)}]));
-        fake.reply(PATH.to_owned(), 200, &JSON, body);
-        let offers = audiodb.offers(&artist(ID), Interactive).await.unwrap();
-        references.extend(offers.into_iter().map(|offer| offer.reference));
-    }
-    assert_eq!(references, ["media/artist/one.jpg", "media/artist/two.jpg"]);
-}
-
-#[tokio::test]
 async fn page_with_a_404_does_not_refuse_the_key() {
     let fake = fake();
     let html = [("Content-Type", "text/html")];

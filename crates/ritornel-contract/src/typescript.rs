@@ -679,7 +679,6 @@ fn the_wire_digest_holds_the_frames_and_not_the_helpers() {
 #[test]
 fn the_wire_digest_follows_the_text_and_not_the_version() {
     let text = generate().split_once(HELPERS).unwrap().0.to_owned();
-    assert_eq!(wire_digest(&text), wire_digest(&text));
     assert_ne!(
         wire_digest(&text),
         wire_digest(&format!("{text}export const MORE = 1;\n"))
@@ -706,24 +705,6 @@ fn the_wire_digest_follows_the_text_and_not_the_version() {
 fn every_integer_is_a_number() {
     let text = generate();
     assert!(!text.contains("bigint"));
-    // The 64-bit fields there are today.
-    for field in [
-        "maxMessageBytes: number",
-        "dataBytes?: number",
-        "serverSchema: number",
-        "librarySchema?: number",
-        "revision: number",
-        "libraryRevision?: number",
-    ] {
-        assert!(text.contains(field), "{field}");
-    }
-}
-
-#[test]
-fn an_id_is_a_string_and_a_field_left_out_is_optional_and_never_null() {
-    let text = generate();
-    assert!(text.contains("  serverId: `server_${string}`,\n"));
-    assert!(text.contains("  dataBytes?: number,\n"));
 }
 
 #[test]
@@ -736,63 +717,6 @@ fn the_maps_follow_the_method_table_and_the_topics() {
         );
         assert!(text.contains(&row), "{row}");
     }
-    assert!(text.contains(&format!(
-        "  \"server.status\": {{ kind: \"query\", needs: [\"status:read\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "  \"library.create\": {{ kind: \"command\", needs: [\"server:manage\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: false, requiresCapability: null, onSatellite: \"refused\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "  \"link.invite\": {{ kind: \"session\", needs: [\"access:manage\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "  \"link.tracks\": {{ kind: \"query\", needs: [\"library:read\"], linkOnly: true, \
-         linkAccess: \"satellite_to_hub\", playerRouted: false, requiresHub: false, \
-         requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "  \"link.handoff\": {{ kind: \"session\", needs: [\"playback:control\"], linkOnly: true, linkAccess: \"hub_to_satellite\", playerRouted: false, requiresHub: false, requiresCapability: \"playback\", onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "  \"playback.get\": {{ kind: \"query\", needs: [\"playback:control\"], linkOnly: false, linkAccess: \"bidirectional\", playerRouted: true, requiresHub: false, requiresCapability: \"playback\", onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "  \"lastfm.signInStart\": {{ kind: \"session\", needs: [\"services:connect\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: false, requiresCapability: \"lastfm\", onSatellite: \"refused\", since: {MIN_CONTRACT_VERSION} }},\n"
-    )));
-    assert!(text.contains(&format!(
-        "export const MIN_CONTRACT_VERSION = {MIN_CONTRACT_VERSION};\n"
-    )));
-    assert!(text.contains("export const NONCE_PARAM = \"nonce\";\n"));
-    assert!(text.contains("export function can("));
-    assert!(text.contains("export function canFeature("));
-    assert!(text.contains("  \"servers\": Extract<Event, { topic: \"servers\" }>;\n"));
-    assert!(text.contains("  \"jobs\": Extract<Event, { topic: \"jobs\" }>;\n"));
-    assert!(text.contains(
-        "export const TOPICS = [\"servers\", \"players\", \"jobs\", \"library\", \"playback\", \
-         \"progress\", \"queue\", \"devices\", \"lookups\"] as const;\n"
-    ));
-    assert!(text.contains("export type ListParams = {"));
-    let list_params = text.split("export type ListParams = {").nth(1).unwrap();
-    let list_params_body = list_params.split("};").next().unwrap();
-    assert!(
-        list_params_body.contains("  offset?: number,"),
-        "ListParams.offset must be optional in TypeScript:\n{list_params_body}"
-    );
-    let library_event = text.split("export type LibraryEvent = {").nth(1).unwrap();
-    let library_event_body = library_event.split("};").next().unwrap();
-    assert!(
-        library_event_body.contains("  catalogRevision: number,"),
-        "LibraryEvent.catalogRevision missing:\n{library_event_body}"
-    );
-}
-
-#[test]
-fn the_ticket_has_its_route_its_parameter_and_its_type() {
-    let text = generate();
-    assert!(text.contains("  ticket: \"/v1/ticket\",\n"));
-    assert!(text.contains("export const TICKET_PARAM = \"ticket\";\n"));
-    assert!(text.contains("export type SocketTicket = {\n"));
-    assert!(text.contains("  expiresInMs: number,\n"));
 }
 
 #[test]

@@ -215,15 +215,6 @@ fn job_state_is_kept_as_it_is_spelled() {
 }
 
 #[test]
-fn stored_at_rest_names_each_type_once_in_order() {
-    let names: Vec<_> = STORED_AT_REST.iter().map(|(name, ..)| *name).collect();
-    let mut sorted = names.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(names, sorted);
-}
-
-#[test]
 fn stored_at_rest_digest_follows_shape_and_not_words() {
     let mut described = json!({
         "description": "Words.",

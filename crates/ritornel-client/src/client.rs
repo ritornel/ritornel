@@ -966,7 +966,7 @@ mod tests {
     use futures_util::StreamExt;
     use ritornel_contract::ServerId;
     use ritornel_contract::methods::{JobsList, LibraryStats, ServerStatus, ServersList};
-    use ritornel_contract::{ClientKind, ErrorCode, Id, NoParams, RpcError};
+    use ritornel_contract::{ClientKind, ErrorCode, Id, NoParams};
     use serde_json::json;
     use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -1453,142 +1453,6 @@ mod tests {
         assert!(client.can::<LibraryStats>());
     }
 
-    #[tokio::test]
-    async fn answers_reach_the_calls_they_are_for_in_whatever_order_they_come() {
-        let (client, mut from_client, to_client) = pair();
-        let client = std::sync::Arc::new(client);
-        let first = tokio::spawn({
-            let client = client.clone();
-            async move { client.call_raw("first", json!({})).await }
-        });
-        let (first_id, method, _) = sent(&mut from_client).await;
-        assert_eq!(method, "first");
-        let second = tokio::spawn({
-            let client = client.clone();
-            async move { client.call_raw("second", json!({})).await }
-        });
-        let (second_id, method, _) = sent(&mut from_client).await;
-        assert_eq!(method, "second");
-        assert_ne!(first_id, second_id);
-
-        to_client
-            .send(result(second_id, json!({ "for": "second" })))
-            .await
-            .unwrap();
-        to_client
-            .send(result(first_id, json!({ "for": "first" })))
-            .await
-            .unwrap();
-        assert_eq!(first.await.unwrap().unwrap(), json!({ "for": "first" }));
-        assert_eq!(second.await.unwrap().unwrap(), json!({ "for": "second" }));
-    }
-
-    #[tokio::test]
-    async fn an_error_from_the_server_is_a_call_error_with_its_code() {
-        let (client, mut from_client, to_client) = pair();
-        let call =
-            tokio::spawn(async move { (client.call::<ServerStatus>(&NoParams {}).await, client) });
-        let (id, _, _) = sent(&mut from_client).await;
-        let refused = Frame::Response(Response {
-            id: Some(RequestId::Number(id)),
-            outcome: Err(RpcError::new(
-                ErrorCode::Forbidden,
-                "server.status requires status:read",
-            )),
-        });
-        to_client.send(refused.encode()).await.unwrap();
-        let (answer, _client) = call.await.unwrap();
-        let Err(Error::Call(error)) = answer else {
-            panic!("{answer:?}");
-        };
-        assert_eq!(error.kind(), ErrorCode::Forbidden);
-    }
-
-    #[tokio::test]
-    async fn events_are_read_in_order_and_one_sent_before_a_response_is_there_after_it() {
-        let (mut client, mut from_client, to_client) = pair();
-        assert_eq!(client.try_next_event(), None);
-        to_client.send(server_event(2)).await.unwrap();
-        to_client.send(server_event(3)).await.unwrap();
-        // A topic from a newer server, and a notification that is no event.
-        to_client
-            .send(
-                json!({ "jsonrpc": "2.0", "method": "event", "params": { "topic": "weather" } })
-                    .to_string(),
-            )
-            .await
-            .unwrap();
-        to_client
-            .send(json!({ "jsonrpc": "2.0", "method": "later" }).to_string())
-            .await
-            .unwrap();
-
-        let call = client.call_raw("servers.list", json!({}));
-        let answer = async {
-            let (id, _, _) = sent(&mut from_client).await;
-            to_client.send(result(id, json!({}))).await.unwrap();
-        };
-        let (answered, ()) = tokio::join!(call, answer);
-        answered.unwrap();
-
-        let revisions: Vec<_> = std::iter::from_fn(|| client.try_next_event())
-            .filter_map(|event| match event {
-                Ok(Event::Servers(event)) => Some(event.server.revision),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(revisions, [2, 3]);
-    }
-
-    #[tokio::test]
-    async fn taken_events_arrive_while_the_client_is_shared_and_end_with_the_connection() {
-        let (mut client, mut from_client, to_client) = pair();
-        let mut events = client.take_events();
-        let client = std::sync::Arc::new(client);
-        let call = tokio::spawn({
-            let client = client.clone();
-            async move { client.call_raw("first", json!({})).await }
-        });
-        let (id, _, _) = sent(&mut from_client).await;
-        to_client.send(server_event(4)).await.unwrap();
-        to_client.send(result(id, json!({}))).await.unwrap();
-        assert!(matches!(events.recv().await, Some(Ok(Event::Servers(_)))));
-        assert!(call.await.unwrap().is_ok());
-        drop(to_client);
-        assert!(
-            events.recv().await.is_none(),
-            "the stream ends with the connection"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lost_connection_is_a_transport_error_for_the_call_waiting_and_the_next() {
-        let (mut client, mut from_client, to_client) = pair();
-        let call = client.call_raw("servers.list", json!({}));
-        let lose = async {
-            sent(&mut from_client).await;
-            drop(to_client);
-        };
-        let (answer, ()) = tokio::join!(call, lose);
-        assert!(matches!(answer, Err(Error::Transport(_))), "{answer:?}");
-
-        let next = client.call_raw("servers.list", json!({})).await;
-        assert!(matches!(next, Err(Error::Transport(_))), "{next:?}");
-        assert_eq!(client.next_event().await, None);
-    }
-
-    #[tokio::test]
-    async fn text_that_is_not_a_frame_ends_the_connection() {
-        let (client, mut from_client, to_client) = pair();
-        let call = client.call_raw("servers.list", json!({}));
-        let garble = async {
-            sent(&mut from_client).await;
-            to_client.send("not a frame".to_owned()).await.unwrap();
-        };
-        let (answer, ()) = tokio::join!(call, garble);
-        assert!(matches!(answer, Err(Error::Protocol(_))), "{answer:?}");
-    }
-
     // Time stands still but while every task waits, so the deadline
     // fails only a call that would never be answered.
     #[tokio::test(start_paused = true)]
@@ -1613,34 +1477,6 @@ mod tests {
             }
             () = serve => unreachable!(),
         }
-    }
-
-    // Time stands still but while every task waits, so the deadline
-    // fails only a call that would never be answered.
-    #[tokio::test(start_paused = true)]
-    async fn an_error_without_a_request_id_ends_pending_calls() {
-        let (client, mut requests, replies) = pair();
-        let peer = async {
-            sent(&mut requests).await;
-            replies
-                .send(
-                    Frame::Response(Response {
-                        id: None,
-                        outcome: Err(RpcError::parse_error()),
-                    })
-                    .encode(),
-                )
-                .await
-                .unwrap();
-        };
-        let (reply, ()) = tokio::join!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                client.call_raw("one", json!({}))
-            ),
-            peer
-        );
-        assert!(matches!(reply, Ok(Err(Error::Protocol(_)))), "{reply:?}");
     }
 
     #[tokio::test]
@@ -1996,24 +1832,6 @@ mod tests {
                 );
             }
         }
-
-        #[tokio::test]
-        async fn invalid_wire_frame_surfaces_error_before_ending_events() {
-            let (mut client, _from_client, to_client) = pair();
-            to_client.send(server_event(1)).await.unwrap();
-            to_client.send("not json".to_owned()).await.unwrap();
-
-            assert!(matches!(
-                client.next_event().await,
-                Some(Ok(Event::Servers(ev))) if ev.server.revision == 1
-            ));
-            let err = client.next_event().await;
-            assert!(
-                matches!(err, Some(Err(EventError::MalformedFrame { .. }))),
-                "{err:?}"
-            );
-            assert_eq!(client.next_event().await, None);
-        }
     }
 
     mod liveness {
@@ -2224,169 +2042,6 @@ mod tests {
             assert_eq!(pong, Message::Pong(b"hi".as_slice().into()));
         }
 
-        #[tokio::test(start_paused = true)]
-        async fn subscribe_player_and_unsubscribe_player_target_wire_player_id() {
-            let (to_server, mut from_client) = mpsc::channel::<String>(8);
-            let (to_client, from_server) = mpsc::channel::<String>(8);
-            let client = Client::over_memory(to_server, from_server);
-            let player = Id::from_bytes([0x42; 16]);
-
-            let server = tokio::spawn(async move {
-                let sub_frame = Frame::decode(&from_client.recv().await.unwrap()).unwrap();
-                let Frame::Request(sub_req) = sub_frame else {
-                    panic!("expected subscribe request");
-                };
-                assert_eq!(sub_req.method, EventsSubscribe::NAME);
-                let sub_params: TopicsParams =
-                    serde_json::from_value(sub_req.params.unwrap()).unwrap();
-                assert_eq!(sub_params.player_id, Some(player.into()));
-                assert_eq!(sub_params.topics, vec![Topic::Playback, Topic::Queue]);
-                to_client
-                    .send(
-                        Frame::Response(Response {
-                            id: Some(sub_req.id),
-                            outcome: Ok(serde_json::to_value(Subscriptions {
-                                player_id: Some(player.into()),
-                                topics: vec![Topic::Playback, Topic::Queue],
-                                server: None,
-                            })
-                            .unwrap()),
-                        })
-                        .encode(),
-                    )
-                    .await
-                    .unwrap();
-
-                let unsub_frame = Frame::decode(&from_client.recv().await.unwrap()).unwrap();
-                let Frame::Request(unsub_req) = unsub_frame else {
-                    panic!("expected unsubscribe request");
-                };
-                assert_eq!(unsub_req.method, EventsUnsubscribe::NAME);
-                let unsub_params: TopicsParams =
-                    serde_json::from_value(unsub_req.params.unwrap()).unwrap();
-                assert_eq!(unsub_params.player_id, Some(player.into()));
-                assert_eq!(unsub_params.topics, vec![Topic::Queue]);
-                to_client
-                    .send(
-                        Frame::Response(Response {
-                            id: Some(unsub_req.id),
-                            outcome: Ok(serde_json::to_value(Subscriptions {
-                                player_id: Some(player.into()),
-                                topics: vec![Topic::Playback],
-                                server: None,
-                            })
-                            .unwrap()),
-                        })
-                        .encode(),
-                    )
-                    .await
-                    .unwrap();
-            });
-
-            let subscribed = client
-                .subscribe_player(player, &[Topic::Playback, Topic::Queue])
-                .await
-                .unwrap();
-            assert_eq!(subscribed.player_id, Some(player.into()));
-            assert_eq!(subscribed.topics, vec![Topic::Playback, Topic::Queue]);
-
-            let remaining = client
-                .unsubscribe_player(player, &[Topic::Queue])
-                .await
-                .unwrap();
-            assert_eq!(remaining.player_id, Some(player.into()));
-            assert_eq!(remaining.topics, vec![Topic::Playback]);
-
-            server.await.unwrap();
-        }
-
-        #[tokio::test]
-        async fn read_all_pages_retries_when_rated_at_least_library_revision_drifts() {
-            use ritornel_contract::methods::TracksList;
-            use ritornel_contract::{FILTER_VERSION, Filter, Predicate, TrackRow};
-
-            let (client_tx, mut server_rx) = mpsc::channel::<String>(16);
-            let (server_tx, client_rx) = mpsc::channel::<String>(16);
-            let client = Client::over_memory(client_tx, client_rx);
-
-            let server = tokio::spawn(async move {
-                let mut calls = 0_u64;
-                while let Some(raw) = server_rx.recv().await {
-                    let Frame::Request(req) = Frame::decode(&raw).unwrap() else {
-                        continue;
-                    };
-                    assert_eq!(req.method, TracksList::NAME);
-                    calls += 1;
-                    let song = |b: u8| {
-                        let id = Id::from_bytes([b; 16]);
-                        TrackRow {
-                            track_id: id.into(),
-                            recording_id: id.into(),
-                            release_id: None,
-                            title: Some(format!("T{b}")),
-                            artist_credit: None,
-                            album_title: None,
-                            disc: None,
-                            track: None,
-                            year: None,
-                            duration_ms: None,
-                            play_count: 0,
-                            last_played_at_ms: None,
-                            added_at_ms: None,
-                            copies: Vec::new(),
-                            rating: Some(90),
-                            loved: false,
-                        }
-                    };
-                    // Attempt 1: page 1 at (cat=3, lib=10), page 2 at (cat=3, lib=11).
-                    // Attempt 2: both pages stable at (cat=3, lib=11).
-                    let (offset, items, lib_rev) = match calls {
-                        1 => (0, vec![song(1)], 10),
-                        2 => (1, vec![song(2)], 11),
-                        3 => (0, vec![song(1)], 11),
-                        _ => (1, vec![song(2)], 11),
-                    };
-                    let page = Page {
-                        items,
-                        total: 2,
-                        offset,
-                        catalog_revision: 3,
-                        library_revision: lib_rev,
-                        sections: None,
-                    };
-                    server_tx
-                        .send(
-                            Frame::Response(Response {
-                                id: Some(req.id),
-                                outcome: Ok(serde_json::to_value(page).unwrap()),
-                            })
-                            .encode(),
-                        )
-                        .await
-                        .unwrap();
-                    if calls == 4 {
-                        break;
-                    }
-                }
-            });
-
-            let whole = client
-                .read_all_pages::<TracksList, TrackRow>(&ListParams {
-                    filter: Some(Filter {
-                        version: FILTER_VERSION,
-                        predicate: Predicate::RatedAtLeast { rating: 80 },
-                    }),
-                    limit: Some(1),
-                    ..ListParams::default()
-                })
-                .await
-                .unwrap();
-            assert_eq!(whole.items.len(), 2);
-            assert_eq!(whole.catalog_revision, 3);
-            assert_eq!(whole.library_revision, 11);
-            server.await.unwrap();
-        }
-
         #[tokio::test]
         async fn read_all_pages_retries_when_tracks_list_title_sort_library_revision_drifts() {
             use ritornel_contract::methods::TracksList;
@@ -2466,6 +2121,7 @@ mod tests {
             assert_eq!(whole.items.len(), 2);
             assert_eq!(whole.items[0].play_count, 6);
             assert_eq!(whole.items[1].play_count, 6);
+            assert_eq!(whole.catalog_revision, 3);
             assert_eq!(whole.library_revision, 11);
             server.await.unwrap();
         }

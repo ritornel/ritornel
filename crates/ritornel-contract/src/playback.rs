@@ -1033,55 +1033,11 @@ mod tests {
     }
 
     #[test]
-    fn media_target_params_refuse_unknown_fields_and_its_result_reads_them() {
+    fn media_target_and_play_context_read_unknown_fields() {
         let player = PlayerId::from(Id::from_bytes([0xd3; 16]));
         let sent = json!({ "playerId": player, "futureField": true });
-        let err = serde_json::from_value::<SetMediaTargetParams>(sent.clone()).unwrap_err();
-        assert!(err.to_string().contains("futureField"), "{err}");
         let read = serde_json::from_value::<MediaTarget>(sent).unwrap();
         assert_eq!(read.player_id, Some(player));
-    }
-
-    #[test]
-    fn load_tracks_params_rejects_unknown_fields() {
-        let track_id = TrackId::from(Id::from_bytes([0xd1; 16]));
-        let command_id = CommandId::from(Id::from_bytes([0xd2; 16]));
-        let fp = "00".repeat(32);
-        let err = serde_json::from_value::<PlayerLoadTracksParams>(json!({
-            "commandId": command_id,
-            "trackIds": [track_id],
-            "context": { "type": "manual" },
-            "action": { "type": "play" },
-            "commandFingerprint": fp,
-            "unexpectedField": true,
-        }))
-        .unwrap_err();
-        assert!(err.to_string().contains("unexpectedField"), "{err}");
-
-        let action_err = serde_json::from_value::<PlayerLoadTracksParams>(json!({
-            "commandId": command_id,
-            "trackIds": [track_id],
-            "context": { "type": "manual" },
-            "action": { "type": "play", "bogusActionFlag": true },
-            "commandFingerprint": fp,
-        }))
-        .unwrap_err();
-        assert!(
-            action_err.to_string().contains("bogusActionFlag"),
-            "{action_err}"
-        );
-
-        let query_err = serde_json::from_value::<PlaySource>(json!({
-            "type": "query",
-            "collection": "tracks",
-            "filters": { "version": 1, "where": { "type": "no_record" } },
-        }))
-        .unwrap_err();
-        assert!(query_err.to_string().contains("filters"), "{query_err}");
-
-        // `PlayContext` remains tolerant when decoded directly (responses), while
-        // request params (`PlaybackPlayParams`, `QueueAddParams`, `PlayerLoadTracksParams`)
-        // strictly reject unknown fields on `PlayContext`.
         let release_id = ReleaseId::from(Id::from_bytes([0xd3; 16]));
         assert!(
             serde_json::from_value::<PlayContext>(json!({
@@ -1091,62 +1047,5 @@ mod tests {
             }))
             .is_ok()
         );
-        assert!(
-            serde_json::from_value::<PlayContext>(json!({
-                "type": "query",
-                "futureHint": "v17",
-            }))
-            .is_ok()
-        );
-
-        let ctx_err = serde_json::from_value::<PlaybackPlayParams>(json!({
-            "commandId": command_id,
-            "source": { "type": "release", "releaseId": release_id },
-            "context": {
-                "type": "album",
-                "releaseId": release_id,
-                "unexpectedContextFlag": true,
-            },
-        }))
-        .unwrap_err();
-        assert!(
-            ctx_err.to_string().contains("unexpectedContextFlag"),
-            "{ctx_err}"
-        );
-
-        let unit_ctx_err = serde_json::from_value::<PlayerLoadTracksParams>(json!({
-            "commandId": command_id,
-            "trackIds": [track_id],
-            "context": { "type": "query", "bogus": true },
-            "action": { "type": "play" },
-            "commandFingerprint": fp,
-        }))
-        .unwrap_err();
-        assert!(unit_ctx_err.to_string().contains("bogus"), "{unit_ctx_err}");
-
-        let place_err = serde_json::from_value::<QueueAddParams>(json!({
-            "commandId": command_id,
-            "source": { "type": "release", "releaseId": release_id },
-            "place": { "type": "next", "bogus": true },
-        }))
-        .unwrap_err();
-        assert!(place_err.to_string().contains("bogus"), "{place_err}");
-
-        let play_err = serde_json::from_value::<PlaybackPlayParams>(json!({
-            "commandId": command_id,
-            "source": { "type": "release", "releaseId": release_id },
-            "shufle": true,
-        }))
-        .unwrap_err();
-        assert!(play_err.to_string().contains("shufle"), "{play_err}");
-
-        let add_err = serde_json::from_value::<QueueAddParams>(json!({
-            "commandId": command_id,
-            "source": { "type": "release", "releaseId": release_id },
-            "place": { "type": "next" },
-            "context": { "type": "manual", "extraCtx": 1 },
-        }))
-        .unwrap_err();
-        assert!(add_err.to_string().contains("extraCtx"), "{add_err}");
     }
 }

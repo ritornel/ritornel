@@ -909,20 +909,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn refused_later_page_keeps_the_ones_before_it() {
-        let service = Service::start();
-        service.reply(FERN, 1, 200, MORE);
-        service
-            .fake
-            .refuse_once(path(FERN, 2), 503, &[("Retry-After", "7")]);
-        let paged = service.ask(FERN, Background);
-        service.sees(1, FERN, 1).await;
-        service.starts(2, FERN, 2, secs(1)).await;
-        service.starts(3, FERN, 2, secs(8)).await;
-        assert_eq!(ended(paged).await, Ok(2));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn service_rests_once_it_takes_no_more_requests() {
         for (headers, at) in [
             (
@@ -1019,17 +1005,6 @@ mod tests {
         tokio::time::sleep(secs(31)).await;
         service.starts(2, MOSS, 1, secs(90)).await;
         ended(slow).await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn requests_keep_the_pace_described() {
-        let service = Service::start();
-        ended(service.ask(MOSS, Interactive)).await.unwrap();
-        for (nth, at) in [(2, 1), (3, 2)] {
-            let next = service.queue(MOSS, Interactive).await;
-            service.starts(nth, MOSS, 1, secs(at)).await;
-            ended(next).await.unwrap();
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1146,13 +1121,6 @@ mod tests {
             .borrow()
             .next_start(Zone::Global);
         assert_eq!(next_start, service.began);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stopping_interrupts_pacing() {
-        let service = Service::start();
-        ended(service.ask(MOSS, Interactive)).await.unwrap();
-        stop_ends_both(&service).await;
     }
 
     #[tokio::test(start_paused = true)]

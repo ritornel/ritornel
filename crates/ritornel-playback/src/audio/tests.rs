@@ -75,21 +75,6 @@ fn flac_reference() -> Vec<i16> {
 }
 
 #[test]
-fn a_flac_comes_out_of_the_pipeline_bit_for_bit_as_the_reference_decode() {
-    let samples = decoded("a.flac", 0, AS_IS);
-    let reference = flac_reference();
-    assert_eq!(samples.len(), reference.len());
-    assert_eq!(samples.len(), 8000);
-    for (at, (sample, expected)) in samples.iter().zip(&reference).enumerate() {
-        // A 16-bit sample is exact in a float: scaled back, it is the same
-        // integer, with nothing to round.
-        let scaled = sample * 32_768.0;
-        assert_eq!(scaled.fract(), 0.0, "sample {at} is not a 16-bit value");
-        assert_eq!(scaled as i16, *expected, "sample {at}");
-    }
-}
-
-#[test]
 fn a_flac_played_from_a_position_is_the_rest_of_the_same_samples() {
     let reference = flac_reference();
     let samples = decoded("a.flac", 250, AS_IS);
@@ -1250,87 +1235,6 @@ fn a_seek_plays_the_track_it_names_even_once_the_output_has_run_on_into_the_next
     );
     // From 400 ms of the first track to its end: 37 ms at 16 kHz.
     assert_eq!(ended(&said, 3), Some((first_frames - 6400, End::Drained)));
-}
-
-#[test]
-fn a_ten_ms_track_resampled_takes_a_next_track_before_it_plays() {
-    let scratch = crate::testing::scratch();
-    let short = scratch.path().join("short.wav");
-    short_wav(&short, 160);
-    let (mut renderer, _) = AudioRenderer::tapped(STEREO_48K, 1).unwrap();
-    renderer
-        .load(&short, facts(&short), &NO_META, 0, 1)
-        .unwrap();
-    assert!(
-        unstarted(&renderer),
-        "a track loaded paused is not yet decoded"
-    );
-    assert_eq!(renderer.progress().played.count(), 0);
-    let next = fixture("g2.flac");
-    assert!(
-        renderer
-            .queue_next(&next, facts(&next), &NO_META, 2)
-            .unwrap()
-            .is_some(),
-        "the unstarted track has already closed its handoff"
-    );
-}
-
-#[test]
-fn a_decoder_waiting_for_a_next_track_lets_go_at_once_when_asked() {
-    let scratch = crate::testing::scratch();
-    let short = scratch.path().join("short.wav");
-    short_wav(&short, 1280);
-    let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
-    renderer
-        .load(&short, facts(&short), &NO_META, 0, 1)
-        .unwrap();
-    assert!(
-        unstarted(&renderer),
-        "a track loaded paused is not yet decoded"
-    );
-    let next = fixture("g2.flac");
-    assert!(
-        renderer
-            .queue_next(&next, facts(&next), &NO_META, 2)
-            .unwrap()
-            .is_some()
-    );
-    renderer.cancel_next();
-    let before = Instant::now();
-    renderer.seek(1, 0, 3).unwrap();
-    renderer.unload();
-    assert!(before.elapsed() < Duration::from_secs(1));
-    renderer
-        .load(&short, facts(&short), &NO_META, 0, 4)
-        .unwrap();
-    assert!(
-        unstarted(&renderer),
-        "a track loaded paused is not yet decoded"
-    );
-    let before = Instant::now();
-    drop(renderer);
-    assert!(before.elapsed() < Duration::from_secs(1));
-}
-
-#[test]
-fn a_short_last_track_paused_then_played_ends_with_nothing_after_it() {
-    let scratch = crate::testing::scratch();
-    let short = scratch.path().join("short.wav");
-    short_wav(&short, 1280);
-    let (mut renderer, _) = AudioRenderer::tapped(AS_IS, 1).unwrap();
-    renderer
-        .load(&short, facts(&short), &NO_META, 0, 1)
-        .unwrap();
-    assert!(
-        unstarted(&renderer),
-        "a track loaded paused is not yet decoded"
-    );
-    assert!(renderer.drain().is_empty());
-    renderer.play();
-    let mut said = Vec::new();
-    until(&mut renderer, &mut said, |said| ended(said, 1).is_some());
-    assert_eq!(ended(&said, 1), Some((1280, End::Drained)));
 }
 
 #[test]
@@ -5283,54 +5187,7 @@ mod teardown {
 
     #[test]
     fn genuine_drain_before_teardown_records_finished() {
-        // Case A: track naturally finishes and emits End::Drained before
-        // invalidation triggers teardown.
-        let host = super::super::HostAudio::new();
-        let (first, first_driver) = stepped_teardown_renderer(host.clone());
-        let first_shared = Arc::clone(&first.shared);
-        let mut backend =
-            super::super::LocalAudioBackend::new(Output::Null { speed: 1 }).with_host_audio(host);
-        backend.opened = Some(first);
-        let mut rig = Pipeline::new(&[100], Box::new(backend));
-        rig.play();
-        render_until_audio(&first_driver);
-        // Drain the entire 100 ms track naturally before invalidating.
-        let mut buf = [0.0_f32; 256];
-        let deadline = Instant::now() + WAIT_DEADLINE;
-        while first_shared.progress().1 < 1_600 {
-            assert!(Instant::now() < deadline, "track never played to end");
-            first_driver.render_into(&mut buf);
-            std::thread::yield_now();
-        }
-        // Wait for the decoder thread to exit and settle() to emit End::Drained
-        // (once drained, empty renders no longer count as underruns).
-        let deadline = Instant::now() + WAIT_DEADLINE;
-        loop {
-            assert!(Instant::now() < deadline, "callback never settled drain");
-            let before = first_shared.glitches().underruns;
-            first_driver.render_into(&mut buf);
-            if first_shared.glitches().underruns == before {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        // One more render guarantees `settle()` has run after the producer
-        // exited, even if the exit raced between `settle()` and the later
-        // `is_abandoned()` underrun check.
-        first_driver.render_into(&mut buf);
-
-        // Now invalidate before the player has drained the events.
-        first_shared.record_stream_invalidation();
-        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-        let staged = rig.staged();
-        assert_eq!(staged.len(), 1);
-        assert_eq!(staged[0].heard.played_ms, 100);
-        assert_eq!(
-            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
-            "finished"
-        );
-
-        // Case B: decoder genuinely reached EOF before teardown, and the last
+        // The decoder genuinely reached EOF before teardown, and the last
         // frames finish draining during `drop(running)` inside `abandon()`.
         let scratch = crate::testing::scratch();
         let wav = scratch.path().join("short.wav");

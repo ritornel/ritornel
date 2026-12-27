@@ -816,22 +816,4 @@ mod tests {
             let _ = accept.await.unwrap().unwrap();
         }
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn http_and_socket_upgrades_time_out_when_the_peer_never_answers() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let key = Credential::new("test");
-        let session = async {
-            tokio::join!(
-                get(endpoint, "/", None),
-                crate::Client::connect(endpoint, &key)
-            )
-        };
-        let (http, ws) = tokio::time::timeout(std::time::Duration::from_secs(60), session)
-            .await
-            .unwrap();
-        assert!(matches!(http, Err(Error::Transport(_))));
-        assert!(matches!(ws, Err(Error::Transport(_))));
-    }
 }

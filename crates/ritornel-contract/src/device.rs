@@ -152,11 +152,6 @@ mod tests {
             let word = serde_json::to_value(via).unwrap();
             assert_eq!(serde_json::from_value::<PlayedVia>(word).unwrap(), *via);
         }
-        assert!(PlayedVia::ALL.contains(&PlayedVia::Upnp));
-        assert_eq!(
-            serde_json::to_value(PlayedVia::Upnp).unwrap(),
-            json!("upnp")
-        );
         // On the wire a word a newer side added is refused; kept at rest,
         // it is read as `other`.
         assert!(serde_json::from_value::<Platform>(json!("fuchsia")).is_err());

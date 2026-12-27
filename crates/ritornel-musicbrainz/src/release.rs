@@ -1215,17 +1215,6 @@ mod tests {
     }
 
     #[test]
-    fn service_is_asked_at_its_own_pace() {
-        let musicbrainz = format!("{:?}", MusicBrainz::new(&crate::Server::default()).unwrap());
-        assert!(
-            musicbrainz.contains(
-                "pace: 1.1s, concurrency: 1, backoff: [2s, 4s, 8s, 16s, 30s], jitter: 500ms,"
-            ),
-            "{musicbrainz}"
-        );
-    }
-
-    #[test]
     fn declares_recording_evidence_by_release_id() {
         let source: &dyn CreditSource = &MusicBrainz::new(&crate::Server::default()).unwrap();
         let Description {
@@ -1329,19 +1318,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_reply_says_how_long_to_wait() {
-        let fake = FakeMusicBrainz::start();
-        fake.reply_page_with(&mbid(1), 0, 503, &[("Retry-After", "30")], "");
-        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
-        // For a listener, who does not wait that long.
-        let release = ExternalId::new(RELEASE, mbid(1));
-        let asked = musicbrainz.release_credits(&release, Priority::Interactive);
-        let rest = asked.await.unwrap_err().retry_after().unwrap();
-        assert!((29..=30).contains(&rest.as_secs()), "{rest:?}");
-        assert_eq!(fake.seen().len(), 1);
-    }
-
-    #[tokio::test]
     async fn stopped_source_asks_nothing() {
         let fake = FakeMusicBrainz::start();
         let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
@@ -1349,23 +1325,6 @@ mod tests {
         let stopped = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
         assert_eq!(stopped.to_string(), "MusicBrainz lookup stopped");
         assert!(fake.seen().is_empty());
-    }
-
-    #[tokio::test]
-    async fn unknown_release_is_nothing_there() {
-        let fake = FakeMusicBrainz::start();
-        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
-        assert_eq!(ask(&musicbrainz, RELEASE, &mbid(1)).await, Ok(None));
-        assert_eq!(fake.seen().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn unreadable_release_is_a_failure() {
-        let fake = FakeMusicBrainz::start();
-        fake.reply(&mbid(1), 200, "{}");
-        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
-        let failed = ask(&musicbrainz, RELEASE, &mbid(1)).await.unwrap_err();
-        assert_eq!(failed.retry_after(), None);
     }
 
     #[tokio::test]

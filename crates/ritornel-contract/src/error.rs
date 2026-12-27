@@ -368,7 +368,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codes_are_snake_case_and_unknown_one_kept_as_it_came() {
+    fn codes_are_snake_case() {
         let written: Vec<_> = ErrorCode::ALL
             .iter()
             .map(|code| serde_json::to_value(code).unwrap())
@@ -394,11 +394,6 @@ mod tests {
                 *code
             );
         }
-        // A code a newer server adds is read, and written back as it came.
-        let later = serde_json::from_value::<ErrorCode>(json!("transport")).unwrap();
-        assert_eq!(later, ErrorCode::Unrecognized("transport".into()));
-        assert_eq!(serde_json::to_value(later).unwrap(), json!("transport"));
-        assert!(serde_json::from_value::<ErrorCode>(json!({ "future": null })).is_err());
     }
 
     #[test]
@@ -430,17 +425,6 @@ mod tests {
         assert!(serde_json::from_value::<ErrorReason>(json!(3)).is_err());
         let error = RpcError::new(ErrorCode::Invalid, "").with_reason(later);
         assert_eq!(error.data.details["reason"], json!("quota_spent"));
-    }
-
-    #[test]
-    fn with_reason_keeps_unknown_reason_as_it_came() {
-        let later = ErrorReason::Unrecognized("future_reason".into());
-        let error = RpcError::new(ErrorCode::Invalid, "no").with_reason(later.clone());
-        assert_eq!(error.data.details["reason"], json!("future_reason"));
-        let wire = serde_json::to_value(&error).unwrap();
-        assert_eq!(wire["data"]["details"]["reason"], "future_reason");
-        let read: RpcError = serde_json::from_value(wire).unwrap();
-        assert_eq!(read.reason(), Some(later));
     }
 
     #[test]

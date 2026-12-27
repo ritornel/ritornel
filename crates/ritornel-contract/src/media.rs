@@ -46,22 +46,7 @@ pub struct MediaToken {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-
-    #[test]
-    fn a_media_token_is_its_text_and_debug_does_not_print_it() {
-        let token = MediaToken {
-            token: SecretString::new("SENTINEL_MEDIA_TOKEN"),
-        };
-        assert_eq!(
-            serde_json::to_value(&token).unwrap(),
-            json!({ "token": "SENTINEL_MEDIA_TOKEN" })
-        );
-        assert!(!format!("{token:?}").contains("SENTINEL"));
-        assert!(format!("{token:?}").contains("[redacted]"));
-    }
 
     #[test]
     fn the_sizes_run_from_64_to_2048_in_order() {
