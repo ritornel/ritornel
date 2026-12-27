@@ -103,6 +103,36 @@ async fn search_keeps_every_album_with_both_names() {
     assert_eq!(offered, ["3/Music/v4/3.jpg", "5/Music/v4/5.jpg"]);
 }
 
+/// A single has the title of the album that it is from.
+#[tokio::test]
+async fn search_gives_another_format_last() {
+    let results = [
+        album(1, "Moss Arcade", "Low Tide - Single"),
+        album(2, "Moss Arcade", "Low Tide - Episode"),
+        album(3, "Arcade, Moss", "Low Tide - EP"),
+        album(4, "Moss Arcade", "Low Tide (Deluxe Edition)"),
+        album(5, "Moss, Arcade, Fern", "Low Tide"),
+        album(6, "Moss Arcade", "Tide, Low"),
+    ];
+    let found = offered(SEARCH, &names("Moss Arcade", "Low Tide"), &results).await;
+    let expected = ["4/Music/v4/4.jpg", "1/Music/v4/1.jpg", "3/Music/v4/3.jpg"];
+    assert_eq!(found, expected);
+}
+
+/// Either name is still enough, and the order is Apple's.
+#[tokio::test]
+async fn barcode_finds_another_format() {
+    let results = [
+        album(1, "Fern Depot", "Low Tide - EP"),
+        album(2, "Arcade, Moss", "Glass Orchard"),
+        album(3, "Fern Depot", "Glass Orchard - EP"),
+        album(4, "Fern Depot", "Low Tide"),
+    ];
+    let found = offered(LOOKUP, &barcode("700000000012"), &results).await;
+    let expected = ["1/Music/v4/1.jpg", "2/Music/v4/2.jpg", "4/Music/v4/4.jpg"];
+    assert_eq!(found, expected);
+}
+
 #[tokio::test]
 async fn what_is_no_album_or_has_no_cover_is_passed_over() {
     let video = json!({"wrapperType": "track", "kind": "music-video", "trackId": 1,

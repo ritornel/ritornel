@@ -30,7 +30,7 @@ use ritornel_source::{
 use serde::Deserialize;
 use url::form_urlencoded::Serializer;
 
-use crate::names::{same_name, same_title};
+use crate::names::{same_artist, same_title, same_title_of_any_format};
 
 /// Where the search service is.
 const BASE_URL: &str = "https://itunes.apple.com/";
@@ -174,7 +174,8 @@ struct Album {
 }
 
 /// Reads the covers of those albums in a reply that this key may have been for,
-/// in Apple's order. It uses no network and no clock.
+/// in Apple's order, but in a search those that are of another format last: a single
+/// often has the title of its album. It uses no network and no clock.
 fn read_covers(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error> {
     // Only where it went wrong: serde's own message quotes the reply.
     let reply: Reply = serde_json::from_str(body).map_err(|error| {
@@ -187,7 +188,12 @@ fn read_covers(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Error>
         Found::Collection(album) if album.answers(key) => Some(album),
         _ => None,
     });
-    Ok(albums.filter_map(|album| album.offer(key)).collect())
+    let mut albums: Vec<Album> = albums.collect();
+    if let PictureKey::Names { title, .. } = key {
+        albums.sort_by_key(|album| !same_title(title, &album.collection_name));
+    }
+    let offers = albums.into_iter().filter_map(|album| album.offer(key));
+    Ok(offers.collect())
 }
 
 impl Album {
@@ -196,8 +202,11 @@ impl Album {
     /// and then Apple has it for another album, and then neither does.
     fn answers(&self, key: &PictureKey) -> bool {
         let same = |artist: &str, title: &str| {
-            let artist = same_name(artist, &self.artist_name);
-            (artist, same_title(title, &self.collection_name))
+            let artist = same_artist(artist, &self.artist_name);
+            (
+                artist,
+                same_title_of_any_format(title, &self.collection_name),
+            )
         };
         match key {
             PictureKey::Barcode { artist, title, .. } => same(artist, title) != (false, false),

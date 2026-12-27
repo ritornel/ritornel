@@ -96,7 +96,7 @@ async fn offer_without_an_address_is_never_downloaded() {
     rig.settled().await;
     assert!(is_near(rig.colour(1).await, GREEN));
     let asked = rig.fakes.asked_archive();
-    assert_eq!(asked[1..], ["/1.png", "/2.png"]);
+    assert_eq!(asked[1..], ["/1-1200.jpg", "/2-1200.jpg"]);
     assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
     rig.stop().await;
 }

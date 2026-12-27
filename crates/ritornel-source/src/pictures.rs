@@ -111,6 +111,14 @@ pub trait PictureSource: fmt::Debug + Send + Sync {
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Download>, Error>>;
 
+    /// Whether an offer is stored as this source would not tell of it any more, so that
+    /// what found it is asked again: one with this address, which may have been
+    /// `dropped`. That is never so of what it tells of now, as it would be asked for
+    /// ever.
+    fn needs_refresh(&self, _address: &str, _is_dropped: bool) -> bool {
+        false
+    }
+
     /// Called at shutdown to interrupt network waits and refuse future requests.
     fn stop(&self) {}
 }
