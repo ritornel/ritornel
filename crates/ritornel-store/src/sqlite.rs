@@ -10,6 +10,7 @@ use std::sync::{Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::Error;
@@ -99,6 +100,9 @@ impl Location {
     pub(crate) fn open_reader(&self) -> Result<Connection, Error> {
         let connection = self.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.pragma_update(None, "query_only", true)?;
+        // Returning a statement to the cache clears its bindings, and without this SQLite
+        // then compiles every one again whose plan may depend on them: nearly any join.
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         if matches!(self, Self::File(_)) {
             connection.pragma_update(None, "mmap_size", READER_MMAP_BYTES)?;
         }
@@ -569,6 +573,8 @@ pub fn snapshot<T>(
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::StatementStatus;
+
     use super::*;
 
     fn pragma(connection: &Connection, name: &str) -> Result<String, Error> {
@@ -637,6 +643,36 @@ mod tests {
             on_reader,
             ["wal", "1", "1", "1", "5000", "2", "-65536", "2147418112"]
         );
+    }
+
+    #[test]
+    fn cached_joins_are_compiled_once() {
+        let location = Location::memory();
+        let writer = Writer::start(&location, "test writer", &[]).unwrap();
+        writer
+            .call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE album (id INTEGER PRIMARY KEY, artist INTEGER);
+                     CREATE TABLE artist (id INTEGER PRIMARY KEY, name TEXT);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let compiled_again = Reader::open(&location)
+            .call(|connection| {
+                let mut again = 0;
+                for album in 10..20 {
+                    let mut statement = connection.prepare_cached(
+                        "SELECT name FROM album LEFT JOIN artist ON artist.id = album.artist
+                         WHERE album.id = ?1",
+                    )?;
+                    assert!(!statement.exists([album])?);
+                    again = statement.get_status(StatementStatus::RePrepare);
+                }
+                Ok(again)
+            })
+            .unwrap();
+        assert_eq!(compiled_again, 0);
     }
 
     #[test]
