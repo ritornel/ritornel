@@ -34,12 +34,11 @@ use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::covers::{ArtistKeys, ArtworkPolicies, ArtworkRun, picture_sources};
+use crate::covers::ArtworkPolicies;
 use crate::crediting::{known, note_answer, read, turn};
-use crate::dispatch::album_credits::SERVICES;
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{Doing, Handover, RETRY_AFTER};
-use crate::{ConfigError, Lookups};
+use crate::providers::CREDIT_SOURCES;
 
 mod chooser;
 mod crop;
@@ -61,26 +60,17 @@ pub(crate) struct ArtworkServices {
 }
 
 impl ArtworkServices {
-    /// Those that the settings allow. `discogs` is the one that credits are fetched
-    /// through. `None` when nobody may be asked.
     pub(crate) fn new(
-        lookups: Lookups,
-        run: &ArtworkRun,
-        keys: &ArtistKeys,
-        discogs: Option<Arc<dyn PictureSource>>,
+        sources: Vec<Arc<dyn PictureSource>>,
         links: Option<Arc<dyn SubjectSource>>,
-    ) -> Result<Option<Self>, ConfigError> {
-        let policies = run.policies()?;
-        let sources = picture_sources(lookups, run, keys, discogs).unwrap_or_else(|error| {
-            warn!(%error, "nobody can be asked for pictures");
-            Vec::new()
-        });
-        Ok((!sources.is_empty()).then_some(Self {
+        policies: ArtworkPolicies,
+    ) -> Self {
+        Self {
             sources,
             links,
             policies,
             cuts_artists: cfg!(feature = "artist-pictures"),
-        }))
+        }
     }
 
     /// Those that are asked for a picture of this role. A build without a face
@@ -660,8 +650,8 @@ fn one(
         return Ok(Some(Wanted::new(record)));
     };
     let album = AlbumRef::Release { id: release.into() };
-    let sources: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
-    let lookups = core.services.online.is_some();
+    let sources: Vec<&str> = CREDIT_SOURCES.iter().map(|known| known.key).collect();
+    let lookups = core.services.providers.online.is_some();
     let Some(evidence) = library.credit_evidence(album, lookups, &sources, links_in)? else {
         return Ok(None);
     };
@@ -691,7 +681,7 @@ impl<'a> Releases<'a> {
         let (Credited { albums, .. }, stored) = read(core, library)?;
         let sources = stored.asked.keys().map(|of| of.source.clone()).collect();
         let albums = albums.into_iter().map(|album| (album.to.clone(), album));
-        let online = core.services.online.as_ref();
+        let online = core.services.providers.online.as_ref();
         let pending = online.zip(core.identifying().pending());
         let left = pending.map(|(online, (mark, pending))| {
             let left = library.yet_to_identify((&pending, online.versions()))?;
@@ -831,7 +821,7 @@ fn tally_of(
     library: &LibraryStore,
     (role, kind): (ArtworkRole, ArtworkKind),
 ) -> Result<ArtworkKindProgress, Error> {
-    let far: Vec<(ArtworkState, bool)> = match &core.services.artwork {
+    let far: Vec<(ArtworkState, bool)> = match &core.services.providers.artwork {
         Some(services) => survey(core, library, services, role)?
             .into_iter()
             .map(|(_, of)| (of.state, !matches!(of.next, Next::Nothing(_))))
@@ -875,7 +865,7 @@ pub(crate) fn look_for_people(
     library: &LibraryStore,
     people: Vec<PersonId>,
 ) -> Result<(), Error> {
-    let Some(services) = &core.services.artwork else {
+    let Some(services) = &core.services.providers.artwork else {
         return Ok(());
     };
     if services.sources_for(ArtworkRole::Person).is_empty() {
@@ -1014,7 +1004,7 @@ fn pick_opens(
 
 /// Runs until the server stops, or not at all where nobody may be asked.
 pub(crate) async fn run(core: Arc<Core>) {
-    let Some(services) = core.services.artwork.clone() else {
+    let Some(services) = core.services.providers.artwork.clone() else {
         return;
     };
     let services = Arc::new(services);
@@ -1294,7 +1284,7 @@ impl Asking<'_> {
             said = said => said,
         };
         let is_denied = said.as_ref().is_err_and(SourceError::is_denied);
-        let is_refusal = is_denied && is_asked && self.core.services.lookups.takes_token(service);
+        let is_refusal = is_denied && is_asked && self.core.services.providers.takes_token(service);
         if let Some(why) = note_answer(self.core, service, is_refusal, &said) {
             warn!(service, error = %why, "a service is not asked for pictures for now");
         }

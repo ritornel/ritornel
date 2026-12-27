@@ -95,7 +95,7 @@ impl Core {
         stores: &Stores,
         params: &IdentificationListParams,
     ) -> Result<IdentificationList, RpcError> {
-        let lookups = self.services.online.is_some();
+        let lookups = self.services.providers.online.is_some();
         self.library(stores, |library| {
             library.identifications(params, lookups).map_err(refused)
         })
@@ -160,13 +160,13 @@ impl Core {
     /// What asks MusicBrainz, unless this run or this build does not. `so` says
     /// what a listener is left with while lookups are off.
     fn lookups_on(&self, so: &str) -> Result<Online, RpcError> {
-        if self.services.musicbrainz_off {
+        if self.services.providers.musicbrainz_off {
             return Err(musicbrainz_off());
         }
-        if self.services.catalogue.is_none() {
+        if self.services.providers.catalogue.is_none() {
             return Err(RpcError::not_built("MusicBrainz"));
         }
-        self.services.online.clone().ok_or_else(|| {
+        self.services.providers.online.clone().ok_or_else(|| {
             let why = format!("online lookups are off on this server, so {so}");
             RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::LookupsOff)
         })

@@ -27,10 +27,6 @@ use ritornel_source::{AlbumSource, CreditSource, DiscSource, ExternalId, Subject
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-#[cfg(feature = "musicbrainz")]
-use crate::config::Lookups;
-#[cfg(feature = "musicbrainz")]
-use crate::crediting::CreditServices;
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{
     Doing, End, Handover, LOOK_EVERY, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of,
@@ -51,35 +47,32 @@ const STORE_AT: usize = 200;
 /// limits.
 #[derive(Debug, Clone)]
 pub(crate) struct Online {
-    releases: Arc<dyn CreditSource>,
+    pub(crate) releases: Arc<dyn CreditSource>,
     discs: Arc<dyn DiscSource>,
     albums: Arc<dyn AlbumSource>,
-    subjects: Arc<dyn SubjectSource>,
-    policy: Arc<Policy>,
+    pub(crate) subjects: Arc<dyn SubjectSource>,
+    pub(crate) policy: Arc<Policy>,
     /// What each decision is made with.
     versions: Versions,
 }
 
 impl Online {
     #[cfg(feature = "musicbrainz")]
-    pub(crate) fn new(
-        releases: Arc<dyn CreditSource>,
-        discs: Arc<dyn DiscSource>,
-        albums: Arc<dyn AlbumSource>,
-        subjects: Arc<dyn SubjectSource>,
-        policy: Arc<Policy>,
-    ) -> Self {
+    pub(crate) fn new<T>(source: Arc<T>, policy: Arc<Policy>) -> Self
+    where
+        T: CreditSource + DiscSource + AlbumSource + SubjectSource + 'static,
+    {
         let services = Services {
-            releases: &[&*releases],
-            discs: &*discs,
-            albums: &*albums,
+            releases: &[&*source],
+            discs: &*source,
+            albums: &*source,
         };
         let versions = services.versions(&policy);
         Self {
-            releases,
-            discs,
-            albums,
-            subjects,
+            releases: source.clone(),
+            discs: source.clone(),
+            albums: source.clone(),
+            subjects: source,
             policy,
             versions,
         }
@@ -104,30 +97,6 @@ impl Online {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
             Err(failed) => Ok(Err(failed)),
         }
-    }
-
-    /// Who is asked who made the albums that are identified by this. `editions`
-    /// is what is asked about the editions that the service links to, and
-    /// `lookups` says which of them is asked.
-    #[cfg(feature = "musicbrainz")]
-    pub(crate) fn credits(
-        &self,
-        editions: Option<Arc<dyn CreditSource>>,
-        lookups: Lookups,
-    ) -> CreditServices {
-        let sources = [Arc::clone(&self.releases)].into_iter().chain(editions);
-        let switches = [
-            ("musicbrainz", lookups.musicbrainz),
-            ("discogs", lookups.discogs),
-        ];
-        let off = switches.into_iter().filter(|(_, is_on)| !is_on);
-        let off = off.map(|(key, _)| key).collect();
-        CreditServices::new(sources.collect(), off, Arc::clone(&self.policy))
-    }
-
-    /// Who says what artists are and link to.
-    pub(crate) fn subjects(&self) -> Arc<dyn SubjectSource> {
-        Arc::clone(&self.subjects)
     }
 
     /// What each decision is made with.
@@ -338,7 +307,7 @@ fn look(
     left: &BTreeMap<Id, Left>,
     hold: bool,
 ) -> Result<Option<(Mark, Work)>, Error> {
-    let lookups = core.services.online.is_some();
+    let lookups = core.services.providers.online.is_some();
     let checked = core.with_library(|_, library| {
         if !lookups && !library.any_decision()? {
             return Ok(None);
@@ -371,7 +340,7 @@ fn look(
 /// answered and something decided. What was never tried is new work from then
 /// on, and has a job as any other.
 async fn retry(core: &Arc<Core>, state: &mut State) {
-    let Some(online) = core.services.online.clone() else {
+    let Some(online) = core.services.providers.online.clone() else {
         return;
     };
     let mut pass = Pass::new(core, None, online);
@@ -399,7 +368,7 @@ fn check_library(
     library: &LibraryStore,
     policy: &Policy,
 ) -> Result<Option<(Mark, Pending)>, Error> {
-    let online = core.services.online.as_ref();
+    let online = core.services.providers.online.as_ref();
     let reader = online.map(|online| online.versions.reader.as_str());
     loop {
         if core.is_scanning() {
@@ -444,7 +413,7 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>, state: &
         return;
     };
     let mut unanswered = Vec::new();
-    let end = match (cancel, core.services.online.clone()) {
+    let end = match (cancel, core.services.providers.online.clone()) {
         (Err(failed), _) => End::Failed(failed.to_string()),
         // A run that had lookups on left it.
         (_, None) => End::Cancelled,

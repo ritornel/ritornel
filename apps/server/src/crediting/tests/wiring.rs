@@ -233,3 +233,58 @@ async fn token_is_read_from_its_file_at_each_start() {
     assert_eq!(sent()[1..], ["Discogs token=NEW", "Discogs token=NEW"]);
     assert_eq!(jobs_on(&data).last().unwrap(), "succeeded");
 }
+
+fn registry(run: &mut crate::Run) -> Providers {
+    let dir = Scratch::new();
+    let policies = run.artwork.policies().unwrap();
+    Providers::new(run, policy(""), &policies, dir.path())
+}
+
+#[test]
+fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
+    let mut run = crate::Run::default();
+    let providers = registry(&mut run);
+    assert!(!providers.enabled.value);
+    assert!(providers.catalogue.is_some());
+    assert!(providers.online.is_none());
+    assert!(providers.credits.is_none());
+    assert!(providers.artwork.is_none());
+    assert!(providers.lastfm.is_some());
+    assert!(!providers.has_service("lastfm"));
+
+    run.lookups.musicbrainz = false;
+    assert!(registry(&mut run).catalogue.is_none());
+}
+
+#[tokio::test]
+async fn stopping_discogs_pictures_stops_the_same_client_for_credits() {
+    let musicbrainz = FakeMusicBrainz::start();
+    let discogs = FakeDiscogs::start();
+    let mut run = crate::Run {
+        musicbrainz: crate::MusicBrainzServer::new(Some(&musicbrainz.base_url()), Some(0)).unwrap(),
+        lookups: Lookups {
+            enabled: true,
+            musicbrainz: false,
+            ..Default::default()
+        },
+        discogs: DiscogsRun {
+            token: Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).ok(),
+            base_url: Some(discogs.base_url()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let providers = registry(&mut run);
+    assert!(providers.online.is_none());
+    assert!(providers.catalogue.is_none());
+    providers.artwork.unwrap().stop();
+    let credits = providers.credits.unwrap();
+    let source = credits.by_key("discogs").unwrap();
+    let id = ExternalId::new("discogs:release", "123");
+    let error = source
+        .release_credits(&id, Priority::Background)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Discogs lookup stopped");
+    assert!(discogs.seen().is_empty());
+}

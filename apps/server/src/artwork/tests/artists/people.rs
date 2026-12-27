@@ -727,7 +727,7 @@ async fn build_that_cannot_crop_asks_nobody() {
     rig.settled().await;
     rig.stop().await;
     let mut services = rig.fakes.services(ON, "");
-    services.artwork.as_mut().unwrap().cuts_artists = false;
+    services.providers.artwork.as_mut().unwrap().cuts_artists = false;
     (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
     rig.start();
     rig.settled().await;
@@ -751,7 +751,7 @@ async fn rule_that_is_off_is_not_gone_by() {
     let mut services = rig.fakes.services(ON, "");
     let off = "wikimedia.wikidata.on = false".parse().unwrap();
     let policy = ritornel_engine::artwork::ArtworkPolicy::effective(ArtworkRole::Person, &off);
-    services.artwork.as_mut().unwrap().policies.person = policy.unwrap();
+    services.providers.artwork.as_mut().unwrap().policies.person = policy.unwrap();
     (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
     rig.start();
     let credits = rig.read_through(1).await;

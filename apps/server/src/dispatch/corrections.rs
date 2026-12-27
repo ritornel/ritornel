@@ -6,6 +6,9 @@
 
 use std::sync::Arc;
 
+use super::playback::refused;
+use super::{Core, Stores, command_write, fingerprint, lock, revision};
+use crate::session::Session;
 use ritornel_contract::methods::{
     CurationApply, CurationLookup, LibraryEditMetadata, LibrarySetSettings, Method,
 };
@@ -17,17 +20,8 @@ use ritornel_contract::{
     PreviewShown, ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
     SetLibrarySettingsParams, Setting, UndoParams,
 };
-use ritornel_engine::identification::Policy;
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
-#[cfg(feature = "musicbrainz")]
-use ritornel_musicbrainz::MusicBrainz;
-use ritornel_source::{Catalogue, Priority};
-
-use super::playback::refused;
-use super::{Core, Stores, command_write, fingerprint, lock, revision};
-use crate::MusicBrainzServer;
-use crate::identifying::Online;
-use crate::session::Session;
+use ritornel_source::Priority;
 
 /// The library's settings, from whether a call let it be asked about.
 fn settings(lookups: Option<bool>) -> LibrarySettings {
@@ -41,50 +35,6 @@ fn settings(lookups: Option<bool>) -> LibrarySettings {
             },
         },
     }
-}
-
-/// The catalogue this build asks, and what it identifies albums by:
-/// MusicBrainz, when it is built in, for both.
-#[cfg(feature = "musicbrainz")]
-pub(crate) fn catalogue(
-    server: &MusicBrainzServer,
-    policy: Arc<Policy>,
-) -> Option<(Arc<dyn Catalogue>, Online)> {
-    match MusicBrainz::new(server) {
-        Ok(musicbrainz) => Some(services_over(musicbrainz, policy)),
-        Err(error) => {
-            tracing::warn!(%error, "MusicBrainz cannot be asked");
-            None
-        }
-    }
-}
-
-/// The two services that ask through this client: the catalogue for what a listener
-/// looks up, and what identifies albums and says what artists link to. This is the one
-/// place that makes them, so that its pace and its rests hold for all that is asked.
-#[cfg(feature = "musicbrainz")]
-pub(crate) fn services_over(
-    musicbrainz: MusicBrainz,
-    policy: Arc<Policy>,
-) -> (Arc<dyn Catalogue>, Online) {
-    let musicbrainz = Arc::new(musicbrainz);
-    let online = Online::new(
-        musicbrainz.clone(),
-        musicbrainz.clone(),
-        musicbrainz.clone(),
-        musicbrainz.clone(),
-        policy,
-    );
-    (musicbrainz, online)
-}
-
-/// The catalogue this build asks: none, in a build without MusicBrainz.
-#[cfg(not(feature = "musicbrainz"))]
-pub(crate) fn catalogue(
-    _: &MusicBrainzServer,
-    _: Arc<Policy>,
-) -> Option<(Arc<dyn Catalogue>, Online)> {
-    None
 }
 
 /// What needs MusicBrainz is refused so while the settings turn it off.
@@ -586,10 +536,10 @@ impl Core {
                 "name one album: a release or a folder",
             ));
         }
-        if self.services.musicbrainz_off {
+        if self.services.providers.musicbrainz_off {
             return Err(musicbrainz_off());
         }
-        let Some(catalogue) = self.services.catalogue.clone() else {
+        let Some(catalogue) = self.services.providers.catalogue.clone() else {
             return Err(RpcError::not_built("MusicBrainz"));
         };
         let off = || {
@@ -986,7 +936,7 @@ pub(crate) mod tests {
         let env = crate::testing::env(&[]);
         let settings = crate::config::load(scratch.path(), &Flags::default(), &env).unwrap();
         let policy = Arc::new(Policy::shipped().unwrap());
-        super::catalogue(&settings.musicbrainz, policy).map(|(catalogue, _)| catalogue)
+        crate::providers::catalogue(&settings.musicbrainz, policy).map(|(catalogue, _)| catalogue)
     }
 
     /// A hub whose library is the folder `music` in `scratch`, scanned.
@@ -996,7 +946,10 @@ pub(crate) mod tests {
         clock: Arc<dyn ritornel_engine::Clock>,
     ) -> (Arc<Core>, Scratch, Arc<Session>) {
         let services = CoreServices {
-            catalogue,
+            providers: crate::providers::Providers {
+                catalogue,
+                ..Default::default()
+            },
             ..Default::default()
         };
         scanned_with(scratch, services, clock)
@@ -1185,7 +1138,10 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         write_disc(&scratch.path().join("music/Moss Arcade/Tin Weather"));
         let services = CoreServices {
-            musicbrainz_off: true,
+            providers: crate::providers::Providers {
+                musicbrainz_off: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (core, _scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));

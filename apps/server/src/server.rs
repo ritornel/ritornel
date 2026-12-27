@@ -18,16 +18,16 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-use crate::artwork::ArtworkServices;
 use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
 #[cfg(feature = "transcode")]
 use crate::dispatch::Transcodes;
-use crate::dispatch::{Core, CoreServices, LocalMediaKey, LookupRun, OpenedStores};
+use crate::dispatch::{Core, CoreServices, LocalMediaKey, OpenedStores};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
 use crate::preparing::Steps;
+use crate::providers::Providers;
 use crate::server_json::ServerJson;
 use crate::ticket::Tickets;
 use crate::{Bounds, Error, Listen, Run, library, memory};
@@ -140,7 +140,7 @@ impl Server {
         clock: Arc<dyn Clock>,
         entropy: Arc<dyn Entropy>,
         bounds: Bounds,
-        run: Run,
+        mut run: Run,
     ) -> Result<Self, Error> {
         let dir = held.dir();
         let tickets = Tickets::new(Arc::clone(&entropy), bounds.ticket_life);
@@ -357,61 +357,23 @@ impl Server {
         let endpoint = listener.local_addr().map_err(Error::Runtime)?;
         let store = Arc::new(store);
         #[cfg(feature = "transcode")]
-        let transcodes = {
+        let (transcode_pool, encoders) = {
             let transcode_cache =
                 TranscodeCache::open(&store, &dir.cache()?, run.transcode.budget)?;
             let transcode_pool =
                 TranscodePool::new(store.inner_arc(), transcode_cache, run.transcode.workers)?;
-            Arc::new(Transcodes {
-                pool: Arc::new(transcode_pool),
-                config: run.transcode,
-                encoders: probe_encoders().await,
-                origins: run.origins,
-            })
+            (transcode_pool, probe_encoders().await)
         };
-        // A build with the test hooks identifies albums only where a test
-        // names a server. Its client sends nothing beyond loopback.
-        #[cfg(any(test, feature = "test-hooks"))]
-        let enabled = run.lookups.enabled && run.musicbrainz != crate::MusicBrainzServer::default();
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let enabled = run.lookups.enabled;
         let policy = Arc::new(run.identification.policy()?);
-        let (catalogue, online) =
-            crate::dispatch::catalogue(&run.musicbrainz, Arc::clone(&policy)).unzip();
-        let lookups = crate::Lookups {
-            enabled,
-            ..run.lookups
-        };
-        #[cfg(feature = "musicbrainz")]
-        let (discogs, of_pictures) = Some(())
-            .filter(|()| enabled && lookups.discogs)
-            .and_then(|()| run.discogs.service())
-            .unzip();
-        // Its releases are found by MusicBrainz's links.
-        #[cfg(not(feature = "musicbrainz"))]
-        let of_pictures = None;
-        #[cfg(feature = "musicbrainz")]
-        let credits = online
-            .as_ref()
-            .filter(|_| enabled)
-            .map(|online| online.credits(discogs, lookups));
-        #[cfg(not(feature = "musicbrainz"))]
-        let credits = None;
-        let links = online.as_ref().filter(|_| run.lookups.musicbrainz);
-        let artwork = ArtworkServices::new(
-            lookups,
-            &run.artwork,
-            &run.artist_keys,
-            of_pictures,
-            links.map(crate::identifying::Online::subjects),
-        )?;
-        let lookups = LookupRun::new(
-            lookups,
-            &run.musicbrainz,
-            &run.discogs,
-            &run.artist_keys,
-            &run.origins,
-        );
+        let policies = run.artwork.policies()?;
+        let providers = Providers::new(&mut run, Arc::clone(&policy), &policies, dir.root());
+        #[cfg(feature = "transcode")]
+        let transcodes = Arc::new(Transcodes {
+            pool: Arc::new(transcode_pool),
+            config: run.transcode,
+            encoders,
+            origins: run.origins,
+        });
         let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
@@ -429,15 +391,9 @@ impl Server {
                 fail_after_ingest: run.playback.fail_after_ingest,
                 #[cfg(any(test, feature = "test-hooks"))]
                 audio_pace: run.audio_pace,
-                lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
-                musicbrainz_off: !run.lookups.musicbrainz,
-                catalogue: catalogue.filter(|_| run.lookups.musicbrainz),
-                online: online.filter(|_| enabled && run.lookups.musicbrainz),
-                credits,
-                artwork,
-                artwork_policies: Some(run.artwork.policies()?),
+                providers,
+                artwork_policies: Some(policies),
                 suggested_covers: run.artwork.changes.suggested_covers,
-                lookups,
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),

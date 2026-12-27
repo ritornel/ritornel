@@ -143,7 +143,7 @@ async fn nothing_there_is_asked_again_after_its_days() {
         rig.status()["kinds"][0]["states"],
         json!([{"state": "absent", "count": 1}])
     );
-    let services = rig.core.services.artwork.clone().unwrap();
+    let services = rig.core.services.providers.artwork.clone().unwrap();
     let plan = plan(&rig.core, &services).unwrap();
     let ahead = plan.asks_again.unwrap() - Instant::now();
     let days = Duration::from_secs(30 * 24 * 60 * 60);

@@ -14,10 +14,10 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::data_dir::DataDir;
-use crate::dispatch::corrections::services_over;
 use crate::dispatch::corrections::tests::{DISC, aiff, fitting_reply, scanned_with, write_disc_as};
-use crate::dispatch::{CoreServices, OpenedStores, catalogue};
+use crate::dispatch::{CoreServices, OpenedStores};
 use crate::jobs::Worker;
+use crate::providers::{catalogue, services_over};
 use crate::session::{Session, SessionGrant};
 use crate::testing::Scratch;
 
@@ -63,8 +63,11 @@ fn services(fake: &FakeMusicBrainz, overrides: &str) -> CoreServices {
     let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
     let (catalogue, online) = services_over(musicbrainz, policy(overrides));
     CoreServices {
-        catalogue: Some(catalogue),
-        online: Some(online),
+        providers: crate::providers::Providers {
+            catalogue: Some(catalogue),
+            online: Some(online),
+            ..Default::default()
+        },
         ..CoreServices::default()
     }
 }
@@ -157,7 +160,7 @@ impl Rig {
     async fn crash_to(&mut self, overrides: &str, lookups: bool) {
         self.overrides = overrides.to_owned();
         let mut services = services(&self.fake, overrides);
-        services.online = services.online.filter(|_| lookups);
+        services.providers.online = services.providers.online.filter(|_| lookups);
         if let Some((worker, task)) = self.running.take() {
             task.abort();
             let _ = task.await;
@@ -272,7 +275,7 @@ impl Rig {
         let cancel = self
             .core
             .with_stores(|stores| stores.server().job_cancel(1, stop).unwrap());
-        let online = self.core.services.online.clone().unwrap();
+        let online = self.core.services.providers.online.clone().unwrap();
         Pass::new(&self.core, Some((1, cancel.unwrap())), online)
     }
 
@@ -900,13 +903,19 @@ async fn album_that_gains_a_log_is_identified_by_it() {
 async fn job_and_listener_ask_through_one_client() {
     let rig = Rig::new("");
     let evidence = rig.read().releases.remove(0).1;
-    let online = rig.core.services.online.clone().unwrap();
+    let online = rig.core.services.providers.online.clone().unwrap();
     online
         .identify(&evidence, &mut 0, &mut Vec::new())
         .await
         .unwrap()
         .unwrap();
-    rig.core.services.catalogue.as_ref().unwrap().stop();
+    rig.core
+        .services
+        .providers
+        .catalogue
+        .as_ref()
+        .unwrap()
+        .stop();
     let ended = online
         .identify(&evidence, &mut 0, &mut Vec::new())
         .await
@@ -1247,9 +1256,13 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
         std::fs::write(data.join("config.toml"), file).unwrap();
         let server = served(&data, no_lookups).await;
         let services = &server.core().services;
-        assert!(services.online.is_none(), "{file}");
+        assert!(services.providers.online.is_none(), "{file}");
         // Only without MusicBrainz does a listener's lookup ask nobody either.
-        assert_eq!(services.catalogue.is_none(), *file == without, "{file}");
+        assert_eq!(
+            services.providers.catalogue.is_none(),
+            *file == without,
+            "{file}"
+        );
         server.stop().await.unwrap();
     }
     assert_eq!((outcomes(&data).len(), jobs_on(&data)), (0, (0, 0)));
@@ -1296,8 +1309,8 @@ async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
         std::fs::write(scratch.path().join("config.toml"), file).unwrap();
         let server = served(scratch.path(), false).await;
         let services = &server.core().services;
-        assert_eq!(services.online.is_some(), identifies, "{file}");
-        let catalogue = services.catalogue.as_ref().unwrap();
+        assert_eq!(services.providers.online.is_some(), identifies, "{file}");
+        let catalogue = services.providers.catalogue.as_ref().unwrap();
         let question = catalogue.disc(DISC);
         let asked = catalogue.ask(&question, Priority::Interactive);
         assert_eq!(
@@ -1695,7 +1708,7 @@ async fn decisions_are_due_after_thirty_seconds_or_two_hundred() {
         step: Some("disc_id"),
         decision: ritornel_engine::identification::Decision::Tie(Vec::new()),
     };
-    let versions = rig.core.services.online.clone().unwrap().versions;
+    let versions = rig.core.services.providers.online.clone().unwrap().versions;
     let tie = tie.into_stored(&read.releases[0].1, versions).unwrap();
     let batch = |count: u8| {
         let all = (0..count).map(|number| (Id::from_bytes([number; 16]), tie.clone()));
@@ -1923,7 +1936,7 @@ async fn resumed_job_cancelled_during_a_scan_waits_for_the_hour() {
 #[tokio::test]
 async fn library_is_not_read_for_no_decision_with_lookups_off() {
     let mut rig = Rig::new("");
-    let versions = rig.core.services.online.clone().unwrap().versions;
+    let versions = rig.core.services.providers.online.clone().unwrap().versions;
     rig.crash_to("", false).await;
     let look = || look(&rig.core, &policy(""), None, &BTreeMap::new(), false).unwrap();
     assert_eq!(look(), None);

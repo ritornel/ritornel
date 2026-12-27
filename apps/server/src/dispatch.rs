@@ -109,7 +109,6 @@ pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
-pub(crate) use corrections::catalogue;
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
 pub(crate) use external::Slot;
@@ -117,11 +116,11 @@ pub(crate) use external::Slot;
 pub(crate) use external::follow_devices;
 use lists::Fanout;
 pub use lists::NoCover;
-pub(crate) use lookups::LookupRun;
 pub use playback::LocalMediaKey;
 #[cfg(feature = "media-session")]
 pub(crate) use playback::repeat_of;
 pub(crate) use settings::StartUp;
+pub(crate) use settings::set_by;
 
 /// Client-supplied log text stays readable on a single line in a terminal.
 struct LogText<'a>(&'a str);
@@ -264,7 +263,8 @@ impl Stores {
 
 /// Immutable service handles and startup configuration wired once into
 /// [`Core::new`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct CoreServices {
     pub(crate) bounds: Bounds,
     pub(crate) private_port: Option<u16>,
@@ -274,28 +274,13 @@ pub(crate) struct CoreServices {
     pub(crate) audio_pace: Option<Duration>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fail_after_ingest: bool,
-    pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
-    /// Whether the settings turn MusicBrainz off, so that there is no
-    /// catalogue in a build that has one.
-    pub(crate) musicbrainz_off: bool,
-    pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
-    /// What the library's albums are identified by, over the catalogue's own
-    /// client where that is the same service. None when online lookups are off
-    /// for this run, or it has no service to ask.
-    pub(crate) online: Option<crate::identifying::Online>,
-    /// Who is asked who made the library's albums. None when `online` is.
-    pub(crate) credits: Option<crate::crediting::CreditServices>,
-    /// Who is asked for pictures. None when online lookups are off for this run, or
-    /// nobody may be asked.
-    pub(crate) artwork: Option<crate::artwork::ArtworkServices>,
+    pub(crate) providers: crate::providers::Providers,
     /// Which picture comes before which, also with lookups off. None are the policies
     /// as shipped.
     pub(crate) artwork_policies: Option<crate::covers::ArtworkPolicies>,
     /// Whether covers are looked for by suggested matches. The library is told as it is
     /// opened, and goes by it also with lookups off.
     pub(crate) suggested_covers: bool,
-    /// What the settings have of all three.
-    pub(crate) lookups: LookupRun,
     /// What albums are identified by, and what tells whether a linked release is
     /// the same one, also with lookups off.
     pub(crate) policy: Option<Arc<ritornel_engine::identification::Policy>>,
@@ -1395,7 +1380,7 @@ impl Core {
         if self.has_player() {
             capabilities.push(capability::PLAYBACK.to_owned());
         }
-        if self.services.catalogue.is_some() {
+        if self.services.providers.catalogue.is_some() {
             capabilities.push(capability::CURATION_LOOKUP.to_owned());
         }
         if cfg!(feature = "lastfm") && matches!(role, ServerRole::Hub) {
@@ -1609,15 +1594,7 @@ impl Core {
     pub(crate) fn close_client_sessions(&self) {
         let mut sessions = lock(&self.sessions);
         sessions.closed = true;
-        if let Some(catalogue) = &self.services.catalogue {
-            catalogue.stop();
-        }
-        if let Some(credits) = &self.services.credits {
-            credits.stop();
-        }
-        if let Some(artwork) = &self.services.artwork {
-            artwork.stop();
-        }
+        self.services.providers.stop();
         for session in sessions.open.values() {
             session.close();
         }
@@ -2504,7 +2481,7 @@ impl Core {
             }
             MethodId::AlbumsList => {
                 self.run_stored::<methods::AlbumsList>(external, params, |stores, p| {
-                    let lookups = self.services.online.is_some();
+                    let lookups = self.services.providers.online.is_some();
                     self.read_list(stores, |l| l.list_albums(&p, lookups))
                 })
             }
@@ -2520,7 +2497,7 @@ impl Core {
             }
             MethodId::AlbumsLocate => {
                 self.run_stored::<methods::AlbumsLocate>(external, params, |stores, p| {
-                    let lookups = self.services.online.is_some();
+                    let lookups = self.services.providers.online.is_some();
                     self.read_list(stores, |l| l.locate_album(&p, lookups))
                 })
             }

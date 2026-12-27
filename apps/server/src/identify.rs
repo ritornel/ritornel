@@ -46,7 +46,7 @@ use serde::Serialize;
 
 use crate::config::{self, Flags};
 use crate::data_dir::{self, HeldDir};
-use crate::dispatch::corrections::services_over;
+use crate::providers::services_over;
 use crate::{Env, Error};
 
 /// The arguments of `ritornel-server identify`. The data directory has no

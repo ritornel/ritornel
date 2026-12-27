@@ -15,7 +15,6 @@ ritornel-source ◄── ritornel-musicbrainz ◄── ritornel-server (featur
 ritornel-source ◄── ritornel-discogs ◄── ritornel-server (feature = "discogs")
 ritornel-source ◄── ritornel-itunes ◄── ritornel-server (feature = "itunes")
 ritornel-source ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wikimedia ◄── ritornel-server (feature = "artist-pictures")
-ritornel-source ◄── ritornel-fanarttv, ritornel-theaudiodb, ritornel-wikimedia   (not linked by the server yet)
 ```
 
 This boundary is checked in CI by `scripts/check-deps.py`:
@@ -29,9 +28,17 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 - `ritornel-discogs`, `ritornel-itunes`, `ritornel-fanarttv`, `ritornel-theaudiodb` and `ritornel-wikimedia` each depend only on `ritornel-source` among workspace crates and never link `rusqlite`, and `ritornel-engine` never depends on any of them. `ritornelctl`, `ritornel-client` and the desktop app link none of the last four, and neither does the server built for iOS.
 - `ritornel-server --no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats`, the headless hub, links none of `ritornel-lastfm`, `scrobl`, `ritornel-device-zune`, `mtp-rs`, `mdns-sd`, `souvlaki`, `zbus`, `cpal`, `alsa`, or `alsa-sys`.
 
+### Provider registry
+
+At startup, `Providers` in `apps/server/src/providers.rs` builds the clients and the inventory for `lookups.status` from the same settings. The inventory includes disabled services and services missing credentials. The album page uses `CREDIT_SOURCES` for names, links and role vocabulary even when the server cannot make a new request.
+
+MusicBrainz shares one client across manual corrections, identification, credits and artist links. Turning off automatic lookups leaves the catalogue available for manual corrections. Turning off MusicBrainz disables the catalogue too. Stored links can still identify editions to ask Discogs about. Discogs shares one client across credits and pictures. The Cover Art Archive has its own client.
+
+The registry also holds Last.fm. Its account, import jobs, Now Playing and scrobble delivery run independently of the lookup switches and stay out of `lookups.status`.
+
 ## Traits and storage boundary
 
-`crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins. Six plugin traits exist today:
+`crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins. The traits divide the work by capability.
 
 - **`HistorySource`** (`sync<'a>(&'a self, sink: &'a mut dyn Sink, full: bool) -> BoxFuture<'a, Result<Synced, Error>>`) — Reads plays and loved tracks from an external source and delivers them in batches to the core.
 - **`Catalogue`** (`description() -> &Description`, `disc(disc_id) -> Question`, `ask<'a>(&'a self, question: &'a Question, priority: Priority) -> BoxFuture<'a, Result<Reply, Error>>`) — Its `Description` gives the stable key its replies are stored under, its display name, and the pace and concurrency in force. `ask` asks a catalogue one question and returns its `Reply`: the HTTP status (200, or 404 for a thing it does not know) and the JSON body (verbatim for a single-page reply, or with paged `releases` merged). `Priority` says whether a listener waits for the answer (`Interactive`) or nobody does (`Background`), and the catalogue sends the first kind first. It only fetches: the core keeps the reply and reads it itself (see [`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
@@ -132,7 +139,7 @@ Every request goes through one limiter, 1.1 seconds apart, which stays within th
 
 ### Pictures
 
-A `PictureSource` tells which pictures of an album or an artist its service has. `picture_sources` (`apps/server/src/covers.rs`) says which of them the settings allow, and a background task asks them (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)).
+A `PictureSource` tells which pictures of an album or an artist its service has. The provider registry says which of them the settings allow, and a background task asks them (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)).
 
 A source is asked by a `PictureKey`: an ID, a barcode with the artist and title of its release, or an artist and title alone. `takes` says whether it can be asked by one, and a key that it does not take is refused before anything is sent. What it finds are offers, in the service's own order. None is an answer, and a failure is an `Error`. A source chooses nothing and writes nothing. Each `PictureOffer` has:
 
@@ -243,7 +250,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 
 #### Switches
 
-`coverartarchive`, `itunes`, `itunes_names`, `fanarttv`, `theaudiodb` and `wikimedia` stand in `[lookups]` beside `musicbrainz` and `discogs` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)). Each is on when it is absent. A source whose switch is off is not in what `picture_sources` gives. `itunes_names = false` leaves iTunes there, and it does not take names.
+`coverartarchive`, `itunes`, `itunes_names`, `fanarttv`, `theaudiodb` and `wikimedia` stand in `[lookups]` beside `musicbrainz` and `discogs` (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)). Each is on when it is absent. The registry skips the client for a picture source whose switch is off. `itunes_names = false` leaves iTunes there, and it does not take names.
 
 ## Devices
 
@@ -317,9 +324,9 @@ An `AlbumSource` answers with one request each. A search tells of each release (
 | `crates/ritornel-musicbrainz` | MusicBrainz as a `Catalogue`, a `CreditSource`, a `DiscSource` and an `AlbumSource`, on `reqwest` with rustls running asynchronously on the caller's Tokio runtime: a disc ID lookup (`DISC_INCLUDES`, CD stubs off) and a release's credits (`RELEASE_INCLUDES`) under the User-Agent `Ritornel/<version> ( https://ritornel.app )`, requests at least 1.1 seconds apart unless the server's settings give another pace. Has the Cover Art Archive too, as a `PictureSource` with a client of its own. Exposes a `fake` feature providing a loopback mock server for tests. |
 | `crates/ritornel-discogs` | Discogs as a `CreditSource`, `EditionSource` and `PictureSource`, over the shared client, with the listener's own token. Exposes a `fake` feature providing a loopback mock server for tests. `discogs` in `ritornel-server`, `ritornel-discogs/fake` in its test harness, for the credits of editions. |
 | `crates/ritornel-itunes` | Apple's search service as a `PictureSource`, over the shared client. Its `fake` feature keeps a test build's requests on loopback. |
-| `crates/ritornel-fanarttv` | Fanart.tv as a `PictureSource` of artists, over the shared client. Its `fake` feature does the same. No server feature adds it yet. |
-| `crates/ritornel-theaudiodb` | TheAudioDB as a `PictureSource` of artists, over the shared client. Its `fake` feature does the same. No server feature adds it yet. |
-| `crates/ritornel-wikimedia` | Wikidata and Wikimedia Commons as one `PictureSource` of artists and credited people, over the shared client. Its `fake` feature does the same. No server feature adds it yet. |
+| `crates/ritornel-fanarttv` | Fanart.tv as a `PictureSource` of artists, over the shared client. Its `fake` feature does the same. |
+| `crates/ritornel-theaudiodb` | TheAudioDB as a `PictureSource` of artists, over the shared client. Its `fake` feature does the same. |
+| `crates/ritornel-wikimedia` | Wikidata and Wikimedia Commons as one `PictureSource` of artists and credited people, over the shared client. Its `fake` feature does the same. |
 | `ritornel-server` feature `musicbrainz` | Default-on feature (`dep:ritornel-musicbrainz`) that gives the server a catalogue for `curation.lookup`. The hub is built with it. Without it, `curation.lookup` answers `unsupported` with the reason `not_built`. |
 | `ritornel-server` feature `lastfm` | Default-on feature (`dep:ritornel-lastfm`) that wires Last.fm sign-in, sync jobs, Now Playing, and scrobbling into `apps/server`. Disabling it removes all Last.fm and `scrobl` code from the binary. |
 | `ritornel-server` feature `itunes` | Default-on feature (`dep:ritornel-itunes`) that adds iTunes to the sources of covers. The hub is built with it. |

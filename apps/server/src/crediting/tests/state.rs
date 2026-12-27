@@ -633,7 +633,7 @@ async fn each_source_of_editions_keeps_its_own_choice() {
     let press = Arc::new(Press::default());
     let with_press = |rig: &mut Rig| {
         let mut services = services(&rig.musicbrainz, &rig.discogs, With::Token);
-        let credits = services.credits.as_mut().unwrap();
+        let credits = services.providers.credits.as_mut().unwrap();
         credits
             .sources
             .push(Arc::clone(&press) as Arc<dyn CreditSource>);

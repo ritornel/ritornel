@@ -13,17 +13,17 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::config::{MusicBrainzServer, Origins};
 use crate::covers::PolicyChanges;
 use crate::crediting::DiscogsRun;
 use crate::crediting::tests::{described, edition, printed};
-use crate::dispatch::corrections::services_over;
+use crate::dispatch::CoreServices;
 use crate::dispatch::corrections::tests::scanned_with;
-use crate::dispatch::{CoreServices, LookupRun};
 use crate::identifying::tests::{policy, release_id, reopened, until, write_tagged};
 use crate::jobs::Worker;
+use crate::providers::{Providers, services_over};
 use crate::session::Session;
 use crate::testing::Scratch;
+use crate::{ArtistKeys, ArtworkRun, Lookups, Run};
 
 mod artists;
 mod changes;
@@ -215,50 +215,36 @@ impl Fakes {
 
     /// Those of a listener who has no token for Discogs.
     fn services_without_token(&self) -> CoreServices {
-        let (musicbrainz, discogs) = (MusicBrainzServer::default(), DiscogsRun::default());
-        CoreServices {
-            artwork: ArtworkServices::new(ON, &self.artwork(""), &Self::keys(), None, None)
-                .unwrap(),
-            lookups: LookupRun::new(
-                ON,
-                &musicbrainz,
-                &discogs,
-                &Self::keys(),
-                &Origins::default(),
-            ),
-            ..self.services(ON, "")
-        }
+        self.with_discogs(ON, "", DiscogsRun::default())
     }
 
     fn services(&self, lookups: Lookups, policy_of: &str) -> CoreServices {
-        let asked = MusicBrainz::on_loopback(&self.musicbrainz.base_url()).unwrap();
-        let (catalogue, online) = services_over(asked, policy(self.identification));
         let token = |_: &str| Some("SENTINEL".to_owned());
         let discogs = DiscogsRun {
             token: ritornel_discogs::Token::find(token, Path::new("")).ok(),
             base_url: Some(self.discogs.base_url()),
             ..DiscogsRun::default()
         };
-        let (editions, pictures) = discogs.service().unwrap();
-        let credits = online.credits(Some(editions), lookups);
-        let run = self.artwork(policy_of);
-        let links = lookups.musicbrainz.then(|| online.subjects());
+        self.with_discogs(lookups, policy_of, discogs)
+    }
+
+    fn with_discogs(&self, lookups: Lookups, policy_of: &str, discogs: DiscogsRun) -> CoreServices {
+        let asked = MusicBrainz::on_loopback(&self.musicbrainz.base_url()).unwrap();
+        let policy = policy(self.identification);
+        let source = services_over(asked, Arc::clone(&policy));
+        let run = Run {
+            lookups,
+            discogs,
+            artwork: self.artwork(policy_of),
+            artist_keys: Self::keys(),
+            ..Run::default()
+        };
+        let policies = run.artwork.policies().unwrap();
         CoreServices {
-            catalogue: Some(catalogue),
-            online: (lookups.enabled && lookups.musicbrainz).then_some(online),
-            credits: lookups.enabled.then_some(credits),
-            artwork: ArtworkServices::new(lookups, &run, &Self::keys(), Some(pictures), links)
-                .unwrap(),
-            artwork_policies: Some(run.policies().unwrap()),
-            suggested_covers: run.changes.suggested_covers,
-            lookups: LookupRun::new(
-                lookups,
-                &MusicBrainzServer::default(),
-                &discogs,
-                &Self::keys(),
-                &Origins::default(),
-            ),
-            policy: Some(policy(self.identification)),
+            providers: Providers::lookups(&run, Some(source), &policies),
+            artwork_policies: Some(policies),
+            suggested_covers: self.suggested_covers,
+            policy: Some(policy),
             ..CoreServices::default()
         }
     }
@@ -439,7 +425,7 @@ impl Rig {
             };
             let before = mark();
             let seen = self.core.identifying().pending().map(|(mark, _)| mark);
-            if self.core.services.online.is_some() && (seen.is_none() || seen != before) {
+            if self.core.services.providers.online.is_some() && (seen.is_none() || seen != before) {
                 return false;
             }
             let status = self.call("lookups.status", json!({}));
@@ -449,7 +435,7 @@ impl Rig {
             };
             let credits = status["credits"]["services"].as_array().unwrap();
             let is_owed = |of: &Value| of["outstanding"] != 0;
-            let services = self.core.services.artwork.clone();
+            let services = self.core.services.providers.artwork.clone();
             let is_left = services.is_some_and(|of| {
                 let plan = plan(&self.core, &of).unwrap();
                 !plan.now.is_empty() || !plan.picks.is_empty()
@@ -1291,5 +1277,92 @@ impl Rig {
         let scan = json!({"commandId": CommandId::from(self.core.new_id().unwrap()),
             "sourceId": sources["sources"][0]["sourceId"]});
         self.call("library.scan", scan);
+    }
+}
+
+mod registration {
+    use super::*;
+
+    /// The keys of the services that are left once `off` has turned switches off.
+    fn allowed(off: impl Fn(&mut Lookups)) -> Vec<&'static str> {
+        sources(off).iter().map(|of| of.description().key).collect()
+    }
+
+    fn sources(off: impl Fn(&mut Lookups)) -> Vec<Arc<dyn PictureSource>> {
+        let token =
+            ritornel_discogs::Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
+
+        let mut lookups = Lookups {
+            enabled: true,
+            ..Lookups::default()
+        };
+        off(&mut lookups);
+        // Nothing is sent there.
+        let nowhere = Some("http://127.0.0.1:9/".to_owned());
+        let run = ArtworkRun {
+            coverartarchive_url: nowhere.clone(),
+            itunes_url: nowhere.clone(),
+            fanarttv_url: nowhere.clone(),
+            theaudiodb_url: nowhere.clone(),
+            wikimedia_url: nowhere,
+            ..ArtworkRun::default()
+        };
+        let run = Run {
+            lookups,
+            artwork: run,
+            artist_keys: Fakes::keys(),
+            discogs: DiscogsRun {
+                token: Some(token),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let policies = run.artwork.policies().unwrap();
+        let providers = Providers::lookups(&run, None, &policies);
+        providers
+            .artwork
+            .map(|artwork| artwork.sources)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn each_service_has_a_switch() {
+        type Switch = fn(&mut Lookups) -> &mut bool;
+        let switches: [(&str, Switch); 6] = [
+            ("coverartarchive", |of| &mut of.coverartarchive),
+            ("itunes", |of| &mut of.itunes),
+            ("fanarttv", |of| &mut of.fanarttv),
+            ("theaudiodb", |of| &mut of.theaudiodb),
+            ("wikimedia", |of| &mut of.wikimedia),
+            ("discogs", |of| &mut of.discogs),
+        ];
+        let all = switches.map(|(key, _)| key);
+        assert_eq!(allowed(|_| ()), all);
+        assert_eq!(allowed(|of| of.enabled = false), [""; 0]);
+        for (off, switch) in switches {
+            let left: Vec<_> = all.into_iter().filter(|key| *key != off).collect();
+            assert_eq!(allowed(|of| *switch(of) = false), left);
+        }
+    }
+
+    /// A key that a service does not take is refused before anything is sent.
+    #[test]
+    fn switch_for_names_leaves_barcodes() {
+        let (artist, title) = ("Moss Arcade".to_owned(), "Low Tide".to_owned());
+        let names = PictureKey::Names {
+            artist: artist.clone(),
+            title: title.clone(),
+        };
+        let barcode = PictureKey::Barcode {
+            barcode: "700000000012".to_owned(),
+            artist,
+            title,
+        };
+        let taken = |by_names: bool, key| {
+            let sources = sources(|of| of.itunes_names = by_names);
+            sources.iter().filter(|of| of.takes(key)).count()
+        };
+        assert_eq!((taken(true, &names), taken(true, &barcode)), (1, 1));
+        assert_eq!((taken(false, &names), taken(false, &barcode)), (0, 1));
     }
 }

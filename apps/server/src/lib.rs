@@ -66,6 +66,7 @@ mod outbox;
 mod platform;
 mod playback;
 mod preparing;
+mod providers;
 mod search_warm;
 mod serve;
 mod server;
