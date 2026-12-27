@@ -29,8 +29,8 @@ use tracing::{debug, warn};
 
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{
-    Doing, End, Handover, LOOK_EVERY, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of,
-    carried, ended_by, finish, start_job,
+    Doing, End, Handover, LOOK_EVERY, RETRY_AFTER, Running, cancel_of, carried, ended_by, finish,
+    start_job,
 };
 
 /// The kind of the job, as it is stored.
@@ -97,6 +97,13 @@ impl Online {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
             Err(failed) => Ok(Err(failed)),
         }
+    }
+
+    fn blocked(&self, core: &Core) -> Option<Option<Instant>> {
+        let now = Instant::now();
+        let key = self.releases.description().key;
+        let opens = lock(&core.crediting().trouble).opens(now, key);
+        (opens != Some(now)).then_some(opens)
     }
 
     /// What each decision is made with.
@@ -222,6 +229,8 @@ enum Work {
     None,
     /// Releases that no job has had. A job was started, unless on hold.
     New,
+    /// The shared circuit is open or the operator has paused requests.
+    Blocked(Option<Instant>),
     /// Only what a job or a retry left.
     Left,
 }
@@ -280,6 +289,7 @@ async fn look_again(core: &Arc<Core>, policy: &Arc<Policy>, state: &mut State) -
             state.seen = Some(mark);
             state.retry_at = match work {
                 Work::None => None,
+                Work::Blocked(until) => until,
                 Work::New => Some(hold.unwrap_or(in_an_hour)),
                 Work::Left => Some(state.retry_at.unwrap_or(in_an_hour)),
             };
@@ -323,6 +333,11 @@ fn look(
     };
     if !lookups || pending.is_empty() {
         return Ok(Some((mark, Work::None)));
+    }
+    if let Some(online) = core.services.providers.online.as_ref()
+        && let Some(until) = online.blocked(core)
+    {
+        return Ok(Some((mark, Work::Blocked(until))));
     }
     for (release, evidence) in &pending {
         let had = left.get(release).map(|of| of.evidence);
@@ -588,6 +603,11 @@ impl Pass {
         if let Some(stop) = self.running.is_stopped() {
             return Err(stop);
         }
+        if let Ok(Err(failed)) = &found
+            && failed.error.is_held()
+        {
+            return Err(End::Failed(failed.error.to_string()));
+        }
         self.running.progress.done += 1;
         let mut end = Ok(());
         match found.map_err(|failed| End::Failed(failed.to_string()))? {
@@ -602,7 +622,7 @@ impl Pass {
                 debug!(release = %release, step, %error, "a release was not identified");
                 let album = evidence.album.names.first().map_or("", String::as_str);
                 self.running.progress.failed += 1;
-                if *unanswered >= UNANSWERED_IN_A_ROW {
+                if self.online.blocked(&self.running.core).is_some() {
                     end = Err(End::Failed(error.to_string()));
                 }
                 self.failed

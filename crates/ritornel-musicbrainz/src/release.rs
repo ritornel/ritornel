@@ -484,9 +484,13 @@ pub(crate) fn identity(scheme: &str, id: &str) -> Option<ExternalId> {
     is_mbid(id).then(|| ExternalId::new(scheme, id.to_ascii_lowercase()))
 }
 
-/// Over the client and the limiter that disc lookups use, so stopping
+/// Over the client and the gate that disc lookups use, so stopping
 /// either stops both.
 impl CreditSource for MusicBrainz {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &self.description
     }
@@ -508,7 +512,7 @@ impl CreditSource for MusicBrainz {
         release: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>> {
-        Box::pin(self.ask_release(release, priority))
+        self.client.operation(self.ask_release(release, priority))
     }
 
     fn stop(&self) {
@@ -541,7 +545,6 @@ impl MusicBrainz {
         let path = format!("release/{}?inc={RELEASE_INCLUDES}&fmt=json", release.value);
         let mut lookup = self.client.join(priority);
         let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
-        drop(lookup);
         if is_not_found(&reply)? {
             return Ok(None);
         }

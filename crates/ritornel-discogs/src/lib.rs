@@ -154,7 +154,6 @@ impl Discogs {
         let path = format!("releases/{}", id_in(RELEASE, release)?);
         let mut lookup = self.client.join(priority);
         let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
-        drop(lookup);
         if reply.status == 404 {
             return Ok(None);
         }
@@ -317,6 +316,10 @@ fn offer_of(id: &ExternalId, page: Option<String>, picture: &Picture) -> Picture
 }
 
 impl CreditSource for Discogs {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &'static Description {
         &DESCRIPTION
     }
@@ -338,7 +341,7 @@ impl CreditSource for Discogs {
         release: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>> {
-        Box::pin(self.ask_release(release, priority))
+        self.client.operation(self.ask_release(release, priority))
     }
 
     fn editions(&self) -> Option<&dyn EditionSource> {
@@ -360,11 +363,15 @@ impl EditionSource for Discogs {
         album: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Vec<Edition>>, Error>> {
-        Box::pin(self.ask_editions(album, priority))
+        self.client.operation(self.ask_editions(album, priority))
     }
 }
 
 impl PictureSource for Discogs {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &DESCRIPTION
     }
@@ -380,7 +387,7 @@ impl PictureSource for Discogs {
         key: &'a PictureKey,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        Box::pin(self.ask_artist(key, priority))
+        self.client.operation(self.ask_artist(key, priority))
     }
 
     /// The picture that Discogs shows for the release: the main one, or the first
@@ -399,7 +406,8 @@ impl PictureSource for Discogs {
         offer: &'a PictureOffer,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
-        Box::pin(async move { self.client.join(priority).picture(&offer.address).await })
+        self.client
+            .operation(async move { self.client.join(priority).picture(&offer.address).await })
     }
 
     fn stop(&self) {

@@ -164,6 +164,7 @@ pub use ritornel_history::{
     DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA, SendingTo,
 };
 pub use ritornel_store::ops::unsigned;
+pub use ritornel_store::provider_state;
 pub use ritornel_store::{
     BackupFailed, BackupTaken, Changed, Client, Clock, Command, CommitHook, Committed, Entropy,
     Error, Fingerprint, HubLink, InvalidationSet, Job, JobCancel, JobState, JobStop, LibraryMeta,

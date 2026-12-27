@@ -169,7 +169,8 @@ sql_row! {
 #[derive(Debug)]
 pub struct ServerStore {
     location: Location,
-    writer: Writer,
+    pub(crate) writer: Writer,
+    pub(crate) pauses: crate::provider_state::Pauses,
     reader: Reader,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
@@ -222,7 +223,9 @@ impl ServerStore {
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
         location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);
+        let pauses = reader.call(crate::provider_state::Pauses::load)?;
         Ok(Self {
+            pauses,
             location,
             writer,
             reader,
@@ -260,7 +263,9 @@ impl ServerStore {
         };
         location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);
+        let pauses = reader.call(crate::provider_state::Pauses::load)?;
         Ok(Self {
+            pauses,
             location,
             writer,
             reader,

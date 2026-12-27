@@ -42,7 +42,7 @@ One task looks for pictures beside the ones that identify albums and fetch credi
 
 **A cover that a listener picked** and that the cache does not have goes before all albums ([The listener's choice](#the-listeners-choice)).
 
-**It has no job.** `lookups.status` says how far it is (["Lookups status" in `docs/internals/contract.md`](contract.md#lookups-status)), and only the switches stop it, at a restart.
+**It has no job.** `lookups.status` says how far it is (["Lookups status" in `docs/internals/contract.md`](contract.md#lookups-status)), and the shared gate checks pauses and deadlines at each send.
 
 The policy can be changed in `config.toml`. What cannot be used stops the start:
 
@@ -172,7 +172,7 @@ A listener can see every cover that there is for an album, also for one with art
 
 **`artwork.look` asks everybody** (`artwork/look.rs`). The background task stops at the first cover and passes over an album that has art. A look asks by every key that has no answer, or one that is too old, and downloads every picture that was offered, so that its size is the picture's own and the same picture is known as such.
 
-- **It goes before the background task,** which waits until no look is under way and sends nothing that it had planned before. Each service is asked for one thing after another, and the services at the same time. Its requests have `Priority::Interactive`.
+- **It goes before the background task,** which waits until no look is under way and sends nothing that it had planned before. Each service is asked for one thing after another, and the services at the same time. Explicit looks have `Priority::Interactive`. The automatic task uses `Priority::InView` for the current page.
 - **It keeps to the same limits:** the turns, the hour's rest and a refused token. It tries again what failed for this album within the hour, once.
 - **A second look at the same album joins the first.** What is under way or stored by then is not asked for again, and what failed is tried once more.
 - **What an artist links to is asked for first.** The services that are asked by it, or whose pictures are judged by it, follow in the same look. Every key is `asking` until it was said, also where it was known before and is only asked for again.

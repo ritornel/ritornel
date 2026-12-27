@@ -168,6 +168,10 @@ fn is_disc_id(text: &str) -> bool {
 }
 
 impl Catalogue for MusicBrainz {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &self.description
     }
@@ -185,7 +189,7 @@ impl Catalogue for MusicBrainz {
         question: &'a Question,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Reply, Error>> {
-        Box::pin(self.ask_disc(question, priority))
+        self.client.operation(self.ask_disc(question, priority))
     }
 
     fn stop(&self) {
@@ -251,8 +255,6 @@ impl MusicBrainz {
                 return Ok(first);
             }
             if page_len < PAGE_LIMIT {
-                // No request follows, so those waiting need not wait for this.
-                drop(lookup);
                 return encode_merged(state.merged).await;
             }
         }

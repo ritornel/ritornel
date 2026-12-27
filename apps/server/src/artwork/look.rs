@@ -343,7 +343,11 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
     let looks = &core.artwork().looks;
     // What was asked for before this one's turn came is seen after it.
     let is_of_links = services.links.as_ref().map(|of| of.description().key) == Some(source);
-    while let Some(_turn) = asking.turn(source).await {
+    loop {
+        let now = Instant::now();
+        if core.is_stopping() || lock(&core.crediting().trouble).opens(now, source) != Some(now) {
+            return Ok(false);
+        }
         let Some(tried) = looks.tried(of, source) else {
             return Ok(true);
         };
@@ -390,7 +394,6 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
         looks.note((of, source), tried);
         tell(core).await;
     }
-    Ok(false)
 }
 
 /// Tells clients to read the offers again that they show.

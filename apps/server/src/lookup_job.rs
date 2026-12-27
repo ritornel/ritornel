@@ -23,7 +23,7 @@ use crate::dispatch::{Core, lock, stopped};
 /// is left to ask. The client has tried each lookup a few times by then,
 /// so what is left is an outage or a lost connection, which last from minutes
 /// to hours. Each time costs one read of the library, and
-/// [`UNANSWERED_IN_A_ROW`] lookups when nothing has changed.
+/// up to five unsuccessful lookups when nothing has changed.
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How many lookups in a row may get no usable answer before a job ends: a
@@ -31,6 +31,7 @@ pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// service cannot be reached, refuses or does not reply in time, once the
 /// client has tried as often as it does, or when its reply cannot be read or
 /// contradicts itself. That it has no such disc or release is an answer.
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
 pub(crate) const UNANSWERED_IN_A_ROW: u32 = 5;
 
 /// How long until the end of a job is written again, where that failed.

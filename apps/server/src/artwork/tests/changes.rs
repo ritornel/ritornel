@@ -1,7 +1,7 @@
 //! What changes while covers are looked for, or between two runs of the server.
 
 use super::*;
-use crate::crediting::{note_answer, turn};
+use crate::crediting::note_answer;
 
 /// It came in while another was looked up. The archive has its cover, so its names
 /// are nobody's business.
@@ -183,16 +183,38 @@ async fn waiting_download_is_not_sent_once_the_service_rests() {
     let mut rig = matched(1, fakes).await;
     rig.reopen(DISCOGS, "").await;
     let core = Arc::clone(&rig.core);
-    let held = turn(&core, "discogs").await.unwrap();
+    let held = rig.fakes.discogs.hold(123);
+    let client = core
+        .services
+        .providers
+        .credits
+        .as_ref()
+        .unwrap()
+        .sources
+        .last()
+        .unwrap()
+        .clone();
+    let flight = tokio::spawn(async move {
+        let id = ExternalId::new("discogs:release", "123");
+        client.release_credits(&id, Priority::Interactive).await
+    });
+    until("in flight", || {
+        rig.fakes
+            .discogs
+            .seen()
+            .iter()
+            .any(|of| of.path == "/releases/123")
+    })
+    .await;
     rig.start();
-    // The list of turns has it, whoever holds it, and whoever waits for it.
-    let turn = tokio::sync::OwnedMutexGuard::mutex(&held);
-    until("waited for its turn", || Arc::strong_count(turn) == 3).await;
+    until("waiting to download", || rig.offers() == ["pending"]).await;
     assert_eq!(rig.offers(), ["pending"]);
     let failed: Result<(), _> = Err(SourceError::source("Discogs failed"));
-    let outages = (0..5).filter_map(|_| note_answer(&core, "discogs", false, &failed));
+    let outages =
+        (0..5).filter_map(|_| note_answer(&core, "discogs", false, failed.as_ref().err()));
     assert_eq!(outages.count(), 1);
     drop(held);
+    let _ = flight.await.unwrap();
     until("waiting", || rig.status()["activity"]["state"] == "waiting").await;
     assert_eq!(rig.fakes.asked_pictures_of_discogs(), 0);
     rig.pass_time(HOUR + Duration::from_secs(60)).await;

@@ -188,7 +188,7 @@ async fn refused_token_is_told() {
     fakes.prints(1, Some(BLUE));
     let rig = matched(1, fakes).await;
     let refused: Result<(), _> = Err(SourceError::source("the token is refused"));
-    note_answer(&rig.core, "discogs", true, &refused);
+    crate::crediting::note_answer(&rig.core, "discogs", true, refused.as_ref().err());
     let offers = rig.chooser(1);
     assert_eq!(states(&offers)[4], "linked_release token_refused");
 }

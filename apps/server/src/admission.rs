@@ -1,0 +1,155 @@
+//! The server's side of outbound admission. The client owns the queue and the
+//! monotonic clock. Only pauses and absolute deadlines survive a restart.
+
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use ritornel_source::client::Control;
+use ritornel_source::{BoxFuture, Error};
+use tokio::time::Instant;
+use tracing::warn;
+
+use crate::crediting::note_answer;
+use crate::dispatch::{Core, lock};
+
+#[derive(Debug)]
+struct Bucket {
+    core: Weak<Core>,
+    service: &'static str,
+    scope: String,
+}
+
+/// A change of MusicBrainz mirror changes the quota, not the catalog.
+/// Do not store a private endpoint, path or credential in the bucket key.
+fn scope(core: &Core, key: &str) -> String {
+    if key == "musicbrainz"
+        && let Some(address) = core
+            .services
+            .providers
+            .lookups
+            .iter()
+            .find(|of| of.key == key)
+            .and_then(|of| of.url.value.as_deref())
+        && let Ok(url) = url::Url::parse(address)
+    {
+        let origin = url.origin().ascii_serialization();
+        return format!("{key}/{}", blake3::hash(origin.as_bytes()));
+    }
+    key.to_owned()
+}
+
+pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
+    let providers = &core.services.providers;
+    let catalog = providers
+        .catalogue
+        .iter()
+        .map(|of| (of.description().key, of.gate()));
+    let credits = providers
+        .credits
+        .iter()
+        .flat_map(|of| &of.sources)
+        .map(|of| (of.description().key, of.gate()));
+    let pictures = providers
+        .artwork
+        .iter()
+        .flat_map(|of| &of.sources)
+        .map(|of| (of.description().key, of.gate()));
+    core.with_stores(|stores| {
+        let server = stores.server();
+        let mut state = lock(&core.crediting().trouble);
+        state.pauses = server.provider_pauses();
+        for (service, gate) in catalog.chain(credits).chain(pictures) {
+            let Some(gate) = gate else { continue };
+            let scope = scope(core, service);
+            let waits = server.provider_waits(&scope)?;
+            let now = Instant::now();
+            let (mut global, mut search) = (now, now);
+            for wait in waits {
+                let ms = wait.until_ms.saturating_sub(core.clock_ms());
+                if ms <= 0 {
+                    continue;
+                }
+                let until = now + Duration::from_millis(ms as u64);
+                match wait.cause.as_str() {
+                    "search" => search = until,
+                    "provider" => global = until,
+                    _ => {
+                        state.rests.insert(service, until);
+                        core.lookup_hints().rests_until(until);
+                    }
+                }
+            }
+            let bucket = Bucket {
+                core: Arc::downgrade(core),
+                service,
+                scope,
+            };
+            gate.bind(Arc::new(bucket), global, search);
+        }
+        Ok(())
+    })
+    .ok_or(ritornel_engine::Error::Invalid("server store closed"))?
+}
+
+impl Bucket {
+    fn save(&self, cause: &'static str, until: Instant) -> BoxFuture<'static, ()> {
+        let Some(core) = self.core.upgrade() else {
+            return Box::pin(async {});
+        };
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Box::pin(async {});
+        }
+        let ms = remaining.as_nanos().div_ceil(1_000_000);
+        let deadline = core
+            .clock_ms()
+            .saturating_add(i64::try_from(ms).unwrap_or(i64::MAX));
+        let scope = self.scope.clone();
+        // Start before returning. Cancellation of the caller cannot cancel this
+        // write, and shutdown drains it before closing server.db.
+        let saved = core.run_in_flight(move |core| {
+            core.with_stores(|stores| stores.server().wait_until(scope, cause, deadline))
+        });
+        Box::pin(async move {
+            if let Some(Err(error)) = saved.await.flatten() {
+                warn!(%error, "a provider wait could not be saved");
+            }
+        })
+    }
+}
+
+impl Control for Bucket {
+    fn allowed(&self) -> bool {
+        self.core.upgrade().is_some_and(|core| {
+            let now = Instant::now();
+            !core.is_stopping()
+                && core
+                    .services
+                    .providers
+                    .lookups
+                    .iter()
+                    .any(|of| of.key == self.service && of.on.value)
+                && lock(&core.crediting().trouble).opens(now, self.service) == Some(now)
+        })
+    }
+
+    fn wait(&self, search: bool, until: Instant) -> BoxFuture<'static, ()> {
+        self.save(if search { "search" } else { "provider" }, until)
+    }
+
+    fn outcome(&self, error: Option<&Error>) -> BoxFuture<'static, ()> {
+        if let Some(core) = self.core.upgrade() {
+            let denied = error.is_some_and(Error::is_denied)
+                && core.services.providers.takes_token(self.service);
+            if let Some(why) = note_answer(&core, self.service, denied, error) {
+                warn!(service = self.service, %why, "provider requests suspended");
+                if !denied
+                    && let Some(&until) = lock(&core.crediting().trouble).rests.get(self.service)
+                {
+                    return self.save("hub", until);
+                }
+            }
+        }
+        Box::pin(async {})
+    }
+}

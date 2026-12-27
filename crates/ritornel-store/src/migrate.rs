@@ -49,6 +49,11 @@ pub const SERVER: &[Migration] = &[
         name: "0003_picture_cache",
         sql: include_str!("../migrations/server/0003_picture_cache.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_provider_state",
+        sql: include_str!("../migrations/server/0004_provider_state.sql"),
+    },
 ];
 
 /// The migrations of `library.db`. A `v0.1` library is not migrated in

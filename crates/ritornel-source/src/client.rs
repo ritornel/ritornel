@@ -1,9 +1,9 @@
 //! The client a plugin asks a web service through. Every request goes
-//! through one limiter, which keeps to the service's limits, and to the
+//! through one gate, which keeps to the service's limits, and to the
 //! service alone or the hosts that it is known to use. One that it refuses for
 //! now is sent again on a later turn, a few times at most.
 
-mod limiter;
+mod gate;
 mod picture;
 
 use std::fmt;
@@ -19,7 +19,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 
-use self::limiter::{Limiter, Place, Turn, Zone};
+pub use self::gate::{Control, Gate};
+use self::gate::{Place, Turn, Zone};
 pub use self::picture::PictureFile;
 use crate::{Description, Download, Error, Priority, Reply};
 
@@ -120,7 +121,7 @@ pub struct Client {
     /// The headers that say who asks, each marked as sensitive.
     credentials: HeaderMap,
     habits: Habits,
-    limiter: Limiter,
+    gate: std::sync::Arc<Gate>,
     stopped: watch::Sender<bool>,
 }
 
@@ -180,7 +181,7 @@ impl Client {
             http = http.no_proxy();
         }
         // One request is one request: no redirect is followed and nothing is
-        // sent again behind the limiter's back.
+        // sent again behind the gate's back.
         let http = http
             .user_agent(USER_AGENT)
             .default_headers(headers.into_iter().collect())
@@ -195,7 +196,7 @@ impl Client {
             base_url,
             credentials: HeaderMap::new(),
             habits: Habits::default(),
-            limiter: Limiter::new(pace, concurrency, backoff, jitter),
+            gate: std::sync::Arc::new(Gate::new(pace, concurrency, backoff, jitter)),
             stopped: watch::Sender::new(false),
         };
         match authorization {
@@ -224,12 +225,30 @@ impl Client {
         self
     }
 
-    /// Queues a lookup, which keeps its place for as many requests as it
-    /// sends.
+    /// The quota bucket charged by every request through this client.
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    /// Use another client's allowance, retaining this client's destination and credentials.
+    pub fn sharing(mut self, other: &Self) -> Self {
+        self.gate = other.gate.clone();
+        self
+    }
+
+    /// Report one decoded result to the hub even for a multi-page operation.
+    pub fn operation<'a, T: Send + 'a>(
+        &'a self,
+        work: impl Future<Output = Result<T, Error>> + Send + 'a,
+    ) -> crate::BoxFuture<'a, Result<T, Error>> {
+        Box::pin(self.gate.operation(work))
+    }
+
+    /// Start a lookup with the given priority.
     pub fn join(&self, priority: Priority) -> Lookup<'_> {
         Lookup {
             client: self,
-            place: self.limiter.join(priority, Zone::Global),
+            place: self.gate.join(priority, Zone::Global),
         }
     }
 
@@ -237,7 +256,7 @@ impl Client {
     pub fn join_search(&self, priority: Priority) -> Lookup<'_> {
         Lookup {
             client: self,
-            place: self.limiter.join(priority, Zone::Search),
+            place: self.gate.join(priority, Zone::Search),
         }
     }
 
@@ -268,8 +287,7 @@ impl Client {
     }
 
     /// Asks until there is a reply, the attempts are spent, or a listener
-    /// would wait too long. Each attempt takes a turn of its own, behind the
-    /// others of its priority that wait already. A reply that `read` cannot
+    /// would wait too long. Each attempt takes its own turn. A reply that `read` cannot
     /// read is no answer: the refusals before it still count.
     async fn ask<T>(
         &self,
@@ -281,11 +299,17 @@ impl Client {
     ) -> Result<T, Error> {
         let latest = match place.priority() {
             Priority::Interactive => Some(Instant::now() + LISTENER_WAITS),
-            Priority::Background => None,
+            Priority::InView | Priority::Background => None,
         };
         let mut why = format!("{} is busy: ask again later", self.name);
         let (mut sent, mut hops) = (0, 0);
-        while let Some(mut turn) = place.turn(latest).await {
+        loop {
+            if !self.gate.allowed() {
+                return Err(Error::held());
+            }
+            let Some(mut turn) = place.turn(latest).await else {
+                break;
+            };
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
             // later requests in its zone back before the turn is given up.
@@ -310,7 +334,7 @@ impl Client {
                     attempts,
                     advice,
                 }) => {
-                    turn.refused(zone, advice);
+                    turn.refused(zone, advice).await;
                     why = message;
                     if sent >= attempts {
                         break;
@@ -318,7 +342,7 @@ impl Client {
                 }
             }
         }
-        let rest = Some(self.limiter.rests(place.zone)).filter(|rest| !rest.is_zero());
+        let rest = Some(self.gate.rests(place.zone)).filter(|rest| !rest.is_zero());
         Err(Error::busy(why, rest))
     }
 
@@ -357,6 +381,9 @@ impl Client {
         if is_own {
             request = request.headers(self.credentials.clone());
         }
+        if *self.stopped.borrow() || !self.gate.allowed() {
+            return Err(Failure::Final(Error::held()));
+        }
         let mut response = request
             .send()
             .await
@@ -371,7 +398,7 @@ impl Client {
         };
         // Before the body is read: that may fail, or never end.
         if none_remain(headers) {
-            turn.spent(zone, advice);
+            turn.spent(zone, advice).await;
         }
         if matches!(status, 301 | 302 | 307 | 308)
             && let Some(to) = moved(url, headers)
@@ -470,7 +497,7 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("name", &self.name)
             .field("habits", &self.habits)
-            .field("limiter", &self.limiter)
+            .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
 }
@@ -488,8 +515,8 @@ impl Lookup<'_> {
     /// and once it is decompressed.
     ///
     /// A busy service (429 or 503) holds later requests in its zone back for
-    /// as long as it asks, or longer each time if it does not say, and never
-    /// for more than five minutes. The request is then sent again, 5 times in
+    /// as long as it asks, or longer each time if it does not say.
+    /// The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
     /// reply in time) is sent twice, after a rest of the same kind. A redirect
     /// within the service is followed, 4 times at most, by a request with as many

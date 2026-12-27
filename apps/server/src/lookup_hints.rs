@@ -49,6 +49,7 @@ impl LookupHints {
     }
 
     /// Has it told when a service's rest is over, whatever is left to ask it.
+    #[cfg(any(test, feature = "musicbrainz", feature = "itunes"))]
     pub(crate) fn rests_until(&self, until: Instant) {
         lock(&self.state).rests.insert(until);
         self.wake.notify_one();

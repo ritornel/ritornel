@@ -292,3 +292,102 @@ async fn stopping_discogs_pictures_stops_the_same_client_for_credits() {
     assert_eq!(error.to_string(), "Discogs lookup stopped");
     assert!(discogs.seen().is_empty());
 }
+
+fn at_mirror(fake: &FakeMusicBrainz) -> CoreServices {
+    let run = crate::Run {
+        musicbrainz: crate::MusicBrainzServer::new(Some(&fake.base_url()), Some(0)).unwrap(),
+        lookups: Lookups {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    CoreServices {
+        providers: registry(run),
+        ..Default::default()
+    }
+}
+
+async fn manual(core: &Core) -> Result<ritornel_source::Reply, SourceError> {
+    let catalog = core.services.providers.catalogue.as_ref().unwrap();
+    let question = catalog.disc(crate::dispatch::corrections::tests::DISC);
+    catalog.ask(&question, Priority::Interactive).await
+}
+
+#[tokio::test]
+async fn manual_wait_survives_restart_but_does_not_follow_a_mirror() {
+    use crate::dispatch::corrections::tests::DISC;
+    let first = FakeMusicBrainz::start();
+    let other = FakeMusicBrainz::start();
+    first.refuse_once(DISC, 0, 429, &[("Retry-After", "3600")]);
+    let rig = Rig::new(1, With::Token);
+    let reopen = |fake| reopened(&rig.core, &rig.scratch, at_mirror(fake)).0;
+    for _ in 0..2 {
+        let core = reopen(&first);
+        let error = manual(&core).await.unwrap_err();
+        assert!(error.retry_after().unwrap() > Duration::from_secs(3500));
+    }
+    assert_eq!(first.seen().len(), 1);
+    let _ = manual(&reopen(&other)).await;
+    assert_eq!(other.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn credit_failures_hold_manual_corrections_across_restart() {
+    let fake = FakeMusicBrainz::start();
+    let rig = Rig::new(1, With::Token);
+    let reopen = || reopened(&rig.core, &rig.scratch, at_mirror(&fake)).0;
+    let core = reopen();
+    let credits = core.services.providers.credits.as_ref().unwrap();
+    let source = credits.by_key("musicbrainz").unwrap();
+    for n in 1..=5 {
+        fake.refuse(&release_id(n), 400);
+        let id = ExternalId::new("musicbrainz:release", release_id(n));
+        assert!(
+            source
+                .release_credits(&id, Priority::Background)
+                .await
+                .is_err()
+        );
+    }
+    assert!(manual(&core).await.unwrap_err().is_held());
+    assert!(manual(&reopen()).await.unwrap_err().is_held());
+    assert_eq!(fake.seen().len(), 5);
+}
+
+#[tokio::test]
+async fn pause_covers_a_service_connected_later() {
+    let fake = FakeMusicBrainz::start();
+    let rig = Rig::new(1, With::NoLookups);
+    let pause = |on| {
+        rig.core
+            .with_stores(|s| s.server().pause_provider(None, on))
+            .unwrap()
+            .unwrap()
+    };
+    pause(true);
+    let (core, _) = reopened(&rig.core, &rig.scratch, at_mirror(&fake));
+    assert!(manual(&core).await.unwrap_err().is_held());
+    assert!(fake.seen().is_empty());
+    pause(false);
+    let _ = manual(&core).await;
+    assert_eq!(fake.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pause_during_the_first_request_blocks_a_redirect() {
+    use crate::dispatch::corrections::tests::DISC;
+    let fake = FakeMusicBrainz::start();
+    let (core, _scratch) = crate::testing::core_with(at_mirror(&fake));
+    let held = fake.hold(DISC);
+    fake.reply_page_with(DISC, 0, 302, &[("Location", "/ws/2/redirected")], "");
+    let active = Arc::clone(&core);
+    let task = tokio::spawn(async move { manual(&active).await });
+    until("first send", || !fake.seen().is_empty()).await;
+    core.with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), true))
+        .unwrap()
+        .unwrap();
+    drop(held);
+    assert!(task.await.unwrap().unwrap_err().is_held());
+    assert_eq!(fake.seen().len(), 1);
+}

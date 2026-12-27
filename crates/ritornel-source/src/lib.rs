@@ -251,8 +251,10 @@ pub struct Description {
 /// first, in this order, that has one waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// A listener.
+    /// Asked explicitly by a listener.
     Interactive,
+    /// An album or artist in view.
+    InView,
     /// Nobody: work the core does by itself.
     Background,
 }
@@ -284,6 +286,12 @@ pub struct Reply {
 /// its replies say is read by the core, so that a reply kept once can be
 /// read again without the plugin or the network.
 pub trait Catalogue: fmt::Debug + Send + Sync {
+    /// The allowance used by this web service, if it has one.
+    #[cfg(feature = "client")]
+    fn gate(&self) -> Option<&crate::client::Gate> {
+        None
+    }
+
     /// What it is, and the limits it keeps to.
     fn description(&self) -> &Description;
     /// The question about a CD with this disc ID, as this catalogue asks it.
@@ -319,6 +327,7 @@ pub struct Error {
 /// What asking the same again later would not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lasting {
+    Held,
     Denied,
     Unreadable,
     TooLarge,
@@ -334,6 +343,19 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    #[cfg(feature = "client")]
+    fn held() -> Self {
+        Self {
+            lasting: Some(Lasting::Held),
+            ..Self::source("lookup on hold")
+        }
+    }
+
+    /// Admission was withdrawn before sending. This is not a failure of the subject.
+    pub fn is_held(&self) -> bool {
+        self.lasting == Some(Lasting::Held)
+    }
+
     /// An error of the source.
     pub fn source(message: impl Into<String>) -> Self {
         Self {
