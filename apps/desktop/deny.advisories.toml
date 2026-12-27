@@ -1,5 +1,5 @@
 # RustSec advisory policy for the desktop workspace. Checked by `mise run licenses`.
-# Every ignored entry below is an unmaintained transitive crate with no safe
+# Every ignored entry below is an advisory on a transitive crate with no safe
 # upgrade; remove it once its upstream dependency moves off it.
 [graph]
 all-features = true
@@ -15,4 +15,8 @@ ignore = [
     "RUSTSEC-2026-0371", # zbus 5 and atspi-common depend on zbus_names.
     "RUSTSEC-2026-0372", # zvariant uses zvariant_derive for its derive macros.
     "RUSTSEC-2026-0543", # gpui-pre still depends on chrono.
+    # A vulnerability, fixed only in zbus 6.9: a bus message with an unknown
+    # header field ends the connection. AccessKit (accesskit_unix 0.24.2) and
+    # atspi 0.30 still require zbus 5, whose last release is 5.19.0.
+    "RUSTSEC-2026-0724",
 ]
