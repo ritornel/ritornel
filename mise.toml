@@ -33,11 +33,13 @@ run = "scripts/install.sh"
 [tasks.check]
 description = "Run everything CI runs"
 run = [
+    # First, because it may bring a lockfile up to date, which `budgets` and
+    # `licenses` read as it stands.
+    { task = "deps" },
     # These build nothing, so they run side by side. The rest share Cargo's
     # build lock and follow one at a time.
     { tasks = [
         "fmt",
-        "deps",
         "sleeps",
         "build-version",
         "contract-version",
