@@ -4,8 +4,8 @@
 //! shown here.
 
 use gpui::{
-    Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
-    div, prelude::FluentBuilder, px,
+    App, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::act;
@@ -14,7 +14,10 @@ use super::controls::{
     note, pop_up, problem, push, row, sub, sub_wraps, switch_row, working,
 };
 use super::model::{BAD_DAY, Busy, Group, Model, NO_LIBRARY_YET, SigningIn, Zones};
-use super::words::{Clock, all_zones, last_import, next_import, when, zone_name, zone_span};
+use super::words::{
+    Clock, all_zones, last_import, managed_on_hub, next_import, satellite_lastfm_setup, when,
+    zone_name, zone_span,
+};
 use crate::theme::{self, Status};
 use crate::words::thousands;
 use ritornel_contract::JobState;
@@ -51,11 +54,18 @@ pub(super) fn render(
     model: &Model,
     entity: &Entity<Model>,
     clock: &Clock,
-    active: bool,
     zones_focus: &FocusHandle,
-    focused: bool,
-    date_focused: bool,
+    window: &Window,
+    cx: &App,
 ) -> impl IntoElement {
+    let active = window.is_window_active();
+    let focused = zones_focus.is_focused(window);
+    let date_focused = model.date.read(cx).focused(window);
+    let net = model.server(cx);
+    let is_satellite = net.as_ref().is_some_and(|net| net.is_satellite());
+    let hub_name = net.as_ref().and_then(|net| net.hub_name());
+    let can_manage_lastfm = net.as_ref().is_some_and(|net| net.can_manage_lastfm());
+    let can_change_library = net.as_ref().is_some_and(|net| net.changes_library);
     let base = div().id("lastfm").flex().flex_col();
     let Some(status) = &model.lastfm else {
         if let Some(reason) = model.problems.get(&Group::Account) {
@@ -87,42 +97,56 @@ pub(super) fn render(
         return base.child(div().text_color(theme::dim()).child("Reading…"));
     };
     if !status.available {
-        return base.child(group(true).child(boxed(vec![
-            row().child("This server was built without Last.fm."),
-        ])));
+        let unavailable = if is_satellite {
+            match hub_name {
+                Some(name) => format!("{name} was built without Last.fm."),
+                None => "The hub was built without Last.fm.".to_owned(),
+            }
+        } else {
+            "This server was built without Last.fm.".to_owned()
+        };
+        return base.child(group(true).child(boxed(vec![row().child(unavailable)])));
     }
     let busy = |what: Busy| model.is_busy(what);
     let data_dir = model.data_dir.as_ref().map(|dir| dir.display().to_string());
     if !status.configured {
-        let reveal = model.data_dir.clone();
-        return base.child(
-            group(true).child(heading("Last.fm is not set up")).child(boxed(vec![
-                row().child(
-                    grow()
-                        .child(sentence(
-                            "Ritornel needs a Last.fm API key and secret before it can use your account. Put them in a file named lastfm.env in the data folder, readable only by you, then quit Ritornel and open it again.",
-                            "lastfm.env",
-                        ))
-                        .child(
-                            div()
-                                .mt(px(8.))
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(6.))
-                                .bg(theme::fill())
-                                .font_family(MONO)
-                                .text_size(px(11.))
-                                // Use the monospaced face's own tighter line
-                                // height rather than the body's 1.4 ratio.
-                                .line_height(px(13.))
-                                .child("RITORNEL_LASTFM_API_KEY=…")
-                                .child("RITORNEL_LASTFM_API_SECRET=…"),
-                        ),
+        let guidance = if is_satellite {
+            satellite_lastfm_setup(hub_name)
+        } else {
+            "Ritornel needs a Last.fm API key and secret before it can use your account. Put them \
+             in a file named lastfm.env in the data folder, readable only by you, then quit \
+             Ritornel and open it again."
+                .to_owned()
+        };
+        let mut setup_rows = vec![
+            row().child(
+                grow().child(sentence(&guidance, "lastfm.env")).child(
+                    div()
+                        .mt(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(theme::fill())
+                        .font_family(MONO)
+                        .text_size(px(11.))
+                        // Use the monospaced face's own tighter line
+                        // height rather than the body's 1.4 ratio.
+                        .line_height(px(13.))
+                        .child("RITORNEL_LASTFM_API_KEY=…")
+                        .child("RITORNEL_LASTFM_API_SECRET=…"),
                 ),
+            ),
+        ];
+        if !is_satellite {
+            let reveal = model.data_dir.clone();
+            setup_rows.push(
                 row()
-                    .child(grow().child(sub(data_dir.clone().unwrap_or_else(|| {
-                        "The data folder could not be worked out.".to_owned()
-                    }))))
+                    .debug_selector(|| "lastfm-local-dir".into())
+                    .child(grow().child(sub(
+                        data_dir.clone().unwrap_or_else(|| {
+                            "The data folder could not be worked out.".to_owned()
+                        }),
+                    )))
                     .child(actions().child(push(
                         "show-data",
                         crate::platform::SHOW_FOLDER,
@@ -133,7 +157,12 @@ pub(super) fn render(
                             }
                         },
                     ))),
-            ])),
+            );
+        }
+        return base.child(
+            group(true)
+                .child(heading("Last.fm is not set up"))
+                .child(boxed(setup_rows)),
         );
     }
     let signed_in = status.account.is_some() && !status.sign_in_again;
@@ -178,7 +207,7 @@ pub(super) fn render(
             .child(actions().child(push(
                 "sign-out",
                 "Sign Out",
-                !busy(Busy::SigningOut),
+                can_manage_lastfm && !busy(Busy::SigningOut),
                 act(entity, |model, _, cx| model.sign_out(cx)),
             ))),
         _ => row()
@@ -192,7 +221,7 @@ pub(super) fn render(
             .child(actions().child(push(
                 "sign-in",
                 "Sign In…",
-                true,
+                can_manage_lastfm,
                 act(entity, |model, _, cx| model.sign_in(cx)),
             ))),
     };
@@ -204,7 +233,10 @@ pub(super) fn render(
         .child(heading("Account"))
         .child(boxed(vec![account]))
         .children(failed)
-        .children(model.problems.get(&Group::Account).cloned().map(problem));
+        .children(model.problems.get(&Group::Account).cloned().map(problem))
+        .when(is_satellite, |group| {
+            group.child(note(format!("{}.", managed_on_hub(hub_name))))
+        });
 
     // ---- Scrobbling
     let on = status.scrobbling_since_at_ms.is_some();
@@ -227,7 +259,7 @@ pub(super) fn render(
                 "scrobbling",
                 grow().child("Scrobble what you play").child(sub(scrobbling_said)),
                 on,
-                signed_in && !busy(Busy::Scrobbling),
+                can_manage_lastfm && signed_in && !busy(Busy::Scrobbling),
                 active,
                 act(entity, move |model, _, cx| model.set_scrobbling(!on, cx)),
             ),
@@ -288,7 +320,8 @@ pub(super) fn render(
                 .child(actions().child(push(
                     "import-now",
                     "Import Now",
-                    signed_in
+                    can_change_library
+                        && signed_in
                         && status.time_zones_set
                         && !status.import.running
                         && !busy(Busy::Syncing),
@@ -434,7 +467,7 @@ pub(super) fn render(
                         .child(push(
                             "add-zone",
                             "Add",
-                            !busy(Busy::Zones),
+                            can_change_library && !busy(Busy::Zones),
                             act(entity, |model, _, cx| model.add(cx)),
                         ))
                         .when(adding.refused, |form| {
@@ -462,7 +495,7 @@ pub(super) fn render(
             .child(edit(
                 "add-a-zone",
                 "+",
-                zones_loaded && model.adding.is_none() && !busy(Busy::Zones),
+                can_change_library && zones_loaded && model.adding.is_none() && !busy(Busy::Zones),
                 act(entity, move |model, window, cx| {
                     model.start_adding(&start, cx);
                     // The form takes the keys, its date ready to type over.
@@ -474,7 +507,7 @@ pub(super) fn render(
             .child(edit(
                 "remove-the-zone",
                 "−",
-                zones_loaded && model.chosen.is_some() && !busy(Busy::Zones),
+                can_change_library && zones_loaded && model.chosen.is_some() && !busy(Busy::Zones),
                 act(entity, |model, _, cx| model.remove(cx)),
             ))
             .when(busy(Busy::Zones), |foot| {
@@ -498,6 +531,7 @@ pub(super) fn render(
                         && model.adding.is_none()
                         && model.zones.is_loaded()
                         && !model.is_busy(Busy::Zones)
+                        && model.server(cx).is_some_and(|net| net.changes_library)
                     {
                         model.remove(cx);
                     }

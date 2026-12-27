@@ -379,8 +379,15 @@ impl Model {
             }
             // A library made since it connected can now be read, and what
             // was refused for want of one no longer stands.
-            LinkEvent::Restated(_) => {
+            LinkEvent::Restated(net) => {
                 model.problems.retain(|_, said| said != NO_LIBRARY_YET);
+                if !net.changes_library {
+                    model.adding = None;
+                }
+                if !net.can_manage_lastfm() {
+                    model.sign_in = None;
+                    model.signing_in = SigningIn::Idle;
+                }
                 model.read_all(cx);
             }
             LinkEvent::Away => {
@@ -632,6 +639,14 @@ impl Model {
 
     pub(crate) fn read_pictures(&mut self, cx: &mut Context<Self>) {
         self.pictures_read += 1;
+        let Some(net) = self.net(cx) else { return };
+        if !net.can_manage_folders() {
+            self.pictures = None;
+            self.problems.remove(&Group::Pictures);
+            cx.notify();
+            return;
+        }
+        self.problems.remove(&Group::Pictures);
         let asked = self.pictures_read;
         self.reading(
             cx,
@@ -849,6 +864,9 @@ impl Model {
 
     /// Scans every music folder on this server. A folder being scanned carries on.
     pub(crate) fn scan_all(&mut self, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.changes_library) {
+            return;
+        }
         self.problems.remove(&Group::Library);
         let here: Vec<Id> = self
             .sources
@@ -879,6 +897,9 @@ impl Model {
 
     /// Stops the scans that are running. What they have done stays.
     pub(crate) fn stop_scans(&mut self, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.changes_library) {
+            return;
+        }
         let running: Vec<Id> = self
             .scans
             .values()
@@ -902,6 +923,9 @@ impl Model {
 
     /// Asks for a folder with the system's picker, as a sheet on `window`, and adds it.
     pub(crate) fn choose_folder(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.can_add_folder()) {
+            return;
+        }
         cx.spawn(async move |model, cx| {
             let path = crate::platform::choose_folder(
                 window,
@@ -930,6 +954,9 @@ impl Model {
     /// it: in the server's data folder, never in the music folder, which is
     /// only read.
     pub(crate) fn add_folder(&mut self, path: String, cx: &mut Context<Self>) -> Task<bool> {
+        if !self.net(cx).is_some_and(|net| net.can_add_folder()) {
+            return Task::ready(false);
+        }
         let known = self
             .sources
             .iter()
@@ -970,15 +997,21 @@ impl Model {
                         Err(error) => return Err(error.into()),
                     }
                 };
-                let params = ScanStartParams {
-                    command_id: (key()?).into(),
-                    source_id: added.source_id,
+                let job = if net.changes_library {
+                    let params = ScanStartParams {
+                        command_id: (key()?).into(),
+                        source_id: added.source_id,
+                    };
+                    Some(ask::<LibraryScan>(&net, params).await?.job)
+                } else {
+                    None
                 };
-                let started = ask::<LibraryScan>(&net, params).await?;
-                Ok((added, started.job))
+                Ok((added, job))
             },
             |model, (source, job), cx| {
-                model.heard_job(job, cx);
+                if let Some(job) = job {
+                    model.heard_job(job, cx);
+                }
                 let sources = model.sources.get_or_insert_with(Vec::new);
                 if !sources.iter().any(|row| row.source_id == source.source_id) {
                     sources.push(source);
@@ -990,6 +1023,9 @@ impl Model {
 
     /// Turns watching the folders for changes on or off, for this machine.
     pub(crate) fn set_watching(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.can_manage_folders()) {
+            return;
+        }
         self.doing(
             Busy::Watching,
             Group::Library,
@@ -1009,6 +1045,9 @@ impl Model {
     /// Sets aside the scrobbles that ended unknown, withdrawn or refused so
     /// far: every scrobble note and warning.
     pub(crate) fn dismiss_record(&mut self, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.changes_library) {
+            return;
+        }
         self.doing(
             Busy::Dismissing,
             Group::Record,
@@ -1040,6 +1079,9 @@ impl Model {
 
     /// Asks for the picture folder with the system's picker, and imports from it.
     pub(crate) fn choose_pictures(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.can_manage_folders()) {
+            return;
+        }
         cx.spawn(async move |model, cx| {
             let path = crate::platform::choose_folder(
                 window,
@@ -1071,6 +1113,9 @@ impl Model {
 
     /// Imports the portraits of the folder at `path`, by default the one there is.
     pub(crate) fn import_pictures(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.can_manage_folders()) {
+            return;
+        }
         let Some(folder) = path.or_else(|| self.picture_folder().map(|(_, path)| path)) else {
             return;
         };
@@ -1126,7 +1171,9 @@ impl Model {
 
     /// Starts a sign-in: opens Last.fm's page and waits for it to be approved there.
     pub(crate) fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let Some(net) = self.net(cx) else { return };
+        let Some(net) = self.net(cx).filter(|net| net.can_manage_lastfm()) else {
+            return;
+        };
         self.problems.remove(&Group::Account);
         // Replacing the task stops the waiting for any sign-in before.
         self.sign_in = Some(cx.spawn(async move |model, cx| {
@@ -1192,6 +1239,9 @@ impl Model {
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.can_manage_lastfm()) {
+            return;
+        }
         self.doing(
             Busy::SigningOut,
             Group::Account,
@@ -1209,6 +1259,9 @@ impl Model {
     }
 
     pub(crate) fn set_scrobbling(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.can_manage_lastfm()) {
+            return;
+        }
         self.doing(
             Busy::Scrobbling,
             Group::Scrobbling,
@@ -1228,6 +1281,9 @@ impl Model {
 
     /// Imports what is new in the account's history now.
     pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.changes_library) {
+            return;
+        }
         self.doing(
             Busy::Syncing,
             Group::Import,
@@ -1251,6 +1307,9 @@ impl Model {
     /// changed somewhere else is shown as it is now instead, and the task
     /// says the zones were not saved, so a form that is open stays so.
     fn set_zones(&mut self, periods: Vec<TimeZonePeriod>, cx: &mut Context<Self>) -> Task<bool> {
+        if !self.net(cx).is_some_and(|net| net.changes_library) {
+            return Task::ready(false);
+        }
         let Zones::Loaded(shown) = &self.zones else {
             return Task::ready(false);
         };
@@ -1311,6 +1370,9 @@ impl Model {
     /// Opens the form for a zone: the system's own, from today, or from
     /// always when it is the first.
     pub(crate) fn start_adding(&mut self, clock: &words::Clock, cx: &mut Context<Self>) {
+        if !self.net(cx).is_some_and(|net| net.changes_library) {
+            return;
+        }
         let Some(zones) = self.zones.loaded() else {
             return;
         };
@@ -1336,7 +1398,7 @@ impl Model {
     /// Adds the zone of the form open, and closes it once the server keeps it.
     /// A date the server would not take is said so here, and nothing is sent.
     pub(crate) fn add(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy(Busy::Zones) {
+        if self.is_busy(Busy::Zones) || !self.net(cx).is_some_and(|net| net.changes_library) {
             return;
         }
         let Some(adding) = self.adding.clone() else {
@@ -1373,7 +1435,7 @@ impl Model {
 
     /// Removes the zone chosen, and lets go of it once the server has.
     pub(crate) fn remove(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy(Busy::Zones) {
+        if self.is_busy(Busy::Zones) || !self.net(cx).is_some_and(|net| net.changes_library) {
             return;
         }
         let Some(chosen) = self.chosen else { return };
@@ -1684,6 +1746,10 @@ mod tests {
             hold_status: Option<Gate>,
             /// Whether the folders are watched, once set.
             watching: Option<bool>,
+            /// Overrides `lastfm.status.configured` when set (defaults to `true`).
+            lastfm_configured: Option<bool>,
+            /// Overrides `lastfm.status.account` when `lastfm_signed_out` is true.
+            lastfm_signed_out: bool,
         }
 
         #[derive(Clone)]
@@ -1907,8 +1973,8 @@ mod tests {
                     }
                     "lastfm.status" => ok(serde_json::to_value(LastfmStatus {
                         available: true,
-                        configured: true,
-                        account: Some("pat".to_owned()),
+                        configured: state.lastfm_configured.unwrap_or(true),
+                        account: (!state.lastfm_signed_out).then(|| "pat".to_owned()),
                         sign_in_again: false,
                         scrobbling_since_at_ms: None,
                         waiting_for_import_since_at_ms: None,
@@ -1917,6 +1983,38 @@ mod tests {
                         import: ImportSchedule::default(),
                         deliveries: Vec::new(),
                     })),
+                    "lastfm.sync" => {
+                        let key = request
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.get("commandId"))
+                            .and_then(|value| {
+                                serde_json::from_value::<CommandId>(value.clone()).ok()
+                            })
+                            .unwrap_or_else(|| Id::from_bytes([0x51; 16]).into());
+                        let job = Job {
+                            job_id: (Id::from_bytes([0x61; 16])).into(),
+                            kind: SYNC_JOB.to_owned(),
+                            target: None,
+                            state: JobState::Running,
+                            done: 0,
+                            total: None,
+                            bytes: 0,
+                            failed: 0,
+                            skipped: 0,
+                            label: None,
+                            error: None,
+                            created_at_ms: 1,
+                            started_at_ms: Some(1),
+                            finished_at_ms: None,
+                            scan: None,
+                            sync: None,
+                        };
+                        ok(serde_json::to_value(ritornel_contract::LastfmSyncStarted {
+                            receipt: Receipt::accepted(key, None),
+                            job,
+                        }))
+                    }
                     "history.timeZones" => {
                         if !state.has_library {
                             Err(no_lib())
@@ -3126,6 +3224,196 @@ mod tests {
             model.read_with(cx, |model, _| {
                 assert!(!model.problems.contains_key(&Group::Pictures));
             });
+        }
+
+        #[gpui::test]
+        fn satellite_skips_picture_folders_and_blocks_hub_only_writes(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            cx.executor().allow_parking();
+            let fake = FakeServer::new(true);
+            fake.lock().watching = Some(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (base_net, events) = fake.connect(ServerRole::Satellite);
+            let sat_net = Arc::new(Net::satellite(Arc::clone(&base_net.client), true));
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(sat_net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            wait_until(cx, "satellite initial reads settled", |cx| {
+                model.read_with(cx, |m, _| {
+                    m.sources.is_some()
+                        && m.lastfm.is_some()
+                        && m.status.is_some()
+                        && m.zones.is_loaded()
+                }) && fake.unanswered.load(Ordering::SeqCst) == 0
+            });
+
+            // Must never call images.folders on a satellite or show a red Pictures error.
+            assert_eq!(fake.asked("images.folders"), 0);
+            model.read_with(cx, |m, _| {
+                assert!(m.pictures.is_none());
+                assert!(!m.problems.contains_key(&Group::Pictures));
+            });
+
+            // Hub-only mutations are blocked before sending any RPC.
+            let added = model.update(cx, |m, cx| {
+                m.set_watching(false, cx);
+                m.import_pictures(Some("/tmp/artists".to_owned()), cx);
+                m.sign_in(cx);
+                m.sign_out(cx);
+                m.set_scrobbling(true, cx);
+                m.add_folder("/tmp/music".to_owned(), cx)
+            });
+            cx.run_until_parked();
+            assert!(!futures::executor::block_on(added));
+            for blocked in [
+                "images.folders",
+                "images.import",
+                "sources.add",
+                "sources.setWatching",
+                "lastfm.signInStart",
+                "lastfm.signOut",
+                "lastfm.setScrobbling",
+            ] {
+                assert_eq!(fake.asked(blocked), 0, "{blocked} must not be called");
+            }
+            model.read_with(cx, |m, _| assert!(m.problems.is_empty()));
+
+            // Forwarded library:write calls still work on a writable satellite.
+            model.update(cx, |m, cx| m.sync_now(cx));
+            wait_until(cx, "forwarded lastfm.sync ran", |cx| {
+                fake.asked("lastfm.sync") == 1
+                    && model.read_with(cx, |m, _| !m.is_busy(Busy::Syncing))
+            });
+
+            // Rendering Library on a satellite shows read-only watch row without errors.
+            let (_settings, cx) = cx.add_window_view(|window, cx| {
+                crate::settings::Settings::new(model.clone(), Section::Library, true, window, cx)
+            });
+            cx.simulate_window_resize(
+                cx.window_handle(),
+                gpui::size(
+                    px(crate::settings::WIDTH),
+                    px(crate::settings::FIRST_HEIGHT),
+                ),
+            );
+            assert!(cx.refresh().is_ok());
+            assert!(cx.debug_bounds("watch-hub-only").is_some());
+        }
+
+        #[gpui::test]
+        fn read_only_session_blocks_library_write_folder_and_lastfm_controls(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            cx.executor().allow_parking();
+            let fake = FakeServer::new(true);
+            fake.lock().watching = Some(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (base_net, events) = fake.connect(ServerRole::Hub);
+            let mut restricted = Net::test_session(Arc::clone(&base_net.client), ServerRole::Hub);
+            restricted.changes_library = false;
+            restricted.manages_folders = false;
+            restricted.connects_services = false;
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| {
+                link.connect(Arc::new(restricted), events, cx)
+            });
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            wait_until(cx, "restricted initial reads settled", |cx| {
+                model.read_with(cx, |m, _| {
+                    m.sources.is_some()
+                        && m.lastfm.is_some()
+                        && m.status.is_some()
+                        && m.zones.is_loaded()
+                }) && fake.unanswered.load(Ordering::SeqCst) == 0
+            });
+
+            assert_eq!(fake.asked("images.folders"), 0);
+            model.read_with(cx, |m, _| {
+                assert!(!m.problems.contains_key(&Group::Pictures))
+            });
+
+            let clock = test_clock();
+            let added = model.update(cx, |m, cx| {
+                m.chosen = Some(0);
+                m.scan_all(cx);
+                m.stop_scans(cx);
+                m.set_watching(false, cx);
+                m.dismiss_record(cx);
+                m.import_pictures(Some("/tmp/artists".to_owned()), cx);
+                m.sign_in(cx);
+                m.sign_out(cx);
+                m.set_scrobbling(true, cx);
+                m.sync_now(cx);
+                m.start_adding(&clock, cx);
+                m.remove(cx);
+                m.add_folder("/tmp/music".to_owned(), cx)
+            });
+            cx.run_until_parked();
+            assert!(!futures::executor::block_on(added));
+            model.read_with(cx, |m, _| assert!(m.adding.is_none()));
+            for blocked in [
+                "images.folders",
+                "images.import",
+                "sources.add",
+                "sources.setWatching",
+                "library.scan",
+                "jobs.cancel",
+                "health.dismiss",
+                "lastfm.signInStart",
+                "lastfm.signOut",
+                "lastfm.setScrobbling",
+                "lastfm.sync",
+                "history.setTimeZones",
+            ] {
+                assert_eq!(fake.asked(blocked), 0, "{blocked} must not be called");
+            }
+        }
+
+        #[gpui::test]
+        fn satellite_unconfigured_lastfm_omits_local_data_folder_row(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            cx.executor().allow_parking();
+            for is_satellite in [true, false] {
+                let fake = FakeServer::new(true);
+                fake.lock().lastfm_configured = Some(false);
+                let (base_net, events) = fake.connect(if is_satellite {
+                    ServerRole::Satellite
+                } else {
+                    ServerRole::Hub
+                });
+                let net = if is_satellite {
+                    Arc::new(Net::satellite(Arc::clone(&base_net.client), true))
+                } else {
+                    base_net
+                };
+                let link = cx.update(crate::link::unlinked);
+                link.update(cx, |link, cx| link.connect(net, events, cx));
+                let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+                model.update(cx, |m, _| {
+                    m.data_dir = Some(PathBuf::from("/local/satellite/data"));
+                });
+                wait_until(cx, "unconfigured lastfm read", |cx| {
+                    model.read_with(cx, |m, _| m.lastfm.as_ref().is_some_and(|l| !l.configured))
+                });
+                let (_settings, cx) = cx.add_window_view(|window, cx| {
+                    crate::settings::Settings::new(model.clone(), Section::Lastfm, true, window, cx)
+                });
+                cx.simulate_window_resize(
+                    cx.window_handle(),
+                    gpui::size(
+                        px(crate::settings::WIDTH),
+                        px(crate::settings::FIRST_HEIGHT),
+                    ),
+                );
+                assert!(cx.refresh().is_ok());
+                assert_eq!(
+                    cx.debug_bounds("lastfm-local-dir").is_some(),
+                    !is_satellite,
+                    "local data_dir row must only render on non-satellite servers"
+                );
+            }
         }
     }
 }

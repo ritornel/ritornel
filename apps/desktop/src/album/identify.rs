@@ -206,7 +206,7 @@ impl Album {
                 field,
                 window,
                 |page, _, event: &FieldEvent, window, cx| match event {
-                    FieldEvent::Entered => page.search_albums(true, cx),
+                    FieldEvent::Entered => page.search_albums(cx),
                     FieldEvent::Escaped => page.close_identify(window, cx),
                     _ => {}
                 },
@@ -275,15 +275,14 @@ impl Album {
         cx.notify();
     }
 
-    fn search_albums(&mut self, edited: bool, cx: &mut Context<Self>) {
+    fn search_albums(&mut self, cx: &mut Context<Self>) {
         let Some(sheet) = &mut self.identify else {
             return;
         };
         if sheet.view != View::Albums || !self.net.changes_library {
             return;
         }
-        let text =
-            |field: &Entity<Field>| edited.then(|| field.read(cx).committed_text().to_string());
+        let text = |field: &Entity<Field>| Some(field.read(cx).committed_text().to_string());
         let params = IdentificationSearchParams {
             release_id: sheet.release,
             artist: text(&sheet.artist),
@@ -309,7 +308,7 @@ impl Album {
                 sheet
                     .artist
                     .update(cx, |field, cx| field.focus_all(window, cx));
-                self.search_albums(false, cx);
+                self.search_albums(cx);
             }
             View::Review => {
                 let params = IdentificationCompareParams { release_id };
@@ -486,7 +485,7 @@ impl Sheet {
                 .child(input("Album", &self.title))
                 .child(
                     Button::new("search-albums", "Search", Role::Primary)
-                        .on_click(cx.listener(|page, _, _, cx| page.search_albums(true, cx))),
+                        .on_click(cx.listener(|page, _, _, cx| page.search_albums(cx))),
                 ),
         )
     }

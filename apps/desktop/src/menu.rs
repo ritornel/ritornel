@@ -738,7 +738,9 @@ pub(crate) fn rating_choices(
 pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
     let mut entries: Vec<Option<Entry>> = track_places(track).into_iter().collect();
     entries.push(SEPARATOR);
-    if let (Some(recording), Some(player)) = (track.recording_id, player(cx)) {
+    if let (Some(recording), Some(player)) = (track.recording_id, player(cx))
+        && player.read(cx).can_rate()
+    {
         let own = player.read(cx).own(recording.into(), track.rating, None);
         let [stars @ .., none] = rating_choices(own, track.loved);
         let entry = |(text, to, checked): (&str, Option<u32>, bool)| {
@@ -1030,5 +1032,57 @@ mod tests {
         // Switching libraries on the same connection invalidates the menu.
         let switched = Arc::new(crate::net::Net::satellite(client, true).with_library_id(lib2));
         assert!(!same_menu_session(Some(&opened), Some(&switched)));
+    }
+
+    #[gpui::test]
+    fn now_menu_gates_rating_submenu_on_library_write(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        cx.executor().allow_parking();
+        let _rt = crate::net::rt().enter();
+        let (send, _calls) = tokio::sync::mpsc::channel::<String>(4);
+        let (_answers, receive) = tokio::sync::mpsc::channel::<String>(4);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let link = cx.update(crate::link::unlinked);
+        let state = cx.update(|cx| crate::shell::AppState::new(link.clone(), cx));
+        let wall =
+            cx.new(|cx| crate::wall::Wall::new(state.link.clone(), state.player.clone(), cx));
+        let (_shell, cx) =
+            cx.add_window_view(|window, cx| crate::shell::Shell::new(state, wall, window, cx));
+        let track: TrackSummary = serde_json::from_value(serde_json::json!({
+            "trackId": ritornel_contract::TrackId::from(Id::from_bytes([1; 16])),
+            "recordingId": ritornel_contract::RecordingId::from(Id::from_bytes([2; 16])),
+            "title": "Song",
+            "artist": "Artist",
+            "loved": false
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let has_rating = |cx: &mut gpui::VisualTestContext| {
+            let entries = cx.update(|_, cx| now_menu(&track, cx));
+            let mut runs = Vec::new();
+            let items = native(tidy(entries), &mut runs);
+            items
+                .iter()
+                .any(|item| matches!(item, MenuItem::Submenu { title, .. } if title == "Rating"))
+        };
+
+        let mut ro = crate::net::Net::satellite(Arc::clone(&client), true);
+        ro.changes_library = false;
+        link.update(cx, |_, cx| {
+            cx.emit(crate::link::LinkEvent::Restated(Arc::new(ro)));
+        });
+        assert!(
+            !has_rating(cx),
+            "read-only session must omit Rating submenu"
+        );
+
+        let rw = crate::net::Net::satellite(client, true);
+        link.update(cx, |_, cx| {
+            cx.emit(crate::link::LinkEvent::Restated(Arc::new(rw)));
+        });
+        assert!(
+            has_rating(cx),
+            "writable session must include Rating submenu"
+        );
     }
 }

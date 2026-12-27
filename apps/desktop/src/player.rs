@@ -486,12 +486,16 @@ impl Player {
             // library made since: what plays next is read again, or, with
             // the card closed, read afresh as it opens.
             LinkEvent::Restated(net) => {
+                let prev_rate = player.can_rate();
                 player.net = Some(Arc::clone(net));
                 player.say_of_hub(net, cx);
                 if player.open {
                     player.read_up_next(cx);
                 } else if player.up_next.take().is_some() {
                     player.up_next_version = player.up_next_version.wrapping_add(1);
+                }
+                if player.can_rate() != prev_rate {
+                    cx.notify();
                 }
             }
             LinkEvent::Away => {
@@ -1494,6 +1498,11 @@ impl Player {
         self.rated.version
     }
 
+    /// Whether the active session holds `library:write` and can rate recordings.
+    pub(crate) fn can_rate(&self) -> bool {
+        self.net.as_ref().is_some_and(|net| net.changes_library)
+    }
+
     /// Handles a star interaction from [`crate::marks::stars`]. Pointer clicks
     /// toggle; keyboard/AccessKit slider changes resolve idempotently against
     /// the recording's live rating so repeated steps never toggle off.
@@ -1506,6 +1515,9 @@ impl Player {
         action: crate::marks::StarAction,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_rate() {
+            return;
+        }
         let own = self.own(recording, said, row_revision);
         match action {
             crate::marks::StarAction::Click(star) => {
@@ -1530,6 +1542,9 @@ impl Player {
 
     /// Sets a recording's stars, or takes them away with `None`.
     pub(crate) fn rate(&mut self, recording: Id, rating: Option<u32>, cx: &mut Context<Self>) {
+        if !self.can_rate() {
+            return;
+        }
         let Some(key) = self.key(cx) else { return };
         let send_now = self.rated.start(recording, key, rating);
         cx.notify();
@@ -2720,5 +2735,42 @@ mod tests {
         reply_on(&answers2, &new_first, rec_reconn, Some(60), 1);
         let new_second = recv_rpc(cx, &mut calls2);
         assert!(new_second.contains("\"rating\":80"), "got {new_second}");
+    }
+
+    #[gpui::test]
+    fn read_only_session_ignores_star_ratings(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let _runtime = crate::net::rt().enter();
+        let (send, mut calls) = mpsc::channel::<String>(8);
+        let (_answers, receive) = mpsc::channel::<String>(8);
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let mut net = Net::satellite(Arc::clone(&client), true);
+        net.changes_library = false;
+        let link = cx.update(crate::link::unlinked);
+        let player = gpui::AppContext::new(cx, |cx| Player::unheard(&link, cx));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
+
+        let rec = Id::from_bytes([77; 16]);
+        assert!(!player.read_with(cx, |p, _| p.can_rate()));
+        player.update(cx, |p, cx| {
+            p.rate(rec, Some(80), cx);
+            p.star(
+                rec,
+                None,
+                None,
+                false,
+                crate::marks::StarAction::Click(4),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(player.read_with(cx, |p, _| p.ratings_version()), 0);
+        assert_eq!(player.read_with(cx, |p, _| p.own(rec, None, None)), None);
+        assert!(calls.try_recv().is_err());
+
+        // Restating with library:write re-enables rating.
+        let writable = Arc::new(Net::satellite(client, true));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(writable)));
+        assert!(player.read_with(cx, |p, _| p.can_rate()));
     }
 }

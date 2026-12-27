@@ -176,7 +176,7 @@ fn search_looks_up_edition_with_an_extra_file(cx: &mut TestAppContext) {
     open.wait_for("album-result-0");
     assert_eq!(
         open.asked.of("identification.search")[0],
-        json!({"releaseId":release()})
+        json!({"releaseId":release(), "artist":"Moss Arcade", "title":"Tin Weather"})
     );
     open.plan("identification.editions", Ok(comparisons()));
     open.click("album-result-0");
@@ -550,6 +550,8 @@ fn search_reports_disabled_and_busy_without_losing_inputs(cx: &mut TestAppContex
     open.wait_for("identify-error");
     let sent = open.asked.of("identification.search");
     assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(sent[0]["artist"], "Moss Arcade");
     assert_eq!(sent[1]["title"], "Tin Weather");
     open.plan("identification.search", Ok(results()));
     open.click("search-albums");

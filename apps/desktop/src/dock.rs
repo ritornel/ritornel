@@ -40,6 +40,7 @@ pub(crate) struct DockState {
     pub generation: u64,
     pub playing: bool,
     pub reachable: bool,
+    pub can_rate: bool,
     pub track: Option<DockTrack>,
 }
 
@@ -71,6 +72,7 @@ impl DockState {
             generation: player.generation(),
             playing: player.playing(),
             reachable: !player.out_of_reach,
+            can_rate: player.can_rate(),
             track,
         }
     }
@@ -163,7 +165,8 @@ pub(crate) fn build_menu(state: &DockState) -> (Vec<MenuItem>, Vec<Option<DockAc
         checked: false,
     });
     actions.push(Some(DockAction::Previous { entry, generation }));
-    if let Some(track) = &state.track
+    if state.can_rate
+        && let Some(track) = &state.track
         && let Some(recording) = track.recording
     {
         let [stars @ .., none] = rating_choices(track.rating, track.loved);
@@ -243,8 +246,12 @@ pub(crate) fn apply_action(action: DockAction, player: &Entity<Player>, cx: &mut
             }
         }
         DockAction::Rate { recording, rating } => {
-            player.rate(recording, rating, cx);
-            true
+            if player.can_rate() {
+                player.rate(recording, rating, cx);
+                true
+            } else {
+                false
+            }
         }
     })
 }
@@ -309,6 +316,7 @@ mod tests {
             generation: 2,
             playing: true,
             reachable: true,
+            can_rate: true,
             track: Some(DockTrack {
                 title: Some("Quiet Harbor".to_owned()),
                 artist: Some("The Paper Boats".to_owned()),
@@ -529,6 +537,7 @@ mod tests {
             generation: 1,
             playing: true,
             reachable: true,
+            can_rate: true,
             track: Some(DockTrack {
                 title: None,
                 artist: Some("   ".to_owned()),
@@ -606,6 +615,7 @@ mod tests {
             generation: 1,
             playing: false,
             reachable: true,
+            can_rate: true,
             track: None,
         };
         let (items, actions) = build_menu(&state);
@@ -717,6 +727,16 @@ mod tests {
     fn dock_state_follows_player_transitions_optimistic_rating_and_rollback(
         cx: &mut gpui::TestAppContext,
     ) {
+        cx.executor().allow_parking();
+        let _runtime = crate::net::rt().enter();
+        let (send, calls) = tokio::sync::mpsc::channel::<String>(4);
+        let (_answers, receive) = tokio::sync::mpsc::channel::<String>(4);
+        drop(calls);
+        let client = std::sync::Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let net = std::sync::Arc::new(crate::net::Net::test_session(
+            client,
+            ritornel_contract::ServerRole::Hub,
+        ));
         let link = cx.update(crate::link::unlinked);
         let player = cx.new(|cx| Player::unheard(&link, cx));
         let entry = sample_id(10);
@@ -725,6 +745,8 @@ mod tests {
         // Initial disconnected state is unloaded.
         let initial = player.read_with(cx, |p, _| DockState::from_player(p));
         assert!(initial.entry.is_none());
+
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Restated(net)));
 
         // Playing loved track with no explicit rating shows 5 stars checked.
         emit_playback(
@@ -736,12 +758,12 @@ mod tests {
             cx,
         );
         let state = player.read_with(cx, |p, _| DockState::from_player(p));
-        assert!(state.entry == Some(entry) && state.playing && state.reachable);
+        assert!(state.entry == Some(entry) && state.playing && state.reachable && state.can_rate);
         let (items, _) = build_menu(&state);
         assert_eq!(checked_ratings(&items), vec!["★★★★★"]);
 
         // Applying a rating action optimistically updates Player::own, then rolls
-        // back to the saved rating when the unlinked write fails.
+        // back to the saved rating when the closed-transport write fails.
         cx.update(|cx| {
             assert!(apply_action(
                 DockAction::Rate {
@@ -754,9 +776,46 @@ mod tests {
             let optimistic = DockState::from_player(player.read(cx));
             assert_eq!(checked_ratings(&build_menu(&optimistic).0), vec!["★★★"]);
         });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let rolled_back = player.read_with(cx, |p, _| DockState::from_player(p));
+            if checked_ratings(&build_menu(&rolled_back).0) == vec!["★★★★★"] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "optimistic rating never rolled back"
+            );
+            std::thread::yield_now();
+        }
+
+        // Read-only session omits the Rating submenu and rejects Rate actions.
+        let (ro_send, mut ro_calls) = tokio::sync::mpsc::channel::<String>(4);
+        let (_ro_answers, ro_receive) = tokio::sync::mpsc::channel::<String>(4);
+        let ro_client =
+            std::sync::Arc::new(ritornel_client::Client::over_memory(ro_send, ro_receive));
+        let mut ro_net =
+            crate::net::Net::test_session(ro_client, ritornel_contract::ServerRole::Hub);
+        ro_net.changes_library = false;
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Restated(std::sync::Arc::new(ro_net)));
+        });
+        let ro_state = player.read_with(cx, |p, _| DockState::from_player(p));
+        assert!(!ro_state.can_rate);
+        assert!(rating_items(&build_menu(&ro_state).0).is_none());
+        cx.update(|cx| {
+            assert!(!apply_action(
+                DockAction::Rate {
+                    recording,
+                    rating: Some(60),
+                },
+                &player,
+                cx,
+            ));
+        });
         cx.run_until_parked();
-        let rolled_back = player.read_with(cx, |p, _| DockState::from_player(p));
-        assert_eq!(checked_ratings(&build_menu(&rolled_back).0), vec!["★★★★★"]);
+        assert!(ro_calls.try_recv().is_err());
 
         // Buffering still displays Pause.
         emit_playback(

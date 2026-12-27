@@ -541,6 +541,27 @@ pub(crate) fn unbroken_paths(text: &str) -> String {
     out
 }
 
+/// Read-only hub-locality wording for controls managed on the library hub.
+pub(crate) fn managed_on_hub(hub: Option<&str>) -> String {
+    match hub {
+        Some(name) => format!("Managed on {name}"),
+        None => "Managed on the hub".to_owned(),
+    }
+}
+
+/// Guidance for configuring `lastfm.env` when connected to a hub as a satellite.
+pub(crate) fn satellite_lastfm_setup(hub: Option<&str>) -> String {
+    match hub {
+        Some(name) => format!(
+            "Last.fm is configured on {name}. Put a Last.fm API key and secret in lastfm.env in \
+             {name}’s data folder, readable only by you, then restart the hub."
+        ),
+        None => "Last.fm is configured on the library hub. Put a Last.fm API key and secret in \
+                 lastfm.env in the hub’s data folder, readable only by you, then restart the hub."
+            .to_owned(),
+    }
+}
+
 /// Whether a job has ended.
 pub(crate) fn is_ended(job: &Job) -> bool {
     ended(job.state)
@@ -874,5 +895,20 @@ mod tests {
         assert!(zones.iter().any(|zone| zone == "America/New_York"));
         assert!(!zones.iter().any(|zone| zone.starts_with("US/")));
         assert_eq!(zone_name("America/New_York"), "America/New York");
+    }
+
+    #[test]
+    fn satellite_wording_names_hub_and_points_lastfm_env_at_hub() {
+        assert_eq!(managed_on_hub(Some("Studio Mac")), "Managed on Studio Mac");
+        assert_eq!(managed_on_hub(None), "Managed on the hub");
+
+        let named = satellite_lastfm_setup(Some("Studio Mac"));
+        assert!(named.contains("Studio Mac"));
+        assert!(named.contains("lastfm.env"));
+        assert!(named.contains("restart the hub"));
+
+        let fallback = satellite_lastfm_setup(None);
+        assert!(fallback.contains("library hub"));
+        assert!(fallback.contains("lastfm.env"));
     }
 }
