@@ -6,8 +6,8 @@ use ritornel_contract::methods::{ArtworkChoose, ArtworkLook, ArtworkUndo, Method
 use ritornel_contract::{
     ArtworkChoice, ArtworkChooseParams, ArtworkChosen, ArtworkInForce, ArtworkKeyProgress,
     ArtworkLookParams, ArtworkLookResult, ArtworkOffers, ArtworkOffersParams, ArtworkSubject,
-    ArtworkTarget, ArtworkTile, ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ErrorCode,
-    ErrorReason, Event, Id, LibraryChange, LibraryEvent, Receipt, RpcError,
+    ArtworkTile, ArtworkTileKind, ArtworkTileSource, ArtworkUndoParams, ErrorCode, ErrorReason,
+    Event, Id, LibraryChange, LibraryEvent, Receipt, RpcError,
 };
 use ritornel_engine::artwork::{NewChoice, OfferId};
 use ritornel_engine::artwork_tiles::{Tile, TileSource};
@@ -100,8 +100,9 @@ impl Core {
                 asked_by: kind.name().to_owned(),
                 state,
             });
+        let target = choices.record.of.of.target();
         Ok(ArtworkOffers {
-            target: ArtworkTarget::from(choices.record.of.of).into(),
+            target: target.ok_or_else(|| missing(params.subject))?.into(),
             seen: tiles.seen,
             tiles: tiles.tiles.into_iter().map(tile).collect(),
             keys: keys.collect(),
@@ -243,8 +244,9 @@ impl Core {
         let subjects = library.subjects_of_choice(decision);
         let (mut automatic, mut pictures) = (Vec::new(), Vec::new());
         for of in subjects.map_err(choice_refused)? {
-            let subject = ArtworkTarget::from(of).into();
-            let found = chooser(self, stores.server(), library, subject).map_err(unreadable)?;
+            let Some(target) = of.target() else { continue };
+            let found = chooser(self, stores.server(), library, target.into());
+            let found = found.map_err(unreadable)?;
             let Some(Chooser { choices, tiles, .. }) = found else {
                 continue;
             };

@@ -4028,14 +4028,16 @@ public struct AlbumCredits: Codable, Hashable, Sendable {
     public var identification: Identification
     public var libraryRevision: Int64
     public var moreEntries: Int64
+    public var portraitSources: [ArtworkSource]?
     public var providers: [CreditProvider]
     public var releaseId: RitornelID<IDKinds.release>
     public var sections: [CreditSection]
     public var trackIds: [RitornelID<IDKinds.track>]
-    public init(identification: Identification, libraryRevision: Int64, moreEntries: Int64, providers: [CreditProvider], releaseId: RitornelID<IDKinds.release>, sections: [CreditSection], trackIds: [RitornelID<IDKinds.track>]) {
+    public init(identification: Identification, libraryRevision: Int64, moreEntries: Int64, portraitSources: [ArtworkSource]? = nil, providers: [CreditProvider], releaseId: RitornelID<IDKinds.release>, sections: [CreditSection], trackIds: [RitornelID<IDKinds.track>]) {
         self.identification = identification
         self.libraryRevision = libraryRevision
         self.moreEntries = moreEntries
+        self.portraitSources = portraitSources
         self.providers = providers
         self.releaseId = releaseId
         self.sections = sections
@@ -4840,11 +4842,13 @@ public struct Credit: Codable, Hashable, Sendable {
 }
 
 public struct CreditEntry: Codable, Hashable, Sendable {
+    public var imageId: RitornelID<IDKinds.image>?
     public var moreRoles: Int64
     public var name: String
     public var roles: [CreditRole]
     public var tracks: [TrackSpan]
-    public init(moreRoles: Int64, name: String, roles: [CreditRole], tracks: [TrackSpan]) {
+    public init(imageId: RitornelID<IDKinds.image>? = nil, moreRoles: Int64, name: String, roles: [CreditRole], tracks: [TrackSpan]) {
+        self.imageId = imageId
         self.moreRoles = moreRoles
         self.name = name
         self.roles = roles

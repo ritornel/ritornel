@@ -1,12 +1,12 @@
 //! What MusicBrainz says that an artist is and links to, as `library.db` stores it: a
 //! document about their ID, beside those about releases.
 
-use ritornel_catalog::artwork_store::StoredLinks;
+use ritornel_catalog::artwork_store::{ARTIST, PersonId, StoredLinks};
 use ritornel_domain::identify::Identifier;
 use ritornel_source::{SubjectKind, SubjectLinks};
 use serde::{Deserialize, Serialize};
 
-use crate::credit_sources::{Document, Said, Subject};
+use crate::credit_sources::{Document, Said, Subject, external};
 use crate::{Error, LibraryStore};
 
 /// The version of this form. What another wrote is asked for again.
@@ -46,8 +46,15 @@ pub fn links_in(stored: &StoredLinks) -> Option<SubjectLinks> {
     })
 }
 
+/// Whether somebody credited may have a portrait, by what is stored of them: not one who
+/// is neither a person nor a group.
+pub fn may_have_portrait(stored: &StoredLinks) -> bool {
+    links_in(stored).is_none_or(|links| links.kind != SubjectKind::Other)
+}
+
 /// Stores what `source` said of an artist, in place of what it said before. One that it
-/// does not have is stored as one of whom nothing is known.
+/// does not have is stored as one of whom nothing is known. One who is neither a person
+/// nor a group loses the portrait that they have as somebody credited.
 pub fn store_links(
     library: &LibraryStore,
     source: &str,
@@ -59,6 +66,9 @@ pub fn store_links(
         wikidata: None,
         discogs: None,
     });
+    let person = external(&artist).mbid_of(ARTIST);
+    let person = person.filter(|_| links.kind == SubjectKind::Other);
+    let hides = person.and_then(|mbid| mbid.parse().ok());
     let body = serde_json::to_string(&Links {
         format: FORMAT,
         kind: match links.kind {
@@ -79,5 +89,5 @@ pub fn store_links(
         version: FORMAT,
         said: Said::Found(body),
     };
-    library.store_credit_documents(vec![document], |_| true)
+    library.store_artist_document(document, hides.map(PersonId::MusicBrainz))
 }

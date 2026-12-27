@@ -370,7 +370,7 @@ mod tests {
         let choices = ArtworkChoices {
             record: ArtworkRecord {
                 of: SubjectState {
-                    of: ArtworkOf::cover(Id::from_bytes([1; 16])),
+                    of: ArtworkOf::Cover(Id::from_bytes([1; 16])),
                     known_by: KnownBy::Artist(None),
                     has_own_art: false,
                 },

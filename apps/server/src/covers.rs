@@ -5,19 +5,30 @@ use std::sync::Arc;
 
 use ritornel_engine::artwork::{ArtworkPolicy, ArtworkRole};
 use ritornel_source::{Error, PictureSource};
+use serde::Deserialize;
 
 use crate::{ConfigError, Lookups};
 
-/// How this run looks for pictures.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ArtworkRun {
-    /// What the settings change of the shipped policy: `[artwork.policy]` in
-    /// `config.toml`.
+/// What the settings change of the shipped policies: `[artwork]` in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyChanges {
+    /// Of covers: its days, its order, and a table for each source, by what it is asked
+    /// by.
     pub policy: toml::Table,
     /// The same for the portraits of artists.
     pub portrait_policy: toml::Table,
     /// And for their headers.
     pub header_policy: toml::Table,
+    /// And for the portraits of people that albums credit.
+    pub person_policy: toml::Table,
+}
+
+/// How this run looks for pictures.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArtworkRun {
+    /// What the settings change of the shipped policies.
+    pub changes: PolicyChanges,
     /// For tests: the loopback address that stands for the Cover Art Archive.
     /// Without one, a build with the test hooks does not ask it.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -42,6 +53,7 @@ pub(crate) struct ArtworkPolicies {
     pub(crate) cover: ArtworkPolicy,
     pub(crate) portrait: ArtworkPolicy,
     pub(crate) header: ArtworkPolicy,
+    pub(crate) person: ArtworkPolicy,
 }
 
 impl ArtworkPolicies {
@@ -50,6 +62,7 @@ impl ArtworkPolicies {
             ArtworkRole::Cover => &self.cover,
             ArtworkRole::Portrait => &self.portrait,
             ArtworkRole::Header => &self.header,
+            ArtworkRole::Person => &self.person,
         }
     }
 }
@@ -90,17 +103,10 @@ impl ArtistKeys {
 }
 
 impl ArtworkRun {
-    /// The one that a server has with these changes to the policies: of covers, of
-    /// portraits and of headers.
-    pub(crate) fn new(
-        policy: toml::Table,
-        portrait_policy: toml::Table,
-        header_policy: toml::Table,
-    ) -> Self {
+    /// The one that a server has with these changes to the policies.
+    pub(crate) fn new(changes: PolicyChanges) -> Self {
         Self {
-            policy,
-            portrait_policy,
-            header_policy,
+            changes,
             #[cfg(any(test, feature = "test-hooks"))]
             coverartarchive_url: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -120,11 +126,14 @@ impl ArtworkRun {
             let policy = ArtworkPolicy::effective(role, overrides);
             policy.map_err(|error| ConfigError::Policy(name, error))
         };
+        let changes = &self.changes;
         let (portrait, header) = ("artwork.portrait_policy", "artwork.header_policy");
+        let person = "artwork.person_policy";
         Ok(ArtworkPolicies {
-            cover: effective(ArtworkRole::Cover, "artwork.policy", &self.policy)?,
-            portrait: effective(ArtworkRole::Portrait, portrait, &self.portrait_policy)?,
-            header: effective(ArtworkRole::Header, header, &self.header_policy)?,
+            cover: effective(ArtworkRole::Cover, "artwork.policy", &changes.policy)?,
+            portrait: effective(ArtworkRole::Portrait, portrait, &changes.portrait_policy)?,
+            header: effective(ArtworkRole::Header, header, &changes.header_policy)?,
+            person: effective(ArtworkRole::Person, person, &changes.person_policy)?,
         })
     }
 
