@@ -654,7 +654,7 @@ fn names(artists: &[Contributor]) -> Vec<String> {
 }
 
 /// The artists, as one tag would have them.
-fn together(artists: &[Contributor]) -> String {
+pub(crate) fn together(artists: &[Contributor]) -> String {
     let names: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
     names.join(" & ")
 }

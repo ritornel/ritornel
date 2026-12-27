@@ -218,7 +218,7 @@ pub(super) struct Thresholds {
 
 /// Why a policy cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicyError(String);
+pub struct PolicyError(pub(crate) String);
 
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,6 +227,12 @@ impl fmt::Display for PolicyError {
 }
 
 impl std::error::Error for PolicyError {}
+
+impl PolicyError {
+    pub(crate) fn unreadable(error: toml::de::Error) -> Self {
+        Self(error.message().to_owned())
+    }
+}
 
 impl Policy {
     /// The policy as shipped.
@@ -251,7 +257,7 @@ impl Policy {
     }
 
     fn read(policy: &str, overrides: &Table) -> Result<Self, PolicyError> {
-        let mut policy: Table = policy.parse().map_err(unreadable)?;
+        let mut policy: Table = policy.parse().map_err(PolicyError::unreadable)?;
         for (kind, changes) in overrides {
             if kind == "order" {
                 put_in_order(&mut policy, changes)?;
@@ -278,7 +284,7 @@ impl Policy {
             lay_over(step, changes);
         }
         let given = Value::Table(policy.clone());
-        let policy: Settings = policy.try_into().map_err(unreadable)?;
+        let policy: Settings = policy.try_into().map_err(PolicyError::unreadable)?;
         // Reading alone takes some settings in another form, such as a list
         // for a table with its values in order.
         let read = Value::try_from(&policy).map_err(|error| PolicyError(error.to_string()))?;
@@ -461,10 +467,6 @@ fn same_form(given: &Value, read: &Value, name: &str) -> Result<(), PolicyError>
             given.type_str()
         ))),
     }
-}
-
-fn unreadable(error: toml::de::Error) -> PolicyError {
-    PolicyError(error.message().to_owned())
 }
 
 #[cfg(test)]

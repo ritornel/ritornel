@@ -74,7 +74,7 @@ A `CreditSource` gives a `Description`, as a catalogue does, and a `CreditDescri
 | The service has no such release | `Ok(None)` |
 | Failure: unreachable, busy, refused or unreadable | `Err(Error)`, with `retry_after` where the service gave it |
 
-`ReleaseCredits` holds what the source says about one release: the edition it is from, its title, its album's title where that is another, notes about which version it is, the artists it is credited to, the artists its album is credited to, its `Pressing` (formats, country and year, in the source's own words), its tracks in order, its credits, its links to other services, and `Details`, of which only the pictures are read yet (see "Pictures"): its barcode, and the format of each of its media in order, `None` for one whose format the source does not state, and its pictures (address, size and whether it is the main one), labels, genres and styles. A source fills in what its reply has: MusicBrainz the barcode and the media, and Discogs the rest and each line of its formats. Each `Track` has a title, a length where known, whether it is an ordinary, hidden pregap or data track or only a heading, and its recording where the source tells recordings apart. Each `Credit` has:
+`ReleaseCredits` holds what the source says about one release: the edition it is from, its title, its album's title where that is another, notes about which version it is, the artists it is credited to, the artists its album is credited to, its `Pressing` (formats, country and year, in the source's own words), its tracks in order, its credits, its links to other services, and `Details`, of which only the barcode, the media and the pictures are read yet (see "Pictures"): its barcode, and the format of each of its media in order, `None` for one whose format the source does not state, and its pictures (address, size and whether it is the main one), labels, genres and styles. A source fills in what its reply has: MusicBrainz the barcode and the media, and Discogs the rest and each line of its formats. Each `Track` has a title, a length where known, whether it is an ordinary, hidden pregap or data track or only a heading, and its recording where the source tells recordings apart. Each `Credit` has:
 
 - **A contributor:** the printed name, their own name at the source where that is another, and any `ExternalId`s, which are open `(scheme, value)` pairs such as `musicbrainz:artist`. Two contributors with one name are told apart by them. `placeholder` marks one that the source has for nobody in particular, such as "Traditional". Each reader has a list of its service's (`PLACEHOLDERS`).
 - **A class:** an open word to group by. The `class` module holds the shared ones. Another word is valid, and a source uses `other` where it has no class for a role.
@@ -143,6 +143,28 @@ Requests are 3.2 seconds apart, as Apple takes about 20 a minute. It refuses wit
 #### Discogs
 
 The pictures are those of the release's stored credits (`ReleaseCredits::details`), so no request is made. The offer is the picture that Discogs marks as the main one, or the first where it marks none. Discogs does not say which picture is of the front. The release to read is the one that MusicBrainz links to and that credits found to be the same album (`Choice::linked`, see ["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). An album that is linked to a master alone has no such release.
+
+#### Which cover comes first
+
+`CoverPolicy` (`ritornel-domain`, `artwork/policy.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `CoverPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`. Nothing calls any of this yet.
+
+| Rule | Asked by | Needs a match | May be another edition's |
+|---|---|---|---|
+| `coverartarchive.release` | The matched release | Yes | No |
+| `coverartarchive.release_group` | The album that it is an edition of, by the match or else by the stored release | Yes | Yes |
+| `itunes.barcode` | The barcode that MusicBrainz has for the matched release | Yes | No |
+| `itunes.names` | The album's artist and title in the library | No | Yes |
+| `discogs.linked_release` | Nothing: its pictures came with its credits | Yes | No |
+
+`cover_keys` (`ritornel-engine`, `artwork.rs`) gives the keys that an album has for the sources that the settings allow. A key that lacks something, such as a title, or that its source does not take is left out. `CoverPolicy::next_step` goes down them and says what to do next: ask, download, wait, or nothing more.
+
+- **The first cover that can be had ends the search.** A key that comes before it and was not asked yet, as when an album is matched later, is still tried, and its cover takes the other's place.
+- **A failure is waited for.** A source or a download that fails for now stops the search there. So an archive that is down never sends an album's name to Apple.
+- **A picture that can never be used is dropped,** and the next of the same key is tried, then the next key.
+- **A source that had nothing is asked again** after `not_there_days`, which is 30. Discogs is not, as nobody asked it.
+- **Cassettes come last.** A key that names a release whose every medium is stated to be a cassette comes after every other key, as its covers are cut for another shape. So it is not asked, and nothing of it is downloaded, until the others have nothing to give, and a stored cover of another key ends the search before it. The release is the one that the key names, so this goes for the matched release and its barcode by MusicBrainz's media, and for the linked one by Discogs's. A release group and names are of no one release, and never count as a cassette. Nor does a release with a medium whose format is not stated.
+- **A cover that may be another edition's** says so (`KeyKind::is_edition_unsure`), and keeps its place.
+- **A match that is refused** takes with it what was found by every key but the names (`KeyKind::depends_on_match`).
 
 #### Downloading a picture
 
