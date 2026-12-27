@@ -335,12 +335,18 @@ pub(crate) struct Trouble {
     unanswered: BTreeMap<Key, u32>,
     /// Until when a service is left alone that answered none of five in a row.
     pub(crate) rests: BTreeMap<Key, Instant>,
+    /// A provider cooldown applies independently of the hub circuit.
+    pub(crate) provider: BTreeMap<Key, Instant>,
     pub(crate) pauses: ritornel_engine::provider_state::Pauses,
     /// Those that were left alone and have given no usable answer since.
     out: BTreeSet<Key>,
     /// Those that refused the listener's credential. It is read when the server
     /// starts, so nothing is asked with it again before that.
-    denied: BTreeSet<Key>,
+    pub(crate) denied: BTreeSet<Key>,
+}
+
+fn token_refusal(error: &SourceError) -> String {
+    format!("{error}: its token is not used again until the server restarts")
 }
 
 impl Trouble {
@@ -350,7 +356,11 @@ impl Trouble {
         if self.pauses.contains(service) || self.denied.contains(service) {
             return None;
         }
-        let rests = self.rests.get(service).copied();
+        let rests = self
+            .rests
+            .get(service)
+            .max(self.provider.get(service))
+            .copied();
         Some(rests.filter(|until| *until > now).unwrap_or(now))
     }
 
@@ -379,9 +389,7 @@ impl Trouble {
         };
         if is_refusal {
             self.denied.insert(service);
-            return Some(format!(
-                "{error}: its token is not used again until the server restarts"
-            ));
+            return Some(token_refusal(error));
         }
         *unanswered += 1;
         if *unanswered < crate::lookup_job::UNANSWERED_IN_A_ROW {
@@ -499,6 +507,7 @@ impl<'a> Glance<'a> {
             (_, Some(source)) => {
                 let opens = self.trouble.opens_for(self.now, key_of(source), &album.to);
                 match opens {
+                    None if self.trouble.pauses.contains(key) => Reach::Paused,
                     None => Reach::Refused,
                     Some(at) if at > self.now => Reach::Later,
                     Some(_) => Reach::Now,
@@ -610,6 +619,10 @@ pub(crate) fn tally(core: &Core, library: &LibraryStore, keys: &[Key]) -> Result
         outstanding,
     });
     let mut rests = glance.trouble.rests.clone();
+    for (&key, &until) in &glance.trouble.provider {
+        let at = rests.entry(key).or_insert(until);
+        *at = (*at).max(until);
+    }
     rests.retain(|_, until| *until > glance.now);
     Ok(Tally {
         albums,
@@ -1311,9 +1324,7 @@ impl Pass {
             }
             let providers = &self.running.core.services.providers;
             if error.is_denied() && providers.takes_token(key_of(source)) {
-                self.outage = Some(format!(
-                    "{error}: its token is not used again until the server restarts"
-                ));
+                self.outage = Some(token_refusal(error));
                 return Err(Cut::Later);
             }
             if !self.is_open(source) {

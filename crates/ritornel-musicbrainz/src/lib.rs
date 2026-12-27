@@ -228,7 +228,7 @@ impl MusicBrainz {
         let disc_id = question.key.clone();
         let (first, paged) = tokio::task::spawn_blocking(move || start_paging(first, &disc_id))
             .await
-            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?;
+            .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
         let Some(mut state) = paged else {
             return Ok(first);
         };
@@ -268,32 +268,32 @@ struct PageState {
     offset: usize,
 }
 
-fn start_paging(first: Reply, disc_id: &str) -> (Reply, Option<PageState>) {
+fn start_paging(first: Reply, disc_id: &str) -> Result<(Reply, Option<PageState>), Error> {
     let Ok(merged) = serde_json::from_str::<Value>(&first.body) else {
-        return (first, None);
+        return Err(Error::unreadable("MusicBrainz's reply could not be read"));
     };
     if merged.get("id").and_then(Value::as_str) != Some(disc_id) {
-        return (first, None);
+        return Err(Error::unreadable("MusicBrainz's reply could not be read"));
     }
     let Some(releases) = merged.get("releases").and_then(Value::as_array) else {
-        return (first, None);
+        return Err(Error::unreadable("MusicBrainz's reply could not be read"));
     };
     if releases.len() < PAGE_LIMIT {
-        return (first, None);
+        return Ok((first, None));
     }
     let offset = releases.len();
     let seen_ids = releases
         .iter()
         .filter_map(|release| release.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    (
+    Ok((
         first,
         Some(PageState {
             merged,
             seen_ids,
             offset,
         }),
-    )
+    ))
 }
 
 fn append_page(

@@ -233,6 +233,8 @@ enum Next {
     Do(Box<Step>),
     /// The service whose turn it is can be asked then.
     Until(Instant),
+    /// Waiting for the operator, with no implied deadline or fallback.
+    Paused,
     /// It is identified first, as its match is what to go by, and its names are
     /// sent to nobody that a match would keep them from.
     Identify,
@@ -421,7 +423,7 @@ impl Wanted {
         let next = self.next(core, services);
         let state = match &next {
             _ if self.record.shown.is_some() => ArtworkState::Fetched,
-            Next::Do(_) | Next::Identify => ArtworkState::Waiting,
+            Next::Do(_) | Next::Identify | Next::Paused => ArtworkState::Waiting,
             Next::Until(_) => ArtworkState::Failed,
             Next::Nothing(_) => ArtworkState::Absent,
         };
@@ -456,11 +458,12 @@ impl Wanted {
             return learn.map_or(Next::Nothing(None), |learn| self.learn(core, learn, now));
         }
         // Who refused the listener's token is not asked for anything more.
-        let opens: BTreeMap<&str, Instant> = {
+        let opens: BTreeMap<&str, Option<Instant>> = {
             let trouble = lock(&core.crediting().trouble);
             let sources = services.sources_for(self.of().role()).iter();
             let keys = sources.map(|of| of.description().key);
-            keys.filter_map(|key| Some((key, trouble.opens(now, key)?)))
+            keys.filter(|key| !trouble.denied.contains(key))
+                .map(|key| (key, trouble.opens(now, key)))
                 .collect()
         };
         let sources = services.sources_for(self.of().role()).iter();
@@ -578,7 +581,8 @@ impl Wanted {
         };
         match opens.get(key.key.source.as_str()) {
             // Nobody is asked in its place.
-            Some(at) if *at > now => meanwhile().unwrap_or(Next::Until(*at)),
+            Some(None) => meanwhile().unwrap_or(Next::Paused),
+            Some(Some(at)) if *at > now => meanwhile().unwrap_or(Next::Until(*at)),
             _ => Next::Do(Box::new(step)),
         }
     }
@@ -588,7 +592,9 @@ impl Wanted {
         let tried = (self.of(), learnt_by(source, &id), None);
         let tried = lock(&core.artwork().tried).get(&tried).copied();
         let again = tried.map_or(now, |at| at + RETRY_AFTER);
-        match lock(&core.crediting().trouble).opens(now, source) {
+        let trouble = lock(&core.crediting().trouble);
+        match trouble.opens(now, source) {
+            None if trouble.pauses.contains(source) => Next::Paused,
             None => Next::Nothing(None),
             Some(opens) if opens.max(again) > now => Next::Until(opens.max(again)),
             Some(_) => Next::Do(Box::new(Step::Learn(source, id))),
@@ -933,6 +939,7 @@ fn plan(core: &Core, services: &ArtworkServices) -> Result<Plan, Error> {
             Some((_, Next::Until(at))) => {
                 plan.asks_at = Some(plan.asks_at.map_or(at, |of| of.min(at)));
             }
+            Some((_, Next::Paused)) => {}
             // They have one by now, or nobody has any.
             _ => core.artwork().is_done_with(of),
         }
@@ -960,7 +967,7 @@ fn plan(core: &Core, services: &ArtworkServices) -> Result<Plan, Error> {
                 asks_again_ms = Some(asks_again_ms.map_or(at, |of| of.min(at)));
             }
             // The task is woken once it is.
-            Next::Identify | Next::Nothing(None) => {}
+            Next::Identify | Next::Paused | Next::Nothing(None) => {}
         }
     }
     plan.asks_again = asks_again_ms.map(|at| {
@@ -1032,12 +1039,11 @@ pub(crate) async fn run(core: Arc<Core>) {
                     services: &services,
                     priority: Priority::Background,
                 };
-                let pass = Pass {
-                    asking,
-                    wakes: &wakes,
-                    looks: &looks,
-                };
-                match pass.run(plan).await {
+                let pass = Pass { asking };
+                match PASS
+                    .scope((looks.clone(), wakes.clone()), pass.run(plan))
+                    .await
+                {
                     Ok(()) => continue,
                     Err(error) => Err(Some(error)),
                 }
@@ -1084,23 +1090,30 @@ pub(crate) async fn follow(core: Arc<Core>) {
     }
 }
 
+// Only a background picture pass is superseded by a new look or plan.
+// Withdraw queued sends at admission without discarding an in-flight reply.
+tokio::task_local! {
+    static PASS: (watch::Receiver<usize>, watch::Receiver<u64>);
+}
+
+pub(crate) fn superseded() -> bool {
+    PASS.try_with(|(looks, wakes)| {
+        looks.has_changed().unwrap_or(true) || wakes.has_changed().unwrap_or(true)
+    })
+    .unwrap_or(false)
+}
+
 /// One way through what can be done now.
 struct Pass<'a> {
     asking: Asking<'a>,
-    /// Says when the task was woken since that was worked out.
-    wakes: &'a watch::Receiver<u64>,
-    /// The same for a listener who looks at pictures.
-    looks: &'a watch::Receiver<usize>,
 }
 
 impl Pass<'_> {
-    /// Does all that can be done, until the task is woken or a listener looks. At
-    /// least one step is made otherwise, so that it gets on however often it is
-    /// woken.
+    /// Work through this plan until a change or a listener's look supersedes it.
     async fn run(&self, plan: Plan) -> Result<(), Error> {
         let Asking { core, services, .. } = self.asking;
         for pick in plan.picks {
-            if self.looks.has_changed().unwrap_or(true) {
+            if superseded() {
                 return Ok(());
             }
             self.asking.fetch_pick(pick).await?;
@@ -1116,7 +1129,7 @@ impl Pass<'_> {
                 return Ok(());
             }
             while let Next::Do(step) = wanted.next(core, services) {
-                if self.looks.has_changed().unwrap_or(true) {
+                if superseded() {
                     return Ok(());
                 }
                 let mut asking = self.asking;
@@ -1158,9 +1171,7 @@ impl Pass<'_> {
     }
 
     fn is_over(&self) -> bool {
-        *self.asking.core.shutdown_signal().borrow()
-            || self.wakes.has_changed().unwrap_or(true)
-            || self.looks.has_changed().unwrap_or(true)
+        self.asking.core.is_stopping() || superseded()
     }
 }
 

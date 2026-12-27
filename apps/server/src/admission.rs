@@ -4,7 +4,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ritornel_source::client::Control;
+use ritornel_source::client::{Control, Gate};
 use ritornel_source::{BoxFuture, Error};
 use tokio::time::Instant;
 use tracing::warn;
@@ -58,8 +58,12 @@ pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
         let server = stores.server();
         let mut state = lock(&core.crediting().trouble);
         state.pauses = server.provider_pauses();
+        let mut bound = std::collections::BTreeSet::new();
         for (service, gate) in catalog.chain(credits).chain(pictures) {
             let Some(gate) = gate else { continue };
+            if !bound.insert(std::ptr::from_ref(gate)) {
+                continue;
+            }
             let scope = scope(core, service);
             let waits = server.provider_waits(&scope)?;
             let now = Instant::now();
@@ -69,10 +73,14 @@ pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
                 if ms <= 0 {
                     continue;
                 }
-                let until = now + Duration::from_millis(ms as u64);
+                let until = Gate::deadline(now, Duration::from_millis(ms as u64));
                 match wait.cause.as_str() {
                     "search" => search = until,
-                    "provider" => global = until,
+                    "provider" => {
+                        global = until;
+                        state.provider.insert(service, until);
+                        core.lookup_hints().rests_until(until);
+                    }
                     _ => {
                         state.rests.insert(service, until);
                         core.lookup_hints().rests_until(until);
@@ -119,26 +127,44 @@ impl Bucket {
 }
 
 impl Control for Bucket {
-    fn allowed(&self) -> bool {
-        self.core.upgrade().is_some_and(|core| {
-            let now = Instant::now();
-            !core.is_stopping()
-                && core
-                    .services
-                    .providers
-                    .lookups
-                    .iter()
-                    .any(|of| of.key == self.service && of.on.value)
-                && lock(&core.crediting().trouble).opens(now, self.service) == Some(now)
-        })
+    fn check(&self) -> Result<(), Error> {
+        let core = self.core.upgrade().ok_or_else(|| Error::held(None))?;
+        let mut services = core.services.providers.lookups.iter();
+        if core.is_stopping()
+            || crate::artwork::superseded()
+            || !services.any(|of| of.key == self.service && of.on.value)
+        {
+            return Err(Error::held(None));
+        }
+        let now = Instant::now();
+        let state = lock(&core.crediting().trouble);
+        let opens = state
+            .opens(now, self.service)
+            .ok_or_else(|| Error::held(None))?;
+        if state.rests.get(self.service).is_some_and(|at| *at > now) {
+            return Err(Error::held(Some(opens - now)));
+        }
+        Ok(())
     }
 
     fn wait(&self, search: bool, until: Instant) -> BoxFuture<'static, ()> {
+        if !search
+            && until > Instant::now()
+            && let Some(core) = self.core.upgrade()
+        {
+            lock(&core.crediting().trouble)
+                .provider
+                .insert(self.service, until);
+            core.lookup_hints().rests_until(until);
+            core.lookups_changed();
+        }
         self.save(if search { "search" } else { "provider" }, until)
     }
 
     fn outcome(&self, error: Option<&Error>) -> BoxFuture<'static, ()> {
-        if let Some(core) = self.core.upgrade() {
+        if let Some(core) = self.core.upgrade()
+            && !core.is_stopping()
+        {
             let denied = error.is_some_and(Error::is_denied)
                 && core.services.providers.takes_token(self.service);
             if let Some(why) = note_answer(&core, self.service, denied, error) {

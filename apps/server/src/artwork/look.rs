@@ -341,7 +341,6 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
         priority: Priority::Interactive,
     };
     let looks = &core.artwork().looks;
-    // What was asked for before this one's turn came is seen after it.
     let is_of_links = services.links.as_ref().map(|of| of.description().key) == Some(source);
     loop {
         let now = Instant::now();

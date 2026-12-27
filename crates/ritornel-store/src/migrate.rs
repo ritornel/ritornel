@@ -1039,6 +1039,42 @@ mod tests {
     /// A library with a decision about a release, and one more row that refers to
     /// it once the tables are there.
     #[test]
+    fn server_v4_preserves_open_and_undelivered_listens() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let clock = FixedClock::at(100);
+        run(&mut db, &SERVER[..3], &clock).unwrap();
+        db.execute_batch(
+            "INSERT INTO observation_outbox (
+                observation_uuid, listener_uuid, played_on_server_uuid, player_uuid, track_uuid,
+                audio_asset_uuid, copy_kind, source_item_uuid, source_revision_number,
+                started_at_ms, started_mono_ms, boot_uuid, start_reason, start_position_ms,
+                track_duration_ms, context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                ended_at_ms, end_reason, end_position_ms, attempts,
+                next_attempt_at_ms, queued_at_ms)
+             SELECT randomblob(16), randomblob(16), randomblob(16), randomblob(16), randomblob(16),
+                    randomblob(16), 'master', randomblob(16), 1,
+                    100, 1, randomblob(16), 'user_pick', 0,
+                    500, 'manual', 0, 25, 125,
+                    column1, column2, column3, column4, column5, column6
+             FROM (VALUES (NULL, NULL, NULL, 0, NULL, NULL), (140, 'stopped', 40, 3, 200, 140));
+             CREATE TEMP TABLE prior AS SELECT * FROM observation_outbox;",
+        )
+        .unwrap();
+        let migrated = run(&mut db, &SERVER[..4], &clock).unwrap();
+        assert_eq!(migrated.applied, 1);
+        let same: bool = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM observation_outbox) = 2 AND NOT EXISTS (
+                 SELECT * FROM prior EXCEPT SELECT * FROM observation_outbox
+             )",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert!(same);
+    }
+
+    #[test]
     fn library_v3_to_v4_keeps_its_rows_and_takes_artwork() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();

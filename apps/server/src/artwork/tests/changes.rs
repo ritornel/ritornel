@@ -305,3 +305,66 @@ impl Rig {
         self.rows("SELECT status FROM artwork_offer")
     }
 }
+
+/// A long wait at the archive must not hold up independent covers.
+#[tokio::test]
+async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
+    let fakes = Fakes::start();
+    fakes.describes(2, "CD");
+    fakes.musicbrainz.refuse(&release_id(1), 404);
+    fakes.musicbrainz.refuse(&release_id(3), 404);
+    fakes.has_albums("search", &[("Album 1", GREEN), ("Album 3", BLUE)]);
+    let path = format!("release/{}", release_id(2));
+    let held = fakes.archive.hold(&path);
+    fakes
+        .archive
+        .refuse_once(path, 429, &[("Retry-After", "3600")]);
+    let mut rig = matched(2, fakes).await;
+    rig.call("albums.get", json!({"ref": rig.tile(2)["ref"]}));
+    rig.start();
+    until("archive started", || !rig.fakes.asked_archive().is_empty()).await;
+    assert!(rig.fakes.asked_itunes().is_empty());
+    drop(held);
+    until("independent cover", || {
+        rig.source(1).as_deref() == Some("itunes")
+    })
+    .await;
+    assert_eq!(rig.source(2), None);
+    rig.reopen(ON, "").await;
+    let status = rig.call("lookups.status", json!({}));
+    assert!(status["services"][1]["resting"]["endsAtMs"].is_number());
+    write_tagged(&rig.scratch.path().join("music"), "Album 3", &release_id(3));
+    rig.start();
+    rig.rescan();
+    until("third album", || {
+        rig.titles().contains(&"Album 3".to_owned())
+    })
+    .await;
+    until("cover after restart", || {
+        rig.source(3).as_deref() == Some("itunes")
+    })
+    .await;
+    assert_eq!(rig.fakes.asked_archive().len(), 1);
+    assert_eq!(rig.source(2), None);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn paused_archive_keeps_its_place_without_a_token_error() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let mut rig = matched(1, fakes).await;
+    rig.core
+        .with_stores(|s| s.server().pause_provider(Some("coverartarchive"), true))
+        .unwrap()
+        .unwrap();
+    rig.reopen(ON, "").await;
+    let offers = rig.chooser(1);
+    assert_eq!(offers["keys"][0]["state"], "not_now");
+    let services = rig.core.services.providers.artwork.as_ref().unwrap();
+    let pending = plan(&rig.core, services).unwrap();
+    assert!(pending.now.is_empty());
+    assert_eq!(pending.asks_at, None);
+    assert!(rig.fakes.asked_itunes().is_empty());
+    assert!(rig.fakes.asked_archive().is_empty());
+}

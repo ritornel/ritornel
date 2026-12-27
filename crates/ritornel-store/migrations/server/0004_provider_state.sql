@@ -14,12 +14,12 @@ CREATE TABLE provider_wait (
 -- Only the last failure for this exact input. A changed input does not
 -- inherit its predecessor's retry time.
 CREATE TABLE provider_attempt (
-  subject TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  operation TEXT NOT NULL,
+  subject TEXT NOT NULL CHECK (length(subject) > 0),
+  provider TEXT NOT NULL CHECK (length(provider) > 0),
+  operation TEXT NOT NULL CHECK (length(operation) > 0),
   input_version BLOB NOT NULL CHECK (length(input_version) > 0),
   failed_at_ms INTEGER NOT NULL,
-  failure TEXT NOT NULL,
+  failure TEXT NOT NULL CHECK (length(failure) > 0),
   retry_at_ms INTEGER NOT NULL CHECK (retry_at_ms >= failed_at_ms),
   PRIMARY KEY (subject, provider, operation, input_version)
 ) STRICT;

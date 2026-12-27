@@ -351,7 +351,9 @@ async fn credit_failures_hold_manual_corrections_across_restart() {
         );
     }
     assert!(manual(&core).await.unwrap_err().is_held());
-    assert!(manual(&reopen()).await.unwrap_err().is_held());
+    let held = manual(&reopen()).await.unwrap_err();
+    assert!(held.is_held() && held.is_busy());
+    assert!(held.retry_after().unwrap() > Duration::from_secs(3500));
     assert_eq!(fake.seen().len(), 5);
 }
 

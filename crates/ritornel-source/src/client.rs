@@ -241,7 +241,7 @@ impl Client {
         &'a self,
         work: impl Future<Output = Result<T, Error>> + Send + 'a,
     ) -> crate::BoxFuture<'a, Result<T, Error>> {
-        Box::pin(self.gate.operation(work))
+        Box::pin(self.gate.operation(&self.stopped, work))
     }
 
     /// Start a lookup with the given priority.
@@ -304,10 +304,9 @@ impl Client {
         let mut why = format!("{} is busy: ask again later", self.name);
         let (mut sent, mut hops) = (0, 0);
         loop {
-            if !self.gate.allowed() {
-                return Err(Error::held());
-            }
+            self.gate.check()?;
             let Some(mut turn) = place.turn(latest).await else {
+                self.gate.check()?;
                 break;
             };
             sent += 1;
@@ -343,6 +342,9 @@ impl Client {
             }
         }
         let rest = Some(self.gate.rests(place.zone)).filter(|rest| !rest.is_zero());
+        if sent == 0 && hops == 0 && place.zone == Zone::Global && latest.is_none() {
+            return Err(Error::held(rest));
+        }
         Err(Error::busy(why, rest))
     }
 
@@ -381,9 +383,11 @@ impl Client {
         if is_own {
             request = request.headers(self.credentials.clone());
         }
-        if *self.stopped.borrow() || !self.gate.allowed() {
-            return Err(Failure::Final(Error::held()));
+        if *self.stopped.borrow() {
+            return Err(Failure::Final(self.failed("lookup stopped")));
         }
+        self.gate.check().map_err(Failure::Final)?;
+        self.gate.sending(wanted);
         let mut response = request
             .send()
             .await

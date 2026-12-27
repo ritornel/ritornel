@@ -12,6 +12,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::migrate::{self, Migrated};
+use crate::provider_state::Pauses;
 use crate::secret::SigningKey;
 use crate::sql_row;
 use crate::sql_row::SelectSpec;
@@ -169,8 +170,8 @@ sql_row! {
 #[derive(Debug)]
 pub struct ServerStore {
     location: Location,
-    pub(crate) writer: Writer,
-    pub(crate) pauses: crate::provider_state::Pauses,
+    writer: Writer,
+    pauses: Pauses,
     reader: Reader,
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
@@ -219,11 +220,11 @@ impl ServerStore {
         let location = Location::File(path.to_owned());
         let ro = location.open(rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let migrated = migrate::verify(&ro, migrate::SERVER)?;
+        let pauses = Pauses::load(&ro)?;
         drop(ro);
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
         location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);
-        let pauses = reader.call(crate::provider_state::Pauses::load)?;
         Ok(Self {
             pauses,
             location,
@@ -251,19 +252,18 @@ impl ServerStore {
         location.ensure_owner_only(true)?;
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
         let file_backed = matches!(location, Location::File(_));
-        let migrated = {
+        let (migrated, pauses) = {
             let clock = Arc::clone(&clock);
             writer.call(move |connection| {
                 let migrated = migrate::run(connection, migrate::SERVER, &*clock)?;
                 if file_backed {
                     sqlite::optimize_on_open(connection);
                 }
-                Ok(migrated)
+                Ok((migrated, Pauses::load(connection)?))
             })?
         };
         location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);
-        let pauses = reader.call(crate::provider_state::Pauses::load)?;
         Ok(Self {
             pauses,
             location,
@@ -678,6 +678,15 @@ impl ServerStore {
             transaction.commit()?;
             Ok(done)
         })
+    }
+
+    /// With no provider, pause or resume all providers, including later connections.
+    pub fn pause_provider(&self, provider: Option<&str>, paused: bool) -> Result<(), Error> {
+        self.pauses.set(&self.writer, provider, paused)
+    }
+
+    pub fn provider_pauses(&self) -> Pauses {
+        self.pauses.clone()
     }
 
     /// A new ID, for what this server makes.

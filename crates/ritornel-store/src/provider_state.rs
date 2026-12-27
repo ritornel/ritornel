@@ -11,6 +11,38 @@ use crate::{Error, ServerStore, sql_row};
 pub struct Pauses(Arc<RwLock<HashSet<String>>>);
 
 impl Pauses {
+    /// None represents the independent global switch.
+    pub(crate) fn set(
+        &self,
+        writer: &crate::sqlite::Writer,
+        provider: Option<&str>,
+        paused: bool,
+    ) -> Result<(), Error> {
+        if matches!(provider, Some("*" | "")) {
+            return Err(Error::Invalid("invalid provider key"));
+        }
+        let scope = provider.unwrap_or("*").to_owned();
+        let pauses = self.clone();
+        writer.call(move |tx| {
+            let sql = if paused {
+                "INSERT INTO provider_pause(provider) VALUES (?1) ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM provider_pause WHERE provider = ?1"
+            };
+            tx.execute(sql, [&scope])?;
+            let mut set = pauses
+                .0
+                .write()
+                .map_err(|_| Error::Invalid("pause lock failed"))?;
+            if paused {
+                set.insert(scope);
+            } else {
+                set.remove(&scope);
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn load(db: &rusqlite::Connection) -> Result<Self, Error> {
         let mut query = db.prepare("SELECT provider FROM provider_pause")?;
         let rows = query.query_map([], sql_row::scalar)?;
@@ -51,34 +83,6 @@ sql_row! {
 }
 
 impl ServerStore {
-    /// None represents the independent global switch.
-    pub fn pause_provider(&self, provider: Option<&str>, paused: bool) -> Result<(), Error> {
-        let scope = provider.unwrap_or("*").to_owned();
-        let pauses = self.pauses.clone();
-        self.writer.call(move |tx| {
-            let sql = if paused {
-                "INSERT INTO provider_pause(provider) VALUES (?1) ON CONFLICT DO NOTHING"
-            } else {
-                "DELETE FROM provider_pause WHERE provider = ?1"
-            };
-            tx.execute(sql, [&scope])?;
-            let mut set = pauses
-                .0
-                .write()
-                .map_err(|_| Error::Invalid("pause lock failed"))?;
-            if paused {
-                set.insert(scope);
-            } else {
-                set.remove(&scope);
-            }
-            Ok(())
-        })
-    }
-
-    pub fn provider_pauses(&self) -> Pauses {
-        self.pauses.clone()
-    }
-
     pub fn provider_waits(&self, bucket: &str) -> Result<Vec<Wait>, Error> {
         self.read(|db| {
             Ok(Wait::query_all(
@@ -178,6 +182,7 @@ mod tests {
         let store = open();
         let pauses = store.provider_pauses();
         store.pause_provider(None, true).unwrap();
+        assert!(store.pause_provider(Some("*"), false).is_err());
         store.pause_provider(Some("press"), true).unwrap();
         assert!(pauses.contains("other"));
         for (cause, until) in [

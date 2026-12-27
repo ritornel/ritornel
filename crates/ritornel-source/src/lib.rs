@@ -343,10 +343,12 @@ pub enum ErrorKind {
 }
 
 impl Error {
-    #[cfg(feature = "client")]
-    fn held() -> Self {
+    /// The hub declined admission before the request could be sent.
+    pub fn held(retry_after: Option<Duration>) -> Self {
         Self {
             lasting: Some(Lasting::Held),
+            busy: retry_after.is_some(),
+            retry_after,
             ..Self::source("lookup on hold")
         }
     }

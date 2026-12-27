@@ -14,7 +14,7 @@ use crate::Priority;
 /// Server policy for a quota bucket. Called outside the scheduler lock.
 pub trait Control: std::fmt::Debug + Send + Sync {
     /// Check the current grant, pause and hub circuit before every send.
-    fn allowed(&self) -> bool;
+    fn check(&self) -> Result<(), crate::Error>;
     /// Persist a provider deadline independently of the hub circuit.
     fn wait(&self, search: bool, until: Instant) -> crate::BoxFuture<'static, ()>;
     /// Count one completed provider operation after decoding the reply.
@@ -115,6 +115,24 @@ impl Schedule {
 }
 
 impl Gate {
+    /// Very large numeric Retry-After values can exceed a platform's Instant.
+    /// Keep the longest representable whole-millisecond delay instead of panicking.
+    pub fn deadline(now: Instant, wait: Duration) -> Instant {
+        if let Some(at) = now.checked_add(wait) {
+            return at;
+        }
+        let (mut low, mut high) = (0, u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if now.checked_add(Duration::from_millis(mid)).is_some() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        now + Duration::from_millis(low)
+    }
+
     /// Bind the shared bucket once, before publishing any of its clients.
     pub fn bind(&self, control: std::sync::Arc<dyn Control>, global: Instant, search: Instant) {
         if self.control.set(control).is_ok() {
@@ -161,8 +179,10 @@ impl Gate {
         let wait = advice.or(step.copied()).unwrap_or_default();
         let chance = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
         let wait = wait.saturating_add(self.jitter.mul_f64(chance));
-        // Bound only to keep unrepresentable headers safe for Instant and the timer.
-        let until = Instant::now() + wait.min(Duration::from_secs(i64::MAX as u64 / 1000));
+        let until = Self::deadline(
+            Instant::now(),
+            wait.min(Duration::from_millis(i64::MAX as u64)),
+        );
         cooldown.until = cooldown.until.max(until);
     }
 
@@ -181,7 +201,7 @@ impl Gate {
     }
 }
 
-/// A lookup joins afresh for each send.
+/// The priority and recency shared by a lookup's sends.
 #[derive(Debug)]
 pub(crate) struct Place<'a> {
     gate: &'a Gate,
@@ -204,8 +224,6 @@ impl<'a> Place<'a> {
             schedule,
             ..
         } = self.gate;
-        // Release the previous page before competing for the next send.
-        let _ = LAST.try_with(|last| last.take());
         let _queued = Queued(schedule, self.ticket);
         schedule.send_modify(|s| {
             s.waiting.insert(
@@ -216,10 +234,16 @@ impl<'a> Place<'a> {
                 },
             );
         });
+        // Queue the next page before releasing the previous turn. Otherwise
+        // a lower-priority caller can overtake us between the two.
+        let _ = LAST.try_with(|last| last.borrow_mut().permit.take());
         let mut changes = schedule.subscribe();
         loop {
             // When to look again if nothing changes: once this lookup may
             // start, if only time is in its way, or else at `latest`.
+            if self.gate.check().is_err() {
+                return None;
+            }
             let mut again = latest;
             let mut too_late = false;
             let started = schedule.send_if_modified(|schedule| {
@@ -229,6 +253,11 @@ impl<'a> Place<'a> {
                     schedule.running >= *concurrency || schedule.first(now) != Some(self.ticket);
                 too_late = latest
                     .is_some_and(|latest| now.max(next) > latest || (blocked && now == latest));
+                // A hub worker must be free to serve other providers. Return
+                // long cooldowns to its planner instead of sleeping here.
+                too_late |= latest.is_none()
+                    && self.gate.control.get().is_some()
+                    && next > now + super::LISTENER_WAITS;
                 if too_late {
                     return false;
                 }
@@ -339,7 +368,13 @@ impl Turn<'_, '_> {
 // operation. Hold its last send until the result is counted, never across
 // another page. Dropping the operation also releases the permit.
 tokio::task_local! {
-    static LAST: std::cell::RefCell<Option<Permit>>;
+    static LAST: std::cell::RefCell<Operation>;
+}
+
+#[derive(Default)]
+struct Operation {
+    permit: Option<Permit>,
+    sent: Option<super::Wanted>,
 }
 
 struct Permit(watch::Sender<Schedule>);
@@ -353,17 +388,22 @@ impl Drop for Permit {
 impl Drop for Turn<'_, '_> {
     fn drop(&mut self) {
         let permit = Permit(self.place.gate.schedule.clone());
-        let _ = LAST.try_with(|last| last.replace(Some(permit)));
+        let _ = LAST.try_with(|last| last.borrow_mut().permit.replace(permit));
     }
 }
 
 impl Gate {
-    pub(super) fn allowed(&self) -> bool {
-        self.control.get().is_none_or(|control| control.allowed())
+    pub(super) fn check(&self) -> Result<(), crate::Error> {
+        self.control.get().map_or(Ok(()), |control| control.check())
+    }
+
+    pub(super) fn sending(&self, wanted: super::Wanted) {
+        let _ = LAST.try_with(|last| last.borrow_mut().sent = Some(wanted));
     }
 
     pub(super) async fn operation<T>(
         &self,
+        stopped: &watch::Sender<bool>,
         work: impl Future<Output = Result<T, crate::Error>>,
     ) -> Result<T, crate::Error> {
         let Some(control) = self.control.get() else {
@@ -371,10 +411,15 @@ impl Gate {
         };
         LAST.scope(Default::default(), async {
             let result = work.await;
-            if LAST.with(|last| last.borrow().is_some())
+            if let Some(wanted) = LAST.with(|last| last.borrow().sent)
+                && !*stopped.borrow()
                 && !result.as_ref().is_err_and(crate::Error::is_held)
             {
-                control.outcome(result.as_ref().err()).await;
+                let error = result
+                    .as_ref()
+                    .err()
+                    .filter(|error| wanted != super::Wanted::Picture || !error.is_too_large());
+                control.outcome(error).await;
             }
             result
         })
@@ -1402,5 +1447,60 @@ mod tests {
         tokio::time::advance(secs(5)).await;
         drop(in_time(other.turn(None)).await.unwrap().unwrap());
         drop(waiting.await.unwrap());
+    }
+
+    #[derive(Debug, Default)]
+    struct Outcomes(std::sync::Mutex<Vec<bool>>);
+
+    impl Control for Outcomes {
+        fn check(&self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn wait(&self, _: bool, _: Instant) -> crate::BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn outcome(&self, error: Option<&Error>) -> crate::BoxFuture<'static, ()> {
+            self.0.lock().unwrap().push(error.is_none());
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_that_outlasts_the_caller_counts_once() {
+        let service = Service::start();
+        let client = &service.client;
+        let outcomes = Arc::new(Outcomes::default());
+        client
+            .gate
+            .bind(outcomes.clone(), service.began, service.began);
+        service.refuse(MOSS, 429, &[("Retry-After", "120")]);
+        for _ in 0..2 {
+            let result = client.operation(look_up(client, MOSS, Interactive)).await;
+            assert!(result.unwrap_err().is_busy());
+        }
+        assert_eq!(service.fake.seen().len(), 1);
+        assert_eq!(*outcomes.0.lock().unwrap(), [false]);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_send_does_not_report_an_outage() {
+        let service = Service::start();
+        let client = Arc::clone(&service.client);
+        let outcomes = Arc::new(Outcomes::default());
+        client
+            .gate
+            .bind(outcomes.clone(), service.began, service.began);
+        let _held = service.fake.hold(&path(MOSS, 1));
+        let active =
+            tokio::spawn(
+                async move { client.operation(look_up(&client, MOSS, Interactive)).await },
+            );
+        service.sees(1, MOSS, 1).await;
+        service.client.stop();
+        assert!(active.await.unwrap().is_err());
+        assert!(outcomes.0.lock().unwrap().is_empty());
+        assert_eq!(service.running(), 0);
     }
 }

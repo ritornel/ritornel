@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# The client that a plugin asks a web service through: one limiter, and one
+# The client that a plugin asks a web service through: one admission gate, and one
 # way to send a request and take its reply. Only such a plugin turns it on.
 client = ["dep:flate2", "dep:httpdate", "dep:image", "dep:reqwest", "dep:tokio", "dep:url"]
 # A fake web service on a loopback socket, for the tests of the plugins.

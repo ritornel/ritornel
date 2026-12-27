@@ -289,11 +289,14 @@ async fn busy_service_says_when_to_ask_again() {
 
 #[tokio::test]
 async fn search_cooldown_leaves_editions_available() {
-    let rig = Rig::new("");
+    let mut rig = Rig::new("");
     rig.fake.album(GROUP, &listed());
     let search = [("Retry-After", "120"), ("X-RateLimit-Zone", "search")];
     rig.fake.refuse_search(503, &search);
-    for _ in 0..2 {
+    for pass in 0..3 {
+        if pass == 2 {
+            rig.crash().await;
+        }
         let params = json!({"releaseId": rig.release()});
         let busy = rig.ask(SEARCH, params).await.unwrap_err();
         assert_eq!(busy.reason(), Some(ErrorReason::Busy));
