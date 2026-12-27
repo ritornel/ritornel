@@ -27,8 +27,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// Maximum per-connection SQLite page cache (64 MiB, allocated on demand).
 const CACHE_SIZE_KIB: i64 = -65_536;
 
-/// Memory-mapped read window on file-backed reader connections (256 MiB).
-const READER_MMAP_BYTES: i64 = 268_435_456;
+/// How much of a database file each reader maps: the most the bundled SQLite
+/// allows (`SQLITE_MAX_MMAP_SIZE`, 64 KiB short of 2 GiB). A mapping is never
+/// longer than the file. Mapped pages stay in the system's file cache, and
+/// pages past the limit are copied into the reader's own page cache.
+const READER_MMAP_BYTES: i64 = 2_147_418_112;
 
 /// Soft WAL size limit after checkpoints (64 MiB).
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
@@ -626,10 +629,15 @@ mod tests {
                     pragma(connection, "busy_timeout")?,
                     pragma(connection, "temp_store")?,
                     pragma(connection, "cache_size")?,
+                    // SQLite answers with less if it was built to allow less.
+                    pragma(connection, "mmap_size")?,
                 ])
             })
             .unwrap();
-        assert_eq!(on_reader, ["wal", "1", "1", "1", "5000", "2", "-65536"]);
+        assert_eq!(
+            on_reader,
+            ["wal", "1", "1", "1", "5000", "2", "-65536", "2147418112"]
+        );
     }
 
     #[test]
