@@ -779,6 +779,22 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
         );
         assert_eq!(at.rows(written), ["0"], "{unread}");
     }
+
+    let at = rig();
+    let unknown = DeviceLogRead {
+        target: Id::from_bytes([9; 16]),
+        log: "playback.log",
+        bytes: b"",
+        host: at.server,
+        clock: None,
+        host_zone: None,
+    };
+    let refused =
+        at.library
+            .history()
+            .ingest_device_log(&unknown, &driver, &DeviceLogInventory::default());
+    assert!(matches!(refused, Err(Error::NotFound(_))));
+    assert_eq!(at.rows(written), ["0"]);
 }
 
 #[test]

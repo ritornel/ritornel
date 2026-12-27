@@ -232,10 +232,6 @@ pub struct Committed {
     /// The library revision it was committed at.
     pub revision: i64,
     /// The library's `catalog_revision` after this write committed.
-    ///
-    /// For legacy receipts created before migration `0016` split
-    /// `catalog_revision` from `rev`, migration backfills this field with the
-    /// receipt's `rev` as a conservative upper-bound fence.
     pub catalog_revision: i64,
     /// The library's `projected_catalog_revision` after this write committed.
     pub projected_catalog_revision: i64,

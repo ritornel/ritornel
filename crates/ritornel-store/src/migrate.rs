@@ -632,6 +632,12 @@ mod tests {
         insert_closed(&conn, lib_tagged_obs, 4000, 2600);
         insert_closed(&conn, shutdown_obs, 5000, 2700);
         conn.execute(
+            "UPDATE observation_outbox SET last_error = 'legacy rejection'
+             WHERE observation_uuid = ?1",
+            [quarantined_obs.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO observation_outbox
                (observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
                 track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
@@ -770,6 +776,7 @@ mod tests {
                 quarantined_at_ms: Option<i64>,
                 handoff_mono_ms: Option<i64>,
                 resume_cleared: bool,
+                last_error: Option<String>,
             }
         }
         let obs = |id: Id| {
@@ -796,6 +803,7 @@ mod tests {
             (r_quar.next_attempt_at_ms, r_quar.quarantined_at_ms),
             (Some(2500), Some(2500))
         );
+        assert_eq!(r_quar.last_error.as_deref(), Some("legacy rejection"));
         assert_eq!(
             obs(lib_tagged_obs).target_library_uuid,
             Some(*target_lib.as_bytes())

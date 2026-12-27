@@ -2467,7 +2467,7 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
 }
 
 #[test]
-fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_founding_churn() {
+fn emptied_memory_preserves_edit_after_founding_churn() {
     use ritornel_domain::library::Kind;
 
     let mut rig = Rig::new();
@@ -2778,7 +2778,7 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
 }
 
 #[test]
-fn curation_decision_constraints_and_invalidation_hook_wiring() {
+fn a_title_edit_reaches_the_commit_hook_and_a_rebuild_advances_the_history_revision() {
     use ritornel_domain::library::Kind;
     use ritornel_store::InvalidationSet;
     use std::sync::{Arc, Mutex};
@@ -2843,7 +2843,7 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
     rig.library
         .write(
             WriteRequest {
-                method: "test.decisionConstraints",
+                method: "test.withdrawEdit",
                 command: None,
                 client: None,
             }

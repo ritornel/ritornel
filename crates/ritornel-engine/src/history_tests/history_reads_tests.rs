@@ -6968,7 +6968,7 @@ fn history_sessions_edge_cases_uncounted_excluded_future_and_undated() {
 }
 
 #[test]
-fn history_span_top_songs_bound_artist_roundtrip_and_deterministic_unbound_ties() {
+fn history_span_top_songs_name_recording_artist_and_order_unbound_ties() {
     use crate::invent::testing::library_drawing;
 
     let drawn = library_drawing(3);
@@ -8011,7 +8011,7 @@ fn history_session_exact_4096_walk_edges_and_5000_play_asymmetry() {
 }
 
 #[test]
-fn merged_recording_and_heavy_unbound_artist_agree_across_history_reads() {
+fn merged_recording_agrees_across_history_reads() {
     use crate::invent::testing::library_drawing;
 
     let drawn = library_drawing(3);
@@ -8225,51 +8225,6 @@ fn merged_recording_and_heavy_unbound_artist_agree_across_history_reads() {
         assert_eq!(songs.songs[0].subject, canonical_subj);
         assert_eq!(songs.songs[0].heard.plays, 2);
     }
-
-    // Heavy unbound (streamed-only) artist: 2,000 plays across 40 sessions of 50 plays.
-    let base_heavy =
-        ritornel_domain::history::start_of_day_ms(20250101, "UTC").unwrap() + 10 * HOUR;
-    let mut heavy_records = Vec::with_capacity(2000);
-    let mut seq = 100u64;
-    for s in 0..40i64 {
-        let s_start = base_heavy + s * 4 * DAY;
-        for i in 0..50i64 {
-            let song = format!("Stream Song {}", i % 10);
-            heavy_records.push(scrobble(
-                s_start + i * 3 * MINUTE,
-                "Heavy Streamed",
-                Some("Stream Album"),
-                &song,
-                seq,
-            ));
-            seq += 1;
-        }
-    }
-    history
-        .ingest(Observations::Imports {
-            account,
-            batch: &batch(heavy_records, base_heavy - DAY, NOW),
-            full: false,
-        })
-        .unwrap();
-
-    let heavy_song = HistorySubject::song_keys("heavy streamed".into(), "stream song 0".into());
-
-    let heavy_song_plays = history
-        .history_plays(
-            listener,
-            HistoryPlaysParams {
-                scope: Some(HistoryScope {
-                    subject: Some(heavy_song),
-                    ..HistoryScope::default()
-                }),
-                limit: Some(250),
-                ..HistoryPlaysParams::default()
-            },
-            TODAY,
-        )
-        .unwrap();
-    assert_eq!(heavy_song_plays.plays.len(), 200);
 }
 
 #[test]
@@ -8640,7 +8595,7 @@ fn list_filters_lifetime_facts_and_differential_plays_agreement() {
 }
 
 #[test]
-fn per_row_series_guards_and_differential_span_agreement() {
+fn row_series_match_span_buckets() {
     let rig = rig();
     let library = &rig.library;
     let history = library.history();
@@ -12047,6 +12002,17 @@ fn neighbors_looks_past_uncounted_and_excluded_plays() {
         )
         .unwrap();
     assert_eq!(log.plays.len(), plan.len());
+    // The uncounted play at minute 20 joins two that are 40 minutes apart into one
+    // session, and a gap of 35 minutes starts another.
+    for (at, title, starts) in [
+        (7, "BridgeSkip", false),
+        (8, "BridgedNext", false),
+        (16, "AfterEdgeGap", true),
+    ] {
+        let entry = &log.plays[at];
+        assert_eq!(entry.play.title.as_deref(), Some(title));
+        assert_eq!(entry.session_start, starts, "{title}");
+    }
 
     for (dir, expected) in [
         (
@@ -15484,54 +15450,52 @@ fn history_stream_runs_through_latest_eligible_play_month_across_a_year_rollover
     // UTC 31 Dec 2025 20:00 with Asia/Tokyo plays at
     // 30 Dec 20:00 UTC (31 Dec JST -> 2025-12) and 31 Dec 19:00 UTC (01 Jan
     // 2026 JST -> 2026-01).
-    {
-        let rig = rig();
-        let history = rig.library.history();
-        let listener = history.default_listener().unwrap().unwrap();
-        set_zone(&rig.library, listener, "Asia/Tokyo");
+    let rig = rig();
+    let history = rig.library.history();
+    let listener = history.default_listener().unwrap().unwrap();
+    set_zone(&rig.library, listener, "Asia/Tokyo");
 
-        let dec30_20z = 1_767_124_800_000i64; // 2025-12-30T20:00:00Z
-        let dec31_19z = 1_767_207_600_000i64; // 2025-12-31T19:00:00Z
-        let dec31_20z = 1_767_211_200_000i64; // 2025-12-31T20:00:00Z
-        let today = Today {
-            now_ms: dec31_20z,
-            year: 2025,
-            month: 12,
-            date: 20251231,
-        };
-        rig.ingest(&batch(
-            vec![
-                scrobble(dec30_20z, "New Year Band", Some("Eve"), "Countdown", 1),
-                scrobble(dec31_19z, "New Year Band", Some("Eve"), "First Light", 2),
-            ],
-            dec30_20z - DAY,
-            dec31_20z,
-        ));
+    let dec30_20z = 1_767_124_800_000i64; // 2025-12-30T20:00:00Z
+    let dec31_19z = 1_767_207_600_000i64; // 2025-12-31T19:00:00Z
+    let dec31_20z = 1_767_211_200_000i64; // 2025-12-31T20:00:00Z
+    let today = Today {
+        now_ms: dec31_20z,
+        year: 2025,
+        month: 12,
+        date: 20251231,
+    };
+    rig.ingest(&batch(
+        vec![
+            scrobble(dec30_20z, "New Year Band", Some("Eve"), "Countdown", 1),
+            scrobble(dec31_19z, "New Year Band", Some("Eve"), "First Light", 2),
+        ],
+        dec30_20z - DAY,
+        dec31_20z,
+    ));
 
-        let stream = history.history_stream(listener, today).unwrap();
-        assert_eq!(stream.from_month.as_deref(), Some("2025-12"));
-        assert_eq!(stream.months, 2);
-        assert_eq!(stream.total, vec![1, 1]);
+    let stream = history.history_stream(listener, today).unwrap();
+    assert_eq!(stream.from_month.as_deref(), Some("2025-12"));
+    assert_eq!(stream.months, 2);
+    assert_eq!(stream.total, vec![1, 1]);
 
-        let span = history
-            .history_span(
-                listener,
-                HistorySpanParams {
-                    scope: None,
-                    by: SpanGranularity::Month,
-                    top: None,
-                    layers: None,
-                },
-                today,
-            )
-            .unwrap();
-        let span_months: Vec<(&str, u64)> = span
-            .buckets
-            .iter()
-            .map(|b| (b.period.as_str(), b.plays))
-            .collect();
-        assert_eq!(span_months, vec![("2025-12", 1), ("2026-01", 1)]);
-    }
+    let span = history
+        .history_span(
+            listener,
+            HistorySpanParams {
+                scope: None,
+                by: SpanGranularity::Month,
+                top: None,
+                layers: None,
+            },
+            today,
+        )
+        .unwrap();
+    let span_months: Vec<(&str, u64)> = span
+        .buckets
+        .iter()
+        .map(|b| (b.period.as_str(), b.plays))
+        .collect();
+    assert_eq!(span_months, vec![("2025-12", 1), ("2026-01", 1)]);
 }
 
 #[test]

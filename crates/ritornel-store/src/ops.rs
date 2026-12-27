@@ -1533,14 +1533,64 @@ mod tests {
         use super::*;
 
         #[test]
+        fn matches_migrated_server_schema() {
+            let (store, _) = populated_store();
+            let actual_tables: Vec<String> = store
+                .read(|db| {
+                    let mut stmt = db.prepare(
+                        "SELECT name FROM sqlite_schema
+                         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                         ORDER BY name",
+                    )?;
+                    Ok(stmt
+                        .query_map([], sql_row::scalar::<String>)?
+                        .collect::<Result<Vec<_>, _>>()?)
+                })
+                .unwrap();
+            let manifest_tables: Vec<String> =
+                SERVER_TABLES.iter().map(|t| t.name.to_owned()).collect();
+            assert_eq!(actual_tables, manifest_tables);
+
+            for manifest in SERVER_TABLES {
+                let mut actual_cols: Vec<String> = store
+                    .read(|db| {
+                        Ok(TableInfoRow::query_all(
+                            db,
+                            &format!("FROM pragma_table_info('{}')", manifest.name),
+                            [],
+                        )?
+                        .into_iter()
+                        .map(|r| r.name)
+                        .collect())
+                    })
+                    .unwrap();
+                let mut declared_cols: Vec<String> = manifest
+                    .ops_public_columns
+                    .iter()
+                    .chain(manifest.secret_columns.iter())
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                actual_cols.sort();
+                declared_cols.sort();
+                assert_eq!(
+                    actual_cols, declared_cols,
+                    "column mismatch for server.{}",
+                    manifest.name
+                );
+            }
+        }
+
+        #[test]
         fn inspect_outbox_reports_no_retry_sentinel_for_quarantined_rows() {
             let (store, _) = populated_store();
             store
                 .transact(|tx, _, _| {
-                    // Transient retry row (due at 1200) and quarantined row.
+                    // A transient retry row (due at 1200), then two quarantined rows, the one
+                    // with the earlier attempt written last.
                     for (uuid, next, quarantined, err) in [
                         ([0x22u8; 16], 1200, None, "hub unreachable"),
                         ([0x33u8; 16], 700, Some(900), "permanent rejection"),
+                        ([0x44u8; 16], 600, Some(950), "unknown track"),
                     ] {
                         tx.execute(
                             "INSERT INTO observation_outbox (
@@ -1567,7 +1617,7 @@ mod tests {
                 .unwrap();
 
             let page = store.inspect_outbox(0, Some(10), true).unwrap();
-            assert_eq!(page.total, 2);
+            assert_eq!(page.total, 3);
             let got: Vec<(i64, Option<&str>)> = page
                 .items
                 .iter()
@@ -1577,6 +1627,7 @@ mod tests {
                 got,
                 vec![
                     (1200, Some("hub unreachable")),
+                    (i64::MAX, Some("unknown track")),
                     (i64::MAX, Some("permanent rejection")),
                 ]
             );
