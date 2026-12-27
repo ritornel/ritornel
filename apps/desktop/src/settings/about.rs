@@ -4,10 +4,11 @@
 use gpui::{App, InteractiveElement, IntoElement, ParentElement, Styled, div};
 use ritornel_contract::{CONTRACT_VERSION, ServerRole};
 
-use super::controls::{
-    actions, boxed, group, grow, heading, label_value, push, row, sub, sub_wraps,
-};
+use super::controls::{actions, boxed, group, grow, heading, label_value, note, push, row, sub};
 use super::model::Model;
+
+const DISCOGS_NOTICE: &str =
+    "Ritornel is not affiliated with, sponsored by or endorsed by Discogs.";
 
 /// What a role means, in a line.
 fn role(role: ServerRole) -> &'static str {
@@ -33,6 +34,11 @@ pub(super) fn render(model: &Model, cx: &App) -> impl IntoElement {
         },
     );
     let reveal = model.data_dir.clone();
+    let source = |name: &'static str, url: &'static str| {
+        div()
+            .debug_selector(|| name.into())
+            .child(push(name, name, true, move |_, _, cx| cx.open_url(url)))
+    };
     div()
         .id("about")
         .flex()
@@ -71,7 +77,16 @@ pub(super) fn render(model: &Model, cx: &App) -> impl IntoElement {
                     },
                 ))),
         ])))
-        .child(group(false).child(heading("Sources")).child(sub_wraps(
-            "Ritornel is not affiliated with, sponsored by or endorsed by Discogs.",
-        )))
+        .child(
+            group(false)
+                .child(heading("Sources"))
+                .child(boxed(vec![
+                    row().child(grow().child("Artist pictures")).child(
+                        actions()
+                            .child(source("Fanart.tv", "https://fanart.tv"))
+                            .child(source("TheAudioDB", "https://www.theaudiodb.com")),
+                    ),
+                ]))
+                .child(note(DISCOGS_NOTICE).debug_selector(|| DISCOGS_NOTICE.into())),
+        )
 }

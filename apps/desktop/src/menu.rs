@@ -803,7 +803,21 @@ pub(crate) fn record_entries(
     entries
 }
 
-/// Only the cover on the album page offers artwork choices.
+/// The whole artist banner opens both choices, even with neither picture set.
+pub(crate) fn artist_pictures(
+    artist: ritornel_contract::ArtistId,
+    at: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(shell) = shell(cx) {
+        let artwork = shell.read(cx).artwork.clone();
+        let entries = crate::artwork::Artwork::artist_menu(artwork, artist, cx);
+        popup(format!("artist-pictures:{artist}"), entries, at, window, cx);
+    }
+}
+
+/// Only the cover on the album page offers cover choices.
 pub(crate) fn cover_entries(
     album: AlbumRef,
     release: ritornel_contract::ReleaseId,

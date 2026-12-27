@@ -15,7 +15,7 @@ use crate::history::tests::{descriptor_with_contract, err_reply, gated_hub, repl
 use crate::menu::Entry;
 use crate::places::tests::{Asked, until};
 
-fn release() -> ReleaseId {
+pub(super) fn release() -> ReleaseId {
     Id::from_bytes([5; 16]).into()
 }
 
@@ -116,8 +116,84 @@ fn menu_needs_contract_and_write_on_both_hops(cx: &mut TestAppContext) {
             allowed,
             "local {local}, hub {hub:?}, write {write}"
         );
+        let link = cx.update(crate::link::unlinked);
+        link.update(cx, |l, _| {
+            l.state = crate::link::State::Connected(Arc::new(net))
+        });
+        let notices = cx.new(|_| Notices::default());
+        let art = cx.new(|cx| Artwork::new(link, notices, cx));
+        cx.update(|cx| {
+            for title in ["Choose Portrait", "Choose Header"] {
+                assert_eq!(action(&art, title, cx).is_some(), allowed);
+            }
+        });
     }
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn banner_menu_keeps_both_picture_undos(cx: &mut TestAppContext) {
+    use crate::shell::{AppState, Shell};
+    use crate::wall::Wall;
+
+    let (_, cx) = cx.add_window_view(|_, _| crate::banner::tests::Scrolled::default());
+    let shell = cx.update(|window, cx| {
+        let link = crate::link::unlinked(cx);
+        let state = AppState::new(link.clone(), cx);
+        let wall = cx.new(|cx| Wall::new(link.clone(), state.player.clone(), cx));
+        let shell = cx.new(|cx| Shell::new(state, wall, window, cx));
+        let (net, _) = gated_hub(vec![], Some(descriptor()));
+        link.update(cx, |l, _| {
+            l.state = crate::link::State::Connected(Arc::new(net))
+        });
+        shell
+    });
+    let artist_id = ArtistId::from(Id::from_bytes([1; 16]));
+    let art = shell.read_with(cx, |shell, _| shell.artwork.clone());
+    cx.update(|_, cx| {
+        let entries = Artwork::artist_menu(art.clone(), artist_id, cx);
+        assert!(matches!(
+            entries.as_slice(),
+            [Some(Entry::Action { .. }), Some(Entry::Action { .. })]
+        ));
+        art.update(cx, |state, _| {
+            state.decisions = vec![
+                (
+                    ArtworkSubject::ArtistPortrait { artist_id },
+                    Id::from_bytes([2; 16]).into(),
+                ),
+                (
+                    ArtworkSubject::ArtistHeader { artist_id },
+                    Id::from_bytes([3; 16]).into(),
+                ),
+            ];
+        });
+        let titles: Vec<_> = Artwork::artist_menu(art.clone(), artist_id, cx)
+            .into_iter()
+            .flatten()
+            .map(|entry| match entry {
+                Entry::Action { text, .. } => text,
+                Entry::Separator => "-".into(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Choose Portrait",
+                "Undo Portrait Change",
+                "-",
+                "Choose Header",
+                "Undo Header Change"
+            ]
+        );
+    });
+    cx.simulate_resize(size(px(1100.), px(850.)));
+    assert!(cx.refresh().is_ok());
+    let at = cx.debug_bounds("banner").unwrap_or_default().center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.update(|_, cx| assert!(cx.has_global::<crate::menu::Marked>()));
 }
 
 struct Host(Entity<Artwork>, Entity<Notices>);
@@ -138,9 +214,14 @@ impl Render for Host {
     }
 }
 
+fn artist() -> ArtistId {
+    Id::from_bytes([7; 16]).into()
+}
+
 fn action(art: &Entity<Artwork>, title: &str, cx: &App) -> Option<crate::menu::Run> {
     let mut entries = Vec::new();
     Artwork::cover_menu(art.clone(), release(), &mut entries, cx);
+    entries.extend(Artwork::artist_menu(art.clone(), artist(), cx));
     entries.into_iter().flatten().find_map(|entry| match entry {
         Entry::Action {
             text,
@@ -676,4 +757,132 @@ fn tab_reveals_the_next_row_before_keyboard_selection(cx: &mut TestAppContext) {
         choices.first().and_then(|p| p.get("choice")),
         Some(&json!({"type":"tile","tileId":"d"}))
     );
+}
+
+#[gpui::test]
+fn portrait_choices(cx: &mut TestAppContext) {
+    artist_choices(
+        "Portrait",
+        ArtworkTarget::ArtistPortrait {
+            artist_id: artist(),
+        },
+        cx,
+    );
+}
+
+#[gpui::test]
+fn header_choices(cx: &mut TestAppContext) {
+    artist_choices(
+        "Header",
+        ArtworkTarget::ArtistHeader {
+            artist_id: artist(),
+        },
+        cx,
+    );
+}
+
+fn artist_choices(name: &str, target: ArtworkTarget, cx: &mut TestAppContext) {
+    let mut first = offers("empty", &[]);
+    first.target = target.into();
+    let mut found = offers("found", &["Fanart.tv"]);
+    found.target = target.into();
+    for tile in &mut found.tiles {
+        tile.image_id = Some(Id::from_bytes([4; 16]).into());
+    }
+    let mut removed = found.clone();
+    removed.in_force = ArtworkInForce::None;
+    removed.seen = "removed".into();
+    let (net, calls) = gated_hub(
+        vec![
+            reply("artwork.offers", json!(first)),
+            reply("artwork.offers", json!(found)),
+            reply("artwork.choose", json!(picked())),
+            reply("artwork.undo", json!(receipt())),
+            reply("artwork.offers", json!(found)),
+            reply("artwork.choose", json!(picked())),
+            reply("artwork.offers", json!(removed)),
+            reply("artwork.choose", json!(picked())),
+            reply("artwork.undo", json!(receipt())),
+        ],
+        Some(descriptor()),
+    );
+    let (art, link, notices, cx) = host(net, cx);
+    let choose = format!("Choose {name}");
+    let undo = format!("Undo {name} Change");
+    menu(&art, &choose, cx);
+    ready(&art, "empty", cx);
+    link.update(cx, |l, cx| {
+        l.forward(
+            Event::Library(LibraryEvent {
+                library_revision: 1,
+                catalog_revision: 1,
+                changed: vec![LibraryChange::ArtworkOffers],
+            }),
+            cx,
+        )
+    });
+    ready(&art, "found", cx);
+    assert!(cx.refresh().is_ok());
+    let well = cx.debug_bounds("picture-well").unwrap_or_default().size;
+    assert!(well.width > px(0.));
+    assert_eq!(
+        well.width,
+        well.height * if name == "Header" { 3. } else { 1. }
+    );
+    let saved = |text: String, cx: &mut VisualTestContext| {
+        until(cx, "saved choice", |cx| {
+            notices.read_with(cx, |n, _| {
+                n.shown()
+                    .is_some_and(|n| n.text == text && n.undo.is_some())
+            })
+        });
+    };
+    click("picture-Fanart.tv", cx);
+    saved(format!("{name} set to Fanart.tv"), cx);
+    click("notice-undo", cx);
+    until(cx, "toast undo", |cx| {
+        art.read_with(cx, |a, _| a.decisions.is_empty())
+    });
+
+    menu(&art, &choose, cx);
+    ready(&art, "found", cx);
+    click("No picture", cx);
+    saved(format!("{name} removed"), cx);
+    menu(&art, &choose, cx);
+    ready(&art, "removed", cx);
+    let automatic = if name == "Header" {
+        "Use automatic header"
+    } else {
+        "Use automatic portrait"
+    };
+    click(automatic, cx);
+    saved(format!("Automatic {} restored", name.to_lowercase()), cx);
+    menu(&art, &undo, cx);
+    until(cx, "menu undo", |cx| {
+        art.read_with(cx, |a, _| a.decisions.is_empty())
+    });
+
+    let calls = Asked(calls);
+    let reads = calls.of("artwork.offers");
+    assert_eq!(reads.len(), 4);
+    for read in reads {
+        assert_eq!(read.get("subject"), Some(&json!(target)));
+    }
+    let choices = calls.of("artwork.choose");
+    assert_eq!(choices.len(), 3);
+    let expected = [
+        ("found", json!({"type":"tile","tileId":"Fanart.tv"})),
+        ("found", json!({"type":"none"})),
+        ("removed", json!({"type":"automatic"})),
+    ];
+    for (params, (seen, choice)) in choices.iter().zip(expected) {
+        assert_eq!(params.get("target"), Some(&json!(target)));
+        assert_eq!(params.get("choice"), Some(&choice));
+        assert_eq!(params.get("seen"), Some(&json!(seen)));
+    }
+    let undos = calls.of("artwork.undo");
+    assert_eq!(undos.len(), 2);
+    for params in undos {
+        assert_eq!(params.get("decisionId"), Some(&json!(picked().decision_id)));
+    }
 }
