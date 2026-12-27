@@ -177,6 +177,10 @@ fn read_pictures(body: &str, key: &PictureKey) -> Result<Vec<PictureOffer>, Erro
 }
 
 impl PictureSource for TheAudioDb {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &DESCRIPTION
     }
@@ -190,7 +194,7 @@ impl PictureSource for TheAudioDb {
         key: &'a PictureKey,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        Box::pin(self.ask(key, priority))
+        self.client.operation(self.ask(key, priority))
     }
 
     fn download<'a>(
@@ -198,7 +202,8 @@ impl PictureSource for TheAudioDb {
         offer: &'a PictureOffer,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
-        Box::pin(async move { self.client.join(priority).picture(&offer.address).await })
+        self.client
+            .operation(async move { self.client.join(priority).picture(&offer.address).await })
     }
 
     fn stop(&self) {

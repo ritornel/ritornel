@@ -1,7 +1,7 @@
 //! What changes while covers are looked for, or between two runs of the server.
 
 use super::*;
-use crate::crediting::{note_answer, turn};
+use crate::crediting::note_answer;
 
 /// It came in while another was looked up. The archive has its cover, so its names
 /// are nobody's business.
@@ -183,16 +183,38 @@ async fn waiting_download_is_not_sent_once_the_service_rests() {
     let mut rig = matched(1, fakes).await;
     rig.reopen(DISCOGS, "").await;
     let core = Arc::clone(&rig.core);
-    let held = turn(&core, "discogs").await.unwrap();
+    let held = rig.fakes.discogs.hold(123);
+    let client = core
+        .services
+        .providers
+        .credits
+        .as_ref()
+        .unwrap()
+        .sources
+        .last()
+        .unwrap()
+        .clone();
+    let flight = tokio::spawn(async move {
+        let id = ExternalId::new("discogs:release", "123");
+        client.release_credits(&id, Priority::Interactive).await
+    });
+    until("in flight", || {
+        rig.fakes
+            .discogs
+            .seen()
+            .iter()
+            .any(|of| of.path == "/releases/123")
+    })
+    .await;
     rig.start();
-    // The list of turns has it, whoever holds it, and whoever waits for it.
-    let turn = tokio::sync::OwnedMutexGuard::mutex(&held);
-    until("waited for its turn", || Arc::strong_count(turn) == 3).await;
+    until("waiting to download", || rig.offers() == ["pending"]).await;
     assert_eq!(rig.offers(), ["pending"]);
     let failed: Result<(), _> = Err(SourceError::source("Discogs failed"));
-    let outages = (0..5).filter_map(|_| note_answer(&core, "discogs", false, &failed));
+    let outages =
+        (0..5).filter_map(|_| note_answer(&core, "discogs", false, failed.as_ref().err()));
     assert_eq!(outages.count(), 1);
     drop(held);
+    let _ = flight.await.unwrap();
     until("waiting", || rig.status()["activity"]["state"] == "waiting").await;
     assert_eq!(rig.fakes.asked_pictures_of_discogs(), 0);
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
@@ -282,4 +304,122 @@ impl Rig {
     fn offers(&self) -> Vec<String> {
         self.rows("SELECT status FROM artwork_offer")
     }
+}
+
+/// A long wait at the archive must not hold up independent covers.
+#[tokio::test]
+async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
+    let fakes = Fakes::start();
+    fakes.describes(2, "CD");
+    fakes.musicbrainz.refuse(&release_id(1), 404);
+    fakes.musicbrainz.refuse(&release_id(3), 404);
+    fakes.has_albums("search", &[("Album 1", GREEN), ("Album 3", BLUE)]);
+    let path = format!("release/{}", release_id(2));
+    let held = fakes.archive.hold(&path);
+    fakes
+        .archive
+        .refuse_once(path, 429, &[("Retry-After", "3600")]);
+    let mut rig = matched(2, fakes).await;
+    rig.call("albums.get", json!({"ref": rig.tile(2)["ref"]}));
+    rig.start();
+    until("archive started", || !rig.fakes.asked_archive().is_empty()).await;
+    assert!(rig.fakes.asked_itunes().is_empty());
+    drop(held);
+    until("independent cover", || {
+        rig.source(1).as_deref() == Some("itunes")
+    })
+    .await;
+    assert_eq!(rig.source(2), None);
+    rig.reopen(ON, "").await;
+    let status = rig.call("lookups.status", json!({}));
+    assert!(status["services"][1]["resting"]["endsAtMs"].is_number());
+    write_tagged(&rig.scratch.path().join("music"), "Album 3", &release_id(3));
+    rig.start();
+    rig.rescan();
+    until("third album", || {
+        rig.titles().contains(&"Album 3".to_owned())
+    })
+    .await;
+    until("cover after restart", || {
+        rig.source(3).as_deref() == Some("itunes")
+    })
+    .await;
+    assert_eq!(rig.fakes.asked_archive().len(), 1);
+    assert_eq!(rig.source(2), None);
+    rig.stop().await;
+}
+
+/// The request that begins a cooldown waits for its end, and not for the hour of what
+/// failed: the list of an album's pictures, and the download of one.
+#[tokio::test]
+async fn refused_request_is_asked_again_when_the_cooldown_ends() {
+    let list = format!("release/{}", release_id(1));
+    for refused in [&list, "1-1200.jpg"] {
+        let fakes = Fakes::start();
+        fakes.describes(1, "CD");
+        fakes.has_fronts(&list, &[("1", RED)]);
+        fakes
+            .archive
+            .refuse_once(refused.to_owned(), 429, &[("Retry-After", "120")]);
+        let mut rig = matched(1, fakes).await;
+        rig.start();
+        let times = || {
+            let asked = rig.fakes.asked_archive();
+            asked.iter().filter(|path| path.ends_with(refused)).count()
+        };
+        until("refused", || times() == 1).await;
+        rig.settled().await;
+        assert!(lock(&rig.core.artwork().tried).is_empty(), "{refused}");
+        assert_eq!((times(), rig.source(1)), (1, None));
+        rig.pass_time(Duration::from_secs(121)).await;
+        until("covered", || rig.source(1).is_some()).await;
+        assert_eq!(times(), 2);
+        assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
+        rig.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn paused_archive_keeps_its_place_without_a_token_error() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let mut rig = matched(1, fakes).await;
+    rig.core
+        .with_stores(|s| s.server().pause_provider(Some("coverartarchive"), true))
+        .unwrap()
+        .unwrap();
+    rig.reopen(ON, "").await;
+    let offers = rig.chooser(1);
+    assert_eq!(offers["keys"][0]["state"], "not_now");
+    let services = rig.core.services.providers.artwork.as_ref().unwrap();
+    let pending = plan(&rig.core, services).unwrap();
+    assert!(pending.now.is_empty());
+    assert_eq!(pending.asks_at, None);
+    assert!(rig.fakes.asked_itunes().is_empty());
+    assert!(rig.fakes.asked_archive().is_empty());
+}
+
+#[tokio::test]
+async fn credit_wake_between_redirects_does_not_restart_the_download() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let path = format!("release/{}", release_id(1));
+    fakes
+        .archive
+        .reply(path.clone(), 302, &[("Location", "/list")], "");
+    fakes.has_fronts("list", &[("1", RED)]);
+    let held = fakes.archive.hold(&path);
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    until("first archive hop", || {
+        !rig.fakes.asked_archive().is_empty()
+    })
+    .await;
+    rig.core.artwork().wake();
+    drop(held);
+    until("cover", || rig.source(1).is_some()).await;
+    let sent = rig.fakes.asked_archive();
+    assert_eq!(sent.iter().filter(|p| p.ends_with(&path)).count(), 1);
+    assert!(sent.iter().any(|p| p == "/list"));
+    rig.stop().await;
 }

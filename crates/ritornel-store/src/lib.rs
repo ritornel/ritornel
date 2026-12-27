@@ -21,6 +21,7 @@ pub mod link_store;
 pub mod migrate;
 pub mod ops;
 mod platform;
+pub mod provider_state;
 pub mod ratings;
 pub mod replica;
 mod secret;

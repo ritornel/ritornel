@@ -11,6 +11,8 @@ pub(super) enum Reach {
     Off,
     /// It answers nobody without a token, and there is none.
     NoToken,
+    /// Waiting for an operator to resume it.
+    Paused,
     /// It refused the token.
     Refused,
     /// It failed about the album, or is left alone, and is asked later.
@@ -54,7 +56,7 @@ impl Side {
             // It is not asked about releases of another service.
             (Word::None, _) if !self.is_left => CreditState::Absent,
             (_, Reach::Later) => CreditState::Failed,
-            (_, Reach::Now) => CreditState::Waiting,
+            (_, Reach::Now | Reach::Paused) => CreditState::Waiting,
         }
     }
 }

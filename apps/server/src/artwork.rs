@@ -30,12 +30,12 @@ use ritornel_source::{
     Download, Error as SourceError, ExternalId, PictureKey, PictureOffer, PictureSource, Priority,
     ReleaseCredits, SubjectKind, SubjectLinks, SubjectSource,
 };
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::covers::ArtworkPolicies;
-use crate::crediting::{known, note_answer, read, turn};
+use crate::crediting::{known, read};
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{Doing, Handover, RETRY_AFTER};
 use crate::providers::CREDIT_SOURCES;
@@ -50,7 +50,7 @@ pub(crate) use look::{looks, start_look};
 /// Who is asked for pictures, and in which order.
 #[derive(Debug, Clone)]
 pub(crate) struct ArtworkServices {
-    sources: Vec<Arc<dyn PictureSource>>,
+    pub(crate) sources: Vec<Arc<dyn PictureSource>>,
     /// Who says what an artist is and links to, which decides who can be asked for
     /// pictures of them.
     links: Option<Arc<dyn SubjectSource>>,
@@ -91,13 +91,6 @@ impl ArtworkServices {
     fn by_key(&self, role: ArtworkRole, key: &str) -> Option<&Arc<dyn PictureSource>> {
         let mut sources = self.sources_for(role).iter();
         sources.find(|source| source.description().key == key)
-    }
-
-    /// The key of a service that is asked for pictures, or about artists.
-    fn key_of(&self, service: &str) -> Option<&'static str> {
-        let links = self.links.iter().map(|of| of.description().key);
-        let sources = self.sources.iter().map(|of| of.description().key);
-        links.chain(sources).find(|key| *key == service)
     }
 }
 
@@ -240,6 +233,8 @@ enum Next {
     Do(Box<Step>),
     /// The service whose turn it is can be asked then.
     Until(Instant),
+    /// Waiting for the operator, with no implied deadline or fallback.
+    Paused,
     /// It is identified first, as its match is what to go by, and its names are
     /// sent to nobody that a match would keep them from.
     Identify,
@@ -428,7 +423,7 @@ impl Wanted {
         let next = self.next(core, services);
         let state = match &next {
             _ if self.record.shown.is_some() => ArtworkState::Fetched,
-            Next::Do(_) | Next::Identify => ArtworkState::Waiting,
+            Next::Do(_) | Next::Identify | Next::Paused => ArtworkState::Waiting,
             Next::Until(_) => ArtworkState::Failed,
             Next::Nothing(_) => ArtworkState::Absent,
         };
@@ -463,11 +458,12 @@ impl Wanted {
             return learn.map_or(Next::Nothing(None), |learn| self.learn(core, learn, now));
         }
         // Who refused the listener's token is not asked for anything more.
-        let opens: BTreeMap<&str, Instant> = {
+        let opens: BTreeMap<&str, Option<Instant>> = {
             let trouble = lock(&core.crediting().trouble);
             let sources = services.sources_for(self.of().role()).iter();
             let keys = sources.map(|of| of.description().key);
-            keys.filter_map(|key| Some((key, trouble.opens(now, key)?)))
+            keys.filter(|key| !trouble.denied.contains(key))
+                .map(|key| (key, trouble.opens(now, key)))
                 .collect()
         };
         let sources = services.sources_for(self.of().role()).iter();
@@ -585,7 +581,8 @@ impl Wanted {
         };
         match opens.get(key.key.source.as_str()) {
             // Nobody is asked in its place.
-            Some(at) if *at > now => meanwhile().unwrap_or(Next::Until(*at)),
+            Some(None) => meanwhile().unwrap_or(Next::Paused),
+            Some(Some(at)) if *at > now => meanwhile().unwrap_or(Next::Until(*at)),
             _ => Next::Do(Box::new(step)),
         }
     }
@@ -595,7 +592,9 @@ impl Wanted {
         let tried = (self.of(), learnt_by(source, &id), None);
         let tried = lock(&core.artwork().tried).get(&tried).copied();
         let again = tried.map_or(now, |at| at + RETRY_AFTER);
-        match lock(&core.crediting().trouble).opens(now, source) {
+        let trouble = lock(&core.crediting().trouble);
+        match trouble.opens(now, source) {
+            None if trouble.pauses.contains(source) => Next::Paused,
             None => Next::Nothing(None),
             Some(opens) if opens.max(again) > now => Next::Until(opens.max(again)),
             Some(_) => Next::Do(Box::new(Step::Learn(source, id))),
@@ -940,6 +939,7 @@ fn plan(core: &Core, services: &ArtworkServices) -> Result<Plan, Error> {
             Some((_, Next::Until(at))) => {
                 plan.asks_at = Some(plan.asks_at.map_or(at, |of| of.min(at)));
             }
+            Some((_, Next::Paused)) => {}
             // They have one by now, or nobody has any.
             _ => core.artwork().is_done_with(of),
         }
@@ -967,7 +967,7 @@ fn plan(core: &Core, services: &ArtworkServices) -> Result<Plan, Error> {
                 asks_again_ms = Some(asks_again_ms.map_or(at, |of| of.min(at)));
             }
             // The task is woken once it is.
-            Next::Identify | Next::Nothing(None) => {}
+            Next::Identify | Next::Paused | Next::Nothing(None) => {}
         }
     }
     plan.asks_again = asks_again_ms.map(|at| {
@@ -1042,9 +1042,8 @@ pub(crate) async fn run(core: Arc<Core>) {
                 let pass = Pass {
                     asking,
                     wakes: &wakes,
-                    looks: &looks,
                 };
-                match pass.run(plan).await {
+                match PASS.scope(looks.clone(), pass.run(plan)).await {
                     Ok(()) => continue,
                     Err(error) => Err(Some(error)),
                 }
@@ -1091,25 +1090,32 @@ pub(crate) async fn follow(core: Arc<Core>) {
     }
 }
 
+// Only a background picture pass is superseded by a new look or plan.
+// Withdraw queued sends at admission without discarding an in-flight reply.
+tokio::task_local! {
+    static PASS: watch::Receiver<usize>;
+}
+
+pub(crate) fn superseded() -> bool {
+    PASS.try_with(|looks| looks.has_changed().unwrap_or(true))
+        .unwrap_or(false)
+}
+
 /// One way through what can be done now.
 struct Pass<'a> {
     asking: Asking<'a>,
-    /// Says when the task was woken since that was worked out.
     wakes: &'a watch::Receiver<u64>,
-    /// The same for a listener who looks at pictures.
-    looks: &'a watch::Receiver<usize>,
 }
 
 impl Pass<'_> {
-    /// Does all that can be done, until the task is woken or a listener looks. At
-    /// least one step is made otherwise, so that it gets on however often it is
-    /// woken.
+    /// A new look can supersede a queued send. Ordinary wakes only stop the
+    /// pass between steps, so a steady stream of credits cannot starve a download.
     async fn run(&self, plan: Plan) -> Result<(), Error> {
         let Asking { core, services, .. } = self.asking;
         for pick in plan.picks {
-            let Some(_turn) = self.turn(&pick.picked.source).await else {
+            if superseded() {
                 return Ok(());
-            };
+            }
             self.asking.fetch_pick(pick).await?;
             if self.is_over() {
                 return Ok(());
@@ -1123,14 +1129,16 @@ impl Pass<'_> {
                 return Ok(());
             }
             while let Next::Do(step) = wanted.next(core, services) {
-                let _turn = match step.service() {
-                    None => None,
-                    Some(service) => match self.turn(service).await {
-                        None => return Ok(()),
-                        turn => turn,
-                    },
-                };
-                self.asking.take(&wanted, *step).await?;
+                if superseded() {
+                    return Ok(());
+                }
+                let mut asking = self.asking;
+                if let Some(view) = *lock(&core.artwork().looked_at)
+                    && wanted.of().library_id() == Some(view)
+                {
+                    asking.priority = Priority::InView;
+                }
+                asking.take(&wanted, *step).await?;
                 core.lookup_hints().counted();
                 if self.is_over() {
                     return Ok(());
@@ -1162,28 +1170,8 @@ impl Pass<'_> {
         Ok(true)
     }
 
-    /// The turn to ask a service, unless a listener looked at pictures meanwhile, who
-    /// may have asked the same.
-    async fn turn(&self, source: &str) -> Option<OwnedMutexGuard<()>> {
-        let turn = self.asking.turn(source).await?;
-        (!self.looks.has_changed().unwrap_or(true)).then_some(turn)
-    }
-
     fn is_over(&self) -> bool {
-        *self.asking.core.shutdown_signal().borrow()
-            || self.wakes.has_changed().unwrap_or(true)
-            || self.looks.has_changed().unwrap_or(true)
-    }
-}
-
-impl Step {
-    /// The service that is asked, if one is.
-    fn service(&self) -> Option<&str> {
-        match self {
-            Self::Learn(source, _) => Some(source),
-            Self::Ask(key) | Self::Download(key, _) => Some(&key.key.source),
-            Self::Keep(_) | Self::Show(_) | Self::Hide(_) => None,
-        }
+        self.asking.core.is_stopping() || superseded() || self.wakes.has_changed().unwrap_or(true)
     }
 }
 
@@ -1208,20 +1196,6 @@ impl Asking<'_> {
         done.await.flatten().transpose()
     }
 
-    /// Waits for the turn to ask a source. It is kept until the answer is stored, so
-    /// that whoever is next sees it. `None` when the server stops, or the source is
-    /// not to be asked by then.
-    async fn turn(&self, source: &str) -> Option<OwnedMutexGuard<()>> {
-        let service = self.services.key_of(source)?;
-        let mut stop = self.core.shutdown_signal();
-        tokio::select! {
-            biased;
-            () = stopped(&mut stop) => None,
-            turn = turn(self.core, service) => turn,
-        }
-    }
-
-    /// Makes a step. One that [asks a service](Step::service) needs its turn.
     async fn take(&self, wanted: &Wanted, step: Step) -> Result<(), Error> {
         let of = wanted.of();
         match step {
@@ -1231,7 +1205,7 @@ impl Asking<'_> {
                     return Ok(());
                 };
                 let said = source.offers(&key.by, self.priority);
-                match self.request(source.description().key, true, said).await {
+                match self.request(said).await {
                     Some(Ok(offers)) => self.keep(wanted, &key, &offers).await,
                     Some(Err(error)) => {
                         let service = &key.key.source;
@@ -1268,27 +1242,21 @@ impl Asking<'_> {
         }
     }
 
-    /// Asks a source, and counts whether it says anything. `is_asked` is whether that
-    /// sends its credential, if it takes one, which no download does. `None` when the
-    /// server stops.
+    /// `None` when the server stops or the request is on hold, which is no failure of
+    /// the album's or the artist's.
     async fn request<T>(
         &self,
-        service: &'static str,
-        is_asked: bool,
         said: impl Future<Output = Result<T, SourceError>>,
     ) -> Option<Result<T, SourceError>> {
         let mut stop = self.core.shutdown_signal();
-        let said = tokio::select! {
+        tokio::select! {
             biased;
-            () = stopped(&mut stop) => return None,
-            said = said => said,
-        };
-        let is_denied = said.as_ref().is_err_and(SourceError::is_denied);
-        let is_refusal = is_denied && is_asked && self.core.services.providers.takes_token(service);
-        if let Some(why) = note_answer(self.core, service, is_refusal, &said) {
-            warn!(service, error = %why, "a service is not asked for pictures for now");
+            () = stopped(&mut stop) => None,
+            said = said => match said {
+                Err(error) if error.is_held() => None,
+                other => Some(other),
+            },
         }
-        Some(said)
     }
 
     /// Asks what an artist is and links to, and stores that.
@@ -1302,10 +1270,7 @@ impl Asking<'_> {
             return Ok(());
         };
         let id = ExternalId::new(&artist.scheme, &artist.value);
-        match self
-            .request(source, true, links.links(&id, self.priority))
-            .await
-        {
+        match self.request(links.links(&id, self.priority)).await {
             None => Ok(()),
             Some(Ok(links)) => {
                 let store =
@@ -1376,7 +1341,7 @@ impl Asking<'_> {
                 said => said,
             }
         };
-        self.request(source.description().key, false, said).await
+        self.request(said).await
     }
 
     /// Cuts out of a file what is shown of it, if it is there and a picture that can be.
@@ -1452,7 +1417,7 @@ impl Asking<'_> {
     }
 
     /// Downloads a picture that a listener picked, by what the choice says of it, and
-    /// has it show. It needs the turn of its source. A portrait without a face shows by
+    /// has it show. A portrait without a face shows by
     /// the pick alone, where it is none to show without.
     async fn fetch_pick(&self, pick: MissingPick) -> Result<(), Error> {
         let source = self.services.by_key(pick.of.role(), &pick.picked.source);

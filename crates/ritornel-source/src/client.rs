@@ -1,9 +1,9 @@
 //! The client a plugin asks a web service through. Every request goes
-//! through one limiter, which keeps to the service's limits, and to the
+//! through one gate, which keeps to the service's limits, and to the
 //! service alone or the hosts that it is known to use. One that it refuses for
 //! now is sent again on a later turn, a few times at most.
 
-mod limiter;
+mod gate;
 mod picture;
 
 use std::fmt;
@@ -19,9 +19,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use url::Url;
 
-use self::limiter::{Limiter, Place, Turn, Zone};
+pub use self::gate::{Control, Gate};
+use self::gate::{Place, Turn, Zone};
 pub use self::picture::PictureFile;
-use crate::{Description, Download, Error, Priority, Reply};
+use crate::{Description, Download, Error, LISTENER_WAITS, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
 /// to learn about it, and nothing about who runs it.
@@ -45,9 +46,6 @@ const MOST_HOPS: usize = 4;
 
 /// The most bytes a picture may have.
 const MOST_PICTURE_BYTES: usize = 20 * 1024 * 1024;
-
-/// How long a listener's request waits at most before it is sent.
-const LISTENER_WAITS: Duration = Duration::from_secs(20);
 
 /// The most that chance adds to a wait.
 const JITTER: Duration = Duration::from_millis(500);
@@ -99,8 +97,8 @@ enum Failure {
     Retryable {
         zone: Zone,
         message: String,
-        /// How often it is worth sending in all.
-        attempts: usize,
+        /// Whether the service asked to be left alone, and did not fail.
+        is_busy: bool,
         /// How long the service asks to be left alone first, if it says.
         advice: Option<Duration>,
     },
@@ -120,7 +118,7 @@ pub struct Client {
     /// The headers that say who asks, each marked as sensitive.
     credentials: HeaderMap,
     habits: Habits,
-    limiter: Limiter,
+    gate: std::sync::Arc<Gate>,
     stopped: watch::Sender<bool>,
 }
 
@@ -180,7 +178,7 @@ impl Client {
             http = http.no_proxy();
         }
         // One request is one request: no redirect is followed and nothing is
-        // sent again behind the limiter's back.
+        // sent again behind the gate's back.
         let http = http
             .user_agent(USER_AGENT)
             .default_headers(headers.into_iter().collect())
@@ -195,7 +193,7 @@ impl Client {
             base_url,
             credentials: HeaderMap::new(),
             habits: Habits::default(),
-            limiter: Limiter::new(pace, concurrency, backoff, jitter),
+            gate: std::sync::Arc::new(Gate::new(name, pace, concurrency, backoff, jitter)),
             stopped: watch::Sender::new(false),
         };
         match authorization {
@@ -224,12 +222,30 @@ impl Client {
         self
     }
 
-    /// Queues a lookup, which keeps its place for as many requests as it
-    /// sends.
+    /// The quota bucket charged by every request through this client.
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    /// Use another client's allowance, retaining this client's destination and credentials.
+    pub fn sharing(mut self, other: &Self) -> Self {
+        self.gate = other.gate.clone();
+        self
+    }
+
+    /// Report one decoded result to the hub even for a multi-page operation.
+    pub fn operation<'a, T: Send + 'a>(
+        &'a self,
+        work: impl Future<Output = Result<T, Error>> + Send + 'a,
+    ) -> crate::BoxFuture<'a, Result<T, Error>> {
+        Box::pin(self.gate.operation(&self.stopped, work))
+    }
+
+    /// Start a lookup with the given priority.
     pub fn join(&self, priority: Priority) -> Lookup<'_> {
         Lookup {
             client: self,
-            place: self.limiter.join(priority, Zone::Global),
+            place: self.gate.join(priority, Zone::Global),
         }
     }
 
@@ -237,7 +253,7 @@ impl Client {
     pub fn join_search(&self, priority: Priority) -> Lookup<'_> {
         Lookup {
             client: self,
-            place: self.limiter.join(priority, Zone::Search),
+            place: self.gate.join(priority, Zone::Search),
         }
     }
 
@@ -268,8 +284,7 @@ impl Client {
     }
 
     /// Asks until there is a reply, the attempts are spent, or a listener
-    /// would wait too long. Each attempt takes a turn of its own, behind the
-    /// others of its priority that wait already. A reply that `read` cannot
+    /// would wait too long. Each attempt takes its own turn. A reply that `read` cannot
     /// read is no answer: the refusals before it still count.
     async fn ask<T>(
         &self,
@@ -279,13 +294,14 @@ impl Client {
         max_bytes: usize,
         read: impl FnOnce(Answer) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let latest = match place.priority() {
-            Priority::Interactive => Some(Instant::now() + LISTENER_WAITS),
-            Priority::Background => None,
-        };
+        let is_listener = place.priority() == Priority::Interactive;
+        let latest = is_listener.then(|| Instant::now() + LISTENER_WAITS);
         let mut why = format!("{} is busy: ask again later", self.name);
-        let (mut sent, mut hops) = (0, 0);
-        while let Some(mut turn) = place.turn(latest).await {
+        let (mut sent, mut hops, mut has_failed) = (0, 0, false);
+        let is_spent = loop {
+            let Some(mut turn) = place.turn(latest).await? else {
+                break false;
+            };
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
             // later requests in its zone back before the turn is given up.
@@ -302,24 +318,30 @@ impl Client {
                     if hops == MOST_HOPS {
                         return Err(self.failed("redirected too often"));
                     }
-                    (url, hops, sent) = (to, hops + 1, 0);
+                    (url, hops, sent, has_failed) = (to, hops + 1, 0, false);
                 }
                 Err(Failure::Retryable {
                     zone,
                     message,
-                    attempts,
+                    is_busy,
                     advice,
                 }) => {
-                    turn.refused(zone, advice);
-                    why = message;
-                    if sent >= attempts {
-                        break;
+                    turn.refused(zone, advice).await;
+                    (why, has_failed) = (message, !is_busy);
+                    if sent == BUSY_ATTEMPTS || has_failed && sent >= FAILED_ATTEMPTS {
+                        break true;
                     }
                 }
             }
-        }
-        let rest = Some(self.limiter.rests(place.zone)).filter(|rest| !rest.is_zero());
-        Err(Error::busy(why, rest))
+        };
+        let rest = Some(self.gate.rests(place.zone)).filter(|rest| !rest.is_zero());
+        // The only place that tells a cooldown from a failure of what was asked
+        // for. Attempts that are spent within a short one are a failure.
+        let is_held = !has_failed && rest.is_some_and(|rest| !is_spent || rest > LISTENER_WAITS);
+        Err(Error {
+            lasting: is_held.then_some(crate::Lasting::Held { sent: sent > 0 }),
+            ..Error::busy(why, rest)
+        })
     }
 
     /// Sends one request on this turn.
@@ -336,7 +358,7 @@ impl Client {
             }
             Failure::Retryable {
                 message: format!("{} did not answer in time", self.name),
-                attempts: FAILED_ATTEMPTS,
+                is_busy: false,
                 zone: Zone::Global,
                 advice: None,
             }
@@ -357,6 +379,11 @@ impl Client {
         if is_own {
             request = request.headers(self.credentials.clone());
         }
+        if *self.stopped.borrow() {
+            return Err(Failure::Final(self.failed("lookup stopped")));
+        }
+        self.gate.check().map_err(Failure::Final)?;
+        self.gate.sending(wanted);
         let mut response = request
             .send()
             .await
@@ -369,9 +396,11 @@ impl Client {
             None => turn.zone(),
             _ => Zone::Global,
         };
-        // Before the body is read: that may fail, or never end.
-        if none_remain(headers) {
-            turn.spent(zone, advice);
+        let is_busy = matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403;
+        // Before the body is read: that may fail, or never end. A reply that is sent
+        // for again starts the same rest itself.
+        if !is_busy && !matches!(status, 500 | 502 | 504) && none_remain(headers) {
+            turn.spent(zone, advice).await;
         }
         if matches!(status, 301 | 302 | 307 | 308)
             && let Some(to) = moved(url, headers)
@@ -386,11 +415,11 @@ impl Client {
         }
         match status {
             200 | 404 => {}
-            _ if matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403 => {
+            _ if is_busy => {
                 let limit = limit(headers);
                 return Err(Failure::Retryable {
                     message: format!("{} is busy ({status}{limit}): ask again later", self.name),
-                    attempts: BUSY_ATTEMPTS,
+                    is_busy,
                     zone,
                     advice,
                 });
@@ -398,7 +427,7 @@ impl Client {
             500 | 502 | 504 => {
                 return Err(Failure::Retryable {
                     message: format!("{} failed ({status})", self.name),
-                    attempts: FAILED_ATTEMPTS,
+                    is_busy,
                     zone: Zone::Global,
                     advice,
                 });
@@ -470,7 +499,7 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("name", &self.name)
             .field("habits", &self.habits)
-            .field("limiter", &self.limiter)
+            .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
 }
@@ -488,8 +517,8 @@ impl Lookup<'_> {
     /// and once it is decompressed.
     ///
     /// A busy service (429 or 503) holds later requests in its zone back for
-    /// as long as it asks, or longer each time if it does not say, and never
-    /// for more than five minutes. The request is then sent again, 5 times in
+    /// as long as it asks, or longer each time if it does not say.
+    /// The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
     /// reply in time) is sent twice, after a rest of the same kind. A redirect
     /// within the service is followed, 4 times at most, by a request with as many
@@ -606,7 +635,14 @@ fn is_json(headers: &HeaderMap, or_javascript: bool) -> bool {
 /// advice, so a `Retry-After` of 0 leaves it to the headers after it.
 fn advice(headers: &HeaderMap) -> Option<Duration> {
     let text = |name: HeaderName| headers.get(name)?.to_str().ok();
-    let number = |text: &str| text.parse::<u64>().ok().map(Duration::from_secs);
+    let number = |text: &str| {
+        let seconds = match text.parse::<u64>() {
+            Ok(seconds) => seconds,
+            Err(_) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => u64::MAX,
+            Err(_) => return None,
+        };
+        Some(Duration::from_secs(seconds))
+    };
     let replied = || {
         text(DATE)
             .and_then(|date| httpdate::parse_http_date(date).ok())
@@ -619,10 +655,9 @@ fn advice(headers: &HeaderMap) -> Option<Duration> {
         text(HeaderName::from_static("x-ratelimit-reset-in")).and_then(number),
         text(HeaderName::from_static("x-ratelimit-reset"))
             .and_then(number)
-            .and_then(|since| until(UNIX_EPOCH.checked_add(since)?)),
+            .and_then(|since| since.checked_sub(replied().duration_since(UNIX_EPOCH).ok()?)),
     ];
-    let mut waits = in_reply.into_iter().flatten();
-    waits.find(|wait| !wait.is_zero())
+    in_reply.into_iter().flatten().find(|wait| !wait.is_zero())
 }
 
 /// Whether a reply is in gzip or as it is, or `None` if it is in anything
@@ -1416,6 +1451,9 @@ mod tests {
         // With no date of its own to compare, the reply came now.
         let undated = read(&[("retry-after", "Fri, 01 Jan 2100 00:00:00 GMT")]);
         assert!(undated.unwrap() > 365 * 24 * 60 * 60);
+        for name in ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-in"] {
+            assert!(read(&[now, (name, "99999999999999999999")]).unwrap() > 1 << 60);
+        }
         // No time at all, one that has passed, and what cannot be read.
         for none in [
             "0",
@@ -1423,7 +1461,6 @@ mod tests {
             "soon",
             "-1",
             "1.5",
-            "99999999999999999999",
             "Wed, 04 Mar",
             "Wed, 04 Mar 2026 10:00:00 GMT",
             "Wed, 04 Mar 2026 09:00:00 GMT",
@@ -1440,13 +1477,7 @@ mod tests {
             read(&[("retry-after", "5"), ("x-ratelimit-reset-in", "7")]),
             Some(5)
         );
-        for none in [
-            "1772618400",
-            "1772618399",
-            "0",
-            "99999999999999999999",
-            "soon",
-        ] {
+        for none in ["1772618400", "1772618399", "0", "soon"] {
             assert_eq!(read(&[now, ("x-ratelimit-reset", none)]), None, "{none}");
         }
         assert_eq!(read(&[now]), None);

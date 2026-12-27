@@ -168,6 +168,10 @@ fn is_disc_id(text: &str) -> bool {
 }
 
 impl Catalogue for MusicBrainz {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &self.description
     }
@@ -185,7 +189,7 @@ impl Catalogue for MusicBrainz {
         question: &'a Question,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Reply, Error>> {
-        Box::pin(self.ask_disc(question, priority))
+        self.client.operation(self.ask_disc(question, priority))
     }
 
     fn stop(&self) {
@@ -224,7 +228,7 @@ impl MusicBrainz {
         let disc_id = question.key.clone();
         let (first, paged) = tokio::task::spawn_blocking(move || start_paging(first, &disc_id))
             .await
-            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?;
+            .map_err(|_| Error::source("MusicBrainz reply task stopped"))??;
         let Some(mut state) = paged else {
             return Ok(first);
         };
@@ -251,8 +255,6 @@ impl MusicBrainz {
                 return Ok(first);
             }
             if page_len < PAGE_LIMIT {
-                // No request follows, so those waiting need not wait for this.
-                drop(lookup);
                 return encode_merged(state.merged).await;
             }
         }
@@ -266,32 +268,30 @@ struct PageState {
     offset: usize,
 }
 
-fn start_paging(first: Reply, disc_id: &str) -> (Reply, Option<PageState>) {
-    let Ok(merged) = serde_json::from_str::<Value>(&first.body) else {
-        return (first, None);
-    };
-    if merged.get("id").and_then(Value::as_str) != Some(disc_id) {
-        return (first, None);
-    }
-    let Some(releases) = merged.get("releases").and_then(Value::as_array) else {
-        return (first, None);
-    };
+fn start_paging(first: Reply, disc_id: &str) -> Result<(Reply, Option<PageState>), Error> {
+    let invalid = || Error::unreadable("MusicBrainz's reply could not be read");
+    let merged: Value = serde_json::from_str(&first.body).map_err(|_| invalid())?;
+    let releases = merged
+        .get("releases")
+        .and_then(Value::as_array)
+        .filter(|_| merged.get("id").and_then(Value::as_str) == Some(disc_id))
+        .ok_or_else(invalid)?;
     if releases.len() < PAGE_LIMIT {
-        return (first, None);
+        return Ok((first, None));
     }
     let offset = releases.len();
     let seen_ids = releases
         .iter()
         .filter_map(|release| release.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    (
+    Ok((
         first,
         Some(PageState {
             merged,
             seen_ids,
             offset,
         }),
-    )
+    ))
 }
 
 fn append_page(

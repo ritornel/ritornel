@@ -97,10 +97,9 @@ impl Wikimedia {
 
     /// Builds the clients. Nothing is sent.
     pub fn new() -> Result<Self, Error> {
-        Ok(Self {
-            wikidata: Client::new(&WIKIDATA, WIKIDATA_URL, None)?,
-            commons: Client::new(&DESCRIPTION, COMMONS_URL, None)?.with(HABITS),
-        })
+        let commons = Client::new(&DESCRIPTION, COMMONS_URL, None)?.with(HABITS);
+        let wikidata = Client::new(&WIKIDATA, WIKIDATA_URL, None)?.sharing(&commons);
+        Ok(Self { wikidata, commons })
     }
 
     /// The same for a fake of both at a loopback address, with no pause but one it
@@ -112,10 +111,9 @@ impl Wikimedia {
             backoff: &[],
             ..description
         };
-        Ok(Self {
-            wikidata: Client::on_loopback(&unpaced(WIKIDATA), url, None)?,
-            commons: Client::on_loopback(&unpaced(DESCRIPTION), url, None)?.with(HABITS),
-        })
+        let commons = Client::on_loopback(&unpaced(DESCRIPTION), url, None)?.with(HABITS);
+        let wikidata = Client::on_loopback(&unpaced(WIKIDATA), url, None)?.sharing(&commons);
+        Ok(Self { wikidata, commons })
     }
 
     async fn ask(&self, key: &PictureKey, priority: Priority) -> Result<Vec<PictureOffer>, Error> {
@@ -210,6 +208,10 @@ fn offers_of(file: &CommonsFile, key: &PictureKey) -> impl Iterator<Item = Pictu
 }
 
 impl PictureSource for Wikimedia {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.commons.gate())
+    }
+
     fn description(&self) -> &Description {
         &DESCRIPTION
     }
@@ -223,7 +225,7 @@ impl PictureSource for Wikimedia {
         key: &'a PictureKey,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        Box::pin(self.ask(key, priority))
+        self.commons.operation(self.ask(key, priority))
     }
 
     fn download<'a>(
@@ -231,7 +233,8 @@ impl PictureSource for Wikimedia {
         offer: &'a PictureOffer,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
-        Box::pin(async move { self.commons.join(priority).picture(&offer.address).await })
+        self.commons
+            .operation(async move { self.commons.join(priority).picture(&offer.address).await })
     }
 
     fn stop(&self) {

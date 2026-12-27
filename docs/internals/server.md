@@ -123,7 +123,7 @@ LRU eviction runs before publication and on pin release to stay within the byte 
 
 ## Storage split
 
-Two WAL-mode SQLite files cannot commit atomically together, so library-portable state lives in `library.db` (catalog, evidence, audio assets, roots, history, ratings, `library_meta`, `server` registry, `library_revision`, portable sync) and machine-local state lives in `server.db` (`server_identity`, local `root` paths, `session`, `hub_link`, `service_session`, per-player `queue_entry`/`playback_session`, `observation_outbox`, `command_receipt`, `job`/`job_item`, `server_setting`, `transcode_entry`, `picture_cache`). See [`docs/internals/schema.md`](schema.md) for the exhaustive table inventory and `schema/tables.toml` classification.
+Two WAL-mode SQLite files cannot commit atomically together, so library-portable state lives in `library.db` (catalog, evidence, audio assets, roots, history, ratings, `library_meta`, `server` registry, `library_revision`, portable sync) and machine-local state lives in `server.db` (`server_identity`, local `root` paths, `session`, `hub_link`, `service_session`, per-player `queue_entry`/`playback_session`, `observation_outbox`, `command_receipt`, `job`/`job_item`, `server_setting`, `transcode_entry`, `picture_cache`, `provider_pause`, `provider_wait`, `provider_attempt`). See [`docs/internals/schema.md`](schema.md) for the exhaustive table inventory and `schema/tables.toml` classification.
 
 Before opening `library.db` for writing, startup verifies `library_meta.hub_server_id` and `library_id` on a read-only connection so a refused database is left byte-for-byte untouched. File locations store named roots plus relative paths in `library.db`, while absolute paths live only in each machine's `server.db`.
 
@@ -142,7 +142,7 @@ Both stores open SQLite through `crates/ritornel-store/src/sqlite.rs`:
 Migrations (`crates/ritornel-store/src/migrate.rs`) are append-only numbered SQL files recorded in `schema_migration` with SHA-256 checksums:
 
 - A shipped migration is never edited; startup refuses databases with mismatched checksums or newer schema versions.
-- `server.db` runs numbered migrations under `crates/ritornel-store/migrations/server/` (`0001_initial.sql`, `0002_server_typed_columns.sql`, `0003_picture_cache.sql`; 15 tables, verified against `schema/tables.toml` by `scripts/check-schema.py`).
+- `server.db` runs numbered migrations under `crates/ritornel-store/migrations/server/` (`0001_initial.sql`, `0002_server_typed_columns.sql`, `0003_picture_cache.sql`, `0004_provider_state.sql`; 18 tables, verified against `schema/tables.toml` by `scripts/check-schema.py`).
 - Startup takes a pre-migration snapshot before migrating any non-empty database.
 - Every `library.db` base table carries a non-null integer `rev` column except `schema_migration` and virtual `search_text` (verified in `schema_snapshot.rs`).
 

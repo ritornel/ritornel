@@ -771,6 +771,8 @@ impl Core {
             #[cfg(feature = "media-session")]
             media_target: media_target::MediaTargets::default(),
         });
+        #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+        crate::admission::bind(&core)?;
         core.with_stores(|stores| core.follow_stored_awake(stores));
         Ok(core)
     }
