@@ -79,6 +79,9 @@ struct Reach {
     failed_at_ms: Option<i64>,
     /// Whether the hub advertised portable sync, once it has answered hello.
     portable_sync: Option<bool>,
+    /// The sizes that the hub last said it serves pictures at. Kept while it does not
+    /// answer, as the pictures that are kept here are of these.
+    image_sizes: Vec<u32>,
     /// The hub's advertised contract range, capabilities, and link-session
     /// permissions, refreshed on each `server.hello` and cleared atomically
     /// when lost.
@@ -131,6 +134,8 @@ pub(crate) struct HubInfo {
     pub(crate) min_contract_version: u32,
     pub(crate) capabilities: Vec<String>,
     pub(crate) permissions: Vec<Permission>,
+    /// The sizes that it serves pictures at.
+    pub(crate) image_sizes: Vec<u32>,
 }
 
 /// A satellite's link to its hub.
@@ -474,6 +479,7 @@ impl Uplink {
                     .iter()
                     .any(|flag| flag == ritornel_contract::capability::DEVICES),
             );
+            reach.image_sizes.clone_from(&next_info.image_sizes);
             info_changed = reach.hub_info.as_ref() != Some(&next_info);
             reach.hub_info = Some(next_info);
         } else if reach.hub_info.is_none() {
@@ -554,6 +560,14 @@ impl Uplink {
         crate::tls::dial(address, self.link.hub_public_key, link::CONNECT_WAIT)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// The size to ask the hub for a picture at where this one is wanted: the largest
+    /// that it serves up to it, or this one where it has not said that it serves any.
+    pub(crate) fn served_size(&self, wanted: u32) -> u32 {
+        let reach = lock(&self.reach);
+        let sizes = reach.image_sizes.iter().copied();
+        sizes.filter(|size| *size <= wanted).max().unwrap_or(wanted)
     }
 
     /// Atomic snapshot of the hub's last-known device-sync support and current
@@ -649,6 +663,7 @@ impl Uplink {
             min_contract_version: descriptor.server.min_contract_version,
             capabilities: descriptor.server.capabilities,
             permissions: descriptor.permissions,
+            image_sizes: descriptor.server.image_sizes,
         })
     }
 
@@ -2600,6 +2615,7 @@ mod relay_tests {
             min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
             capabilities: Vec::new(),
             permissions: Vec::new(),
+            image_sizes: Vec::new(),
         });
 
         let (hello_tx, mut hello_rx) = mpsc::channel(4);
@@ -2673,6 +2689,7 @@ mod relay_tests {
                 min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
                 capabilities: Vec::new(),
                 permissions: Vec::new(),
+                image_sizes: Vec::new(),
             },
         );
         let emptied_before = uplink.media_pool_emptied_for_test();

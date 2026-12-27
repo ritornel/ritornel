@@ -28,8 +28,10 @@ pub const MEDIA_TOKEN_PARAM: &str = "token";
 
 /// The sizes a cover is served at, in pixels on its longer side: what
 /// `{size}` in the route may be. A client asks for the smallest that is at
-/// least what it draws, so that caches hit.
-pub const IMAGE_SIZES: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024];
+/// least what it draws, so that caches hit. A picture is never scaled up, so the
+/// largest is only more than the one before it for a picture that has the pixels,
+/// such as an artist's header.
+pub const IMAGE_SIZES: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048];
 
 /// The result of `media.token`: what a page puts in the query string of a
 /// media URL.
@@ -62,9 +64,9 @@ mod tests {
     }
 
     #[test]
-    fn the_sizes_run_from_64_to_1024_in_order() {
+    fn the_sizes_run_from_64_to_2048_in_order() {
         assert_eq!(IMAGE_SIZES.first(), Some(&64));
-        assert_eq!(IMAGE_SIZES.last(), Some(&1024));
+        assert_eq!(IMAGE_SIZES.last(), Some(&2048));
         assert!(IMAGE_SIZES.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

@@ -55,7 +55,7 @@ pub use credits::{
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
 pub use pictures::{Download, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource};
-pub use subjects::{SubjectKind, SubjectLinks, is_wikidata_id};
+pub use subjects::{SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id};
 
 /// A boxed `Send` future returned by async plugin trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

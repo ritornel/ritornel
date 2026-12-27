@@ -466,6 +466,15 @@ class Compatibility(unittest.TestCase):
             new["methods"]["demo"]["onSatellite"] = placement
             self.assertTrue(problems(old, new))
 
+    def test_image_sizes_grow_only(self):
+        def sizes(*of):
+            return {**fixture(), "imageSizes": list(of)}
+
+        self.assertEqual(problems(sizes(64, 128), sizes(64, 128)), [])
+        self.assertEqual(problems(sizes(64, 128), sizes(64, 128, 2048)), [])
+        self.assertEqual(problems(sizes(64, 128), sizes(64, 2048)), ["imageSizes"])
+        self.assertEqual(problems(sizes(64, 128), fixture()), ["imageSizes"])
+
     def test_swift_models_match_the_compatibility_floor(self):
         contract = pathlib.Path(__file__).resolve().parents[1] / "contract"
         doc = json.loads((contract / "contract.json").read_text(encoding="utf-8"))

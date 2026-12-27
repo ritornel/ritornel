@@ -26,11 +26,11 @@ async fn new_album_is_identified_before_its_names_are_sent() {
     })
     .await;
     // Nothing can be done for it yet, by the task as by what clients are told.
-    let services = rig.core.services.covers.clone().unwrap();
+    let services = rig.core.services.artwork.clone().unwrap();
     assert!(plan(&rig.core, &services).unwrap().now.is_empty());
-    let waiting = json!([{"kind": "cover", "subjects": 2, "outstanding": 2,
-        "states": [{"state": "waiting", "count": 2}]}]);
-    assert_eq!(rig.status()["kinds"], waiting);
+    let waiting = json!({"kind": "cover", "subjects": 2, "outstanding": 2,
+        "states": [{"state": "waiting", "count": 2}]});
+    assert_eq!(rig.status()["kinds"][0], waiting);
     drop(held);
     until("covered", || (1..=2).all(|n| rig.source(n).is_some())).await;
     rig.settled().await;

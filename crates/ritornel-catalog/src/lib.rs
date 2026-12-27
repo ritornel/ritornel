@@ -15,8 +15,8 @@ macro_rules! test_helper {
 }
 
 pub mod artist_pictures;
+pub mod artwork_decisions;
 pub mod artwork_store;
-pub mod cover_decisions;
 pub mod covers;
 pub mod credit_store;
 pub mod curation_store;
@@ -64,7 +64,7 @@ impl Catalog {
         match_imports: fn(&ritornel_store::LibraryStore, Option<JobCancel>) -> Result<usize, Error>,
         find_names_again: fn(&rusqlite::Connection, i64) -> Result<bool, Error>,
     ) -> Self {
-        store.on_catalog_projected(cover_decisions::project_choices);
+        store.on_catalog_projected(artwork_decisions::project_choices);
         let inner = Arc::new(store);
         let resolver = resolver_task::ResolverHandle::start(Arc::clone(&inner));
         Self {

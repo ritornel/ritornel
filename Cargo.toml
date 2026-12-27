@@ -72,7 +72,11 @@ ritornel-sync = { path = "crates/ritornel-sync" }
 ritornel-lastfm = { path = "crates/ritornel-lastfm" }
 ritornel-musicbrainz = { path = "crates/ritornel-musicbrainz" }
 ritornel-discogs = { path = "crates/ritornel-discogs" }
+ritornel-crop = { path = "crates/ritornel-crop" }
+ritornel-fanarttv = { path = "crates/ritornel-fanarttv" }
 ritornel-itunes = { path = "crates/ritornel-itunes" }
+ritornel-theaudiodb = { path = "crates/ritornel-theaudiodb" }
+ritornel-wikimedia = { path = "crates/ritornel-wikimedia" }
 ritornel-windows = { path = "crates/ritornel-windows" }
 # Pure-Rust MTP/PTP client for USB portable players.
 mtp-rs = "0.43.1"

@@ -4,7 +4,7 @@
     "keys": [],
     "libraryRevision": 5,
     "seen": "s",
-    "target": { "artistId": "artist_61616161616161616161616161616161", "type": "artist_portrait" },
+    "target": { "labelId": "label_61616161616161616161616161616161", "type": "label_logo" },
     "tiles": []
   },
   "devices.get": {

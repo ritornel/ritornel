@@ -6,8 +6,8 @@ const DAYS_30: i64 = 30 * 86_400_000;
 /// Said a moment ago.
 const NONE: Answer = NotThere { at_ms: NOW - 1 };
 
-fn policy() -> CoverPolicy {
-    CoverPolicy::shipped().unwrap()
+fn policy() -> ArtworkPolicy {
+    ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap()
 }
 
 /// The key of a rule by its name, such as `itunes.names`.
@@ -20,7 +20,11 @@ fn asked(name: &str, answer: Answer) -> Asked {
         kind: rule.kind,
         cassette_only: false,
     };
-    Asked { key, answer }
+    Asked {
+        key,
+        answer,
+        pixels: None,
+    }
 }
 
 fn cassette(name: &str, answer: Answer) -> Asked {
@@ -136,7 +140,8 @@ mod order {
             ]
             discogs.linked_release.on = false
             "#;
-        let policy = CoverPolicy::effective(&overrides.parse().unwrap()).unwrap();
+        let policy =
+            ArtworkPolicy::effective(ArtworkRole::Cover, &overrides.parse().unwrap()).unwrap();
         let order = policy.in_order(&keys);
         assert_eq!(order, [at(3, 0), at(2, 0), at(1, 0), at(0, 0)]);
         assert_eq!(policy.automatic(&keys), Some(at(3, 0)));
@@ -262,7 +267,7 @@ mod steps {
         assert_eq!(next(&of(NOW + DAYS_30)), NextStep::Done(None));
         assert_eq!(next(&of(i64::MIN)), NextStep::Ask(0));
         let week = "not_there_days = 7".parse().unwrap();
-        let week = CoverPolicy::effective(&week).unwrap();
+        let week = ArtworkPolicy::effective(ArtworkRole::Cover, &week).unwrap();
         let of_week = of(NOW - DAYS_30 / 30 * 7);
         assert_eq!(week.next_step(&of_week, NOW), NextStep::Ask(0));
         assert_eq!(next(&of_week), NextStep::Done(None));
@@ -346,5 +351,65 @@ mod steps {
         assert_eq!(next(&failed), NextStep::Wait);
         let neither = of(one(Dropped), one(Dropped));
         assert_eq!(next(&neither), NextStep::Done(None));
+    }
+}
+
+/// Fanart.tv and TheAudioDB are tried together for a portrait.
+mod together {
+    use super::Picture::{Dropped, Pending, Stored};
+    use super::*;
+
+    /// The portrait's keys at both, and at Wikimedia Commons.
+    fn keys(answers: [(Answer, Option<u64>); 2]) -> Vec<Asked> {
+        let [fanart, audiodb] = answers;
+        let of = |source: &str, kind, (answer, pixels)| Asked {
+            key: Key {
+                source: source.to_owned(),
+                kind,
+                cassette_only: false,
+            },
+            answer,
+            pixels,
+        };
+        vec![
+            of("wikimedia", KeyKind::Wikidata, (one(Stored), Some(9_000))),
+            of("theaudiodb", KeyKind::Artist, audiodb),
+            of("fanarttv", KeyKind::Artist, fanart),
+        ]
+    }
+
+    fn step(answers: [(Answer, Option<u64>); 2]) -> NextStep {
+        let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
+        policy.next_step(&keys(answers), NOW)
+    }
+
+    #[test]
+    fn larger_picture_is_shown() {
+        let of = |fanart, audiodb| step([(one(Stored), fanart), (one(Stored), audiodb)]);
+        assert_eq!(of(Some(500), Some(600)), done(1, 0));
+        assert_eq!(of(Some(600), Some(500)), done(2, 0));
+        // Neither is larger.
+        assert_eq!(of(Some(500), Some(500)), done(2, 0));
+        assert_eq!(of(None, None), done(2, 0));
+    }
+
+    #[test]
+    fn both_are_had_before_either_is_shown() {
+        let stored = || (one(Stored), Some(500));
+        assert_eq!(step([stored(), (Unasked, None)]), NextStep::Ask(1));
+        let next = step([stored(), (one(Pending), None)]);
+        assert_eq!(next, NextStep::Download(at(1, 0)));
+        assert_eq!(step([stored(), (NotNow, None)]), NextStep::Wait);
+        assert_eq!(step([stored(), (NONE, None)]), done(2, 0));
+        assert_eq!(step([(one(Dropped), None), stored()]), done(1, 0));
+        // Wikimedia Commons comes after both, however large its picture is.
+        assert_eq!(step([(NONE, None), (NONE, None)]), done(0, 0));
+    }
+
+    #[test]
+    fn one_that_had_nothing_is_asked_again_beside_the_other() {
+        let policy = ArtworkPolicy::shipped(ArtworkRole::Portrait).unwrap();
+        let again = policy.asks_again_at(&keys([(one(Stored), Some(500)), (NONE, None)]));
+        assert_eq!(again, Some(NOW - 1 + DAYS_30));
     }
 }

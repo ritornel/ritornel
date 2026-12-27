@@ -886,7 +886,7 @@
           "type": "object"
         },
         "ArtistPage": {
-          "description": "The result of `artists.get`: one artist, as the Artists list has them, and the colour of their picture.",
+          "description": "The result of `artists.get`: one artist, as the Artists list has them, the colour of their picture, and the wide picture across their page.",
           "properties": {
             "albumCount": {
               "description": "How many records name them in their credit, counted as the Albums list shows them.",
@@ -909,6 +909,16 @@
             "dominantColor": {
               "$ref": "#/$defs/fromServer/$defs/DominantColor",
               "description": "The colour of that picture. Omitted when it has none, or it is close to grey."
+            },
+            "headerImageId": {
+              "description": "The picture to show across the top of their page, three times as wide as it is high. Omitted when there is none, and the page is then drawn from their `imageId`. Since contract 23, as are the next two.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "headerSource": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkSource",
+              "description": "Where their header comes from. Omitted when they have none."
             },
             "imageId": {
               "description": "Their picture: their portrait where the library has one, else the cover of their earliest record that has one. Omitted when neither.",
@@ -935,6 +945,10 @@
             "portrait": {
               "description": "Whether `imageId` is their portrait, not a cover.",
               "type": "boolean"
+            },
+            "portraitSource": {
+              "$ref": "#/$defs/fromServer/$defs/ArtworkSource",
+              "description": "Where their portrait comes from, when an online service has it. Omitted for one of a picture folder, and when they have none."
             },
             "sortName": {
               "description": "The name they are filed under, where it differs from how it is written, such as \"Beatles, The\".",
@@ -1060,12 +1074,12 @@
               "oneOf": [
                 {
                   "const": "own",
-                  "description": "The art that its files have.",
+                  "description": "The art that its files have, or the artist's portrait in a picture folder.",
                   "type": "string"
                 },
                 {
                   "const": "automatic",
-                  "description": "The first that was found, if any was, as its files have none.",
+                  "description": "The first that was found, if any was, as there is none of its own.",
                   "type": "string"
                 },
                 {
@@ -1075,7 +1089,7 @@
                 },
                 {
                   "const": "none",
-                  "description": "None, as the listener says, not even the files' own.",
+                  "description": "None, as the listener says, not even its own.",
                   "type": "string"
                 }
               ]
@@ -1084,11 +1098,11 @@
               "type": "string"
             }
           ],
-          "description": "Which cover an album shows, and why.\n\nThe set is open: a client shows a word a newer server adds as it came.",
+          "description": "Which picture an album or an artist shows, and why.\n\nThe set is open: a client shows a word a newer server adds as it came.",
           "x-ritornel-enum-class": "open"
         },
         "ArtworkKeyProgress": {
-          "description": "One thing that a service can be asked by for an album's covers.",
+          "description": "One thing that a service can be asked by for these pictures.",
           "properties": {
             "askedBy": {
               "description": "What it is asked by, as a word such as `release` or `names`.",
@@ -1176,6 +1190,16 @@
                   "const": "cover",
                   "description": "The cover of an album.",
                   "type": "string"
+                },
+                {
+                  "const": "portrait",
+                  "description": "The portrait of an artist.",
+                  "type": "string"
+                },
+                {
+                  "const": "header",
+                  "description": "The wide picture across an artist's page.",
+                  "type": "string"
                 }
               ]
             },
@@ -1207,7 +1231,7 @@
               "type": "array"
             },
             "subjects": {
-              "description": "What one is wanted for. For covers: the albums that have no art of their own, and whose cover no listener has chosen.",
+              "description": "What one is wanted for. For covers: the albums that have no art of their own. For portraits: the artists with a MusicBrainz ID who have none in a picture folder. For headers: all artists with such an ID. Those that a listener has chosen for are never among them.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -1309,7 +1333,7 @@
               "x-ritornel-enum-class": "open"
             },
             "tiles": {
-              "description": "The pictures in order, that of the files first.",
+              "description": "The pictures in order, its own first.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/ArtworkTile"
               },
@@ -1323,6 +1347,27 @@
             "keys",
             "inForce",
             "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "ArtworkSource": {
+          "description": "Where a picture comes from that an online service has.",
+          "properties": {
+            "credit": {
+              "description": "The line to show with it, where the service asks for one.",
+              "type": "string"
+            },
+            "creditUrl": {
+              "description": "The page that this line links to.",
+              "type": "string"
+            },
+            "source": {
+              "description": "The service, by the `key` of its [`LookupService`](crate::LookupService).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source"
           ],
           "type": "object"
         },
@@ -1432,11 +1477,53 @@
                 "releaseId"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The portrait of an artist.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist_portrait",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The wide picture across an artist's page.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist_header",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
             }
           ]
         },
         "ArtworkTile": {
-          "description": "One picture that an album can show. The same picture from two services is one.",
+          "description": "One picture that an album or an artist can show. The same picture from two services is one.",
           "properties": {
             "cassetteOnly": {
               "description": "Whether it was found by a release that is all cassettes.",
@@ -1455,7 +1542,7 @@
               "x-ritornel-id-prefix": "image"
             },
             "isAutomatic": {
-              "description": "Whether it is what the album shows without a choice.",
+              "description": "Whether it is what shows without a choice.",
               "type": "boolean"
             },
             "isChosen": {
@@ -1467,7 +1554,7 @@
               "description": "What it is."
             },
             "sources": {
-              "description": "The services that have it, the one that stands for it first. None for the files' own.",
+              "description": "The services that have it, the one that stands for it first. None for its own.",
               "items": {
                 "$ref": "#/$defs/fromServer/$defs/ArtworkTileSource"
               },
@@ -1500,7 +1587,7 @@
               "oneOf": [
                 {
                   "const": "own",
-                  "description": "The art that the album's files have.",
+                  "description": "The art that the album's files have, or the artist's portrait in a picture folder.",
                   "type": "string"
                 },
                 {
@@ -19175,11 +19262,11 @@
           "type": "object"
         },
         "ArtworkChoice": {
-          "description": "What `artwork.choose` has an album show.",
+          "description": "What `artwork.choose` has an album or an artist show.",
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "The picture of a tile. That of the files is what shows without a choice.",
+              "description": "The picture of a tile. Its own is what shows without a choice.",
               "properties": {
                 "tileId": {
                   "description": "Its `tileId`.",
@@ -19198,7 +19285,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "None, not even that of the files.",
+              "description": "None, not even its own.",
               "properties": {
                 "type": {
                   "const": "none",
@@ -19313,6 +19400,48 @@
                 "album"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The portrait of an artist.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist_portrait",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The wide picture across an artist's page.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist_header",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -19339,6 +19468,48 @@
                 "releaseId"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The portrait of an artist.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist_portrait",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The wide picture across an artist's page.",
+              "properties": {
+                "artistId": {
+                  "description": "The artist.",
+                  "pattern": "^artist_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "artist"
+                },
+                "type": {
+                  "const": "artist_header",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "artistId"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -19353,7 +19524,7 @@
               "x-ritornel-id-prefix": "command"
             },
             "decisionId": {
-              "description": "What to take back, as `artwork.choose` gave it. When another choice was made for any of the same files since, nothing is undone, and the answer is `plan_stale`.",
+              "description": "What to take back, as `artwork.choose` gave it. When another choice was made for any of the same files, or for the same picture of the artist, since, nothing is undone, and the answer is `plan_stale`.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "decision"
@@ -26467,7 +26638,8 @@
     384,
     512,
     768,
-    1024
+    1024,
+    2048
   ],
   "maxClientText": 100,
   "mediaTokenParam": "token",

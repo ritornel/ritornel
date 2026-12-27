@@ -1,8 +1,11 @@
 //! The pages about one thing: an album with its parts, and an artist's
-//! row. Their lists (an artist's records and songs) are stateless list
+//! row with their pictures. Their lists (an artist's records and songs) are stateless list
 //! queries like any other; these are the reads that are one entity each.
 
-use ritornel_contract::{AlbumPage, AlbumRef, AlbumVersion, ArtistRow, CoverSource, Id};
+use ritornel_contract::{
+    AlbumPage, AlbumRef, AlbumVersion, ArtistPage, ArtworkSource, CoverSource, Id,
+};
+use ritornel_domain::artwork::ArtworkRole;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{discography, for_each_in, rows};
@@ -12,20 +15,56 @@ fn revisions(connection: &Connection) -> Result<(u64, u64), Error> {
     ritornel_store::list_catalog_revisions(connection)
 }
 
-/// The artist with this public ID, followed to the one they were merged
-/// into, as the Artists list has them.
-pub(super) fn artist(
-    connection: &Connection,
-    artist: Id,
-) -> Result<Option<(ArtistRow, u64, u64)>, Error> {
+/// The page of the artist with this public ID, followed to the one they were
+/// merged into, without its colour.
+pub(super) fn artist(connection: &Connection, artist: Id) -> Result<Option<ArtistPage>, Error> {
     let Some(key) = super::canonical_id(connection, "artist", artist)? else {
         return Ok(None);
     };
+    let Some(row) = rows::artists(connection, &[key])?.pop().flatten() else {
+        return Ok(None);
+    };
+    let header = fetched(connection, ArtworkRole::Header, key)?;
+    let (header_image_id, header_source) = header.unzip();
+    let (_, portrait_source) = fetched(connection, ArtworkRole::Portrait, key)?.unzip();
     let (library_revision, catalog_revision) = revisions(connection)?;
-    Ok(rows::artists(connection, &[key])?
-        .pop()
-        .flatten()
-        .map(|row| (row, library_revision, catalog_revision)))
+    Ok(Some(ArtistPage {
+        artist: row,
+        dominant_color: None,
+        header_image_id: header_image_id.map(Into::into),
+        portrait_source,
+        header_source,
+        library_revision,
+        catalog_revision,
+    }))
+}
+
+/// The downloaded picture that shows for an artist in this role, and where it comes
+/// from.
+fn fetched(
+    connection: &Connection,
+    role: ArtworkRole,
+    artist: i64,
+) -> Result<Option<(Id, ArtworkSource)>, Error> {
+    let fetched = connection
+        .prepare_cached(
+            "SELECT p.public_uuid, ad.source, ad.credit_line, ad.credit_url
+             FROM artwork_display ad JOIN image p ON p.id = ad.image_id
+             WHERE ad.subject_kind = ?1 AND ad.entity_id = ?2
+               AND (ad.override_own = 1 OR ?1 <> 'artist_portrait' OR NOT EXISTS (
+                 SELECT 1 FROM artist_image ap
+                 WHERE ap.artist_id = ad.entity_id AND ap.kind = 'portrait'))",
+        )?
+        .query_row((role.name(), artist), |row| {
+            let source = ArtworkSource {
+                source: row.get("source")?,
+                credit: row.get("credit_line")?,
+                credit_url: row.get("credit_url")?,
+            };
+            Ok((Id::from_bytes(row.get("public_uuid")?), source))
+        })
+        .optional()?;
+    Ok(fetched)
 }
 
 /// What a release group is, as an album's page needs it.

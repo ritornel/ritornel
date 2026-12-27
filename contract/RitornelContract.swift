@@ -894,11 +894,27 @@ public enum ArtworkSubject: Codable, Hashable, Sendable {
         }
     }
     case albumCover(AlbumCover)
+    public struct ArtistPortrait: Codable, Hashable, Sendable {
+        public var artistId: RitornelID<IDKinds.artist>
+        public init(artistId: RitornelID<IDKinds.artist>) {
+            self.artistId = artistId
+        }
+    }
+    case artistPortrait(ArtistPortrait)
+    public struct ArtistHeader: Codable, Hashable, Sendable {
+        public var artistId: RitornelID<IDKinds.artist>
+        public init(artistId: RitornelID<IDKinds.artist>) {
+            self.artistId = artistId
+        }
+    }
+    case artistHeader(ArtistHeader)
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "album_cover": self = .albumCover(try AlbumCover(from: decoder))
+        case "artist_portrait": self = .artistPortrait(try ArtistPortrait(from: decoder))
+        case "artist_header": self = .artistHeader(try ArtistHeader(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
@@ -908,6 +924,14 @@ public enum ArtworkSubject: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("album_cover", forKey: .tag)
+        case let .artistPortrait(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("artist_portrait", forKey: .tag)
+        case let .artistHeader(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("artist_header", forKey: .tag)
         }
     }
 }
@@ -920,11 +944,27 @@ public enum ArtworkTarget: Codable, Hashable, Sendable {
         }
     }
     case albumCover(AlbumCover)
+    public struct ArtistPortrait: Codable, Hashable, Sendable {
+        public var artistId: RitornelID<IDKinds.artist>
+        public init(artistId: RitornelID<IDKinds.artist>) {
+            self.artistId = artistId
+        }
+    }
+    case artistPortrait(ArtistPortrait)
+    public struct ArtistHeader: Codable, Hashable, Sendable {
+        public var artistId: RitornelID<IDKinds.artist>
+        public init(artistId: RitornelID<IDKinds.artist>) {
+            self.artistId = artistId
+        }
+    }
+    case artistHeader(ArtistHeader)
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "album_cover": self = .albumCover(try AlbumCover(from: decoder))
+        case "artist_portrait": self = .artistPortrait(try ArtistPortrait(from: decoder))
+        case "artist_header": self = .artistHeader(try ArtistHeader(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
@@ -934,6 +974,14 @@ public enum ArtworkTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("album_cover", forKey: .tag)
+        case let .artistPortrait(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("artist_portrait", forKey: .tag)
+        case let .artistHeader(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("artist_header", forKey: .tag)
         }
     }
 }
@@ -4291,23 +4339,29 @@ public struct ArtistPage: Codable, Hashable, Sendable {
     public var artistId: RitornelID<IDKinds.artist>
     public var catalogRevision: Int64
     public var dominantColor: DominantColor?
+    public var headerImageId: RitornelID<IDKinds.image>?
+    public var headerSource: ArtworkSource?
     public var imageId: RitornelID<IDKinds.image>?
     public var libraryRevision: Int64
     public var name: String?
     public var playCount: Int64?
     public var portrait: Bool
+    public var portraitSource: ArtworkSource?
     public var sortName: String?
     public var trackCount: Int64
-    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, catalogRevision: Int64, dominantColor: DominantColor? = nil, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, name: String? = nil, playCount: Int64? = nil, portrait: Bool, sortName: String? = nil, trackCount: Int64) {
+    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, catalogRevision: Int64, dominantColor: DominantColor? = nil, headerImageId: RitornelID<IDKinds.image>? = nil, headerSource: ArtworkSource? = nil, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, name: String? = nil, playCount: Int64? = nil, portrait: Bool, portraitSource: ArtworkSource? = nil, sortName: String? = nil, trackCount: Int64) {
         self.albumCount = albumCount
         self.artistId = artistId
         self.catalogRevision = catalogRevision
         self.dominantColor = dominantColor
+        self.headerImageId = headerImageId
+        self.headerSource = headerSource
         self.imageId = imageId
         self.libraryRevision = libraryRevision
         self.name = name
         self.playCount = playCount
         self.portrait = portrait
+        self.portraitSource = portraitSource
         self.sortName = sortName
         self.trackCount = trackCount
     }
@@ -4430,16 +4484,22 @@ public enum ArtworkKeyState: RawRepresentable, Codable, Hashable, Sendable {
 
 public enum ArtworkKind: RawRepresentable, Codable, Hashable, Sendable {
     case cover
+    case portrait
+    case header
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
         case "cover": self = .cover
+        case "portrait": self = .portrait
+        case "header": self = .header
         default: self = .unrecognized(rawValue)
         }
     }
     public var rawValue: String {
         switch self {
         case .cover: return "cover"
+        case .portrait: return "portrait"
+        case .header: return "header"
         case let .unrecognized(s): return s
         }
     }
@@ -4493,6 +4553,17 @@ public struct ArtworkOffers: Codable, Hashable, Sendable {
         self.seen = seen
         self.target = target
         self.tiles = tiles
+    }
+}
+
+public struct ArtworkSource: Codable, Hashable, Sendable {
+    public var credit: String?
+    public var creditUrl: String?
+    public var source: String
+    public init(credit: String? = nil, creditUrl: String? = nil, source: String) {
+        self.credit = credit
+        self.creditUrl = creditUrl
+        self.source = source
     }
 }
 
