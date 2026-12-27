@@ -815,6 +815,7 @@ impl Shown<'_> {
                 && now.run.is_none()
                 && target.setup == DeviceSetup::Ready
                 && target.settings.on_connect == Some(DeviceOnConnect::Ask)
+                && !crate::devices::pending_evidence(target)
                 && work
             {
                 asks.push(item(Code::AskToSync, NeedsYou, now.since_ms));
@@ -2163,6 +2164,12 @@ impl Core {
             RpcError::new(ErrorCode::Unavailable, "the device has not been read")
                 .with_reason(ErrorReason::NotRead)
         })?;
+        if crate::devices::pending_evidence(target) {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "Pending play counts or playlists prevent a catalog change.",
+            ));
+        }
         let set_up = target.setup == DeviceSetup::Ready;
         let needs_logs = target.settings.read_plays || !set_up || read.state.needs_adopting();
         if needs_logs && read.logs_read == Logs::TooLong {

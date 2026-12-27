@@ -1353,8 +1353,9 @@ impl DevicesPage {
             {
                 (
                     "The iPod library couldn’t be opened.",
-                    "Use an empty iPod or one set up by this preview. Existing Apple libraries \
-                     and incomplete databases are left alone.",
+                    "This preview needs a player with no music database or a library it created. \
+                     Even an empty Apple library has a database. Existing Apple libraries and \
+                     incomplete databases are left alone.",
                 )
             } else {
                 words::attention(&one.reason)

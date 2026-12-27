@@ -7,13 +7,26 @@ res=$bin/../Resources
 folder="$HOME/Library/Application Support/Ritornel iPod Preview"
 data="$folder/Hub"
 demo="$folder/Demo iPod"
-mkdir -p "$folder" "$data"
+mkdir -p "$folder" "$data" "$folder/Home"
 log="$folder/launch.log"
 exec >"$log" 2>&1
 source "$res/wait-for-server.sh"
 runlog="$folder/hub.log"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-unset RITORNEL_DATA_DIR RITORNEL_LISTEN RITORNEL_SERVER RITORNEL_BACKUP_DIR
+# Desktop preferences live under HOME even with an explicit hub data folder.
+clean=(env -i "HOME=$folder/Home" "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-en_US.UTF-8}")
+if [[ -n ${RITORNEL_TEST_DISPLAY:-} ]]; then
+    clean+=("RITORNEL_TEST_DISPLAY=$RITORNEL_TEST_DISPLAY" RITORNEL_NO_VOLUMES=1
+        RITORNEL_GPUI_DEBUG=1)
+fi
+failed() {
+    if [[ -z ${RITORNEL_TEST_DISPLAY:-} ]]; then
+        osascript -e 'display alert "Unable to open iPod Preview" message "Quit any other preview, close files on Demo iPod, then try again. See launch.log in the Application Support folder for iPod Preview for details."'
+    fi
+    exit 1
+}
+trap failed ERR
+
 # Back the demo with its own filesystem and keep it across launches.
 image="$folder/Demo.sparseimage"
 if [[ ! -f $image ]]; then
@@ -21,7 +34,16 @@ if [[ ! -f $image ]]; then
         -volname "DEMO IPOD" "$image"
 fi
 mkdir -p "$demo"
-hdiutil attach -nobrowse -mountpoint "$demo" "$image"
+# A fast relaunch can overlap the previous hub's shutdown. Never take
+# over an existing mount or force another process to release it.
+for ((attempt=0; attempt<32; attempt++)); do
+    if [[ $(stat -f %d "$demo") == "$(stat -f %d "$folder")" ]] &&
+        hdiutil attach -nobrowse -mountpoint "$demo" "$image"; then
+        break
+    fi
+    sleep 0.25
+done
+((attempt < 32)) || failed
 trap 'hdiutil detach "$demo"' EXIT
 if [[ ! -d "$demo/iPod_Control" ]]; then
     mkdir -p "$demo/iPod_Control/Device"
@@ -36,7 +58,7 @@ exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
 (
     # Detach only this launch's disk, after the hub has released its files.
     trap 'hdiutil detach "$demo"' EXIT
-    "$bin/ritornel-server" serve --data-dir "$data" --name "iPod Preview" --owned \
+    "${clean[@]}" "$bin/ritornel-server" serve --data-dir "$data" --name "iPod Preview" --owned \
         --listen 127.0.0.1:0 --no-lookups --no-media-session --invent-volume "$demo" \
         <&3 >"$runlog" 2>&1
 ) &
@@ -44,7 +66,7 @@ server=$!
 trap - EXIT
 wait_for_server "$server" "$runlog" 300
 control() {
-    "$bin/ritornelctl" "$@" --data-dir "$data"
+    "${clean[@]}" "$bin/ritornelctl" "$@" --data-dir "$data"
 }
 if [[ ! -e "$data/.seeded" ]]; then
     if ! control library stats >/dev/null 2>&1; then
@@ -61,8 +83,8 @@ if [[ ! -e "$data/.seeded" ]]; then
 RULES
     touch "$data/.seeded"
 fi
-script="tab Devices; wait 500; devices choose Demo iPod; devices show changes"
-if [[ -n ${RITORNEL_TEST_DISPLAY:-} ]]; then
-    script="$script; ${RITORNEL_PREVIEW_SCRIPT:-}"
+args=(--data-dir "$data" --sandbox "iPod Preview" --open-device "Demo iPod")
+if [[ -n ${RITORNEL_TEST_DISPLAY:-} && -n ${RITORNEL_PREVIEW_SCRIPT:-} ]]; then
+    args+=(--script "$RITORNEL_PREVIEW_SCRIPT")
 fi
-exec "$bin/ritornel-desktop" --data-dir "$data" --sandbox "iPod Preview" --script "$script" 3<&-
+exec "${clean[@]}" "$bin/ritornel-desktop" "${args[@]}" 3<&-

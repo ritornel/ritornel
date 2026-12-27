@@ -194,6 +194,15 @@ impl Session {
         Ok(())
     }
 
+    // The player keeps its library ID across a new sync epoch. The marker
+    // controls write authority independently of the on-disk catalog format.
+    fn library(&self, auth: &Authority) -> Result<u64> {
+        match self.loaded.as_deref().ok_or(DeviceError::NotAuthorized)? {
+            [] => Ok(library_id(auth.root)),
+            db => catalog::read64(db, 24),
+        }
+    }
+
     fn writable(&self) -> Result<()> {
         self.unchanged()?;
         if pending(&self.files)? {
@@ -360,9 +369,29 @@ impl Session {
         };
         let dest = track.path.clone();
         tracks.push(track);
-        let db = catalog::music(&tracks, library_id(auth.root))?;
+        let db = catalog::music(&tracks, self.library(auth)?)?;
         let art = self.artwork(dbid, meta.cover_jpeg.as_deref())?;
-        self.check_room(auth, put.expected.signature.bytes, &art, &db)?;
+        // The first audio file must never appear on a disk with no catalog.
+        // On a cut the empty database can be reopened and retried just like
+        // any other interrupted append. Unindexed files are never adopted.
+        let first = self.loaded.as_deref() == Some(&[]);
+        let mut room = *auth;
+        let empty = if first {
+            let bytes = catalog::music(&[], self.library(auth)?)?;
+            let clusters = self.disk.storage()?.cluster_bytes;
+            room.reserve_bytes = room
+                .reserve_bytes
+                .saturating_add(on_disk(bytes.len() as u64, clusters));
+            Some(bytes)
+        } else {
+            None
+        };
+        self.check_room(&room, put.expected.signature.bytes, &art, &db)?;
+        if let Some(empty) = empty {
+            self.writable()?;
+            self.publish(auth, DB, None, &empty)?;
+            self.loaded = Some(empty);
+        }
         self.next_id = id.checked_add(1).ok_or_else(invalid)?;
         // Keep the old audio until both the new file and the catalog are
         // verified. Refuse low-space replacements instead of deleting first.
@@ -417,7 +446,7 @@ impl ObjectDbStorage for Session {
         });
         let updates = self.artwork(old.dbid, meta.cover_jpeg.as_deref())?;
         *old = Track::mp3(old.id, old.dbid, old.path.clone(), &meta, size, rate)?;
-        let db = catalog::music(&tracks, library_id(auth.root))?;
+        let db = catalog::music(&tracks, self.library(auth)?)?;
         self.check_room(auth, 0, &updates, &db)?;
         self.commit(auth, tracks, db, updates)
     }
@@ -433,7 +462,9 @@ fn sample_rate(data: &[u8]) -> Option<u32> {
         }
         start = 10 + size.iter().fold(0usize, |n, &b| (n << 7) | usize::from(b));
     }
-    let [first, second, third, _] = data.get(start..start + 4)? else {
+    let frames = data.get(start..)?;
+    let skipped = frames.iter().position(|&byte| byte != 0)?;
+    let [first, second, third, _] = frames.get(skipped..skipped + 4)? else {
         return None;
     };
     if *first != 255 || second & 0xe6 != 0xe2 || third >> 4 == 15 {
@@ -475,15 +506,14 @@ impl DeviceSession for Session {
         self.loaded = None;
         self.names.clear();
         let before = self.read(DB)?;
-        let marker = self.disk.read_marker(Marker::Root)?;
         self.tracks = if let Some(db) = &before {
-            // Never rebuild a foreign catalog, even one with zero songs.
-            let ours = marker
-                .as_deref()
-                .and_then(|m| RootMarker::parse(m).ok())
-                .ok_or(DeviceError::Unsupported)?;
+            // Forget removes the marker and leaves all the music. Recognise
+            // only our complete two-section layout, including our master
+            // playlist and per-track paths. Without the marker the hub must
+            // explicitly begin a new epoch; old objects then remain unmanaged.
+            let library = catalog::read64(db, 24)?;
             let tracks = catalog::tracks(db)?;
-            if catalog::music(&tracks, library_id(ours.root))? != *db {
+            if library < 3 || catalog::music(&tracks, library)? != *db {
                 return Err(DeviceError::Unsupported);
             }
             tracks
@@ -499,7 +529,11 @@ impl DeviceSession for Session {
         loop {
             let page = self.disk.inventory(&inside, next, stop)?;
             for obj in page.objects {
-                files.insert(obj.key.clone(), obj);
+                // FAT preserves the original spelling of existing directories.
+                // Never pick between aliases of one catalog path.
+                if files.insert(folded(&obj.path), obj).is_some() {
+                    return Err(DeviceError::Conflict(None));
+                }
             }
             next = page.next;
             if next.is_none() {
@@ -513,9 +547,10 @@ impl DeviceSession for Session {
                 return Err(invalid());
             }
             self.next_id = track.id.checked_add(1).ok_or_else(invalid)?;
-            let key = ObjectKey::Path(track.path.clone());
-            let mut object = files.remove(&key).ok_or_else(invalid)?;
-            self.names.insert(track.key(), key);
+            let mut object = files
+                .remove(&folded(track.path.as_str()))
+                .ok_or_else(invalid)?;
+            self.names.insert(track.key(), object.key.clone());
             object.key = track.key();
             objects.push(object);
         }
@@ -592,7 +627,7 @@ impl DeviceSession for Session {
         let old = self.verified(key, signature)?;
         let mut tracks = self.tracks.clone();
         tracks.retain(|t| t.key() != *key);
-        let db = catalog::music(&tracks, library_id(auth.root))?;
+        let db = catalog::music(&tracks, self.library(auth)?)?;
         self.check_room(auth, 0, &[], &db)?;
         self.commit(auth, tracks, db, Vec::new())?;
         self.names.remove(key);
@@ -600,10 +635,19 @@ impl DeviceSession for Session {
     }
     fn write_marker(&mut self, auth: &Authority, marker: Marker, text: &str) -> Result<()> {
         self.writable()?;
-        if let Some(db) = self.loaded.as_ref().filter(|db| !db.is_empty())
-            && catalog::read64(db, 24)? != library_id(auth.root)
-        {
-            return Err(DeviceError::NotAuthorized);
+        let next = RootMarker::parse(text).map_err(|_| DeviceError::NotAuthorized)?;
+        // Only adoption (no finished run) may change a binding. A finish
+        // must still own the exact target, root and epoch it began with.
+        if next.run.is_some() {
+            let current = self
+                .disk
+                .read_marker(marker)?
+                .and_then(|m| RootMarker::parse(&m).ok())
+                .ok_or(DeviceError::NotAuthorized)?;
+            if (current.target, current.root, current.epoch) != (next.target, next.root, next.epoch)
+            {
+                return Err(DeviceError::NotAuthorized);
+            }
         }
         self.disk.write_marker(auth, marker, text)
     }

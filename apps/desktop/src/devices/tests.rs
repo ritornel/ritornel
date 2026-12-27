@@ -874,6 +874,21 @@ impl Open<'_> {
 
 // --------------------------------------------------------------- the tests
 
+#[cfg(feature = "dev-tools")]
+#[gpui::test]
+fn preview_opens_the_named_player_without_overriding_a_later_choice(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(crate::sandbox::StartDevice("Demo iPod".to_owned())));
+    let fake = Fake::with(vec![player(1, "A Player"), new(player(2, "Demo iPod"))]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    assert_eq!(open.chosen(), Some(id(2)));
+    assert_eq!(open.view(), Some(View::Changes));
+    open.choose(1);
+    open.heard(2, &[DeviceChange::State], None);
+    open.settle();
+    assert_eq!(open.chosen(), Some(id(1)));
+}
+
 #[gpui::test]
 fn the_first_device_is_opened_and_events_read_again_what_they_name(cx: &mut TestAppContext) {
     let fake = Fake::with(vec![folder(2, "A Folder"), player(1, "Z Player")]);

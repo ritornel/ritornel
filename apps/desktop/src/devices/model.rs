@@ -1484,6 +1484,21 @@ impl Devices {
         }
         let chosen = self.open_id();
         let kept = chosen.filter(|id| list.iter().any(|device| device.device_id == (*id).into()));
+        // Wait for the actual list, including on a cold launch. Never redirect
+        // a listener who has already chosen a device.
+        #[cfg(feature = "dev-tools")]
+        if self.open.is_none()
+            && let Some(preferred) = cx.try_global::<crate::sandbox::StartDevice>()
+            && let Some(device) = list.iter().find(|d| self.name(d) == preferred.0)
+        {
+            let id = device.device_id;
+            self.list = Some(list);
+            self.choose(id.into(), cx);
+            if let Some(open) = &mut self.open {
+                open.view = Some(View::Changes);
+            }
+            return;
+        }
         let first = in_order(&list).first().map(|device| device.device_id);
         self.list = Some(list);
         if kept.is_none() {

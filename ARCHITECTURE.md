@@ -31,7 +31,7 @@ A **hub** is the single `ritornel-server` allowed to write a `library.db` (enfor
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds 25 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 3 unshipped test helpers (`ritornel-conformance-server`, `ritornel-playback-alloc-test`, `workspace-hack`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
+The main Cargo workspace (`Cargo.toml`) holds 26 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 3 unshipped test helpers (`ritornel-conformance-server`, `ritornel-playback-alloc-test`, `workspace-hack`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
 
 | Path | Role |
 |---|---|

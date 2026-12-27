@@ -14,7 +14,12 @@ build() {
     python3 scripts/build-bin.py "$@" --release
 }
 
-desktop=$(build apps/desktop/Cargo.toml ritornel-gpui --features dev-tools --no-default-features)
+features=(--features dev-tools)
+if xcrun -sdk macosx metal --version >/dev/null 2>&1 &&
+    xcrun -sdk macosx metallib --version >/dev/null 2>&1; then
+    features+=(--no-default-features)
+fi
+desktop=$(build apps/desktop/Cargo.toml ritornel-gpui "${features[@]}")
 server=$(build apps/server/Cargo.toml ritornel-server --no-default-features \
     --features portable-sync,invent,audio-output)
 ctl=$(build apps/ritornelctl/Cargo.toml ritornelctl)
@@ -24,7 +29,8 @@ cp "$ctl" "$bin/ritornelctl"
 cp scripts/ipod-preview/launch "$bin/preview"
 cp scripts/wait-for-server.sh "$res"
 cp apps/desktop/fonts/OFL.txt "$res/InterTight-OFL.txt"
-sed -e 's/VERSION/0.3.0/g' -e 's/dev.ritornel.desktop/dev.ritornel.ipod-preview/' \
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop/Cargo.toml", "rb"))["package"]["version"])')
+sed -e "s/VERSION/$version/g" -e 's/dev.ritornel.desktop/dev.ritornel.ipod-preview/' \
     -e 's/>Ritornel</>Ritornel iPod Preview</g' -e 's/>ritornel-desktop</>preview</' \
     apps/desktop/bundle/Info.plist > "$bundle/Contents/Info.plist"
 python3 scripts/macos-icon.py bundle --bundle "$bundle"

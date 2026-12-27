@@ -89,6 +89,8 @@ struct Args {
     script: Option<String>,
     /// What the sandbox the app runs on is called (`sandbox.rs`).
     sandbox: Option<String>,
+    #[cfg(feature = "dev-tools")]
+    open_device: Option<String>,
 }
 
 fn args() -> Result<Args, String> {
@@ -106,6 +108,8 @@ fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
         label: String::new(),
         script: None,
         sandbox: None,
+        #[cfg(feature = "dev-tools")]
+        open_device: None,
     };
     let mut list = list.into_iter();
     while let Some(arg) = list.next() {
@@ -129,6 +133,8 @@ fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 return Err("--script requires building with `--features dev-tools`".to_owned());
             }
             #[cfg(feature = "dev-tools")]
+            "--open-device" => args.open_device = Some(value()?),
+            #[cfg(feature = "dev-tools")]
             "--sandbox" => match value()? {
                 label if label.trim().is_empty() => return Err("--sandbox needs a name".to_owned()),
                 label => args.sandbox = Some(label),
@@ -140,6 +146,10 @@ fn parse_args(list: impl IntoIterator<Item = String>) -> Result<Args, String> {
     #[cfg(feature = "dev-tools")]
     if args.sandbox.is_some() && args.data_dir.is_none() {
         return Err("--sandbox needs --data-dir, so it never opens your own library".to_owned());
+    }
+    #[cfg(feature = "dev-tools")]
+    if args.open_device.is_some() && args.sandbox.is_none() {
+        return Err("--open-device requires --sandbox".to_owned());
     }
     Ok(args)
 }
@@ -215,6 +225,10 @@ fn main() {
         // Before the link, which starts no server on a sandbox.
         if let Some(label) = &args.sandbox {
             cx.set_global(sandbox::Sandbox::new(label));
+            #[cfg(feature = "dev-tools")]
+            if let Some(name) = args.open_device {
+                cx.set_global(sandbox::StartDevice(name));
+            }
         }
         let link = link::new(args.data_dir.as_deref(), cx);
         let state = AppState::new(link.clone(), cx);
@@ -515,6 +529,13 @@ fn present_wall(
                 }
                 return;
             };
+            #[cfg(feature = "dev-tools")]
+            if is_initial && cx.has_global::<sandbox::StartDevice>() {
+                let _ = window.update(cx, |main, _, cx| {
+                    main.shell
+                        .update(cx, |shell, cx| shell.go(stage::Tab::Devices, cx));
+                });
+            }
             start_or_activate(script, quiet, window.into(), cx);
         });
     })
@@ -647,6 +668,26 @@ mod arg_tests {
                     .is_some_and(|err| err.contains("dev-tools")),
                 "default build should reject --script with a dev-tools hint"
             );
+        }
+    }
+
+    #[test]
+    fn opening_a_device_in_a_sandbox_does_not_enable_scripting() {
+        let parsed = |list: &[&str]| parse_args(list.iter().map(|&arg| arg.to_owned()));
+        assert!(parsed(&["--open-device", "Mini"]).is_err());
+        #[cfg(feature = "dev-tools")]
+        {
+            let args = parsed(&[
+                "--sandbox",
+                "Preview",
+                "--data-dir",
+                "/invented",
+                "--open-device",
+                "Mini",
+            ])
+            .unwrap();
+            assert!(args.script.is_none());
+            assert_eq!(args.open_device.as_deref(), Some("Mini"));
         }
     }
 

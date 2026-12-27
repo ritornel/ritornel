@@ -465,3 +465,114 @@ fn changing_a_rule_retags_replaces_and_removes_only_verified_music() {
             .is_empty()
     );
 }
+
+fn put_tone(
+    session: &mut dyn DeviceSession,
+    auth: &Authority,
+    progress: &dyn Progress,
+) -> Result<Object> {
+    let audio = [0, 0, 0xff, 0xfb, 0x90, 0];
+    session.put(
+        auth,
+        Put {
+            path: &ObjectPath::new("tone.mp3").unwrap(),
+            expected: super::driver::expected(&audio),
+            replaces: None,
+            reader: &mut &audio[..],
+            metadata: Some(&TrackMetadata {
+                duration_ms: Some(5000),
+                ..Default::default()
+            }),
+        },
+        progress,
+    )
+}
+
+#[test]
+fn first_copy_cut_before_catalog_commit_can_restart() {
+    struct Interrupt(std::path::PathBuf);
+    impl Progress for Interrupt {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn written(&self, _: u64) {
+            // Make the next catalog change fail after the audio was staged.
+            fs::write(&self.0, b"pending playlist").unwrap();
+        }
+    }
+
+    let (_dir, v, driver) = disk();
+    let mut session = driver.open(&v).unwrap();
+    inventory(&mut *session).unwrap();
+    let auth = authorise(&mut *session);
+    let sidecar = v.root.join("iPod_Control/iTunes/OTGPlaylistInfo");
+    assert!(matches!(
+        put_tone(&mut *session, &auth, &Interrupt(sidecar.clone())),
+        Err(DeviceError::Busy)
+    ));
+    let orphan = v.root.join(super::driver::identity(auth.inventory, 1).1);
+    let bytes = fs::read(&orphan).unwrap();
+    assert_eq!(fs::read(v.root.join(DB)).unwrap(), music(&[]).unwrap());
+    assert_eq!(fs::read(&sidecar).unwrap(), b"pending playlist");
+    drop(session);
+    // Simulate the player retiring the evidence before the next sync.
+    fs::remove_file(sidecar).unwrap();
+    let mut reopened = driver.open(&v).unwrap();
+    let retry = Authority {
+        inventory: Token([9; 16]),
+        ..auth
+    };
+    let page = reopened
+        .inventory(
+            &InventoryScope {
+                inventory: retry.inventory,
+                music_root: None,
+            },
+            None,
+            &|| false,
+        )
+        .unwrap();
+    assert!(page.objects.is_empty());
+    let added = put_tone(&mut *reopened, &retry, &Transfer).unwrap();
+    assert_eq!(fs::read(orphan).unwrap(), bytes);
+    assert_eq!(inventory(&mut *reopened).unwrap().objects, [added]);
+}
+
+#[test]
+fn inventory_keeps_actual_spelling_for_catalog_paths() {
+    let (_dir, v, driver) = disk();
+    let mut session = driver.open(&v).unwrap();
+    inventory(&mut *session).unwrap();
+    let auth = authorise(&mut *session);
+    let added = put_tone(&mut *session, &auth, &Transfer).unwrap();
+    let expected = session.whole(&added.key).unwrap();
+    drop(session);
+    let control = v.root.join("iPod_Control");
+    fs::rename(control.join("Music"), control.join("temp")).unwrap();
+    fs::rename(control.join("temp"), control.join("MUSIC")).unwrap();
+    let mut reopened = driver.open(&v).unwrap();
+    let page = inventory(&mut *reopened).unwrap();
+    assert_eq!(page.objects[0].key, added.key);
+    assert_eq!(reopened.whole(&added.key).unwrap(), expected);
+    reopened
+        .delete(&auth, &added.key, expected.signature)
+        .unwrap();
+    assert!(inventory(&mut *reopened).unwrap().objects.is_empty());
+}
+
+#[test]
+fn an_unmarked_catalog_must_still_match_the_entire_layout() {
+    let (_dir, v, driver) = disk();
+    let mut foreign = music(&[]).unwrap();
+    let title = catalog::utf16("Ritornel");
+    let at = foreign
+        .windows(title.len())
+        .position(|w| w == title)
+        .unwrap();
+    foreign[at] = b'X';
+    fs::write(v.root.join(DB), &foreign).unwrap();
+    let mut session = driver.open(&v).unwrap();
+    assert!(inventory(&mut *session).is_err());
+    assert_eq!(fs::read(v.root.join(DB)).unwrap(), foreign);
+    assert!(!v.root.join(".ritornel").exists());
+}

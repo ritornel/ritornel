@@ -3027,6 +3027,10 @@ async fn stock_ipod_uses_the_registered_driver_and_reads_positional_counts_once(
         for _ in 0..2 {
             let detail = rig.ready(id).await;
             assert!(!detail.start.can_sync);
+            assert_eq!(
+                refusal(rig.sync(id, |_| {}).await.unwrap_err()).0,
+                ErrorCode::Unavailable
+            );
             let plays = rig
                 .client
                 .call::<DevicesPlays>(&DevicePageParams {
@@ -3047,6 +3051,59 @@ async fn stock_ipod_uses_the_registered_driver_and_reads_positional_counts_once(
         }
         assert_eq!(std::fs::read(db).unwrap(), catalog);
         assert_eq!(std::fs::read(sidecar).unwrap(), counts);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stock_ipod_can_be_set_up_again_after_forget_or_restore() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let root = rig.scratch.0.join("Mini");
+        let control = root.join("iPod_Control");
+        std::fs::create_dir_all(control.join("Device")).unwrap();
+        std::fs::write(control.join("Device/SysInfo"), "ModelNumStr: M9160\n").unwrap();
+        let (id, _) = plugged_at(&rig, root.clone()).await;
+        rig.ready(id).await;
+        rig.want_everything(id).await;
+        assert_eq!(
+            rig.synced(id, |ask| ask.begin_again = true).await.0,
+            DeviceOutcome::Complete
+        );
+        let original = files(&control);
+        let db = control.join("iTunes/iTunesDB");
+        let catalog = std::fs::read(&db).unwrap();
+        let marker = root.join(".ritornel/root.json");
+        // Simulate a run remembered on the player but absent from a restored hub.
+        let mut last: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        last["run"] = serde_json::json!("1234567890abcdef1234567890abcdef");
+        std::fs::write(&marker, serde_json::to_vec(&last).unwrap()).unwrap();
+        rig.read_again(id).await;
+        assert!(rig.ready(id).await.start.requires_begin_again);
+        // The old tracks must stay unmanaged. No new copies are requested.
+        rig.set(id, |set| set.rules = Some(Vec::new())).await;
+        let (outcome, after) = rig.synced(id, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, DeviceOutcome::Complete);
+        assert!(!after.start.requires_begin_again);
+        assert_eq!(std::fs::read(&db).unwrap(), catalog);
+        assert_eq!(files(&control), original);
+
+        rig.client
+            .call::<DevicesForget>(&command(id))
+            .await
+            .unwrap();
+        assert!(!marker.exists());
+        rig.machine.unplug();
+        rig.machine.looked().await;
+        let (fresh, _) = plugged_at(&rig, root).await;
+        assert_ne!(id, fresh);
+        assert!(rig.ready(fresh).await.start.requires_begin_again);
+        let (outcome, after) = rig.synced(fresh, |ask| ask.begin_again = true).await;
+        assert_eq!(outcome, DeviceOutcome::Complete);
+        assert!(!after.start.requires_begin_again);
+        assert_eq!(std::fs::read(db).unwrap(), catalog);
+        assert_eq!(files(&control), original);
     })
     .await;
 }
