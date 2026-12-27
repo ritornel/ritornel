@@ -107,8 +107,9 @@ pub struct Match {
     pub found: Candidate,
     /// How well it fits.
     pub fit: Fit,
-    /// Whether every release that a service might have named was looked at.
-    /// Otherwise another album may fit as well, which nobody would see.
+    /// Whether every release that a service might have named was looked at, and
+    /// by discs that are surely the files'. Otherwise another album may fit as
+    /// well, which nobody would see.
     pub complete: bool,
 }
 
@@ -539,6 +540,12 @@ fn any_disc(evidence: &Evidence) -> bool {
     tocs.any(|toc| toc.disc_id().is_some())
 }
 
+/// Whether the files have each of their discs to the sector. One that lacks its
+/// gaps may be another disc, so what is found by it is only suggested.
+fn has_exact_discs(evidence: &Evidence) -> bool {
+    evidence.discs.iter().all(|disc| !disc.gapless)
+}
+
 /// Asks about one disc after another, for as long as a release that has them
 /// all may fit, or some of its media may.
 async fn by_disc_id(
@@ -587,7 +594,7 @@ async fn by_disc_id(
     Ok(refusals.answer(found.map(|(fit, found)| Match {
         found,
         fit,
-        complete: true,
+        complete: has_exact_discs(evidence),
     })))
 }
 
@@ -613,7 +620,8 @@ async fn by_toc(
     let mut complete = true;
     for disc in &evidence.discs {
         // Those of one disc have the same lengths, which are what is compared.
-        // One that no disc can have is not sent.
+        // Only those of files without their gaps may differ, and then the first
+        // is sent. One that no disc can have is not.
         let Some(toc) = disc.tocs.iter().find(|toc| toc.disc_id().is_some()) else {
             continue;
         };
@@ -642,7 +650,7 @@ async fn by_toc(
     Ok(refusals.answer(found.map(|(fit, found)| Match {
         found,
         fit,
-        complete,
+        complete: complete && has_exact_discs(evidence),
     })))
 }
 

@@ -124,6 +124,7 @@ fn log_of_each_copy_is_of_the_one_disc() {
     let both = Disc {
         files: vec![0, 1, 2],
         tocs: vec![toc(&FIRST, 0), toc(&FIRST, 30)],
+        gapless: false,
     };
     assert_eq!(put(30), [both]);
 }
