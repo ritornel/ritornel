@@ -33,11 +33,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use ritornel_contract::{DominantColor, ScanSummary};
 use ritornel_domain::layout;
-use ritornel_domain::payload::{FolderImage, Payload, Tag};
+use ritornel_domain::payload::{FolderImage, PAYLOAD_VERSION, Payload, Tag};
 use ritornel_domain::{Facts, Policy, Replacement, extract, judge_replacements};
 use ritornel_store::ops::unsigned;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,7 @@ use crate::media::{
     read_folder_image_with_color,
 };
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
-use crate::walk::{Seen, Walked, file_name, folder_id, folder_of, read_under, walk};
+use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
 
 /// The most sidecar bytes one step reads and records.
@@ -327,8 +327,10 @@ pub struct ScanRun {
     /// need a cover-only check (and revision update if any image changed).
     cover_queue: Vec<Seen>,
     cover_cursor: usize,
-    cover_batch: Vec<(i64, Option<Vec<FolderImage>>)>,
-    images: HashMap<String, Vec<FolderImageRead>>,
+    cover_batch: Vec<RecordOp>,
+    images: Arc<FolderReads>,
+    /// Parent images shared by sibling discs, even in different batches.
+    inherited: HashMap<String, FolderImageRead>,
     /// Files whose audio changed at a known path, held until every file is
     /// read: each is then a move, or is judged by the resolver.
     replaced: Vec<(i64, Payload)>,
@@ -363,39 +365,96 @@ pub struct ScanRun {
 
 /// Whether `walked` matches `prior` by image file name, size, and modification
 /// time.
-fn matches_folder_images(prior: &[FolderImage], walked: &[Seen]) -> bool {
+fn matches_folder_images(prior: &[FolderImage], walked: &[crate::local_art::Candidate]) -> bool {
     prior.len() == walked.len()
         && prior.iter().zip(walked).all(|(known, seen)| {
-            known.name == file_name(&seen.path)
-                && known.picture.size == seen.size
-                && known.mtime_ms == seen.mtime_ms
+            known.name == seen.name
+                && known.picture.size == seen.file.size
+                && known.mtime_ms == seen.file.mtime_ms
         })
 }
 
-/// Resolves the folder images to record for one item: newly read images win,
-/// absent or oversized images are omitted, and unreadable images retain any
-/// prior recorded image of the same file name.
-fn resolve_folder_images(reads: &[FolderImageRead], prior: &[FolderImage]) -> Vec<FolderImage> {
-    reads
-        .iter()
-        .filter_map(|read| match read {
-            FolderImageRead::Read(image) => Some(image.clone()),
-            FolderImageRead::Absent => None,
-            FolderImageRead::Unavailable { name, .. } => {
-                prior.iter().find(|prev| prev.name == *name).cloned()
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FolderReads {
+    by_folder: HashMap<String, Vec<FolderImageRead>>,
+    unreadable: Vec<String>,
+}
+
+impl FolderReads {
+    fn reads(&self, audio: &str) -> &[FolderImageRead] {
+        self.by_folder
+            .get(folder_of(audio))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn verified(&self, audio: &str, name: &str) -> bool {
+        self.reads(audio)
+            .iter()
+            .any(|read| matches!(read, FolderImageRead::Read(image) if image.name == name))
+    }
+
+    /// Retain inaccessible images in their original priority group. A
+    /// retained, unchecked image still needs the version 1 upgrade.
+    fn resolve(&self, audio: &str, prior: Option<&Known>) -> (Vec<FolderImage>, u32) {
+        let mut images = Vec::new();
+        let mut version = PAYLOAD_VERSION;
+        let mut retain = |image: &FolderImage| {
+            if prior.is_some_and(|old| old.unchecked_folder.contains(&image.name)) {
+                version = 1;
             }
-        })
-        .collect()
+            image.clone()
+        };
+        for read in self.reads(audio) {
+            match read {
+                FolderImageRead::Read(image) => images.push(image.clone()),
+                FolderImageRead::Absent => {}
+                FolderImageRead::Unavailable { name, .. } => {
+                    if let Some(old) = prior
+                        .and_then(|old| old.folder_images.iter().find(|image| image.name == *name))
+                    {
+                        images.push(retain(old));
+                    }
+                }
+            }
+        }
+        if !self.unreadable.is_empty()
+            && let Some(old) = prior
+        {
+            for image in &old.folder_images {
+                let Some(path) = crate::local_art::path(audio, &image.name) else {
+                    continue;
+                };
+                if self
+                    .unreadable
+                    .binary_search_by(|dir| dir.as_str().cmp(folder_of(&path)))
+                    .is_ok()
+                {
+                    // Local Artwork precedes inherited images. Parent Artwork comes last.
+                    let at = if image.name.starts_with("../") {
+                        images.len()
+                    } else {
+                        images.partition_point(|i| !i.name.starts_with("../"))
+                    };
+                    images.insert(at, retain(image));
+                }
+            }
+        }
+        (images, version)
+    }
+
+    fn apply(&self, payload: &mut Payload, prior: Option<&Known>) {
+        (payload.folder_images, payload.v) = self.resolve(&payload.path, prior);
+    }
 }
 
 /// Returns the unique unseen folder paths touched by `files`, in order of
 /// first appearance.
-fn unseen_folders(files: &[Seen], images: &HashMap<String, Vec<FolderImageRead>>) -> Vec<String> {
+fn unseen_folders(files: &[Seen], images: &FolderReads) -> Vec<String> {
     let mut unseen = Vec::new();
     let mut seen = HashSet::new();
     for file in files {
         let folder = folder_of(&file.path);
-        if !images.contains_key(folder) && seen.insert(folder) {
+        if !images.by_folder.contains_key(folder) && seen.insert(folder) {
             unseen.push(folder.to_owned());
         }
     }
@@ -405,7 +464,7 @@ fn unseen_folders(files: &[Seen], images: &HashMap<String, Vec<FolderImageRead>>
 /// Shared scan inputs for reading audio files on worker threads.
 struct ReadBatchCtx<'a> {
     root: &'a Path,
-    images: &'a HashMap<String, Vec<FolderImageRead>>,
+    images: &'a FolderReads,
     known: &'a HashMap<String, Known>,
     picture_colors: &'a ScanColors,
 }
@@ -435,21 +494,15 @@ fn read_batch(
                     else {
                         break;
                     };
-                    let prior = known
-                        .get(&file.path)
-                        .map_or(&[][..], |item| item.folder_images.as_slice());
-                    let folder = images
-                        .get(folder_of(&file.path))
-                        .map(|reads| resolve_folder_images(reads, prior))
-                        .unwrap_or_default();
-                    let payload = read_file_with_colors(
+                    let mut payload = read_file_with_colors(
                         root,
                         &file.path,
                         file.size,
                         file.mtime_ms,
-                        folder,
+                        Vec::new(),
                         shared_colors,
                     );
+                    images.apply(&mut payload, known.get(&file.path));
                     if send.send((index, payload)).is_err() {
                         break;
                     }
@@ -470,8 +523,15 @@ fn read_batch(
     Some(payloads.into_iter().map(|(_, payload)| payload).collect())
 }
 
-/// Extracts only the picture colours referenced by `ops` for one commit step.
-fn colors_for(all: &ScanColors, ops: &[RecordOp]) -> HashMap<String, Option<DominantColor>> {
+/// Only colours referenced by this batch, plus the scan's folder reads
+/// so the writer can tell freshly read images from retained ones.
+#[derive(Default)]
+pub(crate) struct BatchPictures {
+    pub colors: HashMap<String, DominantColor>,
+    pub reads: Arc<FolderReads>,
+}
+
+fn pictures_for(scan: &ScanRun, ops: &[RecordOp]) -> BatchPictures {
     let mut hashes: Vec<&str> = Vec::new();
     for op in ops {
         match op {
@@ -495,7 +555,10 @@ fn colors_for(all: &ScanColors, ops: &[RecordOp]) -> HashMap<String, Option<Domi
             RecordOp::Displace(_) => {}
         }
     }
-    all.copy_for(hashes)
+    BatchPictures {
+        colors: scan.picture_colors.copy_for(hashes),
+        reads: Arc::clone(&scan.images),
+    }
 }
 
 /// Reads again what is not held of the files in the first of `groups`, as
@@ -640,7 +703,8 @@ impl ScanRun {
             cover_queue: Vec::new(),
             cover_cursor: 0,
             cover_batch: Vec::new(),
-            images: HashMap::new(),
+            images: Arc::default(),
+            inherited: HashMap::new(),
             replaced: Vec::new(),
             arrived: Vec::new(),
             staged: 0,
@@ -741,20 +805,20 @@ impl ScanRun {
                     let Some(known) = self.known.get(&file.path) else {
                         continue;
                     };
-                    let resolved = self
-                        .images
-                        .get(folder_of(&file.path))
-                        .map(|reads| resolve_folder_images(reads, &known.folder_images))
-                        .unwrap_or_default();
-                    let updated = (resolved != known.folder_images).then_some(resolved);
-                    if updated.is_some() {
+                    let (folder_images, version) = self.images.resolve(&file.path, Some(known));
+                    let upgraded = !known.unchecked_folder.is_empty() && version == PAYLOAD_VERSION;
+                    if upgraded || folder_images != known.folder_images {
+                        batch.push(RecordOp::UpdateFolderImages {
+                            item: known.id,
+                            folder_images,
+                            version,
+                        });
                         progress.done += 1;
                     } else {
                         progress.skipped += 1;
                     }
                     progress.label = Some(file.path.clone());
                     tick(progress.clone());
-                    batch.push((known.id, updated));
                 }
                 self.cover_batch = batch;
             }
@@ -806,93 +870,75 @@ impl ScanRun {
     /// concurrency and shared colour deduplication. Returns `false` if the scan
     /// was asked to stop before finishing.
     fn ensure_folder_images(&mut self, folders: &[String], stop: &AtomicBool) -> bool {
-        let mut jobs: Vec<(usize, usize, String, i64)> = Vec::new();
-        let mut counts = Vec::with_capacity(folders.len());
-        for (folder_idx, folder) in folders.iter().enumerate() {
-            let found = self
-                .walked
-                .as_ref()
-                .and_then(|walked| walked.images.get(folder.as_str()))
-                .map_or(&[][..], Vec::as_slice);
-            counts.push(found.len());
-            for (img_idx, image) in found.iter().enumerate() {
-                jobs.push((folder_idx, img_idx, image.path.clone(), image.mtime_ms));
+        let Some(walked) = &self.walked else {
+            return false;
+        };
+        let candidates = |folder: &str| walked.images.get(folder).map_or(&[][..], Vec::as_slice);
+        let mut pending = HashSet::new();
+        let mut jobs = Vec::new();
+        for folder in folders {
+            for image in candidates(folder) {
+                if image.name.starts_with("../")
+                    && (self.inherited.contains_key(&image.file.path)
+                        || !pending.insert(&image.file.path))
+                {
+                    continue;
+                }
+                jobs.push((folder, image, FolderImageRead::Absent));
             }
         }
-        if jobs.is_empty() {
-            for folder in folders {
-                self.images.insert(folder.clone(), Vec::new());
-            }
-            return true;
-        }
-        let shared_colors = &self.picture_colors;
-        let workers = self
-            .settings
-            .threads
-            .min(MAX_SCAN_COLOR_DECODES)
-            .clamp(1, jobs.len());
-        let next = AtomicUsize::new(0);
-        let root = &self.root;
-        let mut outcomes: Vec<(usize, usize, String, FolderImageRead)> =
-            Vec::with_capacity(jobs.len());
-        if workers == 1 {
-            for (folder_idx, img_idx, path, mtime_ms) in jobs {
+        // Write each result into its own slot, preserving candidate order.
+        let workers = self.settings.threads.clamp(1, MAX_SCAN_COLOR_DECODES);
+        let chunk_size = jobs.len().div_ceil(workers).max(1);
+        let read = |chunk: &mut [(&String, &crate::local_art::Candidate, FolderImageRead)]| {
+            for (_, image, outcome) in chunk {
                 if stop.load(Ordering::Relaxed) {
-                    return false;
+                    break;
                 }
-                let outcome = read_folder_image_with_color(root, &path, mtime_ms, shared_colors);
-                outcomes.push((folder_idx, img_idx, path, outcome));
+                *outcome = read_folder_image_with_color(&self.root, image, &self.picture_colors);
             }
-        } else {
-            let (send, done) = mpsc::sync_channel(workers);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let (send, next, jobs) = (send.clone(), &next, &jobs);
-                    scope.spawn(move || {
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((folder_idx, img_idx, path, mtime_ms)) =
-                                jobs.get(idx).filter(|_| !stop.load(Ordering::Relaxed))
-                            else {
-                                break;
-                            };
-                            let outcome =
-                                read_folder_image_with_color(root, path, *mtime_ms, shared_colors);
-                            if send
-                                .send((*folder_idx, *img_idx, path.clone(), outcome))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
+        };
+        std::thread::scope(|scope| {
+            let mut chunks = jobs.chunks_mut(chunk_size);
+            if let Some(first) = chunks.next() {
+                for chunk in chunks {
+                    scope.spawn(move || read(chunk));
                 }
-                drop(send);
-                outcomes.extend(done);
-            });
-            if stop.load(Ordering::Relaxed) || outcomes.len() != jobs.len() {
-                return false;
+                read(first);
             }
-            outcomes.sort_by_key(|(folder_idx, img_idx, _, _)| (*folder_idx, *img_idx));
+        });
+        if stop.load(Ordering::Relaxed) {
+            return false;
         }
-        let mut by_folder: Vec<Vec<FolderImageRead>> =
-            counts.into_iter().map(Vec::with_capacity).collect();
-        for (folder_idx, _, path, outcome) in outcomes {
+        let images = &mut Arc::make_mut(&mut self.images).by_folder;
+        for (folder, image, outcome) in jobs {
             if let FolderImageRead::Unavailable { message, .. } = &outcome {
                 let error = ritornel_domain::payload::ReadError {
                     kind: UNAVAILABLE.to_owned(),
                     message: message.clone(),
                 };
                 if let Ok(detail) = serde_json::to_string(&error) {
-                    self.failed.push((path, "skipped", detail));
+                    self.failed
+                        .push((image.file.path.clone(), "skipped", detail));
                 }
             }
-            if let Some(slot) = by_folder.get_mut(folder_idx) {
-                slot.push(outcome);
+            if image.name.starts_with("../") {
+                self.inherited.insert(image.file.path.clone(), outcome);
+            } else {
+                images.entry(folder.clone()).or_default().push(outcome);
             }
         }
-        for (folder, reads) in folders.iter().zip(by_folder) {
-            self.images.insert(folder.clone(), reads);
+        for folder in folders {
+            let reads = images.entry(folder.clone()).or_default();
+            // Inherited candidates always follow all local candidates.
+            for image in candidates(folder)
+                .iter()
+                .filter(|c| c.name.starts_with("../"))
+            {
+                if let Some(read) = self.inherited.get(&image.file.path) {
+                    reads.push(read.clone());
+                }
+            }
         }
         true
     }
@@ -905,10 +951,10 @@ impl ScanRun {
         if !ops.iter().any(|op| matches!(op, RecordOp::Move { .. })) {
             return;
         }
-        let by_id: HashMap<i64, (&str, &[FolderImage])> = self
+        let by_id: HashMap<i64, (&str, &Known)> = self
             .known
             .iter()
-            .map(|(path, known)| (known.id, (path.as_str(), known.folder_images.as_slice())))
+            .map(|(path, known)| (known.id, (path.as_str(), known)))
             .collect();
         for op in ops {
             let RecordOp::Move { item, payload } = op else {
@@ -918,10 +964,8 @@ impl ScanRun {
                 continue;
             };
             let folder = folder_of(&payload.path);
-            if folder_of(old_path) == folder
-                && let Some(reads) = self.images.get(folder)
-            {
-                payload.folder_images = resolve_folder_images(reads, prior);
+            if folder_of(old_path) == folder {
+                self.images.apply(payload, Some(prior));
             }
         }
     }
@@ -995,12 +1039,12 @@ impl ScanRun {
                     self.verify_root()?;
                     let request = self.next_step();
                     let receipt = stored(before, self.summary, true)?;
-                    let colors = colors_for(&self.picture_colors, &ops);
+                    let pictures = pictures_for(self, &ops);
                     library.record_with(
                         request,
                         self.source.row,
                         ops,
-                        colors,
+                        pictures,
                         receipt,
                         self.cancel.clone(),
                     )?;
@@ -1103,9 +1147,12 @@ impl ScanRun {
         let Some(walked) = &self.walked else {
             return Err(Error::Corrupt("a scan with no walk"));
         };
-        self.known = library.known_items(self.source.row)?;
-        self.picture_colors
-            .seed_known(library.colored_image_hashes()?);
+        let colored = library.colored_image_hashes()?;
+        self.known = library.known_items(self.source.row, &colored)?;
+        self.picture_colors.seed_known(colored);
+        Arc::make_mut(&mut self.images)
+            .unreadable
+            .clone_from(&walked.unreadable);
         let mut present: HashSet<&str> = HashSet::with_capacity(walked.files.len());
         let mut unchanged = 0;
         for file in &walked.files {
@@ -1121,10 +1168,13 @@ impl ScanRun {
                 Some(known)
                     if !known.missing
                         && !known.io_failed
+                        && !known.check_embedded
                         && unsigned(known.size) == file.size
                         && known.mtime_ms == file.mtime_ms =>
                 {
-                    if matches_folder_images(&known.folder_images, walked_images) {
+                    if known.unchecked_folder.is_empty()
+                        && matches_folder_images(&known.folder_images, walked_images)
+                    {
                         unchanged += 1;
                     } else {
                         self.cover_queue.push(file.clone());
@@ -1280,12 +1330,12 @@ impl ScanRun {
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(self.summary, counted, true)?;
-        let colors = colors_for(&self.picture_colors, &ops);
+        let pictures = pictures_for(self, &ops);
         library.record_with(
             request,
             self.source.row,
             ops,
-            colors,
+            pictures,
             receipt,
             self.cancel.clone(),
         )?;
@@ -1299,23 +1349,13 @@ impl ScanRun {
     /// an unreadable new cover with none), nothing is written and no revision
     /// is taken.
     fn record_covers(&mut self, library: &Catalog) -> Result<(), Error> {
-        let batch = std::mem::take(&mut self.cover_batch);
-        let mut ops = Vec::new();
-        let mut counted = self.summary;
-        for (item, updated) in batch {
-            match updated {
-                Some(folder_images) => {
-                    counted.changed += 1;
-                    ops.push(RecordOp::UpdateFolderImages {
-                        item,
-                        folder_images,
-                    });
-                }
-                None => counted.unchanged += 1,
-            }
-        }
-        self.cover_cursor =
+        let ops = std::mem::take(&mut self.cover_batch);
+        let end =
             (self.cover_cursor + self.settings.batch_files.max(1)).min(self.cover_queue.len());
+        let mut counted = self.summary;
+        counted.changed += ops.len() as u64;
+        counted.unchanged += (end - self.cover_cursor - ops.len()) as u64;
+        self.cover_cursor = end;
         if self.cover_cursor >= self.cover_queue.len() {
             self.phase = Phase::Moves;
         }
@@ -1326,12 +1366,12 @@ impl ScanRun {
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(self.summary, counted, true)?;
-        let colors = colors_for(&self.picture_colors, &ops);
+        let pictures = pictures_for(self, &ops);
         library.record_with(
             request,
             self.source.row,
             ops,
-            colors,
+            pictures,
             receipt,
             self.cancel.clone(),
         )?;
@@ -1496,12 +1536,12 @@ impl ScanRun {
         self.verify_root()?;
         let request = self.next_step();
         let receipt = stored(before, self.summary, true)?;
-        let colors = colors_for(&self.picture_colors, &ops);
+        let pictures = pictures_for(self, &ops);
         library.record_with(
             request,
             self.source.row,
             ops,
-            colors,
+            pictures,
             receipt,
             self.cancel.clone(),
         )?;
