@@ -116,6 +116,7 @@ mod tests {
             title: "Tin Weather".to_owned(),
             album_title: None,
             version_notes: Vec::new(),
+            disambiguation: None,
             artists: vec![contributor("Moss Arcade", None, Some("2"))],
             album_artists: vec![contributor("The Moss Arcade", None, Some("3"))],
             pressing: Pressing::default(),

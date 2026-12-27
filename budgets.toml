@@ -209,7 +209,9 @@
 # Showing who made an album on its page adds 940, all in the desktop: 927 in the
 # app, and 13 for the accessible name of a shared button and whether what it
 # opens is open.
-max_shipped_loc = 254352
+# Release fit tiers and track zero add 290 lines across the domain (233), engine (30),
+# catalog (19), audio reader (7) and sources (1 net).
+max_shipped_loc = 254642
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -384,7 +386,8 @@ max_loc = 48928
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
 shipped = true
-max_loc = 2200
+# Preserving track zero in MP4 tags adds 7. Lock the cap to the measured size.
+max_loc = 1948
 
 [crates."crates/ritornel-build"]
 baseline_loc = 127
@@ -465,7 +468,8 @@ shipped = true
 # The search for a cover that is neither small nor far from square adds 131.
 # Which cover of the files is small, and that it gives way to no other small one, add 25.
 # Checking artist names against the artist placeholders adds 8.
-max_loc = 14221
+# Ranking exact, near and partial matches and reading track zero add 233.
+max_loc = 14454
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -495,7 +499,8 @@ shipped = true
 # no small or misshapen one show in its place, add 96.
 # Resolving artist IDs from release credits, batching document reads, and following
 # the IDs in choices and automatic pictures in the same transaction add 445.
-max_loc = 20038
+# Track zero, release disambiguation and the track count of a set add 19.
+max_loc = 20057
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -511,7 +516,8 @@ shipped = true
 # The keys that a suggested match has, and the size of each offer for the policy, add 11.
 # The tile of a small cover of the files adds 4.
 # Reading just the release artists and validating their IDs for the catalog adds 35.
-max_loc = 12961
+# Comparing later matches and retaining compatible policy decisions add 30.
+max_loc = 12991
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -557,7 +563,8 @@ shipped = true
 # stand for nobody, now in the plugin boundary, takes away.
 # The copies of an upload that are tried in turn, and which offers are asked for again,
 # add 37. Fronts that are listed in part, and addresses with a query, add 7.
-max_loc = 1287
+# Reading release disambiguation separately removes two lines.
+max_loc = 1285
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -579,7 +586,8 @@ shipped = true
 # Offering the picture of a release that it told of before adds 55.
 # Offering an artist's pictures adds 50. Reading the token's file moves to
 # `ritornel-source`: 43 fewer.
-max_loc = 978
+# Discogs supplies no release disambiguation, which adds one line.
+max_loc = 979
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
@@ -643,7 +651,8 @@ shipped = true
 # IDs are MusicBrainz's and Wikidata's add 39.
 # The trait for what an artist is, and the artists that stand for nobody, add 27.
 # Whether a stored offer is to be asked for again adds 3.
-max_loc = 1312
+# Separate release disambiguation from album version notes in both replies (+2).
+max_loc = 1314
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

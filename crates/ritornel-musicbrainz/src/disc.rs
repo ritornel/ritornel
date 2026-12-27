@@ -142,13 +142,12 @@ impl Release {
             identity(scheme, id).ok_or_else(|| unexpected("an ID that is none of MusicBrainz's"))
         };
         let group = self.release_group;
-        let mut version_notes = group.secondary_types;
-        version_notes.extend(Some(self.disambiguation).filter(|note| !note.is_empty()));
         Ok(DiscRelease {
             edition: known(RELEASE, &self.id)?,
             album: known(RELEASE_GROUP, &group.id)?,
             album_title: Some(group.title).filter(|title| *title != self.title),
-            version_notes,
+            version_notes: group.secondary_types,
+            disambiguation: Some(self.disambiguation).filter(|note| !note.is_empty()),
             title: self.title,
             artists: contributors(&self.artist_credit),
             album_artists: contributors(&group.artist_credit),
@@ -361,7 +360,8 @@ mod tests {
         );
         assert_eq!(on.title, "Tin Weather Nights");
         assert_eq!(on.album_title.as_deref(), Some("Tin Weather"));
-        assert_eq!(on.version_notes, ["Live", "red box"]);
+        assert_eq!(on.version_notes, ["Live"]);
+        assert_eq!(on.disambiguation.as_deref(), Some("red box"));
         assert_eq!(on.artists[0].name, "Moss Arcade");
         assert_eq!(on.album_artists[0].name, "The Moss Arcade");
         let formats = ["CD", "DVD"].map(str::to_owned);
@@ -406,6 +406,7 @@ mod tests {
         let read = read(&plain);
         assert_eq!(read[0].album_title, None);
         assert_eq!(read[0].version_notes, [""; 0]);
+        assert_eq!(read[0].disambiguation, None);
         assert_eq!(
             (read[0].pressing.year, &read[0].pressing.country),
             (None, &None)

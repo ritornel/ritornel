@@ -27,7 +27,7 @@ use ritornel_client::contract::{
 };
 use ritornel_engine::credit_sources::{Choice, Document, Said, Subject, store as keep};
 use ritornel_engine::identification::{
-    Candidate, Decision, Identified, Identifier, Match, Policy, Summary, Versions,
+    Candidate, Decision, Fit, Identified, Identifier, Match, Policy, Summary, Versions,
 };
 use ritornel_engine::{Clock, LibraryStore, OsEntropy, ServerStore, SystemClock, WriteRequest};
 use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
@@ -99,11 +99,16 @@ fn decide(data_dir: &Path, shows: Cover) {
             link: of.link,
             album_title: None,
             version_notes: Vec::new(),
+            disambiguation: None,
+            edition_track_count: None,
             artists: Vec::new(),
             tracks: Vec::new(),
         };
-        let complete = true;
-        Decision::Ask(Match { found, complete })
+        Decision::Ask(Match {
+            found,
+            fit: Fit::Exact,
+            complete: true,
+        })
     };
     let store = |decision: Decision| {
         let read = library.identifiable().unwrap().unwrap();
@@ -197,6 +202,7 @@ fn matched_release(library: &LibraryStore) -> Decision {
         album: None,
         album_title: None,
         version_notes: vec![],
+        disambiguation: None,
         album_artists: vec![],
         tracks: vec![],
         credits: vec![],
@@ -219,6 +225,7 @@ fn matched_release(library: &LibraryStore) -> Decision {
     keep(library, docs).unwrap();
     Decision::Attach(Match {
         found,
+        fit: Fit::Exact,
         complete: true,
     })
 }
