@@ -211,41 +211,41 @@ fn closest_and_named(close_to: &[DiscRelease], named: &[DiscRelease]) -> Fake {
 }
 
 #[tokio::test]
-async fn suggestion_does_not_keep_the_search_out() {
+async fn toc_suggestion_skips_search_even_when_incomplete() {
     let evidence = only(&ripped());
-    let (g, h) = (
-        pressing("1", "g", 1987, &[&FIRST]),
-        pressing("2", "h", 1987, &[&FIRST]),
-    );
-    let one = std::slice::from_ref(&g);
-    // One of the same album leaves the first as it was.
-    let twin = pressing("0", "g", 1980, &[&FIRST]);
-    let found = shipped("", &evidence, &closest_and_named(one, &[twin])).await;
-    assert_eq!(suggested(found), suggests("toc", "g", "1"));
-    // One that finds nothing does too.
-    let found = shipped("", &evidence, &closest_and_named(one, &[])).await;
-    assert_eq!(suggested(found), suggests("toc", "g", "1"));
-    // With another album, nothing tells which it is.
-    let fake = closest_and_named(one, std::slice::from_ref(&h));
-    let found = tied(shipped("", &evidence, &fake).await);
-    assert_eq!(found, ("search", vec!["1".to_owned(), "2".to_owned()]));
-    // And with a tie of which one is the album.
-    let fake = closest_and_named(one, &[g.clone(), h]);
-    let found = tied(shipped("", &evidence, &fake).await);
-    assert_eq!(found, ("search", vec!["1".to_owned(), "2".to_owned()]));
+    let all = ["g", "h", "i"].map(|album| pressing(album, album, 1987, &[&FIRST]));
+    for cut_off in [false, true] {
+        let mut fake = closest_and_named(&all[..1], &all[1..]);
+        if cut_off {
+            fake.cut_off = vec![disc_id(&FIRST)];
+        }
+        let found = shipped("", &evidence, &fake).await;
+        assert_eq!(suggested(found), suggests("toc", "g", "g"));
+        assert!(!asked(&fake).iter().any(|request| request == SEARCH));
+    }
 }
 
-/// A tie by name has the album that an answer was cut off after as well.
 #[tokio::test]
-async fn tie_keeps_the_album_that_was_suggested() {
-    let all = ["g", "h", "i"].map(|album| pressing(album, album, 1987, &[&FIRST]));
-    let mut fake = closest_and_named(&all[..1], &all[1..]);
-    fake.cut_off = vec![disc_id(&FIRST)];
-    let found = tied(shipped("", &only(&ripped()), &fake).await);
-    assert_eq!(
-        found,
-        ("search", ["g", "h", "i"].map(str::to_owned).to_vec())
-    );
+async fn search_preserves_a_disc_rejection() {
+    let evidence = only(&ripped());
+    let mut drifted = pressing("1", "g", 1987, &[&FIRST]);
+    drifted.media[0].tracks[0].length = Some(Duration::from_secs(999));
+    let mut live = pressing("2", "h", 1987, &[&FIRST]);
+    live.version_notes.push("Live".to_owned());
+    for mut fake in [
+        finds(&[]),
+        finds(std::slice::from_ref(&drifted)),
+        finds(&[live]),
+    ] {
+        fake.discs = known(std::slice::from_ref(&drifted)).discs;
+        let found = shipped("", &evidence, &fake).await;
+        assert_eq!(found, nothing(Some("disc_id"), Misfit::Lengths));
+        assert!(asked(&fake).iter().any(|request| request == SEARCH));
+    }
+    let found = shipped("", &evidence, &finds(&[drifted])).await;
+    assert_eq!(found, nothing(Some("search"), Misfit::Lengths));
+    let found = shipped("", &evidence, &Fake::default()).await;
+    assert_eq!(found, nothing(Some("toc"), Misfit::NoCandidate));
 }
 
 #[tokio::test]
@@ -281,18 +281,19 @@ async fn later_attachment_takes_the_place_of_a_suggestion_of_its_album() {
     let mut fake = closest_and_named(one, one);
     fake.discs = known(one).discs;
     for order in [
-        "order = [\"toc\", \"disc_id\", \"search\", \"file_identifier\"]",
+        "order = [\"toc\", \"search\", \"disc_id\", \"file_identifier\"]",
         "order = [\"search\", \"disc_id\", \"toc\", \"file_identifier\"]",
     ] {
         let found = shipped(order, &evidence, &fake).await;
         assert_eq!(attached(found).0, "disc_id", "{order}");
     }
-    // An ID that may only suggest does not end the search either.
+    // An ID that may only suggest still keeps the name search out.
     let two = [one[0].clone(), pressing("2", "h", 1987, &[&FIRST])];
     let mut fake = finds(&two[1..]);
     fake.discs = known(one).discs;
     let found = shipped("disc_id.outcome = \"ask\"", &evidence, &fake).await;
-    assert_eq!(tied(found).0, "search");
+    assert_eq!(suggested(found).0, "disc_id");
+    assert!(!asked(&fake).iter().any(|request| request == SEARCH));
 }
 
 const SEARCH_FIRST: &str = "order = [\"search\", \"file_identifier\", \"disc_id\", \"toc\"]";

@@ -68,9 +68,8 @@ impl Services<'_> {
 /// What came of identifying a release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identified {
-    /// The step that decided it, as the policy names it: of those that found
-    /// nothing, the last that came nearest. There is none when no step had
-    /// anything to look up.
+    /// The step that decided it, or the one that best explains why nothing
+    /// fit. There is none when no step had anything to look up.
     pub step: Option<&'static str>,
     /// What the step decided.
     pub decision: Decision,
@@ -181,7 +180,11 @@ pub fn check(
     let is_in_force = |of: &StoredDecision| {
         let recorded = &of.versions.policy;
         let settled = matches!(of.outcome, DecisionOutcome::Attached | DecisionOutcome::Tie);
-        *recorded == in_force || settled && policy.keeps_matches_of(recorded)
+        let suggested_toc =
+            of.outcome == DecisionOutcome::Suggested && of.step.as_deref() == Some("toc");
+        *recorded == in_force
+            || settled && policy.keeps_matches_of(recorded)
+            || suggested_toc && policy.keeps_toc_suggestion_of(recorded)
     };
     let is_attached = |of: &StoredDecision| of.outcome == DecisionOutcome::Attached;
     read.decisions
@@ -333,7 +336,16 @@ impl Standing {
             Ordering::Equal => {}
         }
         let tied = match (&self.found.decision, &later.found.decision) {
-            (Decision::Nothing(had), Decision::Nothing(misfit)) if misfit >= had => return later,
+            (Decision::Nothing(had), Decision::Nothing(misfit)) => {
+                // A name search can explain an empty lookup, but never replace
+                // the reason a specific release was rejected.
+                let better = if later.found.step == Some("search") {
+                    matches!(had, Misfit::NoEvidence | Misfit::NoCandidate) && misfit > had
+                } else {
+                    misfit >= had
+                };
+                return if better { later } else { self };
+            }
             (Decision::Ask(had), Decision::Attach(new) | Decision::Ask(new)) => {
                 let both = [had, new].map(|of| of.found.summary());
                 if is_one_album(&both[0], &both[1]) {
@@ -375,7 +387,7 @@ fn is_one_album(a: &Summary, b: &Summary) -> bool {
 /// that fits exactly, or finds a tie of such. A suggestion ends nothing, as a
 /// later step may attach an album or find another that fits as well. Neither does
 /// a match or a tie that fits less than exactly, which gives way to one that fits
-/// better. Names alone are searched for only while nothing is attached or tied. A
+/// better. Names alone are searched for only while nothing fits. A
 /// step that has nothing to look up is passed over. A service that fails is an
 /// error, and never an answer: a later step might otherwise find what an earlier
 /// one would have ruled out.
@@ -405,7 +417,7 @@ pub async fn identify(
                 only_without_candidate: true,
                 ..
             } if seen => continue,
-            Step::Search { .. } if nearest.is_settled() => continue,
+            Step::Search { .. } if nearest.fit.is_some() => continue,
             Step::FileIdentifier(step) => {
                 by_file_identifier(evidence, step, services, &mut seen, unanswered, said).await
             }
