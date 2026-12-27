@@ -1602,6 +1602,7 @@ mod tests {
             (200, "5", false, 0),
             (200, "0", true, 1),
             (429, "0", true, 1),
+            (500, "0", true, 1),
         ] {
             warned.store(0, std::sync::atomic::Ordering::Relaxed);
             let service = Service::start();

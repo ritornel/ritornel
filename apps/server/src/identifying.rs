@@ -507,7 +507,7 @@ struct Pass {
     /// The releases that a lookup failed for, and why. They are not tried
     /// again by this pass.
     failed: Failures,
-    /// A search-only cooldown leaves other ways to identify albums available.
+    /// Until when those are on hold that a cooldown keeps from being looked up.
     deferred: BTreeMap<Id, Instant>,
     /// The decisions that are yet to be stored.
     batch: Arc<BTreeMap<Id, StoredDecision>>,
@@ -584,13 +584,6 @@ impl Pass {
                 if !current {
                     break;
                 }
-                if let Some(stop) = self.running.is_stopped() {
-                    return Err(stop);
-                }
-                if let Some(Some(until)) = self.online.blocked(&self.running.core) {
-                    self.deferred.insert(release, until);
-                    break;
-                }
                 self.try_one(release, &evidence, &mut unanswered).await?;
             }
             // Once the library has changed, it is read again.
@@ -633,18 +626,19 @@ impl Pass {
                 }
             }
             Err(Failed { step, error }) => {
+                let key = self.online.releases.description().key;
                 let now = Instant::now();
+                let opens = lock(&self.running.core.crediting().trouble).hub_opens(now, key);
+                if opens != Some(now) {
+                    end = Err(End::Failed(error.to_string()));
+                }
                 if error.is_held() {
-                    let Some(wait) = error.retry_after() else {
+                    // An outage or a pause goes before a cooldown.
+                    let Some(wait) = error.retry_after().filter(|_| end.is_ok()) else {
                         return Err(End::Failed(error.to_string()));
                     };
                     self.deferred.insert(release, now + wait);
                     return Ok(());
-                }
-                let key = self.online.releases.description().key;
-                let opens = lock(&self.running.core.crediting().trouble).hub_opens(now, key);
-                if opens != Some(now) {
-                    end = Err(End::Failed(error.to_string()));
                 }
                 debug!(release = %release, step, %error, "a release was not identified");
                 let album = evidence.album.names.first().map_or("", String::as_str);

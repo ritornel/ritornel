@@ -397,9 +397,9 @@ impl Client {
             _ => Zone::Global,
         };
         let is_busy = matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403;
-        // Before the body is read: that may fail, or never end. A refusal starts
-        // the same rest itself.
-        if !is_busy && none_remain(headers) {
+        // Before the body is read: that may fail, or never end. A reply that is sent
+        // for again starts the same rest itself.
+        if !is_busy && !matches!(status, 500 | 502 | 504) && none_remain(headers) {
             turn.spent(zone, advice).await;
         }
         if matches!(status, 301 | 302 | 307 | 308)

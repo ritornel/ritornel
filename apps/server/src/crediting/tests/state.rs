@@ -996,6 +996,45 @@ async fn repeated_cooldowns_leave_one_job() {
     rig.stop().await;
 }
 
+/// The refusal that begins a cooldown is the fifth in a row, so it is an outage: the
+/// job says so, and what it left has a job once Discogs answers.
+#[tokio::test]
+async fn outage_goes_before_a_cooldown() {
+    let mut rig = Rig::new(3, With::Token);
+    for n in 1..=3 {
+        rig.discogs
+            .refuse(edition(n, 1), 429, &[("Retry-After", "120")]);
+    }
+    let failed = SourceError::source("Discogs failed");
+    for _ in 0..4 {
+        note_answer(&rig.core, "discogs", false, Some(&failed));
+    }
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    rig.settled(3).await;
+    let jobs = rig.jobs();
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 0));
+    let why = jobs[0].error.clone().unwrap();
+    assert!(why.contains("429"), "{why}");
+    assert!(lock(&rig.core.crediting().trouble).deferred.is_empty());
+    rig.pass_time(Duration::from_secs(121)).await;
+    assert_eq!(rig.asked_discogs().len(), 1);
+    // The first try after the hour begins a cooldown too, and is no recovery yet.
+    rig.pass_time(HOUR).await;
+    until("tried again", || rig.asked_discogs().len() == 2).await;
+    rig.settled(3).await;
+    assert_eq!(rig.jobs().len(), jobs.len());
+    for n in 1..=3 {
+        let id = edition(n.into(), 1);
+        rig.discogs.release(id, &printed(n, id, 3));
+    }
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
+    rig.settled(3).await;
+    assert_eq!(rig.jobs().len(), jobs.len() + 1);
+    rig.stop().await;
+}
+
 /// Failures in a row are counted from one job to the next.
 #[tokio::test]
 async fn failures_are_counted_across_jobs() {

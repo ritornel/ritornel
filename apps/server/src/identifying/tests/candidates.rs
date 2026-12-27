@@ -4,6 +4,7 @@
 use ritornel_contract::{CommandId, ErrorCode, ErrorReason, RpcError};
 
 use super::*;
+use crate::crediting::note_answer;
 
 const COMPARE: &str = "identification.compare";
 const SEARCH: &str = "identification.search";
@@ -482,6 +483,52 @@ async fn refused_search_waits_for_its_own_deadline() {
     until("searched and decided", || !rig.stored().is_empty()).await;
     assert_eq!(rig.jobs().len(), 1);
     rig.stop().await;
+}
+
+/// The refusal that begins a cooldown is the fifth lookup in a row without an answer,
+/// or comes as the operator pauses MusicBrainz. Either goes before the cooldown.
+#[tokio::test]
+async fn outage_and_pause_go_before_a_cooldown() {
+    for is_paused in [false, true] {
+        let mut rig = Rig::with("", |music| write_all_tagged(music, 2));
+        for number in 1..=2 {
+            let headers = [("Retry-After", "120")];
+            rig.fake.refuse_once(&release_id(number), 0, 429, &headers);
+        }
+        let held = [1, 2].map(|number| rig.fake.hold(&release_id(number)));
+        if !is_paused {
+            let failed = ritornel_source::Error::source("MusicBrainz failed");
+            for _ in 0..4 {
+                note_answer(&rig.core, "musicbrainz", false, Some(&failed));
+            }
+        }
+        rig.start();
+        rig.asked_times(1).await;
+        let pause = |on| {
+            let paused = rig
+                .core
+                .with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), on));
+            paused.unwrap().unwrap();
+        };
+        pause(is_paused);
+        drop(held);
+        let jobs = rig.ended(1).await;
+        assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 0));
+        let why = jobs[0].error.clone().unwrap();
+        assert_eq!(why.contains("429"), !is_paused, "{why}");
+        let doing = || rig.core.identifying().handover.doing();
+        until("waited", || matches!(doing(), Doing::WaitingUntil(_))).await;
+        let Doing::WaitingUntil(at) = doing() else {
+            panic!("no retry after the outage");
+        };
+        assert!(at > Instant::now() + Duration::from_secs(3500));
+        rig.pass_time(Duration::from_secs(121)).await;
+        assert_eq!(rig.asked().len(), 1);
+        pause(false);
+        rig.pass_time(RETRY_AFTER).await;
+        rig.asked_times(2).await;
+        rig.stop().await;
+    }
 }
 
 #[tokio::test]

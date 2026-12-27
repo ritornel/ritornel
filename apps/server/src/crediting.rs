@@ -1015,9 +1015,11 @@ impl Pass {
                     break;
                 }
             }
-            // Whatever is left of these is no new work once the service may be asked.
+            // What a cooldown leaves of these is no new work when it ends. What an
+            // outage leaves has a job once the service answers again.
             let mut trouble = self.trouble();
-            if trouble.provider_wait(Instant::now(), first).is_some() {
+            let now = Instant::now();
+            if !trouble.out.contains(first) && trouble.provider_wait(now, first).is_some() {
                 let cut_off = left.now.into_iter().map(|(_, album)| album.to);
                 trouble.deferred.extend(cut_off);
             }
@@ -1339,6 +1341,11 @@ impl Pass {
             }
         };
         if let Err(error) = &said {
+            let now = Instant::now();
+            let opens = self.trouble().hub_opens(now, key_of(source));
+            if opens.is_some_and(|at| at > now) {
+                self.outage = Some(error.to_string());
+            }
             if error.is_held() {
                 return Err(Cut::Later);
             }
@@ -1346,10 +1353,6 @@ impl Pass {
             if error.is_denied() && providers.takes_token(key_of(source)) {
                 self.outage = Some(token_refusal(error));
                 return Err(Cut::Later);
-            }
-            let now = Instant::now();
-            if self.trouble().hub_opens(now, key_of(source)) != Some(now) {
-                self.outage = Some(error.to_string());
             }
         }
         said.map_err(Cut::Failed)
