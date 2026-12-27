@@ -301,7 +301,8 @@ replica = false
 role = "durable_mutable"
 layer = "rebuildable"
 backup = true
-replica = false
+replica = true
+replica_columns = ["subject_kind", "subject_key", "entity_id", "override_own", "image_id", "source", "reference", "edition_unsure", "credit_line", "credit_url", "shown_at_ms", "rev"]
 
 [library.source_item_facts]
 role = "derived_catalog"

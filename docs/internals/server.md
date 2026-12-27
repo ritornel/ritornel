@@ -186,10 +186,11 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | iTunes | None (`lookups.itunes` in the file) | None | On (`true`) |
 | iTunes by artist and title | None (`lookups.itunes_names` in the file) | None | On (`true`) |
 | Identification policy | None (`[identification.policy]`) | None | The shipped policy |
+| Cover policy | None (`[artwork.policy]`) | None | The shipped policy |
 | MusicBrainz server | None (`musicbrainz.url` in the file) | None | `https://musicbrainz.org/ws/2` |
 | MusicBrainz pace | None (`musicbrainz.pace_ms` in the file) | None | `1100` milliseconds |
 
-Only a hub uses the last nine. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). The Cover Art Archive and iTunes are not asked anything yet. What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
+Only a hub uses the last ten. With lookups on, which they are when the file does not say, it sends release IDs from tags, disc IDs and tables of contents to MusicBrainz. It then asks who made each album by the ID of the release that it is matched to, and with a token also Discogs, by the IDs of its editions there (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). For an album without art of its own it asks the Cover Art Archive by MusicBrainz IDs, and iTunes by barcode and then by the album's artist and title (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)). What each does is in ["Online lookups"](identification.md#online-lookups) and ["The MusicBrainz server"](identification.md#the-musicbrainz-server) in `docs/internals/identification.md`.
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 
@@ -198,7 +199,7 @@ Four switches isolate one run, so that a second server can run beside another on
 | Switch | Flag | Env var | Effect |
 |---|---|---|---|
 | No watch | `--no-watch` | `RITORNEL_NO_WATCH` | Skips automatic folder watching and rescans for this run. The stored watching preference is preserved. |
-| No lookups | `--no-lookups` | `RITORNEL_NO_LOOKUPS` | No album is looked up online by the server itself, nor who made it, whatever `lookups.enabled` in `config.toml` says. What was decided before is checked all the same. |
+| No lookups | `--no-lookups` | `RITORNEL_NO_LOOKUPS` | No album is looked up online by the server itself, nor who made it, nor its cover, whatever `lookups.enabled` in `config.toml` says. What was decided before is checked all the same. |
 | No volumes | `--no-volumes` | `RITORNEL_NO_VOLUMES` | No `SystemVolumes` or `SystemMtp` host: the machine's mounted players, cards and USB players are not watched, listed or synced to |
 | No media session | `--no-media-session` | `RITORNEL_NO_MEDIA_SESSION` | The player is not shown in Now Playing, MPRIS or the media transport controls, and takes no media keys |
 

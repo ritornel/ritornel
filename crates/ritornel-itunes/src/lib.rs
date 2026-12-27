@@ -68,6 +68,12 @@ pub struct ITunes {
 }
 
 impl ITunes {
+    /// What it is, and the pace that it is asked at.
+    pub const DESCRIPTION: &Description = &DESCRIPTION;
+
+    /// Where its search service is.
+    pub const BASE_URL: &str = BASE_URL;
+
     /// Builds the client. Nothing is sent. Without `by_names` it is asked by
     /// barcode alone, and no name ever leaves the machine.
     pub fn new(by_names: bool) -> Result<Self, Error> {

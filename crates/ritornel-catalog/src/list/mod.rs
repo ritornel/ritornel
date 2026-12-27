@@ -674,7 +674,7 @@ mod tests {
                 conn.execute_batch("ANALYZE;").unwrap();
             }
             let own = [
-                rows::own_records_sql(rows::COVER_JOIN),
+                rows::own_records_sql(),
                 super::narrow::OWN_RECORDS.to_owned(),
             ];
             for sql in own.iter().chain([&discography, &count]) {

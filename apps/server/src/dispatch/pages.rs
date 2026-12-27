@@ -138,6 +138,9 @@ impl Core {
                 .ok_or_else(|| not_found("album"))?;
             page.dominant_color =
                 self.dominant_color(stores, library, page.tile.image_id.map(Into::into));
+            if page.tile.image_id.is_none() {
+                self.artwork().look_at(page.release_id.into());
+            }
             Ok(page)
         })
     }

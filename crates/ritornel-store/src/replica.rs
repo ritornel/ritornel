@@ -18,7 +18,7 @@ impl Drop for StagedReplicaCleanup<'_> {
     }
 }
 
-/// Exact 16-table + 1-FTS5 schema for a satellite `catalog.db` replica.
+/// Exact 17-table + 1-FTS5 schema for a satellite `catalog.db` replica.
 pub const REPLICA_SCHEMA: &str = include_str!("../../../schema/replica.sql");
 
 const REPLICA_TABLES: &[(&str, &str)] = &[
@@ -80,12 +80,17 @@ const REPLICA_TABLES: &[(&str, &str)] = &[
         "listener_id, tile_key, plays, last_played_at_ms, last_played_date_ymd, \
          updated_at_revision, rev",
     ),
+    (
+        "artwork_display",
+        "subject_kind, subject_key, entity_id, override_own, image_id, source, reference, \
+         edition_unsure, credit_line, credit_url, shown_at_ms, rev",
+    ),
     ("search_text", "rowid, title, artist, album"),
 ];
 
 impl LibraryStore {
     /// Builds a self-contained satellite `catalog.db` replica at `to`
-    /// containing the 16 `replica = true` tables and `search_text` FTS5 index,
+    /// containing the 17 `replica = true` tables and `search_text` FTS5 index,
     /// without durable-only payloads or host filesystem paths.
     pub fn export_catalog_replica(&self, to: &Path) -> Result<(), Error> {
         if to.to_str().is_none() {

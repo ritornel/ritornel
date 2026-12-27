@@ -17,7 +17,7 @@ use gpui::{
     Render, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div,
     prelude::FluentBuilder, px,
 };
-use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
+use ritornel_contract::{Event, Id, OutputProblem, Repeat, SkipDirection};
 use ritornel_ui::InteractiveExt as _;
 
 use crate::button::{IconShape, IconSize, IconVariant, icon_button};
@@ -561,10 +561,14 @@ impl PlayerBar {
         // A new session: the cover is asked for again at once, and a read
         // through the session before is let go.
         let session = cx.subscribe(&link, |bar: &mut Self, _, event: &LinkEvent, cx| {
-            if let LinkEvent::Connected(_) = event {
-                bar.covers.reset_session();
-                cx.notify();
+            match event {
+                LinkEvent::Connected(_) => bar.covers.reset_session(),
+                LinkEvent::Server(Event::Library(event)) if crate::covers::have_changed(event) => {
+                    bar.covers.retry_missing();
+                }
+                _ => return,
             }
+            cx.notify();
         });
         cx.on_release(|bar, cx| {
             bar.covers.drain(None, cx);

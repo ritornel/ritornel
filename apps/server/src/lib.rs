@@ -25,6 +25,7 @@
     )
 )]
 
+mod artwork;
 mod awake;
 mod backup;
 mod bounds;
@@ -88,7 +89,7 @@ pub use config::{
     ConfigError, Identification, Listen, Lookups, MusicBrainzServer, Origin, Origins,
     TranscodeConfig,
 };
-pub use covers::cover_sources;
+pub use covers::ArtworkRun;
 pub use crediting::DiscogsRun;
 pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]

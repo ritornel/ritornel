@@ -7,7 +7,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ritornel_contract::{AlbumRef, Identification, IdentificationOutcome};
-use ritornel_domain::identify::Identifier;
+use ritornel_domain::identify::{Identifier, Summary};
 use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -186,14 +186,36 @@ pub struct MatchEvidence {
     pub documents: BTreeMap<Subject, (Document, Asked)>,
 }
 
-/// The release at a service that each release of the library is matched to, by
-/// its row: the one a listener chose, or else the one that was attached. A
-/// suggestion is no match, and neither is what a listener refused. A release
-/// that is no more, or became another, is not among them.
-fn matches(connection: &Connection) -> Result<BTreeMap<i64, Identifier>, Error> {
+/// What a release of the library is matched to, by its IDs at the service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchIds {
+    /// The release, unless it is matched to an album alone.
+    pub edition: Option<Identifier>,
+    /// The album of it, where that is known.
+    pub album: Option<Identifier>,
+}
+
+impl MatchIds {
+    /// What it goes by: the release, or else the album.
+    pub fn to(&self) -> Option<&Identifier> {
+        self.edition.as_ref().or(self.album.as_ref())
+    }
+}
+
+impl From<Summary> for MatchIds {
+    fn from(Summary { edition, album, .. }: Summary) -> Self {
+        Self { edition, album }
+    }
+}
+
+/// What each release of the library is matched to, by its row: the one a listener
+/// chose, or else the one that was attached. A suggestion is no match, and
+/// neither is what a listener refused. A release that is no more, or became
+/// another, is not among them.
+pub(crate) fn matches(connection: &Connection) -> Result<BTreeMap<i64, MatchIds>, Error> {
     let by_hand = by_hand(connection)?;
-    let mut matches: BTreeMap<i64, Identifier> = BTreeMap::new();
-    for (release, edition, album) in rows(
+    let mut matches: BTreeMap<i64, MatchIds> = BTreeMap::new();
+    for (release, ids) in rows(
         connection,
         "SELECT release_id, edition_scheme, edition_value, album_scheme, album_value
          FROM release_identification WHERE outcome = 'attached'",
@@ -204,30 +226,22 @@ fn matches(connection: &Connection) -> Result<BTreeMap<i64, Identifier>, Error> 
                     .zip(value)
                     .map(|(scheme, value)| Identifier { scheme, value }))
             };
-            Ok((
-                row.get("release_id")?,
-                id("edition_scheme", "edition_value")?,
-                id("album_scheme", "album_value")?,
-            ))
+            let ids = MatchIds {
+                edition: id("edition_scheme", "edition_value")?,
+                album: id("album_scheme", "album_value")?,
+            };
+            Ok((row.get("release_id")?, ids))
         },
     )? {
         let refused = by_hand.get(&release).map(|on| on.refused());
         let is_refused = |id: &Identifier| refused.as_ref().is_some_and(|of| of.contains(id));
-        let is_refused = edition.iter().chain(&album).any(is_refused);
-        if let Some(to) = edition.or(album).filter(|_| !is_refused) {
-            matches.insert(release, to);
+        if !ids.edition.iter().chain(&ids.album).any(is_refused) {
+            matches.insert(release, ids);
         }
     }
     for (release, on) in by_hand {
         if let Some(choice) = on.chosen {
-            matches.extend(
-                choice
-                    .record
-                    .summary()
-                    .id()
-                    .cloned()
-                    .map(|to| (release, to)),
-            );
+            matches.insert(release, choice.record.summary().into());
         }
     }
     let there: BTreeSet<i64> = rows(
@@ -237,7 +251,7 @@ fn matches(connection: &Connection) -> Result<BTreeMap<i64, Identifier>, Error> 
     )?
     .into_iter()
     .collect();
-    matches.retain(|release, _| there.contains(release));
+    matches.retain(|release, ids| there.contains(release) && ids.to().is_some());
     Ok(matches)
 }
 
@@ -312,7 +326,7 @@ impl Catalog {
             let mut albums: Vec<Matched> = Vec::new();
             let mut known = BTreeSet::new();
             for (row, release, title) in by_plays {
-                let Some(to) = matches.remove(&row) else {
+                let Some(to) = matches.remove(&row).and_then(|ids| ids.to().cloned()) else {
                     continue;
                 };
                 if known.insert(to.clone()) {
@@ -379,7 +393,9 @@ impl Catalog {
 
     /// Whether any release of the library is matched to this one.
     pub fn is_matched_to(&self, to: &Identifier) -> Result<bool, Error> {
-        self.read_snapshot(|connection| Ok(matches(connection)?.values().any(|of| of == to)))
+        self.read_snapshot(|connection| {
+            Ok(matches(connection)?.values().any(|of| of.to() == Some(to)))
+        })
     }
 
     /// The document about this, if there is one.

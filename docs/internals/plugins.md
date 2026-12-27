@@ -111,7 +111,7 @@ Every request goes through one limiter, 1.1 seconds apart, which stays within th
 
 ### Pictures
 
-A `PictureSource` tells which pictures of an album its service has. The server does not ask for any yet: `cover_sources` (`apps/server/src/covers.rs`) says which sources the settings allow, and nothing calls it.
+A `PictureSource` tells which pictures of an album its service has. `cover_sources` (`apps/server/src/covers.rs`) says which sources the settings allow, and a background task asks them (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)).
 
 A source is asked by a `PictureKey`: an ID, a barcode with the artist and title of its release, or an artist and title alone. `takes` says whether it can be asked by one, and a key that it does not take is refused before anything is sent. What it finds are offers, in the service's own order. None is an answer, and a failure is an `Error`. A source chooses nothing and writes nothing. Each `PictureOffer` has:
 
@@ -146,7 +146,7 @@ The pictures are those of the release's stored credits (`ReleaseCredits::details
 
 #### Which cover comes first
 
-`CoverPolicy` (`ritornel-domain`, `artwork/policy.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `CoverPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`. Nothing calls any of this yet.
+`CoverPolicy` (`ritornel-domain`, `artwork/policy.toml`) lists where the cover of an album without art of its own is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `CoverPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
 
 | Rule | Asked by | Needs a match | May be another edition's |
 |---|---|---|---|

@@ -1,4 +1,4 @@
--- replica: the satellite catalog.db replica schema (16 base tables + 1 FTS5).
+-- replica: the satellite catalog.db replica schema (17 base tables + 1 FTS5).
 -- Mirrors the hub's `replica = true` tables without durable-only payloads or host paths.
 
 CREATE TABLE library_meta (
@@ -226,6 +226,31 @@ CREATE TABLE album_play_totals (
 ) STRICT;
 
 CREATE INDEX album_play_totals_rev ON album_play_totals (updated_at_revision, listener_id, tile_key);
+
+CREATE TABLE artwork_display (
+  subject_kind    TEXT NOT NULL CHECK (subject_kind IN ('album_cover', 'artist_portrait', 'artist_header', 'person_portrait')),
+  subject_key     TEXT NOT NULL CHECK (length(subject_key) > 0),
+  entity_id       INTEGER REFERENCES entity(id),
+  override_own    INTEGER NOT NULL DEFAULT 0 CHECK (override_own IN (0, 1)),
+  image_id        INTEGER REFERENCES image(id),
+  source          TEXT CHECK (length(source) > 0),
+  reference       TEXT CHECK (length(reference) > 0),
+  edition_unsure  INTEGER NOT NULL CHECK (edition_unsure IN (0, 1)),
+  credit_line     TEXT CHECK (length(credit_line) > 0),
+  credit_url      TEXT CHECK (length(credit_url) > 0),
+  shown_at_ms     INTEGER NOT NULL,
+  rev             INTEGER NOT NULL,
+  PRIMARY KEY (subject_kind, subject_key),
+  CHECK ((entity_id IS NULL) = (subject_kind = 'person_portrait')),
+  CHECK (image_id IS NOT NULL OR override_own = 1),
+  CHECK ((image_id IS NULL) = (source IS NULL)),
+  CHECK ((image_id IS NULL) = (reference IS NULL)),
+  CHECK (image_id IS NOT NULL OR (edition_unsure = 0 AND credit_line IS NULL AND credit_url IS NULL)),
+  CHECK (credit_url IS NULL OR credit_line IS NOT NULL)
+) STRICT;
+
+CREATE UNIQUE INDEX artwork_display_entity ON artwork_display (subject_kind, entity_id)
+  WHERE entity_id IS NOT NULL;
 
 CREATE VIRTUAL TABLE search_text USING fts5(
   title,

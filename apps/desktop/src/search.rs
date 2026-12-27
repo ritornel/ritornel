@@ -24,7 +24,7 @@ use gpui::{
 };
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
-    AlbumTile, ArtistRow, Id, ListKind, SearchParams, SearchResults, TrackFound,
+    AlbumTile, ArtistRow, Event, Id, ListKind, SearchParams, SearchResults, TrackFound,
 };
 use ritornel_ui::{
     AnchorPlacement, OutsideDismiss, OverlayAnchor, OverlayHost, capture_bounds, popover,
@@ -342,6 +342,14 @@ impl SearchBox {
                     search.net = None;
                     search.asking = None;
                     search.view.on_away();
+                    cx.notify();
+                }
+                LinkEvent::Server(Event::Library(event)) if crate::covers::have_changed(event) => {
+                    search.pictures.retry_missing();
+                    // What is still to be asked finds the covers there are by then.
+                    if search.view.sent {
+                        search.retry_open(window, cx);
+                    }
                     cx.notify();
                 }
                 LinkEvent::Server(_) => {}
@@ -1791,6 +1799,50 @@ mod tests {
                 Some(Hit::Artist(row)) if row.name.as_deref() == Some("Fresh After Hub Return")
             ));
         });
+    }
+
+    /// The results that are on screen are read again, and what the server had no
+    /// picture for is asked for again.
+    #[gpui::test]
+    fn artwork_refreshes_an_open_search(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, scripted, until};
+
+        let (search, link, _, cx) = search_host(cx);
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                ("library.search".into(), Ok(search_result("Before"))),
+                ("library.search".into(), Ok(search_result("After"))),
+            ]);
+        let (client, asked) = scripted(answers, None);
+        let net = Arc::new(crate::net::Net::satellite(client, true));
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(net)));
+        let artwork = || {
+            LinkEvent::Server(Event::Library(ritornel_contract::LibraryEvent {
+                library_revision: 2,
+                catalog_revision: 1,
+                changed: vec![ritornel_contract::LibraryChange::Artwork],
+            }))
+        };
+        // Nothing is open yet.
+        link.update(cx, |_, cx| cx.emit(artwork()));
+        type_in(&search, "harbour", cx);
+        cx.executor().advance_clock(SETTLE);
+        let shows = |name: &'static str, cx: &mut gpui::VisualTestContext| {
+            until(cx, name, |cx| {
+                search.read_with(cx, |search, _| {
+                    let first = search.view.hits.first();
+                    matches!(first, Some(Hit::Artist(row)) if row.name.as_deref() == Some(name))
+                })
+            });
+        };
+        shows("Before", cx);
+        assert_eq!(asked.of("library.search").len(), 1);
+        link.update(cx, |_, cx| cx.emit(artwork()));
+        shows("After", cx);
+        assert_eq!(asked.of("library.search").len(), 2);
     }
 
     #[gpui::test]

@@ -55,7 +55,7 @@ pub struct LookupRest {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct LookupService {
-    /// What it goes by: `musicbrainz` or `discogs`. It never changes.
+    /// What it goes by, such as `musicbrainz` or `discogs`. It never changes.
     pub key: String,
     /// Its name, as in "Data provided by Discogs".
     pub name: String,
@@ -71,8 +71,8 @@ pub struct LookupService {
     /// The address it is asked at. Its value is hidden from a caller without
     /// `folders:manage`, and so from every client of a satellite.
     pub url: OptionalSetting,
-    /// There while credits leave it alone, as it gave no usable answer to
-    /// several requests in a row.
+    /// There while credits and artwork leave it alone, as it gave no usable
+    /// answer to several requests in a row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resting: Option<LookupRest>,
 }
@@ -177,12 +177,91 @@ pub struct CreditsStage {
     pub activity: LookupActivity,
 }
 
+open_enum! {
+    /// What a picture is of.
+    ///
+    /// The set is open: a client shows a word a newer server adds as it came.
+    pub enum ArtworkKind {
+        /// The cover of an album.
+        Cover = "cover",
+    }
+}
+
+open_enum! {
+    /// How far the search for a picture is.
+    ///
+    /// The set is open: a client shows a word a newer server adds as it came.
+    #[derive(PartialOrd, Ord)]
+    pub enum ArtworkState {
+        /// One was downloaded and shows. A better one may still be looked for.
+        Fetched = "fetched",
+        /// No service has one.
+        Absent = "absent",
+        /// It is still to be looked for, or to be downloaded.
+        Waiting = "waiting",
+        /// The service whose turn it is could not say, or is left alone. It is
+        /// asked again later, and no other in its place.
+        Failed = "failed",
+        /// None shows, and none is looked for in this run.
+        LookupsOff = "lookups_off",
+    }
+}
+
+/// How many subjects are this far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ArtworkStateCount {
+    /// How far.
+    #[cfg_attr(test, ts(as = "crate::open::Open<ArtworkState>"))]
+    pub state: ArtworkState,
+    /// How many subjects.
+    pub count: u32,
+}
+
+/// How far the pictures of one kind are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ArtworkKindProgress {
+    /// The kind.
+    #[cfg_attr(test, ts(as = "crate::open::Open<ArtworkKind>"))]
+    pub kind: ArtworkKind,
+    /// What one is wanted for. For covers: the albums that have no art of their
+    /// own, and whose cover no listener has chosen.
+    pub subjects: u32,
+    /// They by how far each is. The counts add up to `subjects`, and a state that
+    /// none is in is left out.
+    pub states: Vec<ArtworkStateCount>,
+    /// Those for which a service is still to be asked or a picture to be
+    /// downloaded. One that is `fetched` may be among them.
+    pub outstanding: u32,
+}
+
+/// Finding pictures for what has none of its own. It has no job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct ArtworkStage {
+    /// Each kind of picture that is looked for.
+    pub kinds: Vec<ArtworkKindProgress>,
+    /// What it does now. It is `idle` too while all that is left is to ask again,
+    /// weeks later, what had nothing.
+    pub activity: LookupActivity,
+    /// Whether iTunes is asked by an album's artist and title, and not by its
+    /// barcode alone. Left out by a build without iTunes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_by_names: Option<Setting<bool>>,
+}
+
 /// The result of `lookups.status`. It carries no revision, as much of it is
 /// not stored: a client reads it again on the `lookups` event, and whenever it
 /// connects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LookupsStatus {
     /// Whether the hub looks anything up by itself in this run.
     pub enabled: Setting<bool>,
@@ -192,6 +271,10 @@ pub struct LookupsStatus {
     pub identification: IdentificationStage,
     /// Who made each album.
     pub credits: CreditsStage,
+    /// Pictures for what has none of its own. A server before contract 23 leaves
+    /// it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<ArtworkStage>,
 }
 
 #[cfg(test)]
@@ -218,6 +301,8 @@ mod tests {
         });
         let read: LookupsStatus = serde_json::from_value(status.clone()).unwrap();
         assert_eq!(read.identification.outstanding, None);
+        // Nor of artwork, by a hub of contract 22.
+        assert_eq!(read.artwork, None);
         assert_eq!(serde_json::to_value(read).unwrap(), status);
     }
 }

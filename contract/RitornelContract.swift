@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 22
+public let CONTRACT_VERSION = 23
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -3864,6 +3864,7 @@ public struct AlbumCredits: Codable, Hashable, Sendable {
 public struct AlbumPage: Codable, Hashable, Sendable {
     public var artistCredit: Credit?
     public var catalogRevision: Int64
+    public var coverSource: CoverSource?
     public var dominantColor: DominantColor?
     public var durationMs: Int64
     public var imageId: RitornelID<IDKinds.image>?
@@ -3881,9 +3882,10 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     public var versionCount: Int64
     public var versions: [AlbumVersion]
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, catalogRevision: Int64, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, catalogRevision: Int64, coverSource: CoverSource? = nil, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.catalogRevision = catalogRevision
+        self.coverSource = coverSource
         self.dominantColor = dominantColor
         self.durationMs = durationMs
         self.imageId = imageId
@@ -4198,6 +4200,85 @@ public struct ArtistRow: Codable, Hashable, Sendable {
     }
 }
 
+public enum ArtworkKind: RawRepresentable, Codable, Hashable, Sendable {
+    case cover
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "cover": self = .cover
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .cover: return "cover"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct ArtworkKindProgress: Codable, Hashable, Sendable {
+    public var kind: ArtworkKind
+    public var outstanding: Int64
+    public var states: [ArtworkStateCount]
+    public var subjects: Int64
+    public init(kind: ArtworkKind, outstanding: Int64, states: [ArtworkStateCount], subjects: Int64) {
+        self.kind = kind
+        self.outstanding = outstanding
+        self.states = states
+        self.subjects = subjects
+    }
+}
+
+public struct ArtworkStage: Codable, Hashable, Sendable {
+    public var activity: LookupActivity
+    public var kinds: [ArtworkKindProgress]
+    public var searchByNames: Setting_of_boolean?
+    public init(activity: LookupActivity, kinds: [ArtworkKindProgress], searchByNames: Setting_of_boolean? = nil) {
+        self.activity = activity
+        self.kinds = kinds
+        self.searchByNames = searchByNames
+    }
+}
+
+public enum ArtworkState: RawRepresentable, Codable, Hashable, Sendable {
+    case fetched
+    case absent
+    case waiting
+    case failed
+    case lookupsOff
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "fetched": self = .fetched
+        case "absent": self = .absent
+        case "waiting": self = .waiting
+        case "failed": self = .failed
+        case "lookups_off": self = .lookupsOff
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .fetched: return "fetched"
+        case .absent: return "absent"
+        case .waiting: return "waiting"
+        case .failed: return "failed"
+        case .lookupsOff: return "lookups_off"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct ArtworkStateCount: Codable, Hashable, Sendable {
+    public var count: Int64
+    public var state: ArtworkState
+    public init(count: Int64, state: ArtworkState) {
+        self.count = count
+        self.state = state
+    }
+}
+
 public struct AutoRun: Codable, Hashable, Sendable {
     public var finishedAtMs: Int64?
     public var jobId: RitornelID<IDKinds.job>?
@@ -4338,6 +4419,19 @@ public struct Count: Codable, Hashable, Sendable {
     public init(count: Int64, name: String) {
         self.count = count
         self.name = name
+    }
+}
+
+public struct CoverSource: Codable, Hashable, Sendable {
+    public var credit: String?
+    public var creditUrl: String?
+    public var editionUnsure: Bool
+    public var source: String
+    public init(credit: String? = nil, creditUrl: String? = nil, editionUnsure: Bool, source: String) {
+        self.credit = credit
+        self.creditUrl = creditUrl
+        self.editionUnsure = editionUnsure
+        self.source = source
     }
 }
 
@@ -7669,6 +7763,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
     case ratings
     case identification
     case credits
+    case artwork
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -7678,6 +7773,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case "ratings": self = .ratings
         case "identification": self = .identification
         case "credits": self = .credits
+        case "artwork": self = .artwork
         default: self = .unrecognized(rawValue)
         }
     }
@@ -7689,6 +7785,7 @@ public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
         case .ratings: return "ratings"
         case .identification: return "identification"
         case .credits: return "credits"
+        case .artwork: return "artwork"
         case let .unrecognized(s): return s
         }
     }
@@ -8108,11 +8205,13 @@ public enum LookupToken: RawRepresentable, Codable, Hashable, Sendable {
 }
 
 public struct LookupsStatus: Codable, Hashable, Sendable {
+    public var artwork: ArtworkStage?
     public var credits: CreditsStage
     public var enabled: Setting_of_boolean
     public var identification: IdentificationStage
     public var services: [LookupService]
-    public init(credits: CreditsStage, enabled: Setting_of_boolean, identification: IdentificationStage, services: [LookupService]) {
+    public init(artwork: ArtworkStage? = nil, credits: CreditsStage, enabled: Setting_of_boolean, identification: IdentificationStage, services: [LookupService]) {
+        self.artwork = artwork
         self.credits = credits
         self.enabled = enabled
         self.identification = identification

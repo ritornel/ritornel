@@ -2650,6 +2650,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "if-addrs",
+ "image",
  "mdns-sd",
  "notify",
  "objc2-core-foundation",

@@ -180,6 +180,7 @@ pub use list::{
     Shelf, Sort, SortKey, TrackCopy, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 pub use lookups::{
+    ArtworkKind, ArtworkKindProgress, ArtworkStage, ArtworkState, ArtworkStateCount,
     CreditStateCount, CreditsProgress, CreditsStage, DecisionCount, IdentificationStage,
     LookupActivity, LookupRest, LookupService, LookupState, LookupToken, LookupsStatus,
 };
@@ -190,7 +191,8 @@ pub use methods::{
 };
 pub use open::{OpenEnum, OpenValue};
 pub use pages::{
-    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, DominantColor, RecordType,
+    AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, CoverSource,
+    DominantColor, RecordType,
 };
 pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};
@@ -230,7 +232,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 22;
+pub const CONTRACT_VERSION: u32 = 23;
 
 /// The oldest contract version this build accepts from a peer.
 ///

@@ -642,7 +642,7 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
             "SELECT ta.id, p.public_uuid FROM track ta
              JOIN release r ON r.id = ta.release_id {}
              WHERE ta.id IN ({{}}) AND p.id IS NOT NULL",
-            rows::cover_join(connection)?
+            rows::COVER_JOIN
         ),
         &songs.keys,
         |row| {

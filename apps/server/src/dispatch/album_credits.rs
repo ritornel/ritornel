@@ -150,9 +150,10 @@ impl Core {
         providers.collect()
     }
 
-    /// Tells every subscribed session that credits changed. Nothing else in the
-    /// server goes by them.
+    /// Tells every subscribed session that credits changed. In the server covers go
+    /// by them, as a release's barcode and the pictures of a linked one do.
     pub(crate) fn credits_changed(&self, library: u64, catalog: u64) {
+        self.artwork().wake();
         self.publish(&Event::Library(LibraryEvent {
             library_revision: library,
             catalog_revision: catalog,

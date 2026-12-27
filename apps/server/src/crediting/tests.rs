@@ -32,11 +32,11 @@ mod status;
 mod wiring;
 
 /// Discogs's master of the album number `n`, and its editions.
-fn master(n: u64) -> u64 {
+pub(crate) fn master(n: u64) -> u64 {
     70_020_000 + n
 }
 
-fn edition(n: u64, nth: u64) -> u64 {
+pub(crate) fn edition(n: u64, nth: u64) -> u64 {
     70_010_000 + n * 100 + nth
 }
 
@@ -63,7 +63,7 @@ struct Rig {
 
 /// The album number `n` as MusicBrainz describes it, with these links to
 /// Discogs.
-fn described(n: u32, links: &[String]) -> Value {
+pub(crate) fn described(n: u32, links: &[String]) -> Value {
     let mut release = fitting_release(&release_id(n));
     release["title"] = json!(format!("Album {n}"));
     release["release-group"]["title"] = json!(format!("Album {n}"));
@@ -76,7 +76,7 @@ fn described(n: u32, links: &[String]) -> Value {
 }
 
 /// An edition of the album number `n` as Discogs describes it.
-fn printed(n: u32, id: u64, tracks: u32) -> String {
+pub(crate) fn printed(n: u32, id: u64, tracks: u32) -> String {
     let artist = json!({"id": 501, "name": "Fern Depot", "anv": ""});
     let lines = (1..=tracks).map(|at| {
         json!({"position": at.to_string(), "type_": "track", "title": "A Song", "duration": ""})
@@ -90,7 +90,7 @@ fn printed(n: u32, id: u64, tracks: u32) -> String {
 }
 
 /// The list of a master's editions, each of its year.
-fn versions(all: &[(u64, u32)]) -> String {
+pub(crate) fn versions(all: &[(u64, u32)]) -> String {
     let rows: Vec<Value> = all
         .iter()
         .map(|(id, year)| {

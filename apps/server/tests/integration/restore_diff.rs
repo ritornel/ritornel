@@ -174,9 +174,8 @@ fn cover(data_dir: &Path) {
         credit: None,
     };
     let answer = CoverAnswer {
-        release,
+        of: library.cover_record(release).unwrap().unwrap().of,
         by: by.clone(),
-        matched: None,
         cassette_only: false,
         offers: vec![offer],
     };
@@ -189,7 +188,9 @@ fn cover(data_dir: &Path) {
     let covers = Covers::new(&data_dir.join("cache")).unwrap();
     let picture = FetchedPicture::decode(PICTURE.to_vec()).unwrap();
     let wanted = std::collections::HashSet::new();
-    let stored = covers.store_fetched_picture(&library, &server, front.clone(), &picture, &wanted);
+    let album = library.cover_record(release).unwrap().unwrap().of;
+    let of = front.clone();
+    let stored = covers.store_fetched_picture(&library, &server, &album, of, &picture, &wanted);
     assert!(stored.unwrap().is_some());
     let shown = covers.show_fetched_cover(&library, &server, front);
     assert!(shown.unwrap());

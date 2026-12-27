@@ -222,7 +222,7 @@ fn replica_schema_matches_the_committed_snapshot() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(base_tables, 16);
+    assert_eq!(base_tables, 17);
     let views: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type = 'view'",
@@ -257,6 +257,7 @@ fn replica_schema_matches_the_committed_snapshot() {
             "artist_credit_name",
             "artist_image",
             "artist_tile_shelf",
+            "artwork_display",
             "entity",
             "entity_successor",
             "image",

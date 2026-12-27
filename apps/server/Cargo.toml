@@ -181,6 +181,9 @@ ritornel-lastfm = { workspace = true, features = ["fake"] }
 # The fake MusicBrainz the lookup tests run against.
 ritornel-discogs = { workspace = true, features = ["fake"] }
 ritornel-musicbrainz = { workspace = true, features = ["fake"] }
+# Draws the covers of the fakes, and looks at those that are served. The
+# workspace already builds this version.
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 # Deterministic stepped null audio output for playback tests.
 ritornel-playback = { workspace = true, default-features = false, features = ["test-support"] }
 # The contract tests talk to a server through the client, as every program

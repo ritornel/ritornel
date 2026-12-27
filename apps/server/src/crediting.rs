@@ -28,7 +28,7 @@ use ritornel_engine::{Error, Job, JobCancel, LibraryStore, Progress};
 use ritornel_source::{
     CreditSource, Edition, Error as SourceError, Evidence, ExternalId, Priority, ReleaseCredits,
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -74,23 +74,35 @@ pub struct DiscogsRun {
     pub base_url: Option<String>,
 }
 
+/// One service, as what is asked who made an album and as what has pictures.
+#[cfg(feature = "musicbrainz")]
+type Asking = (
+    Arc<dyn CreditSource>,
+    Arc<dyn ritornel_source::PictureSource>,
+);
+
 #[cfg(feature = "musicbrainz")]
 impl DiscogsRun {
-    /// The service that is asked about editions, with a token.
+    /// The service that is asked about editions, with a token, and the same one as
+    /// the source of their pictures. Both keep to one limit, which is the token's.
     #[cfg(not(feature = "discogs"))]
-    pub(crate) fn service(&self) -> Option<Arc<dyn CreditSource>> {
+    pub(crate) fn service(&self) -> Option<Asking> {
         None
     }
 
-    /// The service that is asked about editions, with a token.
+    /// The service that is asked about editions, with a token, and the same one as
+    /// the source of their pictures. Both keep to one limit, which is the token's.
     #[cfg(feature = "discogs")]
-    pub(crate) fn service(&self) -> Option<Arc<dyn CreditSource>> {
+    pub(crate) fn service(&self) -> Option<Asking> {
         #[cfg(any(test, feature = "test-hooks"))]
         let test_url = self.base_url.as_deref();
         #[cfg(not(any(test, feature = "test-hooks")))]
         let test_url = None;
         match ritornel_discogs::Discogs::new(self.token.as_ref()?, test_url) {
-            Ok(discogs) => Some(Arc::new(discogs)),
+            Ok(discogs) => {
+                let discogs = Arc::new(discogs);
+                Some((Arc::clone(&discogs) as Arc<dyn CreditSource>, discogs))
+            }
             Err(error) => {
                 warn!(%error, "Discogs cannot be asked");
                 None
@@ -297,7 +309,10 @@ pub(crate) struct Crediting {
     /// How often it was woken. A job reads the library again once this has
     /// changed.
     wakes: watch::Sender<u64>,
-    trouble: Mutex<Trouble>,
+    /// Artwork goes by it too: a service that is down is down for both.
+    pub(crate) trouble: Mutex<Trouble>,
+    /// Held by whoever asks a service, for [`turn`].
+    turns: Mutex<BTreeMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// What is stored and turned out to be damaged. It counts as never asked for.
     damaged: Mutex<BTreeSet<Subject>>,
     /// The choices, by match and source, that a page found not to hold. They are
@@ -363,7 +378,7 @@ fn note<T: Ord>(core: &Core, known: &Mutex<BTreeSet<T>>, found: impl IntoIterato
 /// What kept the services from being asked, in this run of the server. It is
 /// all that tells whether one may be asked now, from one job to the next.
 #[derive(Debug, Default)]
-struct Trouble {
+pub(crate) struct Trouble {
     /// When a service last failed about an album. It is asked again an hour
     /// later, after those that did not fail, so that albums that always fail
     /// keep no other waiting.
@@ -382,7 +397,7 @@ struct Trouble {
 impl Trouble {
     /// From when on a service may be asked, which is `now` when nothing is in
     /// the way. `None` is never.
-    fn opens(&self, now: Instant, service: Key) -> Option<Instant> {
+    pub(crate) fn opens(&self, now: Instant, service: &str) -> Option<Instant> {
         if self.denied.contains(service) {
             return None;
         }
@@ -397,21 +412,22 @@ impl Trouble {
         Some(self.opens(now, service)?.max(again.unwrap_or(now)))
     }
 
-    /// Counts what came of a request. Says why the service is left alone from
-    /// here on, if it is.
+    /// Counts what came of a request, which may be that the service refuses the
+    /// listener's credential. Says why the service is left alone from here on, if
+    /// it is.
     fn count<T>(
         &mut self,
-        source: &dyn CreditSource,
+        service: Key,
+        is_refusal: bool,
         said: &Result<T, SourceError>,
     ) -> Option<String> {
-        let service = key_of(source);
         let unanswered = self.unanswered.entry(service).or_default();
         let Err(error) = said else {
             *unanswered = 0;
             self.out.remove(service);
             return None;
         };
-        if is_refusal(source, error) {
+        if is_refusal {
             self.denied.insert(service);
             return Some(format!(
                 "{error}: its token is not used again until the server restarts"
@@ -428,6 +444,43 @@ impl Trouble {
     }
 }
 
+/// Waits for the turn to ask a service, which credits and covers may both do. It is
+/// kept until [`note_answer`] has counted what came of the request. So nothing that
+/// waited is sent once the answer before it has ended what is asked of the service.
+/// `None` when the service is not to be asked by then.
+pub(crate) async fn turn(core: &Core, service: Key) -> Option<OwnedMutexGuard<()>> {
+    let turn = Arc::clone(lock(&core.crediting().turns).entry(service).or_default());
+    let turn = turn.lock_owned().await;
+    let now = Instant::now();
+    let is_open = lock(&core.crediting().trouble).opens(now, service) == Some(now);
+    is_open.then_some(turn)
+}
+
+/// Counts what came of a request to a service, as [`Trouble`] does, and tells
+/// clients when the service is left alone from here on, and when no longer. Says
+/// why, if it is.
+pub(crate) fn note_answer<T>(
+    core: &Core,
+    service: Key,
+    is_refusal: bool,
+    said: &Result<T, SourceError>,
+) -> Option<String> {
+    let (outage, rests_until) = {
+        let mut trouble = lock(&core.crediting().trouble);
+        let outage = trouble.count(service, is_refusal, said);
+        // A refused token leaves the time of an earlier rest, which is over.
+        let rest = trouble.rests.get(service).copied();
+        (outage, rest.filter(|until| *until > Instant::now()))
+    };
+    if outage.is_some() {
+        core.lookups_changed();
+        if let Some(until) = rests_until {
+            core.lookup_hints().rests_until(until);
+        }
+    }
+    outage
+}
+
 /// Whether a source refuses the listener's credential. The one of recordings is
 /// asked without any, and what it refuses is an outage.
 fn is_refusal(source: &dyn CreditSource, error: &SourceError) -> bool {
@@ -435,7 +488,7 @@ fn is_refusal(source: &dyn CreditSource, error: &SourceError) -> bool {
 }
 
 /// The albums, and what is known of what is stored about them.
-fn read(core: &Core, library: &LibraryStore) -> Result<(Credited, Stored), Error> {
+pub(crate) fn read(core: &Core, library: &LibraryStore) -> Result<(Credited, Stored), Error> {
     let mut read = library.credited()?;
     let mut asked = std::mem::take(&mut read.documents);
     let damaged = lock(&core.crediting().damaged);
@@ -1283,7 +1336,11 @@ impl Pass {
         if !self.is_open(source) || !is_first {
             return Err(Cut::Later);
         }
-        let mut said = pin!(said);
+        let core = Arc::clone(&self.running.core);
+        let mut said = pin!(async {
+            let turn = turn(&core, key_of(source)).await?;
+            Some((said.await, turn))
+        });
         let said = loop {
             tokio::select! {
                 // What may end it is looked at first, each time this goes on.
@@ -1300,23 +1357,16 @@ impl Pass {
                 return Err(Cut::Later);
             }
         };
-        let (outage, rests_until) = {
-            let mut trouble = self.trouble();
-            let outage = trouble.count(source, &said);
-            // A refused token leaves the time of an earlier rest, which is over.
-            let rest = trouble.rests.get(key_of(source)).copied();
-            (outage, rest.filter(|until| *until > Instant::now()))
+        let Some((said, turn)) = said else {
+            return Err(Cut::Later);
         };
-        if outage.is_some() {
-            self.running.core.lookups_changed();
-            if let Some(until) = rests_until {
-                self.running.core.lookup_hints().rests_until(until);
-            }
-            self.outage = outage;
-        }
+        let is_refusal = matches!(&said, Err(error) if is_refusal(source, error));
+        let outage = note_answer(&core, key_of(source), is_refusal, &said);
+        drop(turn);
+        self.outage = outage.or(self.outage.take());
         match said {
             // That is said once, and is no failure of the album's.
-            Err(error) if is_refusal(source, &error) => Err(Cut::Later),
+            Err(_) if is_refusal => Err(Cut::Later),
             said => said.map_err(Cut::Failed),
         }
     }
@@ -1384,4 +1434,4 @@ fn document(source: &dyn CreditSource, id: &Identifier, said: Said) -> Document 
 }
 
 #[cfg(all(test, feature = "musicbrainz", feature = "discogs"))]
-mod tests;
+pub(crate) mod tests;

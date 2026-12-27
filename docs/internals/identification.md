@@ -208,7 +208,7 @@ While the catalog has yet to show the last change to the library, no write takes
 - **A named release need not fit.** With the mode `look_up`, a `musicbrainz:release` is looked up once, over the shared client and before a waiting background lookup, and must exist. The answer says why it does not fit, by the limits that every step has.
 - **A command that was carried out is answered from its receipt** before anything else is looked at. So it writes nothing, not even what the catalog has yet to show.
 - **The catalog is not made again.** The writes have the scope `CurationOnly` and do not advance `catalog_revision`.
-- **Undoing one has its files looked up again.** The undo deletes what was found in the background about every release that they are on, since it may be from before the decision and of other files. So with lookups off there is no match until they are on.
+- **Undoing one has its files looked up again.** The undo deletes what was found in the background about every release that they are on, since it may be from before the decision and of other files. So with lookups off there is no match until they are on, and a cover that only an undone match found shows no longer (["What is stored" in `docs/internals/artwork.md`](artwork.md#what-is-stored)).
 
 `ritornelctl identification accept`, `refuse`, `replace` and `undo` make the calls. The first two take the ID that the listener saw at the service, and send the `seen` of the row as it is then. When that row no longer shows the ID, they change nothing and say so. The list has the last ten refusals of each release, and `list --release <release>` the others, with the ID to undo each by.
 
@@ -240,17 +240,35 @@ Any other job that asks a service in the background follows the same rule: a row
 
 ## Online lookups
 
-**A hub looks its albums up unless its configuration says not to.** From its first start with this, a new hub, an upgraded one and one put back from a backup alike, it sends MusicBrainz what the steps look a release up by: the release IDs in the files' tags, disc IDs, and the tables of contents of discs. No name, title or path is sent. To stop it:
+**A hub looks its albums up unless its configuration says not to.** From its first start with this, a new hub, an upgraded one and one put back from a backup alike, it sends MusicBrainz what the steps look a release up by: the release IDs in the files' tags, disc IDs, and the tables of contents of discs. MusicBrainz is sent no name, title or path. **For an album without art of its own, Apple is sent its artist and title by default,** as below. To stop all of it:
 
 ```toml
 [lookups]
 enabled = false
 ```
 
-- **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says. `identification.list` and `ritornelctl identification lookups` say which it is.
-- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled` is about what the hub looks up by itself alone. `coverartarchive`, `itunes` and `itunes_names` are for the sources of covers, which the server does not ask yet (["Pictures" in `docs/internals/plugins.md`](plugins.md#pictures)).
+What a hub sends by itself, and to whom:
+
+| Service | What is sent | For which albums | Switch |
+|---|---|---|---|
+| MusicBrainz | Release IDs from tags, disc IDs, tables of contents, and the ID of the matched release | All | `musicbrainz` |
+| Discogs | The IDs of releases and masters there, with the listener's token. Its picture host is sent the address of a picture, without the token | Matched ones | `discogs` |
+| Cover Art Archive | The MusicBrainz IDs of the matched release and its album. The archive's hosts are sent the addresses of its pictures | Matched ones without art of their own | `coverartarchive` |
+| iTunes (Apple) | The barcode that MusicBrainz has for the matched release | Matched ones without art of their own, once the archive has nothing | `itunes` |
+| iTunes (Apple) | **The album's artist and title, as the library shows them** | Those without art of their own that nothing before found a cover for, matched or not | `itunes_names`, and `itunes` for both |
+
+Each request carries a User-Agent that names Ritornel and its version. To keep names from Apple and leave the rest as it is:
+
+```toml
+[lookups]
+itunes_names = false
+```
+
+- **The file decides.** `enabled` is a boolean, on when it is absent, and read as the server starts. Nothing else keeps it, so a copy of a data directory does as the `config.toml` in it says. `lookups.status` and `ritornelctl lookups status` say which it is, for each service. `identification.list` and `ritornelctl identification lookups` say it of identification alone.
+- **Each service has a switch of its own** beside it, on when it is absent. With `musicbrainz = false` MusicBrainz is asked nothing at all: not by the background job, and not by `curation.lookup`, which is refused with the reason `lookups_off`. With `discogs = false` nothing is sent to Discogs, with a token or without. `enabled` is about what the hub looks up by itself alone. With `coverartarchive = false` and `itunes = false` those two are asked for no cover, and with `itunes_names = false` Apple is asked by barcode alone (["How covers are fetched" in `docs/internals/artwork.md`](artwork.md#how-covers-are-fetched)). What a service found before stays, and no other is asked in its place.
 - **One run can go without.** `ritornel-server serve --no-lookups`, or `RITORNEL_NO_LOOKUPS=1`, wins over the file for that run. Start a scratch server on a copy of a library or a backup with it.
 - **It counts for album credits too.** What is asked about who made an album, at MusicBrainz and at Discogs, goes by the same settings and the same switch (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)).
+- **It counts for covers too,** the download of a picture included. A cover that was downloaded still shows with lookups off.
 - **With lookups off** no request is sent and no job is started, and decisions are still checked. A listener can accept or refuse a match, and choose no other. A job that an earlier run left ends as cancelled.
 - **It is not `curation.lookups`,** which allows the disc lookups that a listener asks for, and is off until a call turns it on ([`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").
 - **No test asks MusicBrainz.** The client of a server built with the test hooks refuses a request whose host is not a loopback address, whatever server it was given, `localhost` included (the `fake` feature of `ritornel-source`). Such a server also has lookups off unless its `config.toml` names a MusicBrainz server, which in a test is a loopback fake. What starts a server in the tests, the scripts and the desktop app's tests passes the switch as well.
@@ -278,7 +296,8 @@ pace_ms = 0
 
 ## Decisions
 
-- **Lookups are on by default.** Without them a hub finds nothing out, and what is sent names discs and releases, not files. The configuration file is the one place that says otherwise, so what a server does can be read there.
+- **Lookups are on by default.** Without them a hub finds nothing out. What is sent names discs, releases and, to Apple alone, albums by their artist and title, and never a file. The configuration file is the one place that says otherwise, so what a server does can be read there.
+- **The search by names is on by default, with a switch of its own.** It is the only way to a cover for an album that has no match. It comes after every way that sends an ID, except for the picture of a linked release, and waits until the album was looked up.
 - **An ID attaches, and lengths alone suggest.** A release that the files or their disc name and that fits is seldom wrong, and a listener can refuse it. Many albums have discs of about the same lengths, so a match by a table of contents is left to the listener, as is any that may not be the only one. The policy can change either.
 - **A change of the shipped policy has every album looked up once more.** Its version is recorded with each decision.
 - **A rule can change without a new policy version.** Comparing artists by their own names and titles of symbols did. A new version would find the albums that only such a rule kept from a match, but it would also search again for every album that has one. Another release may fit by its artist's own name now, and make a tie of a match that is right. So what is stored stays as it is, matches and failures alike, until the album's evidence, the policy or a reader version changes.

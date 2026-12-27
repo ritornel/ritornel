@@ -102,7 +102,12 @@ impl CoverPolicy {
 
     /// Whether word of `at_ms` that a source has nothing is too old by now.
     pub(super) fn is_outdated(&self, at_ms: i64, now_ms: i64) -> bool {
-        now_ms.saturating_sub(at_ms) >= i64::from(self.0.not_there_days) * DAY_MS
+        self.outdated_at(at_ms) <= now_ms
+    }
+
+    /// When it is.
+    pub(super) fn outdated_at(&self, at_ms: i64) -> i64 {
+        at_ms.saturating_add(i64::from(self.0.not_there_days) * DAY_MS)
     }
 }
 
