@@ -2058,7 +2058,10 @@ mod enabled {
                 scratch.path(),
             );
             let (core, _core_scratch) = crate::testing::core_with(crate::dispatch::CoreServices {
-                lastfm: Some(lastfm),
+                providers: crate::providers::Providers {
+                    lastfm: Some(lastfm),
+                    ..Default::default()
+                },
                 ..Default::default()
             });
             let id = |n| Id::from_bytes([n; 16]);
@@ -2141,7 +2144,10 @@ mod enabled {
                 scratch.path(),
             );
             let (core, _core_scratch) = crate::testing::core_with(crate::dispatch::CoreServices {
-                lastfm: Some(lastfm),
+                providers: crate::providers::Providers {
+                    lastfm: Some(lastfm),
+                    ..Default::default()
+                },
                 ..Default::default()
             });
             let id = |n| Id::from_bytes([n; 16]);

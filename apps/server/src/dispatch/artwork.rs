@@ -70,7 +70,7 @@ impl Core {
             keys,
             pick_state,
         } = found.ok_or_else(|| missing(params.subject))?;
-        let name = |key: &str| self.services.lookups.name_of(key).to_owned();
+        let name = |key: &str| self.services.providers.name_of(key).to_owned();
         let source = |of: TileSource| ArtworkTileSource {
             name: name(&of.key),
             key: of.key,

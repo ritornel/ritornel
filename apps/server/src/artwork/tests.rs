@@ -13,17 +13,17 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::config::{MusicBrainzServer, Origins};
 use crate::covers::PolicyChanges;
 use crate::crediting::DiscogsRun;
 use crate::crediting::tests::{described, edition, printed};
-use crate::dispatch::corrections::services_over;
+use crate::dispatch::CoreServices;
 use crate::dispatch::corrections::tests::scanned_with;
-use crate::dispatch::{CoreServices, LookupRun};
 use crate::identifying::tests::{policy, release_id, reopened, until, write_tagged};
 use crate::jobs::Worker;
+use crate::providers::{Providers, services_over};
 use crate::session::Session;
 use crate::testing::Scratch;
+use crate::{ArtistKeys, ArtworkRun, Lookups, Run};
 
 mod artists;
 mod changes;
@@ -215,50 +215,36 @@ impl Fakes {
 
     /// Those of a listener who has no token for Discogs.
     fn services_without_token(&self) -> CoreServices {
-        let (musicbrainz, discogs) = (MusicBrainzServer::default(), DiscogsRun::default());
-        CoreServices {
-            artwork: ArtworkServices::new(ON, &self.artwork(""), &Self::keys(), None, None)
-                .unwrap(),
-            lookups: LookupRun::new(
-                ON,
-                &musicbrainz,
-                &discogs,
-                &Self::keys(),
-                &Origins::default(),
-            ),
-            ..self.services(ON, "")
-        }
+        self.with_discogs(ON, "", DiscogsRun::default())
     }
 
     fn services(&self, lookups: Lookups, policy_of: &str) -> CoreServices {
-        let asked = MusicBrainz::on_loopback(&self.musicbrainz.base_url()).unwrap();
-        let (catalogue, online) = services_over(asked, policy(self.identification));
         let token = |_: &str| Some("SENTINEL".to_owned());
         let discogs = DiscogsRun {
             token: ritornel_discogs::Token::find(token, Path::new("")).ok(),
             base_url: Some(self.discogs.base_url()),
             ..DiscogsRun::default()
         };
-        let (editions, pictures) = discogs.service().unwrap();
-        let credits = online.credits(Some(editions), lookups);
-        let run = self.artwork(policy_of);
-        let links = lookups.musicbrainz.then(|| online.subjects());
+        self.with_discogs(lookups, policy_of, discogs)
+    }
+
+    fn with_discogs(&self, lookups: Lookups, policy_of: &str, discogs: DiscogsRun) -> CoreServices {
+        let asked = MusicBrainz::on_loopback(&self.musicbrainz.base_url()).unwrap();
+        let policy = policy(self.identification);
+        let source = services_over(asked, Arc::clone(&policy));
+        let run = Run {
+            lookups,
+            discogs,
+            artwork: self.artwork(policy_of),
+            artist_keys: Self::keys(),
+            ..Run::default()
+        };
+        let policies = run.artwork.policies().unwrap();
         CoreServices {
-            catalogue: Some(catalogue),
-            online: (lookups.enabled && lookups.musicbrainz).then_some(online),
-            credits: lookups.enabled.then_some(credits),
-            artwork: ArtworkServices::new(lookups, &run, &Self::keys(), Some(pictures), links)
-                .unwrap(),
-            artwork_policies: Some(run.policies().unwrap()),
-            suggested_covers: run.changes.suggested_covers,
-            lookups: LookupRun::new(
-                lookups,
-                &MusicBrainzServer::default(),
-                &discogs,
-                &Self::keys(),
-                &Origins::default(),
-            ),
-            policy: Some(policy(self.identification)),
+            providers: Providers::lookups(&run, run.lookups.enabled, Some(source), &policies),
+            artwork_policies: Some(policies),
+            suggested_covers: self.suggested_covers,
+            policy: Some(policy),
             ..CoreServices::default()
         }
     }
@@ -439,7 +425,7 @@ impl Rig {
             };
             let before = mark();
             let seen = self.core.identifying().pending().map(|(mark, _)| mark);
-            if self.core.services.online.is_some() && (seen.is_none() || seen != before) {
+            if self.core.services.providers.online.is_some() && (seen.is_none() || seen != before) {
                 return false;
             }
             let status = self.call("lookups.status", json!({}));
@@ -449,7 +435,7 @@ impl Rig {
             };
             let credits = status["credits"]["services"].as_array().unwrap();
             let is_owed = |of: &Value| of["outstanding"] != 0;
-            let services = self.core.services.artwork.clone();
+            let services = self.core.services.providers.artwork.clone();
             let is_left = services.is_some_and(|of| {
                 let plan = plan(&self.core, &of).unwrap();
                 !plan.now.is_empty() || !plan.picks.is_empty()

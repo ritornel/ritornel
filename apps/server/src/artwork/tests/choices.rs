@@ -587,7 +587,7 @@ async fn stands_without_its_picture(change: impl Fn(&mut PickedPicture), key: &s
     rig.start();
     rig.settled().await;
     stands(&rig);
-    let services = rig.core.services.artwork.clone().unwrap();
+    let services = rig.core.services.providers.artwork.clone().unwrap();
     let left = plan(&rig.core, &services).unwrap();
     assert_eq!((left.picks, left.asks_at), (Vec::new(), None));
     rig.looked(1).await;

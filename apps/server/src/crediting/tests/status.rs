@@ -54,7 +54,7 @@ fn pass(rig: &Rig) -> Pass {
     let cancel = rig
         .core
         .with_stores(|stores| stores.server().job_cancel(1, stop).unwrap());
-    let services = rig.core.services.credits.clone().unwrap();
+    let services = rig.core.services.providers.credits.clone().unwrap();
     Pass::new(&rig.core, Some((1, cancel.unwrap())), services)
 }
 
@@ -177,33 +177,41 @@ async fn every_service_is_named_whether_it_is_asked_or_not() {
 /// without a token, as it is none to ask.
 #[tokio::test]
 async fn stage_is_off_when_nobody_is_left_to_ask() {
-    let rig = Rig::new(1, With::Token);
-    let online = rig.core.services.online.clone().unwrap();
-    let discogs = || {
-        let services = rig.core.services.credits.as_ref().unwrap();
-        services
-            .sources
-            .iter()
-            .find(|of| gives_editions(&***of))
-            .cloned()
-    };
-    for (musicbrainz, discogs_on, source, is_off) in [
-        (true, true, discogs(), false),
-        (false, true, discogs(), false),
-        (true, false, None, false),
-        (false, false, discogs(), true),
-        (false, true, None, true),
+    let fake = FakeMusicBrainz::start();
+    let token = Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
+    for (musicbrainz, discogs, has_token, is_off) in [
+        (true, true, true, false),
+        (false, true, true, false),
+        (true, false, false, false),
+        (false, false, true, true),
+        (false, true, false, true),
     ] {
-        let lookups = Lookups {
-            enabled: true,
-            musicbrainz,
-            discogs: discogs_on,
-            ..Lookups::default()
+        let run = crate::Run {
+            lookups: Lookups {
+                enabled: true,
+                musicbrainz,
+                discogs,
+                ..Default::default()
+            },
+            discogs: DiscogsRun {
+                token: has_token.then(|| token.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
         };
+        let asked = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+        let source = services_over(asked, policy(""));
+        let providers = Providers::lookups(
+            &run,
+            run.lookups.enabled,
+            Some(source),
+            &run.artwork.policies().unwrap(),
+        );
         assert_eq!(
-            online.credits(source, lookups).is_off(),
+            providers.credits.unwrap().is_off(),
             is_off,
-            "{lookups:?}"
+            "{:?}",
+            run.lookups
         );
     }
 }
@@ -393,7 +401,7 @@ async fn rest_is_told_as_it_starts_and_ends() {
 #[tokio::test]
 async fn album_that_is_put_off_is_not_told() {
     let rig = onboarding(1, With::NoToken).await;
-    let services = rig.core.services.credits.clone().unwrap();
+    let services = rig.core.services.providers.credits.clone().unwrap();
     let source = Arc::clone(&services.sources[0]);
     let album = rig.read().albums.remove(0);
     let is_told = async || {

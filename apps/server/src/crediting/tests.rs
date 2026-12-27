@@ -15,14 +15,14 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::config::{Lookups, MusicBrainzServer, Origins};
-use crate::dispatch::corrections::services_over;
+use crate::config::Lookups;
+use crate::dispatch::CoreServices;
 use crate::dispatch::corrections::tests::scanned_with;
-use crate::dispatch::{CoreServices, LookupRun};
 use crate::identifying::tests::{
     fitting_release, policy, release_id, reopened, until, write_tagged,
 };
 use crate::jobs::Worker;
+use crate::providers::{Providers, services_over};
 use crate::session::Session;
 use crate::testing::Scratch;
 
@@ -104,31 +104,30 @@ pub(crate) fn versions(all: &[(u64, u32)]) -> String {
 
 fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) -> CoreServices {
     let asked = MusicBrainz::on_loopback(&musicbrainz.base_url()).unwrap();
-    let (catalogue, online) = services_over(asked, policy(""));
+    let source = services_over(asked, policy(""));
     let token = Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
-    let discogs = Discogs::new(&token, Some(&discogs.base_url())).unwrap();
-    let discogs_run = DiscogsRun {
+    let discogs = DiscogsRun {
+        base_url: Some(discogs.base_url()),
         token: (with != With::NoToken).then_some(token),
         ..DiscogsRun::default()
     };
-    let discogs = Arc::new(discogs) as Arc<dyn CreditSource>;
     let lookups = Lookups {
         enabled: with != With::NoLookups,
         musicbrainz: with != With::NoMusicBrainz,
         discogs: with != With::NoDiscogs,
         ..Lookups::default()
     };
-    let credits = online.credits((with != With::NoToken).then_some(discogs), lookups);
+    let run = crate::Run {
+        lookups,
+        discogs,
+        ..Default::default()
+    };
     CoreServices {
-        catalogue: Some(catalogue),
-        online: (lookups.enabled && lookups.musicbrainz).then_some(online),
-        credits: lookups.enabled.then_some(credits),
-        lookups: LookupRun::new(
-            lookups,
-            &MusicBrainzServer::default(),
-            &discogs_run,
-            &crate::ArtistKeys::default(),
-            &Origins::default(),
+        providers: Providers::lookups(
+            &run,
+            run.lookups.enabled,
+            Some(source),
+            &run.artwork.policies().unwrap(),
         ),
         policy: Some(policy("")),
         ..CoreServices::default()
@@ -1139,7 +1138,7 @@ async fn service_that_gives_nothing_readable_is_left_alone() {
 /// Store a fresh reply through the credit worker, without sending a credits event.
 #[cfg(all(feature = "artist-pictures", feature = "itunes"))]
 pub(crate) async fn store_release(core: &Arc<Core>, reply: Value) {
-    let services = core.services.credits.clone().unwrap();
+    let services = core.services.providers.credits.clone().unwrap();
     let release = ritornel_musicbrainz::read_release(&reply.to_string()).unwrap();
     let id = identifier(&release.edition);
     let source = services

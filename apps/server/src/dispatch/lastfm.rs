@@ -15,7 +15,7 @@ use crate::session::Session;
 impl Core {
     /// Last.fm, if wired for this run.
     pub(crate) fn lastfm(&self) -> Option<&Lastfm> {
-        self.services.lastfm.as_ref()
+        self.services.providers.lastfm.as_ref()
     }
 
     /// Wakes the scrobbler: a play that counts may be due.
@@ -850,16 +850,19 @@ mod tests {
             clock.clone(),
             Arc::new(OsEntropy),
             CoreServices {
-                lastfm: Some(Lastfm::new(
-                    LastfmRun {
-                        credentials: Some(ritornel_lastfm::ApiCredentials::new(
-                            API_KEY, API_SECRET,
-                        )),
-                        base_url: Some(base_url),
-                        ..LastfmRun::default()
-                    },
-                    dir.root(),
-                )),
+                providers: crate::providers::Providers {
+                    lastfm: Some(Lastfm::new(
+                        LastfmRun {
+                            credentials: Some(ritornel_lastfm::ApiCredentials::new(
+                                API_KEY, API_SECRET,
+                            )),
+                            base_url: Some(base_url),
+                            ..LastfmRun::default()
+                        },
+                        dir.root(),
+                    )),
+                    ..Default::default()
+                },
                 backups: Some(crate::backup::Backups::new(None)),
                 ..Default::default()
             },

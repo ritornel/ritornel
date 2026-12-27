@@ -74,56 +74,6 @@ pub struct DiscogsRun {
     pub base_url: Option<String>,
 }
 
-/// One service, as what is asked who made an album and as what has pictures.
-#[cfg(feature = "musicbrainz")]
-type Asking = (
-    Arc<dyn CreditSource>,
-    Arc<dyn ritornel_source::PictureSource>,
-);
-
-#[cfg(feature = "musicbrainz")]
-impl DiscogsRun {
-    /// The service that is asked about editions, with a token, and the same one as
-    /// the source of their pictures. Both keep to one limit, which is the token's.
-    #[cfg(not(feature = "discogs"))]
-    pub(crate) fn service(&self) -> Option<Asking> {
-        None
-    }
-
-    /// The service that is asked about editions, with a token, and the same one as
-    /// the source of their pictures. Both keep to one limit, which is the token's.
-    #[cfg(feature = "discogs")]
-    pub(crate) fn service(&self) -> Option<Asking> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let test_url = self.base_url.as_deref();
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let test_url = None;
-        match ritornel_discogs::Discogs::new(self.token.as_ref()?, test_url) {
-            Ok(discogs) => {
-                let discogs = Arc::new(discogs);
-                Some((Arc::clone(&discogs) as Arc<dyn CreditSource>, discogs))
-            }
-            Err(error) => {
-                warn!(%error, "Discogs cannot be asked");
-                None
-            }
-        }
-    }
-}
-
-#[cfg(feature = "discogs")]
-impl DiscogsRun {
-    /// What there is to ask it with as the server starts.
-    pub(crate) fn token_state(&self) -> ritornel_contract::LookupToken {
-        use ritornel_contract::LookupToken;
-        match (&self.token, self.token_is_unusable) {
-            (Some(_), _) => LookupToken::Set,
-            (None, true) => LookupToken::Unusable,
-            (None, false) => LookupToken::None,
-        }
-    }
-}
-
 /// How long it is at least between two times that clients are told of credits
 /// that changed, for albums that nobody looks at.
 const TELL_EVERY: Duration = Duration::from_secs(30);
@@ -530,7 +480,7 @@ pub(crate) struct Glance<'a> {
 impl<'a> Glance<'a> {
     pub(crate) fn new(core: &'a Core, there: &'a Stored) -> Self {
         Self {
-            services: core.services.credits.as_ref(),
+            services: core.services.providers.credits.as_ref(),
             there,
             now: Instant::now(),
             trouble: lock(&core.crediting().trouble),
@@ -696,7 +646,7 @@ fn tell(
     only: Option<&Identifier>,
 ) -> Result<Option<Instant>, Error> {
     let (read, there) = read(core, library)?;
-    let services = core.services.credits.iter();
+    let services = core.services.providers.credits.iter();
     let editions: Vec<Key> = services.flat_map(CreditServices::of_editions).collect();
     let answers: BTreeMap<Identifier, Answer> = {
         let glance = Glance::new(core, &there);
@@ -763,7 +713,7 @@ impl Left {
 
 /// Works out what is left to fetch.
 fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
-    let Some(services) = &core.services.credits else {
+    let Some(services) = &core.services.providers.credits else {
         return Ok(Default::default());
     };
     let looked_at = lock(&core.crediting().looked_at).clone();
@@ -872,7 +822,7 @@ fn look(core: &Core, hold: Option<Instant>) -> Result<Next, Error> {
         again: None,
         asks_at: None,
     };
-    if core.services.credits.is_none() {
+    if core.services.providers.credits.is_none() {
         return Ok(nothing);
     }
     let found = core.with_library(|_, library| {
@@ -897,7 +847,7 @@ fn look(core: &Core, hold: Option<Instant>) -> Result<Next, Error> {
 /// Tries again what failed. An outage that lasts would otherwise leave a job for
 /// each hour. Returns until when nothing else is to start.
 async fn try_again(core: &Arc<Core>) -> Option<Instant> {
-    let services = core.services.credits.clone()?;
+    let services = core.services.providers.credits.clone()?;
     let (end, pass) = carried(Pass::new(core, None, services).run()).await;
     if let Some(why) = pass.and_then(|pass| pass.outage) {
         warn!(error = %why, "credits could not all be fetched");
@@ -915,7 +865,7 @@ async fn run_job(core: &Arc<Core>, job: Job, shutdown: Arc<AtomicBool>) -> Optio
     // What comes after the job is known once the library is looked at again.
     core.crediting().handover.does_after_job(Doing::Nothing);
     let mut failed = Vec::new();
-    let end = match (cancel, core.services.credits.clone()) {
+    let end = match (cancel, core.services.providers.credits.clone()) {
         (Err(failed), _) => End::Failed(failed.to_string()),
         // A run that had lookups on left it.
         (_, None) => End::Cancelled,

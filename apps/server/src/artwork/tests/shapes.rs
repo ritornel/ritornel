@@ -277,7 +277,7 @@ async fn service_that_failed_is_waited_for_and_no_stored_cover() {
             *at = failed_at;
         }
     }
-    let services = rig.core.services.artwork.clone().unwrap();
+    let services = rig.core.services.providers.artwork.clone().unwrap();
     let plan = plan(&rig.core, &services).unwrap();
     assert_eq!(plan.asks_at, Some(failed_at + RETRY_AFTER));
     rig.stop().await;

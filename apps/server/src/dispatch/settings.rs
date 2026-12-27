@@ -33,7 +33,7 @@ impl Default for StartUp {
 
 /// What gave a setting given as the server started: the default when
 /// nothing did.
-pub(super) fn set_by(origin: Option<Origin>) -> SetBy {
+pub(crate) fn set_by(origin: Option<Origin>) -> SetBy {
     match origin {
         None => SetBy::Default,
         Some(Origin::Flag) => SetBy::Flag,

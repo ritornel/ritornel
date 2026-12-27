@@ -628,7 +628,10 @@ mod asking {
         rig.fakes.is_a(json!("Person"), Some("Q42"), None);
         rig.fakes.has_commons((1300, 900), &square(300, GREEN));
         // On a thread of its own, as one that waits for itself never ends.
-        let (core, services) = (Arc::clone(&rig.core), rig.core.services.artwork.clone());
+        let (core, services) = (
+            Arc::clone(&rig.core),
+            rig.core.services.providers.artwork.clone(),
+        );
         let (done, planned) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let plan = plan(&core, &services.unwrap()).unwrap();
@@ -828,12 +831,16 @@ mod asking {
         assert_eq!(kinds, json!(expected));
         // Without a key of the program's Fanart.tv is not asked.
         rig.stop().await;
-        let lookups = LookupRun::new(
-            ON,
-            &MusicBrainzServer::default(),
-            &DiscogsRun::default(),
-            &crate::ArtistKeys::find(|_| None, Path::new("")),
-            &Origins::default(),
+        let run = Run {
+            lookups: ON,
+            artist_keys: ArtistKeys::find(|_| None, Path::new("")),
+            ..Default::default()
+        };
+        let lookups = Providers::lookups(
+            &run,
+            run.lookups.enabled,
+            None,
+            &run.artwork.policies().unwrap(),
         );
         assert!(lookups.lacks_token("fanarttv"));
         assert!(!lookups.lacks_token("theaudiodb") && !lookups.lacks_token("wikimedia"));
@@ -1076,9 +1083,9 @@ mod choices {
         rig.fakes.discogs.file("wren.png", 200, &square(300, BLUE));
         let asked = rig.fakes.discogs.seen().len();
         let mut services = rig.fakes.services(ON, "");
-        services.artwork.as_mut().unwrap().cuts_artists = false;
+        services.providers.artwork.as_mut().unwrap().cuts_artists = false;
         (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
-        let services = rig.core.services.artwork.clone().unwrap();
+        let services = rig.core.services.providers.artwork.clone().unwrap();
         assert!(plan(&rig.core, &services).unwrap().picks.is_empty());
         let offers = rig.artist_offers(kind);
         assert_eq!(offers["pickState"], "off");
@@ -1195,7 +1202,7 @@ async fn look_retries_a_missing_pick_from_the_second_alias() {
     rig.fakes.has_fanart(&[], &[]);
     rig.lose_pictures_and_offers().await;
     assert!(rig.sizes(kind).is_empty());
-    let services = rig.core.services.artwork.as_ref().unwrap();
+    let services = rig.core.services.providers.artwork.as_ref().unwrap();
     assert_eq!(plan(&rig.core, services).unwrap().picks.len(), 1);
 
     // Only the interactive look can recover the picture, now absent from the offers.
