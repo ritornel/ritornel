@@ -131,6 +131,14 @@ indexing_slicing = "warn"
 [profile.dev.package.image]
 opt-level = 3
 
+# Tests draw whole pages thousands of times, and most of that is GPUI and its
+# layout. Level 2 takes longer to build and hardly speeds up the longest ones.
+[profile.test.package.gpui-pre]
+opt-level = 1
+
+[profile.test.package.taffy]
+opt-level = 1
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
