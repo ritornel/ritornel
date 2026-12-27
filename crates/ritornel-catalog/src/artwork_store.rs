@@ -211,8 +211,13 @@ fn record(connection: &Connection, row: i64, of: CoverSubject) -> Result<CoverRe
         let status: String = row.get("status")?;
         let status = STATUSES.iter().find(|(name, _)| *name == status);
         let (_, picture) = status.ok_or(Error::Corrupt("the status of a cover's offer"))?;
+        let picture = match picture {
+            // There is nowhere to download it from.
+            Picture::Pending if offer.address.is_none() => Picture::Dropped,
+            picture => *picture,
+        };
         if let Some(answer) = answers.last_mut() {
-            answer.offers.push((offer, *picture));
+            answer.offers.push((offer, picture));
         }
     }
     let shown = connection

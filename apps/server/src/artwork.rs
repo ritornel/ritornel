@@ -742,7 +742,11 @@ impl Pass<'_> {
         let Some(source) = self.services.by_key(&key.key.source) else {
             return Ok(());
         };
-        let picture = key.picture(&offer);
+        // A record has no such picture as one that waits.
+        let Some(picture) = key.picture(&offer) else {
+            self.note_tried(of.release, key.asked_by());
+            return Ok(());
+        };
         let said = async {
             match source.download(&picture, Priority::Background).await {
                 // It is there, and too large to be of use.

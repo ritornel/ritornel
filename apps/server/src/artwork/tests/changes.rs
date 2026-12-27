@@ -70,6 +70,37 @@ async fn cover_of_a_service_that_is_off_keeps_its_place() {
     rig.stop().await;
 }
 
+/// It is passed over for the next one, and nothing asks for it again and again.
+#[tokio::test]
+async fn offer_without_an_address_is_never_downloaded() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let fronts = [("1", RED), ("2", GREEN)];
+    fakes.has_fronts(&format!("release/{}", release_id(1)), &fronts);
+    let mut rig = matched(1, fakes).await;
+    rig.start();
+    until("covered", || rig.source(1).is_some()).await;
+    rig.stop().await;
+    let library = rig.scratch.path().join("data/library.db");
+    let db = rusqlite::Connection::open(library).unwrap();
+    db.execute_batch(
+        "DELETE FROM artwork_display;
+         UPDATE artwork_offer SET address = NULL, status = 'pending', image_id = NULL
+         WHERE source_order = 0",
+    )
+    .unwrap();
+    drop(db);
+    rig.reopen(ON, "").await;
+    rig.start();
+    until("covered again", || rig.source(1).is_some()).await;
+    rig.settled().await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    let asked = rig.fakes.asked_archive();
+    assert_eq!(asked[1..], ["/1.png", "/2.png"]);
+    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    rig.stop().await;
+}
+
 /// iTunes is still asked by barcode, and does not take names.
 #[tokio::test]
 async fn cover_by_names_keeps_its_place_once_none_are_sent() {

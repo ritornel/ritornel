@@ -104,17 +104,18 @@ impl CoverKey {
         }
     }
 
-    /// One of its pictures again, by what is stored of it, to download.
-    pub fn picture(&self, offer: &CoverOffer) -> PictureOffer {
+    /// One of its pictures again, by what is stored of it, to download. `None` where
+    /// its address is not known.
+    pub fn picture(&self, offer: &CoverOffer) -> Option<PictureOffer> {
         let credit = offer.credit.clone();
-        PictureOffer {
+        Some(PictureOffer {
             kind: PictureKind::AlbumCover,
             found_by: self.by.clone(),
             reference: offer.reference.clone(),
-            address: offer.address.clone(),
+            address: offer.address.clone()?,
             size: offer.size,
             credit: credit.map(|(line, link)| PictureCredit { line, link }),
-        }
+        })
     }
 
     /// What is known by it as long as nothing is stored of it. A source that told
@@ -153,7 +154,7 @@ pub fn stored_offers(offers: &[PictureOffer]) -> Vec<CoverOffer> {
         let credit = credit.filter(|of| !of.line.is_empty() && !of.link.is_empty());
         stored.push(CoverOffer {
             reference: offer.reference.clone(),
-            address: offer.address.clone(),
+            address: Some(offer.address.clone()),
             size,
             credit: credit.map(|of| (of.line.clone(), of.link.clone())),
         });
@@ -663,7 +664,7 @@ mod tests {
         let [stored] = &stored_offers(&offers)[..] else {
             panic!("not one");
         };
-        assert_eq!((stored.address.as_str(), stored.size), ("x", None));
+        assert_eq!((stored.address.as_deref(), stored.size), (Some("x"), None));
     }
 
     #[test]
