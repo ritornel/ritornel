@@ -3758,6 +3758,12 @@ mod tests {
                     ids(&srv.sessions[4]),
                     "{side:?} in {order:?}"
                 );
+                assert_eq!(
+                    (fs.session.omitted_before, fs.session.omitted_after),
+                    (Some(0), Some(0)),
+                    "{side:?} in {order:?}"
+                );
+                assert!(fs.middle_gaps.is_empty(), "{side:?} in {order:?}");
             }
         }
     }
