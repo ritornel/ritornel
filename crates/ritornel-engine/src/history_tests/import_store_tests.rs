@@ -2914,3 +2914,60 @@ fn archive_read_again_after_a_rename_keeps_its_spelling_folding_its_repeats() {
         0
     );
 }
+
+/// Takes in a scrobble of "Low Water" while the writer holds, and once its
+/// write waits, retitles a song so and runs `then`. Returns what the
+/// scrobble is bound to.
+fn bound_when_retitled_before_the_write(then: &'static str) -> Vec<String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let rig = rig();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (queued_tx, queued_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            rig.library.run_on_writer_for_test(move |connection| {
+                let _ = held_tx.send(());
+                queued_rx
+                    .recv_timeout(WAIT)
+                    .expect("the import never queued its write");
+                for table in ["recording", "track"] {
+                    connection.execute(
+                        &format!(
+                            "UPDATE {table} SET display_title = 'Low Water'
+                             WHERE display_title = 'Interlude'"
+                        ),
+                        [],
+                    )?;
+                }
+                Ok(connection.execute_batch(then)?)
+            })
+        });
+        held_rx
+            .recv_timeout(WAIT)
+            .expect("the writer never started holding");
+        rig.library.notify_next_enqueue_for_test(queued_tx);
+        rig.ingest(&batch(
+            vec![record(T0 - HOUR, "Moss Arcade", "Low Water", 0)],
+            T0 - 2 * HOUR,
+            T0,
+        ));
+        holder.join().unwrap().unwrap();
+    });
+    rig.bound()
+}
+
+#[test]
+fn import_matches_a_library_written_since_its_read_as_the_write_finds_it() {
+    let written = "UPDATE library_meta SET rev = rev + 1";
+    assert_eq!(
+        bound_when_retitled_before_the_write(written),
+        ["Low Water -> Low Water"]
+    );
+}
+
+/// Unlike every write the server makes, this retitling takes no revision, so
+/// the matcher made before it is used, and leaves the scrobble unbound.
+#[test]
+fn import_reads_the_library_for_its_matcher_before_its_write() {
+    assert_eq!(bound_when_retitled_before_the_write(""), ["Low Water -> -"]);
+}
