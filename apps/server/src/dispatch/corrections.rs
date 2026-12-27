@@ -72,6 +72,7 @@ pub(crate) fn services_over(
         musicbrainz.clone(),
         musicbrainz.clone(),
         musicbrainz.clone(),
+        musicbrainz.clone(),
         policy,
     );
     (musicbrainz, online)

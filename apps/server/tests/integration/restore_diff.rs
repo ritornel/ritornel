@@ -101,6 +101,7 @@ fn decide(data_dir: &Path, shows: Cover) {
             version_notes: Vec::new(),
             disambiguation: None,
             edition_track_count: None,
+            media: Vec::new(),
             artists: Vec::new(),
             tracks: Vec::new(),
         };
@@ -205,6 +206,7 @@ fn matched_release(library: &LibraryStore) -> Decision {
         disambiguation: None,
         album_artists: vec![],
         tracks: vec![],
+        disc_tracks: vec![],
         credits: vec![],
         links: vec![],
         pressing: Default::default(),

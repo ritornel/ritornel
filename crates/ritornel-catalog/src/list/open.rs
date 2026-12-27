@@ -9,6 +9,7 @@ use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
 use super::{ListError, Resolved, discography, fold, narrow};
 use crate::Error;
+use crate::match_state::tiles_in;
 
 /// A query, checked against what its kind of list takes.
 #[derive(Debug, Clone)]
@@ -24,6 +25,10 @@ pub(super) struct Plan {
     appears: bool,
     /// What else every row must satisfy.
     narrow: Vec<Predicate>,
+    /// Whether the hub looks albums up by itself, which the library does not
+    /// know, and which tells a release without a match from one that is to have
+    /// one.
+    pub(super) automatic_lookups: bool,
 }
 
 impl Plan {
@@ -101,6 +106,7 @@ impl Plan {
             artist: None,
             appears: false,
             narrow: Vec::new(),
+            automatic_lookups: false,
         };
         match filter {
             None => {}
@@ -120,8 +126,12 @@ impl Plan {
     }
 }
 
+/// A match changes without the catalog too, but is no part of the history, which
+/// may be rebuilt meanwhile.
 fn ensure_history_snapshot(connection: &Connection, plan: &Plan) -> Result<(), Error> {
-    if plan.sort == SortKey::Plays || plan.narrow.iter().any(Predicate::reads_mutable_state) {
+    let reads_history =
+        |of: &Predicate| of.reads_mutable_state() && !matches!(of, Predicate::Match { .. });
+    if plan.sort == SortKey::Plays || plan.narrow.iter().any(reads_history) {
         ritornel_store::HistorySnapshotToken::take(connection)?;
     }
     Ok(())
@@ -293,6 +303,9 @@ impl Ordered {
                     };
                     intersect(plays.keys().copied().collect());
                     counts = Some(plays);
+                }
+                Predicate::Match { state } => {
+                    intersect(tiles_in(connection, state, plan.automatic_lookups)?);
                 }
                 _ => intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?),
             }

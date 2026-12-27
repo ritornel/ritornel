@@ -2573,31 +2573,37 @@ fn locate_follows_entity_successor_to_canonical_row() {
         .unwrap();
     let collapsed = rig
         .library
-        .locate_album(&AlbumsLocateParams {
-            text: None,
-            filter: None,
-            sort: None,
-            as_of_at_ms: None,
-            target: AlbumLocateTarget::Album {
-                album: AlbumRef::ReleaseGroup {
-                    id: ReleaseGroupId::from(old_group_pid),
+        .locate_album(
+            &AlbumsLocateParams {
+                text: None,
+                filter: None,
+                sort: None,
+                as_of_at_ms: None,
+                target: AlbumLocateTarget::Album {
+                    album: AlbumRef::ReleaseGroup {
+                        id: ReleaseGroupId::from(old_group_pid),
+                    },
                 },
             },
-        })
+            false,
+        )
         .unwrap();
     let canonical_group = rig
         .library
-        .locate_album(&AlbumsLocateParams {
-            text: None,
-            filter: None,
-            sort: None,
-            as_of_at_ms: None,
-            target: AlbumLocateTarget::Album {
-                album: AlbumRef::ReleaseGroup {
-                    id: ReleaseGroupId::from(main_group_pid),
+        .locate_album(
+            &AlbumsLocateParams {
+                text: None,
+                filter: None,
+                sort: None,
+                as_of_at_ms: None,
+                target: AlbumLocateTarget::Album {
+                    album: AlbumRef::ReleaseGroup {
+                        id: ReleaseGroupId::from(main_group_pid),
+                    },
                 },
             },
-        })
+            false,
+        )
         .unwrap();
     assert!(canonical_group.index.is_some());
     assert_eq!(collapsed.index, canonical_group.index);
@@ -2627,7 +2633,10 @@ fn locate_follows_entity_successor_to_canonical_row() {
             },
         )
         .unwrap();
-    let albums = rig.library.list_albums(&ListParams::default()).unwrap();
+    let albums = rig
+        .library
+        .list_albums(&ListParams::default(), false)
+        .unwrap();
     let main_rel_ref = ReleaseId::from(main_rel_pid);
     let expected_album = albums
         .items
@@ -2637,17 +2646,20 @@ fn locate_follows_entity_successor_to_canonical_row() {
     assert!(expected_album.is_some());
     assert_eq!(
         rig.library
-            .locate_album(&AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_at_ms: None,
-                target: AlbumLocateTarget::Album {
-                    album: AlbumRef::Release {
-                        id: ReleaseId::from(bonus_rel_pid),
+            .locate_album(
+                &AlbumsLocateParams {
+                    text: None,
+                    filter: None,
+                    sort: None,
+                    as_of_at_ms: None,
+                    target: AlbumLocateTarget::Album {
+                        album: AlbumRef::Release {
+                            id: ReleaseId::from(bonus_rel_pid),
+                        },
                     },
                 },
-            })
+                false
+            )
             .unwrap()
             .index,
         expected_album

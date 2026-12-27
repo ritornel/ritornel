@@ -68,7 +68,8 @@ pub(crate) const PLAYER_CALL_WAIT: Duration = Duration::from_secs(4);
 /// (`curation.lookup`): the hub asks MusicBrainz about each disc in
 /// turn, a second apart, each request with a timeout of its own, so a
 /// lookup can take far longer than any other call. `identification.choose`
-/// waits its turn behind one.
+/// waits its turn behind one, and `identification.search` and
+/// `identification.editions` each wait for a request of their own.
 pub(crate) const HUB_LOOKUP_WAIT: Duration = Duration::from_secs(600);
 
 /// The longest a satellite waits for its hub to eject, forget, or probe

@@ -24,7 +24,7 @@ fn shown(library: &Library, listener: Id) -> Vec<(&'static str, String)> {
         .iter()
         .map(|track| ritornel_playback::track_art(store, *track).unwrap())
         .collect();
-    let albums = store.list_albums(&list).unwrap();
+    let albums = store.list_albums(&list, false).unwrap();
     let title = albums.items[0].title.clone().unwrap();
     let song = tracks.items[0].title.clone().unwrap();
     let release = store.track(queued[0]).unwrap().unwrap().release.unwrap();
@@ -67,7 +67,7 @@ fn shown(library: &Library, listener: Id) -> Vec<(&'static str, String)> {
         };
     }
     answers! {
-        "albums": store.list_albums(&list),
+        "albums": store.list_albums(&list, false),
         "artists": store.list_artists(&list),
         "search for an album": store.search(&title, 5),
         "search for a song": store.search(&song, 5),

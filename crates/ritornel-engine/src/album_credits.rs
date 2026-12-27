@@ -125,6 +125,7 @@ mod tests {
                 track("Low Sun", TrackKind::Ordinary, Some("7")),
                 track("Film", TrackKind::Data, None),
             ],
+            disc_tracks: Vec::new(),
             credits: vec![
                 credit(
                     contributor("A. Quill", Some("Ada Quill"), None),

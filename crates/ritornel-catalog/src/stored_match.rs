@@ -33,6 +33,9 @@ pub(crate) struct StoredMatch {
     artists: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tracks: Vec<StoredTrack>,
+    /// Empty also in the rows from before it was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edition_track_count: Option<usize>,
 }
@@ -65,6 +68,7 @@ impl From<&Candidate> for StoredMatch {
             disambiguation,
             artists,
             tracks,
+            media,
             edition_track_count,
         } = of.clone();
         let tracks = tracks.into_iter().map(|track| {
@@ -91,6 +95,7 @@ impl From<&Candidate> for StoredMatch {
             disambiguation,
             artists,
             tracks: tracks.collect(),
+            media,
             edition_track_count,
         }
     }
@@ -122,6 +127,7 @@ impl StoredMatch {
             disambiguation: self.disambiguation,
             artists: self.artists,
             tracks: tracks.collect(),
+            media: self.media,
             edition_track_count: self.edition_track_count,
         }
     }
@@ -164,6 +170,7 @@ mod tests {
                 track("Rain Desk", Some(180_000), false),
                 track("Relay", None, false),
             ],
+            media: Vec::new(),
             edition_track_count: None,
         }
     }
@@ -205,15 +212,19 @@ mod tests {
 
     /// Rows without them have neither.
     #[test]
-    fn note_and_whole_count_are_kept_where_there_are_any() {
+    fn note_and_media_are_kept_where_there_are_any() {
         let part = Candidate {
             disambiguation: Some("demo tape".to_owned()),
+            media: vec![0, 3],
             edition_track_count: Some(6),
             ..release()
         };
         let json = serde_json::to_string(&StoredMatch::from(&part)).unwrap();
         assert!(json.contains(r#""disambiguation":"demo tape","#), "{json}");
-        assert!(json.ends_with(r#""editionTrackCount":6}"#), "{json}");
+        assert!(
+            json.ends_with(r#""media":[0,3],"editionTrackCount":6}"#),
+            "{json}"
+        );
         let read: StoredMatch = serde_json::from_str(&json).unwrap();
         let read = read.candidate(part.edition.clone(), part.album.clone());
         assert_eq!(read.summary().track_count, 6);

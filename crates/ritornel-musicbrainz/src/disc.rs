@@ -47,39 +47,39 @@ struct Close {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Release {
-    id: String,
-    title: String,
+pub(crate) struct Release {
+    pub id: String,
+    pub title: String,
     /// What tells it from others of its title, or empty.
-    disambiguation: String,
-    artist_credit: Vec<ArtistCredit>,
+    pub disambiguation: String,
+    pub artist_credit: Vec<ArtistCredit>,
     /// Neither comes for a release that MusicBrainz has no date or place of.
-    country: Option<String>,
-    date: Option<String>,
-    release_group: ReleaseGroup,
-    media: Vec<DiscMedium>,
+    pub country: Option<String>,
+    pub date: Option<String>,
+    pub release_group: ReleaseGroup,
+    pub media: Vec<DiscMedium>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct ReleaseGroup {
-    id: String,
-    title: String,
+pub(crate) struct ReleaseGroup {
+    pub id: String,
+    pub title: String,
     /// Such as `Live` or `Remix`, beside `Album` or `Single`.
-    secondary_types: Vec<String>,
-    artist_credit: Vec<ArtistCredit>,
+    pub secondary_types: Vec<String>,
+    pub artist_credit: Vec<ArtistCredit>,
 }
 
 #[derive(Deserialize)]
-struct DiscMedium {
+pub(crate) struct DiscMedium {
     /// The discs it is known to be: pressings of one medium may differ.
-    discs: Vec<DiscId>,
+    pub discs: Vec<DiscId>,
     #[serde(flatten)]
-    medium: Medium,
+    pub medium: Medium,
 }
 
 #[derive(Deserialize)]
-struct DiscId {
+pub(crate) struct DiscId {
     id: String,
 }
 
@@ -111,7 +111,7 @@ pub fn read_close(reply: &Reply) -> Result<(usize, usize, Vec<DiscRelease>), Err
     Ok((close.release_count, close.release_offset, releases))
 }
 
-fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
+pub(crate) fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
     if reply.status != 200 {
         return Err(unexpected(format_args!("status {}", reply.status)));
     }
@@ -124,15 +124,15 @@ fn parsed<T: DeserializeOwned>(reply: &Reply) -> Result<T, Error> {
 
 /// A failure to read the reply. `what` never holds anything the reply says,
 /// as the message is logged.
-fn unexpected(what: impl fmt::Display) -> Error {
+pub(crate) fn unexpected(what: impl fmt::Display) -> Error {
     Error::source(format!(
-        "MusicBrainz's disc reply is not as expected: {what}"
+        "MusicBrainz's list of releases is not as expected: {what}"
     ))
 }
 
 impl Release {
-    /// The release, named by this disc ID or else by a table of contents.
-    fn read(self, disc_id: Option<&str>) -> Result<DiscRelease, Error> {
+    /// The release, named by this disc ID or else by something other than one.
+    pub(crate) fn read(self, disc_id: Option<&str>) -> Result<DiscRelease, Error> {
         if !self.media.iter().all(|of| of.medium.is_whole()) {
             return Err(unexpected("a disc without all its tracks"));
         }
@@ -481,6 +481,32 @@ mod tests {
         }
         // And it never repeats the reply.
         assert!(!why(&json!({"id": DISC, "releases": "Low Sun"})).contains("Low Sun"));
+    }
+
+    /// They may say that a release is another version, so without them it could be
+    /// attached unseen.
+    #[test]
+    fn notes_may_be_empty_and_not_missing() {
+        let mut empty = boxed();
+        empty["release-count"] = json!(1);
+        empty["release-offset"] = json!(0);
+        empty["releases"][0]["disambiguation"] = json!("");
+        empty["releases"][0]["release-group"]["secondary-types"] = json!([]);
+        let by_both = |reply: &Value| {
+            let body = reply.to_string();
+            let by_contents = read_close(&Reply { status: 200, body });
+            [read_as(200, &reply.to_string()), by_contents.map(|of| of.2)]
+        };
+        assert!(by_both(&empty).iter().all(Result::is_ok));
+        for (of, field) in [
+            ("/releases/0", "disambiguation"),
+            ("/releases/0/release-group", "secondary-types"),
+        ] {
+            let mut without = empty.clone();
+            let of = without.pointer_mut(of).unwrap().as_object_mut().unwrap();
+            of.remove(field).unwrap();
+            assert!(by_both(&without).iter().all(Result::is_err), "{field}");
+        }
     }
 
     async fn asked(fake: &FakeMusicBrainz) -> Result<Vec<DiscRelease>, Error> {
