@@ -16,6 +16,7 @@ impl Group {
             AddedOn => "Date added",
             Rating if wall.kind == WallKind::Albums => "Song rating",
             Rating => "Rating",
+            Match => "Match",
         }
     }
     fn symbol(self) -> &'static str {
@@ -28,6 +29,7 @@ impl Group {
             Kind => "release",
             AddedOn => "added",
             Rating => "rating",
+            Match => "search",
         }
     }
     fn choices(self, wall: &Wall, quick: bool) -> Vec<Rule> {
@@ -96,6 +98,7 @@ impl Group {
                 .iter()
                 .map(|(id, _)| Artist(*id))
                 .collect(),
+            Match => vec![NeedsReview, Unmatched],
             Rating => [100, 80, 60, 40, 20].map(Stars).to_vec(),
             AddedOn => [7, 30, 365, 90, 180, 730, 1825].map(Added).to_vec(),
         };
@@ -129,6 +132,7 @@ impl Wall {
     fn groups(&self) -> impl Iterator<Item = Group> + '_ {
         GROUPS
             .into_iter()
+            .filter(|g| *g != Match || self.panel.supports_match(self.kind))
             .filter(|g| self.kind != WallKind::Artists || matches!(g, Listening | Count | Period))
             .filter(|g| self.listening_supported() || !matches!(g, Count | Period | Year))
     }
@@ -165,6 +169,8 @@ impl Wall {
         if self.filter_search.is_none() {
             let quick: &[Group] = if self.kind == WallKind::Artists {
                 &[Listening, Count, Period]
+            } else if self.panel.supports_match(self.kind) && self.listening_supported() {
+                &[Listening, Count, Period, Match]
             } else if self.listening_supported() {
                 &[Listening, Count, Period, Year]
             } else {
@@ -539,6 +545,8 @@ impl Wall {
         let selected = self.shown_groups(cx).into_iter().next();
         let matches = self.matches(cx);
         let mut fields = div()
+            .id("filter-groups")
+            .overflow_y_scroll()
             .w(px(184.))
             .pr(px(12.))
             .border_r_1()
