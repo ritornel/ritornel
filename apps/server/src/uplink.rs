@@ -11,10 +11,11 @@
 //! reads, and its listens.
 //!
 //! A session's connection that the hub closes, as it does when it stops,
-//! is let go at once. While the session follows the hub's library or job
-//! events, a new one is opened and subscribed when the hub begins to answer
-//! again, or at the next check while it answers, so that the session hears
-//! the hub's events again without having to call.
+//! is let go at once, and all of them are when the hub stops answering, as
+//! one that died with the network may never close. While the session follows
+//! the hub's library or job events, a new one is opened and subscribed when
+//! the hub begins to answer again, or at the next check while it answers, so
+//! that the session hears the hub's events again without having to call.
 //!
 //! A connection is made at the best address the routes give now, this
 //! network before a tailnet (`link::candidates`): at each, the satellite
@@ -514,6 +515,10 @@ impl Uplink {
         true
     }
 
+    /// Records that the hub does not answer, and lets go of the connections
+    /// to it, which may have died with the network without closing: the next
+    /// call makes a new one. A call waiting on one of them holds it until it
+    /// ends, so that it is neither cut short nor sent again.
     fn lost(&self, why: &str) {
         let mut reach = lock(&self.reach);
         let had_info = reach.hub_info.take().is_some();
@@ -524,6 +529,8 @@ impl Uplink {
         }
         reach.answers = Some(false);
         reach.problem = Some(why.to_owned());
+        lock(&self.sessions).clear();
+        *lock(&self.own) = None;
         self.media.empty();
         drop(reach);
         if answers_changed || had_info {
@@ -782,12 +789,18 @@ impl Uplink {
                 return Err(self.stopping());
             }
             let client = get().await?;
+            let (reconnects, _) = self.metrics();
             let (sent, again) = self.ask_async(&client, method, params.clone()).await;
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
             result = Some(sent);
             if lost {
                 on_lost(&client);
+                // The hub was lost and came back while this waited, so that
+                // its wait ran out says nothing of the hub now.
+                if !again && self.metrics().0 != reconnects {
+                    return Err(self.unreachable());
+                }
             }
             if !(lost && again) {
                 break;
@@ -1272,8 +1285,8 @@ async fn relay(
     };
     {
         // Let go if it is still held. Another in its place was opened, and
-        // subscribed, by a call meanwhile; none means a call let this one
-        // go and could not open another.
+        // subscribed, by a call meanwhile; none means this one was let go,
+        // by a call that could not open another or as the hub was lost.
         let mut sessions = lock(&sessions);
         if let Some(held) = sessions.get(&session.id()) {
             if !client
@@ -1801,6 +1814,155 @@ pub(crate) mod wait_tests {
         // Only an accepted session resets back to the minimum wait.
         assert_eq!(backoff.delay(true), Duration::from_millis(250));
         assert_eq!(backoff.delay(false), Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ritornel_client::Client;
+    use ritornel_contract::{ErrorCode, Frame, Response, Topic};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc::{Receiver, Sender, channel};
+
+    use super::{HubInfo, Uplink, lock, relay, wait_tests::uplink};
+    use crate::session::{Session, SessionGrant};
+
+    /// A connection that stays open, and the hub's end of it: what comes on it,
+    /// and what answers.
+    fn open() -> (Client, Receiver<String>, Sender<String>) {
+        let (to_hub, asked) = channel(8);
+        let (answers, from_hub) = channel(8);
+        (Client::over_memory(to_hub, from_hub), asked, answers)
+    }
+
+    fn hub_info() -> HubInfo {
+        HubInfo {
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            image_sizes: Vec::new(),
+        }
+    }
+
+    /// A link whose hub answers, with a route to `hub`, and the server's own
+    /// connection to it.
+    fn linked(hub: &TcpListener, own: Client) -> Uplink {
+        let mut uplink = uplink();
+        let route = hub.local_addr().unwrap().to_string();
+        uplink.link.routes.push(route);
+        uplink.answered_for_test(hub_info());
+        *lock(&uplink.own) = Some(Arc::new(own));
+        uplink
+    }
+
+    #[tokio::test]
+    async fn own_call_after_loss_dials_anew() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (own, mut asked, _answers) = open();
+        let uplink = linked(&hub, own);
+        uplink.lost("the network went");
+        tokio::select! {
+            dialled = hub.accept() => { dialled.unwrap(); }
+            result = uplink.call_async("link.tracks", json!({})) => {
+                panic!("never dialled: {result:?}");
+            }
+        }
+        assert!(asked.try_recv().is_err(), "sent on the lost connection");
+    }
+
+    #[tokio::test]
+    async fn forwarded_call_after_loss_dials_anew() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uplink = linked(&hub, open().0);
+        let session = Arc::new(Session::new(1, SessionGrant::OWNER));
+        let (held, mut asked, _answers) = open();
+        lock(&uplink.sessions).insert(session.id(), Arc::new(held));
+        uplink.lost("the network went");
+        tokio::select! {
+            dialled = hub.accept() => { dialled.unwrap(); }
+            result = uplink.forward_async(&session, "albums.list", None) => {
+                panic!("never dialled: {result:?}");
+            }
+        }
+        assert!(asked.try_recv().is_err(), "sent on the lost connection");
+    }
+
+    /// A session that follows the hub's events is subscribed again once the hub
+    /// is back, though it asks for nothing.
+    #[tokio::test]
+    async fn following_session_is_marked_to_subscribe_again() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uplink = linked(&hub, open().0);
+        let session = Arc::new(Session::new(1, SessionGrant::OWNER));
+        session.subscribe(&[Topic::Library]);
+        let (mut held, _asked, _answers) = open();
+        let events = held.take_events();
+        let held = Arc::new(held);
+        let relaying = tokio::spawn(relay(
+            events,
+            uplink.link.hub,
+            Arc::downgrade(&session),
+            Arc::downgrade(&held),
+            Arc::clone(&uplink.sessions),
+            Arc::clone(&uplink.cut),
+        ));
+        lock(&uplink.sessions).insert(session.id(), held);
+        uplink.lost("the network went");
+        let ended = tokio::time::timeout(Duration::from_secs(60), relaying).await;
+        ended
+            .expect("the lost connection was never let go")
+            .unwrap();
+        assert!(lock(&uplink.cut.sessions).contains_key(&session.id()));
+    }
+
+    /// A command under way as the hub is lost may have reached it: it is
+    /// neither cut short nor sent again, and takes the answer if one comes.
+    #[tokio::test]
+    async fn call_under_way_is_sent_once() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (own, mut asked, answers) = open();
+        let uplink = linked(&hub, own);
+        let hub = async {
+            let Ok(Frame::Request(request)) = Frame::decode(&asked.recv().await.unwrap()) else {
+                panic!("expected a request");
+            };
+            uplink.lost("a ping was not answered");
+            assert!(lock(&uplink.own).is_none());
+            let reply = Response {
+                id: Some(request.id),
+                outcome: Ok(json!({ "taken": true })),
+            };
+            answers.send(Frame::Response(reply).encode()).await.unwrap();
+            assert!(asked.recv().await.is_none(), "sent again");
+        };
+        let (answer, ()) = tokio::join!(uplink.call_async("link.observation", json!({})), hub);
+        assert_eq!(answer.unwrap(), json!({ "taken": true }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_that_outlasts_an_outage_leaves_the_hub_answering() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (own, mut asked, _answers) = open();
+        let uplink = linked(&hub, own);
+        let outage = async {
+            asked.recv().await.unwrap();
+            uplink.lost("the network went");
+            uplink.answered_for_test(hub_info());
+            let (fresh, ..) = open();
+            *lock(&uplink.own) = Some(Arc::new(fresh));
+        };
+        let call = uplink.call_async("link.observation", json!({}));
+        let within = tokio::time::timeout(Duration::from_secs(60), call);
+        let (answer, ()) = tokio::join!(within, outage);
+        let error = answer.expect("the wait runs out").unwrap_err();
+        assert_eq!(error.kind(), ErrorCode::Unavailable);
+        assert_eq!(uplink.status().answers, Some(true));
+        assert!(lock(&uplink.own).is_some(), "the new connection is kept");
     }
 }
 
