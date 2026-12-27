@@ -463,6 +463,7 @@ mod tests {
             title: "Tin Weather (Reissue)".to_owned(),
             album_title: None,
             version_notes: Vec::new(),
+            disambiguation: None,
             artists: vec![artist("Moss Arcade"), artist("Ada Quill")],
             album_artists: Vec::new(),
             pressing: Pressing::default(),

@@ -320,6 +320,7 @@ mod tests {
             title: "Tin Weather".to_owned(),
             album_title: None,
             version_notes: Vec::new(),
+            disambiguation: None,
             artists: Vec::new(),
             album_artists: Vec::new(),
             pressing: Pressing::default(),

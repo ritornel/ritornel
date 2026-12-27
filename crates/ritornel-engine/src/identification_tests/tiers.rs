@@ -1,0 +1,361 @@
+//! Matches that fit less than exactly: what they give way to, what is stored of
+//! them, and what an upgraded policy leaves of the decisions before it.
+
+use super::*;
+
+const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
+
+/// The policy as shipped before this one.
+const BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
+
+/// A track of the source so much longer that it is no exact fit, and is one
+/// that an ID allows.
+fn drift(track: &mut Track) {
+    track.length = track.length.map(|length| length + Duration::from_secs(5));
+}
+
+/// The disc, tagged with a release whose second track is a little longer.
+fn tagged_near() -> (Evidence, Fake) {
+    let (evidence, mut fake) = tagged(&FIRST);
+    drift(&mut fake.releases[0].tracks[1]);
+    fake.discs.clear();
+    (evidence, fake)
+}
+
+/// The release with this medium as the disc that was asked about.
+fn on_medium(release: &DiscRelease, disc: usize) -> DiscRelease {
+    let mut on = release.clone();
+    for (place, medium) in on.media.iter_mut().enumerate() {
+        medium.is_disc = place == disc;
+    }
+    on
+}
+
+#[tokio::test]
+async fn exact_match_by_disc_replaces_a_looser_one_by_tag() {
+    let (evidence, mut fake) = tagged_near();
+    let found_alone = attached(found(&evidence, &fake).await);
+    assert_eq!((found_alone.0, &*found_alone.2), ("file_identifier", TAG));
+    fake.discs = known(&[pressing("1", "h", 1987, &[&FIRST])]).discs;
+    let by_disc = attached(found(&evidence, &fake).await);
+    assert_eq!((by_disc.0, &*by_disc.2), ("disc_id", "1"));
+}
+
+#[tokio::test]
+async fn match_as_loose_or_looser_replaces_none() {
+    let mut near = pressing("1", "h", 1987, &[&FIRST]);
+    drift(&mut near.media[0].tracks[0]);
+    let part = pressing("2", "h", 1987, &[&FIRST, &SECOND]);
+    for other in [near.clone(), part.clone()] {
+        let (evidence, mut fake) = tagged_near();
+        fake.discs = known(&[other]).discs;
+        let found = attached(found(&evidence, &fake).await);
+        assert_eq!((found.0, &*found.2), ("file_identifier", TAG));
+        // It was looked at all the same.
+        assert_eq!(asked(&fake).len(), 2);
+    }
+    // In the other order the part comes first, and gives way.
+    let (evidence, mut fake) = tagged_near();
+    fake.discs = known(&[part]).discs;
+    let order = "order = [\"disc_id\", \"file_identifier\", \"toc\"]";
+    let found = found_by(order, &evidence, &fake).await.unwrap();
+    assert_eq!(attached(found).0, "file_identifier");
+}
+
+/// A tie counts among what fits as well as it does, and no further.
+#[tokio::test]
+async fn ties_go_by_how_well_they_fit() {
+    let one = pressing("1", "h", 1987, &[&FIRST]);
+    let two = [one.clone(), pressing("2", "i", 1987, &[&FIRST])];
+    // Two albums that fit exactly are better than one that nearly does.
+    let (evidence, mut fake) = tagged_near();
+    fake.discs = known(&two).discs;
+    let (step, releases) = tied(found(&evidence, &fake).await);
+    assert_eq!((step, releases.len()), ("disc_id", 2));
+    // Of two that nearly do, the one that fits exactly is none.
+    let (mut evidence, mut fake) = tagged_near();
+    let mut other = fake.releases[0].clone();
+    other.edition.value = "other".to_owned();
+    evidence.identifiers[0].push(Identifier {
+        scheme: MUSICBRAINZ.to_owned(),
+        value: "other".to_owned(),
+    });
+    fake.releases.push(other);
+    assert_eq!(tied(found(&evidence, &fake).await).0, "file_identifier");
+    fake.discs = known(&[one]).discs;
+    let found = attached(found(&evidence, &fake).await);
+    assert_eq!((found.0, &*found.2), ("disc_id", "1"));
+}
+
+/// Two discs of a set of three media, of which the last was not ripped.
+#[tokio::test]
+async fn discs_of_a_larger_set_attach_it() {
+    let mut rig = set();
+    let evidence = only(&rig);
+    let all = pressing("1", "g", 1987, &[&FIRST, &SECOND, &THIRD]);
+    let mut fake = Fake::default();
+    fake.discs.insert(disc_id(&FIRST), vec![on_medium(&all, 0)]);
+    let second = disc_id(&SECOND);
+    fake.discs.insert(second.clone(), vec![on_medium(&all, 1)]);
+    let found = decided(&evidence, &fake).await;
+    assert_eq!(asked(&fake), [disc_id(&FIRST), second.clone()]);
+    assert_eq!(found.outcome, DecisionOutcome::Attached);
+    // With the media that the files are, and no others.
+    let matched = found.matched.clone().unwrap();
+    assert_eq!(matched.tracks.len(), 6);
+    assert_eq!(matched.summary().track_count, 9);
+
+    // So it still fits by itself once a tag has changed.
+    store(&rig, found);
+    assert_eq!(fate(&rig, ""), SETTLED);
+    let mut stored = rig.library.identifiable().unwrap().unwrap().decisions;
+    assert_eq!(stored.pop_first().unwrap().1.matched, Some(matched));
+    for (disc, songs, seed) in [("1", FIRST, 10), ("2", SECOND, 20)] {
+        let tags = [("TALB", "Tin Weather!"), ("TPOS", disc)];
+        files(&mut rig, &format!("{FOLDER}/CD{disc}"), &songs, seed, &tags);
+    }
+    rig.scan();
+    assert_eq!(fate(&rig, ""), DEMOTED);
+
+    // While the second disc is the last medium's, the set has another order.
+    fake.discs.insert(second, vec![on_medium(&all, 2)]);
+    let found = super::found(&evidence, &fake).await;
+    assert_eq!(found, nothing(Some("disc_id"), Misfit::TrackCount));
+}
+
+/// Files numbered from 0, the first being before the disc's first track, with
+/// the log of the disc.
+fn with_pregap() -> Rig {
+    let mut rig = ripped();
+    let tags = [
+        ("TIT2", "Tin Overture"),
+        ("TPE1", "Moss Arcade"),
+        ("TRCK", "0"),
+        ("TALB", "Tin Weather"),
+    ];
+    let path = format!("{FOLDER}/00 Tin Overture.aiff");
+    write(&mut rig, &path, &aiff(300, 40, &tags));
+    rig.scan();
+    rig
+}
+
+#[tokio::test]
+async fn file_numbered_0_is_hidden_and_still_attaches() {
+    let rig = with_pregap();
+    let evidence = only(&rig);
+    let hidden: Vec<_> = evidence.album.files.iter().map(|of| of.hidden).collect();
+    assert_eq!(hidden, [true, false, false, false]);
+    assert_eq!(evidence.discs, [disc(&FIRST, 1)]);
+    let found = decided(&evidence, &one()).await;
+    assert_eq!(found.outcome, DecisionOutcome::Attached);
+    store(&rig, found);
+    assert_eq!(fate(&rig, ""), SETTLED);
+}
+
+/// Its tag alone numbers it, whatever its name begins with.
+#[tokio::test]
+async fn file_tagged_0_is_hidden_by_any_name() {
+    for name in ["HTOA", "1-00 Tin Overture"] {
+        let mut rig = Rig::new();
+        let on = [("TALB", "Tin Weather"), ("TPOS", "1")];
+        files(&mut rig, FOLDER, &FIRST, 10, &on);
+        write(
+            &mut rig,
+            &format!("{FOLDER}/rip.log"),
+            log(&FIRST, 0).as_bytes(),
+        );
+        let mut tags = vec![("TIT2", "Tin Overture"), ("TPE1", "Moss Arcade")];
+        tags.extend([("TRCK", "0"), ("TALB", "Tin Weather"), ("TPOS", "1")]);
+        write(
+            &mut rig,
+            &format!("{FOLDER}/{name}.aiff"),
+            &aiff(300, 40, &tags),
+        );
+        rig.scan();
+        let evidence = only(&rig);
+        let hidden: Vec<_> = evidence.album.files.iter().map(|of| of.hidden).collect();
+        assert_eq!(hidden, [true, false, false, false], "{name}");
+        assert_eq!(evidence.discs, [disc(&FIRST, 1)], "{name}");
+        let found = found(&evidence, &one()).await;
+        assert_eq!(attached(found).0, "disc_id", "{name}");
+    }
+}
+
+/// Nothing is written of the others, so what was decided about them stands.
+#[test]
+fn hidden_is_written_of_hidden_files_alone() {
+    let json = |rig: &Rig| serde_json::to_string(&only(rig).album).unwrap();
+    assert!(!json(&ripped()).contains("hidden"));
+    assert_eq!(json(&with_pregap()).matches("\"hidden\":true").count(), 1);
+}
+
+/// What an ID excuses, a release that was found by its lengths has to have.
+#[tokio::test]
+async fn contents_find_only_what_fits_exactly() {
+    let ripped = only(&ripped());
+    let pregap = only(&with_pregap());
+    let release = || pressing("1", "g", 1987, &[&FIRST]);
+    let mut drifted = release();
+    drift(&mut drifted.media[0].tracks[0]);
+    let mut longer = release();
+    drift(&mut longer.media[0].tracks[2]);
+    let mut unknown = release();
+    unknown.media[0].tracks[1].length = None;
+    let mut live = release();
+    live.version_notes.push("Live".to_owned());
+    let set = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    for (evidence, release, misfit) in [
+        (&ripped, drifted, Misfit::Lengths),
+        (&ripped, longer, Misfit::Lengths),
+        (&ripped, unknown, Misfit::UnknownLength),
+        (&ripped, live, Misfit::Version),
+        (&ripped, set, Misfit::TrackCount),
+        (&pregap, release(), Misfit::TrackCount),
+    ] {
+        let by_id = found(evidence, &known(std::slice::from_ref(&release))).await;
+        assert_eq!(attached(by_id).0, "disc_id", "{misfit:?}");
+        let close = found(evidence, &close(&[release])).await;
+        assert_eq!(close, nothing(Some("toc"), misfit));
+    }
+}
+
+/// Another step might find a better match by the new names, if there is a disc
+/// to find it by.
+#[tokio::test]
+async fn retag_leaves_a_loose_match_that_the_files_name_without_a_disc() {
+    for (log_text, expected) in [("", SETTLED), (&*log(&FIRST, 0), DEMOTED)] {
+        let mut rig = Rig::new();
+        write(&mut rig, &format!("{FOLDER}/rip.log"), log_text.as_bytes());
+        named_by(&mut rig, &[TAG; 3], "Tin Weather");
+        let found = decided(&only(&rig), &tagged_near().1).await;
+        assert_eq!(found.step.as_deref(), Some("file_identifier"));
+        store(&rig, found);
+        named_by(&mut rig, &[TAG; 3], "Tin Wether");
+        assert_eq!(fate(&rig, ""), expected);
+    }
+}
+
+/// One decision of each kind, as the policy before made it.
+async fn before() -> Vec<(DecisionOutcome, Rig, StoredDecision)> {
+    let shipped = Policy::shipped().unwrap();
+    let one = [pressing("1", "g", 1987, &[&FIRST])];
+    let two = [one[0].clone(), pressing("2", "h", 1987, &[&FIRST])];
+    let mut named = Rig::new();
+    named_by(&mut named, &[TAG; 3], "Tin Weather");
+    let mut all = Vec::new();
+    for (outcome, rig, fake) in [
+        (DecisionOutcome::Attached, named, tagged(&FIRST).1),
+        (DecisionOutcome::Attached, ripped(), known(&one)),
+        (DecisionOutcome::Suggested, ripped(), close(&one)),
+        (DecisionOutcome::Tie, ripped(), known(&two)),
+        (DecisionOutcome::Nothing, ripped(), Fake::default()),
+    ] {
+        let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
+        assert_eq!(decision.outcome, outcome);
+        decision.versions.policy = BEFORE.to_owned();
+        store(&rig, decision.clone());
+        all.push((outcome, rig, decision));
+    }
+    all
+}
+
+/// Also with lookups off, which `fate_by` checks as well.
+#[tokio::test]
+async fn upgraded_policy_looks_up_only_what_found_nothing() {
+    let shipped = Policy::shipped().unwrap();
+    for (outcome, rig, decision) in before().await {
+        let nothing = outcome == DecisionOutcome::Nothing;
+        let expected = if nothing { DUE } else { SETTLED };
+        assert_eq!(fate_by(&rig, &shipped, READER), expected, "{outcome:?}");
+        assert_eq!(settle(&rig, &shipped), Some(decision), "{outcome:?}");
+        // Another reader has each made again, as ever.
+        let reread = fate_by(&rig, &shipped, "invented 2");
+        assert_eq!(reread, DUE, "{outcome:?}");
+    }
+    // Once is enough.
+    let rig = ripped();
+    let again = decided_by(&shipped, &only(&rig), &Fake::default()).await;
+    store(&rig, again);
+    assert_eq!(fate_by(&rig, &shipped, READER), SETTLED);
+}
+
+/// A tag that changes with the upgrade counts as it does without one.
+#[tokio::test]
+async fn upgraded_policy_excuses_no_other_change() {
+    let shipped = Policy::shipped().unwrap();
+    for (outcome, mut rig, decision) in before().await {
+        if decision.step.as_deref() == Some("file_identifier") {
+            named_by(&mut rig, &[TAG; 3], "Tin Weather!");
+        } else {
+            retag(&mut rig, "Tin Weather!");
+        }
+        let expected = match (outcome, decision.step.as_deref()) {
+            (_, Some("file_identifier")) => SETTLED,
+            (DecisionOutcome::Attached, _) => DEMOTED,
+            (DecisionOutcome::Suggested, _) => DUE,
+            _ => WITHDRAWN,
+        };
+        assert_eq!(fate_by(&rig, &shipped, READER), expected, "{outcome:?}");
+    }
+}
+
+/// Before the upgrade a match had what its release says of itself among the
+/// album's notes, which the looser test excuses. So it stands as it is, and not
+/// once the files say another version.
+#[tokio::test]
+async fn retag_does_not_leave_a_match_whose_note_may_be_the_releases_own() {
+    let shipped = Policy::shipped().unwrap();
+    let mut fake = tagged(&FIRST).1;
+    fake.discs.clear();
+    fake.releases[0].disambiguation = Some("acoustic re-recording".to_owned());
+    for (policy, expected) in [(BEFORE, DEMOTED), ("", WITHDRAWN)] {
+        let mut rig = Rig::new();
+        named_by(&mut rig, &[TAG; 3], "Tin Weather (Acoustic)");
+        let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
+        assert_eq!(decision.outcome, DecisionOutcome::Attached);
+        if !policy.is_empty() {
+            decision.versions.policy = policy.to_owned();
+            let matched = decision.matched.as_mut().unwrap();
+            matched.version_notes.extend(matched.disambiguation.take());
+        }
+        store(&rig, decision.clone());
+        assert_eq!(fate_by(&rig, &shipped, READER), SETTLED, "{policy:?}");
+        assert_eq!(settle(&rig, &shipped), Some(decision), "{policy:?}");
+
+        named_by(&mut rig, &[TAG; 3], "Tin Weather");
+        assert_eq!(fate_by(&rig, &shipped, READER), expected, "{policy:?}");
+        let left = settle(&rig, &shipped).map(|of| of.outcome);
+        let suggested = (expected == DEMOTED).then_some(DecisionOutcome::Suggested);
+        assert_eq!(left, suggested, "{policy:?}");
+        // The lookup then finds that the release is another version.
+        let found = by(&shipped, &only(&rig), &fake).await.unwrap();
+        assert_eq!(found, nothing(Some("file_identifier"), Misfit::Version));
+    }
+}
+
+/// A policy of the listener's own is another one after the upgrade.
+#[tokio::test]
+async fn upgrade_of_a_changed_policy_counts_as_any_other() {
+    let own = "fit.names = 4\ntoc.min_files = 2";
+    let own = Policy::effective(&own.parse().unwrap()).unwrap();
+    for (outcome, rig, decision) in before().await {
+        let expected = match (outcome, decision.step.as_deref()) {
+            (_, Some("file_identifier")) => SETTLED,
+            (DecisionOutcome::Attached, _) => DEMOTED,
+            (DecisionOutcome::Tie, _) => WITHDRAWN,
+            _ => DUE,
+        };
+        assert_eq!(fate_by(&rig, &own, READER), expected, "{outcome:?}");
+    }
+}
+
+/// Nothing can be looked up for it, and what it has stays.
+#[tokio::test]
+async fn upgraded_policy_leaves_a_release_whose_files_are_away() {
+    let shipped = Policy::shipped().unwrap();
+    for (outcome, mut rig, _) in before().await {
+        std::fs::remove_file(rig.root().join(FOLDER).join("03 Relay.aiff")).unwrap();
+        rig.scan();
+        assert_eq!(fate_by(&rig, &shipped, READER), SETTLED, "{outcome:?}");
+    }
+}
