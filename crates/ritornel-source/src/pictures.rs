@@ -81,6 +81,12 @@ impl fmt::Debug for Download {
 
 /// A service that has pictures of albums or of artists.
 pub trait PictureSource: fmt::Debug + Send + Sync {
+    /// The allowance used by this web service, if it has one.
+    #[cfg(feature = "client")]
+    fn gate(&self) -> Option<&crate::client::Gate> {
+        None
+    }
+
     /// What it is, and the limits it keeps to. Downloads keep to them too.
     fn description(&self) -> &Description;
 

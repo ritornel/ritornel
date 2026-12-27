@@ -229,7 +229,9 @@
 # and opening and playing the copy picked by a Match filter add 194 desktop lines.
 # Desktop adds 185 lines for credited people's portraits, live updates and attribution.
 # Registering the built-in providers together removes 65 server lines.
-max_shipped_loc = 258598
+# Shared provider admission and restart recovery add 605 lines. The server adds
+# 234, source 173, store 172, the engine 1 and the provider adapters 25.
+max_shipped_loc = 259203
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -289,7 +291,8 @@ max_library_tables = 66
 max_library_virtual_tables = 1
 max_library_views = 0
 # `picture_cache`, the index of the downloaded pictures, adds one server table.
-max_server_tables = 15
+# Provider pauses, scoped waits and failed attempts add three server tables.
+max_server_tables = 18
 replica_schema_required = true
 # `artwork_display` adds one replica table, so that a replica shows the covers that
 # its hub does.
@@ -419,7 +422,7 @@ shipped = true
 # Reporting identification job failures without album names adds 10.
 # Passing the release and its match together removes 1.
 # The provider registry replaces separate client and status setup.
-max_loc = 49005
+max_loc = 49239
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -572,7 +575,7 @@ shipped = true
 # Skipping redundant searches and retaining earlier rejections add 11.
 # Reserving room for each edition before its rows, ranking twin pressings
 # and explaining comparisons add 21.
-max_loc = 13404
+max_loc = 13405
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -622,7 +625,7 @@ shipped = true
 # Searching by name, reading editions and checking disc replies add 225.
 # Following rising counts and queuing name searches separately add 6.
 # Reading a page of editions from an offset adds 8.
-max_loc = 1524
+max_loc = 1529
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -646,7 +649,7 @@ shipped = true
 # `ritornel-source`: 43 fewer.
 # Discogs supplies no release disambiguation, which adds one line.
 # Discogs gives no track counts by disc (+1).
-max_loc = 980
+max_loc = 986
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
@@ -655,26 +658,26 @@ shipped = true
 # Its description and address, which `lookups.status` gives, add 2.
 # Titles that end in a format, those last in a search, and artists as they are sorted add
 # 42. Taking a list of artists as it is adds 4.
-max_loc = 285
+max_loc = 289
 
 [crates."crates/ritornel-fanarttv"]
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its two keys are found.
-max_loc = 231
+max_loc = 235
 
 [crates."crates/ritornel-theaudiodb"]
 baseline_loc = 0
 shipped = true
 # One request, the reader of its reply, and where its key is found.
-max_loc = 188
+max_loc = 192
 
 [crates."crates/ritornel-wikimedia"]
 baseline_loc = 0
 shipped = true
 # The requests to Wikidata and Commons, the readers of their replies, and the
 # credit, whose author comes as HTML.
-max_loc = 446
+max_loc = 448
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
@@ -714,7 +717,7 @@ shipped = true
 # Album queries, track counts by disc and busy replies add 51.
 # Search cooldowns and distinguishing oversized replies add 74.
 # Tracking the offset and remaining editions of an album adds 9.
-max_loc = 1448
+max_loc = 1621
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
@@ -722,7 +725,7 @@ shipped = true
 # Set to the count: the replica's covers and the word for their change add 8.
 # The hook at the end of a catalog projection adds 25.
 # The SQL for which cover a release shows, for every crate that reads one, adds 41.
-max_loc = 7318
+max_loc = 7490
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0

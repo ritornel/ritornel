@@ -1,5 +1,5 @@
 //! Whose request starts next, and when. Every request of the client goes
-//! through one [`Limiter`], which keeps to the limits the client declares
+//! through one [`Gate`], which keeps to the limits the client declares
 //! and leaves a service alone that refuses one.
 
 use std::collections::BTreeMap;
@@ -11,14 +11,22 @@ use tokio::time::Instant;
 
 use crate::Priority;
 
-/// The longest that a service is left alone, whatever it asks for: a wrong
-/// header would otherwise end every lookup until a restart.
-const LONGEST_REST: Duration = Duration::from_secs(300);
+/// Server policy for a quota bucket. Called outside the scheduler lock.
+pub trait Control: std::fmt::Debug + Send + Sync {
+    /// Check the current grant, pause and hub circuit before every send.
+    fn check(&self) -> Result<(), crate::Error>;
+    /// Persist a provider deadline independently of the hub circuit.
+    fn wait(&self, search: bool, until: Instant) -> crate::BoxFuture<'static, ()>;
+    /// Count one completed provider operation after decoding the reply.
+    fn outcome(&self, error: Option<&crate::Error>) -> crate::BoxFuture<'static, ()>;
+}
 
-/// Hands out turns to send a request: an interactive lookup's before a
-/// background one's, and in the order they were asked for among equals.
+/// One allowance, which several clients may share.
 #[derive(Debug)]
-pub(crate) struct Limiter {
+pub struct Gate {
+    control: std::sync::OnceLock<std::sync::Arc<dyn Control>>,
+    /// The service's name, for the log.
+    name: &'static str,
     /// The least time between the starts of two requests.
     pace: Duration,
     /// The most requests under way at once.
@@ -32,7 +40,13 @@ pub(crate) struct Limiter {
     schedule: watch::Sender<Schedule>,
 }
 
-/// A lookup's place in the order: its priority, then when it joined.
+#[derive(Debug)]
+struct Waiting {
+    zone: Zone,
+    passed: u64,
+}
+
+/// Priority and recency belong to the original request across retries and pages.
 type Ticket = (Priority, u64);
 
 /// A search shares the service's pace and global limits, but can exhaust
@@ -61,7 +75,7 @@ impl Cooldown {
 #[derive(Debug)]
 struct Schedule {
     /// The first lookup whose zone is ready has the next turn.
-    waiting: BTreeMap<Ticket, Zone>,
+    waiting: BTreeMap<Ticket, Waiting>,
     /// How many tickets were given out.
     tickets: u64,
     /// Requests under way.
@@ -79,22 +93,53 @@ impl Schedule {
         }
     }
 
-    fn join(&mut self, priority: Priority, zone: Zone) -> Ticket {
-        self.tickets += 1;
-        let ticket = (priority, self.tickets);
-        self.waiting.insert(ticket, zone);
-        ticket
+    fn first(&self, now: Instant) -> Option<Ticket> {
+        use std::cmp::Reverse;
+
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Order {
+            Overdue(Reverse<u64>, u64),
+            Normal(Priority, Reverse<u64>),
+        }
+
+        self.waiting
+            .iter()
+            .filter(|(_, w)| w.zone == Zone::Global || now >= self.search.until)
+            .min_by_key(|&(&(priority, id), w)| {
+                if w.passed >= 8 {
+                    Order::Overdue(Reverse(w.passed), id)
+                } else {
+                    Order::Normal(priority, Reverse(id))
+                }
+            })
+            .map(|(&ticket, _)| ticket)
     }
 }
 
-impl Limiter {
+impl Gate {
+    /// A bad retry date must not disable a provider indefinitely.
+    pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Bind the shared bucket once, before publishing any of its clients.
+    pub fn bind(&self, control: std::sync::Arc<dyn Control>, global: Instant, search: Instant) {
+        if self.control.set(control).is_ok() {
+            self.schedule.send_modify(|s| {
+                s.global.until = s.global.until.max(global);
+                s.search.until = s.search.until.max(search);
+            });
+        }
+    }
+
     pub(crate) fn new(
+        name: &'static str,
         pace: Duration,
         concurrency: usize,
         backoff: &'static [Duration],
         jitter: Duration,
     ) -> Self {
         Self {
+            control: Default::default(),
+            name,
             pace,
             concurrency,
             backoff,
@@ -110,7 +155,7 @@ impl Limiter {
     }
 
     /// How long it is until a request may start.
-    pub(crate) fn rests(&self, zone: Zone) -> Duration {
+    pub(super) fn rests(&self, zone: Zone) -> Duration {
         let next_start = self.schedule.borrow().next_start(zone);
         next_start.saturating_duration_since(Instant::now())
     }
@@ -123,27 +168,29 @@ impl Limiter {
         let wait = advice.or(step.copied()).unwrap_or_default();
         let chance = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
         let wait = wait.saturating_add(self.jitter.mul_f64(chance));
-        let until = Instant::now() + wait.min(LONGEST_REST);
+        let until = Instant::now() + wait.min(Self::MAX_WAIT);
         cooldown.until = cooldown.until.max(until);
     }
 
-    /// Queues a lookup, which keeps a place until it is dropped.
-    pub(crate) fn join(&self, priority: Priority, zone: Zone) -> Place<'_> {
+    /// Allocate a recency stamp. Only a send that is ready to run joins the queue.
+    pub(super) fn join(&self, priority: Priority, zone: Zone) -> Place<'_> {
         let mut ticket = (priority, 0);
-        self.schedule
-            .send_modify(|schedule| ticket = schedule.join(priority, zone));
+        self.schedule.send_modify(|schedule| {
+            schedule.tickets += 1;
+            ticket.1 = schedule.tickets;
+        });
         Place {
-            limiter: self,
+            gate: self,
             ticket,
             zone,
         }
     }
 }
 
-/// A lookup's place in the queue, held for all its requests.
+/// The priority and recency shared by a lookup's sends.
 #[derive(Debug)]
 pub(crate) struct Place<'a> {
-    limiter: &'a Limiter,
+    gate: &'a Gate,
     ticket: Ticket,
     pub(super) zone: Zone,
 }
@@ -155,31 +202,50 @@ impl<'a> Place<'a> {
 
     /// Waits for this lookup's next turn. The request it is for is under
     /// way until the turn is dropped. `None` as soon as it is clear that this
-    /// one cannot start by `latest`, and at `latest` whatever it waits for.
-    pub(crate) async fn turn(&mut self, latest: Option<Instant>) -> Option<Turn<'_, 'a>> {
-        let Limiter {
+    /// one cannot start by `latest`, and at `latest` whatever it waits for. Errs
+    /// when the hub admits nothing.
+    pub(crate) async fn turn(
+        &mut self,
+        latest: Option<Instant>,
+    ) -> Result<Option<Turn<'_, 'a>>, crate::Error> {
+        let Gate {
             pace,
             concurrency,
             schedule,
             ..
-        } = self.limiter;
+        } = self.gate;
+        let _queued = Queued(schedule, self.ticket);
+        schedule.send_modify(|s| {
+            s.waiting.insert(
+                self.ticket,
+                Waiting {
+                    zone: self.zone,
+                    passed: 0,
+                },
+            );
+        });
+        // Queue the next page before releasing the previous turn. Otherwise
+        // a lower-priority caller can overtake us between the two.
+        let _ = LAST.try_with(|last| last.borrow_mut().permit.take());
         let mut changes = schedule.subscribe();
         loop {
             // When to look again if nothing changes: once this lookup may
             // start, if only time is in its way, or else at `latest`.
+            self.gate.check()?;
             let mut again = latest;
             let mut too_late = false;
             let started = schedule.send_if_modified(|schedule| {
                 let now = Instant::now();
                 let next = schedule.next_start(self.zone);
-                let first = schedule
-                    .waiting
-                    .iter()
-                    .find(|(_, zone)| **zone == Zone::Global || now >= schedule.search.until);
-                let blocked = schedule.running >= *concurrency
-                    || first.map(|(ticket, _)| *ticket) != Some(self.ticket);
+                let blocked =
+                    schedule.running >= *concurrency || schedule.first(now) != Some(self.ticket);
                 too_late = latest
                     .is_some_and(|latest| now.max(next) > latest || (blocked && now == latest));
+                // A hub worker must be free to serve other providers. Return
+                // long cooldowns to its planner instead of sleeping here.
+                too_late |= latest.is_none()
+                    && self.gate.control.get().is_some()
+                    && next > now + super::LISTENER_WAITS;
                 if too_late {
                     return false;
                 }
@@ -191,17 +257,22 @@ impl<'a> Place<'a> {
                     return false;
                 }
                 schedule.waiting.remove(&self.ticket);
+                for w in schedule.waiting.values_mut() {
+                    if w.zone == Zone::Global || now >= schedule.search.until {
+                        w.passed += 1;
+                    }
+                }
                 schedule.running += 1;
                 schedule.global.until = now + *pace;
                 true
             });
             if started {
-                return Some(Turn { place: self });
+                return Ok(Some(Turn { place: self }));
             }
             if too_late {
-                return None;
+                return Ok(None);
             }
-            // The sender is in the limiter, so it outlives every wait on it.
+            // The sender is in the gate, so it outlives every wait on it.
             if let Some(at) = again {
                 let _ = tokio::time::timeout_at(at, changes.changed()).await;
             } else {
@@ -211,11 +282,12 @@ impl<'a> Place<'a> {
     }
 }
 
-impl Drop for Place<'_> {
+struct Queued<'a>(&'a watch::Sender<Schedule>, Ticket);
+
+impl Drop for Queued<'_> {
     fn drop(&mut self) {
-        self.limiter.schedule.send_modify(|schedule| {
-            schedule.waiting.remove(&self.ticket);
-        });
+        self.0
+            .send_if_modified(|s| s.waiting.remove(&self.1).is_some());
     }
 }
 
@@ -232,36 +304,50 @@ impl Turn<'_, '_> {
 
     /// A refusal may be the first indication that this lookup is a search.
     /// Its retries must wait for the same zone.
-    pub(super) fn refused(&mut self, zone: Zone, advice: Option<Duration>) {
+    pub(super) async fn refused(&mut self, zone: Zone, advice: Option<Duration>) {
         if zone == Zone::Search {
             self.place.zone = zone;
         }
-        self.rest(zone, advice, true);
+        self.rest(zone, advice, true).await;
     }
 
     /// The service takes no more requests in this zone for now.
-    pub(super) fn spent(&self, zone: Zone, advice: Option<Duration>) {
-        self.rest(zone, advice, false);
+    pub(super) async fn spent(&self, zone: Zone, advice: Option<Duration>) {
+        self.rest(zone, advice, false).await;
     }
 
-    fn rest(&self, zone: Zone, advice: Option<Duration>, refused: bool) {
-        let limiter = self.place.limiter;
-        limiter.schedule.send_modify(|schedule| {
+    async fn rest(&self, zone: Zone, advice: Option<Duration>, refused: bool) {
+        let gate = self.place.gate;
+        if let Some(wait) = advice.filter(|wait| *wait > Gate::MAX_WAIT) {
+            let (service, seconds) = (gate.name, wait.as_secs());
+            tracing::warn!(service, seconds, "provider wait limited to 24 hours");
+        }
+        let mut until = Instant::now();
+        gate.schedule.send_modify(|schedule| {
+            if zone == Zone::Search {
+                for w in schedule.waiting.values_mut().filter(|w| w.zone == zone) {
+                    w.passed = 0;
+                }
+            }
             let cooldown = match zone {
                 Zone::Global => &mut schedule.global,
                 Zone::Search => &mut schedule.search,
             };
             let step = if refused { cooldown.refusals } else { 0 };
-            limiter.rest(cooldown, advice, step);
+            gate.rest(cooldown, advice, step);
             if refused {
                 cooldown.refusals += 1;
             }
+            until = cooldown.until;
         });
+        if let Some(control) = gate.control.get() {
+            control.wait(zone == Zone::Search, until).await;
+        }
     }
 
     /// Only a successful search can end a streak of refused searches.
     pub(crate) fn answered(&self) {
-        self.place.limiter.schedule.send_modify(|schedule| {
+        self.place.gate.schedule.send_modify(|schedule| {
             schedule.global.refusals = 0;
             if self.zone() == Zone::Search {
                 schedule.search.refusals = 0;
@@ -270,16 +356,69 @@ impl Turn<'_, '_> {
     }
 }
 
-impl Drop for Turn<'_, '_> {
-    /// Ends the request and queues the lookup again behind its equals, in
-    /// one step: a lookup with a page to come is not overtaken by one of a
-    /// lower priority while it reads the last.
+// An adapter may decode on a blocking thread, or use two clients for one
+// operation. Hold its last send until the result is counted, never across
+// another page. Dropping the operation also releases the permit.
+tokio::task_local! {
+    static LAST: std::cell::RefCell<Operation>;
+}
+
+#[derive(Default)]
+struct Operation {
+    permit: Option<Permit>,
+    sent: Option<super::Wanted>,
+}
+
+/// What says nothing of the service, unlike a refusal that is on hold for its cooldown.
+const UNSENT: Option<crate::Lasting> = Some(crate::Lasting::Held { sent: false });
+
+struct Permit(watch::Sender<Schedule>);
+
+impl Drop for Permit {
     fn drop(&mut self) {
-        let place = &mut *self.place;
-        place.limiter.schedule.send_modify(|schedule| {
-            schedule.running -= 1;
-            place.ticket = schedule.join(place.ticket.0, place.zone);
-        });
+        self.0.send_modify(|s| s.running -= 1);
+    }
+}
+
+impl Drop for Turn<'_, '_> {
+    fn drop(&mut self) {
+        let permit = Permit(self.place.gate.schedule.clone());
+        let _ = LAST.try_with(|last| last.borrow_mut().permit.replace(permit));
+    }
+}
+
+impl Gate {
+    pub(super) fn check(&self) -> Result<(), crate::Error> {
+        self.control.get().map_or(Ok(()), |control| control.check())
+    }
+
+    pub(super) fn sending(&self, wanted: super::Wanted) {
+        let _ = LAST.try_with(|last| last.borrow_mut().sent = Some(wanted));
+    }
+
+    pub(super) async fn operation<T>(
+        &self,
+        stopped: &watch::Sender<bool>,
+        work: impl Future<Output = Result<T, crate::Error>>,
+    ) -> Result<T, crate::Error> {
+        let Some(control) = self.control.get() else {
+            return work.await;
+        };
+        LAST.scope(Default::default(), async {
+            let result = work.await;
+            if let Some(wanted) = LAST.with(|last| last.borrow().sent)
+                && !*stopped.borrow()
+                && !result.as_ref().is_err_and(|error| error.lasting == UNSENT)
+            {
+                let error = result
+                    .as_ref()
+                    .err()
+                    .filter(|error| wanted != super::Wanted::Picture || !error.is_too_large());
+                control.outcome(error).await;
+            }
+            result
+        })
+        .await
     }
 }
 
@@ -294,7 +433,7 @@ mod tests {
 
     use super::*;
     use crate::Priority::*;
-    use crate::client::Client;
+    use crate::client::{Client, Lookup};
     use crate::fake::{Fake, until};
     use crate::{Description, Error};
 
@@ -376,12 +515,12 @@ mod tests {
         }
 
         fn running(&self) -> usize {
-            self.client.limiter.schedule.borrow().running
+            self.client.gate.schedule.borrow().running
         }
 
         /// How many lookups of this priority wait.
         fn waiting(&self, priority: Priority) -> usize {
-            let schedule = self.client.limiter.schedule.borrow();
+            let schedule = self.client.gate.schedule.borrow();
             let of_priority = schedule.waiting.keys().filter(|(of, _)| *of == priority);
             of_priority.count()
         }
@@ -416,7 +555,7 @@ mod tests {
         /// Waits for the service to be left alone for this long from now.
         async fn rests(&self, rest: Duration) {
             until("left it alone", || {
-                self.client.limiter.rests(Zone::Global) == rest
+                self.client.gate.rests(Zone::Global) == rest
             })
             .await;
         }
@@ -453,9 +592,9 @@ mod tests {
         service.starts(2, GLASS, 1, wait).await;
         ended(first).await.unwrap();
         service.starts(3, FERN, 1, wait + secs(1)).await;
-        service.starts(4, MOSS, 1, wait + secs(2)).await;
+        service.starts(4, FERN, 2, wait + secs(2)).await;
+        service.starts(5, MOSS, 1, wait + secs(3)).await;
         assert_eq!(ended(refused).await, Ok(1));
-        service.starts(5, FERN, 2, wait + secs(3)).await;
         assert_eq!(ended(paged).await, Ok(2));
     }
 
@@ -501,20 +640,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_rest_is_longer_than_five_minutes() {
-        for wait in [
-            "3600",
-            "Fri, 01 Jan 9999 00:00:00 GMT",
-            // More milliseconds than 64 bits hold: 384 of them are left over.
-            "18446744073709552",
-            "18446744073709551615",
+    async fn provider_waits_are_limited_to_one_day() {
+        for (wait, seconds) in [
+            ("3600", 3600),
+            ("86400", 86400),
+            ("86401", 86400),
+            ("Fri, 01 Jan 9999 00:00:00 GMT", 86400),
+            ("18446744073709552", 86400),
+            ("18446744073709551615", 86400),
+            ("18446744073709551616", 86400),
         ] {
             let service = Service::start();
             service.refuse(MOSS, 503, &[("Retry-After", wait)]);
-            let refused = service.ask(MOSS, Background);
-            service.sees(1, MOSS, 1).await;
-            service.starts(2, MOSS, 1, secs(300)).await;
-            assert_eq!(ended(refused).await, Ok(1));
+            let refused = service.ask(MOSS, Interactive);
+            let error = ended(refused).await.unwrap_err();
+            assert_eq!(error.retry_after(), Some(secs(seconds)));
+            assert_eq!(service.fake.seen().len(), 1);
         }
     }
 
@@ -1116,7 +1257,7 @@ mod tests {
         // A turn taken would have put the next one a second off.
         let next_start = service
             .client
-            .limiter
+            .gate
             .schedule
             .borrow()
             .next_start(Zone::Global);
@@ -1166,18 +1307,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shorter_rest_leaves_a_longer_one() {
-        let limiter = Limiter::new(Duration::ZERO, 1, BACKOFF, Duration::ZERO);
-        let mut place = limiter.join(Interactive, Zone::Global);
+        let gate = Gate::new("Tin Weather", Duration::ZERO, 1, BACKOFF, Duration::ZERO);
+        let mut place = gate.join(Interactive, Zone::Global);
         let began = Instant::now();
-        let mut turn = in_time(place.turn(None)).await.unwrap().unwrap();
-        turn.refused(Zone::Global, Some(secs(9)));
-        turn.refused(Zone::Global, Some(secs(2)));
-        turn.refused(Zone::Global, None);
-        turn.spent(Zone::Global, Some(secs(3)));
+        let mut turn = in_time(place.turn(None)).await.unwrap().unwrap().unwrap();
+        turn.refused(Zone::Global, Some(secs(9))).await;
+        turn.refused(Zone::Global, Some(secs(2))).await;
+        turn.refused(Zone::Global, None).await;
+        turn.spent(Zone::Global, Some(secs(3))).await;
         turn.answered();
-        assert_eq!(limiter.rests(Zone::Global), secs(9));
+        assert_eq!(gate.rests(Zone::Global), secs(9));
         drop(turn);
-        in_time(place.turn(None)).await.unwrap();
+        in_time(place.turn(None)).await.unwrap().unwrap();
         assert_eq!(began.elapsed(), secs(9));
     }
 
@@ -1186,30 +1327,281 @@ mod tests {
         let half = Duration::from_millis(500);
         let mut rests = BTreeSet::new();
         for _ in 0..32 {
-            let limiter = Limiter::new(Duration::ZERO, 1, &[], half);
-            let mut place = limiter.join(Interactive, Zone::Global);
-            let mut turn = in_time(place.turn(None)).await.unwrap().unwrap();
-            turn.refused(Zone::Global, Some(secs(7)));
-            let rest = limiter.rests(Zone::Global);
+            let gate = Gate::new("Tin Weather", Duration::ZERO, 1, &[], half);
+            let mut place = gate.join(Interactive, Zone::Global);
+            let mut turn = in_time(place.turn(None)).await.unwrap().unwrap().unwrap();
+            turn.refused(Zone::Global, Some(secs(7))).await;
+            let rest = gate.rests(Zone::Global);
             assert!((secs(7)..=secs(7) + half).contains(&rest), "{rest:?}");
             rests.insert(rest);
-            turn.refused(Zone::Global, Some(secs(300)));
-            assert_eq!(limiter.rests(Zone::Global), secs(300));
+            turn.refused(Zone::Global, Some(secs(300))).await;
+            assert!((secs(300)..=secs(300) + half).contains(&gate.rests(Zone::Global)));
         }
         assert!(rests.len() > 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn turns_run_together_up_to_the_declared_limit() {
-        let limiter = Limiter::new(Duration::ZERO, 2, &[], Duration::ZERO);
+        let gate = Gate::new("Tin Weather", Duration::ZERO, 2, &[], Duration::ZERO);
         let mut places =
-            [Background, Background, Interactive].map(|of| limiter.join(of, Zone::Global));
+            [Background, Background, Interactive].map(|of| gate.join(of, Zone::Global));
         let [first, second, third] = &mut places;
-        let _third = in_time(third.turn(None)).await.unwrap();
-        let first = in_time(first.turn(None)).await.unwrap();
+        let _third = in_time(third.turn(None)).await.unwrap().unwrap();
+        let first = in_time(first.turn(None)).await.unwrap().unwrap();
         assert!(in_time(second.turn(None)).await.is_none());
         drop(first);
-        // The first queued again, behind the second.
-        in_time(second.turn(None)).await.unwrap();
+        // Releasing a send frees one slot.
+        in_time(second.turn(None)).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn newest_within_class_after_asked_before_background() {
+        let service = Service::start();
+        let start = service.ask(MOSS, Background);
+        ended(start).await.unwrap();
+        let old = service.queue(MOSS, InView).await;
+        let asked = service.queue(FERN, Interactive).await;
+        let new = service.queue(GLASS, InView).await;
+        let last = service.queue(HOLLOW, Background).await;
+        for (nth, name, handle) in [
+            (2, FERN, asked),
+            (3, GLASS, new),
+            (4, MOSS, old),
+            (5, HOLLOW, last),
+        ] {
+            service.starts(nth, name, 1, secs(nth as u64 - 1)).await;
+            ended(handle).await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oldest_background_gets_ninth_send_in_a_busy_bucket() {
+        let service = Service::start();
+        ended(service.ask(GLASS, Interactive)).await.unwrap();
+        let oldest = service.queue(MOSS, Background).await;
+        for n in 1..=8 {
+            let request = service.queue(FERN, Interactive).await;
+            service.starts(n + 1, FERN, 1, secs(n as u64)).await;
+            ended(request).await.unwrap();
+        }
+        let last = service.queue(HOLLOW, Interactive).await;
+        service.starts(10, MOSS, 1, secs(9)).await;
+        ended(oldest).await.unwrap();
+        service.starts(11, HOLLOW, 1, secs(10)).await;
+        ended(last).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn search_wait_does_not_earn_a_turn_while_ineligible() {
+        let gate = Gate::new("Tin Weather", Duration::ZERO, 1, &[], Duration::ZERO);
+        let mut first = gate.join(Background, Zone::Global);
+        let mut send = first.turn(None).await.unwrap().unwrap();
+        send.refused(Zone::Search, Some(secs(5))).await;
+        drop(send);
+        let mut search = gate.join(Background, Zone::Search);
+        let mut waiting = std::pin::pin!(search.turn(None));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("search should be cooling down"),
+            () = std::future::ready(()) => {}
+        }
+        let mut other = gate.join(Interactive, Zone::Global);
+        for _ in 0..9 {
+            drop(other.turn(None).await.unwrap().unwrap());
+        }
+        tokio::time::advance(secs(5)).await;
+        drop(in_time(other.turn(None)).await.unwrap().unwrap().unwrap());
+        drop(waiting.await.unwrap().unwrap());
+    }
+
+    #[derive(Debug, Default)]
+    struct Outcomes(std::sync::Mutex<Vec<bool>>);
+
+    impl Control for Outcomes {
+        fn check(&self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn wait(&self, _: bool, _: Instant) -> crate::BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn outcome(&self, error: Option<&Error>) -> crate::BoxFuture<'static, ()> {
+            self.0.lock().unwrap().push(error.is_none());
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_that_outlasts_the_caller_counts_once() {
+        let service = Service::start();
+        let client = &service.client;
+        let outcomes = Arc::new(Outcomes::default());
+        client
+            .gate
+            .bind(outcomes.clone(), service.began, service.began);
+        service.refuse(MOSS, 429, &[("Retry-After", "120")]);
+        for _ in 0..2 {
+            let result = client.operation(look_up(client, MOSS, Interactive)).await;
+            assert!(result.unwrap_err().is_busy());
+        }
+        assert_eq!(service.fake.seen().len(), 1);
+        assert_eq!(*outcomes.0.lock().unwrap(), [false]);
+    }
+
+    /// Asks as a hub does, whose gate has a control, and gives what it was told.
+    async fn hub_asks(service: &Service, zone: Zone, priority: Priority) -> (Error, Vec<bool>) {
+        let outcomes = Arc::new(Outcomes::default());
+        let (client, began) = (Arc::clone(&service.client), service.began);
+        client.gate.bind(outcomes.clone(), began, began);
+        let asking = tokio::spawn(async move {
+            let place = client.gate.join(priority, zone);
+            let mut lookup = Lookup {
+                client: &client,
+                place,
+            };
+            let page = path(MOSS, 1);
+            client.operation(lookup.get(&page, 1024)).await.map(|_| 1)
+        });
+        // The clock moves only while the lookup waits for its next turn.
+        let rests = || service.running() == 0 && service.waiting(priority) == 1;
+        loop {
+            until("ended the request", || asking.is_finished() || rests()).await;
+            if asking.is_finished() {
+                break;
+            }
+            tokio::time::advance(secs(1)).await;
+        }
+        let failed = ended(asking).await.unwrap_err();
+        let counted = outcomes.0.lock().unwrap().clone();
+        (failed, counted)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_that_begins_a_long_cooldown_is_on_hold_and_counted() {
+        for zone in ["global", "search"] {
+            for priority in [Interactive, InView, Background] {
+                let service = Service::start();
+                let headers = [("Retry-After", "120"), ("X-RateLimit-Zone", zone)];
+                service.refuse(MOSS, 429, &headers);
+                let (failed, counted) = hub_asks(&service, Zone::Search, priority).await;
+                assert!(failed.is_held() && failed.is_busy(), "{zone} {priority:?}");
+                assert_eq!(failed.retry_after(), Some(secs(120)));
+                assert!(failed.to_string().contains("is busy (429"), "{failed}");
+                assert_eq!(counted, [false]);
+                // Nothing is sent before it is over, so nothing more is counted.
+                let mut again = service.client.join_search(priority);
+                let held = again.get(&path(FERN, 1), 1024).await.unwrap_err();
+                assert!(held.is_held() && held.is_busy());
+                assert_eq!(held.retry_after(), Some(secs(120)));
+                assert_eq!(service.fake.seen().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_behind_a_spent_quota_is_on_hold_and_not_counted() {
+        let service = Service::start();
+        let outcomes = Arc::new(Outcomes::default());
+        let began = service.began;
+        service.client.gate.bind(outcomes.clone(), began, began);
+        let spent = [
+            JSON[0],
+            ("X-RateLimit-Remaining", "0"),
+            ("Retry-After", "60"),
+        ];
+        service.fake.reply(path(MOSS, 1), 200, &spent, MORE);
+        let client = Arc::clone(&service.client);
+        let pages = async move { client.operation(look_up(&client, MOSS, Background)).await };
+        let failed = ended(tokio::spawn(pages)).await.unwrap_err();
+        assert!(failed.is_held());
+        assert_eq!(failed.retry_after(), Some(secs(60)));
+        assert!(outcomes.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_and_spent_attempts_are_not_on_hold() {
+        for (status, wait, sends) in [(500, "120", 1), (502, "1", 2), (429, "1", 5)] {
+            let service = Service::start();
+            let headers = [("Retry-After", wait)];
+            service.fake.reply(path(MOSS, 1), status, &headers, "");
+            let (failed, counted) = hub_asks(&service, Zone::Global, Background).await;
+            assert!(!failed.is_held() && failed.is_busy(), "{status}");
+            assert_eq!(service.fake.seen().len(), sends, "{status}");
+            assert_eq!(counted, [false]);
+        }
+    }
+
+    /// Counts the warnings of the thread that it is the default of.
+    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+            *of.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The first reply has quota left, so its reset is no wait.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_wait_that_applies_is_said_to_be_limited() {
+        // With another beside it, tracing asks each whether it wants an event, and
+        // not only the default of the thread that comes by first.
+        let _another = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let warned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _logs = tracing::subscriber::set_default(Warnings(warned.clone()));
+        const WEEK: (&str, &str) = ("X-RateLimit-Reset-In", "604800");
+        for (status, left, is_applied, warnings) in [
+            (200, "5", false, 0),
+            (200, "0", true, 1),
+            (429, "0", true, 1),
+            (500, "0", true, 1),
+        ] {
+            warned.store(0, std::sync::atomic::Ordering::Relaxed);
+            let service = Service::start();
+            let headers = [JSON[0], ("X-RateLimit-Remaining", left), WEEK];
+            service.fake.reply(path(MOSS, 1), status, &headers, "{}");
+            let answer = ended(service.ask(MOSS, Interactive)).await;
+            assert_eq!(answer.is_ok(), status == 200);
+            let rest = service.client.gate.rests(Zone::Global);
+            assert_eq!(rest > secs(3600), is_applied, "{status}, {left}");
+            let warned = warned.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(warned, warnings, "{status}, {left}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_send_does_not_report_an_outage() {
+        let service = Service::start();
+        let client = Arc::clone(&service.client);
+        let outcomes = Arc::new(Outcomes::default());
+        client
+            .gate
+            .bind(outcomes.clone(), service.began, service.began);
+        let _held = service.fake.hold(&path(MOSS, 1));
+        let active =
+            tokio::spawn(
+                async move { client.operation(look_up(&client, MOSS, Interactive)).await },
+            );
+        service.sees(1, MOSS, 1).await;
+        service.client.stop();
+        assert!(active.await.unwrap().is_err());
+        assert!(outcomes.0.lock().unwrap().is_empty());
+        assert_eq!(service.running(), 0);
     }
 }

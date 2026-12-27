@@ -7,6 +7,7 @@
 --   0001_initial  53e3c3c9ff63344087fbf7b005326110661c290d26aac6bd5fb82335f4b2a96b
 --   0002_server_typed_columns  997f433c9e65f62f4d9334bf6cb106d9cbce3d6568bc77112c353197adb4b242
 --   0003_picture_cache  8858a0579759194ecc6fecabd26fc7c537641a4bb47a2e5cada925d073618998
+--   0004_provider_state  2e0176e6efcdf14125432a75acb0bc5ee2999c54a9b7897efe3549a70f853dec
 
 CREATE TABLE schema_migration (
   version       INTEGER PRIMARY KEY,
@@ -343,3 +344,25 @@ CREATE TABLE picture_cache (
 ) STRICT;
 
 CREATE INDEX picture_cache_lru ON picture_cache (last_used_at_ms, content_hash);
+
+CREATE TABLE provider_pause (
+  provider TEXT PRIMARY KEY CHECK (length(provider) > 0)
+) STRICT;
+
+CREATE TABLE provider_wait (
+  bucket TEXT NOT NULL CHECK (length(bucket) > 0),
+  cause TEXT NOT NULL CHECK (cause IN ('provider', 'search', 'hub')),
+  until_ms INTEGER NOT NULL,
+  PRIMARY KEY (bucket, cause)
+) STRICT;
+
+CREATE TABLE provider_attempt (
+  subject TEXT NOT NULL CHECK (length(subject) > 0),
+  provider TEXT NOT NULL CHECK (length(provider) > 0),
+  operation TEXT NOT NULL CHECK (length(operation) > 0),
+  input_version BLOB NOT NULL CHECK (length(input_version) > 0),
+  failed_at_ms INTEGER NOT NULL,
+  failure TEXT NOT NULL CHECK (length(failure) > 0),
+  retry_at_ms INTEGER NOT NULL CHECK (retry_at_ms >= failed_at_ms),
+  PRIMARY KEY (subject, provider, operation, input_version)
+) STRICT;

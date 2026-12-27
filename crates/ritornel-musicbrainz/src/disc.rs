@@ -188,7 +188,7 @@ impl DiscSource for MusicBrainz {
         disc_id: &'a str,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<DiscRelease>, Error>> {
-        Box::pin(async move {
+        self.client.operation(async move {
             let reply = self.ask_disc(&self.disc(disc_id), priority).await?;
             let disc_id = disc_id.to_owned();
             tokio::task::spawn_blocking(move || read_disc(&disc_id, &reply))
@@ -202,7 +202,7 @@ impl DiscSource for MusicBrainz {
         toc: &'a Toc,
         priority: Priority,
     ) -> BoxFuture<'a, Result<CloseReleases, Error>> {
-        Box::pin(self.ask_close(toc, priority))
+        self.client.operation(self.ask_close(toc, priority))
     }
 }
 

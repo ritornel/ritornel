@@ -229,6 +229,10 @@ impl Image {
 }
 
 impl PictureSource for CoverArtArchive {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &DESCRIPTION
     }
@@ -242,7 +246,7 @@ impl PictureSource for CoverArtArchive {
         key: &'a PictureKey,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        Box::pin(self.ask(key, priority))
+        self.client.operation(self.ask(key, priority))
     }
 
     fn download<'a>(
@@ -250,7 +254,8 @@ impl PictureSource for CoverArtArchive {
         offer: &'a PictureOffer,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<Download>, Error>> {
-        Box::pin(self.largest(&offer.address, priority))
+        self.client
+            .operation(self.largest(&offer.address, priority))
     }
 
     /// An offer once had the address of a copy, which says nothing of the upload. One that

@@ -49,7 +49,7 @@ impl SubjectSource for MusicBrainz {
         artist: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<SubjectLinks>, Error>> {
-        Box::pin(self.subject_links(artist, priority))
+        self.client.operation(self.subject_links(artist, priority))
     }
 }
 

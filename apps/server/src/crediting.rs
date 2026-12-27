@@ -28,14 +28,13 @@ use ritornel_engine::{Error, Job, JobCancel, LibraryStore, Progress};
 use ritornel_source::{
     CreditSource, Edition, Error as SourceError, Evidence, ExternalId, Priority, ReleaseCredits,
 };
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{
-    Doing, End, Handover, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of, carried, finish,
-    start_job,
+    Doing, End, Handover, RETRY_AFTER, Running, cancel_of, carried, finish, start_job,
 };
 use progress::{AlbumProgress, Reach, Side, Word};
 
@@ -51,7 +50,7 @@ pub(crate) struct CreditServices {
     /// recordings is asked about the release that an album is matched to. One
     /// that gives editions is asked about those that are found by what that
     /// release links to.
-    sources: Vec<Arc<dyn CreditSource>>,
+    pub(crate) sources: Vec<Arc<dyn CreditSource>>,
     /// The keys of those that the settings say are not to be asked. What one of
     /// them said before still counts.
     off: BTreeSet<Key>,
@@ -261,8 +260,6 @@ pub(crate) struct Crediting {
     wakes: watch::Sender<u64>,
     /// Artwork goes by it too: a service that is down is down for both.
     pub(crate) trouble: Mutex<Trouble>,
-    /// Held by whoever asks a service, for [`turn`].
-    turns: Mutex<BTreeMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// What is stored and turned out to be damaged. It counts as never asked for.
     damaged: Mutex<BTreeSet<Subject>>,
     /// The choices, by match and source, that a page found not to hold. They are
@@ -333,26 +330,48 @@ pub(crate) struct Trouble {
     /// later, after those that did not fail, so that albums that always fail
     /// keep no other waiting.
     failed: BTreeMap<(Key, Identifier), Instant>,
+    /// The albums that a job left unfinished as a service asked for a rest. What is
+    /// left of them is no new work, however often it asks for another.
+    deferred: BTreeSet<Identifier>,
     /// How many requests in a row each service gave no usable answer to.
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
     unanswered: BTreeMap<Key, u32>,
     /// Until when a service is left alone that answered none of five in a row.
-    rests: BTreeMap<Key, Instant>,
+    pub(crate) rests: BTreeMap<Key, Instant>,
+    /// A provider cooldown applies independently of the hub circuit.
+    pub(crate) provider: BTreeMap<Key, Instant>,
+    pub(crate) pauses: ritornel_engine::provider_state::Pauses,
     /// Those that were left alone and have given no usable answer since.
     out: BTreeSet<Key>,
     /// Those that refused the listener's credential. It is read when the server
     /// starts, so nothing is asked with it again before that.
-    denied: BTreeSet<Key>,
+    pub(crate) denied: BTreeSet<Key>,
+}
+
+fn token_refusal(error: &SourceError) -> String {
+    format!("{error}: its token is not used again until the server restarts")
 }
 
 impl Trouble {
-    /// From when on a service may be asked, which is `now` when nothing is in
-    /// the way. `None` is never.
-    pub(crate) fn opens(&self, now: Instant, service: &str) -> Option<Instant> {
-        if self.denied.contains(service) {
+    /// The hub can stop requests independently of a provider's quota.
+    pub(crate) fn hub_opens(&self, now: Instant, service: &str) -> Option<Instant> {
+        if self.pauses.contains(service) || self.denied.contains(service) {
             return None;
         }
-        let rests = self.rests.get(service).copied();
-        Some(rests.filter(|until| *until > now).unwrap_or(now))
+        Some(self.rests.get(service).copied().unwrap_or(now).max(now))
+    }
+
+    /// Leave short waits to the gate. A longer one frees the worker for other services.
+    pub(crate) fn opens(&self, now: Instant, service: &str) -> Option<Instant> {
+        let hub = self.hub_opens(now, service)?;
+        Some(hub.max(self.provider_wait(now, service).unwrap_or(now)))
+    }
+
+    pub(crate) fn provider_wait(&self, now: Instant, service: &str) -> Option<Instant> {
+        self.provider
+            .get(service)
+            .copied()
+            .filter(|at| *at > now + ritornel_source::LISTENER_WAITS)
     }
 
     /// The same for what it is to be asked about one album.
@@ -365,26 +384,25 @@ impl Trouble {
     /// Counts what came of a request, which may be that the service refuses the
     /// listener's credential. Says why the service is left alone from here on, if
     /// it is.
-    fn count<T>(
+    #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+    fn count(
         &mut self,
         service: Key,
         is_refusal: bool,
-        said: &Result<T, SourceError>,
+        error: Option<&SourceError>,
     ) -> Option<String> {
         let unanswered = self.unanswered.entry(service).or_default();
-        let Err(error) = said else {
+        let Some(error) = error else {
             *unanswered = 0;
             self.out.remove(service);
             return None;
         };
         if is_refusal {
             self.denied.insert(service);
-            return Some(format!(
-                "{error}: its token is not used again until the server restarts"
-            ));
+            return Some(token_refusal(error));
         }
         *unanswered += 1;
-        if *unanswered < UNANSWERED_IN_A_ROW {
+        if *unanswered < crate::lookup_job::UNANSWERED_IN_A_ROW {
             return None;
         }
         *unanswered = 0;
@@ -394,30 +412,19 @@ impl Trouble {
     }
 }
 
-/// Waits for the turn to ask a service, which credits and covers may both do. It is
-/// kept until [`note_answer`] has counted what came of the request. So nothing that
-/// waited is sent once the answer before it has ended what is asked of the service.
-/// `None` when the service is not to be asked by then.
-pub(crate) async fn turn(core: &Core, service: Key) -> Option<OwnedMutexGuard<()>> {
-    let turn = Arc::clone(lock(&core.crediting().turns).entry(service).or_default());
-    let turn = turn.lock_owned().await;
-    let now = Instant::now();
-    let is_open = lock(&core.crediting().trouble).opens(now, service) == Some(now);
-    is_open.then_some(turn)
-}
-
 /// Counts what came of a request to a service, as [`Trouble`] does, and tells
 /// clients when the service is left alone from here on, and when no longer. Says
 /// why, if it is.
-pub(crate) fn note_answer<T>(
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+pub(crate) fn note_answer(
     core: &Core,
     service: Key,
     is_refusal: bool,
-    said: &Result<T, SourceError>,
+    error: Option<&SourceError>,
 ) -> Option<String> {
     let (outage, rests_until) = {
         let mut trouble = lock(&core.crediting().trouble);
-        let outage = trouble.count(service, is_refusal, said);
+        let outage = trouble.count(service, is_refusal, error);
         // A refused token leaves the time of an earlier rest, which is over.
         let rest = trouble.rests.get(service).copied();
         (outage, rest.filter(|until| *until > Instant::now()))
@@ -429,12 +436,6 @@ pub(crate) fn note_answer<T>(
         }
     }
     outage
-}
-
-/// Whether a source refuses the listener's credential. The one of recordings is
-/// asked without any, and what it refuses is an outage.
-fn is_refusal(source: &dyn CreditSource, error: &SourceError) -> bool {
-    error.is_denied() && gives_editions(source)
 }
 
 /// The albums, and what is known of what is stored about them.
@@ -516,6 +517,7 @@ impl<'a> Glance<'a> {
             (_, Some(source)) => {
                 let opens = self.trouble.opens_for(self.now, key_of(source), &album.to);
                 match opens {
+                    None if self.trouble.pauses.contains(key) => Reach::Paused,
                     None => Reach::Refused,
                     Some(at) if at > self.now => Reach::Later,
                     Some(_) => Reach::Now,
@@ -627,6 +629,10 @@ pub(crate) fn tally(core: &Core, library: &LibraryStore, keys: &[Key]) -> Result
         outstanding,
     });
     let mut rests = glance.trouble.rests.clone();
+    for (&key, &until) in &glance.trouble.provider {
+        let at = rests.entry(key).or_insert(until);
+        *at = (*at).max(until);
+    }
     rests.retain(|_, until| *until > glance.now);
     Ok(Tally {
         albums,
@@ -721,8 +727,9 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
     let Credited {
         albums, artless, ..
     } = credited;
-    let trouble = lock(&core.crediting().trouble);
+    let mut trouble = lock(&core.crediting().trouble);
     let mut left = Left::default();
+    let mut unfinished = BTreeSet::new();
     let now = Instant::now();
     for source in &services.sources {
         let first = left.now.len();
@@ -731,9 +738,11 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
             if !services.is_left(&**source, album, &stored) {
                 continue;
             }
+            unfinished.insert(&album.to);
             match trouble.opens_for(now, key, &album.to) {
                 Some(at) if at <= now => {
                     left.is_new |= !trouble.out.contains(key)
+                        && !trouble.deferred.contains(&album.to)
                         && !trouble.failed.contains_key(&(key, album.to.clone()));
                     left.now.push((Arc::clone(source), album.clone()));
                 }
@@ -751,6 +760,7 @@ fn left(core: &Core, library: &LibraryStore) -> Result<(Left, Stored), Error> {
             });
         }
     }
+    trouble.deferred.retain(|album| unfinished.contains(album));
     let is_looked_at = |album: &Matched| looked_at.as_ref() == Some(&album.to);
     left.now.sort_by_key(|(_, album)| !is_looked_at(album));
     // It keeps the others waiting only while there is something to ask.
@@ -972,7 +982,7 @@ impl Pass {
     async fn fetch_all(&mut self) -> Result<(), End> {
         loop {
             let woken = *self.wakes.borrow_and_update();
-            let (left, there) = self.running.library(left).await?;
+            let (mut left, there) = self.running.library(left).await?;
             self.there = there;
             let progress = &mut self.running.progress;
             progress.total = Some(progress.done + left.now.len() as i64);
@@ -986,16 +996,16 @@ impl Pass {
             let was_out = self.trouble().out.contains(first);
             // What a release says opens its editions, so it is all read again
             // before another source is asked.
-            for (source, album) in left.now {
-                let is_same = key_of(&*source) == first;
-                if !is_same || !self.is_open(&*source) || *self.wakes.borrow() != woken {
+            left.now.retain(|(source, _)| key_of(&**source) == first);
+            for (source, album) in &left.now {
+                if !self.is_open(&**source) || *self.wakes.borrow() != woken {
                     break;
                 }
-                self.fetch(&*source, &album).await?;
+                self.fetch(&**source, album).await?;
                 if self.looked_at().as_ref() == Some(&album.to) {
                     // Whoever looks at it is told at once, and its editions go
                     // before what is left of the other albums.
-                    self.tell(Some(album.to)).await?;
+                    self.tell(Some(album.to.clone())).await?;
                     break;
                 }
                 if self.told_at.elapsed() >= TELL_EVERY {
@@ -1004,6 +1014,19 @@ impl Pass {
                 if was_out && !self.trouble().out.contains(first) {
                     break;
                 }
+            }
+            // What a cooldown leaves of these is no new work when it ends. What an
+            // outage or a pause leaves has a job once the service answers again, also
+            // where its first answer begins a cooldown.
+            let mut trouble = self.trouble();
+            let now = Instant::now();
+            if !was_out
+                && !trouble.out.contains(first)
+                && trouble.hub_opens(now, first).is_some()
+                && trouble.provider_wait(now, first).is_some()
+            {
+                let cut_off = left.now.into_iter().map(|(_, album)| album.to);
+                trouble.deferred.extend(cut_off);
             }
         }
     }
@@ -1236,7 +1259,7 @@ impl Pass {
         else {
             return Ok(None);
         };
-        let listed = lister.editions_of(master, Priority::Background);
+        let listed = lister.editions_of(master, self.priority(album));
         let said = match self.request(source, album, listed).await {
             Ok(Some(editions)) => return Ok(Some(editions)),
             Ok(None) => Said::Absent,
@@ -1263,7 +1286,7 @@ impl Pass {
             return Ok(());
         }
         let asked = external(id);
-        let said = source.release_credits(&asked, Priority::Background);
+        let said = source.release_credits(&asked, self.priority(album));
         let said = match self.request(source, album, said).await {
             Ok(said) => {
                 let description = source.credit_description();
@@ -1283,6 +1306,14 @@ impl Pass {
         Ok(())
     }
 
+    fn priority(&self, album: &Matched) -> Priority {
+        if self.looked_at().as_ref() == Some(&album.to) {
+            Priority::InView
+        } else {
+            Priority::Background
+        }
+    }
+
     /// Asks a source something about an album, for as long as the job goes on and
     /// the album is matched to its release. That may take several requests. What
     /// is under way when either ends is dropped, and no other is sent.
@@ -1297,11 +1328,7 @@ impl Pass {
         if !self.is_open(source) || !is_first {
             return Err(Cut::Later);
         }
-        let core = Arc::clone(&self.running.core);
-        let mut said = pin!(async {
-            let turn = turn(&core, key_of(source)).await?;
-            Some((said.await, turn))
-        });
+        let mut said = pin!(said);
         let said = loop {
             tokio::select! {
                 // What may end it is looked at first, each time this goes on.
@@ -1318,18 +1345,22 @@ impl Pass {
                 return Err(Cut::Later);
             }
         };
-        let Some((said, turn)) = said else {
-            return Err(Cut::Later);
-        };
-        let is_refusal = matches!(&said, Err(error) if is_refusal(source, error));
-        let outage = note_answer(&core, key_of(source), is_refusal, &said);
-        drop(turn);
-        self.outage = outage.or(self.outage.take());
-        match said {
-            // That is said once, and is no failure of the album's.
-            Err(_) if is_refusal => Err(Cut::Later),
-            said => said.map_err(Cut::Failed),
+        if let Err(error) = &said {
+            let now = Instant::now();
+            let opens = self.trouble().hub_opens(now, key_of(source));
+            if opens.is_some_and(|at| at > now) {
+                self.outage = Some(error.to_string());
+            }
+            if error.is_held() {
+                return Err(Cut::Later);
+            }
+            let providers = &self.running.core.services.providers;
+            if error.is_denied() && providers.takes_token(key_of(source)) {
+                self.outage = Some(token_refusal(error));
+                return Err(Cut::Later);
+            }
         }
+        said.map_err(Cut::Failed)
     }
 
     /// What is stored about a release, if it is anything of use. One that is

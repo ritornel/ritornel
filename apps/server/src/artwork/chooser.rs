@@ -202,7 +202,9 @@ fn in_the_way(
         });
     };
     let now = Instant::now();
-    match lock(&core.crediting().trouble).opens(now, service.description().key) {
+    let trouble = lock(&core.crediting().trouble);
+    match trouble.opens(now, service.description().key) {
+        None if trouble.pauses.contains(source) => Some(ArtworkKeyState::NotNow),
         None => Some(ArtworkKeyState::TokenRefused),
         Some(_) if !is_taken => Some(ArtworkKeyState::Off),
         Some(at) if at > now => Some(ArtworkKeyState::NotNow),

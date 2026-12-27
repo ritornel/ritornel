@@ -25,6 +25,8 @@
     )
 )]
 
+#[cfg(any(feature = "musicbrainz", feature = "itunes"))]
+mod admission;
 mod artwork;
 mod awake;
 mod backup;

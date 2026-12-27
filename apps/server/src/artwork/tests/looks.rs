@@ -150,6 +150,36 @@ async fn failure_is_told_and_ends_the_look() {
 }
 
 #[tokio::test]
+async fn short_cooldown_keeps_the_explicit_look_alive() {
+    let fakes = Fakes::start();
+    fakes.describes(1, "CD");
+    let release = format!("release/{}", release_id(1));
+    let headers = [("X-RateLimit-Remaining", "0"), ("Retry-After", "15")];
+    fakes
+        .archive
+        .reply(release, 404, &headers, "No cover art found for release");
+    fakes.has_fronts(&format!("release-group/{}", group_id(1)), &[("1", BLUE)]);
+    let mut rig = matched(1, fakes).await;
+    let own = rig.scratch.path().join("music/Album 1/cover.png");
+    std::fs::write(own, png(RED)).unwrap();
+    rig.start_without_covers();
+    rig.rescan();
+    until("scanned", || rig.page(1).tile.image_id.is_some()).await;
+    rig.start_covers();
+    rig.settled().await;
+    assert!(rig.look(1));
+    until("first answer", || {
+        states(&rig.chooser(1))[0] == "release not_there"
+    })
+    .await;
+    assert_eq!(rig.fakes.asked_archive().len(), 1);
+    rig.pass_time(Duration::from_secs(16)).await;
+    rig.look_is_over(1).await;
+    assert_eq!(states(&rig.chooser(1))[1], "release_group there");
+    rig.stop().await;
+}
+
+#[tokio::test]
 async fn services_that_are_not_asked_say_why() {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
@@ -188,7 +218,7 @@ async fn refused_token_is_told() {
     fakes.prints(1, Some(BLUE));
     let rig = matched(1, fakes).await;
     let refused: Result<(), _> = Err(SourceError::source("the token is refused"));
-    note_answer(&rig.core, "discogs", true, &refused);
+    crate::crediting::note_answer(&rig.core, "discogs", true, refused.as_ref().err());
     let offers = rig.chooser(1);
     assert_eq!(states(&offers)[4], "linked_release token_refused");
 }
