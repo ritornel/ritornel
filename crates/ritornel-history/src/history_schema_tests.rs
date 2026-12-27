@@ -245,6 +245,44 @@ fn rebuild_batch_searches_play_ids_by_range() {
     }
 }
 
+/// An artist's records are found from the artist, so that finding every name
+/// heard again does not read every release for each.
+#[test]
+fn records_of_an_artist_are_searched_by_their_credits() {
+    let connection = library();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 600)
+             INSERT INTO artist (id, public_uuid, rev) SELECT n, randomblob(16), 1 FROM seq;
+             INSERT INTO artist_credit (id, display_text, rev) SELECT id, 'name', 1 FROM artist;
+             INSERT INTO artist_credit_name
+               (artist_credit_id, position, artist_id, credited_name, rev)
+             SELECT id, 0, id, 'name', 1 FROM artist;
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, display_artist_credit_id, rev)
+             SELECT 1000 + id, randomblob(16), 2000 + id, 2000 + id, id, 1 FROM artist;
+             INSERT INTO heard_album (release_group_id, rev) SELECT 2000 + id, 1 FROM artist;
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             SELECT id, 'artist', id + 1, 1 FROM artist WHERE id % 3 = 0 AND id < 600;",
+        )
+        .unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            connection.execute_batch("ANALYZE").unwrap();
+        }
+        let steps = plan(&connection, &crate::history_heard::records_of_sql());
+        for searched in [
+            "INDEX artist_credit_name_artist (artist_id=?)",
+            "INDEX release_display_artist_credit (display_artist_credit_id=?)",
+        ] {
+            assert!(
+                steps.iter().any(|step| step.contains(searched)),
+                "{searched} unused, analyzed {analyzed}: {steps:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn run_holds_streams_alone() {
     let connection = library();
