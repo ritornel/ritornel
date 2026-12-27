@@ -777,6 +777,7 @@ impl Shell {
     /// closes (`MainWindow::on_release`).
     fn close_window(&mut self, cx: &mut gpui::App) {
         self.artwork.update(cx, |artwork, _| artwork.close_window());
+        ritornel_ui::OverlayHost::dismiss_in(self.window_id, cx);
         self.release_carry(cx);
         self.tints.clear();
         // Reset window-local panel state so a reopened window starts fresh
@@ -806,12 +807,14 @@ impl Shell {
             .map_or_else(|| self.focus.clone(), |(l, _)| l.read(cx).focus.clone())
     }
 
-    fn in_text_field(&self, window: &Window, cx: &gpui::App) -> bool {
+    pub(crate) fn in_text_field(&self, window: &Window, cx: &gpui::App) -> bool {
         self.search.read(cx).focused(window, cx)
             || (matches!(self.pages.current(), Page::Library { .. })
                 && self.wall.read(cx).filter_typing(window, cx))
             || (matches!(self.pages.current(), Page::History(_))
                 && self.history.read(cx).typing(window, cx))
+            || matches!(self.pages.current(), Page::Album { album, .. }
+                if album.read(cx).identify_typing(window, cx))
             || matches!(self.pages.current(), Page::Devices(d) if d.read(cx).typing(window, cx))
     }
 

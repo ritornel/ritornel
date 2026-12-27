@@ -17,6 +17,65 @@ use ritornel_contract::{
 
 use crate::words::thousands;
 
+pub(super) fn lookups(status: &ritornel_contract::LookupsStatus, clock: &Clock) -> String {
+    use ritornel_contract::LookupState;
+
+    let stage = &status.identification;
+    let activity = &stage.activity;
+    if activity.state == LookupState::Off {
+        return "Off".into();
+    }
+    let rest = status
+        .services
+        .iter()
+        .find(|service| service.key == "musicbrainz")
+        .and_then(|service| service.resting.as_ref());
+    let number = |n: u32| thousands(u64::from(n));
+    let mut line = if rest.is_some() {
+        "MusicBrainz not answering".into()
+    } else if activity.state == LookupState::Waiting {
+        match_counts(stage)
+    } else if let Some(left) = stage.outstanding.filter(|n| *n > 0) {
+        return format!("Looking up albums · {} to go", number(left));
+    } else if stage.outstanding.is_none() || activity.state == LookupState::Running {
+        return "Looking up albums…".into();
+    } else {
+        return match_counts(stage);
+    };
+    if let Some(at) = activity
+        .next_at_ms
+        .or_else(|| rest.map(|rest| rest.ends_at_ms))
+        .and_then(|ms| i64::try_from(ms).ok())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+    {
+        let at = at.to_zoned_datetime(clock.zone.clone());
+        line.push_str(" · next try at ");
+        line.push_str(&time_of_day(at.time(), clock.style));
+    }
+    line
+}
+
+fn match_counts(stage: &ritornel_contract::IdentificationStage) -> String {
+    use ritornel_contract::IdentificationOutcome as Outcome;
+    let number = |n: u32| thousands(u64::from(n));
+    let (mut matched, mut review) = (0, 0);
+    for decision in &stage.decisions {
+        match decision.outcome {
+            Outcome::Attached | Outcome::Chosen => matched += decision.count,
+            Outcome::Suggested | Outcome::Tie => review += decision.count,
+            _ => {}
+        }
+    }
+    let unmatched = stage.releases.saturating_sub(matched + review);
+    let need = if review == 1 { "needs" } else { "need" };
+    format!(
+        "{} matched · {} {need} review · {} unmatched",
+        number(matched),
+        number(review),
+        number(unmatched)
+    )
+}
+
 /// How a locale writes a time and a day, as far as these lines show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Style {
@@ -101,14 +160,8 @@ fn written_day(date: Date, year: bool, style: Style) -> String {
     }
 }
 
-/// A moment, near now: "today at 14:02", "yesterday at 9:15", "17 Nov at
-/// 14:02", "17 Nov 2025 at 14:02".
-pub(crate) fn when(ms: i64, clock: &Clock) -> String {
-    let Ok(at) = Timestamp::from_millisecond(ms) else {
-        return String::new();
-    };
-    let at = at.to_zoned_datetime(clock.zone.clone());
-    let time = if clock.style.hour12 {
+fn time_of_day(at: jiff::civil::Time, style: Style) -> String {
+    if style.hour12 {
         let hour = match at.hour() % 12 {
             0 => 12,
             hour => hour,
@@ -119,7 +172,17 @@ pub(crate) fn when(ms: i64, clock: &Clock) -> String {
         format!("{hour}:{:02} {half}", at.minute())
     } else {
         format!("{}:{:02}", at.hour(), at.minute())
+    }
+}
+
+/// A moment, near now: "today at 14:02", "yesterday at 9:15", "17 Nov at
+/// 14:02", "17 Nov 2025 at 14:02".
+pub(crate) fn when(ms: i64, clock: &Clock) -> String {
+    let Ok(at) = Timestamp::from_millisecond(ms) else {
+        return String::new();
     };
+    let at = at.to_zoned_datetime(clock.zone.clone());
+    let time = time_of_day(at.time(), clock.style);
     let day = at.date();
     let today = clock.date(clock.now).unwrap_or(day);
     let days = today.until(day).map_or(0, |span| span.get_days());

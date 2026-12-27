@@ -192,10 +192,13 @@ impl EventEmitter<LinkEvent> for Link {}
 pub(crate) struct OffersChanged;
 impl EventEmitter<OffersChanged> for Link {}
 
-/// The credits of some album may have changed, and nothing else that a page shows
-/// has. It is apart from `LinkEvent`, as only an album's page has anything to read
-/// again. An event that says more is a `LinkEvent` as it came.
-pub(crate) struct CreditsChanged;
+/// The matches or credits of some albums may have changed, and nothing else that
+/// an ordinary library page shows. Only a change to identification also affects
+/// lookup counts and lists filtered by match, and it brings its library revision.
+#[derive(Default)]
+pub(crate) struct CreditsChanged {
+    pub identification: Option<u64>,
+}
 
 impl EventEmitter<CreditsChanged> for Link {}
 
@@ -601,7 +604,11 @@ impl Link {
             if let Event::Library(change) = &event
                 && change.changed.iter().any(is_of_credits)
             {
-                cx.emit(CreditsChanged);
+                let identification = change
+                    .changed
+                    .contains(&LibraryChange::Identification)
+                    .then_some(change.library_revision);
+                cx.emit(CreditsChanged { identification });
             }
             return;
         }
@@ -1194,7 +1201,7 @@ mod tests {
             });
             let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
             let hears = Rc::clone(&heard);
-            let credits = Rc::new(Cell::new(0));
+            let credits = Rc::new(std::cell::RefCell::new(Vec::new()));
             let counts = Rc::clone(&credits);
             let link = cx.update(unlinked);
             let _sub = cx.update(|cx| {
@@ -1206,8 +1213,8 @@ mod tests {
                 })
             });
             let _credited = cx.update(|cx| {
-                cx.subscribe(&link, move |_, _: &CreditsChanged, _| {
-                    counts.set(counts.get() + 1)
+                cx.subscribe(&link, move |_, hint: &CreditsChanged, _| {
+                    counts.borrow_mut().push(hint.identification)
                 })
             });
             let offers = Rc::new(Cell::new(0));
@@ -1227,6 +1234,7 @@ mod tests {
                 json!(["membership"]),
                 json!(["credits", "artwork_offers"]),
                 json!(["artwork_offers"]),
+                json!(["identification", "artwork_offers"]),
                 json!([]),
             ];
             rt().block_on(async {
@@ -1240,7 +1248,7 @@ mod tests {
                 }
             });
             wait_for(cx, |_| {
-                heard.borrow().last().is_some_and(|last| last.0 == 9)
+                heard.borrow().last().is_some_and(|last| last.0 == 10)
             });
             let expected = [
                 (
@@ -1249,11 +1257,11 @@ mod tests {
                 ),
                 (5, vec![LibraryChange::Stats, LibraryChange::Credits]),
                 (6, vec![LibraryChange::Membership]),
-                (9, vec![]),
+                (10, vec![]),
             ];
             assert_eq!(*heard.borrow(), expected);
-            assert_eq!(credits.get(), 4);
-            assert_eq!(offers.get(), 2);
+            assert_eq!(*credits.borrow(), [Some(1), None, Some(4), None, Some(9)]);
+            assert_eq!(offers.get(), 3);
         }
     }
 }

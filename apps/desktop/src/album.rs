@@ -49,6 +49,7 @@ use crate::wall::{PLAYER_BAR, TITLE_BAR, TileRow, viewport_of};
 use crate::words::{self, AlbumColumns, COLUMN_GAP, album_columns, pictured};
 
 mod credits;
+mod identify;
 
 const MEASURE: f32 = 1400.;
 const COVER_TOP: f32 = 30.;
@@ -139,6 +140,7 @@ pub(crate) struct Album {
     history: Option<HistoryOf>,
     more: Vec<AlbumTile>,
     credits: credits::Credits,
+    identify: Option<identify::Sheet>,
     more_covers: crate::covers::ImageCache,
     fetches: crate::covers::FetchBag,
     revision: u64,
@@ -196,7 +198,7 @@ impl Album {
             }
             let plays_only = match event {
                 LinkEvent::Connected(net) => {
-                    page.reset_revision_line();
+                    page.reset_revision_line(cx);
                     page.net = Arc::clone(net);
                     page.reset_picture_reads();
                     page.more_covers.reset_session();
@@ -211,7 +213,7 @@ impl Album {
                     if !back {
                         return;
                     }
-                    page.reset_revision_line();
+                    page.reset_revision_line(cx);
                     // Only those that failed: one read, or one the server
                     // has none of, is not asked for again.
                     page.large_read.retry_now();
@@ -268,6 +270,7 @@ impl Album {
             history: None,
             more: Vec::new(),
             credits: Default::default(),
+            identify: None,
             more_covers: crate::covers::ImageCache::default(),
             fetches: crate::covers::FetchBag::default(),
             revision: 0,
@@ -298,9 +301,10 @@ impl Album {
         page
     }
 
-    fn reset_revision_line(&mut self) {
+    fn reset_revision_line(&mut self, cx: &mut gpui::App) {
         self.reading = None;
         self.credits.reconnected();
+        self.drop_identify(cx);
         self.revision = 0;
     }
 
@@ -1501,6 +1505,7 @@ impl Render for Album {
         if animating {
             window.request_animation_frame();
         }
+        let sheet = self.identify_overlay(window, cx);
         let body_opacity = self.look.body;
         ScrollView::new(
             "album",
@@ -1533,7 +1538,8 @@ impl Render for Album {
                     let column = div().absolute().inset_0();
                     let column = column.children(credit).children(years).child(cover);
                     crate::frost::faded(self.look.banner, column)
-                })),
+                }))
+                .children(sheet),
         )
     }
 }
