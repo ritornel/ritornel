@@ -11,10 +11,14 @@
 //! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
 //! same disc lookup here ([`read_disc`]), for what tells an album by it.
 //!
+//! Asked about an artist ([`MusicBrainz::subject_links`]), it says what they are
+//! and where else they are known, so that other services can be asked for
+//! pictures of them.
+//!
 //! [`CoverArtArchive`] is another service, asked by MusicBrainz's IDs through a
 //! client of its own.
 //!
-//! What leaves the machine is the disc ID or release ID and the fixed
+//! What leaves the machine is the ID of a disc, a release or an artist and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
 //! nothing about who runs it.
 
@@ -30,6 +34,7 @@
     )
 )]
 
+mod artist;
 mod covers;
 mod disc;
 #[cfg(any(test, feature = "fake"))]

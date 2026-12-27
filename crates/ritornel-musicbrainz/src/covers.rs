@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use ritornel_source::client::{Client, Habits};
 use ritornel_source::{
     BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
-    Priority,
+    Priority, is_mbid,
 };
 use serde::Deserialize;
 
-use crate::release::{RELEASE, RELEASE_GROUP, is_mbid};
+use crate::release::{RELEASE, RELEASE_GROUP};
 
 const BASE_URL: &str = "https://coverartarchive.org/";
 

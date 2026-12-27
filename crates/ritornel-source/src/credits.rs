@@ -24,6 +24,22 @@ impl ExternalId {
             value: value.into(),
         }
     }
+
+    /// The MusicBrainz ID that this is, in lower case, if it is one of this
+    /// scheme.
+    pub fn mbid_of(&self, scheme: &str) -> Option<String> {
+        let is_one = self.scheme == scheme && is_mbid(&self.value);
+        is_one.then(|| self.value.to_ascii_lowercase())
+    }
+}
+
+/// Whether text is a MusicBrainz ID: a UUID in its usual form.
+pub fn is_mbid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 /// Somebody credited: a person, a group or an orchestra.

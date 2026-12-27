@@ -9,7 +9,7 @@ use std::time::Duration;
 use ritornel_source::{
     BoxFuture, Contributor, Credit, CreditDescription, CreditSource, Description, Details, Error,
     Evidence, ExternalId, Pressing, Priority, Qualifier, ReleaseCredits, Role, Scope, Track,
-    TrackKind, class,
+    TrackKind, class, is_mbid,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -26,7 +26,7 @@ pub const RELEASE_INCLUDES: &str = "artist-credits+recordings+release-groups\
 pub(crate) const RELEASE: &str = "musicbrainz:release";
 pub(crate) const RELEASE_GROUP: &str = "musicbrainz:release-group";
 const RECORDING: &str = "musicbrainz:recording";
-const ARTIST: &str = "musicbrainz:artist";
+pub(crate) const ARTIST: &str = "musicbrainz:artist";
 const DISCOGS_RELEASE: &str = "discogs:release";
 const DISCOGS_MASTER: &str = "discogs:master";
 
@@ -364,6 +364,17 @@ pub(crate) fn contributors(credited: &[ArtistCredit]) -> Vec<Contributor> {
 /// `/pt_BR/master/1234-Low-Sun`, and with or without a slash at the end.
 fn discogs_id(address: &str) -> Option<ExternalId> {
     let address = url::Url::parse(address).ok()?;
+    let (scheme, page) = match discogs_path(&address)?[..] {
+        ["release", page] => (DISCOGS_RELEASE, page),
+        ["master", page] => (DISCOGS_MASTER, page),
+        _ => return None,
+    };
+    discogs_number(page).map(|number| ExternalId::new(scheme, number))
+}
+
+/// What the path of a Discogs address holds, without a language before it or a
+/// slash at the end. `None` for an address elsewhere.
+pub(crate) fn discogs_path(address: &url::Url) -> Option<Vec<&str>> {
     let at_discogs = matches!(address.scheme(), "http" | "https")
         && matches!(address.host_str(), Some("www.discogs.com" | "discogs.com"));
     if !at_discogs {
@@ -373,22 +384,20 @@ fn discogs_id(address: &str) -> Option<ExternalId> {
     if segments.last() == Some(&"") {
         segments.pop();
     }
-    let (kind, page) = match segments[..] {
-        [kind, page] => (kind, page),
-        [language, kind, page] if is_language(language) => (kind, page),
-        _ => return None,
-    };
-    let scheme = match kind {
-        "release" => DISCOGS_RELEASE,
-        "master" => DISCOGS_MASTER,
-        _ => return None,
-    };
+    if segments.first().is_some_and(|first| is_language(first)) {
+        segments.remove(0);
+    }
+    Some(segments)
+}
+
+/// The number that a page of Discogs goes by, as a request for it takes one:
+/// `1234` in `1234-Low-Sun`.
+pub(crate) fn discogs_number(page: &str) -> Option<&str> {
     let (number, _) = page.split_once('-').unwrap_or((page, ""));
-    // As a request for it takes one.
     let is_number = !number.starts_with('0')
         && (1..=19).contains(&number.len())
         && number.bytes().all(|byte| byte.is_ascii_digit());
-    is_number.then(|| ExternalId::new(scheme, number))
+    is_number.then_some(number)
 }
 
 /// Whether text is a language as Discogs writes one: `de` or `pt_BR`.
@@ -484,15 +493,6 @@ impl Relation {
             qualifiers: qualifiers.collect(),
         }
     }
-}
-
-/// Whether text is a MusicBrainz ID: a UUID in its usual form.
-pub(crate) fn is_mbid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(at, byte)| match at {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
 }
 
 /// What goes by this ID in a reply, in lower case, as MusicBrainz takes either.
