@@ -2218,7 +2218,7 @@ pub(crate) mod tests {
         width: f32,
         cx: &mut gpui::VisualTestContext,
     ) -> Vec<gpui::Bounds<gpui::Pixels>> {
-        // This draws the page, and a page that needs another frame asks for it.
+        // This draws the page.
         cx.simulate_resize(gpui::size(px(width), px(900.)));
         cx.run_until_parked();
         page.read_with(cx, |page, _| {
