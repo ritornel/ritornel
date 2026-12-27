@@ -73,6 +73,7 @@ mod inspect;
 pub mod invent;
 #[cfg(test)]
 mod list_tests;
+pub mod match_candidates;
 #[cfg(test)]
 mod media_fixtures;
 #[cfg(test)]

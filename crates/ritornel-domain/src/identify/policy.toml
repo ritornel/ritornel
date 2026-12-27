@@ -3,13 +3,14 @@
 # album records it.
 #
 # A release that the files name, or that a disc of theirs is known to be on, is
-# attached once it fits. One found by the lengths of the tracks alone is only
-# suggested. A listener can refuse either, or choose another release.
+# attached once it fits. One found by the lengths of the tracks alone, or by the
+# names of the album and its artist, is only suggested. A listener can refuse
+# either, or choose another release.
 #
 # `[identification.policy]` in the server's config.toml can change any setting:
 # those of `fit`, a step's by its kind, and with `order`, which names every
-# step, the order.
-version = 7
+# step, the order. `search` may be left out of that, and is then the last.
+version = 8
 
 # When a release fits the files, whichever step found it. `fit.named` has what
 # is looser for one that an ID names. Shares and likenesses are from 0 to 1, and
@@ -38,7 +39,7 @@ various_files = 3
 
 # What is looser for a release that the files name by its ID, or that a disc of
 # theirs is known to be on by its ID (`file_identifier` and `disc_id`). An exact
-# fit still goes before any that needs this. `toc` never uses it.
+# fit still goes before any that needs this. `toc` and `search` never use it.
 [fit.named]
 # How far a file's length may be from its track's, where that is more than
 # `fit.length_tolerance_ms`.
@@ -84,7 +85,22 @@ on = true
 min_files = 3
 outcome = "ask"
 # Whether to try it only when no step before it found a release to test. A tie
-# or an attached release ends the search in any case.
+# or an attached release that fits exactly ends the search in any case.
 only_without_candidate = true
+# As for `disc_id`.
+representative = "earliest"
+
+# A release of an album that is found by the name of the album and that of its
+# artist, for albums that nothing before it attached or found a tie for. Names
+# are shared by other albums, so a match is only ever asked about, and there is
+# no `outcome` to set.
+[[step]]
+kind = "search"
+on = true
+# As for `disc_id`.
+min_files = 3
+# The most albums whose editions are looked at, each with a request of its own
+# after the one that searches: 3 at most.
+max_albums = 3
 # As for `disc_id`.
 representative = "earliest"

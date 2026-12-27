@@ -9,7 +9,9 @@
 //! client and limits: it asks about a release by its MusicBrainz ID, reads
 //! the reply here ([`read_release`]), and hands over its credits. And it is a
 //! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
-//! same disc lookup here ([`read_disc`]), for what tells an album by it.
+//! same disc lookup here ([`read_disc`]), for what tells an album by it. As an
+//! [`AlbumSource`](ritornel_source::AlbumSource) it searches for an album by name
+//! and lists the editions of one.
 //!
 //! Asked about an artist ([`MusicBrainz::subject_links`]), it says what they are
 //! and where else they are known, so that other services can be asked for
@@ -18,7 +20,8 @@
 //! [`CoverArtArchive`] is another service, asked by MusicBrainz's IDs through a
 //! client of its own.
 //!
-//! What leaves the machine is the ID of a disc, a release or an artist and the fixed
+//! What leaves the machine is the disc ID, table of contents, release ID,
+//! release group ID, artist ID, or the names of an album and its artist, and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
 //! nothing about who runs it.
 
@@ -34,6 +37,7 @@
     )
 )]
 
+mod album;
 mod artist;
 mod covers;
 mod disc;
@@ -50,6 +54,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
+pub use crate::album::{read_album, read_search};
 pub use crate::covers::CoverArtArchive;
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};

@@ -464,6 +464,7 @@ mod tests {
             album_title: None,
             version_notes: Vec::new(),
             disambiguation: None,
+            disc_tracks: Vec::new(),
             artists: vec![artist("Moss Arcade"), artist("Ada Quill")],
             album_artists: Vec::new(),
             pressing: Pressing::default(),

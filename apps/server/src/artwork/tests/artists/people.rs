@@ -688,7 +688,9 @@ async fn portraits_are_of_the_state_of_the_credits() {
         let shown = shown.unwrap().shown.unwrap();
         let before = library.revisions().unwrap().0;
         let found = library.credits_snapshot(|at| {
-            let evidence = at.evidence(album, &["musicbrainz"], links_in)?.unwrap();
+            let evidence = at
+                .evidence(album, true, &["musicbrainz"], links_in)?
+                .unwrap();
             library.hide_artwork(ArtworkOf::Person(ada), shown)?;
             let portraits = at.portraits(&BTreeSet::from([ada]), |_| true)?;
             Ok((evidence.library_revision, portraits.len()))

@@ -24,7 +24,10 @@ pub(super) fn refuse(rig: &Rig, release: Id) -> Written {
 }
 
 pub(super) fn on_the_wall(rig: &Rig) -> Option<Id> {
-    let page = rig.library.list_albums(&ListParams::default()).unwrap();
+    let page = rig
+        .library
+        .list_albums(&ListParams::default(), false)
+        .unwrap();
     page.items[0].image_id.map(Into::into)
 }
 

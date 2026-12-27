@@ -946,6 +946,22 @@ methods! {
     IdentificationUndo: "identification.undo", Command, needs: [LibraryWrite],
     IdentificationUndoParams => MatchUndone, on_satellite: Forward, since: 21;
 
+    /// `identification.compare`: the files of a release beside the tracks of
+    /// what was found for it, by what the hub holds. It asks no service.
+    IdentificationCompare: "identification.compare", Query, needs: [LibraryRead],
+    IdentificationCompareParams => MatchComparisons, on_satellite: Forward, since: 24;
+
+    /// `identification.search`: the albums at MusicBrainz that a release may be,
+    /// by an artist and a title. It asks MusicBrainz and changes nothing.
+    IdentificationSearch: "identification.search", Query, needs: [LibraryWrite],
+    IdentificationSearchParams => AlbumCandidates, on_satellite: Forward, since: 24;
+
+    /// `identification.editions`: the files of a release beside the editions of
+    /// an album at MusicBrainz, those with one track list as one. It asks
+    /// MusicBrainz and changes nothing.
+    IdentificationEditions: "identification.editions", Query, needs: [LibraryWrite],
+    IdentificationEditionsParams => MatchComparisons, on_satellite: Forward, since: 24;
+
     /// `artwork.offers`: the pictures that an album can show as its cover, who has
     /// each, which shows, and how far each service is that has more.
     ArtworkOffersCall: "artwork.offers", Query, needs: [LibraryRead],
@@ -1222,6 +1238,9 @@ mod tests {
                 "identification.choose",
                 "identification.refuse",
                 "identification.undo",
+                "identification.compare",
+                "identification.search",
+                "identification.editions",
                 "artwork.offers",
                 "artwork.look",
                 "artwork.choose",

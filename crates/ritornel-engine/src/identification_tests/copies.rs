@@ -53,27 +53,32 @@ fn with_copy(songs: &[Song], seed: u32) -> Rig {
     rig
 }
 
-/// Decisions in the libraries of listeners stand by these. A change of either
-/// withdraws or demotes every match there is.
+/// Decisions in the libraries of listeners stand by these, those of policies 6 and
+/// 7 by the last, which has no discs in it. A change of any withdraws or demotes
+/// every match there is.
 #[test]
 fn hashes_of_single_copies_are_these() {
     let hex = |hash: [u8; 32]| blake3::Hash::from_bytes(hash).to_hex().to_string();
-    let hashes = [set(), rip()].map(|rig| only(&rig).hashes().unwrap());
-    let hashes = hashes.map(|of| (hex(of.identifying), hex(of.describing)));
+    let hashes = [set(), rip()].map(|rig| {
+        let evidence = only(&rig);
+        let [now, seven, six] = ["8-a", "7-a", "6-a"].map(|of| evidence.hashes_for(of).unwrap());
+        assert_eq!(now, evidence.hashes().unwrap());
+        assert_eq!((seven, seven.identifying), (six, now.identifying));
+        [now.identifying, now.describing, seven.describing].map(hex)
+    });
     let expected = [
-        (
+        [
             "216ed28b47ed21333d3428f1249fd4baa96e73dba4ac27e368ad34fd0beab2b5",
+            "ff2d25b2d6e1cacc007fe82af66a511f7506b4d1f11837ff90d61d012908d9fc",
             "8deabfbb88e3126d2f863660c75e20f65718d47a45588f387670ea4a70f9ab16",
-        ),
-        (
+        ],
+        [
             "c172c3560dfd4d71974411d7b3458c60add319904246e1679d00397cad28f747",
+            "c677a3bb6b6137208c9fad5b607d7689fe95e960626f711100996a9f6401c475",
             "dfdb88058f6d1c4d0e1eaed52dfb0666ce42182082393fd4f1ce178e1e3e14b9",
-        ),
+        ],
     ];
-    assert_eq!(
-        hashes.each_ref().map(|(a, b)| (a.as_str(), b.as_str())),
-        expected
-    );
+    assert_eq!(hashes, expected);
 }
 
 #[tokio::test]

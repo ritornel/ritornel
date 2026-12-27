@@ -321,6 +321,7 @@ mod tests {
             album_title: None,
             version_notes: Vec::new(),
             disambiguation: None,
+            disc_tracks: Vec::new(),
             artists: Vec::new(),
             album_artists: Vec::new(),
             pressing: Pressing::default(),

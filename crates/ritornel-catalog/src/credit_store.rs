@@ -324,10 +324,12 @@ pub struct CreditsSnapshot<'a> {
 impl CreditsSnapshot<'_> {
     /// What the credits of an album are made from, or `None` when the library has
     /// no such album. `sources` are the keys of those that count, and `links`
-    /// reads what a release links to.
+    /// reads what a release links to. `automatic_lookups` is as for
+    /// [`Catalog::identifications`].
     pub fn evidence(
         &self,
         album: AlbumRef,
+        automatic_lookups: bool,
         sources: &[&str],
         links: impl Fn(&Document) -> Vec<Identifier>,
     ) -> Result<Option<CreditEvidence>, Error> {
@@ -338,7 +340,7 @@ impl CreditsSnapshot<'_> {
         let on = by_hand_about(connection, release)?;
         let found = found(connection, release, &on)?;
         let row = RowReader::new(connection)?.read(release, found, on)?;
-        let row = row.listed(connection, false)?;
+        let row = row.listed(connection, automatic_lookups, false)?;
         let is_match = matches!(
             row.outcome,
             IdentificationOutcome::Attached | IdentificationOutcome::Chosen
@@ -465,10 +467,11 @@ impl Catalog {
     pub fn credit_evidence(
         &self,
         album: AlbumRef,
+        automatic_lookups: bool,
         sources: &[&str],
         links: impl Fn(&Document) -> Vec<Identifier>,
     ) -> Result<Option<CreditEvidence>, Error> {
-        self.credits_snapshot(|at| at.evidence(album, sources, links))
+        self.credits_snapshot(|at| at.evidence(album, automatic_lookups, sources, links))
     }
 
     /// Whether any release of the library is matched to this one.
@@ -733,7 +736,10 @@ fn match_evidence(
 }
 
 /// The document about this, and what was asked for it.
-fn document(connection: &Connection, of: &Subject) -> Result<Option<(Document, Asked)>, Error> {
+pub(crate) fn document(
+    connection: &Connection,
+    of: &Subject,
+) -> Result<Option<(Document, Asked)>, Error> {
     let found = connection
         .prepare_cached(&format!(
             "SELECT snapshot, reader_version, {ASKED},

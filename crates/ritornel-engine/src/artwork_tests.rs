@@ -164,7 +164,10 @@ fn covered() -> (Rig, Covers, Id, Id) {
 
 /// The cover that the wall has for the only album.
 pub(crate) fn on_the_wall(rig: &Rig) -> Option<Id> {
-    let page = rig.library.list_albums(&ListParams::default()).unwrap();
+    let page = rig
+        .library
+        .list_albums(&ListParams::default(), false)
+        .unwrap();
     page.items[0].image_id.map(Into::into)
 }
 

@@ -211,7 +211,10 @@
 # opens is open.
 # Release fit tiers and track zero add 290 lines across the domain (233), engine (30),
 # catalog (19), audio reader (7) and sources (1 net).
-max_shipped_loc = 254642
+# Album search, comparisons and match state add 1,595 lines across the domain (449),
+# engine (378), catalog (228), MusicBrainz (225), server (133), contract (128),
+# source traits (51), desktop (1), ritornelctl (1) and Discogs (1).
+max_shipped_loc = 256237
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -281,7 +284,8 @@ max_replica_virtual_tables = 1
 # Contract 22 adds `lookups.status`.
 # Contract 23 adds `artwork.offers`, `artwork.look`, `artwork.choose` and
 # `artwork.undo`.
-max_rpcs = 133
+# Contract 24 adds identification.compare, identification.search and identification.editions.
+max_rpcs = 136
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
@@ -293,7 +297,8 @@ max_rpcs = 133
 # Contract 22 adds the eleven types of `lookups.status`.
 # Contract 23 adds the five types of the artwork stage of `lookups.status`,
 # `CoverSource`, the sixteen of the calls that choose a cover, and `ArtworkSource`.
-max_wire_types = 598
+# Contract 24 adds ten types for match state, album searches and comparisons.
+max_wire_types = 608
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -339,7 +344,8 @@ shipped = true
 # hub is away, the tracks are read late or the library is only read adds 22.
 # Having the credit of the cover's source go up with the cover, and not be drawn once
 # that has it out of sight in the same frame, adds 16.
-max_loc = 62757
+# Listing the match filter among filters unavailable on devices adds 1.
+max_loc = 62758
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -365,7 +371,8 @@ shipped = true
 # Listing and choosing the covers of an album adds 232.
 # The same for an artist's portrait and header, and their counts, adds 158.
 # Naming the sources of the portraits in an album's credits adds 17.
-max_loc = 9924
+# Explaining when MusicBrainz gets album names adds 1.
+max_loc = 9925
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -381,7 +388,8 @@ shipped = true
 # for, hiding one that may not show, and the setting for suggested matches add 46.
 # Looking past a small cover of the files, and choosing to keep it, add 4.
 # Waking artist lookups and fetching each shared pick once adds 5.
-max_loc = 48928
+# Serving comparisons and album searches and passing lookup state to reads add 133.
+max_loc = 49061
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -415,7 +423,8 @@ shipped = true
 # Portraits and headers of artists, and where one comes from, add 31.
 # What a target is asked about by adds 11.
 # The portrait of a credit's entry, and where those of an album come from, add 6.
-max_loc = 10990
+# The three identification queries, match state and the album filter add 128.
+max_loc = 11118
 
 [crates."crates/ritornel-crop"]
 baseline_loc = 0
@@ -469,7 +478,8 @@ shipped = true
 # Which cover of the files is small, and that it gives way to no other small one, add 25.
 # Checking artist names against the artist placeholders adds 8.
 # Ranking exact, near and partial matches and reading track zero add 233.
-max_loc = 14454
+# Searching by name, ranking albums and comparing files to tracks add 449.
+max_loc = 14903
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -500,7 +510,8 @@ shipped = true
 # Resolving artist IDs from release credits, batching document reads, and following
 # the IDs in choices and automatic pictures in the same transaction add 445.
 # Track zero, release disambiguation and the track count of a set add 19.
-max_loc = 20057
+# Comparison evidence, match state and filtering albums by that state add 228.
+max_loc = 20285
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -517,7 +528,8 @@ shipped = true
 # The tile of a small cover of the files adds 4.
 # Reading just the release artists and validating their IDs for the catalog adds 35.
 # Comparing later matches and retaining compatible policy decisions add 30.
-max_loc = 12991
+# The search step, comparing suggestions and listing editions add 378.
+max_loc = 13369
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -564,7 +576,8 @@ shipped = true
 # The copies of an upload that are tried in turn, and which offers are asked for again,
 # add 37. Fronts that are listed in part, and addresses with a query, add 7.
 # Reading release disambiguation separately removes two lines.
-max_loc = 1285
+# Searching by name, reading editions and checking disc replies add 225.
+max_loc = 1510
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -587,7 +600,8 @@ shipped = true
 # Offering an artist's pictures adds 50. Reading the token's file moves to
 # `ritornel-source`: 43 fewer.
 # Discogs supplies no release disambiguation, which adds one line.
-max_loc = 979
+# Discogs gives no track counts by disc (+1).
+max_loc = 980
 
 [crates."crates/ritornel-itunes"]
 baseline_loc = 0
@@ -652,7 +666,8 @@ shipped = true
 # The trait for what an artist is, and the artists that stand for nobody, add 27.
 # Whether a stored offer is to be asked for again adds 3.
 # Separate release disambiguation from album version notes in both replies (+2).
-max_loc = 1314
+# Album queries, track counts by disc and busy replies add 51.
+max_loc = 1365
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

@@ -661,7 +661,8 @@ fn one(
     };
     let album = AlbumRef::Release { id: release.into() };
     let sources: Vec<&str> = SERVICES.iter().map(|known| known.key).collect();
-    let Some(evidence) = library.credit_evidence(album, &sources, links_in)? else {
+    let lookups = core.services.online.is_some();
+    let Some(evidence) = library.credit_evidence(album, lookups, &sources, links_in)? else {
         return Ok(None);
     };
     let (mut asked, mut albums) = (BTreeMap::new(), BTreeMap::new());
