@@ -3,6 +3,7 @@
 //! Created once at the app level alongside `Player`, drawn by the main window,
 //! and shared by whatever has something to say.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString, Task};
@@ -12,8 +13,10 @@ use crate::marks::Mark;
 /// How long a notice stays, in milliseconds.
 pub(crate) const SHOWN_MS: u64 = 2600;
 
+pub(crate) type Undo = Rc<dyn Fn(&mut gpui::App)>;
+
 /// What is being said.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Notice {
     pub text: SharedString,
     /// The mark of what waits on you or went wrong. Anything else has none.
@@ -22,6 +25,7 @@ pub(crate) struct Notice {
     /// the Library body itself is already showing the unreachable-hub view.
     pub hub_away: bool,
     pub since: Instant,
+    pub undo: Option<Undo>,
 }
 
 /// What the window says for a moment, one thing at a time.
@@ -39,7 +43,7 @@ impl Notices {
 
     /// Says `text` for a moment, in place of whatever was being said.
     pub(crate) fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show(None, text.into(), false, cx);
+        self.show(None, text.into(), false, None, cx);
     }
 
     /// The same, of what waits on you or went wrong, after its mark: a
@@ -50,7 +54,7 @@ impl Notices {
         text: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.show(Some(status.into()), text.into(), false, cx);
+        self.show(Some(status.into()), text.into(), false, None, cx);
     }
 
     /// A satellite's "hub away" notice; tagged so the shell can suppress it at
@@ -61,7 +65,19 @@ impl Notices {
         text: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.show(Some(status.into()), text.into(), true, cx);
+        self.show(Some(status.into()), text.into(), true, None, cx);
+    }
+
+    pub(crate) fn with_undo(&mut self, text: String, undo: Undo, cx: &mut Context<Self>) {
+        self.show(None, text.into(), false, Some(undo), cx);
+    }
+
+    pub(crate) fn clear_undo(&mut self, cx: &mut Context<Self>) {
+        if self.shown.as_ref().is_some_and(|n| n.undo.is_some()) {
+            self.shown = None;
+            self.ends = None;
+            cx.notify();
+        }
     }
 
     fn show(
@@ -69,9 +85,12 @@ impl Notices {
         mark: Option<Mark>,
         text: SharedString,
         hub_away: bool,
+        undo: Option<Undo>,
         cx: &mut Context<Self>,
     ) {
+        let duration = if undo.is_some() { 6000 } else { SHOWN_MS };
         self.shown = Some(Notice {
+            undo,
             text,
             mark,
             hub_away,
@@ -79,7 +98,7 @@ impl Notices {
         });
         self.ends = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(SHOWN_MS))
+                .timer(Duration::from_millis(duration))
                 .await;
             this.update(cx, |notices, cx| {
                 notices.shown = None;

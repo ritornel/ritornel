@@ -401,7 +401,7 @@ pub(crate) fn gated_hub(
     (net, asked)
 }
 
-fn reply(method: &'static str, val: Value) -> GatedReply {
+pub(crate) fn reply(method: &'static str, val: Value) -> GatedReply {
     GatedReply {
         method,
         outcome: Ok(val),
@@ -409,7 +409,7 @@ fn reply(method: &'static str, val: Value) -> GatedReply {
     }
 }
 
-fn err_reply(method: &'static str, code: ErrorCode, msg: &str) -> GatedReply {
+pub(crate) fn err_reply(method: &'static str, code: ErrorCode, msg: &str) -> GatedReply {
     GatedReply {
         method,
         outcome: Err(RpcError::new(code, msg)),

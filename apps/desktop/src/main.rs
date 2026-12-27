@@ -8,6 +8,7 @@
 
 mod album;
 mod artist;
+mod artwork;
 mod away;
 mod banner;
 mod bar;

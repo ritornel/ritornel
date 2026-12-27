@@ -803,6 +803,22 @@ pub(crate) fn record_entries(
     entries
 }
 
+/// Only the cover on the album page offers artwork choices.
+pub(crate) fn cover_entries(
+    album: AlbumRef,
+    release: ritornel_contract::ReleaseId,
+    title: &str,
+    credit: Option<&Credit>,
+    cx: &App,
+) -> Vec<Option<Entry>> {
+    let mut entries = record_entries(album, title, credit, cx);
+    if let Some(shell) = shell(cx) {
+        let artwork = shell.read(cx).artwork.clone();
+        crate::artwork::Artwork::cover_menu(artwork, release, &mut entries, cx);
+    }
+    entries
+}
+
 /// How strongly `key` is marked, from what a page read as it began to draw.
 pub(crate) fn strength(menued: Option<&(String, f32)>, key: &str) -> f32 {
     menued
