@@ -550,10 +550,44 @@ fn cached_motion(read: impl FnOnce() -> bool) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static PINNED_REDUCE_MOTION: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct MotionGuard {
+    prev: Option<bool>,
+    _local: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl MotionGuard {
+    pub(crate) fn reduce_motion(reduced: bool) -> Self {
+        let prev = PINNED_REDUCE_MOTION.with(|pinned| pinned.replace(Some(reduced)));
+        Self {
+            prev,
+            _local: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MotionGuard {
+    fn drop(&mut self) {
+        PINNED_REDUCE_MOTION.with(|pinned| pinned.set(self.prev));
+    }
+}
+
 /// Whether the system asks for motion to be reduced: then pages simply
 /// change. `RITORNEL_GPUI_REDUCE_MOTION` asks for it too, for checking
 /// without changing the system's setting (developer-only).
 pub(crate) fn reduce_motion() -> bool {
+    #[cfg(test)]
+    if let Some(reduced) = PINNED_REDUCE_MOTION.with(std::cell::Cell::get) {
+        return reduced;
+    }
     static ENV_REDUCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENV_REDUCE.get_or_init(|| std::env::var_os("RITORNEL_GPUI_REDUCE_MOTION").is_some())
         || system::reduce_motion()
@@ -595,5 +629,36 @@ mod path_tests {
             utf8_folder_path(path),
             Err(err) if err.contains("UTF-8")
         ));
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::{MotionGuard, PINNED_REDUCE_MOTION, reduce_motion};
+
+    #[test]
+    fn motion_guard_overrides_reduce_motion_and_restores_on_drop_and_unwind() {
+        let pinned = || PINNED_REDUCE_MOTION.with(std::cell::Cell::get);
+        {
+            let _outer = MotionGuard::reduce_motion(false);
+            assert!(!reduce_motion());
+            {
+                let _inner = MotionGuard::reduce_motion(true);
+                assert!(reduce_motion());
+            }
+            assert!(!reduce_motion(), "inner drop must restore outer guard");
+
+            let unwound = std::panic::catch_unwind(|| {
+                let _inner = MotionGuard::reduce_motion(true);
+                assert!(reduce_motion());
+                std::panic::resume_unwind(Box::new("simulated panic under guard"));
+            });
+            assert!(unwound.is_err());
+            assert!(
+                !reduce_motion(),
+                "panic inside inner guard must restore outer guard"
+            );
+        }
+        assert_eq!(pinned(), None, "outer drop must restore system setting");
     }
 }

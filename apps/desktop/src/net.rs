@@ -18,7 +18,7 @@ use hyper::header::HOST;
 use hyper_util::rt::TokioIo;
 use ritornel_client::local::LocalServer;
 use ritornel_client::{Client, EventReceiver};
-use ritornel_contract::methods::{MediaTokenCall, ServerStatus as ServerStatusCall};
+use ritornel_contract::methods::{MediaTokenCall, Method, ServerStatus as ServerStatusCall};
 use ritornel_contract::{
     CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, ErrorReason, HelloParams, Id, LibraryId,
     MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic,
@@ -275,6 +275,24 @@ impl Net {
             changes_library: caps.changes_library,
             manages_folders: caps.manages_folders,
         }
+    }
+
+    /// Whether the server, or the hub behind a satellite, is known to speak a
+    /// contract older than `M`. Nothing is known of a hub that is away.
+    pub(crate) fn predates<M: Method>(&self) -> bool {
+        // Asked many times a frame, and nearly always no, which takes no copy of
+        // the descriptor to say.
+        if self.client.can::<M>() {
+            return false;
+        }
+        self.client.descriptor().is_some_and(|desc| {
+            let spoken = desc.server.contract_version;
+            let hub = match desc.server.role {
+                ServerRole::Satellite => desc.hub_contract_version,
+                ServerRole::Hub | ServerRole::Unassigned => None,
+            };
+            hub.map_or(spoken, |hub| hub.min(spoken)) < M::SINCE
+        })
     }
 
     /// Whether `other` is the same server session, even after its status was

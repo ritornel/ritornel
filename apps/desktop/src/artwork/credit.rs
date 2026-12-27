@@ -1,7 +1,7 @@
 //! Picture credits on album and artist pages.
 
 use gpui::{
-    InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px,
 };
 use ritornel_contract::{ArtworkSource, CoverSource};
@@ -52,9 +52,19 @@ impl Credit {
     }
 }
 
-pub(crate) fn cover(source: &CoverSource) -> Option<impl IntoElement + use<>> {
+/// How much a cover's credit takes under it, with the gap between the two.
+pub(crate) const HEIGHT: f32 = 22.;
+
+pub(crate) fn cover(source: &CoverSource) -> Option<gpui::Stateful<gpui::Div>> {
     let credit = Credit::new("cover-credit", &source.credit, &source.credit_url)?;
-    Some(credit.line().self_start().mt(px(4.)).h(px(18.)).truncate())
+    Some(
+        credit
+            .line()
+            .self_start()
+            .mt(px(4.))
+            .h(px(HEIGHT - 4.))
+            .truncate(),
+    )
 }
 
 pub(crate) fn artist(
