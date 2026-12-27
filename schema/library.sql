@@ -7,7 +7,7 @@
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
 --   0002_delivery_pairing  b79ff8eb7e618160a5ff23c91977596d7c87279d0439dec4a3b93966a67e040d
 --   0003_release_identification  fbbde915301f461d7676f0ca7e772b3df47c2c6de20ed44dffd054e59dbca811
---   0004_artwork  a664521f009e545fed8736a29948b9e91fa532c91b14a8c9cb580217745630ce
+--   0004_artwork  fe37d8a03bcd2232e7070e610e94d7b521ccf41073f1b4990e3a44a65839a46a
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1852,7 +1852,7 @@ CREATE TABLE artwork_offer (
   lookup_key      TEXT NOT NULL CHECK (length(lookup_key) > 0),
   reference       TEXT NOT NULL CHECK (length(reference) > 0),   -- the source's own name for this one picture
   source_order    INTEGER NOT NULL CHECK (source_order >= 0),   -- its place in the answer
-  address         TEXT NOT NULL CHECK (length(address) > 0),   -- where it is downloaded from
+  address         TEXT CHECK (length(address) > 0),   -- where it is downloaded from; NULL where that is not known
   width           INTEGER CHECK (width > 0),   -- as the source says, if it does
   height          INTEGER CHECK (height > 0),
   credit_line     TEXT CHECK (length(credit_line) > 0),   -- what is shown with it, where the source asks for that

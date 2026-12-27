@@ -11,7 +11,7 @@ Three tables in `library.db` have it. Each row goes by a subject: what the pictu
 | Table | A row is | Goes when |
 |---|---|---|
 | `artwork_lookup` | What a source said when it was asked by one key: it has pictures, or none. A source that could not say has no row. | The match that the key came from is refused. Its offers go with it |
-| `artwork_offer` | One picture of such an answer: its reference, address, credit, and how far its download is (`pending`, `stored` or `dropped`) | Its lookup goes, or a new answer to the same key is without it |
+| `artwork_offer` | One picture of such an answer: its reference, its address where that is known, its credit, and how far its download is (`pending`, `stored` or `dropped`) | Its lookup goes, or a new answer to the same key is without it |
 | `artwork_display` | The downloaded picture that shows for a subject, or that none is to (`override_own`) | No stored offer that counts has its picture any more, or the cache has lost the bytes |
 
 What is wanted and what shows are apart. The first two say what there is to download, and are the same whatever the cache holds. A row of `artwork_display` names a picture only once the cache has a file of the right length for it (`Covers::show_fetched_cover`), and showing what shows already writes nothing.

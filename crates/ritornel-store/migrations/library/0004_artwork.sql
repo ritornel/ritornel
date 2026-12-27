@@ -34,7 +34,7 @@ CREATE TABLE artwork_offer (
   lookup_key      TEXT NOT NULL CHECK (length(lookup_key) > 0),
   reference       TEXT NOT NULL CHECK (length(reference) > 0),   -- the source's own name for this one picture
   source_order    INTEGER NOT NULL CHECK (source_order >= 0),   -- its place in the answer
-  address         TEXT NOT NULL CHECK (length(address) > 0),   -- where it is downloaded from
+  address         TEXT CHECK (length(address) > 0),   -- where it is downloaded from; NULL where that is not known
   width           INTEGER CHECK (width > 0),   -- as the source says, if it does
   height          INTEGER CHECK (height > 0),
   credit_line     TEXT CHECK (length(credit_line) > 0),   -- what is shown with it, where the source asks for that

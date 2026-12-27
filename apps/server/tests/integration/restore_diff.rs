@@ -169,7 +169,7 @@ fn cover(data_dir: &Path) {
     };
     let offer = CoverOffer {
         reference: "front".to_owned(),
-        address: "https://pictures.invalid/front".to_owned(),
+        address: Some("https://pictures.invalid/front".to_owned()),
         size: None,
         credit: None,
     };

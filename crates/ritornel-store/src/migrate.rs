@@ -1097,13 +1097,16 @@ mod tests {
         offer("b", "'pending', NULL").unwrap();
         assert!(offer("c", "'stored', NULL").is_err());
         assert!(offer("c", "'dropped', 5").is_err());
-        // A credit may have no page to link to, but a page has a line.
-        let credit = |of: &str| {
+        let set = |of: &str| {
             let set = format!("UPDATE artwork_offer SET {of} WHERE reference = 'a'");
             conn.execute_batch(&set)
         };
-        credit("credit_line = 'by a'").unwrap();
-        assert!(credit("credit_line = NULL, credit_url = 'b'").is_err());
+        // An address may be unknown, but not empty.
+        set("address = NULL").unwrap();
+        assert!(set("address = ''").is_err());
+        // A credit may have no page to link to, but a page has a line.
+        set("credit_line = 'by a'").unwrap();
+        assert!(set("credit_line = NULL, credit_url = 'b'").is_err());
         // What was offered goes with its lookup.
         conn.execute_batch("DELETE FROM artwork_lookup").unwrap();
         let left = "SELECT count(*) FROM artwork_offer";

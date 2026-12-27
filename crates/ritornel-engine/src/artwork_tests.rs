@@ -69,7 +69,7 @@ pub(crate) fn answer(
 ) {
     let offers = references.iter().map(|reference| CoverOffer {
         reference: (*reference).to_owned(),
-        address: format!("https://pictures.invalid/{reference}"),
+        address: Some(format!("https://pictures.invalid/{reference}")),
         size: Some((600, 600)),
         credit: None,
     });

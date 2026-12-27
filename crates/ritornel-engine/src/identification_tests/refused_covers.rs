@@ -157,7 +157,7 @@ async fn cover_of_an_undone_match_does_not_come_back() {
                 cassette_only: false,
                 offers: vec![CoverOffer {
                     reference: "a".to_owned(),
-                    address: "https://pictures.invalid/a".to_owned(),
+                    address: Some("https://pictures.invalid/a".to_owned()),
                     size: None,
                     credit: None,
                 }],
@@ -195,7 +195,7 @@ async fn undone_match_does_not_keep_a_cover() {
             cassette_only: false,
             offers: vec![CoverOffer {
                 reference: "a".to_owned(),
-                address: "https://pictures.invalid/a".to_owned(),
+                address: Some("https://pictures.invalid/a".to_owned()),
                 size: None,
                 credit: Some((credit.to_owned(), "https://pictures.invalid".to_owned())),
             }],

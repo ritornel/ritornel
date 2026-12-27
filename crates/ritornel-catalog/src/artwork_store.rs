@@ -53,8 +53,8 @@ pub struct CoverAnswer {
 pub struct CoverOffer {
     /// The source's own name for this one picture.
     pub reference: String,
-    /// Where it is downloaded from.
-    pub address: String,
+    /// Where it is downloaded from, if that is known.
+    pub address: Option<String>,
     /// How many pixels wide and high the source says that it is, if it says.
     pub size: Option<(u32, u32)>,
     /// The line to show with it and the page that it links to, where the source
