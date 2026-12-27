@@ -41,17 +41,20 @@ def tree_args(manifest: str, *args: str) -> list[str]:
     return ["tree", "--manifest-path", manifest, "--edges", "normal", "--target", "all", "--all-features", *args]
 
 
-# Every `forbid`, in order: the package, its manifest, whether only direct
-# dependencies count, and the crates. They are checked together below.
-rules: list[tuple[str, str, bool, tuple[str, ...]]] = []
+# What a rule asks Cargo: the package, its manifest, and whether only direct
+# dependencies count.
+Query = tuple[str, str, bool]
+
+# Every `forbid`, in order, with its crates. `check_rules` checks them together.
+rules: list[tuple[Query, tuple[str, ...]]] = []
 
 
 def forbid(package: str, *crates: str, manifest: str = "Cargo.toml", direct: bool = False) -> None:
     """The package is never built with these crates."""
-    rules.append((package, manifest, direct, crates))
+    rules.append(((package, manifest, direct), crates))
 
 
-def built_with(query: tuple[str, str, bool]) -> list[str]:
+def built_with(query: Query) -> list[str]:
     """What a package is built with, itself left out."""
     package, manifest, direct = query
     depth = ["--depth", "1"] if direct else []
@@ -63,16 +66,18 @@ def built_with(query: tuple[str, str, bool]) -> list[str]:
 def check_rules() -> None:
     """Ask Cargo once for each tree the rules need, several at a time, then check them in order."""
     global failed
-    queries = list(dict.fromkeys(rule[:3] for rule in rules))
     with ThreadPoolExecutor(4) as pool:
-        trees = dict(zip(queries, pool.map(built_with, queries)))
-    for package, manifest, direct, crates in rules:
-        for crate in crates:
-            if crate in trees[package, manifest, direct]:
-                print(f"error: {package} must not depend on {crate}. The path, from {crate} back to {package}:", file=sys.stderr)
-                sys.stderr.flush()
-                subprocess.run(["cargo", *tree_args(manifest, "--package", package, "--invert", crate)], stdout=sys.stderr)
-                failed = True
+        trees = {query: pool.submit(built_with, query) for query in dict.fromkeys(query for query, _ in rules)}
+        for query, crates in rules:
+            package, manifest, _ = query
+            # If Cargo failed here, the script ends, with the rules before this one reported.
+            tree = trees[query].result()
+            for crate in crates:
+                if crate in tree:
+                    print(f"error: {package} must not depend on {crate}. The path, from {crate} back to {package}:", file=sys.stderr)
+                    sys.stderr.flush()
+                    subprocess.run(["cargo", *tree_args(manifest, "--package", package, "--invert", crate)], stdout=sys.stderr)
+                    failed = True
 
 
 # The main workspace's crates.
