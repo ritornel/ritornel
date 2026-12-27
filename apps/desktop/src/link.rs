@@ -192,6 +192,13 @@ impl EventEmitter<LinkEvent> for Link {}
 pub(crate) struct OffersChanged;
 impl EventEmitter<OffersChanged> for Link {}
 
+/// The credits of some album may have changed, and nothing else that a page shows
+/// has. It is apart from `LinkEvent`, as only an album's page has anything to read
+/// again. An event that says more is a `LinkEvent` as it came.
+pub(crate) struct CreditsChanged;
+
+impl EventEmitter<CreditsChanged> for Link {}
+
 /// How long to wait before each look after one that found nothing. The
 /// last repeats.
 const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
@@ -591,6 +598,11 @@ impl Link {
             cx.emit(OffersChanged);
         }
         if is_of_lookups_alone(&event) {
+            if let Event::Library(change) = &event
+                && change.changed.iter().any(is_of_credits)
+            {
+                cx.emit(CreditsChanged);
+            }
             return;
         }
         let restated = matches!(&event, Event::Servers(changed) if changed.server.is_this_server);
@@ -606,12 +618,18 @@ impl Link {
     }
 }
 
+/// Whether a change is only to what albums are matched to, or to their credits.
+pub(crate) fn is_of_credits(of: &LibraryChange) -> bool {
+    matches!(of, LibraryChange::Identification | LibraryChange::Credits)
+}
+
 /// Whether an event says only that an album was matched, or a match decided
 /// about, that its credits changed, or the covers that it can show. None of
-/// these changes what the ordinary library pages show.
+/// these changes what the ordinary library pages show. A library whose albums
+/// are being looked up sends one every half a minute.
 fn is_of_lookups_alone(event: &Event) -> bool {
-    use LibraryChange::{ArtworkOffers, Credits, Identification};
-    let is_of_lookups = |of: &LibraryChange| matches!(of, Identification | Credits | ArtworkOffers);
+    let is_of_lookups =
+        |of: &LibraryChange| is_of_credits(of) || *of == LibraryChange::ArtworkOffers;
     let Event::Library(event) = event else {
         return false;
     };
@@ -1162,9 +1180,9 @@ mod tests {
             assert!(link.read_with(cx, |link, _| link.net().is_some()));
         }
 
-        /// It would have the open page read again for nothing.
+        /// Everyone else would read again for nothing.
         #[gpui::test]
-        fn identification_alone_is_passed_over(cx: &mut gpui::TestAppContext) {
+        fn credits_alone_are_told_apart_from_the_rest(cx: &mut gpui::TestAppContext) {
             cx.executor().allow_parking();
             let (net, events, to_client) = rt().block_on(async {
                 let (to_server, _from_client) = mpsc::channel::<String>(16);
@@ -1176,12 +1194,27 @@ mod tests {
             });
             let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
             let hears = Rc::clone(&heard);
+            let credits = Rc::new(Cell::new(0));
+            let counts = Rc::clone(&credits);
             let link = cx.update(unlinked);
             let _sub = cx.update(|cx| {
                 cx.subscribe(&link, move |_, event, _| {
                     if let LinkEvent::Server(Event::Library(event)) = event {
-                        hears.borrow_mut().push(event.library_revision);
+                        let said = (event.library_revision, event.changed.clone());
+                        hears.borrow_mut().push(said);
                     }
+                })
+            });
+            let _credited = cx.update(|cx| {
+                cx.subscribe(&link, move |_, _: &CreditsChanged, _| {
+                    counts.set(counts.get() + 1)
+                })
+            });
+            let offers = Rc::new(Cell::new(0));
+            let offered = Rc::clone(&offers);
+            let _offered = cx.update(|cx| {
+                cx.subscribe(&link, move |_, _: &OffersChanged, _| {
+                    offered.set(offered.get() + 1)
                 })
             });
             link.update(cx, |link, cx| link.connect(net, events, cx));
@@ -1191,6 +1224,10 @@ mod tests {
                 json!(["credits"]),
                 json!(["identification", "credits"]),
                 json!(["stats", "credits"]),
+                json!(["membership"]),
+                json!(["credits", "artwork_offers"]),
+                json!(["artwork_offers"]),
+                json!([]),
             ];
             rt().block_on(async {
                 for (revision, changed) in (1..).zip(changes) {
@@ -1202,8 +1239,21 @@ mod tests {
                     assert!(to_client.send(frame.encode()).await.is_ok());
                 }
             });
-            wait_for(cx, |_| heard.borrow().last() == Some(&5));
-            assert_eq!(*heard.borrow(), [2, 5]);
+            wait_for(cx, |_| {
+                heard.borrow().last().is_some_and(|last| last.0 == 9)
+            });
+            let expected = [
+                (
+                    2,
+                    vec![LibraryChange::Metadata, LibraryChange::Identification],
+                ),
+                (5, vec![LibraryChange::Stats, LibraryChange::Credits]),
+                (6, vec![LibraryChange::Membership]),
+                (9, vec![]),
+            ];
+            assert_eq!(*heard.borrow(), expected);
+            assert_eq!(credits.get(), 4);
+            assert_eq!(offers.get(), 2);
         }
     }
 }

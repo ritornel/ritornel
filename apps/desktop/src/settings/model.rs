@@ -2471,7 +2471,7 @@ mod tests {
                 .unwrap_or_else(|| unreachable!());
             cx.simulate_click(tab.center(), gpui::Modifiers::none());
             assert!(cx.refresh().is_ok());
-            let notice = "Ritornel is not affiliated with, sponsored by or endorsed by Discogs.";
+            let notice = crate::words::credits::ABOUT_DISCOGS;
             assert!(cx.debug_bounds(notice).is_some());
             for (name, url) in [
                 ("Fanart.tv", "https://fanart.tv"),

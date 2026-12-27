@@ -6,9 +6,7 @@ use ritornel_contract::{CONTRACT_VERSION, ServerRole};
 
 use super::controls::{actions, boxed, group, grow, heading, label_value, note, push, row, sub};
 use super::model::Model;
-
-const DISCOGS_NOTICE: &str =
-    "Ritornel is not affiliated with, sponsored by or endorsed by Discogs.";
+use crate::words::credits::ABOUT_DISCOGS;
 
 /// What a role means, in a line.
 fn role(role: ServerRole) -> &'static str {
@@ -87,6 +85,6 @@ pub(super) fn render(model: &Model, cx: &App) -> impl IntoElement {
                             .child(source("TheAudioDB", "https://www.theaudiodb.com")),
                     ),
                 ]))
-                .child(note(DISCOGS_NOTICE).debug_selector(|| DISCOGS_NOTICE.into())),
+                .child(note(ABOUT_DISCOGS).debug_selector(|| ABOUT_DISCOGS.into())),
         )
 }

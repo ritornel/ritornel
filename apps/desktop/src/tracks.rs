@@ -28,6 +28,16 @@ const ROW: f32 = 40.;
 /// Between the columns of a list in several.
 const COLUMN_GAP: f32 = 56.;
 
+/// The number that the list has before a song, if it has one.
+pub(crate) fn number(song: &TrackRow) -> Option<i64> {
+    song.release_id.and(song.track)
+}
+
+/// The disc that the list has a song under, when there is more than one.
+pub(crate) fn disc(song: &TrackRow) -> i64 {
+    song.disc.unwrap_or(1)
+}
+
 pub(crate) struct Tracks {
     player: Entity<Player>,
     songs: Vec<TrackRow>,
@@ -262,10 +272,7 @@ impl Tracks {
             .as_ref()
             .map(|credit| credit.text.clone())
             .filter(|text| self.credit.as_ref().is_some_and(|credit| credit != text));
-        let number = match (song.release_id, song.track) {
-            (Some(_), Some(number)) => number.to_string(),
-            _ => "·".to_owned(),
-        };
+        let number = number(song).map_or_else(|| "·".to_owned(), |number| number.to_string());
         let current = playing_id == Some(song.track_id.into());
         let added = self.added.contains_key(&Id::from(song.track_id));
         let group: SharedString = format!("track-{at}").into();
@@ -577,7 +584,7 @@ impl Render for Tracks {
         } else {
             let mut discs: Vec<i64> = Vec::new();
             for song in &songs {
-                let disc = song.disc.unwrap_or(1);
+                let disc = disc(song);
                 if !discs.contains(&disc) {
                     discs.push(disc);
                 }
@@ -596,7 +603,7 @@ impl Render for Tracks {
                 for (at, song) in songs
                     .iter()
                     .enumerate()
-                    .filter(|(_, song)| song.disc.unwrap_or(1) == *disc)
+                    .filter(|(_, song)| self::disc(song) == *disc)
                 {
                     let row = self.row(
                         at,

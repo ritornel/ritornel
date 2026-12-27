@@ -103,6 +103,8 @@ const GLYPH: f32 = 14.;
 pub struct Button {
     id: ElementId,
     label: SharedString,
+    /// What it is called where its label alone does not tell it from others.
+    name: Option<SharedString>,
     role: Role,
     icon: Option<&'static str>,
     busy: bool,
@@ -111,6 +113,7 @@ pub struct Button {
     collapse: f32,
     joined: f32,
     menu_open: bool,
+    expanded: Option<bool>,
     on_click: Option<OnClick>,
 }
 
@@ -127,6 +130,7 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            name: None,
             role,
             icon: None,
             busy: false,
@@ -135,8 +139,16 @@ impl Button {
             collapse: 0.,
             joined: 0.,
             menu_open: false,
+            expanded: None,
             on_click: None,
         }
+    }
+
+    /// The accessible name, for a label that others on the page have too. It
+    /// begins with the label, for whoever speaks what they see.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// The icon before its label, by name (`icons.rs`).
@@ -162,6 +174,12 @@ impl Button {
     /// Keeps the playback menu control marked while its menu is open.
     pub fn menu_open(mut self, open: bool) -> Self {
         self.menu_open = open;
+        self
+    }
+
+    /// Whether what it opens on the page is open (`aria_expanded`).
+    pub fn expanded(mut self, open: bool) -> Self {
+        self.expanded = Some(open);
         self
     }
 
@@ -303,7 +321,8 @@ impl RenderOnce for Button {
                 .when_some(edge, |button, edge| button.border_1().border_color(edge))
                 .when(self.disabled, |button| button.opacity(theme::DISABLED))
                 .role(A11yRole::Button)
-                .aria_label(self.label.clone())
+                .aria_label(self.name.unwrap_or_else(|| self.label.clone()))
+                .when_some(self.expanded, StatefulInteractiveElement::aria_expanded)
                 .when(!busy && !self.disabled, |button| {
                     button
                         .keyboard_focus(match role {
