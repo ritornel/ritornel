@@ -219,7 +219,10 @@
 # shared UI to release modal focus on dismissal.
 # Reading WAV tags and grouping CD rips add 288 lines across the audio reader (71),
 # domain (146), catalog (68) and engine (3).
-max_shipped_loc = 257817
+# Search cooldowns and reply limits (74), MusicBrainz paging (6), fit and
+# upgrade rules (25), identification decisions (11) and job warnings (10)
+# add 126 lines.
+max_shipped_loc = 257943
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -396,7 +399,8 @@ shipped = true
 # Looking past a small cover of the files, and choosing to keep it, add 4.
 # Waking artist lookups and fetching each shared pick once adds 5.
 # Serving comparisons and album searches and passing lookup state to reads add 133.
-max_loc = 49061
+# Reporting identification job failures without album names adds 10.
+max_loc = 49071
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -489,7 +493,8 @@ shipped = true
 # Searching by name, ranking albums and comparing files to tracks add 449.
 # Inferring album credits, matching layouts with missing gaps or extra pregap
 # files and normalizing artist names for search add 146.
-max_loc = 15049
+# Per-disc rejections, direct link lengths and version 7 suggestions add 25.
+max_loc = 15074
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -541,7 +546,8 @@ shipped = true
 # Comparing later matches and retaining compatible policy decisions add 30.
 # The search step, comparing suggestions and listing editions add 378.
 # Restricting gapless matches to suggestions adds 3.
-max_loc = 13372
+# Skipping redundant searches and retaining earlier rejections add 11.
+max_loc = 13383
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -589,7 +595,8 @@ shipped = true
 # add 37. Fronts that are listed in part, and addresses with a query, add 7.
 # Reading release disambiguation separately removes two lines.
 # Searching by name, reading editions and checking disc replies add 225.
-max_loc = 1510
+# Following rising counts and queuing name searches separately add 6.
+max_loc = 1516
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -679,7 +686,8 @@ shipped = true
 # Whether a stored offer is to be asked for again adds 3.
 # Separate release disambiguation from album version notes in both replies (+2).
 # Album queries, track counts by disc and busy replies add 51.
-max_loc = 1365
+# Search cooldowns and distinguishing oversized replies add 74.
+max_loc = 1439
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0

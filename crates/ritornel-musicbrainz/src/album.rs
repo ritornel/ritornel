@@ -2,6 +2,7 @@
 //! of a release group's releases, and the readers of both replies, which use no
 //! network and no clock.
 
+use ritornel_source::client::Lookup;
 use ritornel_source::{
     AlbumReleases, AlbumSource, BoxFuture, Description, DiscRelease, Error, ExternalId,
     FoundRelease, Pressing, Priority, Reply,
@@ -229,7 +230,7 @@ impl AlbumSource for MusicBrainz {
         Box::pin(async move {
             let path = search_path(artist, title)
                 .ok_or_else(|| Error::source("MusicBrainz is searched only for a name"))?;
-            self.read_with(path, priority, read_search).await
+            read_with(self.client.join_search(priority), path, read_search).await
         })
     }
 
@@ -247,26 +248,22 @@ impl AlbumSource for MusicBrainz {
                 "release?release-group={}&inc={ALBUM_INCLUDES}&limit={PAGE_LIMIT}&fmt=json",
                 album.value
             );
-            self.read_with(path, priority, read_album).await
+            read_with(self.client.join(priority), path, read_album).await
         })
     }
 }
 
-impl MusicBrainz {
-    /// Sends one request, and reads the reply off the async workers.
-    async fn read_with<T: Send + 'static>(
-        &self,
-        path: String,
-        priority: Priority,
-        read: fn(&Reply) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let mut lookup = self.client.join(priority);
-        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
-        drop(lookup);
-        tokio::task::spawn_blocking(move || read(&reply))
-            .await
-            .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
-    }
+/// Sends one request, and reads the reply off the async workers.
+async fn read_with<T: Send + 'static>(
+    mut lookup: Lookup<'_>,
+    path: String,
+    read: fn(&Reply) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
+    drop(lookup);
+    tokio::task::spawn_blocking(move || read(&reply))
+        .await
+        .map_err(|_| Error::source("MusicBrainz reply task stopped"))?
 }
 
 #[cfg(test)]

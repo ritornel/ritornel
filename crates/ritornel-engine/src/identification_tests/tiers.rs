@@ -118,10 +118,10 @@ async fn discs_of_a_larger_set_attach_it() {
     rig.scan();
     assert_eq!(fate(&rig, ""), DEMOTED);
 
-    // While the second disc is the last medium's, the set has another order.
+    // When the second ID names the last medium, its titles disagree.
     fake.discs.insert(second, vec![on_medium(&all, 2)]);
     let found = super::found(&evidence, &fake).await;
-    assert_eq!(found, nothing(Some("disc_id"), Misfit::TrackCount));
+    assert_eq!(found, nothing(Some("disc_id"), Misfit::Titles));
 }
 
 /// Files numbered from 0, the first being before the disc's first track, with
@@ -273,9 +273,9 @@ async fn upgraded_policy_looks_up_only_what_is_not_settled() {
     let mut all = decided_under(BEFORE).await;
     all.extend(decided_under(LAST).await);
     for (outcome, rig, decision) in all {
-        // What is only suggested may be of another album by its names.
         let expected = match outcome {
             DecisionOutcome::Attached | DecisionOutcome::Tie => SETTLED,
+            DecisionOutcome::Suggested if decision.versions.policy == LAST => SETTLED,
             DecisionOutcome::Suggested | DecisionOutcome::Nothing => DUE,
         };
         assert_eq!(fate_by(&rig, &shipped, READER), expected, "{outcome:?}");

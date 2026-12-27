@@ -201,7 +201,8 @@ async fn nothing_is_asked_while_lookups_are_off() {
 #[tokio::test]
 async fn busy_service_says_when_to_ask_again() {
     let rig = Rig::new("");
-    rig.fake.refuse_search(503, &[("Retry-After", "120")]);
+    let global = [("Retry-After", "120"), ("X-RateLimit-Zone", "global")];
+    rig.fake.refuse_search(503, &global);
     let release = json!({"releaseId": rig.release()});
     let busy = rig.ask(SEARCH, release).await.unwrap_err();
     assert_eq!(busy.kind(), ErrorCode::Unavailable);
@@ -225,6 +226,24 @@ async fn busy_service_says_when_to_ask_again() {
         assert!(refused.data.details["retryAfterMs"].as_u64().is_some());
     }
     assert_eq!(rig.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn search_cooldown_leaves_editions_available() {
+    let rig = Rig::new("");
+    rig.fake.album(GROUP, &listed());
+    let search = [("Retry-After", "120"), ("X-RateLimit-Zone", "search")];
+    rig.fake.refuse_search(503, &search);
+    for _ in 0..2 {
+        let params = json!({"releaseId": rig.release()});
+        let busy = rig.ask(SEARCH, params).await.unwrap_err();
+        assert_eq!(busy.reason(), Some(ErrorReason::Busy));
+        let wait = busy.data.details["retryAfterMs"].as_u64().unwrap();
+        assert!((1..=120_000).contains(&wait), "{wait}");
+    }
+    assert_eq!(rig.asked().len(), 1);
+    let editions = rig.ask(EDITIONS, rig.of_group(GROUP)).await.unwrap();
+    assert!(!editions["comparisons"].as_array().unwrap().is_empty());
 }
 
 /// The background job's search, as the policy ships it.
