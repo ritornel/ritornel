@@ -115,23 +115,8 @@ impl Schedule {
 }
 
 impl Gate {
-    /// Very large numeric Retry-After values can exceed a platform's Instant.
-    /// Keep the longest representable whole-millisecond delay instead of panicking.
-    pub fn deadline(now: Instant, wait: Duration) -> Instant {
-        if let Some(at) = now.checked_add(wait) {
-            return at;
-        }
-        let (mut low, mut high) = (0, u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
-        while low < high {
-            let mid = low + (high - low).div_ceil(2);
-            if now.checked_add(Duration::from_millis(mid)).is_some() {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        now + Duration::from_millis(low)
-    }
+    /// A bad retry date must not disable a provider indefinitely.
+    pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// Bind the shared bucket once, before publishing any of its clients.
     pub fn bind(&self, control: std::sync::Arc<dyn Control>, global: Instant, search: Instant) {
@@ -179,10 +164,7 @@ impl Gate {
         let wait = advice.or(step.copied()).unwrap_or_default();
         let chance = RandomState::new().hash_one(()) as f64 / u64::MAX as f64;
         let wait = wait.saturating_add(self.jitter.mul_f64(chance));
-        let until = Self::deadline(
-            Instant::now(),
-            wait.min(Duration::from_millis(i64::MAX as u64)),
-        );
+        let until = Instant::now() + wait.min(Self::MAX_WAIT);
         cooldown.until = cooldown.until.max(until);
     }
 
@@ -645,19 +627,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn long_provider_wait_is_not_shortened() {
-        for wait in [
-            "3600",
-            "Fri, 01 Jan 9999 00:00:00 GMT",
-            // More milliseconds than 64 bits hold: 384 of them are left over.
-            "18446744073709552",
-            "18446744073709551615",
+    async fn provider_waits_are_limited_to_one_day() {
+        for (wait, seconds) in [
+            ("3600", 3600),
+            ("86400", 86400),
+            ("86401", 86400),
+            ("Fri, 01 Jan 9999 00:00:00 GMT", 86400),
+            ("18446744073709552", 86400),
+            ("18446744073709551615", 86400),
+            ("18446744073709551616", 86400),
         ] {
             let service = Service::start();
             service.refuse(MOSS, 503, &[("Retry-After", wait)]);
             let refused = service.ask(MOSS, Interactive);
             let error = ended(refused).await.unwrap_err();
-            assert!(error.retry_after().unwrap() >= secs(3600));
+            assert_eq!(error.retry_after(), Some(secs(seconds)));
             assert_eq!(service.fake.seen().len(), 1);
         }
     }

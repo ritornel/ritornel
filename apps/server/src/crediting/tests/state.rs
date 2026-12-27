@@ -924,6 +924,31 @@ async fn refused_match_ends_a_request_that_waits_out_a_rest() {
     rig.stop().await;
 }
 
+#[tokio::test]
+async fn provider_cooldown_leaves_credits_pending_until_reset() {
+    let mut rig = Rig::new(1, With::Token);
+    let first = edition(1, 1);
+    rig.discogs.refuse(first, 429, &[("Retry-After", "120")]);
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    rig.settled(1).await;
+    assert_eq!(rig.asked_discogs(), [release(first)]);
+    assert!(
+        rig.jobs()
+            .iter()
+            .all(|job| job.state == JobState::Succeeded)
+    );
+    assert!(
+        !lock(&rig.core.crediting().trouble)
+            .rests
+            .contains_key("discogs")
+    );
+    rig.discogs.release(first, &printed(1, first, 3));
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("editions after reset", || rig.editions(1).is_some()).await;
+    rig.stop().await;
+}
+
 /// Failures in a row are counted from one job to the next.
 #[tokio::test]
 async fn failures_are_counted_across_jobs() {

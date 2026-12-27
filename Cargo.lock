@@ -2817,6 +2817,7 @@ dependencies = [
  "reqwest",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
  "workspace-hack",
 ]

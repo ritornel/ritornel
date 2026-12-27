@@ -161,7 +161,8 @@ Whenever a match changes, the job looks at whether the album that it asks about 
 | gives the release | What the reader took from it, in place of anything before | When the reader is another version |
 | says that there is no such release or master | That there is none, or, where something was read before, only that it was asked | When the reader is another version |
 | gives a reply that the reader cannot read, or one that is too large | That it cannot be read, or, where something was read before, only that it was asked. The job names it. | When the reader is another version |
-| does not answer, is busy, gives pages of a list that do not fit together, or fails in any other way | Nothing | After an hour |
+| asks for a cooldown longer than 20 seconds | Nothing | When the cooldown ends |
+| does not answer, exhausts its retries, gives pages of a list that do not fit together, or fails in any other way | Nothing | After an hour |
 
 **What could be read once is never given up for less.** Only another reply that can be read takes its place, for as long as it can still be read itself.
 

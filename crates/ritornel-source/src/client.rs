@@ -22,7 +22,7 @@ use url::Url;
 pub use self::gate::{Control, Gate};
 use self::gate::{Place, Turn, Zone};
 pub use self::picture::PictureFile;
-use crate::{Description, Download, Error, Priority, Reply};
+use crate::{Description, Download, Error, LISTENER_WAITS, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
 /// to learn about it, and nothing about who runs it.
@@ -46,9 +46,6 @@ const MOST_HOPS: usize = 4;
 
 /// The most bytes a picture may have.
 const MOST_PICTURE_BYTES: usize = 20 * 1024 * 1024;
-
-/// How long a listener's request waits at most before it is sent.
-const LISTENER_WAITS: Duration = Duration::from_secs(20);
 
 /// The most that chance adds to a wait.
 const JITTER: Duration = Duration::from_millis(500);
@@ -394,7 +391,7 @@ impl Client {
             .map_err(|error| no_reply(&error, "could not be reached"))?;
         let status = response.status().as_u16();
         let headers = response.headers();
-        let advice = advice(headers);
+        let advice = advice(headers, self.name);
         let zone = match headers.get("x-ratelimit-zone").map(HeaderValue::as_bytes) {
             Some(b"search") => Zone::Search,
             None => turn.zone(),
@@ -635,9 +632,16 @@ fn is_json(headers: &HeaderMap, or_javascript: bool) -> bool {
 /// when it does. A time is read against the reply's own `Date`, or this
 /// machine's clock when it has none that can be read. No time at all is no
 /// advice, so a `Retry-After` of 0 leaves it to the headers after it.
-fn advice(headers: &HeaderMap) -> Option<Duration> {
+fn advice(headers: &HeaderMap, service: &str) -> Option<Duration> {
     let text = |name: HeaderName| headers.get(name)?.to_str().ok();
-    let number = |text: &str| text.parse::<u64>().ok().map(Duration::from_secs);
+    let number = |text: &str| {
+        let seconds = match text.parse::<u64>() {
+            Ok(seconds) => seconds,
+            Err(_) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => u64::MAX,
+            Err(_) => return None,
+        };
+        Some(Duration::from_secs(seconds))
+    };
     let replied = || {
         text(DATE)
             .and_then(|date| httpdate::parse_http_date(date).ok())
@@ -650,10 +654,18 @@ fn advice(headers: &HeaderMap) -> Option<Duration> {
         text(HeaderName::from_static("x-ratelimit-reset-in")).and_then(number),
         text(HeaderName::from_static("x-ratelimit-reset"))
             .and_then(number)
-            .and_then(|since| until(UNIX_EPOCH.checked_add(since)?)),
+            .and_then(|since| since.checked_sub(replied().duration_since(UNIX_EPOCH).ok()?)),
     ];
     let mut waits = in_reply.into_iter().flatten();
-    waits.find(|wait| !wait.is_zero())
+    let wait = waits.find(|wait| !wait.is_zero())?;
+    if wait > Gate::MAX_WAIT {
+        tracing::warn!(
+            service,
+            seconds = wait.as_secs(),
+            "provider wait limited to 24 hours"
+        );
+    }
+    Some(wait.min(Gate::MAX_WAIT))
 }
 
 /// Whether a reply is in gzip or as it is, or `None` if it is in anything
@@ -1438,7 +1450,7 @@ mod tests {
                     HeaderValue::from_static(value),
                 )
             });
-            advice(&headers.collect()).map(|wait| wait.as_secs())
+            advice(&headers.collect(), "Tin Weather").map(|wait| wait.as_secs())
         };
         let now = ("date", "Wed, 04 Mar 2026 10:00:00 GMT");
         let retry = |after| read(&[now, ("retry-after", after)]);
@@ -1446,7 +1458,10 @@ mod tests {
         assert_eq!(retry("Wed, 04 Mar 2026 10:02:00 GMT"), Some(120));
         // With no date of its own to compare, the reply came now.
         let undated = read(&[("retry-after", "Fri, 01 Jan 2100 00:00:00 GMT")]);
-        assert!(undated.unwrap() > 365 * 24 * 60 * 60);
+        assert_eq!(undated, Some(86400));
+        for name in ["retry-after", "x-ratelimit-reset", "x-ratelimit-reset-in"] {
+            assert_eq!(read(&[now, (name, "99999999999999999999")]), Some(86400));
+        }
         // No time at all, one that has passed, and what cannot be read.
         for none in [
             "0",
@@ -1454,7 +1469,6 @@ mod tests {
             "soon",
             "-1",
             "1.5",
-            "99999999999999999999",
             "Wed, 04 Mar",
             "Wed, 04 Mar 2026 10:00:00 GMT",
             "Wed, 04 Mar 2026 09:00:00 GMT",
@@ -1471,13 +1485,7 @@ mod tests {
             read(&[("retry-after", "5"), ("x-ratelimit-reset-in", "7")]),
             Some(5)
         );
-        for none in [
-            "1772618400",
-            "1772618399",
-            "0",
-            "99999999999999999999",
-            "soon",
-        ] {
+        for none in ["1772618400", "1772618399", "0", "soon"] {
             assert_eq!(read(&[now, ("x-ratelimit-reset", none)]), None, "{none}");
         }
         assert_eq!(read(&[now]), None);

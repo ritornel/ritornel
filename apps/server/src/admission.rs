@@ -67,13 +67,26 @@ pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
             let scope = scope(core, service);
             let waits = server.provider_waits(&scope)?;
             let now = Instant::now();
+            let clock = core.clock_ms();
+            let latest = clock.saturating_add(Gate::MAX_WAIT.as_millis() as i64);
+            if waits
+                .iter()
+                .any(|w| w.cause != "hub" && w.until_ms > latest)
+            {
+                warn!(service, "saved provider wait limited to 24 hours");
+                server.limit_provider_waits(scope.clone(), latest)?;
+            }
             let (mut global, mut search) = (now, now);
             for wait in waits {
-                let ms = wait.until_ms.saturating_sub(core.clock_ms());
+                let deadline = match wait.cause.as_str() {
+                    "hub" => wait.until_ms,
+                    _ => wait.until_ms.min(latest),
+                };
+                let ms = deadline.saturating_sub(clock);
                 if ms <= 0 {
                     continue;
                 }
-                let until = Gate::deadline(now, Duration::from_millis(ms as u64));
+                let until = now + Duration::from_millis(ms as u64);
                 match wait.cause.as_str() {
                     "search" => search = until,
                     "provider" => {
@@ -139,9 +152,9 @@ impl Control for Bucket {
         let now = Instant::now();
         let state = lock(&core.crediting().trouble);
         let opens = state
-            .opens(now, self.service)
+            .hub_opens(now, self.service)
             .ok_or_else(|| Error::held(None))?;
-        if state.rests.get(self.service).is_some_and(|at| *at > now) {
+        if opens > now {
             return Err(Error::held(Some(opens - now)));
         }
         Ok(())
@@ -154,7 +167,9 @@ impl Control for Bucket {
         {
             lock(&core.crediting().trouble)
                 .provider
-                .insert(self.service, until);
+                .entry(self.service)
+                .and_modify(|at| *at = (*at).max(until))
+                .or_insert(until);
             core.lookup_hints().rests_until(until);
             core.lookups_changed();
         }

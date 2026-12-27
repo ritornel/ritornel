@@ -348,6 +348,53 @@ async fn list_goes_by_whether_the_hub_looks() {
 }
 
 #[tokio::test]
+async fn cancelled_pass_keeps_its_hour_after_a_deferred_search() {
+    let mut rig = Rig::with("search.on = true", |music| {
+        let folder = music.join(ALBUM);
+        write_disc_as(&folder, ALBUM);
+        std::fs::remove_file(folder.join(format!("{ALBUM}.log"))).unwrap();
+        write_all_tagged(music, 1);
+    });
+    // Start with the untagged album, whichever order the scan assigned.
+    let albums = rig.read().releases;
+    let tagged = albums
+        .iter()
+        .find(|(_, e)| !e.identifiers.is_empty())
+        .unwrap();
+    *lock(&rig.core.identifying().last_attempted) = Some(tagged.0);
+    rig.fake.refuse_search(429, &[("Retry-After", "120")]);
+    let release = json!({"releaseId": rig.release()});
+    rig.ask(SEARCH, release).await.unwrap_err();
+    let held = rig.fake.hold(&release_id(1));
+    rig.start();
+    rig.asked_times(2).await;
+    rig.cancel_job();
+    assert_eq!(rig.ended(1).await[0].state, JobState::Canceled);
+    drop(held);
+    let Doing::WaitingUntil(at) = rig.core.identifying().handover.doing() else {
+        panic!("no retry after cancellation");
+    };
+    assert!(at > Instant::now() + Duration::from_secs(3500));
+    rig.pass_time(Duration::from_secs(121)).await;
+    assert_eq!(rig.asked().len(), 2);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn provider_cooldown_leaves_identification_pending_until_reset() {
+    let mut rig = Rig::new("");
+    rig.fake
+        .refuse_once(DISC, 0, 429, &[("Retry-After", "120")]);
+    rig.start();
+    let jobs = rig.ended(1).await;
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 0));
+    assert_eq!(rig.asked().len(), 1);
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("identified after reset", || !rig.stored().is_empty()).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
 async fn cooled_search_leaves_unasked_albums_pending() {
     let mut rig = Rig::with("search.on = true", |music| {
         for (seed, album) in [(10, "Tin Weather"), (20, "Paper Tides")] {

@@ -333,6 +333,22 @@ async fn manual_wait_survives_restart_but_does_not_follow_a_mirror() {
 }
 
 #[tokio::test]
+async fn implausible_date_saves_at_most_one_day() {
+    use crate::dispatch::corrections::tests::DISC;
+    let fake = FakeMusicBrainz::start();
+    let headers = [("Retry-After", "Fri, 01 Jan 9999 00:00:00 GMT")];
+    fake.refuse_once(DISC, 0, 429, &headers);
+    let rig = Rig::new(1, With::Token);
+    for _ in 0..2 {
+        let core = reopened(&rig.core, &rig.scratch, at_mirror(&fake)).0;
+        let wait = manual(&core).await.unwrap_err().retry_after().unwrap();
+        assert!(wait > Duration::from_secs(86_300));
+        assert!(wait <= Duration::from_secs(86_400));
+    }
+    assert_eq!(fake.seen().len(), 1);
+}
+
+#[tokio::test]
 async fn credit_failures_hold_manual_corrections_across_restart() {
     let fake = FakeMusicBrainz::start();
     let rig = Rig::new(1, With::Token);

@@ -468,7 +468,9 @@ async fn carry(pass: Pass, state: &mut State) -> Option<(End, Failures)> {
         (End::Stopping, None) => return None,
         (end, None) => (end, BTreeMap::new()),
         (end, Some(pass)) => {
-            deferred = pass.deferred.values().copied().min();
+            if matches!(end, End::Done) {
+                deferred = pass.deferred.values().copied().min();
+            }
             if let Some(mark) = pass.mark {
                 state.seen = Some(mark);
                 let had = std::mem::take(&mut state.left);
@@ -581,6 +583,13 @@ impl Pass {
                 if !current {
                     break;
                 }
+                if let Some(stop) = self.running.is_stopped() {
+                    return Err(stop);
+                }
+                if let Some(Some(until)) = self.online.blocked(&self.running.core) {
+                    self.deferred.insert(release, until);
+                    break;
+                }
                 self.try_one(release, &evidence, &mut unanswered).await?;
             }
             // Once the library has changed, it is read again.
@@ -613,19 +622,6 @@ impl Pass {
         if let Some(stop) = self.running.is_stopped() {
             return Err(stop);
         }
-        if let Ok(Err(failed)) = &found
-            && failed.error.is_held()
-        {
-            if self.online.blocked(&self.running.core).is_none()
-                && let Some(wait) = failed.error.retry_after()
-                && let Some(until) = Instant::now().checked_add(wait)
-            {
-                self.deferred.insert(release, until);
-                return Ok(());
-            }
-            return Err(End::Failed(failed.error.to_string()));
-        }
-        self.running.progress.done += 1;
         let mut end = Ok(());
         match found.map_err(|failed| End::Failed(failed.to_string()))? {
             Ok(decision) => {
@@ -636,16 +632,34 @@ impl Pass {
                 }
             }
             Err(Failed { step, error }) => {
+                let key = self.online.releases.description().key;
+                let now = Instant::now();
+                let trouble = lock(&self.running.core.crediting().trouble);
+                if trouble.hub_opens(now, key) != Some(now) {
+                    end = Err(End::Failed(error.to_string()));
+                } else if error.is_busy() {
+                    // A search alone may have run out of quota before its first send.
+                    let until = if error.is_held() {
+                        error.retry_after().and_then(|wait| now.checked_add(wait))
+                    } else {
+                        trouble.provider_wait(now, key)
+                    };
+                    if let Some(until) = until {
+                        self.deferred.insert(release, until);
+                        return Ok(());
+                    }
+                }
+                if error.is_held() {
+                    return Err(End::Failed(error.to_string()));
+                }
                 debug!(release = %release, step, %error, "a release was not identified");
                 let album = evidence.album.names.first().map_or("", String::as_str);
                 self.running.progress.failed += 1;
-                if self.online.blocked(&self.running.core).is_some() {
-                    end = Err(End::Failed(error.to_string()));
-                }
                 self.failed
                     .insert(release, (album.to_owned(), Failed { step, error }));
             }
         }
+        self.running.progress.done += 1;
         self.running.save_progress().await?;
         end
     }

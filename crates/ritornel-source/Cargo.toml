@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 # The client that a plugin asks a web service through: one admission gate, and one
 # way to send a request and take its reply. Only such a plugin turns it on.
-client = ["dep:flate2", "dep:httpdate", "dep:image", "dep:reqwest", "dep:tokio", "dep:url"]
+client = ["dep:flate2", "dep:httpdate", "dep:image", "dep:reqwest", "dep:tokio", "dep:tracing", "dep:url"]
 # A fake web service on a loopback socket, for the tests of the plugins.
 fake = ["client"]
 
@@ -28,6 +28,8 @@ httpdate = { version = "1.0.4", optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
 # reqwest's client is async; callers drive it on their own Tokio runtime.
 tokio = { version = "1.54.1", features = ["macros", "sync", "time"], optional = true }
+# The hub records a warning when a provider asks for an implausible wait.
+tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 # A test's address is parsed to be sure it is on loopback. reqwest builds
 # this version.
 url = { version = "2.5.8", optional = true }

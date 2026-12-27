@@ -93,6 +93,18 @@ impl ServerStore {
         })
     }
 
+    /// Repair a provider deadline once at startup so restarts cannot renew it.
+    pub fn limit_provider_waits(&self, bucket: String, latest: i64) -> Result<(), Error> {
+        self.transact(move |tx, _, _| {
+            tx.execute(
+                "UPDATE provider_wait SET until_ms = ?2
+                 WHERE bucket = ?1 AND cause IN ('provider', 'search') AND until_ms > ?2",
+                (bucket, latest),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Concurrent replies may extend a deadline but never shorten it.
     pub fn wait_until(&self, bucket: String, cause: &'static str, until: i64) -> Result<(), Error> {
         self.transact(move |tx, _, _| {
@@ -230,6 +242,17 @@ mod tests {
             ]
         );
         assert!(store.provider_waits("mirror").unwrap().is_empty());
+        store.limit_provider_waits("press".into(), 800).unwrap();
+        store.limit_provider_waits("press".into(), 850).unwrap();
+        let waits = store.provider_waits("press").unwrap();
+        for wait in waits {
+            let expected = match wait.cause.as_str() {
+                "search" => 800,
+                "provider" => 700,
+                _ => 900,
+            };
+            assert_eq!(wait.until_ms, expected);
+        }
         for other in [
             AttemptKey {
                 subject: "album/2".into(),

@@ -247,6 +247,9 @@ pub struct Description {
     pub backoff: &'static [Duration],
 }
 
+/// How long a listener's request waits at most before it is sent.
+pub const LISTENER_WAITS: Duration = Duration::from_secs(20);
+
 /// Who waits for an answer. A service's client gives its next request to the
 /// first, in this order, that has one waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

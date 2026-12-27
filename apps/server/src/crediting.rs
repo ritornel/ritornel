@@ -350,18 +350,25 @@ fn token_refusal(error: &SourceError) -> String {
 }
 
 impl Trouble {
-    /// From when on a service may be asked, which is `now` when nothing is in
-    /// the way. `None` is never.
-    pub(crate) fn opens(&self, now: Instant, service: &str) -> Option<Instant> {
+    /// The hub can stop requests independently of a provider's quota.
+    pub(crate) fn hub_opens(&self, now: Instant, service: &str) -> Option<Instant> {
         if self.pauses.contains(service) || self.denied.contains(service) {
             return None;
         }
-        let rests = self
-            .rests
+        Some(self.rests.get(service).copied().unwrap_or(now).max(now))
+    }
+
+    /// Leave short waits to the gate. A longer one frees the worker for other services.
+    pub(crate) fn opens(&self, now: Instant, service: &str) -> Option<Instant> {
+        let hub = self.hub_opens(now, service)?;
+        Some(hub.max(self.provider_wait(now, service).unwrap_or(now)))
+    }
+
+    pub(crate) fn provider_wait(&self, now: Instant, service: &str) -> Option<Instant> {
+        self.provider
             .get(service)
-            .max(self.provider.get(service))
-            .copied();
-        Some(rests.filter(|until| *until > now).unwrap_or(now))
+            .copied()
+            .filter(|at| *at > now + ritornel_source::LISTENER_WAITS)
     }
 
     /// The same for what it is to be asked about one album.
@@ -1327,8 +1334,13 @@ impl Pass {
                 self.outage = Some(token_refusal(error));
                 return Err(Cut::Later);
             }
-            if !self.is_open(source) {
+            let now = Instant::now();
+            let key = key_of(source);
+            let trouble = lock(&self.running.core.crediting().trouble);
+            if trouble.hub_opens(now, key) != Some(now) {
                 self.outage = Some(error.to_string());
+            } else if error.is_busy() && trouble.provider_wait(now, key).is_some() {
+                return Err(Cut::Later);
             }
         }
         said.map_err(Cut::Failed)
