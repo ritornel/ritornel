@@ -1135,3 +1135,23 @@ async fn service_that_gives_nothing_readable_is_left_alone() {
     assert_eq!(rig.jobs().iter().filter(|job| failed(job)).count(), 1);
     rig.stop().await;
 }
+
+/// Store a fresh reply through the credit worker, without sending a credits event.
+#[cfg(all(feature = "artist-pictures", feature = "itunes"))]
+pub(crate) async fn store_release(core: &Arc<Core>, reply: Value) {
+    let services = core.services.credits.clone().unwrap();
+    let release = ritornel_musicbrainz::read_release(&reply.to_string()).unwrap();
+    let id = identifier(&release.edition);
+    let source = services
+        .sources
+        .iter()
+        .find(|source| source.takes(&release.edition))
+        .unwrap();
+    let docs = documents(
+        "musicbrainz",
+        source.credit_description(),
+        &id,
+        Some(&release),
+    );
+    Pass::new(core, None, services).store(docs).await.unwrap();
+}

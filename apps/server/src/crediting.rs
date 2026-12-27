@@ -1426,6 +1426,11 @@ impl Pass {
         let keep = |core: &Core, library: &LibraryStore| {
             let stored: Vec<Subject> = documents.iter().map(|of| of.of.clone()).collect();
             store(library, documents)?;
+            // A release can identify an artist before the next credits event is due.
+            if stored.iter().any(Subject::is_musicbrainz_release) {
+                core.artwork().wake();
+                core.lookup_hints().counted();
+            }
             let mut damaged = lock(&core.crediting().damaged);
             damaged.retain(|of| !stored.contains(of));
             Ok(())

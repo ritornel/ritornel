@@ -62,8 +62,8 @@ impl Clock for SourceClock {
 
 /// Stores what a listener chose and refused for the only release of the stopped
 /// server on `data_dir`, and a decision about it as a background lookup would
-/// have: that one album is suggested, or that two fit.
-fn decide(data_dir: &Path, is_suggested: bool) {
+/// have.
+fn decide(data_dir: &Path, shows: Cover) {
     let (clock, entropy) = (Arc::new(SourceClock), Arc::new(OsEntropy));
     let server = data_dir.join("server.db");
     let server = ServerStore::open(&server, clock.clone(), entropy.clone()).unwrap();
@@ -144,7 +144,11 @@ fn decide(data_dir: &Path, is_suggested: bool) {
     library
         .refuse_match(request(), seen(), id("1"), done)
         .unwrap();
-    store(if is_suggested { suggestion() } else { tie() });
+    store(match shows {
+        Cover::Suggested => suggestion(),
+        Cover::WithArtist => matched_release(&library),
+        _ => tie(),
+    });
 
     let of = Subject {
         source: "invented".to_owned(),
@@ -168,6 +172,55 @@ fn decide(data_dir: &Path, is_suggested: bool) {
     };
     let source = "invented".to_owned();
     library.store_credit_choice(to, source, choice).unwrap();
+}
+
+const ARTIST_ID: &str = "00000000-0000-4000-8000-000000000073";
+
+/// The only source of the artist's ID on both sides of the restore.
+fn matched_release(library: &LibraryStore) -> Decision {
+    use ritornel_engine::credit_sources::documents;
+    use ritornel_engine::identification::{Match, candidate};
+    use ritornel_source::{Contributor, CreditDescription, Evidence, ExternalId, ReleaseCredits};
+
+    let release = ReleaseCredits {
+        edition: ExternalId::new(
+            "musicbrainz:release",
+            "00000000-0000-4000-8000-000000000071",
+        ),
+        title: "Invented Album".to_owned(),
+        artists: vec![Contributor {
+            name: "Invented Artist".to_owned(),
+            own_name: None,
+            ids: vec![ExternalId::new("musicbrainz:artist", ARTIST_ID)],
+            placeholder: false,
+        }],
+        album: None,
+        album_title: None,
+        version_notes: vec![],
+        album_artists: vec![],
+        tracks: vec![],
+        credits: vec![],
+        links: vec![],
+        pressing: Default::default(),
+        details: Default::default(),
+    };
+    let description = CreditDescription {
+        evidence: Evidence::Recordings,
+        supplies: &[],
+        reader_version: 1,
+    };
+    let found = candidate(&release, None);
+    let docs = documents(
+        "musicbrainz",
+        &description,
+        found.id().unwrap(),
+        Some(&release),
+    );
+    keep(library, docs).unwrap();
+    Decision::Attach(Match {
+        found,
+        complete: true,
+    })
 }
 
 /// What the only release of the hub shows.
@@ -301,7 +354,7 @@ fn cover(data_dir: &Path, cover: Cover) {
         // Neither of the people is an artist of the library.
         let people = [PersonId::MusicBrainz(id), PersonId::Discogs(72)];
         let portraits = [
-            (ArtworkOf::Portrait(id), KeyKind::Names),
+            (ArtworkOf::Portrait(id), KeyKind::Artist),
             (ArtworkOf::Person(people[0]), KeyKind::Artist),
             (ArtworkOf::Person(people[1]), KeyKind::LinkedArtist),
         ];
@@ -315,7 +368,9 @@ fn cover(data_dir: &Path, cover: Cover) {
         let shown = library.credits_snapshot(|at| at.portraits(&people, |_| true));
         assert_eq!(shown.unwrap().len(), 2);
         let (header, picture) = (ArtworkOf::Header(id), cut("header"));
-        store(&offered(header, KeyKind::Names), &picture);
+        let state = library.artwork_record(header).unwrap().unwrap().of;
+        assert_eq!(state.matched().unwrap().value, ARTIST_ID);
+        store(&offered(header, KeyKind::Artist), &picture);
         pick(header, Some(&picture));
     }
 }
@@ -626,7 +681,7 @@ async fn restore_matches(shows: Cover) {
             )
             .unwrap();
         drop(library);
-        decide(&source_dir, shows == Cover::Suggested);
+        decide(&source_dir, shows);
         cover(&source_dir, shows);
 
         // The idle hub, with no Last.fm credentials, backed up and stopped.
@@ -695,6 +750,16 @@ async fn restore_matches(shows: Cover) {
         hello(&client).await;
         let albums = client.call::<AlbumsList>(&ListParams::default()).await;
         assert_eq!(albums.unwrap().items[0].image_id.is_some(), is_in_folder);
+        if shows == Cover::WithArtist {
+            let artists = client.call_raw("artists.list", json!({})).await.unwrap();
+            let subject =
+                json!({"type":"artist_header", "artistId":artists["items"][0]["artistId"]});
+            let offers = client
+                .call_raw("artwork.offers", json!({"subject":subject}))
+                .await
+                .unwrap();
+            assert_eq!(offers["inForce"], "picked");
+        }
         let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
         let watch = status.watch.unwrap();
         assert!(watch.enabled);

@@ -1090,3 +1090,27 @@ fn every_step_has_the_same_limits() {
     }
     assert_eq!(steps, 3);
 }
+
+#[test]
+fn artist_placeholders_exclude_symbols_and_title_defaults() {
+    for name in [
+        "★",
+        "Track",
+        "Untitled",
+        "NA",
+        "Unknown Album",
+        "Unknown Title",
+    ] {
+        assert!(!is_placeholder_artist(name), "{name}");
+    }
+    for name in [
+        "",
+        "Unknown Artist",
+        "Various Artists",
+        "Traditional",
+        "Anonymous",
+        "No Artist",
+    ] {
+        assert!(is_placeholder_artist(name), "{name}");
+    }
+}
