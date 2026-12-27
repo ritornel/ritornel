@@ -20,9 +20,10 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
     FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus,
-    Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION, OnSatellite,
-    Permission, PublicDescriptor, QueueEditParams, Receipt, Request, Response, RpcError,
-    ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof, hex,
+    Limits, ListSupport, MAX_CLIENT_TEXT, MAX_MESSAGE_BYTES, MIN_CONTRACT_VERSION, MethodKind,
+    OnSatellite, Permission, PublicDescriptor, QueueEditParams, Receipt, Request, Response,
+    RpcError, ServerInfo, ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof,
+    hex,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -209,6 +210,38 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
+}
+
+/// Whether a call is a library or history read that can take tens of
+/// milliseconds on a large library, and so runs beside a session's ordered
+/// calls (docs/internals/contract.md, "Transport-neutral dispatcher"). A read
+/// of what an ordered call changes, such as the player or the queue, is never
+/// one of these.
+pub(crate) fn is_heavy_read(method: &str) -> bool {
+    matches!(
+        method,
+        methods::LibraryStats::NAME
+            | methods::LibrarySearch::NAME
+            | methods::LookupsStatusCall::NAME
+            | methods::HistoryAlbums::NAME
+            | methods::HistoryArtists::NAME
+            | methods::HistoryOnThisDay::NAME
+            | methods::HistorySearch::NAME
+            | methods::HistorySongs::NAME
+            | methods::HistorySpanCall::NAME
+            | methods::HistoryStreamCall::NAME
+            | methods::OpsIdentityReview::NAME
+    )
+}
+
+/// Whether a call waits for the heavy reads sent before it: every command but
+/// those for a player. So once a change is answered, no answer from before it
+/// is still to come.
+pub(crate) fn waits_for_reads(method: &str) -> bool {
+    MethodId::from_name(method).is_some_and(|id| {
+        let row = id.info();
+        row.kind == MethodKind::Command && !row.needs.contains(&Permission::PlaybackControl)
+    })
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -469,6 +502,8 @@ pub(crate) struct Core {
     /// Server-wide bound on concurrent slow calls across all sessions,
     /// including calls detached after a session closes.
     slow_calls: Arc<tokio::sync::Semaphore>,
+    /// Server-wide bound on heavy reads running at once.
+    heavy_reads: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<Sessions>,
     /// What wakes the worker that runs jobs.
     jobs: crate::playback::Wake,
@@ -716,6 +751,9 @@ impl Core {
             entropy,
             slow_calls: Arc::new(tokio::sync::Semaphore::new(
                 crate::bounds::MAX_SERVER_SLOW_CALLS,
+            )),
+            heavy_reads: Arc::new(tokio::sync::Semaphore::new(
+                crate::bounds::MAX_SERVER_HEAVY_READS,
             )),
             server_id: identity.server_id,
             started_at_ms,
@@ -1736,6 +1774,11 @@ impl Core {
     /// sessions, including calls detached when a session closes.
     pub(crate) fn slow_calls(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.slow_calls
+    }
+
+    /// Server-wide semaphore bounding the heavy reads that run at once.
+    pub(crate) fn heavy_reads(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.heavy_reads
     }
 
     /// Takes one frame as text from a session's transport.
@@ -3598,6 +3641,41 @@ mod tests {
         );
         clock.set(at - 1);
         assert!(!active(), "both activity timestamps are ahead of the clock");
+    }
+
+    #[test]
+    fn heavy_reads_change_nothing_and_are_never_about_a_player() {
+        let heavy: Vec<_> = ritornel_contract::METHODS
+            .iter()
+            .filter(|row| is_heavy_read(row.name))
+            .collect();
+        assert_eq!(heavy.len(), 11);
+        for row in heavy {
+            assert_eq!(row.kind, MethodKind::Query, "{}", row.name);
+            assert_eq!(row.on_satellite, OnSatellite::Forward, "{}", row.name);
+            assert_eq!(row.needs, [Permission::LibraryRead], "{}", row.name);
+            assert!(
+                !row.player_routed && !is_slow_call(row.name),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    #[test]
+    fn library_changes_wait_for_reads_and_playback_does_not() {
+        for waits in ["library.setRating", "sources.add", "curation.apply"] {
+            assert!(waits_for_reads(waits), "{waits}");
+        }
+        for goes in [
+            "playback.pause",
+            "queue.edit",
+            "playback.move",
+            "albums.get",
+            "no.such",
+        ] {
+            assert!(!waits_for_reads(goes), "{goes}");
+        }
     }
 
     #[test]
