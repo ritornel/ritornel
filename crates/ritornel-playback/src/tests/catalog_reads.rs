@@ -2,12 +2,12 @@
 //! track's copies, through merges, and how much of the library that takes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ritornel_store::{Id, InvalidationSet, LibraryStore, ServerIdentity, WriteRequest, WriteScope};
-use rusqlite::Connection;
+use rusqlite::{Connection, Params, StatementStatus};
 
 use super::{T0, id};
+use crate::catalog::{COPIES_SQL, FOLDER_SQL, release_sql};
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{ServerStore, folder_tracks, ranked_copies, release_tracks};
 
@@ -322,23 +322,15 @@ fn folder_plays_only_the_files_under_its_exact_name() {
     );
 }
 
-/// The steps SQLite took for `read`, on the one connection an idle library
-/// reads through.
-fn steps(library: &LibraryStore, read: impl FnOnce()) -> u64 {
-    let taken = Arc::new(AtomicU64::new(0));
-    let count = Arc::clone(&taken);
-    let watch = |handler: Option<Box<dyn FnMut() -> bool + Send>>| {
-        library
-            .read(|connection| Ok(connection.progress_handler(1, handler)?))
-            .unwrap();
+/// The steps SQLite takes to answer `sql` in full.
+fn steps(library: &LibraryStore, sql: &str, params: impl Params) -> i32 {
+    let read = |connection: &Connection| {
+        let mut statement = connection.prepare(sql)?;
+        let found = statement.query_map(params, |_| Ok(()))?.count();
+        assert_eq!(found, 1, "{sql}");
+        Ok(statement.get_status(StatementStatus::VmStep))
     };
-    watch(Some(Box::new(move || {
-        count.fetch_add(1, Ordering::Relaxed);
-        false
-    })));
-    read();
-    watch(None);
-    taken.load(Ordering::Relaxed)
+    library.read(read).unwrap()
 }
 
 #[test]
@@ -359,18 +351,12 @@ fn reads_of_one_album_do_not_grow_with_the_library() {
             if analyzed {
                 write(library, |shelf| shelf.sql("ANALYZE"));
             }
-            let server = identity.server_id;
+            let (track, server) = (public(50_007), identity.server_id);
+            let folder = ("music", server.as_bytes(), "0007", "0007/", "00070");
             [
-                steps(library, || {
-                    assert_eq!(album(library, 7), Some(vec![50_007]));
-                }),
-                steps(library, || {
-                    assert_eq!(copies(library, 50_007, server), [50_007]);
-                }),
-                steps(library, || {
-                    let tracks = folder_tracks(library, "music", "0007", server).unwrap();
-                    assert_eq!(tracks.len(), 1);
-                }),
+                steps(library, &release_sql(), [7]),
+                steps(library, COPIES_SQL, (track.as_bytes(), server.as_bytes())),
+                steps(library, FOLDER_SQL, folder),
             ]
         };
         let (few, many) = (cost(&small), cost(&large));
