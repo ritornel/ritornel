@@ -797,7 +797,7 @@ The three commands take a `commandId` and answer with a receipt. `artwork.look` 
 
 A choice sends a `library` event with the word `artwork`, as every change of a downloaded picture that shows does. While a listener looks, each answer of a service sends one with the word `artwork_offers`. That is about what `artwork.offers` gives and nothing else, so a client that shows no chooser passes over it. As with `credits`, a client that does reads again whatever the revision.
 
-`artists.get` gives what shows. The artist's `imageId` is their portrait as before, with `portrait` false where a cover stands in. A listener who wants none gets no `imageId` at all. Three more fields came with contract 23, each left out where there is nothing to say: `headerImageId`, three times as wide as it is high, and `portraitSource` and `headerSource`, which name the service that a downloaded one comes from, with its credit line and link. A client shows that line with the picture. Without a `headerImageId` it draws the page from the portrait, as it does with an earlier server.
+`artists.get` gives what shows. The artist's `imageId` is their portrait as before, with `portrait` false where a cover stands in. A listener who wants none gets no `imageId` at all. Three more fields came with contract 23, each left out where there is nothing to say: `headerImageId`, three times as wide as it is high, and `portraitSource` and `headerSource`, which name the service that a downloaded one comes from, with the credit line and link where it asks for them. A client shows that line with the picture. Without a `headerImageId` it draws the page from the portrait, as it does with an earlier server.
 
 ## Lookups status
 

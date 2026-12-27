@@ -178,8 +178,8 @@
 # links to in the plugin boundary and MusicBrainz's crate (28), and the portraits of
 # the history (10).
 # Letting a picked portrait without a face show by the pick alone, asking a hub only for
-# the image sizes that it advertises, and the smaller fixes of their review add 42.
-max_shipped_loc = 251221
+# the image sizes that it advertises, and the smaller fixes of their review add 41.
+max_shipped_loc = 251237
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -328,8 +328,8 @@ shipped = true
 # Fetching covers adds 908 (46281 -> 47189), which takes the rest of the allowance.
 # Choosing a cover adds 918: the look, the states, picked covers and the calls.
 # Portraits and headers of artists add 639: who is asked, the crops and the settings.
-# Their review adds 16: crops cut with no store held, and the hub's image sizes.
-max_loc = 48748
+# Their review adds 15: crops cut with no store held, and the hub's image sizes.
+max_loc = 48761
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -427,7 +427,7 @@ shipped = true
 # Choices of a cover, what shows by them, and one download for one picture add 879.
 # Artists as subjects, a choice by their ID and their page's pictures add 424.
 # The size and the face of a picked portrait add 15.
-max_loc = 18826
+max_loc = 18835
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

@@ -334,7 +334,7 @@ mod crops {
         assert_eq!(rig.rows(of_offer), ["1500 x 900"]);
         let source = rig.artist().portrait_source.unwrap();
         let said = (source.source.as_str(), source.credit.as_deref());
-        assert_eq!(said, ("fanarttv", Some("Fanart.tv")));
+        assert_eq!(said, ("fanarttv", None));
         rig.stop().await;
     }
 
@@ -479,6 +479,29 @@ mod order {
         rig.stop().await;
     }
 
+    /// Neither asks for a line beside each picture.
+    #[tokio::test]
+    async fn fanart_and_audiodb_are_credited_by_name_alone() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(400, RED)], &[]);
+        fakes.has_audiodb(&square(500, GREEN));
+        let mut rig = started(fakes).await;
+        let offers = rig.looked_at("artist_portrait").await;
+        let tiles = offers["tiles"].as_array().unwrap().iter();
+        let sources: Vec<_> = tiles.map(|tile| tile["sources"].clone()).collect();
+        let named =
+            |key: &str, name: &str| json!([{"key": key, "name": name, "editionUnsure": false}]);
+        let expected = [
+            named("theaudiodb", "TheAudioDB"),
+            named("fanarttv", "Fanart.tv"),
+        ];
+        assert_eq!(sources, expected);
+        let shown = rig.artist().portrait_source.unwrap();
+        assert_eq!((shown.credit, shown.credit_url), (None, None));
+        rig.stop().await;
+    }
+
     #[tokio::test]
     async fn commons_is_asked_by_the_link_and_credited() {
         let fakes = Fakes::start();
@@ -509,6 +532,10 @@ mod order {
         let mut rig = started(fakes).await;
         assert!(is_near(rig.middle().await, BLUE));
         assert_eq!(rig.artist().header_image_id, None);
+        let source = rig.artist().portrait_source.unwrap();
+        assert_eq!(source.credit.as_deref(), Some("Data provided by Discogs"));
+        let link = "https://www.discogs.com/artist/72";
+        assert_eq!(source.credit_url.as_deref(), Some(link));
         // The token goes with the question and not with the picture.
         let seen = rig.fakes.discogs.seen();
         let sent: Vec<_> = seen.iter().map(|of| !of.authorization.is_empty()).collect();
@@ -916,6 +943,48 @@ mod choices {
         until("shown again", || rig.artist().artist.portrait).await;
         assert!(is_near(rig.middle().await, GREEN));
         rig.stop().await;
+    }
+
+    /// Not even the folder's portrait takes its place, until the listener undoes it.
+    #[tokio::test]
+    async fn pick_that_nobody_can_download_stands() {
+        for (source, address) in [
+            ("fanarttv", None),
+            ("retired", Some("https://retired.example/1")),
+        ] {
+            let mut rig = choosing().await;
+            let kind = "artist_portrait";
+            rig.looked_at(kind).await;
+            let subject = json!({"type": kind, "artistId": rig.artist().artist.artist_id});
+            let decision = rig.picks_as(&subject, "artistthumb/1", |pick| {
+                pick.source = source.to_owned();
+                pick.address = address.map(str::to_owned);
+            });
+            rig.lose_pictures().await;
+            // Nobody offers it any more.
+            rig.fakes.has_fanart(&[square(300, RED)], &[]);
+            let library = rig.scratch.path().join("data/library.db");
+            let db = rusqlite::Connection::open(library).unwrap();
+            db.execute("DELETE FROM artwork_lookup", []).unwrap();
+            drop(db);
+            rig.reopen(ON, "").await;
+            rig.start();
+            rig.settled().await;
+            let offers = rig.looked_at(kind).await;
+            assert_eq!(
+                (&offers["inForce"], &offers["pickState"]),
+                (&json!("picked"), &json!("not_there"))
+            );
+            assert_eq!(offers["decisionId"], decision);
+            let tiles = offers["tiles"].as_array().unwrap().iter();
+            let chosen: Vec<_> = tiles.filter(|tile| tile["isChosen"] == true).collect();
+            assert_eq!(chosen.len(), 1);
+            assert_eq!(chosen[0]["sources"][0]["key"], source);
+            assert_eq!(rig.artist().artist.image_id, None);
+            rig.undoes_choice(&decision);
+            assert!(is_near(rig.middle().await, BLUE));
+            rig.stop().await;
+        }
     }
 
     /// It is none without the pick, neither at once nor when the service is asked anew.

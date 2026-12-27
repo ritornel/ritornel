@@ -481,14 +481,15 @@ fn offer_without_an_address_takes_no_picture() {
             cassette_only: false,
             offers: vec![front],
         };
-        assert!(rig.library.store_cover_answer(answer).unwrap());
+        assert!(rig.library.store_artwork_answer(answer).unwrap());
     }
-    let record = rig.library.cover_record(release).unwrap().unwrap();
+    let record = rig.library.artwork_record(ArtworkOf::cover(release));
+    let record = record.unwrap().unwrap();
     let pictures = record.answers.iter().flat_map(|of| &of.offers);
     let pictures: Vec<_> = pictures.map(|(_, picture)| *picture).collect();
     assert_eq!(pictures, [Picture::Dropped; 2]);
     let front = |value: &str| OfferId {
-        release,
+        of: ArtworkOf::cover(release),
         by: names(value),
         reference: "front".to_owned(),
     };

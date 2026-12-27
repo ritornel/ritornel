@@ -62,15 +62,20 @@ impl Rig {
         self.chooses(json!({"type": "tile", "tileId": tile["tileId"]}))
     }
 
-    /// Picks the second cover of the archive, as a record may have it that another
+    /// Picks the picture that its source names so, as a record may have it that another
     /// version wrote.
-    fn picks_as(&self, change: impl Fn(&mut PickedPicture)) -> Value {
-        let album = serde_json::from_value(self.tile(1)["ref"].clone()).unwrap();
+    pub(super) fn picks_as(
+        &self,
+        subject: &Value,
+        asset: &str,
+        change: impl Fn(&mut PickedPicture),
+    ) -> Value {
         let picked = self.core.with_library(|server, library| {
-            let found = chooser(&self.core, server, library, album);
+            let of = serde_json::from_value(subject.clone()).unwrap();
+            let found = chooser(&self.core, server, library, of);
             let Chooser { choices, tiles, .. } = found.unwrap().unwrap();
             let mut picks = tiles.tiles.into_iter().filter_map(|tile| tile.pick);
-            let mut pick = picks.find(|pick| pick.asset == "2").unwrap();
+            let mut pick = picks.find(|pick| pick.asset == asset).unwrap();
             pick.credit = Some("Data by Tin".to_owned());
             pick.link = Some("https://tin.example/about/2".to_owned());
             change(&mut pick);
@@ -79,16 +84,22 @@ impl Rig {
                 command: None,
                 client: None,
             };
-            let seen = (choices.record.of.release, choices.seen);
+            let seen = (choices.record.of.of, choices.seen);
             let finish = |_, _| String::new();
-            library.choose_cover(request, seen, NewChoice::Picture(pick), None, finish)
+            library.choose_artwork(request, seen, NewChoice::Picture(pick), None, finish)
         });
         picked.unwrap().unwrap();
-        self.chooser(1)["decisionId"].clone()
+        self.call("artwork.offers", json!({ "subject": subject }))["decisionId"].clone()
+    }
+
+    /// The same for the second cover of the archive.
+    fn picks_second_as(&self, change: impl Fn(&mut PickedPicture)) -> Value {
+        let subject = json!({"type": "album_cover", "album": self.tile(1)["ref"]});
+        self.picks_as(&subject, "2", change)
     }
 
     /// Stops it, and has the cache lose every picture, as after a restore.
-    async fn lose_pictures(&mut self) {
+    pub(super) async fn lose_pictures(&mut self) {
         self.stop().await;
         std::fs::remove_dir_all(self.scratch.path().join("data/cache/pictures")).unwrap();
     }
@@ -525,7 +536,7 @@ async fn picked_picture_that_is_offered_twice_is_chosen_once() {
 #[tokio::test]
 async fn pick_without_an_address_shows_from_the_cache() {
     let mut rig = choosing().await;
-    let decision = rig.picks_as(|pick| pick.address = None);
+    let decision = rig.picks_second_as(|pick| pick.address = None);
     rig.refuse();
     rig.settled().await;
     rig.reopen(ON, "").await;
@@ -548,7 +559,7 @@ async fn pick_without_an_address_shows_from_the_cache() {
 /// only the listener goes back to another.
 async fn stands_without_its_picture(change: impl Fn(&mut PickedPicture), key: &str, name: &str) {
     let mut rig = choosing().await;
-    let decision = rig.picks_as(change);
+    let decision = rig.picks_second_as(change);
     rig.refuse();
     rig.settled().await;
     rig.lose_pictures().await;
@@ -574,7 +585,7 @@ async fn stands_without_its_picture(change: impl Fn(&mut PickedPicture), key: &s
     rig.start();
     rig.settled().await;
     stands(&rig);
-    let services = rig.core.services.covers.clone().unwrap();
+    let services = rig.core.services.artwork.clone().unwrap();
     let left = plan(&rig.core, &services).unwrap();
     assert_eq!((left.picks, left.asks_at), (Vec::new(), None));
     rig.looked(1).await;

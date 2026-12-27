@@ -224,13 +224,13 @@ mod tests {
         assert_eq!(serde_json::to_value(&page).unwrap(), bare);
         page.header_image_id = Some(id(2).into());
         page.header_source = Some(ArtworkSource {
-            source: "fanarttv".to_owned(),
-            credit: Some("Fanart.tv".to_owned()),
+            source: "wikimedia".to_owned(),
+            credit: Some("Ada Quill".to_owned()),
             credit_url: None,
         });
         let wire = serde_json::to_value(&page).unwrap();
         assert_eq!(wire["headerImageId"], json!(ImageId::from(id(2))));
-        let source = json!({"source": "fanarttv", "credit": "Fanart.tv"});
+        let source = json!({"source": "wikimedia", "credit": "Ada Quill"});
         assert_eq!(wire["headerSource"], source);
         assert!(wire.get("portraitSource").is_none());
         assert_eq!(serde_json::from_value::<ArtistPage>(wire).unwrap(), page);
