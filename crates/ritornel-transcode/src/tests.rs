@@ -65,11 +65,7 @@ fn hi_res_wav(rate: u32, frames: u32) -> Vec<u8> {
 }
 
 pub(super) fn pcm() -> Pcm {
-    Pcm::open(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.flac"),
-        None,
-    )
-    .unwrap()
+    Pcm::open(Path::new("../../fixtures/audio/a.flac"), None).unwrap()
 }
 fn profile(target: Target) -> Profile {
     Profile {
@@ -237,12 +233,9 @@ fn fake_encoding_and_key_track_the_inputs_and_preserve_existing_files() {
 
 #[test]
 fn baked_keys_use_the_selected_gain_tags_even_for_identical_audio() {
-    let tagged = Pcm::open(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/rg.flac"),
-        None,
-    )
-    .unwrap()
-    .gain_tags();
+    let tagged = Pcm::open(Path::new("../../fixtures/audio/rg.flac"), None)
+        .unwrap()
+        .gain_tags();
     let plain = pcm().gain_tags();
     let id = FakeEncoder.probe().unwrap().unwrap();
     let key = |tags, mode| {

@@ -45,10 +45,7 @@ pub(crate) fn try_hold_as_a_server(file: &std::fs::File) -> bool {
 /// holds it open for writing until that child runs its own program.
 #[cfg(test)]
 pub(crate) fn script(_dir: &std::path::Path, unix: &str, _windows: &str) -> crate::launch::Program {
-    let mut program = crate::launch::Program::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/platform/fake-server"
-    ));
+    let mut program = crate::launch::Program::new("src/platform/fake-server");
     program
         .env
         .push(("RITORNEL_FAKE_SERVER".into(), unix.into()));

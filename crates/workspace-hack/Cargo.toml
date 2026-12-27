@@ -1,0 +1,146 @@
+[package]
+name = "workspace-hack"
+description = "Unify third-party features across test builds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Dependencies here select features. The helper never calls their APIs.
+[lints.cargo]
+unused_dependencies = "allow"
+
+# Cargo cannot combine a local lint with inherited workspace lints.
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+
+# Run `cargo hakari generate` to refresh the dependencies below.
+### BEGIN HAKARI SECTION
+[dependencies]
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+clap_builder = { version = "4", default-features = false, features = ["error-context", "help", "std", "usage"] }
+constant_time_eq = { version = "0.6" }
+flate2 = { version = "1", features = ["zlib-rs"] }
+form_urlencoded = { version = "1" }
+futures-channel = { version = "0.3", features = ["sink"] }
+futures-core = { version = "0.3" }
+futures-sink = { version = "0.3" }
+futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "channel", "io", "sink"] }
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service"] }
+if-addrs = { version = "0.15", default-features = false, features = ["link-local"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+jiff = { version = "1", default-features = false, features = ["tz-system", "tzdb-bundle-always"] }
+log = { version = "0.4", default-features = false, features = ["max_level_debug", "release_max_level_debug"] }
+memchr = { version = "2" }
+mio = { version = "1", features = ["net", "os-ext"] }
+num-integer = { version = "0.1", features = ["i128"] }
+num-traits = { version = "0.2", features = ["i128"] }
+percent-encoding = { version = "2" }
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
+rusqlite = { version = "0.42", default-features = false, features = ["bundled", "cache", "functions", "hooks", "trace"] }
+serde = { version = "1", features = ["alloc", "derive"] }
+serde_core = { version = "1", features = ["alloc"] }
+serde_json = { version = "1", features = ["alloc", "raw_value"] }
+slab = { version = "0.4" }
+smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
+socket2 = { version = "0.6", default-features = false, features = ["all"] }
+subtle = { version = "2", features = ["const-generics"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "test-util"] }
+toml_datetime = { version = "1", features = ["serde"] }
+toml_parser = { version = "1" }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
+winnow = { version = "1" }
+zeroize = { version = "1", features = ["derive"] }
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = { version = "1", default-features = false, features = ["parallel"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
+serde_core = { version = "1", features = ["alloc"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit"] }
+toml_datetime = { version = "1", features = ["serde"] }
+toml_parser = { version = "1" }
+winnow = { version = "1" }
+
+[target.aarch64-apple-darwin.dependencies]
+bitflags = { version = "2", default-features = false, features = ["std"] }
+errno = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
+libc = { version = "0.2", features = ["extra_traits"] }
+objc2 = { version = "0.6" }
+objc2-core-foundation = { version = "0.3" }
+rustix = { version = "1", features = ["fs", "process", "time"] }
+
+[target.aarch64-apple-darwin.build-dependencies]
+libc = { version = "0.2", features = ["extra_traits"] }
+
+[target.x86_64-apple-darwin.dependencies]
+bitflags = { version = "2", default-features = false, features = ["std"] }
+errno = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
+libc = { version = "0.2", features = ["extra_traits"] }
+objc2 = { version = "0.6" }
+objc2-core-foundation = { version = "0.3" }
+rustix = { version = "1", features = ["fs", "process", "time"] }
+
+[target.x86_64-apple-darwin.build-dependencies]
+libc = { version = "0.2", features = ["extra_traits"] }
+
+[target.x86_64-unknown-linux-gnu.dependencies]
+bitflags = { version = "2", default-features = false, features = ["std"] }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
+libc = { version = "0.2" }
+linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
+once_cell = { version = "1" }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "time"] }
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+libc = { version = "0.2" }
+
+[target.aarch64-unknown-linux-gnu.dependencies]
+bitflags = { version = "2", default-features = false, features = ["std"] }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
+libc = { version = "0.2" }
+linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
+once_cell = { version = "1" }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "time"] }
+
+[target.aarch64-unknown-linux-gnu.build-dependencies]
+libc = { version = "0.2" }
+
+[target.x86_64-pc-windows-msvc.dependencies]
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Devices_Usb", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+
+[target.x86_64-pc-windows-msvc.build-dependencies]
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Devices_Usb", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+
+### END HAKARI SECTION

@@ -229,7 +229,7 @@ pub(crate) fn key() -> Id {
 /// An album of three tracks from the audio fixtures, in the scratch
 /// directory.
 pub(crate) fn album(scratch: &Scratch) -> PathBuf {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let fixtures = Path::new("../../fixtures/audio");
     let folder = scratch.0.join("music");
     for (to, fixture) in [
         ("Tin Weather/01.flac", "a.flac"),

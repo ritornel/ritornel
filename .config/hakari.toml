@@ -1,0 +1,24 @@
+hakari-package = "workspace-hack"
+dep-format-version = "4"
+# Cargo resolvers 2 and 3 use the same feature resolution.
+resolver = "2"
+# Only share features with build scripts that already need the crate.
+# Otherwise cargo check must compile even target-only libraries in full.
+unify-target-host = "unify-if-both"
+platforms = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+# Keep the TLS, service and platform stacks out of small package tests.
+[traversal-excludes]
+third-party = [
+    { name = "rustls" },
+    { name = "tokio-rustls" },
+    { name = "tower" },
+    { name = "zbus" },
+    { name = "windows" },
+]

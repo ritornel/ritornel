@@ -25,7 +25,7 @@
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::Value;
 use ts_rs::{Config, TS, TypeVisitor};
@@ -564,12 +564,16 @@ fn closed_words(schema: &Value) -> Option<String> {
     Some(format!("[{}]", words?.join(", ")))
 }
 
+fn snapshot_path(file: &str) -> PathBuf {
+    let package =
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("run snapshots with Cargo or nextest");
+    PathBuf::from(package).join("../..").join(file)
+}
+
 /// Holds the committed `file`, from the repository root, to what the
 /// contract generates, or writes it when [`BLESS`] is set.
 pub(super) fn committed_is(file: &str, produced: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(file);
+    let path = snapshot_path(file);
     if std::env::var_os(BLESS).is_some() {
         std::fs::write(&path, produced).unwrap();
         return;
@@ -638,9 +642,7 @@ fn version_file(digest: &str) -> String {
 /// `scripts/check-contract.py`; here, that the file is this build's.
 #[test]
 fn the_version_file_is_this_builds_version_and_wire() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(VERSION_FILE);
+    let path = snapshot_path(VERSION_FILE);
     let digest = wire_digest(&generate());
     let committed = std::fs::read_to_string(&path).unwrap_or_default();
     let field = |name: &str| {

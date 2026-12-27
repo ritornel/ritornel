@@ -4,12 +4,13 @@
 #
 # A rule covers what a package is built with: its normal dependencies, direct
 # and transitive, on every platform and with every feature on. Dev and build
-# dependencies are not counted.
+# dependencies are checked separately where noted below.
 #
 # The desktop app, in GPUI, is a workspace of its own (apps/desktop), and its
 # rule is asked of its own manifest. Asking builds nothing, so it needs no
 # desktop library and runs on Linux and Windows as it does on a Mac.
 
+import json
 import os
 import pathlib
 import subprocess
@@ -54,7 +55,21 @@ def forbid(package: str, *crates: str, manifest: str = "Cargo.toml", direct: boo
 
 
 # The main workspace's crates.
-members = names(cargo("tree", "--workspace", "--depth", "0", "--prefix", "none", "--format", "{p}"))
+packages = json.loads(cargo("metadata", "--no-deps", "--format-version", "1"))["packages"]
+members = [package["name"] for package in packages]
+
+# Hakari's generate --diff checks the helper's contents, but misses a member
+# that dropped it. Keep it out of normal, build and target-specific tables.
+for package in packages:
+    if package["name"] == "workspace-hack":
+        continue
+    edges = [dep for dep in package["dependencies"] if dep["name"] == "workspace-hack"]
+    if len(edges) != 1 or edges[0]["kind"] != "dev" or edges[0]["target"] is not None:
+        print(
+            f"error: {package['name']} needs workspace-hack.workspace = true only in [dev-dependencies]",
+            file=sys.stderr,
+        )
+        failed = True
 
 
 def only(package: str, *allowed: str, direct: bool = False) -> None:
@@ -86,6 +101,9 @@ only("ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-domain"
 forbid("ritornel-transcode", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-playback", "ritornel-audio", "ritornel-contract", "ritornel-domain", "ritornel-store", "ritornel-windows")
 forbid("ritornel-playback", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-source", "ritornel-transcode", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-sync", "hyper", "axum", "reqwest", "scrobl", "souvlaki", "zbus", "mdns-sd")
+# The helper also builds in headless tests without platform audio libraries.
+only("workspace-hack")
+forbid("workspace-hack", "alsa", "alsa-sys", "cpal", "souvlaki")
 only("ritornel-build")
 only("ritornel-crop")
 only("ritornel-contract")

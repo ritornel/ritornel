@@ -19,6 +19,8 @@ python = "3.15.3"
 "aqua:EmbarkStudios/cargo-deny" = "0.22.3"
 # Runs the tests, each in a process of its own, all binaries at once.
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.151"
+# Unifies dependency features in test builds.
+"github:guppy-rs/guppy" = "cargo-hakari-0.9.39"
 
 [tasks.build]
 description = "Build every crate and both programs, and on macOS and Linux the desktop app"
@@ -55,8 +57,8 @@ description = "Check formatting"
 run = "cargo fmt --all --check"
 
 [tasks.deps]
-description = "Check that dependencies point one way"
-run = "python scripts/check-deps.py"
+description = "Check dependency direction and shared test features"
+run = ["python scripts/check-deps.py", "cargo hakari generate --diff"]
 
 [tasks.sleeps]
 description = "Check that every sleep in a test says why no event will do"
@@ -123,6 +125,8 @@ run = [
     "cargo clippy --locked --package ritornel-server --no-default-features --features artist-pictures,musicbrainz,discogs,itunes,portable-sync,extra-image-formats --all-targets -- -D warnings",
     # And with no plugin at all, which a server may still be built as.
     "cargo clippy --locked --package ritornel-server --no-default-features --all-targets -- -D warnings",
+    # Check the bare server without features contributed by test dependencies.
+    "cargo clippy --locked --package ritornel-server --no-default-features -- -D warnings",
 ]
 
 [tasks.test]

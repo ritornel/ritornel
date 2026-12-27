@@ -9,6 +9,7 @@
 use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
@@ -6581,10 +6582,9 @@ fn no_statement_replaces_a_row_of_a_table_that_keeps_its_rows() {
     ] {
         assert!(kept.contains(table), "{table} keeps its rows: {kept:?}");
     }
-    let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    for top in [engine.join("src"), engine.join("../../apps/server/src")] {
-        let mut todo = vec![top];
+    for top in ["src", "../../apps/server/src"] {
+        let mut todo = vec![PathBuf::from(top)];
         while let Some(dir) = todo.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();

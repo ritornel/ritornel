@@ -117,7 +117,7 @@ fn write_root(music: &Path) {
     std::fs::write(album.join("Misc/rip.log"), RIP_LOG).unwrap();
     let other = music.join("Night Drives");
     std::fs::create_dir_all(other.join("Scans")).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let fixture = Path::new("../../fixtures/audio");
     std::fs::copy(fixture.join("b.compilation.flac"), other.join("07.flac")).unwrap();
     std::fs::write(other.join("notes.txt"), "Bought at a stall, invented.\n").unwrap();
 }

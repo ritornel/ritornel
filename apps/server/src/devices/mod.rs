@@ -1592,7 +1592,7 @@ mod tests {
         // fingerprint from 0 actions to 1 add action.
         let music = scratch.path().join("music");
         std::fs::create_dir_all(&music).unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio/a.mp3");
+        let fixture = Path::new("../../fixtures/audio/a.mp3");
         std::fs::copy(fixture, music.join("a.mp3")).unwrap();
         let source = dispatch(
             "sources.add",

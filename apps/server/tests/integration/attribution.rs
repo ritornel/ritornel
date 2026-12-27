@@ -129,7 +129,7 @@ async fn scanned(scratch: &Scratch, client: &Client) {
     let folder = album(scratch);
     let other = folder.join("Field Notes/01.flac");
     std::fs::create_dir_all(other.parent().unwrap()).unwrap();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+    let fixtures = Path::new("../../fixtures/audio");
     std::fs::copy(fixtures.join("b.no-artist.flac"), other).unwrap();
     client
         .call::<LibraryCreate>(&LibraryCreateParams {

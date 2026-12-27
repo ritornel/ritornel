@@ -2429,11 +2429,15 @@ dependencies = [
  "serde",
  "symphonia",
  "tempfile",
+ "workspace-hack",
 ]
 
 [[package]]
 name = "ritornel-build"
 version = "0.3.0"
+dependencies = [
+ "workspace-hack",
+]
 
 [[package]]
 name = "ritornel-catalog"
@@ -2452,6 +2456,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "unicode-normalization",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2473,6 +2478,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2492,6 +2498,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2505,6 +2512,7 @@ dependencies = [
  "syn 3.0.10",
  "toml",
  "ts-rs",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2515,6 +2523,7 @@ dependencies = [
  "rten",
  "rten-tensor",
  "sha2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2528,6 +2537,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2536,6 +2546,7 @@ version = "0.3.0"
 dependencies = [
  "ritornel-device",
  "tempfile",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2551,6 +2562,7 @@ dependencies = [
  "num-bigint",
  "ritornel-device",
  "sha1",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2569,6 +2581,7 @@ dependencies = [
  "tempfile",
  "toml",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2582,6 +2595,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-normalization",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2597,6 +2611,7 @@ dependencies = [
  "sha1",
  "toml",
  "unicode-normalization",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2625,6 +2640,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2636,6 +2652,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2657,6 +2674,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "unicode-normalization",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2669,6 +2687,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2681,6 +2700,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2692,6 +2712,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2717,6 +2738,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2724,6 +2746,7 @@ name = "ritornel-playback-alloc-test"
 version = "0.3.0"
 dependencies = [
  "ritornel-playback",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2780,6 +2803,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "workspace-hack",
  "zbus",
 ]
 
@@ -2794,6 +2818,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2811,6 +2836,7 @@ dependencies = [
  "tempfile",
  "toml",
  "tracing",
+ "workspace-hack",
  "zstd",
 ]
 
@@ -2821,6 +2847,7 @@ dependencies = [
  "ritornel-device",
  "ritornel-device-rockbox",
  "ritornel-device-zune",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2832,6 +2859,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2854,6 +2882,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2865,6 +2894,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2874,6 +2904,7 @@ dependencies = [
  "tempfile",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2890,6 +2921,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-width",
+ "workspace-hack",
  "zip",
 ]
 
@@ -4626,6 +4658,65 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "workspace-hack"
+version = "0.3.0"
+dependencies = [
+ "bitflags",
+ "cc",
+ "clap",
+ "clap_builder",
+ "constant_time_eq",
+ "errno",
+ "flate2",
+ "form_urlencoded",
+ "futures-channel",
+ "futures-core",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hashbrown",
+ "hyper",
+ "hyper-util",
+ "if-addrs",
+ "image",
+ "jiff",
+ "libc",
+ "linux-raw-sys",
+ "log",
+ "memchr",
+ "mio",
+ "num-integer",
+ "num-traits",
+ "objc2",
+ "objc2-core-foundation",
+ "once_cell",
+ "percent-encoding",
+ "proc-macro2",
+ "quote",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "slab",
+ "smallvec",
+ "socket2",
+ "subtle",
+ "syn 2.0.119",
+ "syn 3.0.10",
+ "sync_wrapper",
+ "tokio",
+ "toml_datetime",
+ "toml_parser",
+ "typenum",
+ "windows-sys 0.61.2",
+ "winnow",
+ "zeroize",
+ "zlib-rs",
+]
 
 [[package]]
 name = "writeable"

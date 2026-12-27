@@ -412,7 +412,7 @@ async fn a_file_replaced_after_the_scan_is_not_played_under_the_identity_the_sca
 
         // Another song takes the first file's place, as a tagger or a copy
         // would put it there, and nothing has read it since.
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         let first = folder.join("Tin Weather/01.flac");
         let incoming = folder.join("Tin Weather/.01.flac.part");
         std::fs::copy(fixtures.join("b.flac"), &incoming).unwrap();

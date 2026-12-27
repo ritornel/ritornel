@@ -6006,7 +6006,7 @@ mod tests {
         call(core, session, "library.create", Some(key(0xd0))).unwrap();
         let music = scratch.join("music");
         std::fs::create_dir_all(&music).unwrap();
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let fixtures = Path::new("../../fixtures/audio");
         for file in files {
             std::fs::copy(fixtures.join(file), music.join(file)).unwrap();
         }

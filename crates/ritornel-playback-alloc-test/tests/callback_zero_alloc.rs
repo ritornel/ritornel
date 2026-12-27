@@ -84,9 +84,7 @@ fn assert_callbacks_zero_alloc<T>(label: &str, f: impl FnOnce() -> T) -> T {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(name)
+    Path::new("../../fixtures/audio").join(name)
 }
 
 fn facts(path: &Path) -> FileFacts {

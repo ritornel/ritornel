@@ -73,7 +73,7 @@ fn merged(members: Value, other: Value) -> Value {
 
 /// The committed schema, read where every client reads it.
 fn committed() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/contract.json");
+    let path = Path::new("../../contract/contract.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

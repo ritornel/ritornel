@@ -6,7 +6,7 @@ use syn::ext::IdentExt;
 use syn::visit::Visit;
 
 fn rust_sources() -> Vec<PathBuf> {
-    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut folders = vec![PathBuf::from("src")];
     let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {
@@ -1377,8 +1377,8 @@ fn wire_secret_field_names_stay_within_audited_auth_types() {
 
 #[test]
 fn capabilities_and_routes_constants_match_rust_modules() {
-    let lib_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
-    let file = syn::parse_file(&std::fs::read_to_string(&lib_path).unwrap()).unwrap();
+    let lib_path = Path::new("src/lib.rs");
+    let file = syn::parse_file(&std::fs::read_to_string(lib_path).unwrap()).unwrap();
     let mod_consts = |mod_name: &str| -> BTreeSet<String> {
         let mut values = BTreeSet::new();
         for item in &file.items {

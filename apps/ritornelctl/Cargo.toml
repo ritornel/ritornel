@@ -30,6 +30,7 @@ tokio = { version = "1.54.1", features = ["rt", "time"] }
 unicode-width = "0.2.3"
 
 [dev-dependencies]
+workspace-hack.workspace = true
 # A folder of its own for each test, named at random and created only if
 # it is new, so no test finds another's.
 tempfile = "3.27.0"

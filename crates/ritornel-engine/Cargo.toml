@@ -52,6 +52,7 @@ portable-sync = ["dep:ritornel-device", "ritornel-history/portable-sync", "trans
 invent = ["dep:image"]
 
 [dev-dependencies]
+workspace-hack.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 lofty = "=0.25.5"
 tempfile = "3.27.0"

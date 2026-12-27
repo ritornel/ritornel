@@ -232,7 +232,9 @@ max_shipped_loc = 258663
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
-max_lint_exemptions = 54
+# +1 for cargo::unused_dependencies in workspace-hack. Its generated
+# dependencies select features without importing anything.
+max_lint_exemptions = 55
 # Legacy debt measured at 9512aca7. Positional SQLite reads outside
 # ritornel-store and lock-poison recovery in all shipped crates.
 max_unmigrated_clippy_crates = 9
@@ -256,7 +258,9 @@ max_poison_into_inner = 117
 # `ritornel-crop`: nine crates of its own, `rayon` and what it needs (`rayon-core`,
 # `crossbeam-deque`, `crossbeam-epoch`, `crossbeam-utils` and `either`), `num_cpus`
 # and `hermit-abi`, `typeid`, and `rustc-hash`, which only builds used before.
-max_workspace_deps = 400
+# +1 for rand_core 0.10, already in the lockfile, through getrandom's
+# sys_rng feature in the test-only workspace-hack member.
+max_workspace_deps = 401
 # 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
 # 2026-12-16: +1 for `jni` 0.22.5 (Android only, under
 # `rustls-platform-verifier`), which adds `android_system_properties` and
@@ -735,4 +739,7 @@ max_loc = 1600
 
 [crates."crates/ritornel-diff"]
 baseline_loc = 0
+shipped = false
+
+[crates."crates/workspace-hack"]
 shipped = false

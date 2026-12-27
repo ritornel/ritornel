@@ -76,9 +76,7 @@ impl Backend for Shared {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(name)
+    Path::new("../../fixtures/audio").join(name)
 }
 
 /// A hub with a music root, scanned, and a watcher whose events the test

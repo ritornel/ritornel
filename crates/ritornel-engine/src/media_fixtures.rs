@@ -12,7 +12,7 @@ use ritornel_domain::{Facts, extract};
 use crate::media::read_file;
 
 pub(crate) fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio")
+    PathBuf::from("../../fixtures/audio")
 }
 
 fn read(name: &str) -> Payload {

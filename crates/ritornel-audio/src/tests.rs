@@ -18,9 +18,7 @@ fn system_io_errors_mean_unavailable() {
 }
 
 fn fixture(name: &str) -> Box<dyn FormatReader> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(name);
+    let path = Path::new("../../fixtures/audio").join(name);
     probe(Box::new(std::fs::File::open(path).unwrap()), &Hint::new()).unwrap()
 }
 

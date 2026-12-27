@@ -50,9 +50,7 @@ mod hands_off;
 
 /// An MP3 of one of the fixtures' audio under a tag of this test's.
 fn write_mp3(path: &Path, audio: &str, title: &str, artist: &str, number: u32) {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/audio")
-        .join(audio);
+    let fixture = Path::new("../../fixtures/audio").join(audio);
     let bytes = std::fs::read(fixture).unwrap();
     assert_eq!(&bytes[..3], b"ID3");
     let size = bytes[6..10]
