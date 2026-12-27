@@ -232,6 +232,18 @@ impl Rig {
         rows.into_iter().next().unwrap()
     }
 
+    /// How many files have ReplayGain that has not been read.
+    pub(crate) fn gain_unread(&self) -> String {
+        self.one(
+            "SELECT count(*) FROM source_item si
+             JOIN source_item_revision sr ON sr.id = si.current_revision_id
+             WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
+               AND sr.audio_asset_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM source_item_facts rg
+                               WHERE rg.revision_id = sr.id AND rg.gain_read)",
+        )
+    }
+
     pub(crate) fn revision(&self) -> i64 {
         self.library.meta().unwrap().revision
     }
@@ -2732,7 +2744,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     rig.put("tagged.flac", "rg.flac");
     rig.put("plain.flac", "b.no-artist.flac");
     rig.scan();
-    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+    assert_eq!(rig.gain_unread(), "0");
     let gains = |rig: &Rig, path: &'static str| {
         rig.library
             .read(move |db| {
@@ -2760,7 +2772,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     rig.put("tagged.flac", "rg.flac");
     rig.scan();
     assert!(gains(&rig, "tagged.flac").track.gain_db.is_some());
-    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+    assert_eq!(rig.gain_unread(), "0");
 }
 
 /// However a file comes to be the current one, the write that makes it so
@@ -2771,7 +2783,7 @@ fn file_made_current_any_way_has_its_gain_read() {
     let read = |rig: &Rig, how: &str| {
         let live = "SELECT count(*) FROM source_item WHERE retired_at_ms IS NULL";
         assert_eq!(rig.one(live), "2", "{how}");
-        assert_eq!(rig.library.replay_gain_unread().unwrap(), 0, "{how}");
+        assert_eq!(rig.gain_unread(), "0", "{how}");
     };
     // One file stays: a folder with none is taken to be offline.
     rig.put("stays.flac", "b.no-artist.flac");

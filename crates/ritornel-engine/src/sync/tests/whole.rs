@@ -1400,7 +1400,14 @@ fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() 
     assert_eq!(inputs.tracks[&a0].file, Err(Unmade::NoFormat));
     assert_eq!(inputs.tracks[&a1].file, Err(Unmade::NoMaster));
     at.sql("UPDATE source_item_facts SET gain_read = 0 WHERE revision_id = 3");
-    assert!(plays(PLAYS).is_err());
+    let unread = plays(PLAYS);
+    assert!(matches!(
+        unread,
+        Err(ListError::Engine(crate::Error::ReplayGainUnread))
+    ));
+    // One that is not to be sent holds up no other.
+    at.sql("UPDATE sync_rule SET row_limit = 2");
+    assert_eq!(plays(PLAYS).unwrap().tracks.len(), 2);
 }
 
 #[test]

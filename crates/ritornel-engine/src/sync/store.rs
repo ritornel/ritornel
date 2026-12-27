@@ -833,6 +833,10 @@ fn build_tracks(
             .get(&appearance)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // A figure that came later would change the tags it is sent with.
+        if metadata_mode == MetadataMode::Embedded && rows.iter().any(|copy| copy.gain.is_none()) {
+            return Err(ListError::Engine(Error::ReplayGainUnread));
+        }
         let offered: Vec<SourceCopy<'_>> = rows
             .iter()
             .map(|copy| SourceCopy {
@@ -1081,12 +1085,6 @@ impl LibraryStore {
         format: Option<DeviceFormat>,
         known: impl Fn(Profile, AudioAsset, GainTags) -> Result<KnownEncode, Error>,
     ) -> Result<SyncInputs, ListError> {
-        // A figure that came later would change the tags of every file sent.
-        if device.metadata_mode == MetadataMode::Embedded && self.replay_gain_unread()? > 0 {
-            return Err(ListError::Engine(Error::Invalid(
-                "the ReplayGain of every file has not been read yet",
-            )));
-        }
         let now_ms = self.clock_now_ms();
         let library = self.library_id();
         let key_kind = device.key_kind;
@@ -1137,11 +1135,6 @@ impl LibraryStore {
         roots: &HashMap<String, PathBuf>,
         device: &Description,
     ) -> Result<SyncSnapshot, ListError> {
-        if device.metadata_mode == MetadataMode::Embedded && self.replay_gain_unread()? > 0 {
-            return Err(ListError::Engine(Error::Invalid(
-                "the ReplayGain of every file has not been read yet",
-            )));
-        }
         let now_ms = self.clock_now_ms();
         let library = self.library_id();
         let key_kind = device.key_kind;

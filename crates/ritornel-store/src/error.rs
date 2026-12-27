@@ -185,6 +185,9 @@ pub enum Error {
     /// Derived history is being rebuilt, so what depends on it is not
     /// decided now. It is asked again once the rebuild finishes.
     HistoryRebuilding,
+    /// A file that is to be sent has ReplayGain that has not been read. A
+    /// figure that came later would change the file's tags, so it waits.
+    ReplayGainUnread,
 }
 
 impl fmt::Display for Error {
@@ -310,6 +313,9 @@ impl fmt::Display for Error {
             }
             Self::HistoryRebuilding => {
                 f.write_str("history is being derived again: ask again once it has finished")
+            }
+            Self::ReplayGainUnread => {
+                f.write_str("the ReplayGain of a file that is to be sent has not been read yet")
             }
         }
     }
