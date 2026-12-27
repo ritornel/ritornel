@@ -24,8 +24,8 @@ use ritornel_domain::Policy;
 use ritornel_domain::library::Library;
 use ritornel_domain::{CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION};
 pub(crate) use ritornel_store::ops::unsigned;
+use rusqlite::Connection;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::scan_store::VERSIONS_SETTING;

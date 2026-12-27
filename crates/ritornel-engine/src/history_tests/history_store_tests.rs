@@ -384,9 +384,9 @@ fn plays_of_two_rules_need_a_rebuild() {
     let (now, then) = (PlayRule::CURRENT, other);
     for rules in [[then, now, now], [now, now, then]] {
         let at = library();
-        let listens = [0, 5, 10].map(|minute| at.listen(1, 0, T0 + minute * MINUTE, 180_000));
-        for (listen, rule) in listens.iter().zip(rules) {
-            at.send(listen, rule);
+        for (n, rule) in (1_u8..).zip(rules) {
+            let start = T0 + i64::from(n) * 5 * MINUTE;
+            at.send(&at.listen(n, 0, start, 180_000), rule);
         }
         assert!(at.library.history().history_needs_rebuild().unwrap());
         at.rebuild(PlayRule::CURRENT, false);
