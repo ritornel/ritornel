@@ -986,20 +986,25 @@ impl Album {
 }
 
 /// Draws `child`, `width` across, where `at` says from the corner of what this
-/// covers. It is asked once the page under it is laid out, in the same frame.
+/// covers, or not at all if it says nowhere. It is asked once the page under it
+/// is laid out, in the same frame.
 fn placed(
     child: impl IntoElement,
     width: f32,
-    at: impl FnOnce() -> gpui::Point<Pixels> + 'static,
-) -> gpui::Canvas<gpui::AnyElement> {
+    at: impl FnOnce() -> Option<gpui::Point<Pixels>> + 'static,
+) -> gpui::Canvas<Option<gpui::AnyElement>> {
     let mut child = child.into_any_element();
     canvas(
         move |area, window, cx| {
             let room = size(px(width).into(), gpui::AvailableSpace::MinContent);
-            child.prepaint_as_root(area.origin + at(), room, window, cx);
-            child
+            child.prepaint_as_root(area.origin + at()?, room, window, cx);
+            Some(child)
         },
-        |_, mut child, window, cx| child.paint(window, cx),
+        |_, child, window, cx| {
+            if let Some(mut child) = child {
+                child.paint(window, cx);
+            }
+        },
     )
     .absolute()
     .size_full()
@@ -1310,10 +1315,12 @@ impl Render for Album {
             let cover = cover_at.clone();
             let cover = placed(cover_box, side, move || {
                 let at = cover().origin;
-                point(at.x, at.y - px(TITLE_BAR))
+                Some(point(at.x, at.y - px(TITLE_BAR)))
             });
-            // It goes under the header with the cover.
-            let below = |child: gpui::Div, gap: f32| {
+            // It goes under the header with the cover, whose foot `at` is given
+            // from there.
+            type At = fn(gpui::Point<Pixels>) -> Option<gpui::Point<Pixels>>;
+            let below = |child: gpui::Div, at: At| {
                 let cover = cover_at.clone();
                 div()
                     .absolute()
@@ -1321,19 +1328,21 @@ impl Render for Album {
                     .top(px(mask))
                     .overflow_hidden()
                     .child(placed(child, side, move || {
-                        let at = cover().bottom_left();
-                        point(at.x, at.y + px(gap - TITLE_BAR - mask))
+                        let foot = cover().bottom_left();
+                        at(point(foot.x, foot.y - px(TITLE_BAR + mask)))
                     }))
             };
             // The credit fits in the gap over the years. Once it has gone up with
-            // the cover, nobody tabs to its link.
-            let end = f32::from(cover_at().bottom()) + crate::artwork::credit::HEIGHT;
-            let gone = end <= TITLE_BAR + mask;
-            let credit = credit.map(|credit| credit.when(gone, |credit| credit.tab_stop(false)));
-            let credit = credit.map(|credit| below(div().flex().flex_col().child(credit), 0.));
+            // the cover it is not drawn, so its link neither takes nor keeps focus.
+            let credit = credit.map(|credit| {
+                below(div().flex().flex_col().child(credit), |foot| {
+                    (foot.y + px(crate::artwork::credit::HEIGHT) > px(0.)).then_some(foot)
+                })
+            });
             let years = years.map(|years| {
                 let years = div().debug_selector(|| "album-years".into()).child(years);
-                below(years, YEARS_GAP).debug_selector(|| "album-years-area".into())
+                below(years, |foot| Some(point(foot.x, foot.y + px(YEARS_GAP))))
+                    .debug_selector(|| "album-years-area".into())
             });
             fixed = Some((credit, years, cover));
         } else {
@@ -2258,6 +2267,23 @@ mod tests {
         (album, history)
     }
 
+    /// The page's own read of [`album_of`].
+    fn read_of(revision: u64, tracks: u8) -> Read {
+        let (album, history) = album_of(revision, tracks);
+        let (album, history) = (
+            serde_json::from_value(album),
+            serde_json::from_value(history),
+        );
+        let (Ok(page), Ok(history)) = (album, history) else {
+            unreachable!("an invented album")
+        };
+        Read {
+            page,
+            history: Some(history),
+            more: None,
+        }
+    }
+
     /// Where a part of the page is drawn. The page has the window to itself in
     /// these tests, without the title bar over it.
     fn at(cx: &mut gpui::VisualTestContext, part: &'static str) -> Bounds<Pixels> {
@@ -2363,22 +2389,9 @@ mod tests {
     fn first_frame_of_a_shorter_list_has_the_cover_in_its_place(cx: &mut gpui::TestAppContext) {
         let (page, _, _, cx) = laid_out(30, 12, true, (1400., 760.), cx);
         scroll(&page, 900., cx);
-        let (album, history) = album_of(6, 16);
-        let (album, history) = (
-            serde_json::from_value(album),
-            serde_json::from_value(history),
-        );
-        let (Ok(album), Ok(history)) = (album, history) else {
-            unreachable!("an invented album")
-        };
         first_frame_is_clear(cx, |_, cx| {
             page.update(cx, |page, cx| {
-                let read = Read {
-                    page: album,
-                    history: Some(history),
-                    more: None,
-                };
-                page.took(read, cx);
+                page.took(read_of(6, 16), cx);
                 cx.notify();
             });
         });
@@ -2464,7 +2477,13 @@ mod tests {
         let (page, _, _, cx) = laid_out(30, 3, true, (1400., 760.), cx);
         credit_cover(&page, cx);
         go_through(&page, cx, |top, cx| {
-            let (cover, credit) = (at(cx, "album-cover"), at(cx, "cover-credit"));
+            let cover = at(cx, "album-cover");
+            let Some(credit) = cx.debug_bounds("cover-credit") else {
+                let header = px((banner::HEIGHT - top).max(banner::STRIP));
+                let foot = cover.bottom() + px(crate::artwork::credit::HEIGHT);
+                assert!(foot <= header, "{foot:?} at {top}");
+                return;
+            };
             assert!(near(credit.top(), cover.bottom() + px(4.)), "at {top}");
             assert_eq!(credit.left(), cover.left());
             assert!(credit.bottom() <= at(cx, "album-years").top(), "at {top}");
@@ -2482,36 +2501,110 @@ mod tests {
         cx.run_until_parked();
         go_through(&page, cx, |top, cx| {
             // The space over the row is as it is under any list.
-            let gap = at(cx, "album-more").top() - at(cx, "cover-credit").bottom();
+            let foot = at(cx, "album-cover").bottom() + px(crate::artwork::credit::HEIGHT);
+            let gap = at(cx, "album-more").top() - foot;
             assert!(near(gap, px(64.)), "{gap:?} at {top}");
         });
+    }
+
+    /// What Tab comes to in the frame that was last drawn.
+    fn tab_stops(window: &mut Window, cx: &mut gpui::App) -> Vec<gpui::FocusHandle> {
+        let mut seen = Vec::new();
+        window.blur(cx);
+        loop {
+            window.focus_next(cx);
+            match window.focused(cx) {
+                Some(focus) if !seen.contains(&focus) => seen.push(focus),
+                _ => break,
+            }
+        }
+        window.blur(cx);
+        seen
+    }
+
+    /// How many tab stops the credit adds to the first frame after `change`,
+    /// next to the same page without one.
+    fn credit_stops_at_first(
+        page: &Entity<Album>,
+        cx: &mut gpui::VisualTestContext,
+        change: impl FnOnce(&mut Window, &mut gpui::App),
+    ) -> usize {
+        cx.update(|window, cx| {
+            change(window, cx);
+            window.draw(cx).clear(cx);
+            let with = tab_stops(window, cx).len();
+            page.update(cx, |page, cx| {
+                let source = page.page.as_mut().and_then(|page| page.cover_source.take());
+                assert!(source.is_some());
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            with - tab_stops(window, cx).len()
+        })
     }
 
     #[gpui::test]
     fn cover_credit_out_of_sight_is_no_tab_stop(cx: &mut gpui::TestAppContext) {
         let (page, _, _, cx) = laid_out(30, 3, true, (1400., 760.), cx);
-        let stops = |cx: &mut gpui::VisualTestContext| {
-            let mut seen = Vec::new();
-            cx.update(|window, cx| {
-                window.blur(cx);
-                loop {
-                    window.focus_next(cx);
-                    match window.focused(cx) {
-                        Some(focus) if !seen.contains(&focus) => seen.push(focus),
-                        _ => break,
-                    }
-                }
-                window.blur(cx);
-            });
-            seen.len()
-        };
-        let before = stops(cx);
-        scroll(&page, 5000., cx);
-        let before_gone = stops(cx);
+        for (dy, stops) in [(5000., 0), (-5000., 1)] {
+            credit_cover(&page, cx);
+            scroll(&page, dy, cx);
+            assert_eq!(credit_stops_at_first(&page, cx, |_, _| {}), stops);
+        }
+    }
+
+    #[gpui::test]
+    fn first_frame_of_a_wider_window_has_no_stop_at_a_hidden_credit(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 12, true, (899., 760.), cx);
         credit_cover(&page, cx);
-        assert_eq!(stops(cx), before_gone);
-        scroll(&page, -5000., cx);
-        assert_eq!(stops(cx), before + 1);
+        scroll(&page, 1369., cx);
+        let stops = credit_stops_at_first(&page, cx, |window, cx| {
+            window.resize(size(px(900.), px(760.)));
+            window.bounds_changed(cx);
+        });
+        assert_eq!(stops, 0);
+    }
+
+    #[gpui::test]
+    fn first_frame_of_a_longer_list_has_a_stop_at_the_credit(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(6, 12, true, (1400., 760.), cx);
+        credit_cover(&page, cx);
+        scroll(&page, 5000., cx);
+        let foot = at(cx, "album-cover").bottom() + px(crate::artwork::credit::HEIGHT);
+        assert!(foot <= px(banner::STRIP));
+        let stops = credit_stops_at_first(&page, cx, |_, cx| {
+            page.update(cx, |page, cx| {
+                let source = page
+                    .page
+                    .as_ref()
+                    .and_then(|page| page.cover_source.clone());
+                page.took(read_of(6, 30), cx);
+                if let Some(page) = &mut page.page {
+                    page.cover_source = source;
+                }
+                cx.notify();
+            });
+        });
+        assert_eq!(stops, 1);
+    }
+
+    #[gpui::test]
+    fn cover_credit_gone_out_of_sight_keeps_no_focus(cx: &mut gpui::TestAppContext) {
+        let (page, _, _, cx) = laid_out(30, 3, true, (1400., 760.), cx);
+        let others = cx.update(tab_stops);
+        credit_cover(&page, cx);
+        cx.update(|window, cx| {
+            let stops = tab_stops(window, cx);
+            let credit = stops.iter().find(|stop| !others.contains(stop));
+            assert!(credit.is_some());
+            credit.inspect(|credit| window.focus(credit, cx));
+        });
+        scroll(&page, 100., cx);
+        assert!(cx.update(|window, cx| window.focused(cx)).is_some());
+        scroll(&page, 5000., cx);
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), None);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(cx.opened_url(), None);
     }
 
     /// Dark, the header has no edge but this line.

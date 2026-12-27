@@ -1210,6 +1210,13 @@ mod tests {
                     counts.set(counts.get() + 1)
                 })
             });
+            let offers = Rc::new(Cell::new(0));
+            let offered = Rc::clone(&offers);
+            let _offered = cx.update(|cx| {
+                cx.subscribe(&link, move |_, _: &OffersChanged, _| {
+                    offered.set(offered.get() + 1)
+                })
+            });
             link.update(cx, |link, cx| link.connect(net, events, cx));
             let changes = [
                 json!(["identification"]),
@@ -1246,6 +1253,7 @@ mod tests {
             ];
             assert_eq!(*heard.borrow(), expected);
             assert_eq!(credits.get(), 4);
+            assert_eq!(offers.get(), 2);
         }
     }
 }

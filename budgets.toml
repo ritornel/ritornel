@@ -206,10 +206,10 @@
 # Finding artist pictures by release credits adds 493 lines. The catalog resolves
 # IDs and updates displays and choices (445), the engine reads release artists (35),
 # the domain checks placeholder names (8), and the server schedules lookups (5).
-# Showing who made an album on its page adds 933, all in the desktop: 920 in the
+# Showing who made an album on its page adds 940, all in the desktop: 927 in the
 # app, and 13 for the accessible name of a shared button and whether what it
 # opens is open.
-max_shipped_loc = 254345
+max_shipped_loc = 254352
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -335,8 +335,9 @@ shipped = true
 # width of the page, and the line under the header follow it adds 91.
 # Keeping an album's credits and what can be done about its match right while the
 # hub is away, the tracks are read late or the library is only read adds 22.
-# Having the credit of the cover's source go up with the cover adds 9.
-max_loc = 62750
+# Having the credit of the cover's source go up with the cover, and not be drawn once
+# that has it out of sight in the same frame, adds 16.
+max_loc = 62757
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
