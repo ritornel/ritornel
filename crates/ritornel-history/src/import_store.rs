@@ -97,6 +97,17 @@ fn subject_text(key: &str) -> Option<(String, Option<String>, String)> {
     serde_json::from_str(key).ok()
 }
 
+/// The subject item with this key, if there is one.
+fn subject_item(connection: &Connection, instance: i64, key: &str) -> Result<Option<i64>, Error> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT id FROM source_item WHERE source_id = ?1 AND item_kind = ?2
+               AND provider_key = ?3 AND retired_at_ms IS NULL",
+        )?
+        .query_row((instance, SUBJECT, key), |row| row.get(0))
+        .optional()?)
+}
+
 /// The subject item for this text, made if it is new. The second value says
 /// whether it was made.
 fn subject(
@@ -108,14 +119,7 @@ fn subject(
 ) -> Result<(i64, bool), Error> {
     let connection = write.connection();
     let key = provider_key(artist, album, title);
-    let found: Option<i64> = connection
-        .prepare_cached(
-            "SELECT id FROM source_item WHERE source_id = ?1 AND item_kind = ?2
-               AND provider_key = ?3 AND retired_at_ms IS NULL",
-        )?
-        .query_row((instance, SUBJECT, &key), |row| row.get(0))
-        .optional()?;
-    if let Some(found) = found {
+    if let Some(found) = subject_item(connection, instance, &key)? {
         return Ok((found, false));
     }
     connection
@@ -866,12 +870,15 @@ fn recheck(
 
 /// Stores the batch's new records, binds what they name where the matcher
 /// is sure, derives their plays and moves the cursor, in the write's
-/// transaction. Returns how many were new.
+/// transaction. `matcher` is one made before the write, with the library's
+/// revision then: it is used if nothing was written since, and otherwise
+/// the library is read again. Returns how many were new.
 pub(crate) fn ingest_imports(
     write: &Write<'_>,
     account: Id,
     batch: &Batch,
     set_aside: &[i64],
+    matcher: Option<(i64, Catalog)>,
     rule: ritornel_domain::history::PlayRule,
 ) -> Result<u64, Error> {
     let connection = write.connection();
@@ -955,7 +962,13 @@ pub(crate) fn ingest_imports(
         return Ok(0);
     }
     if !new_items.is_empty() {
-        match_items(write, &catalog(connection)?, &new_items)?;
+        // One out of date is dropped before another is made: each holds the
+        // whole library.
+        let matcher = match matcher.filter(|(revision, _)| revision + 1 == write.rev()) {
+            Some((_, matcher)) => matcher,
+            None => catalog(connection)?,
+        };
+        match_items(write, &matcher, &new_items)?;
     }
     rederive_new(write, &observations, rule)?;
     connection
@@ -1201,7 +1214,7 @@ impl crate::History<'_> {
         }
         // Read first: a batch that is all stored already, with nothing to
         // set aside or lift, writes nothing and takes no library revision.
-        let (new, gone, rechecked) = {
+        let (new, gone, rechecked, recordings) = {
             let batch = batch.clone();
             self.read_snapshot(move |connection| {
                 let rows = rows_of(connection, account)?;
@@ -1218,19 +1231,38 @@ impl crate::History<'_> {
                 };
                 let relisted =
                     relisted(connection, rows.endpoint, &batch, &held, &found.set_aside)?;
-                let new = batch
+                let new: Vec<_> = batch
                     .records
                     .iter()
                     .filter(|record| {
                         !held.contains(&record.source_key)
                             && !relisted.keys.contains(&record.source_key)
                     })
-                    .count();
+                    .collect();
+                // The matcher is made from the whole library, which in a large
+                // one takes longer than the rest of the batch. So the library
+                // is read for it here, and not in the write, which playback
+                // and edits wait for.
+                let mut recordings = None;
+                for record in &new {
+                    let track = &record.track;
+                    let key = provider_key(&track.artist, track.album.as_deref(), &track.title);
+                    if subject_item(connection, rows.instance, &key)?.is_none() {
+                        let revision = connection.query_row(
+                            "SELECT rev FROM library_meta WHERE id = 1",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        recordings = Some((revision, catalog_recordings(connection)?));
+                        break;
+                    }
+                }
                 // An import the batch lists again under another key is not
                 // gone.
                 let gone =
                     gone(connection, rows.endpoint, &batch)?.saturating_sub(relisted.replaced);
-                Ok((new, gone, found.set_aside.len() + found.revoke.len()))
+                let rechecked = found.set_aside.len() + found.revoke.len();
+                Ok((new.len(), gone, rechecked, recordings))
             })?
         };
         if new == 0 && rechecked == 0 {
@@ -1240,6 +1272,7 @@ impl crate::History<'_> {
                 set_aside: 0,
             });
         }
+        let matcher = recordings.map(|(revision, found)| (revision, Catalog::new(found)));
         let batch = batch.clone();
         let written = self.write_guarded(
             WriteRequest {
@@ -1260,7 +1293,7 @@ impl crate::History<'_> {
                 } else {
                     Recheck::default()
                 };
-                let new = ingest_imports(write, account, &batch, &found.set_aside, rule)?;
+                let new = ingest_imports(write, account, &batch, &found.set_aside, matcher, rule)?;
                 crate::history_store::exclude(
                     write,
                     &found.set_aside,
