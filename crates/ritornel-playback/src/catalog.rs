@@ -534,8 +534,14 @@ pub fn ranked_copies(
     server: Id,
 ) -> Result<Vec<(Candidate, Copy)>, Error> {
     let found: Vec<(Candidate, Copy)> = library.read(|connection| {
+        // `wanted` and what it succeeded bound the bindings read, by index:
+        // following every binding's redirect reads the whole library.
         let mut statement = connection.prepare(
-            "SELECT si.id, si.public_uuid, sr.revision_number, aa.id, aa.public_uuid, aa.lossless,
+            "WITH wanted(id) AS (
+                     SELECT coalesce(sx.successor_id, x.id) FROM track x
+                     LEFT JOIN entity_successor sx ON sx.entity_id = x.id
+                     WHERE x.public_uuid = ?1)
+                 SELECT si.id, si.public_uuid, sr.revision_number, aa.id, aa.public_uuid, aa.lossless,
                         aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
                         si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
@@ -551,11 +557,11 @@ pub fn ranked_copies(
                    AND si.item_kind = 'file'
                    AND lr.kind = 'master'
                    AND s.public_uuid = ?2
-                   AND a.track_id IS NOT NULL
-                   AND coalesce(sta.successor_id, a.track_id) = (
-                     SELECT coalesce(sx.successor_id, x.id) FROM track x
-                     LEFT JOIN entity_successor sx ON sx.entity_id = x.id
-                     WHERE x.public_uuid = ?1)",
+                   AND a.track_id IN (
+                     SELECT id FROM wanted UNION ALL
+                     SELECT o.entity_id FROM wanted w
+                     JOIN entity_successor o ON o.successor_id = w.id)
+                   AND coalesce(sta.successor_id, a.track_id) = (SELECT id FROM wanted)",
         )?;
         let rows = statement.query_map((appearance.as_bytes(), server.as_bytes()), |row| {
             let candidate = Candidate {
@@ -637,15 +643,19 @@ pub fn release_tracks(
         let Some(canonical) = canonical else {
             return Ok(None);
         };
-        // Only the tracks a file reaches, as the album's page lists.
+        // Only the tracks a file reaches, as the album's page lists. The
+        // release and those it succeeded bound the tracks read, by index.
         let mut statement = connection.prepare(&format!(
             "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
                  LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
                  WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+                   AND ta.release_id IN (
+                     SELECT ?1 UNION ALL
+                     SELECT entity_id FROM entity_successor WHERE successor_id = ?1)
                    AND coalesce(srel.successor_id, ta.release_id) = ?1
-                   AND {REACHED_TA_SQL}"
+                   AND {REACHED_TA_SQL}
+                 ORDER BY ta.id"
         ))?;
-        // Note: keep outer indentation clean
         let mut tracks: Vec<(TrackDisplay, String)> = statement
             .query_map([canonical], display)?
             .map(|row| row.map(|track| (track, String::new())))
@@ -671,7 +681,9 @@ pub fn folder_tracks(
     library.read(|connection| {
         // The files under the prefix are a range of the live-path
         // index: the prefix and a slash, up to the prefix and the
-        // character after the slash.
+        // character after the slash. The range read starts at the prefix,
+        // which may be a file itself, and `CROSS JOIN` keeps SQLite from
+        // reading every file first when it has no statistics.
         let (from, to) = if prefix.is_empty() {
             (String::new(), "\u{10ffff}".to_owned())
         } else {
@@ -685,9 +697,9 @@ pub fn folder_tracks(
                  FROM server s
                  JOIN source lr ON lr.server_id = s.id AND lr.name = ?1
                  JOIN source src ON src.root_id = lr.id
-                 JOIN source_item si ON si.source_id = src.id
-                                    AND si.item_kind = 'file'
-                                    AND si.retired_at_ms IS NULL
+                 CROSS JOIN source_item si ON si.source_id = src.id
+                                          AND si.item_kind = 'file'
+                                          AND si.retired_at_ms IS NULL
                  JOIN placement a ON a.source_item_id = si.id
                  LEFT JOIN entity_successor sq ON sq.entity_id = a.track_id
                  JOIN track ta ON ta.id = coalesce(sq.successor_id, a.track_id)
@@ -700,7 +712,9 @@ pub fn folder_tracks(
             shown_cover!("rel", "ad"),
             " LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
                  WHERE s.public_uuid = ?2
-                   AND (si.provider_key = ?3 OR (si.provider_key >= ?4 AND si.provider_key < ?5))"
+                   AND si.provider_key >= ?3 AND si.provider_key < ?5
+                   AND (si.provider_key = ?3 OR si.provider_key >= ?4)
+                 ORDER BY si.provider_key"
         ))?;
         let mut rows: Vec<(TrackDisplay, String)> = statement
             .query_map((&root, server.as_bytes(), &prefix, &from, &to), |row| {
