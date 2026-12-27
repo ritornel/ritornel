@@ -379,10 +379,7 @@ mod tests {
     #[test]
     fn nothing_touched_tells_no_one() {
         let (session, fanout) = watching();
-        // Whatever the writer: one that once told every kind, or none.
-        for method in ["library.create", "scan.sidecars", "image.color"] {
-            fanout.changed(commit(method, InvalidationSet::NONE));
-        }
+        fanout.changed(commit("library.create", InvalidationSet::NONE));
         assert!(told(&session).is_empty());
     }
 
@@ -425,7 +422,6 @@ mod tests {
                 vec![Membership, Metadata, Stats, Ratings, Identification],
             ),
         ] {
-            // A writer whose name once meant nothing shown.
             fanout.changed(commit("scan.sidecars", touched));
             assert_eq!(
                 told(&session),

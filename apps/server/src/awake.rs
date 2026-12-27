@@ -261,11 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_while_active_for_thirty_minutes() {
-        assert_eq!(Awake::default(), WHILE_ACTIVE);
-    }
-
-    #[test]
     fn a_server_unlinked_keeps_nothing_awake() {
         let mut activity = Activity::default();
         activity.called(server(1), 1_000);

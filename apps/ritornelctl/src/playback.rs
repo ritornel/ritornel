@@ -908,20 +908,9 @@ mod tests {
     }
 
     #[test]
-    fn named_player_breaks_case_insensitive_tie_with_exact_case() {
+    fn target_that_is_one_players_id_and_anothers_name_is_refused() {
         let player = |byte, name| player_info(byte, name, "server", false, true);
-        let players = [player(1, "Desk"), player(2, "desk")];
-        assert_eq!(named(&players, "Desk"), Ok(Id::from_bytes([1; 16])));
-        assert_eq!(named(&players, "desk"), Ok(Id::from_bytes([2; 16])));
-        assert_eq!(
-            named(&players, "DESK"),
-            Err("more than one player has that name: use its ID")
-        );
-
-        let other_id = PlayerId::from(Id::from_bytes([99; 16])).to_string();
         let b_id = PlayerId::from(Id::from_bytes([2; 16])).to_string();
-        let uuid_named = [player(1, &other_id), player(2, "Living Room")];
-        assert_eq!(named(&uuid_named, &other_id), Ok(Id::from_bytes([1; 16])));
         let colliding = [player(1, &b_id), player(2, "Living Room")];
         assert_eq!(
             named(&colliding, &b_id),

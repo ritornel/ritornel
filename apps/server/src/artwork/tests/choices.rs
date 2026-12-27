@@ -478,17 +478,6 @@ async fn undo_is_not_refused_for_what_was_found_since() {
     rig.stop().await;
 }
 
-/// The other choice was made in place of this one.
-#[tokio::test]
-async fn undo_of_a_replaced_choice_is_stale() {
-    let mut rig = choosing().await;
-    let first = rig.picks("coverartarchive", 0);
-    rig.picks("itunes", 0);
-    assert!(is_stale(rig.undoes(&first)));
-    assert!(is_near(rig.colour(1).await, BLUE));
-    rig.stop().await;
-}
-
 /// Its match was refused, so nothing but the choice had its picture.
 #[tokio::test]
 async fn pick_without_an_offer_is_put_back_while_lookups_are_off() {

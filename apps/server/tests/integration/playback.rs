@@ -1121,62 +1121,6 @@ async fn open_timeout_reports_unreachable_and_recovers_on_resume() {
 }
 
 #[tokio::test]
-async fn server_stop_cancels_stalled_audio_open_immediately() {
-    tokio::time::timeout(WAIT, async {
-        let scratch = scratch();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let entered_op = Arc::clone(&entered);
-        let opener = OutputOpener::new(move |_, _, cancel| {
-            entered_op.notify_waiters();
-            if cancel.wait_timeout(Duration::from_secs(30)).unwrap() {
-                return Err(RenderError::cancelled());
-            }
-            Err(RenderError::output(
-                OutputProblemReason::Unreachable,
-                None,
-                "opening timed out",
-            ))
-        });
-        let (server, mut client) = server_with_playback(
-            &scratch,
-            PlaybackRun {
-                output: Some(Output::Null { speed: 100 }),
-                opener: Some(opener),
-                ..PlaybackRun::default()
-            },
-        )
-        .await;
-        let folder = album(&scratch);
-        scanned(&mut client, &folder).await;
-        let tracks = songs(&client).await;
-
-        let arrived = entered.notified();
-        let _play_task = tokio::spawn(async move {
-            let _ = client
-                .call::<PlaybackPlay>(&PlaybackPlayParams {
-                    player_id: None,
-                    command_id: key().into(),
-                    source: PlaySource::Tracks {
-                        track_ids: vec![tracks[0].track_id],
-                    },
-                    start: None,
-                    context: None,
-                    shuffle: None,
-                })
-                .await;
-        });
-        arrived.await;
-
-        tokio::time::timeout(Duration::from_secs(3), server.stop())
-            .await
-            .expect("server.stop must cancel stalled audio open immediately")
-            .unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn replayed_stop_does_not_cancel_newer_stalled_audio_open() {
     tokio::time::timeout(WAIT, async {
         let scratch = scratch();

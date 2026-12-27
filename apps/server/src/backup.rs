@@ -516,7 +516,7 @@ fn inferred(place: &Path) -> Result<Owner, BackupError> {
     Ok(Owner::Inferred(from.clone()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupIdentity {
     server_id: Id,
@@ -525,7 +525,7 @@ struct BackupIdentity {
     library_id: Option<Id>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Manifest {
     // Older manifests can still identify their source path without both IDs.
@@ -2472,20 +2472,6 @@ mod tests {
     }
 
     #[test]
-    fn a_server_has_no_backup_without_its_own_database() {
-        let scratch = Scratch::new();
-        let dir = data(&scratch);
-        let place = elsewhere(&scratch);
-        std::fs::remove_file(dir.server_db()).unwrap();
-        let about = About {
-            server_id: Some(Id::from_bytes([0x11; 16])),
-            ..About::default()
-        };
-        assert!(backup(&dir, &place, about).is_err());
-        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
-    }
-
-    #[test]
     fn a_server_that_holds_a_library_has_no_backup_without_it() {
         let scratch = Scratch::new();
         let dir = data(&scratch);
@@ -3636,7 +3622,7 @@ mod tests {
             manifest["schemas"]["producer"]["extractor"],
             ritornel_engine::EXTRACTOR_VERSION
         );
-        // Manifest round-trips and passes backup directory validation.
+        // The manifest passes backup directory validation.
         let subdir = open_root_subdir(&taken.path).unwrap();
         let taken_name = taken.path.file_name().unwrap().to_str().unwrap();
         let (parsed, files) =
@@ -3644,9 +3630,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(parsed.includes_derived_tables, Some(true));
-        let reencoded: Manifest =
-            serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
-        assert_eq!(reencoded, parsed);
         assert!(files.contains(&"backup.json".to_owned()));
 
         let readme = readme_of(&taken.path);

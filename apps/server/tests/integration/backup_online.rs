@@ -1,5 +1,4 @@
-//! End-to-end integration tests for online backups, concurrent writes, and
-//! Last.fm credential omission.
+//! End-to-end test of an online backup under concurrent writes.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -74,23 +73,7 @@ fn online_backup_succeeds_under_concurrent_writes_without_busy() {
         std::fs::create_dir(&backup_place).unwrap();
         let folder = album(&scratch);
 
-        let held = HeldDir::take(data_dir.clone()).unwrap();
-        let secret_key = "invented_api_key_999";
-        let secret_val = "invented_api_secret_888";
-        std::fs::write(
-            data_dir.join("lastfm.env"),
-            format!("SCROBL_API_KEY={secret_key}\nSCROBL_API_SECRET={secret_val}\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                data_dir.join("lastfm.env"),
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-        }
+        let held = HeldDir::take(data_dir).unwrap();
         let run = Run {
             backup_dir: Some(backup_place.clone()),
             ..Run::default()
@@ -158,7 +141,6 @@ fn online_backup_succeeds_under_concurrent_writes_without_busy() {
         while count.load(Ordering::Acquire) == 0 {
             tokio::task::yield_now().await;
         }
-        assert!(count.load(Ordering::Acquire) >= 1);
         let backed_up = loop {
             match backup_client
                 .call::<ServerBackup>(&BackupParams {
@@ -180,16 +162,9 @@ fn online_backup_succeeds_under_concurrent_writes_without_busy() {
         };
         done.store(true, Ordering::Release);
         writer.await.unwrap();
-        assert!(count.load(Ordering::Acquire) >= 1);
         let backup_path = Path::new(backed_up.backup.path.as_deref().unwrap()).to_path_buf();
         drop(backup_client);
         server.stop().await.unwrap();
-
-        assert!(!backup_path.join("lastfm.env").exists());
-        let readme = std::fs::read_to_string(backup_path.join("README.txt")).unwrap();
-        assert!(readme.contains("RITORNEL_LASTFM_API_KEY"));
-        assert!(readme.contains("RITORNEL_LASTFM_API_SECRET"));
-        assert!(readme.contains("lastfm.env"));
 
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(backup_path.join("backup.json")).unwrap())

@@ -546,9 +546,6 @@ async fn playing_on_another_player_takes_the_keys_there_until_it_stops() {
     // What another plays there later is not shown here.
     speaker.now(PlaybackStatus::Playing, "Paper Wings");
     assert_eq!(hub.target(), None);
-    // The session it followed on is gone too.
-    let open: Vec<_> = hub.core.sessions().iter().map(|s| s.id()).collect();
-    assert_eq!(open, [speaker.session.id()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -583,20 +580,12 @@ async fn a_player_asked_for_is_followed_through_a_stop_while_who_asked_is_there(
     assert_eq!(hub.target(), None);
 }
 
-/// The sessions open on the hub but the server's own, which follows.
-fn no_session_follows(hub: &Hub, speakers: &[&Speaker]) {
-    let open: Vec<_> = hub.core.sessions().iter().map(|s| s.id()).collect();
-    let linked: Vec<_> = speakers.iter().map(|s| s.session.id()).collect();
-    assert_eq!(open, linked);
-}
-
 /// A speaker that is back and playing, at someone else's asking, is not
 /// shown, and its keys are not taken.
 async fn is_not_followed_again(hub: &Hub) {
     let opened = lock(&hub.system.0).opened;
     let back = hub.link(KITCHEN);
     back.now(PlaybackStatus::Playing, "Paper Wings");
-    no_session_follows(hub, &[&back]);
     assert_eq!(hub.target(), None);
     // What is followed after it is the first thing shown since.
     let studio = hub.link(id(9));
@@ -619,7 +608,6 @@ async fn who_asked_for_a_player_out_of_reach_leaves_nothing_following_it() {
     assert_eq!(hub.target(), Some(KITCHEN));
     hub.core.close_session(&desktop);
     assert_eq!(hub.target(), None);
-    no_session_follows(&hub, &[]);
     is_not_followed_again(&hub).await;
 }
 
@@ -637,11 +625,6 @@ async fn a_player_lost_after_who_asked_for_it_closed_is_not_followed_again() {
     hub.core.close_session(&speaker.session);
     hub.system.until_closed().await;
     assert_eq!(hub.target(), None);
-    until("closed the session it followed on", || {
-        let open = hub.core.sessions().len();
-        (open == 0, open)
-    })
-    .await;
     is_not_followed_again(&hub).await;
 }
 

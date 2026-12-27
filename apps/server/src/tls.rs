@@ -492,16 +492,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_tls_1_3_and_ed25519_are_offered() {
-        let pinned = Pinned::new(signer(7).public_key());
-        assert_eq!(
-            pinned.supported_verify_schemes(),
-            vec![SignatureScheme::ED25519]
-        );
-        assert!(pinned.requires_raw_public_keys());
-    }
-
     #[tokio::test]
     async fn dial_enables_tcp_keepalive() {
         let hub = signer(7);

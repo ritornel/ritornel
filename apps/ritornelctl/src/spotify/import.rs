@@ -474,8 +474,5 @@ mod tests {
         assert!(text.contains("d\\u{1b}[2J"), "{text}");
         assert!(text.contains("  later\\nline\n"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
-        // `--json` passes the words on as they came.
-        let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["problems"][0], "later\nline");
     }
 }

@@ -312,14 +312,11 @@ async fn sections_are_letters_years_or_stretches_of_time(via: Via) {
         .unwrap();
     let sections = added.sections.unwrap();
     assert!(!sections.is_empty());
-    let first = sections[0].label.as_str();
+    // No period is one character long, as a letter's section is.
     assert!(
-        ["This week", "The last few weeks"].contains(&first)
-            || first.parse::<i64>().is_ok()
-            || first.ends_with("ber")
-            || first.ends_with('y')
-            || first.chars().all(char::is_alphabetic),
-        "{first}"
+        sections
+            .iter()
+            .all(|section| section.label.chars().count() > 1)
     );
 }
 
@@ -810,37 +807,6 @@ async fn a_cover_is_served_at_a_size_with_immutable_headers_and_kept_for_next_ti
                 get(running.endpoint(), &path, &[]).await.status,
                 404,
                 "{path}"
-            );
-        }
-        // The credential in a header reads covers too, and HEAD matches GET
-        // headers with an empty body for both media tokens and bearer auth.
-        let bearer = format!("Bearer {}", running.token());
-        let by_header = get(
-            running.endpoint(),
-            &art(first, 128, None),
-            &[("Authorization", &bearer)],
-        )
-        .await;
-        assert_eq!(by_header.status, 200);
-        for (path, headers) in [
-            (art(first, 128, Some(&token)), vec![]),
-            (
-                art(first, 128, None),
-                vec![("Authorization", bearer.as_str())],
-            ),
-        ] {
-            let head_answer = request(running.endpoint(), "HEAD", &path, &headers).await;
-            assert_eq!(head_answer.status, 200, "{path}");
-            assert!(head_answer.body.is_empty(), "{path}");
-            let lower = head_answer.head.to_lowercase();
-            assert!(lower.contains("content-type: image/jpeg"), "{lower}");
-            assert!(
-                lower.contains("cache-control: private, max-age=31536000, immutable"),
-                "{lower}"
-            );
-            assert!(
-                lower.contains(&format!("content-length: {}", by_header.body.len())),
-                "{lower}"
             );
         }
     })

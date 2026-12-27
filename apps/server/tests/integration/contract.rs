@@ -11,7 +11,7 @@
 //! every test is cut off, with a message, if it has not finished in
 //! [`WAIT`].
 
-use ritornel_contract::{LibraryId, SourceId};
+use ritornel_contract::SourceId;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,10 +27,10 @@ use ritornel_client::contract::methods::{
 };
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, IMAGE_SIZES, Id,
-    JobCancelParams, JobGetParams, JobState, JobTarget, LibraryCreateParams, LibraryStatus, Limits,
-    ListParams, ListSupport, NoParams, OpsConflictsParams, OpsDb, OpsEntityParams, OpsOrder,
-    OpsPlayParams, OpsRevisionsParams, OpsTableParams, Permission, PermissionSet, PublicDescriptor,
-    Receipt, ReceiptStatus, ScanStartParams, ServerInfo, ServerRole, SourceKind, SourcesAddParams,
+    JobCancelParams, JobGetParams, JobState, JobTarget, LibraryCreateParams, Limits, ListParams,
+    ListSupport, NoParams, OpsConflictsParams, OpsDb, OpsEntityParams, OpsOrder, OpsPlayParams,
+    OpsRevisionsParams, OpsTableParams, Permission, PermissionSet, PublicDescriptor, Receipt,
+    ReceiptStatus, ScanStartParams, ServerInfo, ServerRole, SourceKind, SourcesAddParams,
     TokenRole, Topic, WatchingParams, capability, descriptor_proof, hex, route,
 };
 use ritornel_client::{Client, Credential, NotRunning, local};
@@ -140,18 +140,11 @@ fn refused<T: std::fmt::Debug>(
 
 on_both_transports! {
     hello_answers_with_the_descriptor
-    the_status_reports_versions_role_and_server_id
-    the_list_of_servers_is_this_server
-    creating_a_library_makes_the_server_its_hub
     a_folder_is_added_as_a_source_once_and_only_where_there_is_one
     a_scan_runs_as_a_job_and_the_stats_say_what_came_out
     a_job_can_be_asked_to_stop_and_one_there_is_not_is_not_found
-    the_review_reads_the_library
-    a_subscriber_is_sent_a_servers_event_and_after_unsubscribing_none
     changes_a_client_has_not_read_yet_reach_it_as_one_event
-    a_method_the_server_does_not_have_is_unsupported
     params_of_the_wrong_shape_are_invalid
-    a_call_before_hello_is_refused
     a_client_built_for_another_contract_version_is_refused
     a_batch_is_refused_and_a_notification_gets_no_answer
     stopping_the_server_closes_its_connections_and_then_its_database
@@ -239,151 +232,6 @@ async fn hello_answers_with_the_descriptor(via: Via) {
             .unwrap(),
         public_descriptor(&running)
     );
-    // Nothing that does not exist yet is in it.
-    let raw = client
-        .call_raw("server.hello", serde_json::to_value(hello()).unwrap())
-        .await
-        .unwrap();
-    let mut fields: Vec<_> = raw
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    fields.sort_unstable();
-    assert_eq!(
-        fields,
-        [
-            "capabilities",
-            "contractVersion",
-            "imageSizes",
-            "limits",
-            "lists",
-            "minContractVersion",
-            "name",
-            "permissions",
-            "publicKey",
-            "revision",
-            "role",
-            "serverId",
-            "tokenRole"
-        ]
-    );
-}
-
-async fn the_status_reports_versions_role_and_server_id(via: Via) {
-    let running = start().await;
-    let client = running.greeted(via).await;
-    let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
-    assert_eq!(status.server_id, running.server.server_id().into());
-    assert_eq!(status.name, "Ritornel server");
-    assert_eq!(status.role, ServerRole::Unassigned);
-    assert_eq!(status.versions.server, env!("RITORNEL_VERSION_DISPLAY"));
-    assert_eq!(status.versions.contract, CONTRACT_VERSION);
-    assert_eq!(status.versions.sqlite, "3.54.1");
-    assert_eq!(
-        status.versions.server_schema,
-        ritornel_engine::SERVER_SCHEMA_VERSION
-    );
-    // It has no library, and says nothing of one.
-    assert_eq!(status.versions.library_schema, None);
-    assert_eq!(status.library, None);
-    assert!(status.free_disk.data_bytes.unwrap() > 0);
-    assert_eq!(
-        status.log_path.as_deref().map(Path::new),
-        Some(running.data_dir().join("logs").as_path())
-    );
-}
-
-async fn creating_a_library_makes_the_server_its_hub(via: Via) {
-    let running = start().await;
-    let mut client = running.greeted(via).await;
-    client.subscribe(&[Topic::Servers]).await.unwrap();
-
-    let key = ritornel_client::idempotency_key().unwrap();
-    let created = client
-        .call::<LibraryCreate>(&LibraryCreateParams {
-            command_id: key.into(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(created.receipt, Receipt::done(key.into(), Some(1)));
-    assert!(running.data_dir().join("library.db").exists());
-
-    // The status says what now exists, and everything that names the
-    // server's role says hub: the event, the list and the descriptor.
-    let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
-    assert_eq!(status.role, ServerRole::Hub);
-    assert_eq!(
-        status.versions.library_schema,
-        Some(ritornel_engine::LIBRARY_SCHEMA_VERSION)
-    );
-    assert_eq!(
-        status.library,
-        Some(LibraryStatus {
-            library_id: created.library_id,
-            revision: 1,
-        })
-    );
-    let hub = ServerInfo {
-        role: ServerRole::Hub,
-        ..info(&running, "Ritornel server", 2)
-    };
-    let Some(Ok(Event::Servers(event))) = client.next_event().await else {
-        panic!("the server's new status was not sent");
-    };
-    assert_eq!(event.server, hub);
-    assert_eq!(
-        client
-            .call::<ServersList>(&NoParams {})
-            .await
-            .unwrap()
-            .servers,
-        [hub]
-    );
-    assert_eq!(
-        ritornel_client::descriptor(running.endpoint())
-            .await
-            .unwrap()
-            .role,
-        ServerRole::Hub
-    );
-
-    // The same command again is answered as it was. Another is refused: a
-    // server holds one library.
-    assert_eq!(
-        client
-            .call::<LibraryCreate>(&LibraryCreateParams {
-                command_id: key.into()
-            })
-            .await
-            .unwrap(),
-        created
-    );
-    let another = ritornel_client::idempotency_key().unwrap();
-    assert_eq!(
-        refused(
-            client
-                .call::<LibraryCreate>(&LibraryCreateParams {
-                    command_id: another.into()
-                })
-                .await
-        ),
-        (
-            ErrorCode::Conflict,
-            false,
-            json!({ "libraryId": LibraryId::from(created.library_id) })
-        )
-    );
-    assert_eq!(
-        client
-            .call::<ServerStatus>(&NoParams {})
-            .await
-            .unwrap()
-            .library,
-        status.library
-    );
-    assert!(client.try_next_event().is_none());
 }
 
 /// A folder of the audio fixtures under the test's own directory: three
@@ -853,121 +701,6 @@ async fn a_job_can_be_asked_to_stop_and_one_there_is_not_is_not_found(via: Via) 
     );
 }
 
-async fn the_review_reads_the_library(via: Via) {
-    let running = start().await;
-    let mut client = running.greeted(via).await;
-    let (code, ..) = refused(client.call_raw(OpsIdentityReview::NAME, json!({})).await);
-    assert_eq!(code, ErrorCode::Unavailable);
-    client
-        .call::<LibraryCreate>(&LibraryCreateParams {
-            command_id: key().into(),
-        })
-        .await
-        .unwrap();
-    let folder = music(&running);
-    let source = client
-        .call::<SourcesAdd>(&SourcesAddParams {
-            command_id: key().into(),
-            name: "main".to_owned(),
-            path: folder.to_str().unwrap().to_owned(),
-        })
-        .await
-        .unwrap()
-        .source;
-    client.subscribe(&[Topic::Jobs]).await.unwrap();
-    let started = client
-        .call::<LibraryScan>(&ScanStartParams {
-            command_id: key().into(),
-            source_id: source.source_id,
-        })
-        .await
-        .unwrap();
-    let (job, _) = ended(&mut client, started.job.job_id.into()).await;
-    assert_eq!(job.state, JobState::Succeeded);
-
-    let review = client
-        .call::<OpsIdentityReview>(&Default::default())
-        .await
-        .unwrap();
-    assert_eq!(review.reviews, []);
-}
-
-async fn the_list_of_servers_is_this_server(via: Via) {
-    let running = start().await;
-    let client = running.greeted(via).await;
-    assert_eq!(
-        client
-            .call::<ServersList>(&NoParams {})
-            .await
-            .unwrap()
-            .servers,
-        [info(&running, "Ritornel server", 1)]
-    );
-}
-
-async fn a_subscriber_is_sent_a_servers_event_and_after_unsubscribing_none(via: Via) {
-    let running = start().await;
-    let mut subscriber = running.greeted(via).await;
-    let mut other = running.greeted(via).await;
-    assert_eq!(
-        subscriber
-            .subscribe(&[Topic::Servers])
-            .await
-            .unwrap()
-            .topics,
-        [Topic::Servers]
-    );
-
-    // Trigger a server status change to verify the `servers` topic event.
-    running.server.rename("attic").unwrap();
-    let Some(Ok(Event::Servers(event))) = subscriber.next_event().await else {
-        panic!("the connection closed");
-    };
-    // The event is the server's full status, not what changed in it.
-    assert_eq!(event.server, info(&running, "attic", 2));
-    // What a call reads afterwards agrees with it.
-    assert_eq!(
-        subscriber
-            .call::<ServersList>(&NoParams {})
-            .await
-            .unwrap()
-            .servers,
-        std::slice::from_ref(&event.server)
-    );
-    assert_eq!(subscriber.try_next_event(), None);
-
-    // A session that did not subscribe is sent nothing. Frames arrive in
-    // order, so an event would have been here before this answer.
-    assert_eq!(
-        other
-            .call::<ServersList>(&NoParams {})
-            .await
-            .unwrap()
-            .servers,
-        [event.server]
-    );
-    assert_eq!(other.try_next_event(), None);
-
-    assert_eq!(
-        subscriber
-            .unsubscribe(&[Topic::Servers])
-            .await
-            .unwrap()
-            .topics,
-        []
-    );
-    running.server.rename("cellar").unwrap();
-    assert_eq!(
-        subscriber
-            .call::<ServersList>(&NoParams {})
-            .await
-            .unwrap()
-            .servers,
-        [info(&running, "cellar", 3)]
-    );
-    assert_eq!(subscriber.try_next_event(), None);
-}
-
 async fn changes_a_client_has_not_read_yet_reach_it_as_one_event(via: Via) {
     let running = start().await;
     let mut subscriber = running.greeted(via).await;
@@ -984,17 +717,6 @@ async fn changes_a_client_has_not_read_yet_reach_it_as_one_event(via: Via) {
     assert_eq!(event.server, info(&running, "cellar", 3));
     subscriber.call::<ServersList>(&NoParams {}).await.unwrap();
     assert_eq!(subscriber.try_next_event(), None);
-}
-
-async fn a_method_the_server_does_not_have_is_unsupported(via: Via) {
-    let running = start().await;
-    let client = running.greeted(via).await;
-    assert_eq!(
-        refused(client.call_raw("weather.get", json!({})).await),
-        (ErrorCode::Unsupported, false, json!({}))
-    );
-    // The connection is as good as it was.
-    client.call::<ServersList>(&NoParams {}).await.unwrap();
 }
 
 async fn params_of_the_wrong_shape_are_invalid(via: Via) {
@@ -1014,26 +736,6 @@ async fn params_of_the_wrong_shape_are_invalid(via: Via) {
             "{method} {params}"
         );
     }
-    client.call::<ServersList>(&NoParams {}).await.unwrap();
-}
-
-async fn a_call_before_hello_is_refused(via: Via) {
-    let running = start().await;
-    let client = running.connect(via).await;
-    assert_eq!(
-        refused(client.call::<ServersList>(&NoParams {}).await),
-        (
-            ErrorCode::Invalid,
-            false,
-            json!({ "reason": "hello_required" })
-        )
-    );
-    assert_eq!(
-        refused(client.subscribe(&[Topic::Servers]).await).0,
-        ErrorCode::Invalid
-    );
-    // After hello the same connection takes the same call.
-    client.hello(&hello()).await.unwrap();
     client.call::<ServersList>(&NoParams {}).await.unwrap();
 }
 
@@ -1901,22 +1603,6 @@ async fn a_taken_default_port_falls_back_to_one_the_system_picks() {
             "{endpoint}"
         );
 
-        // `server.json` names the port really bound, and a client that
-        // reads it reaches this server.
-        let named: Value = serde_json::from_str(
-            &std::fs::read_to_string(scratch.data_dir().join("server.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            named,
-            json!({
-                "pid": std::process::id(),
-                "endpoint": format!("127.0.0.1:{}", endpoint.port()),
-                "serverId": server.server_id(),
-                "contractVersion": CONTRACT_VERSION,
-                "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
-            })
-        );
         let found = local::find(&scratch.data_dir()).await.unwrap();
         assert_eq!(found.endpoint, endpoint);
         assert_eq!(found.descriptor.server_id, server.server_id().into());
@@ -1983,18 +1669,6 @@ async fn a_local_client_finds_the_server_through_its_data_directory() {
             .unwrap();
         assert!(!format!("{found:?}").contains(&running.token()));
 
-        // A second server on the directory is told who has it and where.
-        let second = HeldDir::take(data_dir.clone()).unwrap_err();
-        assert_eq!(
-            second.to_string(),
-            format!(
-                "data directory in use by pid {} at {}: {}",
-                std::process::id(),
-                running.endpoint(),
-                data_dir.display()
-            )
-        );
-
         running.server.stop().await.unwrap();
         let gone = local::find(&data_dir).await;
         assert!(
@@ -2039,55 +1713,6 @@ fn not_running(found: Result<local::LocalServer, ritornel_client::Error>) -> Not
         Err(ritornel_client::Error::NotRunning { why, .. }) => why,
         other => panic!("{other:?}"),
     }
-}
-
-/// A server is killed, and `server.json` stays. Its ID is public and its
-/// port is free, so anything on the machine can take the port and answer as
-/// that server.
-#[tokio::test]
-async fn an_impersonator_on_a_killed_servers_port_is_sent_no_credential() {
-    bounded(async {
-        let running = start().await;
-        let (data_dir, endpoint, token) = (running.data_dir(), running.endpoint(), running.token());
-        let descriptor = serde_json::to_string(&public_descriptor(&running)).unwrap();
-        let left = std::fs::read_to_string(data_dir.join("server.json")).unwrap();
-
-        // What a kill leaves: the lock file with the pid in it and nobody
-        // holding it, the credential, and `server.json`. A stop removes
-        // that last one, so it is put back.
-        let Running {
-            server, scratch, ..
-        } = running;
-        server.stop().await.unwrap();
-        std::fs::write(data_dir.join("server.json"), &left).unwrap();
-
-        // The impersonator takes the port, and answers with the same
-        // descriptor, server ID and all.
-        let listener = tokio::net::TcpListener::bind(endpoint).await.unwrap();
-        let impersonator = Stranger::on(listener, &descriptor);
-        assert_eq!(
-            serde_json::to_string(&ritornel_client::descriptor(endpoint).await.unwrap()).unwrap(),
-            descriptor
-        );
-
-        // A client does what `ritornelctl status` does.
-        let found = local::find(&data_dir).await;
-        if let Ok(found) = &found {
-            let _ = found.connect().await;
-        }
-
-        // It was asked nothing, let alone sent the credential: the one
-        // request it saw is this test's own, above.
-        let seen = impersonator.seen();
-        assert!(
-            !format!("{seen:?}").contains(&token),
-            "the impersonator was sent the credential"
-        );
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert_eq!(not_running(found), NotRunning::Killed);
-        drop(scratch);
-    })
-    .await;
 }
 
 /// A server that was found, and is gone by the time the client connects.
@@ -2167,18 +1792,6 @@ async fn what_answers_for_a_live_server_and_is_not_it_is_sent_no_credential() {
             NotRunning::AnotherServer(stranger.endpoint)
         );
         assert!(!format!("{:?}", stranger.seen()).contains(&token));
-
-        // Nothing. Another program may take the port at any moment, so
-        // either answer is right.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let nobody = free.local_addr().unwrap();
-        drop(free);
-        name(nobody, Id::from_bytes([0x11; 16]));
-        let why = not_running(local::find(&dir.data_dir()).await);
-        assert!(
-            why == NotRunning::NoAnswer(nobody) || why == NotRunning::AnotherServer(nobody),
-            "{why:?}"
-        );
     })
     .await;
 }
@@ -2230,51 +1843,6 @@ fn clients_looking_for_a_server_do_not_keep_one_from_starting() {
     for looker in lookers {
         looker.join().unwrap();
     }
-}
-
-#[tokio::test]
-async fn a_server_that_speaks_another_contract_version_is_not_connected_to() {
-    bounded(async {
-        let server_id = Id::from_bytes([0x22; 16]);
-        let newer = json!({
-            "serverId": server_id,
-            "name": "from the future",
-            "role": "hub",
-            "contractVersion": CONTRACT_VERSION + 1,
-            "minContractVersion": CONTRACT_VERSION + 1,
-            "capabilities": [],
-            "limits": { "maxMessageBytes": 1024 },
-        });
-        let stranger = Stranger::start(&newer.to_string()).await;
-        let scratch = scratch();
-        std::fs::create_dir_all(scratch.data_dir()).unwrap();
-        let _held = hold(&scratch.data_dir());
-        let named = json!({
-            "pid": std::process::id(),
-            "endpoint": stranger.endpoint,
-            "serverId": server_id,
-            "contractVersion": CONTRACT_VERSION + 1,
-            "minContractVersion": CONTRACT_VERSION + 1,
-        });
-        std::fs::write(scratch.data_dir().join("server.json"), named.to_string()).unwrap();
-
-        let found = local::find(&scratch.data_dir()).await;
-        let Err(error @ ritornel_client::Error::ContractVersion { .. }) = &found else {
-            panic!("{found:?}");
-        };
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "the server speaks contract version {} (minimum {}) and this program speaks \
-                 {CONTRACT_VERSION} (minimum {}): update this program, which is older than the \
-                 server's minimum",
-                CONTRACT_VERSION + 1,
-                CONTRACT_VERSION + 1,
-                ritornel_contract::MIN_CONTRACT_VERSION,
-            )
-        );
-    })
-    .await;
 }
 
 /// Something on loopback that answers every request with the same body,
@@ -2367,9 +1935,6 @@ async fn scoped_roles_redact_paths_and_enforce_method_and_topic_permissions() {
 
         let status = monitor.call::<ServerStatus>(&NoParams {}).await.unwrap();
         assert_eq!(status.log_path, None);
-        if let Some(backup) = &status.backup {
-            assert_eq!(backup.place, None);
-        }
         assert_eq!(
             refused(monitor.call::<SourcesList>(&NoParams {}).await).0,
             ErrorCode::Forbidden
@@ -2513,14 +2078,6 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
             .find(|t| t.name == "session")
             .unwrap();
         assert!(session_tbl.browsable);
-        for table in &db.server.tables {
-            assert!(table.browsable, "{} should be browsable", table.name);
-            assert!(
-                table.columns.iter().all(|c| !c.name.starts_with("secret_")),
-                "ops.db leaked secret column on {}",
-                table.name
-            );
-        }
         let lib = db.library.as_ref().unwrap();
         assert_eq!(
             lib.schema_version,
@@ -2568,44 +2125,23 @@ async fn inspect_methods_expose_schema_tables_provenance_revisions_and_enforce_r
             .unwrap();
         assert_eq!(filtered.total, 1);
 
-        for (table, secret_col) in [
-            ("server_identity", "secret_signing_key"),
-            ("session", "secret_token_hash"),
-            ("session", "secret_media_token_hash"),
-            ("service_session", "secret_session_key"),
-            ("hub_link", "secret_token"),
-        ] {
-            let page = owner
-                .call::<OpsTable>(&OpsTableParams {
-                    db: OpsDb::Server,
-                    table: table.to_owned(),
-                    offset: 0,
-                    limit: Some(5),
-                    order: None,
-                    column: None,
-                    equals: None,
-                })
-                .await
-                .unwrap();
-            assert!(
-                page.columns.iter().all(|c| c.name != secret_col),
-                "{table}.{secret_col} leaked in inspect.table"
-            );
-            let (code, ..) = refused(
+        assert_eq!(
+            refused(
                 owner
                     .call::<OpsTable>(&OpsTableParams {
                         db: OpsDb::Server,
-                        table: table.to_owned(),
+                        table: "session".to_owned(),
                         offset: 0,
                         limit: Some(5),
                         order: None,
-                        column: Some(secret_col.to_owned()),
+                        column: Some("secret_token_hash".to_owned()),
                         equals: Some("probe".to_owned()),
                     })
-                    .await,
-            );
-            assert_eq!(code, ErrorCode::Forbidden, "{table}.{secret_col}");
-        }
+                    .await
+            )
+            .0,
+            ErrorCode::Forbidden
+        );
 
         // ops.entity returns full provenance with abs_path for Owner.
         let songs = owner

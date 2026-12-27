@@ -3,8 +3,7 @@
 //! docs/internals/linking.md.
 //!
 //! `ritornelctl library stats`: what the library holds and what the scans
-//! made of it. Until there is something to browse with, this is how to see
-//! what a scan produced.
+//! made of it.
 
 use std::io::Write;
 

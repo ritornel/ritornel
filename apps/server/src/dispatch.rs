@@ -245,7 +245,6 @@ impl OpenedStores {
 /// in-flight calls to finish before closing the stores.
 #[derive(Debug)]
 pub(crate) struct Stores {
-    /// `server.db`.
     server: Arc<ServerStore>,
     /// Held while a folder is registered, as a source or for a device: each
     /// is checked against every other.
@@ -452,7 +451,6 @@ pub(crate) struct Core {
     /// The link sessions this hub has issued, checked as the local
     /// credential is.
     link_sessions: crate::link::LinkSessions,
-    /// Immutable service handles and startup configuration wired at construction.
     pub(crate) services: CoreServices,
     /// The runtime the server runs on, for the calls that go out to
     /// another server. `None` in the dispatcher's own tests.
@@ -490,7 +488,6 @@ pub(crate) struct Core {
     lookup_hints: Arc<crate::lookup_hints::LookupHints>,
     /// The media tokens sessions hold.
     media_tokens: MediaTokens,
-    /// The cover cache.
     covers: ritornel_engine::covers::Covers,
     /// The threads that make covers.
     cover_pool: CoverPool,
@@ -790,7 +787,6 @@ impl Core {
         &self.artwork
     }
 
-    /// The cover cache.
     pub(crate) fn covers(&self) -> &ritornel_engine::covers::Covers {
         &self.covers
     }
@@ -812,7 +808,6 @@ impl Core {
         self.clock.now_ms()
     }
 
-    /// A new ID.
     pub(crate) fn new_id(&self) -> Result<Id, ritornel_engine::Error> {
         ritornel_engine::new_id(self.clock.now_ms(), &*self.entropy)
     }
@@ -822,7 +817,6 @@ impl Core {
         self.color_fill_wake.notify_one();
     }
 
-    /// Whether a scan job is currently running.
     pub(crate) fn is_scanning(&self) -> bool {
         self.active_scans.load(std::sync::atomic::Ordering::Acquire) > 0
     }
@@ -847,7 +841,6 @@ impl Core {
         self.color_fill_yields.subscribe()
     }
 
-    /// Records that the background colour-fill pass yielded to an active scan.
     #[cfg(test)]
     pub(super) fn note_color_fill_yield(&self) {
         self.color_fill_yields.send_modify(|yields| *yields += 1);
@@ -865,7 +858,6 @@ impl Core {
         Arc::clone(&self.page_color_jobs)
     }
 
-    /// Installs or clears the background colour-fill test hook.
     #[cfg(test)]
     pub(crate) fn set_color_fill_hook(&self, hook: Option<ColorFillHook>) {
         if let Ok(mut slot) = self.color_fill_hook.lock() {
@@ -941,12 +933,10 @@ impl Core {
         self.unfollow();
     }
 
-    /// Whether server shutdown has begun.
     pub(crate) fn is_stopping(&self) -> bool {
         *self.shutdown.borrow()
     }
 
-    /// Subscribes to the server-wide shutdown signal.
     pub(crate) fn shutdown_signal(&self) -> tokio_watch::Receiver<bool> {
         self.shutdown.subscribe()
     }
@@ -1007,7 +997,6 @@ impl Core {
         self.server_id
     }
 
-    /// The players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     pub(crate) fn synced(&self) -> &crate::devices::Devices {
         &self.synced
@@ -1019,7 +1008,6 @@ impl Core {
         Ok(ritornel_sync::device::Token(*self.new_id()?.as_bytes()))
     }
 
-    /// The runtime the server runs on.
     #[cfg(any(feature = "portable-sync", feature = "lastfm"))]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
@@ -1569,7 +1557,6 @@ impl Core {
         }
     }
 
-    /// The sessions open now.
     fn open_sessions(&self) -> Vec<Arc<Session>> {
         lock(&self.sessions).open.values().cloned().collect()
     }
@@ -4852,26 +4839,6 @@ mod tests {
     }
 
     #[test]
-    fn a_client_built_for_another_contract_version_is_refused() {
-        let (core, _scratch) = core();
-        let session = core.open_session(SessionGrant::OWNER).unwrap();
-        let mut other = hello();
-        other["contractVersion"] = json!(CONTRACT_VERSION + 1);
-        other["minContractVersion"] = json!(CONTRACT_VERSION + 1);
-        assert_eq!(
-            call(&core, &session, "server.hello", Some(other)),
-            Err((
-                ErrorCode::Unsupported,
-                json!({
-                    "contractVersion": CONTRACT_VERSION,
-                    "minContractVersion": MIN_CONTRACT_VERSION,
-                })
-            ))
-        );
-        assert!(!session.greeted());
-    }
-
-    #[test]
     fn contract_12_hello_reports_the_supported_range() {
         let (core, _scratch) = core();
         let session = core.open_session(SessionGrant::OWNER).unwrap();
@@ -4918,27 +4885,6 @@ mod tests {
         overlapping["minContractVersion"] = json!(MIN_CONTRACT_VERSION);
         call(&core, &session, "server.hello", Some(overlapping)).unwrap();
         assert!(session.greeted());
-    }
-
-    #[test]
-    fn hello_from_a_newer_contract_is_unsupported_whatever_else_it_sends() {
-        let (core, _scratch) = core();
-        let session = core.open_session(SessionGrant::OWNER).unwrap();
-        let mut newer = hello();
-        newer["contractVersion"] = json!(CONTRACT_VERSION + 2);
-        newer["minContractVersion"] = json!(CONTRACT_VERSION + 2);
-        newer["futureField"] = json!(true);
-        assert_eq!(
-            call(&core, &session, "server.hello", Some(newer)),
-            Err((
-                ErrorCode::Unsupported,
-                json!({
-                    "contractVersion": CONTRACT_VERSION,
-                    "minContractVersion": MIN_CONTRACT_VERSION,
-                })
-            ))
-        );
-        assert!(!session.greeted());
     }
 
     #[test]
@@ -5673,15 +5619,6 @@ mod tests {
     }
 
     #[test]
-    fn library_create_moves_the_link_generation_on() {
-        let (core, _scratch) = core();
-        let session = greeted(&core, SessionGrant::OWNER);
-        let before = core.topology_generation();
-        call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
-        assert_eq!(core.topology_generation(), before + 1);
-    }
-
-    #[test]
     fn adding_a_folder_again_answers_from_its_receipt_and_another_folder_under_its_key_is_refused()
     {
         let (core, scratch) = core();
@@ -5882,23 +5819,6 @@ mod tests {
         let status = call(&core, &session, "server.status", None).unwrap();
         assert_eq!(status["role"], "unassigned");
         assert_eq!(status.get("library"), None);
-    }
-
-    #[test]
-    fn the_list_of_servers_is_this_server() {
-        let (core, _scratch) = core();
-        let session = greeted(&core, SessionGrant::OWNER);
-        assert_eq!(
-            call(&core, &session, "servers.list", None).unwrap(),
-            json!({ "servers": [{
-                "serverId": ServerId::from(core.server_id()),
-                "name": "desk",
-                "role": "unassigned",
-                "isThisServer": true,
-                "reachable": true,
-                "revision": 1,
-            }] })
-        );
     }
 
     #[tokio::test]

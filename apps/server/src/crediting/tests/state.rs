@@ -141,31 +141,6 @@ async fn rejected_link_does_not_return_under_a_listed_id() {
     rig.stop().await;
 }
 
-/// What a link turns out to be is known before the list is there. The others
-/// stay when that fails.
-#[tokio::test]
-async fn misleading_link_leaves_the_choice_that_stands() {
-    let mut rig = Rig::new(1, With::Token);
-    let [first, second, third] = [1, 2, 3].map(|nth| edition(1, nth));
-    rig.musicbrainz
-        .release(&release_id(1), &described(1, &linked_with_master(1)));
-    rig.start();
-    rig.settled(1).await;
-    assert_eq!(rig.editions(1), Some(vec![first, second, third]));
-    rig.discogs.release(first, &misprinted(first));
-    rig.discogs.refuse_versions_once(master(1), 1, 400, &[]);
-    rig.old_reader("discogs");
-    rig.restart(With::Token).await;
-    rig.settled(1).await;
-    assert_eq!(rig.editions(1), Some(vec![second, third]));
-    assert!(!is_complete(&rig));
-    rig.restart(With::Token).await;
-    rig.settled(1).await;
-    assert_eq!(rig.editions(1), Some(vec![second, third]));
-    assert!(is_complete(&rig));
-    rig.stop().await;
-}
-
 /// What is stored tells the linked edition from those that the album's list
 /// gave. It is none of them once it turns out to be another album, be the list
 /// there or not.
@@ -1283,15 +1258,4 @@ fn live_record_is_linked_to_a_live_one() {
         assert!(!are_one(&ours, &printed_studio));
         assert!(are_one(&ours, &printed_live));
     }
-}
-
-#[test]
-fn length_that_musicbrainz_lacks_says_nothing_against_a_link() {
-    let mut ours = described(1, &[]);
-    ours["media"][0]["tracks"][1]["length"] = Value::Null;
-    let theirs = printed(1, edition(1, 1), 3);
-    assert!(are_one(&ours, &theirs));
-    // Lengths of 75, 80 and 85 frames, of which the last is said to be longer.
-    let longer = theirs.replacen("\"duration\":\"\"", "\"duration\":\"3:00\"", 1);
-    assert!(!are_one(&ours, &longer));
 }

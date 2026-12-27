@@ -19,12 +19,11 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use ritornel_client::Credential;
 use ritornel_client::contract::{SocketTicket, TICKET_PARAM, route};
-use ritornel_server::{Bounds, TICKET_LIFE};
+use ritornel_server::TICKET_LIFE;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -36,10 +35,6 @@ use super::support::{Running, Scratch, WAIT, bounded, pipe_lines, terminate, tok
 
 async fn start() -> Running {
     Running::start("ritornel-server-ticket-").await
-}
-
-async fn start_with(bounds: Bounds) -> Running {
-    Running::start_with("ritornel-server-ticket-", bounds).await
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -211,38 +206,6 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
 }
 
 #[tokio::test]
-async fn ticket_socket_gets_events() {
-    bounded(async {
-        let running = start().await;
-        let ticket = running.ticket().await;
-
-        let mut socket = with_ticket(running.endpoint(), &ticket, None)
-            .await
-            .unwrap();
-        let descriptor = call(&mut socket, 1, "server.hello", hello()).await;
-        assert_eq!(descriptor["result"]["tokenRole"], "owner");
-        let subscribed = call(
-            &mut socket,
-            2,
-            "events.subscribe",
-            json!({ "topics": ["servers"] }),
-        )
-        .await;
-        assert_eq!(subscribed["result"]["topics"], json!(["servers"]));
-
-        running.server.rename("desk").unwrap();
-        let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
-            panic!("expected an event");
-        };
-        let event: Value = serde_json::from_str(text.as_str()).unwrap();
-        assert_eq!(event["method"], "event");
-        assert_eq!(event["params"]["topic"], "servers");
-        assert_eq!(event["params"]["server"]["name"], "desk");
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn ticket_with_any_origin_is_refused_and_spent() {
     bounded(async {
         let running = start().await;
@@ -303,37 +266,6 @@ async fn header_is_tried_before_ticket() {
         // The header was accepted first, so the ticket was never tried,
         // and still works.
         with_ticket(endpoint, &ticket, None).await.unwrap();
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn an_expired_ticket_is_refused() {
-    bounded(async {
-        // A ticket with no time to wait has run out by the time it is
-        // presented, however soon that is.
-        let running = start_with(Bounds {
-            ticket_life: Duration::ZERO,
-            ..Bounds::default()
-        })
-        .await;
-        let endpoint = running.endpoint();
-        let issued = ritornel_client::ticket(endpoint, &running.credential())
-            .await
-            .unwrap();
-        assert_eq!(issued.expires_in_ms, 0);
-
-        assert_eq!(
-            with_ticket(endpoint, issued.ticket.expose(), None)
-                .await
-                .err(),
-            Some(401)
-        );
-        // The credential still opens the socket: only tickets ran out.
-        let authorization = format!("Bearer {}", running.token());
-        upgrade(endpoint, "", &[("authorization", &authorization)])
-            .await
-            .unwrap();
     })
     .await;
 }

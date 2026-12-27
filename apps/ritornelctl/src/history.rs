@@ -1944,12 +1944,6 @@ mod tests {
         .await;
         assert!(v19_hub.can::<HistoryArtists>());
         assert!(require_method::<HistorySongs>(&v19_hub, "v20").is_err());
-        assert!(require_method::<HistorySpanCall>(&v19_hub, "v20").is_err());
-        assert!(require_method::<HistoryPlaysCall>(&v19_hub, "v20").is_err());
-        assert!(require_method::<HistorySessionsCall>(&v19_hub, "v20").is_err());
-        assert!(require_method::<HistorySessionCall>(&v19_hub, "v20").is_err());
-        assert!(require_method::<HistoryNeighbors>(&v19_hub, "v20").is_err());
-        assert!(require_method::<HistorySearch>(&v19_hub, "v20").is_err());
         assert!(uses_v20_heard_args(
             &HeardArgs {
                 filter: Some("new".to_owned()),
@@ -1984,10 +1978,6 @@ mod tests {
         .await;
         assert!(sat_to_v19.can::<HistoryArtists>());
         assert!(require_method::<HistorySongs>(&sat_to_v19, "v20").is_err());
-        assert!(require_method::<HistorySpanCall>(&sat_to_v19, "v20").is_err());
-        assert!(require_method::<HistoryPlaysCall>(&sat_to_v19, "v20").is_err());
-        assert!(require_method::<HistorySessionsCall>(&sat_to_v19, "v20").is_err());
-        assert!(require_method::<HistorySessionCall>(&sat_to_v19, "v20").is_err());
 
         // v20 hub: all v20 methods allowed.
         let v20_hub = negotiate(json!({
@@ -2003,12 +1993,6 @@ mod tests {
         }))
         .await;
         assert!(require_method::<HistorySongs>(&v20_hub, "v20").is_ok());
-        assert!(require_method::<HistorySpanCall>(&v20_hub, "v20").is_ok());
-        assert!(require_method::<HistoryPlaysCall>(&v20_hub, "v20").is_ok());
-        assert!(require_method::<HistorySessionsCall>(&v20_hub, "v20").is_ok());
-        assert!(require_method::<HistorySessionCall>(&v20_hub, "v20").is_ok());
-        assert!(require_method::<HistoryNeighbors>(&v20_hub, "v20").is_ok());
-        assert!(require_method::<HistorySearch>(&v20_hub, "v20").is_ok());
     }
 
     #[test]

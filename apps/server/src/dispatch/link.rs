@@ -1324,9 +1324,6 @@ impl Core {
         Some((copy, roots))
     }
 
-    /// `link.observation`, on a hub: one listen from a satellite's outbox, taken
-    /// in as the hub's own player's are. A satellite reports listens for
-    /// its own player only.
     /// `link.ping`: a satellite says it is there and whether it plays.
     pub(super) fn link_ping(
         &self,
@@ -1348,6 +1345,7 @@ impl Core {
         })
     }
 
+    /// `link.observation`, on a hub: one listen from a satellite's outbox.
     pub(super) fn link_observation(
         &self,
         stores: &Stores,

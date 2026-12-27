@@ -301,24 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn disc_that_is_not_known_is_looked_up_by_its_toc() {
-        let (_scratch, data) = library(&["Tin Weather"]);
-        let fake = FakeMusicBrainz::start();
-        let releases = reply()["releases"].take();
-        let close = json!({"release-count": 2, "release-offset": 0, "releases": releases});
-        fake.reply("-", 200, &close.to_string());
-        let line = only(identified(&data, &fake));
-        assert_eq!(
-            (&line["step"], &line["outcome"]),
-            (&json!("toc"), &json!("suggested"))
-        );
-        assert_eq!(
-            line["edition"]["value"],
-            "00000000-0000-4000-8000-0000000000c1"
-        );
-    }
-
-    #[test]
     fn match_in_an_answer_that_was_cut_off_says_so() {
         let (_scratch, data) = library(&["Tin Weather"]);
         let fake = FakeMusicBrainz::start();

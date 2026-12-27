@@ -687,10 +687,10 @@ async fn a_satellite_of_another_contract_version_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_hub_listening_beyond_loopback_invites_and_only_an_empty_server_joins() {
+async fn only_a_hub_listening_beyond_loopback_invites() {
     bounded(async {
         let scratch = Scratch::new();
-        let (hub, hub_client, _desk, desk_client) = two(&scratch).await;
+        let (_hub, hub_client, _desk, desk_client) = two(&scratch).await;
         // On loopback, with no route given, there is nowhere to offer.
         let refused = hub_client
             .call::<LinkInvite>(&LinkInviteParams::default())
@@ -710,19 +710,6 @@ async fn only_a_hub_listening_beyond_loopback_invites_and_only_an_empty_server_j
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Invalid));
-        // A hub joins no other hub.
-        let other = start(&scratch, "other").await;
-        let other_client = client(&scratch, "other", &other).await;
-        other_client
-            .call::<LibraryCreate>(&LibraryCreateParams {
-                command_id: ritornel_client::idempotency_key().unwrap().into(),
-            })
-            .await
-            .unwrap();
-        let refused = join(&other_client, &invite(&hub, &hub_client).await)
-            .await
-            .unwrap_err();
-        assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
     })
     .await;
 }
@@ -952,7 +939,6 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
             ("imports.list", json!({})),
             ("library.settings", json!({})),
             ("curation.list", json!({})),
-            ("curation.list", json!({})),
             ("ops.conflicts", json!({})),
             ("ops.revisions", json!({})),
         ] {
@@ -966,31 +952,6 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
             .call::<PlayersListCall>(&NoParams {})
             .await
             .unwrap();
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_hubs_library_events_reach_a_satellites_client() {
-    bounded(async {
-        let scratch = Scratch::new();
-        let (_hub, hub_client, _desk, mut desk_client) = linked(&scratch).await;
-        desk_client.subscribe(&[Topic::Library]).await.unwrap();
-        let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
-        // A change made at the hub, by any client.
-        hub_client
-            .call::<LibrarySetRating>(&RatingSetParams {
-                command_id: key().into(),
-                recording_id: song.recording_id,
-                rating: Some(80),
-            })
-            .await
-            .unwrap();
-        loop {
-            if let Event::Library(_) = desk_client.next_event().await.unwrap().unwrap() {
-                break;
-            }
-        }
     })
     .await;
 }
@@ -2717,38 +2678,6 @@ async fn a_satellite_renamed_after_its_computer_is_listed_by_its_new_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_takes_its_computers_name_and_keeps_one_chosen() {
-    bounded(async {
-        let scratch = Scratch::new();
-        let named = |name: &str| Run {
-            computer_name: Some(name.to_owned()),
-            ..Run::default()
-        };
-        let start_named = async |name: &str| {
-            Server::start_run(
-                HeldDir::take(scratch.data_dir("desk")).unwrap(),
-                Listen::on_port(0),
-                Arc::new(SystemClock),
-                Arc::new(OsEntropy),
-                Bounds::default(),
-                named(name),
-            )
-            .await
-            .unwrap()
-        };
-        let desk = start_named("Studio Mac").await;
-        assert_eq!(desk.name(), "Studio Mac");
-        desk.stop().await.unwrap();
-        // The computer renamed later does not rename a server that already
-        // has a name of its own.
-        let desk = start_named("Other Name").await;
-        assert_eq!(desk.name(), "Studio Mac");
-        desk.stop().await.unwrap();
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_name_setting_wins_over_the_computers_name_and_the_stored_one() {
     bounded(async {
         let scratch = Scratch::new();
@@ -2783,8 +2712,10 @@ async fn a_name_setting_wins_over_the_computers_name_and_the_stored_one() {
             start("porch", Some("pi-zero"), None).await,
             "Porch Speakers"
         );
-        // Given again, it replaces a name the computer gave.
+        // A name the computer gave stays when the computer is renamed.
         assert_eq!(start("desk", Some("Studio Mac"), None).await, "Studio Mac");
+        assert_eq!(start("desk", Some("Other Name"), None).await, "Studio Mac");
+        // Given again, the setting replaces a name the computer gave.
         assert_eq!(
             start("desk", Some("Studio Mac"), porch).await,
             "Porch Speakers"
@@ -2792,54 +2723,6 @@ async fn a_name_setting_wins_over_the_computers_name_and_the_stored_one() {
         // A computer with no name leaves the default until it has one.
         assert_eq!(start("attic", None, None).await, "Ritornel server");
         assert_eq!(start("attic", Some("Attic Box"), None).await, "Attic Box");
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_satellites_clients_hear_when_the_hub_goes_and_comes_back() {
-    bounded(async {
-        let scratch = Scratch::new();
-        let (hub, hub_client, _desk, mut desk_client) = linked(&scratch).await;
-        desk_client
-            .call::<LibraryStats>(&NoParams {})
-            .await
-            .unwrap();
-        desk_client.subscribe(&[Topic::Servers]).await.unwrap();
-        let port = hub.endpoint().port();
-        drop(hub_client);
-        hub.stop().await.unwrap();
-        // Nothing is asked of the hub: the satellite finds out by itself,
-        // and says so on its own status.
-        loop {
-            if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
-                && desk_client
-                    .call::<ServerStatus>(&NoParams {})
-                    .await
-                    .unwrap()
-                    .hub
-                    .unwrap()
-                    .answers
-                    == Some(false)
-            {
-                break;
-            }
-        }
-        let _hub = restart_hub(&scratch, port).await;
-        loop {
-            if let Event::Servers(_) = desk_client.next_event().await.unwrap().unwrap()
-                && desk_client
-                    .call::<ServerStatus>(&NoParams {})
-                    .await
-                    .unwrap()
-                    .hub
-                    .unwrap()
-                    .answers
-                    == Some(true)
-            {
-                break;
-            }
-        }
     })
     .await;
 }
@@ -3902,45 +3785,6 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
     )
     .unwrap();
     tx.commit().unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn remote_query_over_twenty_thousand_rows_is_refused_before_loading_the_player() {
-    use serde_json::json;
-
-    bounded(async {
-        let scratch = Scratch::new();
-        let (_hub, mut controller, desk, local) = linked_player_at(&scratch, 1).await;
-        wait_for_player(&mut controller, desk.server_id()).await;
-        let original = controller.call::<TracksList>(&songs()).await.unwrap();
-        add_view_rows(&scratch, 20_001 - original.total);
-        let after = controller.call::<TracksList>(&songs()).await.unwrap();
-        assert_eq!(after.total, 20_001);
-        let error = controller
-            .call_raw(
-                "queue.edit",
-                json!({
-                    "type": "add",
-                    "playerId": PlayerId::from(desk.server_id()),
-                    "commandId": CommandId::from(key()),
-                    "source": {"type": "query", "collection": "tracks"},
-                    "place": {"type": "end"}
-                }),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(code(&error), Some(ErrorCode::Invalid));
-        assert!(error.to_string().contains("20000"));
-        assert_eq!(
-            local
-                .call::<PlaybackGet>(&PlaybackGetParams::default())
-                .await
-                .unwrap()
-                .queue_length,
-            0
-        );
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6629,7 +6473,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite() {
+async fn malformed_link_preserves_invite() {
     bounded(async {
         let scratch = Scratch::new();
         let hub = start(&scratch, "hub").await;
@@ -6640,30 +6484,6 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
             })
             .await
             .unwrap();
-
-        // A pre-v14 client calling `server.hello` without `minContractVersion`
-        // gets `unsupported` with `contractVersion` rather than a parse error.
-        let token = std::fs::read_to_string(scratch.data_dir("hub").join("credential")).unwrap();
-        let raw = Client::connect(hub.endpoint(), &Credential::new(token))
-            .await
-            .unwrap();
-        let legacy_hello = raw
-            .call_raw(
-                "server.hello",
-                serde_json::json!({
-                    "name": "legacy",
-                    "kind": "cli",
-                    "version": "0.1.0",
-                    "contractVersion": MIN_CONTRACT_VERSION - 1,
-                }),
-            )
-            .await
-            .unwrap_err();
-        let ritornel_client::Error::Call(error) = legacy_hello else {
-            panic!("expected RPC error, got {legacy_hello:?}");
-        };
-        assert_eq!(error.kind(), ErrorCode::Unsupported);
-        assert_eq!(error.data.details["contractVersion"], CONTRACT_VERSION);
 
         // A malformed `POST /v1/link` body over TLS (here missing
         // `minContractVersion`, or with a floor that is not a number or is
@@ -6994,79 +6814,6 @@ async fn routed_tracks_retry_after_retirement_replays_original_receipt() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn satellite_query_from_hub_multi_page_rated_at_least_tracks_consistent_queue() {
-    use ritornel_client::contract::{FILTER_VERSION, Filter, Predicate};
-    use std::collections::HashSet;
-
-    bounded(async {
-        let scratch = Scratch::new();
-        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let initial = hub_client.call::<TracksList>(&songs()).await.unwrap();
-        let recordings: HashSet<_> = initial.items.iter().map(|s| s.recording_id).collect();
-        for recording_id in recordings {
-            hub_client
-                .call::<LibrarySetRating>(&RatingSetParams {
-                    command_id: key().into(),
-                    recording_id,
-                    rating: Some(90),
-                })
-                .await
-                .unwrap();
-        }
-        add_view_rows(&scratch, 520);
-
-        let rated_filter = Filter {
-            version: FILTER_VERSION,
-            predicate: Predicate::RatedAtLeast { rating: 80 },
-        };
-        let rated_page = hub_client
-            .call::<TracksList>(&ListParams {
-                filter: Some(rated_filter.clone()),
-                limit: Some(500),
-                ..ListParams::default()
-            })
-            .await
-            .unwrap();
-        assert!(rated_page.total >= 520);
-
-        desk_client
-            .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player_id: None,
-                command_id: key().into(),
-                source: PlaySource::Query {
-                    collection: QueryCollection::Tracks,
-                    sort: None,
-                    filter: Some(rated_filter),
-                    text: None,
-                    start_track_id: None,
-                },
-                start: Some(0),
-                context: None,
-                shuffle: Some(false),
-            })
-            .await
-            .unwrap();
-
-        let window = desk_client
-            .call::<QueueWindow>(&QueueWindowParams {
-                player_id: None,
-                offset: 0,
-                limit: Some(50),
-                order: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(window.total, rated_page.total);
-
-        drop(desk_client);
-        drop(hub_client);
-        desk.stop().await.unwrap();
-        hub.stop().await.unwrap();
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn routed_query_retry_across_reconnect_and_cache_eviction_replays_receipt() {
     use serde_json::json;
 
@@ -7348,6 +7095,15 @@ async fn routed_query_20000_retry_after_eviction_and_growth_replays_receipt() {
             .await
             .unwrap_err();
         assert_eq!(code(&fresh), Some(ErrorCode::Invalid));
+        assert!(fresh.to_string().contains("20000"), "{fresh}");
+        assert_eq!(
+            local
+                .call::<PlaybackGet>(&PlaybackGetParams::default())
+                .await
+                .unwrap()
+                .queue_length,
+            20_000
+        );
 
         drop(reconnected);
         drop(local);

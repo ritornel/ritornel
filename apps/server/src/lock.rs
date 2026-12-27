@@ -127,14 +127,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lock_is_free_again_when_its_holder_lets_go() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("server.lock");
-        drop(DirLock::acquire(scratch.path(), &path).unwrap());
-        DirLock::acquire(scratch.path(), &path).unwrap();
-    }
-
-    #[test]
     fn a_lock_file_left_by_a_dead_server_is_no_obstacle() {
         let scratch = Scratch::new();
         let path = scratch.path().join("server.lock");

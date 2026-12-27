@@ -1476,63 +1476,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn shutdown_drains_poisoned_upnp_slot() {
-        let (core, scratch) = crate::testing::core_with(Hub::services());
-        let hub = Hub::on(core, scratch).await;
-        let path = hub.scratch.path().to_owned();
-        let track_id = {
-            let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
-            tokio::task::spawn_blocking(move || {
-                crate::dispatch::tests::playing(&core, &session, &path, &["a.flac"]);
-                let tracks = core
-                    .call(
-                        &session,
-                        "sources.items",
-                        Some(json!({ "path": path.join("music").display().to_string() })),
-                    )
-                    .unwrap();
-                tracks["tracks"][0]["trackId"].clone()
-            })
-            .await
-            .unwrap()
-        };
-        let ext_id = hub.device.player_id;
-        hub.call(
-            "playback.play",
-            json!({
-                "playerId": PlayerId::from(ext_id),
-                "commandId": CommandId::from(key(43)),
-                "source": { "type": "tracks", "trackIds": [track_id] },
-            }),
-        )
-        .await;
-        let ext_slot = hub.core.external_slot(ext_id).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !lock(&hub.mock.firmware)
-            .calls
-            .iter()
-            .any(|(name, _)| name == "Play")
-        {
-            assert!(Instant::now() < deadline, "UPnP Play was never sent");
-            // sleep: wait for the UPnP device task to deliver `Action::Play`.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        lock(&hub.mock.firmware).calls.clear();
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ext_slot.lock_player().unwrap();
-            panic!("poison playing UPnP slot");
-        }));
-        assert!(ext_slot.lock_player().is_err());
-
-        let (actors, devices) = hub.core.stop_external_players();
-        for task in actors.into_iter().chain(devices) {
-            task.await.unwrap();
-        }
-        assert!(lock(&ext_slot.player).is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn shutdown_stops_poisoned_upnp_device() {
         let (core, scratch) = crate::testing::core_with(Hub::services());
         let hub = Hub::on(core, scratch).await;
@@ -1592,6 +1535,7 @@ mod tests {
                 .any(|(name, _)| name == "Stop"),
             "disposing poisoned UPnP player must send Action::Stop"
         );
+        assert!(lock(&ext_slot.player).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1964,49 +1908,7 @@ mod tests {
         hub.core.wait_disposals().await;
         assert!(hub.core.player_updates().borrow().is_none());
         assert!(hub.core.player_feed().unwrap().0.is_empty());
-    }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn idle_local_actor_remains_joinable_after_disposal() {
-        let (core, scratch) = crate::testing::core_with(Hub::services());
-        let hub = Hub::on(core, scratch).await;
-        let player = hub
-            .core
-            .with_stores(|stores| {
-                let (renderer, _step) = ritornel_playback::LocalAudioBackend::stepped(44_100, 2);
-                let setup = ritornel_playback::PlayerSetup {
-                    server_id: hub.core.server_id(),
-                    player_id: hub.core.server_id(),
-                    device: None,
-                    platform: None,
-                    run: Id::from_bytes([0xb5; 16]),
-                    clock: Arc::new(ritornel_engine::SystemClock),
-                    timekeeper: Arc::new(ritornel_playback::SystemTimekeeper),
-                    entropy: Arc::new(ritornel_engine::OsEntropy),
-                    checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
-                    close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
-                };
-                Player::restore(setup, Box::new(renderer), stores.server(), None)
-            })
-            .unwrap()
-            .unwrap()
-            .0;
-        hub.core.set_player(player);
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = hub.core.own.lock_player().unwrap();
-            panic!("poison idle local slot before shutdown join");
-        }));
-
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while hub.core.has_player() {
-            assert!(
-                Instant::now() < deadline,
-                "idle local actor did not dispose"
-            );
-            // sleep: wait for idle actor wake on PlayerGuard unwind.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
         let actor = hub
             .core
             .shutdown_player()

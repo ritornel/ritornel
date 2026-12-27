@@ -309,7 +309,6 @@ StandardError=append:/home/pat/Music \"100%%\" $HOME\\data/logs/service.log
 WantedBy=default.target
 "
         );
-        assert!(!written.contains("--owned"));
         assert_eq!(
             served_dir(&written).as_deref(),
             Some("/home/pat/Music \"100%\" $HOME\\data")

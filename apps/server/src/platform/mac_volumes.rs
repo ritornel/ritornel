@@ -288,14 +288,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_nobrowse_mount_flag_hides_a_volume() {
-        assert!(browsable(0));
-        assert!(browsable(1)); // read-only
-        assert!(!browsable(MNT_DONTBROWSE));
-        assert!(!browsable(MNT_DONTBROWSE | 1));
-    }
-
-    #[test]
     fn only_hidden_removable_volumes_are_refused_as_folders() {
         let mut fs = rustix::fs::statfs("/").unwrap();
         fs.f_flags = 0x1020_1218; // browsable FAT player

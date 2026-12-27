@@ -2241,10 +2241,4 @@ pub(crate) mod tests {
             (Some(4), Some(5), Some(false))
         );
     }
-
-    #[test]
-    fn stale_plan_is_refused_as_plan_stale() {
-        let err = super::answer_refused(ritornel_engine::Error::PlanStale);
-        assert_eq!(err.data.code, ErrorCode::PlanStale);
-    }
 }

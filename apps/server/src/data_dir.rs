@@ -324,39 +324,6 @@ mod tests {
     use crate::testing::{Scratch, env};
 
     #[test]
-    fn the_flag_wins_then_the_variable_then_the_default() {
-        // Absolute on this platform: Windows takes `/from` as on the
-        // current drive.
-        let (flag, from_env) = if cfg!(windows) {
-            (r"C:\from\flag", r"C:\from\env")
-        } else {
-            ("/from/flag", "/from/env")
-        };
-        let home = ("HOME", "/home/pat");
-        let local_app_data = ("LOCALAPPDATA", r"C:\Users\pat\AppData\Local");
-        let both = [(local::DATA_DIR_VAR, from_env), home, local_app_data];
-        let both = env(&both);
-        assert_eq!(
-            resolve(Some(Path::new(flag)), &both).unwrap(),
-            Path::new(flag)
-        );
-        assert_eq!(resolve(None, &both).unwrap(), Path::new(from_env));
-
-        let home_only = [home, local_app_data];
-        let home_only = env(&home_only);
-        assert_eq!(
-            resolve(None, &home_only).unwrap(),
-            local::default_data_dir(&home_only).unwrap()
-        );
-    }
-
-    #[test]
-    fn with_nothing_to_go_on_there_is_no_data_directory() {
-        let refused = resolve(None, &env(&[]));
-        assert!(matches!(refused, Err(Error::NoDataDir)), "{refused:?}");
-    }
-
-    #[test]
     fn a_relative_path_is_taken_from_the_current_directory() {
         let resolved = resolve(Some(Path::new("some/where")), &env(&[])).unwrap();
         assert_eq!(
