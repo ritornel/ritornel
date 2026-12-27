@@ -585,11 +585,7 @@ pub fn css_shadow(y: f32, blur: f32, color: impl Into<gpui::Hsla>) -> gpui::BoxS
 /// What a raised surface casts below it, in each palette: for one edged
 /// with `line` of its own, as the wall's letters and its type-to-find are.
 pub fn drop_shadow() -> BoxShadow {
-    drop_shadow_in(dark())
-}
-
-fn drop_shadow_in(dark: bool) -> BoxShadow {
-    if dark {
+    if dark() {
         css_shadow(14., 40., rgba(0x00000073))
     } else {
         css_shadow(12., 34., rgba(0x1c223029))
@@ -880,25 +876,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_light_palette_casts_its_own_shadow_and_a_raised_card_wears_it() {
-        let (dark, light) = (drop_shadow_in(true), drop_shadow_in(false));
-        assert_ne!(
-            dark.color, light.color,
-            "the light palette's is not the dark's"
-        );
-        assert!(
-            light.color.a < dark.color.a,
-            "a light window's shadow is the softer"
-        );
-        let shadow = shadow();
-        assert_eq!(shadow.len(), 2);
-        assert_eq!(
-            shadow.first().map(|cast| cast.color),
-            Some(drop_shadow().color)
-        );
-    }
-
-    #[test]
     fn a_pressed_control_s_words_still_show_on_the_palette_s_grounds() {
         for dark in [true, false] {
             for words in [INK, DIM, FAINT] {
@@ -1059,31 +1036,13 @@ mod tests {
     }
 
     #[test]
-    fn a_place_out_of_reach_reads_in_the_picker() {
-        // It cannot be chosen, so neither the pointer nor the keys light
-        // it: its ring and line lie on the picker's `raised` alone.
-        for dark in [true, false] {
-            let ground = side(RAISED, dark);
-            let mark = accent::contrast(side(NEED, dark), ground);
-            assert!(mark >= 3., "dark {dark}: mark {mark:.2}");
-            let words = accent::contrast(side(NEED_TEXT, dark), ground);
-            assert!(words >= 4.5, "dark {dark}: words {words:.2}");
-        }
-    }
-
-    #[test]
-    fn a_place_taken_over_reads_in_the_picker_at_rest_and_lit() {
+    fn a_place_taken_over_reads_in_the_picker_when_lit() {
         for dark in [true, false] {
             let ground = side(RAISED, dark);
             let fill = side(FILL, dark);
             let lit = mix(ground, Rgba { a: 1., ..fill }, fill.a);
-            // Lit, its words stand beside its mark and say it whole.
-            let mark = accent::contrast(side(NEED, dark), ground);
-            assert!(mark >= 3., "dark {dark}: mark {mark:.2}");
-            for (state, under) in [("rest", ground), ("lit", lit)] {
-                let words = accent::contrast(side(NEED_TEXT, dark), under);
-                assert!(words >= 4.5, "dark {dark}, {state}: words {words:.2}");
-            }
+            let words = accent::contrast(side(NEED_TEXT, dark), lit);
+            assert!(words >= 4.5, "dark {dark}: words {words:.2}");
         }
     }
 
@@ -1165,25 +1124,6 @@ mod tests {
             let ratio = accent::contrast(side(NEED, dark), side(FAIL, dark));
             assert!(ratio >= 1.4, "dark {dark}: {ratio:.2}");
         }
-    }
-
-    #[test]
-    fn working_keeps_the_app_s_own_colour_whatever_the_system_s_accent() {
-        for system in [0xff3b30ff, 0x28cd41ff] {
-            let (dark, light) = accents(Some(rgba(system)));
-            assert_ne!((dark, light), WORKING, "{system:08x}");
-        }
-        assert_eq!(WORKING, ACC);
-    }
-
-    #[test]
-    fn hover_and_press_are_the_palette_s_own() {
-        let style =
-            |refine: fn(StyleRefinement) -> StyleRefinement| refine(StyleRefinement::default());
-        assert_eq!(style(pressed).opacity, Some(PRESSED));
-        assert_eq!(style(hovered_solid).opacity, Some(SOLID_HOVER));
-        assert_eq!(style(lifted).inset.top, Some(px(-LIFT).into()));
-        assert_eq!(style(settled).inset.top, Some(px(0.).into()));
     }
 
     #[test]

@@ -20,8 +20,6 @@ use crate::settings::words::{Clock, day_range, when, when_capital};
 use crate::theme::Status;
 use crate::words::{plural, thousands};
 
-// ------------------------------------------------------ sizes and times
-
 /// A size, as a file manager says one: "312 MB", "2.6 GB", "178 GB".
 pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
@@ -89,8 +87,6 @@ pub(crate) fn day(ms: i64, clock: &Clock) -> String {
         None => said,
     }
 }
-
-// --------------------------------------------------------- a device's state
 
 /// How long a device that was ejected is said to be safe to unplug: long
 /// enough to see it and pull the cable. After that it is only not connected.
@@ -536,8 +532,6 @@ pub(crate) fn note(note: &DeviceProbeNote) -> Option<&'static str> {
     }
 }
 
-// ---------------------------------------------------------------- its facts
-
 /// The speed of a connection, where this app knows it.
 pub(crate) fn speed(speed: &DeviceSpeed) -> Option<&'static str> {
     match speed {
@@ -720,8 +714,6 @@ pub(crate) fn copy_time(figures: &DeviceFigures) -> Option<String> {
     })
 }
 
-// ------------------------------------------------------------- the settings
-
 pub(crate) fn on_connect(choice: DeviceOnConnect) -> &'static str {
     match choice {
         DeviceOnConnect::Nothing => "Do Nothing",
@@ -836,8 +828,6 @@ pub(crate) fn layout(family: &DeviceFamily, music_root: &str) -> Option<String> 
         root => format!("{said}, in {root}"),
     })
 }
-
-// ----------------------------------------------------------------- rules
 
 /// What a rule names, in a few words. `name` is what its one artist,
 /// record or song is called, where that is known.
@@ -976,8 +966,6 @@ pub(crate) fn kind_name(kind: RecordType) -> &'static str {
     }
 }
 
-// ------------------------------------------------------------------- rows
-
 /// What an action does, at the head of its row. A file sent again for its
 /// tags or cover alone is a retag, which a sync can leave for another day.
 pub(crate) fn kind(kind: SyncActionKind, reason: Option<&SyncActionReason>) -> &'static str {
@@ -1098,8 +1086,6 @@ pub(crate) fn made(
     }
 }
 
-// ------------------------------------------------------------------- plays
-
 /// When a play happened: its timestamp, the window it fell within for a
 /// counter-based player, or "No time".
 pub(crate) fn play_when(play: &DevicePlay, clock: &Clock) -> String {
@@ -1166,8 +1152,6 @@ pub(crate) fn file_name(path: &str) -> &str {
         .find(|part| !part.is_empty())
         .unwrap_or(path)
 }
-
-// ---------------------------------------------------------------- refusals
 
 /// The reason a refusal carries for a client to go by, where it has one.
 pub(crate) fn refused_for(error: &Error) -> Option<ErrorReason> {

@@ -19,7 +19,6 @@ pub(crate) const QUIET_MS: i64 = 5_000;
 /// The hub, away.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Away {
-    /// The hub's name.
     pub hub: String,
     /// Since when it has not answered, in Unix milliseconds.
     pub since_ms: i64,
@@ -107,7 +106,6 @@ pub(crate) enum HubState {
     Away(Away),
 }
 
-/// Evaluates [`HubState`] for `net` at `now_ms`.
 pub(crate) fn state(net: &Net, now_ms: i64) -> HubState {
     let Some(hub) = net.hub.as_ref() else {
         return HubState::Fine;

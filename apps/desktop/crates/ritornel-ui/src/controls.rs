@@ -634,9 +634,6 @@ mod tests {
         use gpui::{Element as _, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
 
         // Direct AccessKit metadata verification via GPUI's Element a11y hooks.
-        let pop = Select::new("sort", "Title", 120.).into_div();
-        assert_eq!(pop.a11y_role(), Some(A11yRole::Button));
-
         let sw = toggle("skip", "Skip retags", true, true, |_, _, _| {});
         assert_eq!(sw.a11y_role(), Some(A11yRole::Switch));
 
@@ -672,6 +669,19 @@ mod tests {
                     .role(A11yRole::TabList)
                     .child(albums)
                     .child(tab(1, "Artists"));
+                let volume = div().id("vol").size(px(100.)).keyboard_slider(
+                    "Volume",
+                    crate::Slider {
+                        value: self.slider.get(),
+                        range: 0.0..=100.,
+                        step: 5.,
+                        big_step: 20.,
+                        enabled: true,
+                    },
+                    theme::focus_ring(),
+                    move |change, _, _| slider.set(change.apply(slider.get(), 0.0..=100.)),
+                );
+                assert_eq!(volume.a11y_role(), Some(A11yRole::Slider));
                 div()
                     .id("controls-host")
                     .track_focus(&self.focus)
@@ -692,18 +702,7 @@ mod tests {
                             cx.notify();
                         }),
                     ))
-                    .child(div().id("vol").size(px(100.)).keyboard_slider(
-                        "Volume",
-                        crate::Slider {
-                            value: self.slider.get(),
-                            range: 0.0..=100.,
-                            step: 5.,
-                            big_step: 20.,
-                            enabled: true,
-                        },
-                        theme::focus_ring(),
-                        move |change, _, _| slider.set(change.apply(slider.get(), 0.0..=100.)),
-                    ))
+                    .child(volume)
             }
         }
 

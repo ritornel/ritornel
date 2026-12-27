@@ -440,8 +440,6 @@ pub(crate) fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
     view(window)?.window()
 }
 
-/// In front, without becoming the active app: GPUI stops drawing a window
-/// that is covered.
 /// An accessory app: no icon in the Dock, and the menu bar stays the
 /// frontmost app's.
 #[cfg(any(test, feature = "dev-tools"))]
@@ -452,6 +450,7 @@ pub(crate) fn keep_out_of_the_dock() {
     }
 }
 
+/// In front without taking focus: GPUI stops drawing a window that is covered.
 pub(crate) fn bring_forward_quietly(window: &gpui::Window) {
     if let Some(window) = ns_window(window) {
         window.orderFrontRegardless();

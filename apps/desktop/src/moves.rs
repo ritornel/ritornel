@@ -102,12 +102,10 @@ pub(crate) fn ease(t: f32) -> f32 {
     bezier(0.25, 0.1, 0.25, 1., t)
 }
 
-/// Arrival and picture easing curve.
 pub(crate) fn arrive_curve(t: f32) -> f32 {
     bezier(0.2, 0.7, 0.2, 1., t)
 }
 
-/// Cover flight easing curve.
 pub(crate) fn fly_curve(t: f32) -> f32 {
     bezier(0.3, 0., 0.2, 1., t)
 }

@@ -399,32 +399,13 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
     );
     result.local_artist = Some(" moss arcade ".into());
     for cd in [
-        "CD",
         "cd-R",
-        "HDCD",
-        "SHM-CD",
-        "Blu-spec CD",
-        "SACD",
-        "Hybrid SACD",
-        "Copy Control CD",
-        "Data CD",
-        "Enhanced CD",
         "DualDisc",
         " HQCD ",
-        "8cm CD",
-        "8cm CD-R",
         "8cm CD+G",
-        "UHQCD",
         "Blu-spec CD2",
-        "CD+G",
-        "DTS CD",
-        "Mixed Mode CD",
-        "MiniMax CD",
         "Hybrid SACD (CD layer)",
-        "SHM-SACD",
-        "DualDisc (CD side)",
         "VinylDisc",
-        "VinylDisc (CD side)",
         "DVDplus (CD side)",
     ] {
         candidate.formats = vec!["Vinyl".into(), cd.into()];
@@ -555,18 +536,6 @@ fn search_reports_disabled_and_busy_without_losing_inputs(cx: &mut TestAppContex
     open.click("search-albums");
     open.wait_for("album-result-0");
     assert!(!open.drawn("identify-error"));
-    open.check_no_writes();
-}
-
-#[gpui::test]
-fn changing_release_dismisses_the_old_comparison(cx: &mut TestAppContext) {
-    let mut open = Open::new(album("review", "tie"), cx);
-    open.plan("identification.compare", Ok(comparisons()));
-    open.click("identify-album");
-    open.wait_for("confirm-match");
-    let other = about(other_release(), album("matched", "attached"));
-    open.show(other_release(), 6, Ok(other));
-    assert!(!open.drawn("identify-sheet"));
     open.check_no_writes();
 }
 

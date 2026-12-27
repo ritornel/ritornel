@@ -288,8 +288,6 @@ impl DevicesPage {
         cx.notify();
     }
 
-    // ------------------------------------------------------------- the field
-
     fn type_into(
         &mut self,
         typing: Typing,
@@ -390,8 +388,6 @@ impl DevicesPage {
                 .child(self.field.clone())
         })
     }
-
-    // -------------------------------------------------------------- folders
 
     /// Asks for a folder with the system's chooser, and adds it.
     fn choose_folder(
@@ -567,8 +563,6 @@ impl DevicesPage {
         cx.notify();
     }
 
-    // ------------------------------------------------------------ the column
-
     fn column(&self, list: &[Device], clock: &Clock, cx: &Context<Self>) -> Div {
         let chosen = self.devices.read(cx).open_id();
         let ordered = model::in_order(list);
@@ -710,8 +704,6 @@ impl DevicesPage {
         self.devices
             .update(cx, |devices, cx| devices.choose(id, cx));
     }
-
-    // -------------------------------------------------------------- the page
 
     /// The header, which stays put: the device's drawing, its name, its
     /// state and when it last synced, with its buttons at the right; then

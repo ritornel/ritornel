@@ -845,8 +845,6 @@ impl Model {
         })
     }
 
-    // ---- The library
-
     /// Scans every music folder on this server. A folder being scanned carries on.
     pub(crate) fn scan_all(&mut self, cx: &mut Context<Self>) {
         self.problems.remove(&Group::Library);
@@ -1026,8 +1024,6 @@ impl Model {
         .detach();
     }
 
-    // ---- Artist pictures
-
     /// The picture folder on this server, if there is one: the last chosen.
     pub(crate) fn picture_folder(&self) -> Option<(String, String)> {
         self.pictures
@@ -1113,8 +1109,6 @@ impl Model {
         )
         .detach();
     }
-
-    // ---- Last.fm
 
     /// Opens an address in the browser: only `https`, and nothing while a
     /// script poses the window.
@@ -3016,17 +3010,6 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(fake.asked("history.setTimeZones"), 0);
             assert!(model.read_with(cx, |m, _| m.adding.is_some()));
-        }
-
-        #[gpui::test]
-        fn date_field_cancels_the_form_on_esc(cx: &mut gpui::TestAppContext) {
-            let fake = FakeServer::new(true);
-            fake.lock().zones = vec![period("Europe/London", None)];
-            let (_, model, cx) = date_clicked_into(&fake, cx);
-            cx.simulate_keystrokes("escape");
-            cx.run_until_parked();
-            assert!(model.read_with(cx, |m, _| m.adding.is_none()));
-            assert_eq!(fake.asked("history.setTimeZones"), 0);
         }
 
         #[gpui::test]

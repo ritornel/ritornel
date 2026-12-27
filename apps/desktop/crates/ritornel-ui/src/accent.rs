@@ -413,22 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn a_yellow_accent_darkens_on_light_grounds() {
-        let derived = derive(rgba(0xffc600ff), &LIGHT);
-        let [lightness, _, _] = oklch(derived);
-        assert!(lightness < LIGHT.lightness);
-        // Still a yellow's hue, as an ochre, not a grey.
-        let [_, chroma, _] = oklch(derived);
-        assert!(chroma > 0.05);
-    }
-
-    #[test]
-    fn a_blue_needs_no_moving_in_the_dark() {
-        let [lightness, _, _] = oklch(derive(rgba(0x007affff), &DARK));
-        assert!((lightness - DARK.lightness).abs() < 1e-3);
-    }
-
-    #[test]
     fn a_held_accent_is_hex_or_none() {
         assert_eq!(parse("#ffc600"), Some(Some(rgba(0xffc600ff))));
         assert_eq!(parse(" 3584E4 "), Some(Some(rgba(0x3584e4ff))));

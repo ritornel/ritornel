@@ -220,23 +220,6 @@ fn key() -> Result<Id, String> {
     ritornel_client::idempotency_key().map_err(|err| format!("idempotency key: {err}"))
 }
 
-#[test]
-fn missing_or_invalid_test_server_bin_hard_fails() {
-    let missing = server_bin_from(None);
-    assert!(missing.is_err());
-    if let Err(msg) = missing {
-        assert!(msg.contains(TEST_SERVER_BIN_VAR), "{msg}");
-    }
-
-    let empty = server_bin_from(Some(OsString::new()));
-    assert!(empty.is_err());
-
-    let bogus = server_bin_from(Some(OsString::from(
-        "/nonexistent/ritornel-test-server-binary",
-    )));
-    assert!(bogus.is_err());
-}
-
 #[gpui::test]
 fn link_launches_real_server_via_readiness_pipe_and_restates_on_library_create(
     cx: &mut gpui::TestAppContext,

@@ -1428,8 +1428,6 @@ impl Devices {
         }
     }
 
-    // ----------------------------------------------------------- the list
-
     pub(crate) fn read_list(&mut self, cx: &mut Context<Self>) {
         let Some(net) = self.device_net() else {
             return;
@@ -1511,8 +1509,6 @@ impl Devices {
         }
         cx.notify();
     }
-
-    // ----------------------------------------------------------- a device
 
     pub(crate) fn read_detail(&mut self, cx: &mut Context<Self>) {
         let Some((net, open)) = self.open_net() else {
@@ -1689,8 +1685,6 @@ impl Devices {
         }
     }
 
-    // ------------------------------------------------------------ actions
-
     /// Lists only some actions.
     pub(crate) fn filter(&mut self, shown: Shown, cx: &mut Context<Self>) {
         self.relist(cx, |open| {
@@ -1854,8 +1848,6 @@ impl Devices {
         }
     }
 
-    // -------------------------------------------------------------- music
-
     /// Reads the music on it again, once it has been looked at.
     fn read_music_if_seen(&mut self, cx: &mut Context<Self>) {
         if self
@@ -1972,8 +1964,6 @@ impl Devices {
             cx.notify();
         }
     }
-
-    // --------------------------------------------------- plays, unmanaged
 
     fn read_plays_if_seen(&mut self, cx: &mut Context<Self>) {
         if self
@@ -2123,8 +2113,6 @@ impl Devices {
         }
         cx.notify();
     }
-
-    // -------------------------------------------------------- what is asked
 
     /// Sends a command, and hands what came of it to `done`.
     fn send<M: Method + 'static>(
@@ -2479,8 +2467,6 @@ impl Devices {
         );
     }
 
-    // ------------------------------------------------------------- settings
-
     /// The device chosen, where this session may change it.
     fn changeable(&self) -> Option<Id> {
         self.open_id().filter(|_| self.may_change())
@@ -2667,8 +2653,6 @@ impl Devices {
         );
     }
 
-    // -------------------------------------------------------------- folders
-
     /// Makes a folder of this server's a device, or binds again one that is
     /// known by what Ritornel left in it.
     pub(crate) fn add_folder(
@@ -2721,8 +2705,6 @@ impl Devices {
     pub(crate) fn chooser_failed(&self, error: &str, cx: &mut Context<Self>) {
         self.say_wrong(format!("The folder chooser failed ({error})."), cx);
     }
-
-    // -------------------------------------------------------------- formats
 
     /// Whether local settings or rule edits that affect format offers have
     /// settled on the server and been read back.
@@ -2877,8 +2859,6 @@ impl Devices {
         }
         cx.notify();
     }
-
-    // ---------------------------------------------------------------- names
 
     /// Reads what the things rules name are called: a query holds only
     /// their IDs.

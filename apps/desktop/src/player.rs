@@ -2197,13 +2197,8 @@ mod tests {
 
     #[test]
     fn a_set_sound_stands_while_any_set_is_unanswered_and_a_while_after() {
-        let Ok(mut state) = serde_json::from_value::<PlaybackState>(serde_json::json!({
-            "revision": 1, "status": "paused", "positionMs": 0, "volume": 0.2,
-            "muted": false, "shuffle": false, "repeat": "off", "queueRevision": 1,
-            "queueLength": 1, "output": {"name": "null", "mode": "shared", "sampleRateHz": 44100, "channels": 2}
-        })) else {
-            return;
-        };
+        let mut state = state_of(1, "paused", id_of(1));
+        state.volume = 0.2;
         let t0 = Instant::now();
         let set = SoundSet {
             id: 2,

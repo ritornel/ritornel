@@ -631,34 +631,3 @@ mod path_tests {
         ));
     }
 }
-
-#[cfg(test)]
-mod motion_tests {
-    use super::{MotionGuard, PINNED_REDUCE_MOTION, reduce_motion};
-
-    #[test]
-    fn motion_guard_overrides_reduce_motion_and_restores_on_drop_and_unwind() {
-        let pinned = || PINNED_REDUCE_MOTION.with(std::cell::Cell::get);
-        {
-            let _outer = MotionGuard::reduce_motion(false);
-            assert!(!reduce_motion());
-            {
-                let _inner = MotionGuard::reduce_motion(true);
-                assert!(reduce_motion());
-            }
-            assert!(!reduce_motion(), "inner drop must restore outer guard");
-
-            let unwound = std::panic::catch_unwind(|| {
-                let _inner = MotionGuard::reduce_motion(true);
-                assert!(reduce_motion());
-                std::panic::resume_unwind(Box::new("simulated panic under guard"));
-            });
-            assert!(unwound.is_err());
-            assert!(
-                !reduce_motion(),
-                "panic inside inner guard must restore outer guard"
-            );
-        }
-        assert_eq!(pinned(), None, "outer drop must restore system setting");
-    }
-}

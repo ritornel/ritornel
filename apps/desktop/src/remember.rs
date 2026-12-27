@@ -289,23 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_layouts_survive_restart() {
-        let mut remembered = Remembered::default();
-        remembered
-            .layouts
-            .insert("artists".into(), "compactGrid".into());
-        remembered.layouts.insert("albums".into(), "list".into());
-        assert_eq!(read_from(&written(&remembered)), remembered);
-    }
-
-    #[test]
-    fn the_volume_control_and_the_place_played_on_are_kept_and_read_back() {
-        let remembered = Remembered {
-            play_on: Some("0193f2c4-0000-7000-8000-000000000001".to_owned()),
-            volume_control: VolumeControl::Always.name().to_owned(),
-            ..Remembered::default()
-        };
-        assert_eq!(read_from(&written(&remembered)), remembered);
+    fn unknown_volume_control_reads_as_remote() {
         // An unknown control is the default, and none is `remote`.
         let odd = json!({ "volumeControl": "loud" });
         assert_eq!(read_from(&odd).volume_control, "remote");

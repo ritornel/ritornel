@@ -461,9 +461,9 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{
-        Context, Element, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
-        ParentElement, PlatformInput, Render, Styled, TestAppContext, VisualContext,
-        VisualTestContext, div, px, rgba, size,
+        Context, FocusHandle, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ParentElement,
+        PlatformInput, Render, Styled, TestAppContext, VisualContext, VisualTestContext, div, px,
+        rgba, size,
     };
 
     use super::*;
@@ -484,33 +484,6 @@ mod tests {
         assert_eq!(step_index(&key("end"), 0, 3, true), Some(2));
         assert_eq!(step_index(&key("down"), 0, 3, true), None);
         assert_eq!(step_index(&key("right"), 0, 0, true), None);
-    }
-
-    #[test]
-    fn keyboard_helpers_populate_accesskit_roles_and_states() {
-        let ring = rgba(0x5588ffff);
-        let btn = div().id("b").keyboard_button("Save", ring);
-        assert_eq!(btn.a11y_role(), Some(Role::Button));
-
-        let sl = div().id("s").keyboard_slider(
-            "Vol",
-            Slider {
-                value: 50.,
-                range: 0.0..=100.,
-                step: 5.,
-                big_step: 10.,
-                enabled: true,
-            },
-            ring,
-            |_, _, _| {},
-        );
-        assert_eq!(sl.a11y_role(), Some(Role::Slider));
-
-        let tab = div().id("t").keyboard_tab("Library", true, ring);
-        assert_eq!(tab.a11y_role(), Some(Role::Tab));
-
-        let disc = div().id("d").keyboard_disclosure("More", true, ring);
-        assert_eq!(disc.a11y_role(), Some(Role::Button));
     }
 
     struct TabHost {

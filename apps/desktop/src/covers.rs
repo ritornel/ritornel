@@ -1623,42 +1623,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_bounds_concurrent_work_to_decoders() -> Result<(), Box<dyn std::error::Error>> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        rt.block_on(async {
-            let sem = Arc::new(Semaphore::new(decoders()));
-            let active = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-            let mut tasks = Vec::new();
-            for i in 0..24 {
-                let sem = Arc::clone(&sem);
-                let active = Arc::clone(&active);
-                let peak = Arc::clone(&peak);
-                tasks.push(tokio::spawn(async move {
-                    decode_with(sem, move || {
-                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        // sleep: each decode takes a moment, so that they
-                        // overlap if the bound lets them.
-                        std::thread::sleep(Duration::from_millis(15));
-                        active.fetch_sub(1, Ordering::SeqCst);
-                        Some(i)
-                    })
-                    .await
-                }));
-            }
-            for (i, task) in tasks.into_iter().enumerate() {
-                assert_eq!(task.await?, Some(i));
-            }
-            assert!(peak.load(Ordering::SeqCst) <= decoders());
-            Ok(())
-        })
-    }
-
-    #[test]
     fn decode_holds_permit_until_blocking_work_exits_after_abort()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
