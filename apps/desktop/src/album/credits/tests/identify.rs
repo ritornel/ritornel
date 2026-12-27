@@ -866,3 +866,19 @@ fn offline_service_and_invalid_choice_have_specific_errors() {
         "Check the selected edition."
     );
 }
+
+#[gpui::test]
+fn artwork_keeps_the_selected_edition(cx: &mut TestAppContext) {
+    let answer = album("matched", "attached");
+    let mut open = Open::new(answer.clone(), cx);
+    open.plan(EDITIONS, Ok(comparisons()));
+    open.click("identify-album");
+    open.wait_for("refuse-edition");
+    open.click("edition-1");
+    open.plan("albums.credits", Ok(answer));
+    open.event(5, vec![LibraryChange::Artwork]);
+    open.finished();
+    assert_eq!(open.reads(), 2);
+    assert_eq!(open.asked.of(EDITIONS).len(), 1);
+    assert!(open.drawn("identify-sheet") && !open.drawn("refuse-edition"));
+}

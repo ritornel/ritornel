@@ -227,7 +227,8 @@
 # desktop 3. The domain removes 4 and the server removes 1.
 # Paging editions, explaining missing track lists, comparing artists and formats,
 # and opening and playing the copy picked by a Match filter add 194 desktop lines.
-max_shipped_loc = 258478
+# Desktop adds 185 lines for credited people's portraits, live updates and attribution.
+max_shipped_loc = 258663
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -364,7 +365,9 @@ shipped = true
 # offset add 3.
 # Edition paging, comparison details and Match-filtered
 # navigation and playback add 194 lines.
-max_loc = 64242
+# Loading visible portraits at display scale, showing initials and applying
+# each credits reply before a queued artwork refresh add 185 lines.
+max_loc = 64427
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0

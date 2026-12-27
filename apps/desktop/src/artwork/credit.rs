@@ -1,7 +1,7 @@
 //! Picture credits on album and artist pages.
 
 use gpui::{
-    InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px,
 };
 use ritornel_contract::{ArtworkSource, CoverSource};
@@ -17,15 +17,19 @@ fn web_url(url: &str) -> bool {
 }
 
 struct Credit {
-    id: &'static str,
+    id: SharedString,
     text: String,
     url: Option<String>,
 }
 
 impl Credit {
-    fn new(id: &'static str, text: &Option<String>, url: &Option<String>) -> Option<Self> {
+    fn new(
+        id: impl Into<SharedString>,
+        text: &Option<String>,
+        url: &Option<String>,
+    ) -> Option<Self> {
         Some(Self {
-            id,
+            id: id.into(),
             text: text
                 .as_ref()
                 .filter(|text| !text.trim().is_empty())?
@@ -37,11 +41,10 @@ impl Credit {
     fn line(self) -> gpui::Stateful<gpui::Div> {
         let Self { id, text, url } = self;
         div()
-            .id(id)
+            .id(id.clone())
             .max_w_full()
-            .debug_selector(move || id.into())
+            .debug_selector(move || id.to_string())
             .text_size(px(theme::text::LABEL))
-            .text_color(theme::faint())
             .when_some(url, |line, url| {
                 line.cursor_pointer()
                     .keyboard_button(text.clone(), theme::focus_ring())
@@ -60,6 +63,7 @@ pub(crate) fn cover(source: &CoverSource) -> Option<gpui::Stateful<gpui::Div>> {
     Some(
         credit
             .line()
+            .text_color(theme::faint())
             .self_start()
             .mt(px(4.))
             .h(px(HEIGHT - 4.))
@@ -75,24 +79,43 @@ pub(crate) fn artist(
     if credits.is_empty() {
         return None;
     }
-    let mut footer = div()
+    let footer = div()
+        .text_size(px(theme::text::LABEL))
+        .text_color(theme::faint())
         .debug_selector(|| "artist-credits".into())
         .mt(px(28.))
         .pt(px(14.))
         .border_t_1()
-        .border_color(theme::line())
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .text_size(px(theme::text::LABEL))
-        .text_color(theme::faint());
+        .border_color(theme::line());
+    Some(lines(footer, credits))
+}
+
+pub(crate) fn portraits(sources: &[ArtworkSource], line: gpui::Div) -> Option<gpui::Div> {
+    let mut credits = sources
+        .iter()
+        .enumerate()
+        .filter_map(|(index, source)| {
+            Credit::new(
+                format!("person-credit-{index}"),
+                &source.credit,
+                &source.credit_url,
+            )
+        })
+        .peekable();
+    credits.peek()?;
+    let line = line.child(format!("{}\u{a0}", crate::words::credits::PORTRAITS));
+    Some(lines(line, credits))
+}
+
+fn lines(footer: gpui::Div, credits: impl IntoIterator<Item = Credit>) -> gpui::Div {
+    let mut footer = footer.flex().flex_wrap().items_center();
     for (index, credit) in credits.into_iter().enumerate() {
         if index > 0 {
             footer = footer.child(" · ");
         }
         footer = footer.child(ritornel_ui::reveal_focus(credit.line()));
     }
-    Some(footer)
+    footer
 }
 
 fn artist_credits(portrait: Option<&ArtworkSource>, header: Option<&ArtworkSource>) -> Vec<Credit> {

@@ -142,6 +142,7 @@ pub(crate) struct Album {
     credits: credits::Credits,
     identify: Option<identify::Sheet>,
     more_covers: crate::covers::ImageCache,
+    portraits: crate::covers::ImageCache,
     fetches: crate::covers::FetchBag,
     revision: u64,
     /// Whether it is behind another page, and what it missed there.
@@ -202,6 +203,7 @@ impl Album {
                     page.net = Arc::clone(net);
                     page.reset_picture_reads();
                     page.more_covers.reset_session();
+                    page.portraits.reset_session();
                     false
                 }
                 // The same session, its hub back: what could not be read
@@ -214,15 +216,21 @@ impl Album {
                         return;
                     }
                     page.reset_revision_line(cx);
-                    // Only those that failed: one read, or one the server
-                    // has none of, is not asked for again.
+                    // Retry failed covers and any portraits the hub could
+                    // not supply. Keep the pictures already on the page.
                     page.large_read.retry_now();
                     page.blur_read.retry_now();
                     page.more_covers.reset_retries();
+                    page.portraits.reset_session();
                     false
                 }
                 LinkEvent::Server(Event::Library(event)) => {
-                    let credits = event.changed.iter().any(is_of_credits);
+                    let artwork = crate::covers::have_changed(event);
+                    if artwork {
+                        page.portraits.retry_missing();
+                    }
+                    let credits = event.changed.iter().any(is_of_credits)
+                        || artwork && page.credits.expects_portraits();
                     let newer = event.library_revision > page.revision;
                     let plays_only = !event.changed.is_empty()
                         && event
@@ -238,7 +246,7 @@ impl Album {
                     if !newer {
                         return;
                     }
-                    if crate::covers::have_changed(event) {
+                    if artwork {
                         page.retry_missing_pictures();
                     }
                     plays_only
@@ -272,6 +280,7 @@ impl Album {
             credits: Default::default(),
             identify: None,
             more_covers: crate::covers::ImageCache::default(),
+            portraits: crate::covers::ImageCache::prune_over(0).reject_unkept(),
             fetches: crate::covers::FetchBag::default(),
             revision: 0,
             freshness: crate::stage::Freshness::default(),
@@ -347,7 +356,10 @@ impl Album {
         } else {
             self.more_covers.drain(None, cx)
         };
-        if dropped && !drained {
+        // A trimmed page keeps its credits, including the set of portrait IDs.
+        let portraits = self.portraits.drain(None, cx);
+        self.portraits.reset_session();
+        if dropped && !drained && !portraits {
             crate::platform::give_back();
         }
     }
@@ -539,7 +551,7 @@ impl Album {
             self.row = Arc::new(row);
         }
         self.page = Some(read.page);
-        self.arrange_credits();
+        self.arrange_credits(cx);
         self.problem = None;
     }
 
@@ -1390,7 +1402,7 @@ impl Render for Album {
             let versions = self.versions(page, cx);
             self.more_pictures(more_columns(content), window.scale_factor(), cx);
             let more = self.more(page, content, window, cx);
-            let credits = self.credits_section(page, content, cx);
+            let credits = self.credits_section(page, content, window.scale_factor(), cx);
             let follows = more.is_some() || credits.is_some();
             let mut part = div()
                 .debug_selector(|| "album-tracks".into())
