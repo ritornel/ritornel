@@ -917,7 +917,6 @@ mod tests {
     impl Reads {
         fn open(gated: std::ops::Range<i64>) -> Self {
             let (core, scratch) = crate::testing::core();
-            let core = Arc::new(core);
             let session = core.open_session(SessionGrant::OWNER).unwrap();
             session.greet();
             let (to_server, incoming) = mpsc::channel(64);
