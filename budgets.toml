@@ -217,7 +217,9 @@
 # Desktop lookup status, match filters and the album identification sheet
 # with side-by-side track comparison add 1,292 lines, including 5 in the
 # shared UI to release modal focus on dismissal.
-max_shipped_loc = 257529
+# Reading WAV tags and grouping CD rips add 288 lines across the audio reader (71),
+# domain (146), catalog (68) and engine (3).
+max_shipped_loc = 257817
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -400,7 +402,8 @@ max_loc = 49061
 baseline_loc = 0
 shipped = true
 # Preserving track zero in MP4 tags adds 7. Lock the cap to the measured size.
-max_loc = 1948
+# Reading ID3 chunks in the shared WAV probe adds 71.
+max_loc = 2019
 
 [crates."crates/ritornel-build"]
 baseline_loc = 127
@@ -484,7 +487,9 @@ shipped = true
 # Checking artist names against the artist placeholders adds 8.
 # Ranking exact, near and partial matches and reading track zero add 233.
 # Searching by name, ranking albums and comparing files to tracks add 449.
-max_loc = 14903
+# Inferring album credits, matching layouts with missing gaps or extra pregap
+# files and normalizing artist names for search add 146.
+max_loc = 15049
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -516,7 +521,8 @@ shipped = true
 # the IDs in choices and automatic pictures in the same transaction add 445.
 # Track zero, release disambiguation and the track count of a set add 19.
 # Comparison evidence, match state and filtering albums by that state add 228.
-max_loc = 20285
+# Recognizing pregap files and rip logs for gapless files adds 68.
+max_loc = 20353
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -534,7 +540,8 @@ shipped = true
 # Reading just the release artists and validating their IDs for the catalog adds 35.
 # Comparing later matches and retaining compatible policy decisions add 30.
 # The search step, comparing suggestions and listing editions add 378.
-max_loc = 13369
+# Restricting gapless matches to suggestions adds 3.
+max_loc = 13372
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
