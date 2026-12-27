@@ -201,7 +201,12 @@ async fn stage_is_off_when_nobody_is_left_to_ask() {
         };
         let asked = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
         let source = services_over(asked, policy(""));
-        let providers = Providers::lookups(&run, Some(source), &run.artwork.policies().unwrap());
+        let providers = Providers::lookups(
+            &run,
+            run.lookups.enabled,
+            Some(source),
+            &run.artwork.policies().unwrap(),
+        );
         assert_eq!(
             providers.credits.unwrap().is_off(),
             is_off,

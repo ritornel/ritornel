@@ -6,9 +6,6 @@
 
 use std::sync::Arc;
 
-use super::playback::refused;
-use super::{Core, Stores, command_write, fingerprint, lock, revision};
-use crate::session::Session;
 use ritornel_contract::methods::{
     CurationApply, CurationLookup, LibraryEditMetadata, LibrarySetSettings, Method,
 };
@@ -22,6 +19,10 @@ use ritornel_contract::{
 };
 use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads_as_disc_reply};
 use ritornel_source::Priority;
+
+use super::playback::refused;
+use super::{Core, Stores, command_write, fingerprint, lock, revision};
+use crate::session::Session;
 
 /// The library's settings, from whether a call let it be asked about.
 fn settings(lookups: Option<bool>) -> LibrarySettings {

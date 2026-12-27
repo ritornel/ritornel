@@ -836,7 +836,12 @@ mod asking {
             artist_keys: ArtistKeys::find(|_| None, Path::new("")),
             ..Default::default()
         };
-        let lookups = Providers::lookups(&run, None, &run.artwork.policies().unwrap());
+        let lookups = Providers::lookups(
+            &run,
+            run.lookups.enabled,
+            None,
+            &run.artwork.policies().unwrap(),
+        );
         assert!(lookups.lacks_token("fanarttv"));
         assert!(!lookups.lacks_token("theaudiodb") && !lookups.lacks_token("wikimedia"));
     }

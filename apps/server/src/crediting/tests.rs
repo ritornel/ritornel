@@ -123,7 +123,12 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         ..Default::default()
     };
     CoreServices {
-        providers: Providers::lookups(&run, Some(source), &run.artwork.policies().unwrap()),
+        providers: Providers::lookups(
+            &run,
+            run.lookups.enabled,
+            Some(source),
+            &run.artwork.policies().unwrap(),
+        ),
         policy: Some(policy("")),
         ..CoreServices::default()
     }

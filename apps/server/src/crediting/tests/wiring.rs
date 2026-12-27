@@ -234,16 +234,20 @@ async fn token_is_read_from_its_file_at_each_start() {
     assert_eq!(jobs_on(&data).last().unwrap(), "succeeded");
 }
 
-fn registry(run: &mut crate::Run) -> Providers {
+fn registry(run: crate::Run) -> Providers {
     let dir = Scratch::new();
     let policies = run.artwork.policies().unwrap();
-    Providers::new(run, policy(""), &policies, dir.path())
+    Providers::new(&run, policy(""), &policies).with_lastfm(run.lastfm, dir.path())
 }
 
 #[test]
 fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
-    let mut run = crate::Run::default();
-    let providers = registry(&mut run);
+    let fake = FakeMusicBrainz::start();
+    let mut run = crate::Run {
+        musicbrainz: crate::MusicBrainzServer::new(Some(&fake.base_url()), Some(0)).unwrap(),
+        ..Default::default()
+    };
+    let providers = registry(run.clone());
     assert!(!providers.enabled.value);
     assert!(providers.catalogue.is_some());
     assert!(providers.online.is_none());
@@ -253,14 +257,14 @@ fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
     assert!(!providers.has_service("lastfm"));
 
     run.lookups.musicbrainz = false;
-    assert!(registry(&mut run).catalogue.is_none());
+    assert!(registry(run).catalogue.is_none());
 }
 
 #[tokio::test]
 async fn stopping_discogs_pictures_stops_the_same_client_for_credits() {
     let musicbrainz = FakeMusicBrainz::start();
     let discogs = FakeDiscogs::start();
-    let mut run = crate::Run {
+    let run = crate::Run {
         musicbrainz: crate::MusicBrainzServer::new(Some(&musicbrainz.base_url()), Some(0)).unwrap(),
         lookups: Lookups {
             enabled: true,
@@ -274,7 +278,7 @@ async fn stopping_discogs_pictures_stops_the_same_client_for_credits() {
         },
         ..Default::default()
     };
-    let providers = registry(&mut run);
+    let providers = registry(run);
     assert!(providers.online.is_none());
     assert!(providers.catalogue.is_none());
     providers.artwork.unwrap().stop();

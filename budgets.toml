@@ -228,8 +228,8 @@
 # Paging editions, explaining missing track lists, comparing artists and formats,
 # and opening and playing the copy picked by a Match filter add 194 desktop lines.
 # Desktop adds 185 lines for credited people's portraits, live updates and attribution.
-# Registering the built-in providers together removes 60 server lines.
-max_shipped_loc = 258603
+# Registering the built-in providers together removes 65 server lines.
+max_shipped_loc = 258598
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -415,7 +415,7 @@ shipped = true
 # Reporting identification job failures without album names adds 10.
 # Passing the release and its match together removes 1.
 # The provider registry replaces separate client and status setup.
-max_loc = 49010
+max_loc = 49005
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0

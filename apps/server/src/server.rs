@@ -140,7 +140,7 @@ impl Server {
         clock: Arc<dyn Clock>,
         entropy: Arc<dyn Entropy>,
         bounds: Bounds,
-        mut run: Run,
+        run: Run,
     ) -> Result<Self, Error> {
         let dir = held.dir();
         let tickets = Tickets::new(Arc::clone(&entropy), bounds.ticket_life);
@@ -366,7 +366,8 @@ impl Server {
         };
         let policy = Arc::new(run.identification.policy()?);
         let policies = run.artwork.policies()?;
-        let providers = Providers::new(&mut run, Arc::clone(&policy), &policies, dir.root());
+        let providers = Providers::new(&run, Arc::clone(&policy), &policies)
+            .with_lastfm(run.lastfm, dir.root());
         #[cfg(feature = "transcode")]
         let transcodes = Arc::new(Transcodes {
             pool: Arc::new(transcode_pool),

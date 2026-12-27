@@ -38,7 +38,7 @@ The registry also holds Last.fm. Its account, import jobs, Now Playing and scrob
 
 ## Traits and storage boundary
 
-`crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins. The traits divide the work by capability.
+`crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins.
 
 - **`HistorySource`** (`sync<'a>(&'a self, sink: &'a mut dyn Sink, full: bool) -> BoxFuture<'a, Result<Synced, Error>>`) — Reads plays and loved tracks from an external source and delivers them in batches to the core.
 - **`Catalogue`** (`description() -> &Description`, `disc(disc_id) -> Question`, `ask<'a>(&'a self, question: &'a Question, priority: Priority) -> BoxFuture<'a, Result<Reply, Error>>`) — Its `Description` gives the stable key its replies are stored under, its display name, and the pace and concurrency in force. `ask` asks a catalogue one question and returns its `Reply`: the HTTP status (200, or 404 for a thing it does not know) and the JSON body (verbatim for a single-page reply, or with paged `releases` merged). `Priority` says whether a listener waits for the answer (`Interactive`) or nobody does (`Background`), and the catalogue sends the first kind first. It only fetches: the core keeps the reply and reads it itself (see [`docs/internals/corrections.md`](corrections.md), "MusicBrainz lookups").

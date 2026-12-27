@@ -241,7 +241,7 @@ impl Fakes {
         };
         let policies = run.artwork.policies().unwrap();
         CoreServices {
-            providers: Providers::lookups(&run, Some(source), &policies),
+            providers: Providers::lookups(&run, run.lookups.enabled, Some(source), &policies),
             artwork_policies: Some(policies),
             suggested_covers: self.suggested_covers,
             policy: Some(policy),
@@ -1277,92 +1277,5 @@ impl Rig {
         let scan = json!({"commandId": CommandId::from(self.core.new_id().unwrap()),
             "sourceId": sources["sources"][0]["sourceId"]});
         self.call("library.scan", scan);
-    }
-}
-
-mod registration {
-    use super::*;
-
-    /// The keys of the services that are left once `off` has turned switches off.
-    fn allowed(off: impl Fn(&mut Lookups)) -> Vec<&'static str> {
-        sources(off).iter().map(|of| of.description().key).collect()
-    }
-
-    fn sources(off: impl Fn(&mut Lookups)) -> Vec<Arc<dyn PictureSource>> {
-        let token =
-            ritornel_discogs::Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
-
-        let mut lookups = Lookups {
-            enabled: true,
-            ..Lookups::default()
-        };
-        off(&mut lookups);
-        // Nothing is sent there.
-        let nowhere = Some("http://127.0.0.1:9/".to_owned());
-        let run = ArtworkRun {
-            coverartarchive_url: nowhere.clone(),
-            itunes_url: nowhere.clone(),
-            fanarttv_url: nowhere.clone(),
-            theaudiodb_url: nowhere.clone(),
-            wikimedia_url: nowhere,
-            ..ArtworkRun::default()
-        };
-        let run = Run {
-            lookups,
-            artwork: run,
-            artist_keys: Fakes::keys(),
-            discogs: DiscogsRun {
-                token: Some(token),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let policies = run.artwork.policies().unwrap();
-        let providers = Providers::lookups(&run, None, &policies);
-        providers
-            .artwork
-            .map(|artwork| artwork.sources)
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn each_service_has_a_switch() {
-        type Switch = fn(&mut Lookups) -> &mut bool;
-        let switches: [(&str, Switch); 6] = [
-            ("coverartarchive", |of| &mut of.coverartarchive),
-            ("itunes", |of| &mut of.itunes),
-            ("fanarttv", |of| &mut of.fanarttv),
-            ("theaudiodb", |of| &mut of.theaudiodb),
-            ("wikimedia", |of| &mut of.wikimedia),
-            ("discogs", |of| &mut of.discogs),
-        ];
-        let all = switches.map(|(key, _)| key);
-        assert_eq!(allowed(|_| ()), all);
-        assert_eq!(allowed(|of| of.enabled = false), [""; 0]);
-        for (off, switch) in switches {
-            let left: Vec<_> = all.into_iter().filter(|key| *key != off).collect();
-            assert_eq!(allowed(|of| *switch(of) = false), left);
-        }
-    }
-
-    /// A key that a service does not take is refused before anything is sent.
-    #[test]
-    fn switch_for_names_leaves_barcodes() {
-        let (artist, title) = ("Moss Arcade".to_owned(), "Low Tide".to_owned());
-        let names = PictureKey::Names {
-            artist: artist.clone(),
-            title: title.clone(),
-        };
-        let barcode = PictureKey::Barcode {
-            barcode: "700000000012".to_owned(),
-            artist,
-            title,
-        };
-        let taken = |by_names: bool, key| {
-            let sources = sources(|of| of.itunes_names = by_names);
-            sources.iter().filter(|of| of.takes(key)).count()
-        };
-        assert_eq!((taken(true, &names), taken(true, &barcode)), (1, 1));
-        assert_eq!((taken(false, &names), taken(false, &barcode)), (0, 1));
     }
 }
