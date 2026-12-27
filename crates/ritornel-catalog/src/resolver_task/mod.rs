@@ -18,13 +18,14 @@ mod plan;
 mod resident;
 mod worker;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[cfg(feature = "test-helpers")]
 use ritornel_domain::Policy;
 use ritornel_domain::library::Library;
 use ritornel_domain::{CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION};
 pub(crate) use ritornel_store::ops::unsigned;
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -35,12 +36,12 @@ const _: () = assert!(ritornel_store::NORMALIZER_VERSION == NORMALIZER_VERSION);
 
 pub(crate) use evidence::{
     EvidenceCache, EvidenceKey, InRamDisc, StoredValue, disagree, evidence_key, file_value, method,
-    paths_of, read_discs,
+    paths_of, read_discs, read_discs_of,
 };
 pub(crate) use plan::Plan;
 #[cfg(feature = "test-helpers")]
 pub use plan::StagedPlan;
-pub(crate) use resident::{Shown, load_in, reset_answers_for_undo};
+pub(crate) use resident::{Shown, load_files, load_in, reset_answers_for_undo};
 pub use resident::{claims_for_revision, facts_upsert};
 pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
@@ -49,6 +50,30 @@ use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
 pub const CATALOG_PROJECT_METHOD: &str = "catalog.project";
 
 type Text = Option<String>;
+
+/// Which files are read.
+#[derive(Clone, Copy)]
+enum Which<'a> {
+    /// Those that changed after this revision, or all without one. Also those
+    /// that are retired.
+    Since(Option<i64>),
+    /// These, by their rows.
+    Only(&'a BTreeSet<i64>),
+}
+
+impl Which<'_> {
+    /// The condition for a file `si` with its revision `sr`, and its parameter,
+    /// `?1`.
+    fn condition(self) -> Result<(&'static str, Value), Error> {
+        Ok(match self {
+            Self::Since(rev) => ("(?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1)", rev.into()),
+            Self::Only(files) => (
+                "si.id IN (SELECT value FROM json_each(?1))",
+                serde_json::to_string(files)?.into(),
+            ),
+        })
+    }
+}
 
 test_helper! {
     /// Library and catalog projection watermarks from `library_meta`.

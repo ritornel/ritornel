@@ -19,7 +19,7 @@ use ritornel_store::CatalogDurableDelta;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::plan::CommittedPatch;
-use super::{Text, rows, watermarks};
+use super::{Text, Which, rows, watermarks};
 use crate::Error;
 use crate::scan_store::VERSIONS_SETTING;
 use crate::walk::folder_of;
@@ -160,24 +160,28 @@ impl Shown {
 
 pub(super) type EntityMembers = HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>;
 
-/// Shared item + cover + facts loader for both full hydration (`since = None`)
-/// and incremental durable sync (`since = Some(rev)`).
+/// Shared item + cover + facts loader for full hydration, incremental durable
+/// sync, and the files of one release.
 fn load_items(
     connection: &Connection,
-    since: Option<i64>,
+    which: Which<'_>,
     cached_facts: Option<&HashMap<i64, (i64, String)>>,
     pending_facts: &mut Vec<FactsUpsert>,
 ) -> Result<Vec<Item>, Error> {
-    // An image correction can change the cover of another source. Reload
-    // all candidates of each affected item so the next best one can win.
-    const ITEMS: &str = "si.item_kind = 'file' AND (
-        ?1 IS NULL OR si.rev > ?1 OR sr.rev > ?1 OR (
-            si.retired_at_ms IS NULL AND si.current_revision_id IN (
-                SELECT ri.revision_id FROM revision_image ri
-                JOIN image i ON i.id = ri.image_id WHERE i.rev > ?1
-            )
-        )
-    )";
+    let (condition, param) = which.condition()?;
+    // A corrected image can change the cover of another source. Reload all
+    // candidates of each affected item during incremental sync.
+    let condition = match which {
+        Which::Since(Some(_)) => format!(
+            "({condition} OR (
+                si.retired_at_ms IS NULL AND si.current_revision_id IN (
+                    SELECT ri.revision_id FROM revision_image ri
+                    JOIN image i ON i.id = ri.image_id WHERE i.rev > ?1
+                )
+            ))"
+        ),
+        _ => condition.to_owned(),
+    };
     let mut item_stmt = connection.prepare_cached(&format!(
         "SELECT si.id, si.source_id, si.provider_key, si.current_revision_id,
                 sr.audio_asset_id, coalesce(aa.lossless, 0),
@@ -185,11 +189,11 @@ fn load_items(
          FROM source_item si
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
          LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-         WHERE {ITEMS}
+         WHERE si.item_kind = 'file' AND {condition}
          ORDER BY si.first_seen_at_ms, si.id"
     ))?;
     let raw_items: Vec<_> = item_stmt
-        .query_map([since], |row| {
+        .query_map([&param], |row| {
             Ok((
                 SourceItemKey::from_raw(row.get(0)?),
                 row.get::<_, i64>(1)?,
@@ -215,12 +219,12 @@ fn load_items(
          JOIN image img ON img.id = rp.image_id
          JOIN source_item si ON si.current_revision_id = rp.revision_id
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
-         WHERE {ITEMS}
+         WHERE si.item_kind = 'file' AND {condition}
            AND img.size_bytes > 0 AND img.width > 0 AND img.height > 0
            AND lower(img.mime_type) IN ({types})
          ORDER BY si.id, rp.position"
     ))?;
-    for row in cover_stmt.query_map([since], |row| {
+    for row in cover_stmt.query_map([&param], |row| {
         Ok((
             SourceItemKey::from_raw(row.get(0)?),
             ImageKey::from_raw(row.get(1)?),
@@ -326,6 +330,22 @@ pub(crate) fn load_in(connection: &Connection) -> Result<(Library, Shown), Error
     Ok((loaded.library, loaded.shown))
 }
 
+/// These files alone, by their rows, with the corrections made to their tags.
+/// They are as in the whole library, and nothing else is.
+pub(crate) fn load_files(connection: &Connection, files: &BTreeSet<i64>) -> Result<Library, Error> {
+    if files.is_empty() {
+        return Ok(Library::default());
+    }
+    let mut library = Library {
+        items: load_items(connection, Which::Only(files), None, &mut Vec::new())?,
+        ..Library::default()
+    };
+    let decisions = load_raw_curation(connection)?;
+    let (library_of, undone) = (&mut library, HashSet::new());
+    crate::curation_store::apply_active_decision_rows(library_of, decisions, &undone, None)?;
+    Ok(library)
+}
+
 fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     let mut library = Library::default();
     let mut shown = Shown::default();
@@ -415,7 +435,12 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     drop(placement_rows);
     drop(placement_stmt);
 
-    library.items = load_items(connection, None, Some(&cached_facts), &mut pending_facts)?;
+    library.items = load_items(
+        connection,
+        Which::Since(None),
+        Some(&cached_facts),
+        &mut pending_facts,
+    )?;
     for item in &mut library.items {
         item.current = current.get(&item.id).copied();
     }
@@ -980,7 +1005,7 @@ impl ResidentCatalog {
             }
             let mut new_facts = Vec::new();
             let item_updates = if check_items {
-                load_items(conn, Some(since), None, &mut new_facts)?
+                load_items(conn, Which::Since(Some(since)), None, &mut new_facts)?
             } else {
                 Vec::new()
             };

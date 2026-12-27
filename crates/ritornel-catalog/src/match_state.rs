@@ -2,7 +2,7 @@
 //! rows of `identification.list` and for the lists that are filtered by it. See
 //! "Match state" in docs/internals/identification.md.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ritornel_contract::{IdentificationOutcome, MatchState};
 use rusqlite::Connection;
@@ -30,13 +30,15 @@ pub(crate) fn state(
     }
 }
 
-/// The album tiles of which a release is in this state. No basis of a decision is
-/// read for it, but where a listener refused something of the release.
+/// The album tiles of which a release is in this state, each with that release: the
+/// one that the tile shows by itself, or else the first by the order that it would
+/// be chosen in. No basis of a decision is read for it, but where a listener refused
+/// something of the release.
 pub(crate) fn tiles_in(
     connection: &Connection,
     wanted: &MatchState,
     lookups: bool,
-) -> Result<HashSet<i64>, Error> {
+) -> Result<HashMap<i64, i64>, Error> {
     let by_hand = by_hand(connection)?;
     let whole = if lookups {
         whole(connection)?
@@ -46,12 +48,15 @@ pub(crate) fn tiles_in(
     let releases: Vec<(i64, i64, Option<String>)> = rows(
         connection,
         "SELECT r.id, r.tile_key, i.outcome
-         FROM release r LEFT JOIN release_identification i ON i.release_id = r.id
+         FROM release r JOIN release_group g ON g.id = r.release_group_id
+         LEFT JOIN release_identification i ON i.release_id = r.id
          WHERE r.tile_key IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)",
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+         ORDER BY r.listed DESC, (r.id IS g.display_release_id) DESC,
+                  r.sort_year IS NULL, r.sort_year, r.id",
         |row| Ok((row.get("id")?, row.get("tile_key")?, row.get("outcome")?)),
     )?;
-    let mut tiles = HashSet::new();
+    let mut tiles = HashMap::new();
     for (release, tile, found) in releases {
         let on = by_hand.get(&release);
         let mut found = found.as_deref().and_then(DecisionOutcome::parse);
@@ -63,7 +68,7 @@ pub(crate) fn tiles_in(
         let is_chosen = on.is_some_and(|on| on.chosen.is_some());
         let outcome = outcome_of(found, is_chosen);
         if state(&outcome, || whole.contains(&release)) == *wanted {
-            tiles.insert(tile);
+            tiles.entry(tile).or_insert(release);
         }
     }
     Ok(tiles)

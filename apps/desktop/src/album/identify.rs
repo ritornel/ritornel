@@ -301,6 +301,7 @@ impl Album {
                 let params = IdentificationEditionsParams {
                     release_id,
                     album: album.clone().into(),
+                    offset: None,
                 };
                 sheet.read::<IdentificationEditions>(&self.net, params, Sheet::compared, cx);
             }
