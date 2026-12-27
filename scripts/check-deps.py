@@ -68,16 +68,20 @@ def check_rules() -> None:
     global failed
     with ThreadPoolExecutor(4) as pool:
         trees = {query: pool.submit(built_with, query) for query in dict.fromkeys(query for query, _ in rules)}
-        for query, crates in rules:
-            package, manifest, _ = query
-            # If Cargo failed here, the script ends, with the rules before this one reported.
-            tree = trees[query].result()
-            for crate in crates:
-                if crate in tree:
-                    print(f"error: {package} must not depend on {crate}. The path, from {crate} back to {package}:", file=sys.stderr)
-                    sys.stderr.flush()
-                    subprocess.run(["cargo", *tree_args(manifest, "--package", package, "--invert", crate)], stdout=sys.stderr)
-                    failed = True
+        try:
+            for query, crates in rules:
+                package, manifest, _ = query
+                # If Cargo failed here, the script ends, with the rules before this one reported.
+                tree = trees[query].result()
+                for crate in crates:
+                    if crate in tree:
+                        print(f"error: {package} must not depend on {crate}. The path, from {crate} back to {package}:", file=sys.stderr)
+                        sys.stderr.flush()
+                        subprocess.run(["cargo", *tree_args(manifest, "--package", package, "--invert", crate)], stdout=sys.stderr)
+                        failed = True
+        finally:
+            # After a failure, start no more queries.
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 # The main workspace's crates.
