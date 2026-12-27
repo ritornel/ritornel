@@ -1198,7 +1198,7 @@ mod tests {
                     "role": "satellite",
                     "contractVersion": version,
                     "minContractVersion": floor,
-                    "capabilities": ["playback"],
+                    "capabilities": ["playback", "players"],
                     "limits": { "maxMessageBytes": 1024 },
                     "permissions": ["library:read"],
                     "hubPermissions": ["library:read"],
@@ -1213,6 +1213,7 @@ mod tests {
         assert!(client.can::<LibraryStats>());
         assert!(client.can_feature(Capability::CurationLookup));
         assert!(client.can_feature(Capability::Playback));
+        assert!(client.can_feature(Capability::Players));
 
         // An event for a different server does not disturb this descriptor.
         to_client
@@ -1243,7 +1244,8 @@ mod tests {
         assert!(client.can::<LibraryStats>());
         assert!(client.can_feature(Capability::CurationLookup));
 
-        // Hub goes away: forwarded calls and features flip false without a new hello.
+        // Hub goes away: forwarded calls and features flip false without a new hello,
+        // as does a capability that this server itself no longer has.
         to_client
             .send(
                 json!({
@@ -1273,6 +1275,7 @@ mod tests {
         assert!(!client.can::<LibraryStats>());
         assert!(!client.can_feature(Capability::CurationLookup));
         assert!(client.can_feature(Capability::Playback));
+        assert!(!client.can_feature(Capability::Players));
 
         // Hub returns with updated capabilities; open client picks them up live.
         to_client

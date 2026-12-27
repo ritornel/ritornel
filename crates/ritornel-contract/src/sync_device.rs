@@ -108,6 +108,7 @@ open_enum! {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceProblem {
+    /// Why.
     pub reason: DeviceProblemReason,
 }
 
@@ -292,11 +293,13 @@ pub struct DeviceLastSync {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct Device {
+    /// The device.
     pub device_id: DeviceId,
     /// What sort it is.
     pub kind: DeviceKind,
     /// The software it is synced through.
     pub family: DeviceFamily,
+    /// Its name.
     pub name: String,
     /// Its picture.
     pub icon: DeviceIcon,
@@ -338,6 +341,7 @@ pub struct DeviceList {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceParams {
+    /// The device.
     pub device_id: DeviceId,
 }
 
@@ -347,10 +351,13 @@ pub struct DeviceParams {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceFacts {
+    /// Its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Its firmware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<String>,
+    /// Its filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem: Option<String>,
     /// Its size.
@@ -721,7 +728,9 @@ pub struct SyncRuleSpec<L = ListKind, K = SortKey> {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceAmount {
+    /// Albums.
     pub albums: u64,
+    /// Tracks.
     pub tracks: u64,
     /// Bytes, in the device's format.
     pub bytes: u64,
@@ -771,7 +780,9 @@ pub struct DeviceFigures {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCount {
+    /// Tracks.
     pub tracks: u64,
+    /// Bytes.
     pub bytes: u64,
 }
 
@@ -832,6 +843,7 @@ pub struct SyncPlan {
     pub plan_revision: u64,
     /// Whether it is from an inventory taken now.
     pub basis: DeviceBasis,
+    /// Its figures.
     pub figures: DeviceFigures,
     /// Its figures with replaces for tags or a picture alone left out.
     pub figures_skipping_retags: DeviceFigures,
@@ -901,6 +913,7 @@ pub enum SyncStepState {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStep {
+    /// The step.
     pub step: SyncStepName,
     /// Where it is.
     pub state: SyncStepState,
@@ -972,6 +985,7 @@ pub struct SyncRunError {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct SyncRun {
+    /// The run.
     pub sync_run_id: SyncRunId,
     /// Its job, which `jobs.cancel` stops.
     pub job_id: JobId,
@@ -1093,6 +1107,7 @@ pub struct DeviceDetail {
     /// How much room it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<DeviceRoom>,
+    /// Its settings.
     pub settings: DeviceSettings,
     /// What it holds, in order, each rule this side cannot read kept whole
     /// in its place.
@@ -1302,6 +1317,7 @@ open_enum! {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncActionError {
+    /// Why.
     pub code: SyncActionErrorCode,
     /// What the server said. It names no path on a server, unless the
     /// session holds `folders:manage`.
@@ -1375,8 +1391,10 @@ pub struct DeviceTrackRow {
     /// The rule that wants it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_rule_id: Option<SyncRuleId>,
+    /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
     /// The cover.
@@ -1422,8 +1440,10 @@ pub struct DeviceGroupRow {
     /// Why, where they are all there for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<SyncActionReason>,
+    /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
     /// The cover for album groups, or the artist's portrait (falling back to a
@@ -1450,6 +1470,7 @@ pub struct DeviceGroupRow {
 pub enum DeviceRow {
     /// A group of tracks.
     Group(DeviceGroupRow),
+    /// A track.
     Track(Box<DeviceTrackRow>),
 }
 
@@ -1475,6 +1496,7 @@ pub enum DeviceGroupBy {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct SyncActionsParams {
+    /// The device.
     pub device_id: DeviceId,
     /// The plan whose actions are read. One that is no longer the plan is
     /// refused as `plan_stale`.
@@ -1568,17 +1590,22 @@ pub struct DeviceMusicTrackRow {
     /// The group it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_key: Option<String>,
+    /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    /// The album.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
     /// The cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<ImageId>,
+    /// The disc number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disc_number: Option<u32>,
+    /// The track number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_number: Option<u32>,
     /// Its bytes on the device.
@@ -1601,8 +1628,10 @@ pub struct DeviceMusicGroupRow {
     /// The group it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_key: Option<String>,
+    /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
     /// The cover for album groups, or the artist's portrait (falling back to a
@@ -1629,6 +1658,7 @@ pub struct DeviceMusicGroupRow {
 pub enum DeviceMusicRow {
     /// A group of tracks.
     Group(DeviceMusicGroupRow),
+    /// A track.
     Track(Box<DeviceMusicTrackRow>),
 }
 
@@ -1638,6 +1668,7 @@ pub enum DeviceMusicRow {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceMusicParams {
+    /// The device.
     pub device_id: DeviceId,
     /// What the rows are grouped by. Left out, each row is a track. With
     /// `rule`, each track is placed in the first current rule that claims
@@ -1676,6 +1707,7 @@ pub struct DeviceMusic {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevicePageParams {
+    /// The device.
     pub device_id: DeviceId,
     /// The index of the first row.
     pub offset: u64,
@@ -1767,7 +1799,9 @@ pub struct DevicePlays {
 pub struct SetDeviceParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
+    /// The device.
     pub device_id: DeviceId,
+    /// Its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Its picture, or `null` for the default.
@@ -1789,6 +1823,7 @@ pub struct SetDeviceParams {
     /// when the device's `rulesRevision` moved since the client read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rules_revision: Option<u64>,
+    /// Its format.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1860,8 +1895,10 @@ pub struct AddDeviceFolderParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceUpdated {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
+    /// The device.
     pub device: Device,
 }
 
@@ -1886,6 +1923,7 @@ pub struct DeviceResolution {
 pub struct ResolveDeviceParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
+    /// The device.
     pub device_id: DeviceId,
     /// The plan the conflicts are of. One that is no longer the plan is
     /// refused as `plan_stale`.
@@ -1907,6 +1945,7 @@ pub struct ResolveDeviceParams {
 pub struct DeviceSyncParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
+    /// The device.
     pub device_id: DeviceId,
     /// The plan that was shown. A run that comes to another ends as
     /// `plan_stale`.
@@ -1936,9 +1975,12 @@ pub struct DeviceSyncParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceStarted {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
+    /// The run.
     pub sync_run_id: SyncRunId,
+    /// Its job.
     pub job: Job,
 }
 
@@ -1949,6 +1991,7 @@ pub struct DeviceStarted {
 pub struct DeviceCommandParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
+    /// The device.
     pub device_id: DeviceId,
 }
 
@@ -1977,6 +2020,7 @@ open_enum! {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DevicesEvent {
+    /// The device.
     pub device_id: DeviceId,
     /// Its revision after the change.
     pub device_revision: u64,

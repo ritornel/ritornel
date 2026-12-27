@@ -5186,8 +5186,8 @@ mod teardown {
     }
 
     #[test]
-    fn genuine_drain_before_teardown_records_finished() {
-        // The decoder genuinely reached EOF before teardown, and the last
+    fn frames_drained_during_teardown_end_the_span_as_drained() {
+        // The decoder reached the end of the file before teardown, and the last
         // frames finish draining during `drop(running)` inside `abandon()`.
         let scratch = crate::testing::scratch();
         let wav = scratch.path().join("short.wav");
@@ -5699,44 +5699,50 @@ mod listen_end_classification {
 
     #[test]
     fn real_finish_before_close_still_records_finished() {
-        let host = super::super::HostAudio::new();
-        let (mut rig, first_driver, first_shared, _reopened) =
-            stepped_pipeline_with_reopen(&[100], host, None, 256);
-        rig.play();
-        render_until_audio(&first_driver);
-        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-
-        // Finish the 100 ms track and settle its natural drain before invalidating.
-        let mut buf = [0.0_f32; 256];
-        let deadline = Instant::now() + WAIT_DEADLINE;
-        while first_shared.progress().1 < 1_600 {
-            assert!(Instant::now() < deadline);
-            first_driver.render_into(&mut buf);
-            std::thread::yield_now();
-        }
-        let deadline = Instant::now() + WAIT_DEADLINE;
-        loop {
-            assert!(Instant::now() < deadline);
-            let before = first_shared.glitches().underruns;
-            first_driver.render_into(&mut buf);
-            if first_shared.glitches().underruns == before {
-                break;
+        // Unless the player looks in between, one tick takes in both the start
+        // of the listen and its end.
+        for looked in [true, false] {
+            let host = super::super::HostAudio::new();
+            let (mut rig, first_driver, first_shared, _reopened) =
+                stepped_pipeline_with_reopen(&[100], host, None, 256);
+            rig.play();
+            render_until_audio(&first_driver);
+            if looked {
+                rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
             }
-            std::thread::yield_now();
+
+            // Finish the 100 ms track and settle its natural drain before invalidating.
+            let mut buf = [0.0_f32; 256];
+            let deadline = Instant::now() + WAIT_DEADLINE;
+            while first_shared.progress().1 < 1_600 {
+                assert!(Instant::now() < deadline);
+                first_driver.render_into(&mut buf);
+                std::thread::yield_now();
+            }
+            let deadline = Instant::now() + WAIT_DEADLINE;
+            loop {
+                assert!(Instant::now() < deadline);
+                let before = first_shared.glitches().underruns;
+                first_driver.render_into(&mut buf);
+                if first_shared.glitches().underruns == before {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            first_driver.render_into(&mut buf);
+
+            first_shared.record_stream_invalidation();
+            rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+
+            let staged = rig.staged();
+            assert_eq!(staged.len(), 1, "looked: {looked}, staged: {staged:?}");
+            assert_eq!(staged[0].heard.played_ms, 100);
+            assert_eq!(staged[0].heard.pause_count, 0);
+            assert_eq!(
+                staged[0].ended.as_ref().unwrap().end_reason.as_str(),
+                "finished"
+            );
         }
-        first_driver.render_into(&mut buf);
-
-        first_shared.record_stream_invalidation();
-        rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-
-        let staged = rig.staged();
-        assert_eq!(staged.len(), 1, "staged: {staged:?}");
-        assert_eq!(staged[0].heard.played_ms, 100);
-        assert_eq!(staged[0].heard.pause_count, 0);
-        assert_eq!(
-            staged[0].ended.as_ref().unwrap().end_reason.as_str(),
-            "finished"
-        );
     }
 
     #[test]

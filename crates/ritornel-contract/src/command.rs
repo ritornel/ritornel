@@ -14,6 +14,9 @@ use crate::{CommandId, LibraryId};
 /// What a command returns: that its intent was recorded, and what is known
 /// of it so far. A command's own result has these fields and whatever else
 /// the command returns.
+///
+/// The job a command started and the outcome of each item it covered join
+/// with the first commands that have them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]

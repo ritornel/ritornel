@@ -206,6 +206,16 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_has_room_and_a_missing_folder_has_no_answer() {
+        let dir = scratch("free");
+        let (available, total) = disk_space(&dir).unwrap();
+        assert!(available > 0);
+        assert!(total >= available);
+        assert!(disk_space(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_folder_renamed_through_keeps_what_it_holds() {
         let dir = scratch("rename");
         let partial = dir.join(".backup.partial");

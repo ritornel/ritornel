@@ -669,7 +669,9 @@ fn the_wire_digest_holds_the_frames_and_not_the_helpers() {
     let text = generate();
     let request_id = "export type RequestId = number | string;";
     let (wire, helpers) = text.split_once(HELPERS).unwrap();
-    assert!(wire.contains(request_id) && helpers.contains("export function can("));
+    assert!(wire.contains(request_id));
+    assert!(helpers.contains("export function can("));
+    assert!(helpers.contains("export function canFeature("));
     let other_id = text.replace(request_id, "export type RequestId = string;");
     assert_ne!(wire_digest(&text), wire_digest(&other_id));
     let other_helper = text.replace("export function can(", "export function may(");
@@ -708,7 +710,7 @@ fn every_integer_is_a_number() {
 }
 
 #[test]
-fn the_maps_follow_the_method_table_and_the_topics() {
+fn every_method_is_mapped_to_its_params_and_result() {
     let text = generate();
     for method in crate::METHODS {
         let row = format!(

@@ -244,11 +244,11 @@ fn below_floor_hub_hello_rejected_by_current_client() {
     run_async(async {
         let below = below_floor_range();
 
-        // The below-floor hub returns its descriptor, and the client rejects
+        // 1. Even if a below-floor hub returns its descriptor, the client rejects
         // the non-overlapping contract range and keeps descriptor/can() false.
-        let permissive_hub = SyntheticPeer::start(PeerConfig::below_floor_hub(13))
-            .await
-            .unwrap();
+        let mut permissive_cfg = PeerConfig::below_floor_hub(13);
+        permissive_cfg.enforce_hello_floor = false;
+        let permissive_hub = SyntheticPeer::start(permissive_cfg).await.unwrap();
         let pub_desc = ritornel_client::descriptor(permissive_hub.endpoint())
             .await
             .unwrap();
@@ -282,6 +282,42 @@ fn below_floor_hub_hello_rejected_by_current_client() {
         assert!(!client.can_feature(Capability::Link));
         drop(client);
         permissive_hub.stop().await;
+
+        // 2. When the below-floor hub enforces its own floor on server.hello, it
+        // returns ErrorCode::Unsupported carrying its range details.
+        let strict_hub = SyntheticPeer::start(PeerConfig::below_floor_hub(14))
+            .await
+            .unwrap();
+        let client = Client::connect(strict_hub.endpoint(), &strict_hub.owner_credential())
+            .await
+            .unwrap();
+        let err = client
+            .hello(&hello_params(
+                "current-client",
+                ClientKind::Cli,
+                ContractRange::CURRENT,
+            ))
+            .await
+            .unwrap_err();
+        let Error::Call(rpc) = err else {
+            panic!("expected Unsupported RPC error, got {err:?}");
+        };
+        assert_eq!(rpc.kind(), ErrorCode::Unsupported);
+        assert_eq!(rpc.data.details["contractVersion"], below.version);
+        assert_eq!(rpc.data.details["minContractVersion"], below.min);
+        // A disjoint range takes precedence over an unknown client kind.
+        let mut raw = serde_json::to_value(hello_params(
+            "current-client",
+            ClientKind::Cli,
+            ContractRange::CURRENT,
+        ))
+        .unwrap();
+        raw["kind"] = json!("future-client");
+        let err = client.call_raw("server.hello", raw).await.unwrap_err();
+        assert!(matches!(err, Error::Call(rpc) if rpc.kind() == ErrorCode::Unsupported));
+        assert_eq!(strict_hub.stats().await.rejected_hellos, 2);
+        drop(client);
+        strict_hub.stop().await;
     });
 }
 

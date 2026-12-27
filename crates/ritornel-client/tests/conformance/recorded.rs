@@ -236,7 +236,6 @@ async fn recorded_server_and_playback_events_update_descriptor_and_held_state() 
                     &ev1,
                     Event::Servers(s) if s.server.is_this_server && s.server.role == ServerRole::Hub
                 ));
-                held.take(ev1);
                 assert_eq!(
                     client.descriptor().unwrap().server.role,
                     ServerRole::Hub,
@@ -248,7 +247,6 @@ async fn recorded_server_and_playback_events_update_descriptor_and_held_state() 
                     &ev2,
                     Event::Servers(s) if s.server.name == "Conformance Hub Renamed"
                 ));
-                held.take(ev2);
                 assert_eq!(
                     client.descriptor().unwrap().server.name,
                     "Conformance Hub Renamed"

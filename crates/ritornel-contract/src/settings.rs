@@ -198,6 +198,7 @@ pub struct SetServerSettingsParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettingsSet {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     /// The settings, as `server.settings` now reports them.
@@ -240,6 +241,7 @@ pub struct SetLibrarySettingsParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySettingsSet {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     /// The settings as this change left them.

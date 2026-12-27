@@ -147,6 +147,8 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-trailers-") as tmp:
         "feat: cursor\n\nCo-Authored-By: Cursor <cursoragent@cursor.com>",
         "Cursor agent trailer",
     )
+    for who, mailbox in (("Gemini", "noreply@google.com"), ("Grok", "noreply@x.ai")):
+        expect_msg(False, f"feat: ai\n\nCo-Authored-By: {who} <{mailbox}>", f"{who} noreply trailer")
     expect_msg(
         False,
         "feat: mixed\n\nCo-Authored-By: Claude Martin <claude@example.org>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",

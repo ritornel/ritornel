@@ -622,6 +622,7 @@ pub struct DismissParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Dismissed {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     pub record: HealthReport,
@@ -706,6 +707,7 @@ pub struct BackupParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BackedUp {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     /// The backup that was written.
@@ -750,6 +752,7 @@ pub struct WatchingParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WatchingSet {
+    /// The receipt.
     #[serde(flatten)]
     pub receipt: crate::Receipt,
     /// Watching, as `server.status` now says it.

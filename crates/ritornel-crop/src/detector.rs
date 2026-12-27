@@ -315,6 +315,14 @@ mod tests {
     }
 
     #[test]
+    fn model_error_keeps_its_source() {
+        let error = model_error(fmt::Error);
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.is::<fmt::Error>());
+        assert!(std::error::Error::source(&Error::EmptyImage).is_none());
+    }
+
+    #[test]
     fn drawn_face_is_found_where_it_is() {
         let picture = drawn(1500, 900, &[(1000.0, 400.0)]);
         let detector = Detector::new().unwrap();

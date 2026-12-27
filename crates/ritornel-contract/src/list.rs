@@ -1467,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_list_types_read_unknown_fields_and_params_refuse_positional_filters() {
+    fn shared_list_types_are_read_loosely_alone_and_strictly_in_params() {
         // Params refuse an unknown key in each of these, as `tests/open_params.rs`
         // checks. Read on their own, as in an answer, they take one.
         assert!(
@@ -1484,6 +1484,23 @@ mod tests {
                 "futureQueryKey": true,
             }))
             .is_ok()
+        );
+
+        // The sweep nests a condition that has fields, and this one has only a tag.
+        let nested_unit_err = serde_json::from_value::<ArtistsLocateParams>(json!({
+            "filter": {
+                "version": 1,
+                "where": {
+                    "type": "all",
+                    "of": [{ "type": "no_record", "bogus": true }],
+                },
+            },
+            "target": { "type": "prefix", "text": "a" },
+        }))
+        .unwrap_err();
+        assert!(
+            nested_unit_err.to_string().contains("bogus"),
+            "{nested_unit_err}"
         );
 
         let future_album_ref = json!({
