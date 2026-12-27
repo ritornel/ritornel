@@ -124,7 +124,7 @@ build_desktop_release() {
 # On Linux the desktop tests can run a headless server without ALSA dev files.
 build_test_server() {
     if [[ $system == Linux ]] && ! pkg-config --exists alsa 2>/dev/null; then
-        build_server --no-default-features --features musicbrainz,discogs,portable-sync,extra-image-formats
+        build_server --no-default-features --features musicbrainz,discogs,itunes,portable-sync,extra-image-formats
     else
         build_server
     fi

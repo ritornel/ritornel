@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["audio-output", "discogs", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
+default = ["audio-output", "discogs", "itunes", "lastfm", "media-session", "mtp", "musicbrainz", "portable-sync", "extra-image-formats", "transcode", "upnp"]
 # The system's audio output, through the engine: CoreAudio on macOS and iOS,
 # WASAPI on Windows, and ALSA on Linux, where it needs ALSA's development
 # files to build. The
@@ -41,6 +41,9 @@ musicbrainz = ["dep:ritornel-musicbrainz"]
 # `ritornel-discogs`. Its releases are found by MusicBrainz's links, so without
 # `musicbrainz` it is not asked. See docs/internals/album-credits.md.
 discogs = ["dep:ritornel-discogs"]
+# iTunes: its covers of albums, by barcode or by names, through
+# `ritornel-itunes`. See "Pictures" in docs/internals/plugins.md.
+itunes = ["dep:ritornel-itunes"]
 # The system's media session: Now Playing and the media keys on macOS,
 # with `main` blocking in the platform run loop, MPRIS on the session bus
 # on Linux, and the system's media transport controls on Windows. The hub is built without it. See "OS integration" in
@@ -58,7 +61,7 @@ invent = ["ritornel-engine/invent"]
 # the fail points that abort the server as a crash would. Off in every
 # shipped build, whose binary holds neither. The tests turn it on through
 # the dev-dependency on this package below.
-test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake"]
+test-hooks = ["ritornel-playback/test-support", "ritornel-musicbrainz?/fake", "ritornel-discogs?/fake", "ritornel-itunes?/fake"]
 
 [build-dependencies]
 ritornel-build.workspace = true
@@ -72,6 +75,7 @@ ritornel-engine = { workspace = true, default-features = false }
 ritornel-playback = { workspace = true, default-features = false }
 ritornel-lastfm = { workspace = true, optional = true }
 ritornel-discogs = { workspace = true, optional = true }
+ritornel-itunes = { workspace = true, optional = true }
 ritornel-musicbrainz = { workspace = true, optional = true }
 ritornel-source.workspace = true
 ritornel-transcode = { workspace = true, optional = true }

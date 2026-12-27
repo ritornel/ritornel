@@ -195,6 +195,7 @@ async fn stage_is_off_when_nobody_is_left_to_ask() {
             enabled: true,
             musicbrainz,
             discogs: discogs_on,
+            ..Lookups::default()
         };
         assert_eq!(
             online.credits(source, lookups).is_off(),

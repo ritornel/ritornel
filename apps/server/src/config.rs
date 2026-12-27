@@ -247,6 +247,13 @@ pub struct Lookups {
     pub musicbrainz: bool,
     /// Whether Discogs is asked, which takes a token too.
     pub discogs: bool,
+    /// Whether the Cover Art Archive is asked for covers.
+    pub coverartarchive: bool,
+    /// Whether iTunes is asked for covers at all.
+    pub itunes: bool,
+    /// Whether it is asked by an album's artist and title too, and not by its
+    /// barcode alone.
+    pub itunes_names: bool,
 }
 
 /// A run that read no settings looks nothing up by itself.
@@ -256,6 +263,9 @@ impl Default for Lookups {
             enabled: false,
             musicbrainz: true,
             discogs: true,
+            coverartarchive: true,
+            itunes: true,
+            itunes_names: true,
         }
     }
 }
@@ -406,6 +416,9 @@ struct LookupsFile {
     enabled: Option<bool>,
     musicbrainz: Option<bool>,
     discogs: Option<bool>,
+    coverartarchive: Option<bool>,
+    itunes: Option<bool>,
+    itunes_names: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -784,6 +797,9 @@ fn resolve(
         enabled: file.lookups.enabled.unwrap_or(true) && !no_lookups,
         musicbrainz: file.lookups.musicbrainz.unwrap_or(true),
         discogs: file.lookups.discogs.unwrap_or(true),
+        coverartarchive: file.lookups.coverartarchive.unwrap_or(true),
+        itunes: file.lookups.itunes.unwrap_or(true),
+        itunes_names: file.lookups.itunes_names.unwrap_or(true),
     };
     let identification = Identification {
         policy: file.identification.policy,
@@ -1542,8 +1558,7 @@ mod tests {
                 no_watch: false,
                 lookups: Lookups {
                     enabled: true,
-                    musicbrainz: true,
-                    discogs: true,
+                    ..Lookups::default()
                 },
                 identification: Identification::default(),
                 musicbrainz: MusicBrainzServer::default(),
@@ -1630,24 +1645,33 @@ mod tests {
             let resolved = resolve(Path::new(ROOT), &Flags::default(), &env(&[]), Some(&file));
             resolved.map(|settings| settings.lookups)
         };
-        for (file, enabled, musicbrainz, discogs) in [
-            ("", true, true, true),
-            (
-                "enabled = true\nmusicbrainz = true\ndiscogs = true",
-                true,
-                true,
-                true,
-            ),
-            ("enabled = false", false, true, true),
-            ("musicbrainz = false", true, false, true),
-            ("discogs = false", true, true, false),
-        ] {
-            let expected = Lookups {
-                enabled,
-                musicbrainz,
-                discogs,
-            };
-            assert_eq!(read(file).unwrap(), expected, "{file}");
+        let on = Lookups {
+            enabled: true,
+            musicbrainz: true,
+            discogs: true,
+            coverartarchive: true,
+            itunes: true,
+            itunes_names: true,
+        };
+        assert_eq!(read("").unwrap(), on);
+        type Switch = fn(&mut Lookups) -> &mut bool;
+        let switches: [(&str, Switch); 6] = [
+            ("enabled", |all| &mut all.enabled),
+            ("musicbrainz", |all| &mut all.musicbrainz),
+            ("discogs", |all| &mut all.discogs),
+            ("coverartarchive", |all| &mut all.coverartarchive),
+            ("itunes", |all| &mut all.itunes),
+            ("itunes_names", |all| &mut all.itunes_names),
+        ];
+        for (name, switch) in switches {
+            assert_eq!(read(&format!("{name} = true")).unwrap(), on, "{name}");
+            let mut expected = on;
+            *switch(&mut expected) = false;
+            assert_eq!(
+                read(&format!("{name} = false")).unwrap(),
+                expected,
+                "{name}"
+            );
         }
         let refused = |file: &str| read(file).unwrap_err().to_string();
         assert!(refused("enable = false").contains("unknown field `enable`"));

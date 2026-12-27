@@ -1,0 +1,112 @@
+//! Which pictures an online service has, as plain observations, and the bytes
+//! of one of them. Nothing here is chosen, kept or shown.
+
+use std::fmt;
+
+use crate::{BoxFuture, Description, Error, ExternalId, Priority, ReleaseCredits};
+
+/// What a picture is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureKind {
+    /// The front of an album.
+    AlbumCover,
+}
+
+/// What a picture was found by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PictureKey {
+    /// A release or an album, by its ID at a service.
+    Id(ExternalId),
+    /// The barcode of a release. Its artist and title tell an answer about
+    /// another album.
+    Barcode {
+        /// As the service that has the release writes it.
+        barcode: String,
+        /// Who the release is by.
+        artist: String,
+        /// The release's title.
+        title: String,
+    },
+    /// An album's artist and title, and nothing surer.
+    Names {
+        /// Who the album is by.
+        artist: String,
+        /// The album's title.
+        title: String,
+    },
+}
+
+/// One picture that a source has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureOffer {
+    /// What it is of.
+    pub kind: PictureKind,
+    /// What it was found by.
+    pub found_by: PictureKey,
+    /// The source's own name for this one picture, which tells it from every
+    /// other that the source has.
+    pub reference: String,
+    /// Where it is, for [`PictureSource::download`].
+    pub address: String,
+    /// How many pixels wide and high the source says that it is, if it says.
+    pub size: Option<(u32, u32)>,
+    /// What is shown with it, where the source asks for that.
+    pub credit: Option<PictureCredit>,
+}
+
+/// The credit that a source asks for beside its picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureCredit {
+    /// The line to print.
+    pub line: String,
+    /// The page that it links to.
+    pub link: String,
+}
+
+/// What a picture's address answered with. Whether that is a picture is not
+/// known yet, so its bytes are only had by `Download::decode`, which the
+/// `client` feature adds. `Debug` shows how many there are.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Download(pub(crate) Vec<u8>);
+
+impl fmt::Debug for Download {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Download({} bytes)", self.0.len())
+    }
+}
+
+/// A service that has pictures of albums.
+pub trait PictureSource: fmt::Debug + Send + Sync {
+    /// What it is, and the limits it keeps to. Downloads keep to them too.
+    fn description(&self) -> &Description;
+
+    /// Whether it can be asked by this key.
+    fn takes(&self, key: &PictureKey) -> bool;
+
+    /// Asks which pictures it has by this key, once the service's limits and the
+    /// requests ahead of it allow. They are in the service's own order, and none
+    /// is an answer. A key that it does not [take](Self::takes) is refused, and
+    /// nothing is sent.
+    fn offers<'a>(
+        &'a self,
+        key: &'a PictureKey,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>>;
+
+    /// The pictures that this service told of when it was asked who made a
+    /// release. Nothing is sent.
+    fn offers_in(&self, _release: &ReleaseCredits) -> Vec<PictureOffer> {
+        Vec::new()
+    }
+
+    /// Downloads an offered picture from the hosts that hold this service's
+    /// pictures, with no credential. `None` is an answer: it is not there.
+    fn download<'a>(
+        &'a self,
+        offer: &'a PictureOffer,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Option<Download>, Error>>;
+
+    /// Called at shutdown to interrupt network waits and refuse future requests.
+    fn stop(&self) {}
+}

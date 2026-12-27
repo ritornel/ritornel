@@ -1,9 +1,10 @@
 //! The client a plugin asks a web service through. Every request goes
 //! through one limiter, which keeps to the service's limits, and to the
-//! service alone. One that it refuses for now is sent again on a later turn,
-//! a few times at most.
+//! service alone or the hosts that it is known to use. One that it refuses for
+//! now is sent again on a later turn, a few times at most.
 
 mod limiter;
+mod picture;
 
 use std::io::Read;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +19,8 @@ use tokio::time::Instant;
 use url::Url;
 
 use self::limiter::{Limiter, Place, Turn};
-use crate::{Description, Error, Priority, Reply};
+pub use self::picture::PictureFile;
+use crate::{Description, Download, Error, Priority, Reply};
 
 /// The User-Agent every request carries: the program, its version and where
 /// to learn about it, and nothing about who runs it.
@@ -38,7 +40,10 @@ const BUSY_ATTEMPTS: usize = 5;
 const FAILED_ATTEMPTS: usize = 2;
 
 /// How many redirects one request follows.
-const MOST_HOPS: usize = 2;
+const MOST_HOPS: usize = 4;
+
+/// The most bytes a picture may have.
+const MOST_PICTURE_BYTES: usize = 20 * 1024 * 1024;
 
 /// How long a listener's request waits at most before it is sent.
 const LISTENER_WAITS: Duration = Duration::from_secs(20);
@@ -56,6 +61,35 @@ const REMAINING: [&str; 2] = ["x-ratelimit-remaining", "x-discogs-ratelimit-rema
 #[cfg(any(test, feature = "fake"))]
 const REFUSED_BY_TESTS: &str = "is not asked by a test build (RITORNEL_TEST_LOOPBACK_ONLY)";
 
+/// What a service does that others do not. The default is one that answers in
+/// JSON, from one address.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Habits {
+    /// The hosts that hold its pictures, each with every host below it. Its
+    /// redirects may lead there. They are asked over HTTPS, and are never sent
+    /// its credential.
+    pub hosts: &'static [&'static str],
+    /// Whether it says that it is busy with a 403.
+    pub busy_is_403: bool,
+    /// Whether it says that it has nothing with a 404 that is not JSON.
+    pub nothing_is_a_page: bool,
+    /// Whether it may call its JSON `text/javascript`.
+    pub json_as_javascript: bool,
+}
+
+/// What a request is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Json,
+    Picture,
+}
+
+/// What came back: the status, 200 or 404, and the body.
+struct Answer {
+    status: u16,
+    body: Vec<u8>,
+}
+
 /// Why a request has no reply.
 enum Failure {
     /// Sending it again would change nothing.
@@ -68,7 +102,7 @@ enum Failure {
         /// How long the service asks to be left alone first, if it says.
         advice: Option<Duration>,
     },
-    /// What it asks for is at this address of the same service.
+    /// What it asks for is at this address, which it may go to.
     Moved(Url),
 }
 
@@ -81,6 +115,8 @@ pub struct Client {
     http: reqwest::Client,
     /// Ends in `/`.
     base_url: Url,
+    authorization: Option<HeaderValue>,
+    habits: Habits,
     limiter: Limiter,
     stopped: watch::Sender<bool>,
 }
@@ -134,15 +170,15 @@ impl Client {
         if !base_url.path().ends_with('/') {
             base_url.set_path(&format!("{}/", base_url.path()));
         }
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-        if let Some(authorization) = authorization {
-            let mut value = HeaderValue::from_str(authorization)
-                .map_err(|_| Error::source(format!("{name}'s credential cannot be sent")))?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
-        }
+        let authorization = authorization
+            .map(HeaderValue::from_str)
+            .transpose()
+            .map_err(|_| Error::source(format!("{name}'s credential cannot be sent")))?
+            .map(|mut value| {
+                value.set_sensitive(true);
+                value
+            });
+        let headers = [(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))];
         let mut http = reqwest::Client::builder();
         // A loopback address takes no proxy.
         if on_loopback(&base_url) {
@@ -152,7 +188,7 @@ impl Client {
         // sent again behind the limiter's back.
         let http = http
             .user_agent(USER_AGENT)
-            .default_headers(headers)
+            .default_headers(headers.into_iter().collect())
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -162,9 +198,17 @@ impl Client {
             name,
             http,
             base_url,
+            authorization,
+            habits: Habits::default(),
             limiter: Limiter::new(pace, concurrency, backoff, jitter),
             stopped: watch::Sender::new(false),
         })
+    }
+
+    /// The same client, for a service with these habits.
+    pub fn with(mut self, habits: Habits) -> Self {
+        self.habits = habits;
+        self
     }
 
     /// Queues a lookup, which keeps its place for as many requests as it
@@ -189,32 +233,44 @@ impl Client {
             .ok_or_else(|| self.failed("has no such address"))
     }
 
+    /// Whether this is one of the hosts that hold the service's pictures. A
+    /// service on loopback, as in a test, is its own.
+    fn holds_pictures(&self, url: &Url) -> bool {
+        if on_loopback(&self.base_url) {
+            return is_same_service(url, &self.base_url);
+        }
+        is_on(url, self.habits.hosts)
+    }
+
     fn failed(&self, what: &str) -> Error {
         Error::source(format!("{} {what}", self.name))
     }
 
     /// Asks until there is a reply, the attempts are spent, or a listener
     /// would wait too long. Each attempt takes a turn of its own, behind the
-    /// others of its priority that wait already.
-    async fn ask(
+    /// others of its priority that wait already. A reply that `read` cannot
+    /// read is no answer: the refusals before it still count.
+    async fn ask<T>(
         &self,
         place: &mut Place<'_>,
-        path: &str,
+        mut url: Url,
+        wanted: Wanted,
         max_bytes: usize,
-    ) -> Result<Reply, Error> {
+        read: impl FnOnce(Answer) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let latest = match place.priority() {
             Priority::Interactive => Some(Instant::now() + LISTENER_WAITS),
             Priority::Background => None,
         };
-        let mut url = self.below(path)?;
         let mut why = format!("{} is busy: ask again later", self.name);
         let (mut sent, mut hops) = (0, 0);
         while let Some(turn) = place.turn(latest).await {
             sent += 1;
             // The turn is held until the reply is in, and a refusal holds
             // every later request back before the turn is given up.
-            match self.fetch(&turn, &url, max_bytes).await {
-                Ok(reply) => {
+            match self.fetch(&turn, &url, wanted, max_bytes).await {
+                Ok(answer) => {
+                    let reply = read(answer)?;
                     turn.answered();
                     return Ok(reply);
                 }
@@ -249,8 +305,9 @@ impl Client {
         &self,
         turn: &Turn<'_, '_>,
         url: &Url,
+        wanted: Wanted,
         max_bytes: usize,
-    ) -> Result<Reply, Failure> {
+    ) -> Result<Answer, Failure> {
         let no_reply = |error: &reqwest::Error, otherwise: &str| {
             if !error.is_timeout() {
                 return Failure::Final(self.failed(otherwise));
@@ -267,8 +324,20 @@ impl Client {
         if !on_loopback(url) {
             return Err(Failure::Final(self.failed(REFUSED_BY_TESTS)));
         }
-        let sent = self.http.get(url.clone()).send().await;
-        let mut response = sent.map_err(|error| no_reply(&error, "could not be reached"))?;
+        // Only the service itself is told who asks, and never for a picture.
+        let is_own = wanted == Wanted::Json && is_same_service(url, &self.base_url);
+        let accept = match wanted {
+            Wanted::Json => "application/json",
+            Wanted::Picture => "image/jpeg, image/png",
+        };
+        let mut request = self.http.get(url.clone()).header(ACCEPT, accept);
+        if let Some(authorization) = self.authorization.as_ref().filter(|_| is_own) {
+            request = request.header(AUTHORIZATION, authorization);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| no_reply(&error, "could not be reached"))?;
         let status = response.status().as_u16();
         let headers = response.headers();
         let advice = advice(headers);
@@ -278,12 +347,13 @@ impl Client {
         }
         if matches!(status, 301 | 302 | 307 | 308)
             && let Some(to) = moved(url, headers)
+            && (is_own && is_same_service(&to, url) || self.holds_pictures(&to))
         {
             return Err(Failure::Moved(to));
         }
         match status {
             200 | 404 => {}
-            503 | 429 => {
+            _ if matches!(status, 503 | 429) || status == 403 && self.habits.busy_is_403 => {
                 let limit = limit(headers);
                 return Err(Failure::Retryable {
                     message: format!("{} is busy ({status}{limit}): ask again later", self.name),
@@ -298,7 +368,7 @@ impl Client {
                     advice,
                 });
             }
-            401 | 403 => {
+            401 | 403 if is_own => {
                 let why = format!("{} refuses who is asking ({status})", self.name);
                 return Err(Failure::Final(Error::denied(why)));
             }
@@ -308,21 +378,28 @@ impl Client {
             }
             _ => return Err(Failure::Final(self.failed(&format!("failed ({status})")))),
         }
-        // Only JSON is a reply: a page from something between here and the
-        // service is a failure.
-        let json = headers
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json"));
+        // No picture is there, whatever the page says that came instead.
+        if status == 404 && wanted == Wanted::Picture {
+            let body = Vec::new();
+            return Ok(Answer { status, body });
+        }
         let name = self.name;
         let unusable = |what: &str| Failure::Final(Error::source(format!("{name}'s reply {what}")));
         let unreadable =
             |what: &str| Failure::Final(Error::unreadable(format!("{name}'s reply {what}")));
-        if !json {
+        let any = wanted == Wanted::Picture || status == 404 && self.habits.nothing_is_a_page;
+        // Else only JSON is a reply: a page from something between here and the
+        // service is a failure.
+        if !any && !is_json(headers, self.habits.json_as_javascript) {
             return Err(unusable(&format!("({status}) was not JSON")));
         }
         let gzip = gzipped(headers)
             .ok_or_else(|| unusable("was in an encoding that it was not asked for"))?;
+        // Where the reply says its size, nothing of one too large is read.
+        let size = response.content_length();
+        if size.is_some_and(|size| size > max_bytes as u64) {
+            return Err(unreadable("was too large"));
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -347,8 +424,10 @@ impl Client {
             }
             bytes = plain;
         }
-        let body = String::from_utf8(bytes).map_err(|_| unreadable("was not UTF-8"))?;
-        Ok(Reply { status, body })
+        Ok(Answer {
+            status,
+            body: bytes,
+        })
     }
 }
 
@@ -369,11 +448,44 @@ impl Lookup<'_> {
     /// for more than five minutes. The request is then sent again, 5 times in
     /// all at most. One that the service fails to answer (500, 502, 504 or no
     /// reply in time) is sent twice, after a rest of the same kind. A redirect
-    /// within the service is followed, twice at most, by a request with as many
-    /// attempts of its own, so up to 15 are sent for one lookup. Anything else
+    /// within the service is followed, 4 times at most, by a request with as many
+    /// attempts of its own, so up to 25 are sent for one lookup. Anything else
     /// is a failure at once. A listener's last request never starts later than
     /// 20 seconds after the first was asked for, whatever it waited for.
     pub async fn get(&mut self, path: &str, max_bytes: usize) -> Result<Reply, Error> {
+        let name = self.client.name;
+        let url = self.client.below(path);
+        self.send(url, Wanted::Json, max_bytes, |Answer { status, body }| {
+            let body = String::from_utf8(body)
+                .map_err(|_| Error::unreadable(format!("{name}'s reply was not UTF-8")))?;
+            Ok(Reply { status, body })
+        })
+        .await
+    }
+
+    /// Downloads the picture at this address, or `None` if it is not there. The
+    /// address and each redirect from it have to be on one of the service's
+    /// [hosts](Habits::hosts). No credential is sent. It takes its turns, and
+    /// is sent again, as [`get`](Self::get) is.
+    pub async fn picture(&mut self, address: &str) -> Result<Option<Download>, Error> {
+        let url = Url::parse(address).ok();
+        let url = url.filter(|url| self.client.holds_pictures(url));
+        let url = url.ok_or_else(|| self.client.failed("has no pictures at such an address"));
+        self.send(url, Wanted::Picture, MOST_PICTURE_BYTES, |answer| {
+            Ok((answer.status == 200).then_some(Download(answer.body)))
+        })
+        .await
+    }
+
+    /// Asks at this address, if it is one. A client that was stopped says so
+    /// first, whatever the address.
+    async fn send<T>(
+        &mut self,
+        url: Result<Url, Error>,
+        wanted: Wanted,
+        max_bytes: usize,
+        read: impl FnOnce(Answer) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let Self { client, place } = self;
         let mut stopped = client.stopped.subscribe();
         tokio::select! {
@@ -381,7 +493,7 @@ impl Lookup<'_> {
             _ = stopped.wait_for(|stopped| *stopped) => {
                 Err(client.failed("lookup stopped"))
             }
-            result = client.ask(place, path, max_bytes) => result,
+            result = async { client.ask(place, url?, wanted, max_bytes, read).await } => result,
         }
     }
 }
@@ -395,18 +507,51 @@ fn on_loopback(url: &Url) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         Some(url::Host::Domain(_)) | None => false,
     };
-    loopback && url.scheme() == "http" && url.username().is_empty() && url.password().is_none()
+    loopback && url.scheme() == "http" && is_plain(url)
 }
 
-/// Where a redirect leads, if that is the same service: the same scheme, host
-/// and port. It has no business anywhere else, where neither the pace nor the
-/// credential is for.
+/// Where a redirect leads.
 fn moved(from: &Url, headers: &HeaderMap) -> Option<Url> {
-    let to = from.join(headers.get(LOCATION)?.to_str().ok()?).ok()?;
-    let plain = to.username().is_empty() && to.password().is_none();
+    from.join(headers.get(LOCATION)?.to_str().ok()?).ok()
+}
+
+/// Whether an address is of the same service as another: the same scheme, host
+/// and port. A redirect has no business anywhere else, where neither the pace nor
+/// the credential is for, unless the service is known to use that host.
+fn is_same_service(to: &Url, from: &Url) -> bool {
     // An origin alone would not do: a `blob:` address has that of the one in it.
-    let same = to.scheme() == from.scheme() && to.origin() == from.origin();
-    (plain && same).then_some(to)
+    is_plain(to) && to.scheme() == from.scheme() && to.origin() == from.origin()
+}
+
+/// Whether an address is on one of these hosts or below one, over HTTPS at its
+/// own port.
+fn is_on(url: &Url, hosts: &[&str]) -> bool {
+    let is_host = |host: &str| {
+        // Each name before it has to be one: `.pictures.example` is no host.
+        let below = |of: &&str| {
+            let sub = host.strip_suffix(of).and_then(|sub| sub.strip_suffix('.'));
+            sub.is_some_and(|sub| sub.split('.').all(|name| !name.is_empty()))
+        };
+        hosts.iter().any(|of| host == *of || below(of))
+    };
+    is_plain(url)
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.host_str().is_some_and(is_host)
+}
+
+/// Whether an address has no user name or password in it.
+fn is_plain(url: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none()
+}
+
+/// Whether a reply says that it is JSON, or a script where that may be JSON too.
+fn is_json(headers: &HeaderMap, or_javascript: bool) -> bool {
+    let kind = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let kind = kind.unwrap_or_default().to_ascii_lowercase();
+    kind.starts_with("application/json") || or_javascript && kind.starts_with("text/javascript")
 }
 
 /// How long a reply asks for the service to be left alone, if it says: in
@@ -473,6 +618,8 @@ fn limit(headers: &HeaderMap) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "each test has a runtime")]
 mod tests {
+    use image::ImageFormat;
+
     use super::*;
     use crate::fake::Fake;
 
@@ -542,6 +689,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn javascript_is_json_only_where_it_is_a_habit() {
+        let fake = fake();
+        let client = || Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let strict = client();
+        let lenient = client().with(Habits {
+            json_as_javascript: true,
+            ..HABITS
+        });
+        let script = [("Content-Type", "text/javascript; charset=utf-8")];
+        for status in [200, 404] {
+            fake.reply("script".to_owned(), status, &script, "{}");
+            let failed = get(&strict, "script").await.unwrap_err();
+            let why = format!("Tin Weather's reply ({status}) was not JSON");
+            // One that does not last, unlike a reply that cannot be read.
+            assert_eq!(failed, Error::source(why));
+            let body = "{}".to_owned();
+            assert_eq!(get(&lenient, "script").await, Ok(Reply { status, body }));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_client_says_so_whatever_the_address() {
+        let client = Client::on_loopback(&TIN_WEATHER, "http://127.0.0.1:9/", None).unwrap();
+        client.stop();
+        let stopped = Error::source("Tin Weather lookup stopped");
+        assert_eq!(get(&client, "//other.example/").await, Err(stopped.clone()));
+        assert_eq!(download(&client, "front.jpeg").await, Err(stopped));
+    }
+
+    #[tokio::test]
     async fn redirect_to_elsewhere_is_a_failure_and_is_not_followed() {
         let (fake, elsewhere) = (fake(), fake());
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), Some("Token")).unwrap();
@@ -598,17 +775,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn third_redirect_is_not_followed() {
+    async fn fifth_redirect_is_not_followed() {
         let fake = fake();
         let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
-        for (from, to) in [("1", "2"), ("2", "3"), ("3", "4")] {
+        for (from, to) in [("1", "2"), ("2", "3"), ("3", "4"), ("4", "5"), ("5", "6")] {
             fake.reply(from.to_owned(), 301, &[("Location", to)], "");
         }
         let json = [("Content-Type", "application/json")];
-        fake.reply("4".to_owned(), 200, &json, "1");
+        fake.reply("6".to_owned(), 200, &json, "1");
         let failed = get(&client, "1").await.unwrap_err();
         assert_eq!(failed.to_string(), "Tin Weather redirected too often");
-        assert_eq!(fake.seen().len(), 3);
+        assert_eq!(fake.seen().len(), 5);
         assert_eq!(get(&client, "2").await.unwrap().body, "1");
     }
 
@@ -616,7 +793,9 @@ mod tests {
     fn redirect_keeps_the_scheme_host_and_port() {
         let leads = |from: &str, to: &'static str| {
             let headers = [(LOCATION, HeaderValue::from_static(to))];
-            moved(&from.parse().unwrap(), &headers.into_iter().collect()).map(String::from)
+            let from = from.parse().unwrap();
+            let to = moved(&from, &headers.into_iter().collect());
+            to.filter(|to| is_same_service(to, &from)).map(String::from)
         };
         let from = "https://mirror.example/ws/2/release/1?fmt=json";
         for to in [
@@ -787,6 +966,194 @@ mod tests {
             // It does not rest, so there is no time to give.
             assert_eq!(failed.retry_after(), None);
         }
+    }
+
+    const HABITS: Habits = Habits {
+        hosts: &["pictures.example"],
+        busy_is_403: false,
+        nothing_is_a_page: false,
+        json_as_javascript: false,
+    };
+
+    /// A picture of 3 by 2 pixels.
+    fn picture(format: ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let picture = image::DynamicImage::new_rgb8(3, 2);
+        picture.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
+    async fn download(client: &Client, address: &str) -> Result<Option<Download>, Error> {
+        client.join(Priority::Background).picture(address).await
+    }
+
+    #[tokio::test]
+    async fn picture_is_downloaded_through_a_redirect_without_the_credential() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), Some("Token")).unwrap();
+        let file = picture(ImageFormat::Jpeg);
+        fake.reply("front".to_owned(), 302, &[("Location", "there")], "");
+        // Whatever it is called.
+        fake.reply("there".to_owned(), 200, &[], &file);
+        let there = download(&client, &format!("{}front", fake.base_url())).await;
+        let expected = PictureFile {
+            bytes: file,
+            media_type: "image/jpeg",
+            width: 3,
+            height: 2,
+        };
+        assert_eq!(there.unwrap().unwrap().decode(), Ok(expected));
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 2);
+        for seen in seen {
+            assert_eq!(seen.authorization, "");
+            assert_eq!(seen.user_agent, USER_AGENT);
+        }
+    }
+
+    #[tokio::test]
+    async fn picture_that_is_not_there_is_an_answer() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        fake.reply("gone".to_owned(), 404, &[], "<p>Gone</p>");
+        let gone = download(&client, &format!("{}gone", fake.base_url())).await;
+        assert_eq!(gone, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn page_in_place_of_a_picture_is_not_read() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        fake.reply("gone".to_owned(), 404, &[], "<p>Gone</p>");
+        // The page itself never comes.
+        let _held = fake.cut("gone");
+        let gone = download(&client, &format!("{}gone", fake.base_url())).await;
+        assert_eq!(gone, Ok(None));
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn picture_is_asked_of_the_hosts_that_hold_them_alone() {
+        let (fake, elsewhere) = (fake(), fake());
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let there = format!("{}there", elsewhere.base_url());
+        fake.reply("moved".to_owned(), 302, &[("Location", &there)], "");
+        let moved = download(&client, &format!("{}moved", fake.base_url())).await;
+        assert_eq!(moved.unwrap_err().to_string(), "Tin Weather failed (302)");
+        for address in [&*there, "", "front.jpeg", "file:///front.jpeg"] {
+            let refused = download(&client, address).await.unwrap_err();
+            let why = "Tin Weather has no pictures at such an address";
+            assert_eq!(refused.to_string(), why, "{address}");
+        }
+        assert_eq!(fake.seen().len(), 1);
+        assert_eq!(elsewhere.seen(), []);
+    }
+
+    #[test]
+    fn hosts_of_pictures_are_over_https_and_at_their_own_port() {
+        let client = Client::new(&TIN_WEATHER, "https://tin.example/", None).unwrap();
+        let client = client.with(HABITS);
+        let holds = |address: &str| client.holds_pictures(&address.parse().unwrap());
+        for address in [
+            "https://pictures.example/front",
+            "https://PICTURES.example:443/front",
+            "https://a.b.pictures.example/front",
+        ] {
+            assert!(holds(address), "{address}");
+        }
+        for address in [
+            "http://pictures.example/front",
+            "https://pictures.example:8443/front",
+            "https://name@pictures.example/front",
+            "https://pictures.example.other.example/front",
+            "https://notpictures.example/front",
+            "https://pictures.example./front",
+            "https://.pictures.example/front",
+            "https://..pictures.example/front",
+            "https://.a.pictures.example/front",
+            "https://a..pictures.example/front",
+            "https://tin.example/front",
+            "https://127.0.0.1/front",
+            "blob:https://pictures.example/front",
+            "data:image/png,1",
+        ] {
+            assert!(!holds(address), "{address}");
+        }
+    }
+
+    /// An address may have run out, which says nothing of the credential.
+    #[tokio::test]
+    async fn refused_picture_does_not_deny_who_asks() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), Some("Token")).unwrap();
+        fake.reply("front".to_owned(), 403, &[], "");
+        let refused = download(&client, &format!("{}front", fake.base_url())).await;
+        let refused = refused.unwrap_err();
+        let why = "Tin Weather will not take this request (403)";
+        assert_eq!(refused.to_string(), why);
+        assert!(!refused.is_denied());
+        assert!(get(&client, "front").await.unwrap_err().is_denied());
+    }
+
+    #[tokio::test]
+    async fn service_may_say_that_it_is_busy_with_a_403() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let client = client.with(Habits {
+            busy_is_403: true,
+            ..HABITS
+        });
+        fake.reply("front".to_owned(), 200, &[], picture(ImageFormat::Png));
+        fake.refuse_once("front".to_owned(), 403, &[]);
+        let there = download(&client, &format!("{}front", fake.base_url())).await;
+        let there = there.unwrap().unwrap().decode().unwrap();
+        assert_eq!(there.media_type, "image/png");
+        assert_eq!(fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn picture_is_no_larger_than_allowed() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let address = format!("{}large", fake.base_url());
+        let mut large = vec![0; MOST_PICTURE_BYTES];
+        fake.reply("large".to_owned(), 200, &[], &large);
+        assert!(download(&client, &address).await.unwrap().is_some());
+        large.push(0);
+        fake.reply("large".to_owned(), 200, &[], &large);
+        let refused = download(&client, &address).await.unwrap_err();
+        assert_eq!(refused.to_string(), "Tin Weather's reply was too large");
+    }
+
+    #[tokio::test]
+    async fn reply_that_says_it_is_too_large_is_not_read() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let json = [("Content-Type", "application/json")];
+        fake.reply("over".to_owned(), 200, &json, "1".repeat(1025));
+        // Its body never comes.
+        let _held = fake.cut("over");
+        let refused = get(&client, "over").await.unwrap_err();
+        assert_eq!(refused.to_string(), "Tin Weather's reply was too large");
+        assert!(refused.is_unreadable());
+        assert_eq!(fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reply_that_does_not_say_its_size_is_no_larger_than_allowed() {
+        let fake = fake();
+        let client = Client::on_loopback(&TIN_WEATHER, &fake.base_url(), None).unwrap();
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Transfer-Encoding", "chunked"),
+        ];
+        for (path, bytes) in [("most", 1024), ("over", 1025)] {
+            let body = format!("{bytes:x}\r\n{}\r\n0\r\n\r\n", "1".repeat(bytes));
+            fake.reply(path.to_owned(), 200, &headers, body);
+        }
+        assert_eq!(get(&client, "most").await.unwrap().body.len(), 1024);
+        let refused = get(&client, "over").await.unwrap_err();
+        assert_eq!(refused.to_string(), "Tin Weather's reply was too large");
     }
 
     /// 1,024 and 1,025 of the digit 1, compressed: `gzip -9n`.

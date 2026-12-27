@@ -1,0 +1,30 @@
+[package]
+name = "ritornel-itunes"
+description = "iTunes as a picture source: asks it for an album's covers by barcode or by names."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A client that asks nothing beyond loopback, for tests. Nothing else turns it
+# on.
+fake = ["ritornel-source/fake"]
+
+[dependencies]
+ritornel-source = { workspace = true, features = ["client"] }
+# A reply is read into types. The workspace already builds these versions.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Names are compared without their accents. The workspace already builds this
+# version.
+unicode-normalization = "=0.1.25"
+# Names are written into an address. reqwest builds this version.
+url = "2.5.8"
+
+[dev-dependencies]
+ritornel-source = { workspace = true, features = ["fake"] }
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

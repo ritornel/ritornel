@@ -11,6 +11,9 @@
 //! [`DiscSource`](ritornel_source::DiscSource): it reads the reply to that
 //! same disc lookup here ([`read_disc`]), for what tells an album by it.
 //!
+//! [`CoverArtArchive`] is another service, asked by MusicBrainz's IDs through a
+//! client of its own.
+//!
 //! What leaves the machine is the disc ID or release ID and the fixed
 //! inclusions, under a User-Agent that names Ritornel and its version and
 //! nothing about who runs it.
@@ -27,6 +30,7 @@
     )
 )]
 
+mod covers;
 mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -41,6 +45,7 @@ pub use ritornel_source::client::USER_AGENT;
 use ritornel_source::{BoxFuture, Catalogue, Description, Error, Priority, Question, Reply};
 use serde_json::Value;
 
+pub use crate::covers::CoverArtArchive;
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};
 pub use crate::server::{Server, ServerError};
@@ -442,6 +447,18 @@ mod tests {
         );
         let page = lookup(&musicbrainz).await.unwrap_err();
         assert_eq!(page.to_string(), "MusicBrainz's reply (200) was not JSON");
+    }
+
+    #[tokio::test]
+    async fn script_is_neither_a_disc_nor_word_that_there_is_none() {
+        let fake = FakeMusicBrainz::start();
+        let musicbrainz = MusicBrainz::on_loopback(&fake.base_url()).unwrap();
+        for status in [200, 404] {
+            fake.reply_as(DISC, status, "text/javascript", r#"{"error":"Not Found"}"#);
+            let failed = lookup(&musicbrainz).await.unwrap_err();
+            let why = format!("MusicBrainz's reply ({status}) was not JSON");
+            assert_eq!(failed, Error::source(why));
+        }
     }
 
     #[tokio::test]

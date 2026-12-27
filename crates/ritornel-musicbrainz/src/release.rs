@@ -487,7 +487,7 @@ impl Relation {
 }
 
 /// Whether text is a MusicBrainz ID: a UUID in its usual form.
-fn is_mbid(text: &str) -> bool {
+pub(crate) fn is_mbid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(at, byte)| match at {
             8 | 13 | 18 | 23 => byte == b'-',
