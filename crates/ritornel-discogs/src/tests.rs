@@ -315,34 +315,29 @@ async fn listener_goes_before_the_background() {
     let discogs = Arc::new(discogs(&fake));
     let release = |id: u64, priority| {
         let discogs = Arc::clone(&discogs);
-        tokio::spawn(async move {
+        async move {
             let release = ExternalId::new(RELEASE, id.to_string());
             discogs.release_credits(&release, priority).await.unwrap();
-        })
+        }
     };
-    let editions = |priority| {
-        let discogs = Arc::clone(&discogs);
-        tokio::spawn(async move { list(&discogs, ALBUM, priority).await.map(drop).unwrap() })
-    };
-    // All queue behind the first, which has no reply yet.
     let held = fake.hold(MOSS);
-    let mut asked = vec![release(MOSS, Background)];
+    let first = tokio::spawn(release(MOSS, Background));
     until("asked for the first", || fake.seen().len() == 1).await;
-    asked.extend([
+    // Poll in order before releasing the first request. The newer of the
+    // two explicit requests goes first, then the older, then background.
+    let (_, editions, _, _) = tokio::join!(
+        biased;
         release(FERN, Background),
-        editions(Interactive),
+        list(&discogs, ALBUM, Interactive),
         release(GLASS, Interactive),
-    ]);
-    // Each joins the queue when first run.
-    tokio::task::yield_now().await;
-    drop(held);
-    for asking in asked {
-        asking.await.unwrap();
-    }
+        async { drop(held) },
+    );
+    first.await.unwrap();
+    editions.unwrap();
     let expected = [
         format!("/releases/{MOSS}"),
-        format!("/masters/{ALBUM}/versions?page=1&per_page=100"),
         format!("/releases/{GLASS}"),
+        format!("/masters/{ALBUM}/versions?page=1&per_page=100"),
         format!("/releases/{FERN}"),
     ];
     assert_eq!(paths(&fake), expected);

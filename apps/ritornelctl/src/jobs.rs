@@ -157,6 +157,24 @@ fn counted(job: &Job) -> String {
     }
 }
 
+/// How far a job got, in words for its kind. An import and a prune keep no
+/// counts, so nothing is said of them.
+fn summary(job: &Job) -> String {
+    let (done, failed) = match job.kind.as_str() {
+        "scan" => ("read", "unreadable"),
+        "lastfm.sync" => return format!("{} scrobbles read", counted(job)),
+        "identify" => ("albums looked up", "failed"),
+        "credits" => ("credits looked up", "failed"),
+        "devices.sync" => ("changes made", "failed"),
+        "transcode.encode" => ("tracks processed", "failed"),
+        "transcode.prune" | "imports.dryRun" | "imports.apply" | "imports.undo" => {
+            return String::new();
+        }
+        _ => ("done", "failed"),
+    };
+    format!("{} {done}, {} {failed}", counted(job), job.failed)
+}
+
 /// The jobs, newest first, one a line.
 fn render_list(list: &JobsList) -> String {
     if list.jobs.is_empty() {
@@ -166,14 +184,14 @@ fn render_list(list: &JobsList) -> String {
         .iter()
         .map(|job| {
             let kind = server::safe_text(&job.kind);
-            format!(
-                "{}  {}{:<11}{} read, {} unreadable\n",
+            let line = format!(
+                "{}  {}  {:<11}{}",
                 job.job_id,
-                server::pad_right(&kind, 6),
+                server::pad_right(&kind, 4),
                 job.state.as_str(),
-                counted(job),
-                job.failed
-            )
+                summary(job)
+            );
+            format!("{}\n", line.trim_end())
         })
         .collect()
 }
@@ -194,13 +212,22 @@ pub(crate) fn render(detail: &JobDetail) -> String {
         let tenths = (finished - started).max(0) / 100;
         lines.push(("Took", format!("{}.{} s", tenths / 10, tenths % 10)));
     }
-    if job.kind == "lastfm.sync" {
-        if job.sync.is_none() {
-            lines.push(("Scrobbles read", counted(job)));
+    match job.kind.as_str() {
+        "scan" => {
+            lines.push(("Files read", counted(job)));
+            lines.push(("Bytes read", size(job.bytes)));
         }
-    } else {
-        lines.push(("Files read", counted(job)));
-        lines.push(("Bytes read", size(job.bytes)));
+        "lastfm.sync" if job.sync.is_none() => lines.push(("Scrobbles read", counted(job))),
+        "lastfm.sync" => {}
+        _ => {
+            let summary = summary(job);
+            if !summary.is_empty() {
+                lines.push(("Progress", summary));
+            }
+            if job.bytes > 0 {
+                lines.push(("Bytes written", size(job.bytes)));
+            }
+        }
     }
     if let Some(scan) = &job.scan {
         lines.extend([
@@ -602,6 +629,91 @@ pub(crate) mod tests {
         };
         let end = "\nCould not be looked up:\n  release_1  Tin Weather: no reply (disc_id)\n";
         assert!(render(&detail).ends_with(end), "{}", render(&detail));
+    }
+
+    #[test]
+    fn each_kind_is_listed_in_its_own_words() {
+        for (kind, said) in [
+            ("scan", "4 of 9 read, 2 unreadable"),
+            ("lastfm.sync", "4 of 9 scrobbles read"),
+            ("identify", "4 of 9 albums looked up, 2 failed"),
+            ("credits", "4 of 9 credits looked up, 2 failed"),
+            ("devices.sync", "4 of 9 changes made, 2 failed"),
+            ("transcode.encode", "4 of 9 tracks processed, 2 failed"),
+            ("a.newer.kind", "4 of 9 done, 2 failed"),
+        ] {
+            let job = Job {
+                kind: kind.to_owned(),
+                state: JobState::Running,
+                done: 4,
+                total: Some(9),
+                failed: 2,
+                ..job()
+            };
+            let id = job.job_id;
+            assert_eq!(
+                render_list(&JobsList { jobs: vec![job] }),
+                format!("{id}  {kind}  running    {said}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn kinds_without_counts_claim_none() {
+        for kind in [
+            "transcode.prune",
+            "imports.dryRun",
+            "imports.apply",
+            "imports.undo",
+        ] {
+            let job = Job {
+                kind: kind.to_owned(),
+                done: 0,
+                total: None,
+                bytes: 0,
+                failed: 0,
+                scan: None,
+                ..job()
+            };
+            let id = job.job_id;
+            assert_eq!(
+                render_list(&JobsList {
+                    jobs: vec![job.clone()]
+                }),
+                format!("{id}  {kind}  succeeded\n")
+            );
+            let detail = JobDetail {
+                transcodes: Vec::new(),
+                job,
+                failed_items: Vec::new(),
+            };
+            let shown = render(&detail);
+            assert!(shown.ends_with("Took              12.3 s\n"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn device_sync_shows_changes_and_bytes_written() {
+        let detail = JobDetail {
+            transcodes: Vec::new(),
+            job: Job {
+                kind: "devices.sync".to_owned(),
+                done: 4,
+                total: Some(9),
+                bytes: 3 << 20,
+                failed: 2,
+                scan: None,
+                ..job()
+            },
+            failed_items: Vec::new(),
+        };
+        let shown = render(&detail);
+        assert!(
+            shown.ends_with(
+                "Progress          4 of 9 changes made, 2 failed\nBytes written     3.0 MiB\n"
+            ),
+            "{shown}"
+        );
     }
 
     #[test]

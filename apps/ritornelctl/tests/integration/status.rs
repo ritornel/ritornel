@@ -91,7 +91,7 @@ fn status_prints_what_the_running_server_reports_and_fails_once_it_has_stopped()
             ("Server version", env!("RITORNEL_VERSION_DISPLAY")),
             ("Contract version", contract.as_str()),
             ("SQLite version", "3.54.1"),
-            ("Server schema", "3"),
+            ("Server schema", "4"),
         ]
     );
     assert_eq!(facts[7], ("Library", "none"));
@@ -137,7 +137,7 @@ fn status_prints_what_the_running_server_reports_and_fails_once_it_has_stopped()
                 "server": env!("RITORNEL_VERSION_DISPLAY"),
                 "contract": ritornel_client::contract::CONTRACT_VERSION,
                 "sqlite": "3.54.1",
-                "serverSchema": 3,
+                "serverSchema": 4,
             },
             "freeDisk": { "dataBytes": free },
             "logPath": logs_dir.to_str().unwrap(),
@@ -251,7 +251,7 @@ fn library_create_makes_the_running_server_a_hub_and_a_second_one_is_refused() {
     assert_eq!(
         shown[6..10],
         [
-            ("Server schema", "3"),
+            ("Server schema", "4"),
             ("Library schema", library_schema_text.as_str()),
             ("Library ID", library_id),
             ("Library revision", "1"),
@@ -311,6 +311,34 @@ fn library_create_prints_its_receipt_as_json_when_asked() {
         (&json["status"], &json["libraryRevision"]),
         (&"done".into(), &1.into())
     );
+    let stopped = server.end("TERM");
+    assert_eq!(stopped.code, Some(0), "{stopped:?}");
+}
+
+#[test]
+fn library_watch_is_kept_until_changed() {
+    let scratch = scratch();
+    let data_dir = scratch.data_dir();
+    let dir = data_dir.to_str().unwrap();
+    let server = start(&data_dir);
+    let created = run(ritornelctl(&["library", "create", "--data-dir", dir]));
+    assert_eq!(created.code, Some(0), "{created:?}");
+
+    let watch = |state: &str| run(ritornelctl(&["library", "watch", state, "--data-dir", dir]));
+    let off = watch("off");
+    let [("Watching", said)] = facts(&off)[..] else {
+        panic!("{off:?}");
+    };
+    assert!(said.starts_with("off: "), "{said}");
+    let shown = |of: &str| -> Value {
+        let read = status(&data_dir, &["--json"]);
+        serde_json::from_str::<Value>(&read.stdout).unwrap()["watch"][of].clone()
+    };
+    assert_eq!(shown("enabled"), false);
+
+    let on = watch("on");
+    assert_eq!(facts(&on)[0], ("Watching", "on"));
+    assert_eq!(shown("enabled"), true);
     let stopped = server.end("TERM");
     assert_eq!(stopped.code, Some(0), "{stopped:?}");
 }

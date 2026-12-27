@@ -106,7 +106,8 @@ async fn small_cover_shows_while_a_service_is_waited_for() {
 async fn small_cover_shows_while_a_service_rests() {
     let mut rig = with_fronts(&[("1", RED, SMALL)]).await;
     let failed: Result<(), _> = Err(SourceError::source("iTunes failed"));
-    let outages = (0..5).filter_map(|_| note_answer(&rig.core, "itunes", false, &failed));
+    let outages =
+        (0..5).filter_map(|_| note_answer(&rig.core, "itunes", false, failed.as_ref().err()));
     assert_eq!(outages.count(), 1);
     rig.start();
     until("covered", || rig.source(1).is_some()).await;

@@ -927,6 +927,17 @@ enum LibraryCommand {
     Create(ServerArgs),
     /// Show library contents and scan statistics.
     Stats(ServerArgs),
+    /// Turn automatic scans of changed folders on or off.
+    Watch(WatchArgs),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct WatchArgs {
+    /// `on` or `off`.
+    #[arg(value_name = "state")]
+    pub(crate) state: String,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
@@ -1477,6 +1488,7 @@ fn try_run(
         Command::Export(args) => export::export(&args, env, out),
         Command::Library(LibraryCommand::Create(args)) => library::create(&args, env, out),
         Command::Library(LibraryCommand::Stats(args)) => library::stats(&args, env, out),
+        Command::Library(LibraryCommand::Watch(args)) => library::watch(&args, env, out),
         Command::Scan(args) => scan::scan(&args, env, out),
         Command::Images(ImagesCommand::Import(args)) => artists::pictures(&args, env, out),
         Command::Jobs(args) => jobs::jobs(&args, env, out),
@@ -1688,6 +1700,18 @@ mod tests {
                 json: true
             }))
         );
+        assert_eq!(
+            parse(args(&["library", "watch", "off", "--json"]))
+                .unwrap()
+                .command,
+            Command::Library(LibraryCommand::Watch(WatchArgs {
+                state: "off".to_owned(),
+                server: ServerArgs {
+                    data_dir: None,
+                    json: true
+                }
+            }))
+        );
         // What is wrong with these is known before any server is looked
         // for.
         for (line, message) in [
@@ -1701,6 +1725,7 @@ mod tests {
             ),
             (&["jobs", "--cancel"], "--cancel needs a job's ID"),
             (&["jobs", "not-an-id"], "that is not a job's ID"),
+            (&["library", "watch", "maybe"], "watch is `on` or `off`"),
         ] {
             let (code, out, err) = program(line);
             assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{line:?}");

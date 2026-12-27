@@ -235,7 +235,7 @@ impl AlbumSource for MusicBrainz {
         title: &'a str,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>> {
-        Box::pin(async move {
+        self.client.operation(async move {
             let path = search_path(artist, title)
                 .ok_or_else(|| Error::source("MusicBrainz is searched only for a name"))?;
             read_with(self.client.join_search(priority), path, read_search).await
@@ -248,7 +248,7 @@ impl AlbumSource for MusicBrainz {
         offset: u32,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<AlbumReleases>, Error>> {
-        Box::pin(async move {
+        self.client.operation(async move {
             if !self.takes_album(album) {
                 let why = "MusicBrainz is asked for an album only by its release group's ID";
                 return Err(Error::source(why));
@@ -271,7 +271,6 @@ async fn read_with<T: Send + 'static>(
     read: impl FnOnce(&Reply) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
-    drop(lookup);
     tokio::task::spawn_blocking(move || read(&reply))
         .await
         .map_err(|_| Error::source("MusicBrainz reply task stopped"))?

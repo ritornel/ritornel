@@ -323,6 +323,12 @@ pub struct CreditDescription {
 
 /// A service that knows who made a release.
 pub trait CreditSource: fmt::Debug + Send + Sync {
+    /// The allowance used by this web service, if it has one.
+    #[cfg(feature = "client")]
+    fn gate(&self) -> Option<&crate::client::Gate> {
+        None
+    }
+
     /// What it is, and the limits it keeps to.
     fn description(&self) -> &Description;
 

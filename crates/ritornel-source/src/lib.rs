@@ -247,12 +247,17 @@ pub struct Description {
     pub backoff: &'static [Duration],
 }
 
+/// How long a listener's request waits at most before it is sent.
+pub const LISTENER_WAITS: Duration = Duration::from_secs(20);
+
 /// Who waits for an answer. A service's client gives its next request to the
 /// first, in this order, that has one waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// A listener.
+    /// Asked explicitly by a listener.
     Interactive,
+    /// An album or artist in view.
+    InView,
     /// Nobody: work the core does by itself.
     Background,
 }
@@ -284,6 +289,12 @@ pub struct Reply {
 /// its replies say is read by the core, so that a reply kept once can be
 /// read again without the plugin or the network.
 pub trait Catalogue: fmt::Debug + Send + Sync {
+    /// The allowance used by this web service, if it has one.
+    #[cfg(feature = "client")]
+    fn gate(&self) -> Option<&crate::client::Gate> {
+        None
+    }
+
     /// What it is, and the limits it keeps to.
     fn description(&self) -> &Description;
     /// The question about a CD with this disc ID, as this catalogue asks it.
@@ -319,6 +330,10 @@ pub struct Error {
 /// What asking the same again later would not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lasting {
+    /// `sent` says whether the service itself refused it.
+    Held {
+        sent: bool,
+    },
     Denied,
     Unreadable,
     TooLarge,
@@ -334,6 +349,24 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    /// The request is on hold, for this long if that is known: the hub or the
+    /// service's cooldown is in its way.
+    pub fn held(retry_after: Option<Duration>) -> Self {
+        Self {
+            lasting: Some(Lasting::Held { sent: false }),
+            busy: retry_after.is_some(),
+            retry_after,
+            ..Self::source("lookup on hold")
+        }
+    }
+
+    /// Whether the request is to be asked again once [`retry_after`](Self::retry_after)
+    /// is over. Also the one whose refusal began the cooldown is on hold, so none
+    /// of them is a failure of what was asked for.
+    pub fn is_held(&self) -> bool {
+        matches!(self.lasting, Some(Lasting::Held { .. }))
+    }
+
     /// An error of the source.
     pub fn source(message: impl Into<String>) -> Self {
         Self {

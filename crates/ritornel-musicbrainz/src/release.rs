@@ -484,9 +484,13 @@ pub(crate) fn identity(scheme: &str, id: &str) -> Option<ExternalId> {
     is_mbid(id).then(|| ExternalId::new(scheme, id.to_ascii_lowercase()))
 }
 
-/// Over the client and the limiter that disc lookups use, so stopping
+/// Over the client and the gate that disc lookups use, so stopping
 /// either stops both.
 impl CreditSource for MusicBrainz {
+    fn gate(&self) -> Option<&ritornel_source::client::Gate> {
+        Some(self.client.gate())
+    }
+
     fn description(&self) -> &Description {
         &self.description
     }
@@ -508,7 +512,7 @@ impl CreditSource for MusicBrainz {
         release: &'a ExternalId,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Option<ReleaseCredits>, Error>> {
-        Box::pin(self.ask_release(release, priority))
+        self.client.operation(self.ask_release(release, priority))
     }
 
     fn stop(&self) {
@@ -541,7 +545,6 @@ impl MusicBrainz {
         let path = format!("release/{}?inc={RELEASE_INCLUDES}&fmt=json", release.value);
         let mut lookup = self.client.join(priority);
         let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
-        drop(lookup);
         if is_not_found(&reply)? {
             return Ok(None);
         }
@@ -1297,32 +1300,33 @@ mod tests {
         let source = Arc::new(MusicBrainz::on_loopback(&fake.base_url()).unwrap());
         let disc = |id: &'static str, priority| {
             let source = Arc::clone(&source);
-            tokio::spawn(async move {
+            async move {
                 let catalogue: &dyn ritornel_source::Catalogue = &*source;
                 catalogue.ask(&catalogue.disc(id), priority).await.unwrap();
-            })
+            }
         };
         let release = |number, priority| {
             let source = Arc::clone(&source);
-            tokio::spawn(async move {
+            async move {
                 let release = ExternalId::new(RELEASE, mbid(number));
                 source.release_credits(&release, priority).await.unwrap();
-            })
+            }
         };
-        // All queue behind the first, which has no reply yet.
         let held = fake.hold(MOSS);
-        let mut asked = vec![disc(MOSS, Background)];
+        let first = tokio::spawn(disc(MOSS, Background));
         until("asked for the first", || fake.seen().len() == 1).await;
-        asked.push(release(1, Background));
-        asked.push(disc(FERN, Background));
-        asked.push(release(2, Interactive));
-        // Each joins the queue when first run.
-        tokio::task::yield_now().await;
-        drop(held);
-        for asking in asked {
-            asking.await.unwrap();
-        }
-        let ids = [MOSS, &mbid(2), &mbid(1), FERN];
+        // Poll both background requests and the listener before opening
+        // the queue. The newer background disc precedes the older release.
+        tokio::join!(
+            biased;
+            release(1, Background),
+            disc(FERN, Background),
+            release(2, Interactive),
+            async { drop(held) },
+        );
+        first.await.unwrap();
+        let ids = [MOSS, &mbid(2), FERN, &mbid(1)];
+        assert_eq!(fake.seen().len(), ids.len());
         for (seen, id) in fake.seen().iter().zip(ids) {
             assert!(seen.path.contains(id), "{} is not about {id}", seen.path);
         }

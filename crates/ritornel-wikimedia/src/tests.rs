@@ -395,3 +395,15 @@ async fn stopping_ends_both_lookups() {
     }
     assert_eq!(fake.seen(), []);
 }
+
+#[tokio::test]
+async fn wikidata_wait_also_holds_commons() {
+    let fake = fake();
+    let source = wikimedia(&fake);
+    fake.refuse_once(CLAIMS.to_owned(), 429, &[("Retry-After", "3600")]);
+    for key in [item("Q42"), file("Moss.jpg")] {
+        let error = source.offers(&key, Interactive).await.unwrap_err();
+        assert!(error.retry_after().unwrap() > Duration::from_secs(3500));
+    }
+    assert_eq!(fake.seen().len(), 1);
+}

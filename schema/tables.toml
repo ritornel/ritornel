@@ -141,6 +141,33 @@ secret_columns = []
 ops_public_columns = ["content_hash", "pixel_hash", "mime_type", "width", "height", "size_bytes", "created_at_ms", "last_used_at_ms"]
 path_redacted_columns = []
 
+[server.provider_pause]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["provider"]
+path_redacted_columns = []
+
+[server.provider_wait]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["bucket", "cause", "until_ms"]
+path_redacted_columns = []
+
+[server.provider_attempt]
+role = "durable_mutable"
+layer = "bookkeeping"
+backup = true
+replica = false
+secret_columns = []
+ops_public_columns = ["subject", "provider", "operation", "input_version", "failed_at_ms", "failure", "retry_at_ms"]
+path_redacted_columns = ["failure"]
+
 # --- library.db base tables (excluding FTS5 shadow tables `search_text_*`) ---
 
 [library.schema_migration]

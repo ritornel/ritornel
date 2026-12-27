@@ -899,6 +899,184 @@ async fn refused_match_ends_a_request_that_waits_out_a_rest() {
     rig.stop().await;
 }
 
+#[tokio::test]
+async fn provider_cooldown_leaves_credits_pending_until_reset() {
+    let mut rig = Rig::new(1, With::Token);
+    let first = edition(1, 1);
+    rig.discogs.refuse(first, 429, &[("Retry-After", "120")]);
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    rig.settled(1).await;
+    assert_eq!(rig.asked_discogs(), [release(first)]);
+    assert!(
+        rig.jobs()
+            .iter()
+            .all(|job| job.state == JobState::Succeeded)
+    );
+    assert!(
+        !lock(&rig.core.crediting().trouble)
+            .rests
+            .contains_key("discogs")
+    );
+    rig.discogs.release(first, &printed(1, first, 3));
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("editions after reset", || rig.editions(1).is_some()).await;
+    rig.stop().await;
+}
+
+/// Discogs asks for a rest, again and again, with an album answered in between. What
+/// the first job left of the albums is no new work.
+#[tokio::test]
+async fn repeated_cooldowns_leave_one_job() {
+    let mut rig = Rig::new(3, With::Token);
+    let headers = [("Retry-After", "120")];
+    for n in 1..=3 {
+        rig.discogs.refuse(edition(n, 1), 429, &headers);
+    }
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    rig.settled(3).await;
+    let jobs = rig.jobs().len();
+    let mut asked = rig.asked_discogs().len();
+    assert_eq!(asked, 1);
+    let mut answered = 0;
+    for round in 0..6 {
+        // Every other time the album that was refused is answered, and the next one
+        // is refused.
+        if round % 2 == 1 {
+            let refused = rig.asked_discogs().pop().unwrap();
+            let is_of = |n: &u64| refused == release(edition(*n, 1));
+            let n = (1..=3).find(is_of).unwrap();
+            let of = u32::try_from(n).unwrap();
+            rig.discogs
+                .release(edition(n, 1), &printed(of, edition(n, 1), 3));
+            answered += 1;
+        }
+        rig.pass_time(Duration::from_secs(121)).await;
+        let all_in = answered == 3;
+        until("tried again", || {
+            let is_asked = rig.asked_discogs().len() > asked;
+            let covered = (1..=3).filter(|n| rig.editions(*n).is_some()).count();
+            is_asked && covered == answered
+        })
+        .await;
+        rig.settled(3).await;
+        asked = rig.asked_discogs().len();
+        assert_eq!(rig.jobs().len(), jobs, "round {round}");
+        let failed = lock(&rig.core.crediting().trouble).failed.len();
+        assert_eq!(failed, 0);
+        assert_eq!(is_complete(&rig), all_in);
+    }
+    assert!(lock(&rig.core.crediting().trouble).deferred.is_empty());
+    rig.stop().await;
+}
+
+/// The refusal that begins a cooldown is the fifth in a row, so it is an outage: the
+/// job says so, and what it left has a job once Discogs answers.
+#[tokio::test]
+async fn outage_goes_before_a_cooldown() {
+    let mut rig = Rig::new(3, With::Token);
+    for n in 1..=3 {
+        rig.discogs
+            .refuse(edition(n, 1), 429, &[("Retry-After", "120")]);
+    }
+    let failed = SourceError::source("Discogs failed");
+    for _ in 0..4 {
+        note_answer(&rig.core, "discogs", false, Some(&failed));
+    }
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    rig.settled(3).await;
+    let jobs = rig.jobs();
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 0));
+    let why = jobs[0].error.clone().unwrap();
+    assert!(why.contains("429"), "{why}");
+    assert!(lock(&rig.core.crediting().trouble).deferred.is_empty());
+    rig.pass_time(Duration::from_secs(121)).await;
+    assert_eq!(rig.asked_discogs().len(), 1);
+    // The first try after the hour begins a cooldown too, and is no recovery yet.
+    rig.pass_time(HOUR).await;
+    until("tried again", || rig.asked_discogs().len() == 2).await;
+    rig.settled(3).await;
+    assert_eq!(rig.jobs().len(), jobs.len());
+    for n in 1..=3 {
+        let id = edition(n.into(), 1);
+        rig.discogs.release(id, &printed(n, id, 3));
+    }
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
+    rig.settled(3).await;
+    assert_eq!(rig.jobs().len(), jobs.len() + 1);
+    rig.stop().await;
+}
+
+/// The first answer after an outage is the last that Discogs has quota for. What the
+/// outage left still has a job, once the cooldown ends.
+#[tokio::test]
+async fn recovery_that_spends_the_quota_still_has_a_job() {
+    let mut rig = Rig::new(3, With::Token);
+    let spent = [
+        ("Content-Type", "application/json"),
+        ("X-Discogs-Ratelimit-Remaining", "0"),
+        ("Retry-After", "120"),
+    ];
+    for n in 1..=3 {
+        rig.discogs.refuse(edition(n, 1), 404, &spent);
+    }
+    let failed = SourceError::source("Discogs failed");
+    for _ in 0..5 {
+        note_answer(&rig.core, "discogs", false, Some(&failed));
+    }
+    rig.start();
+    rig.settled(3).await;
+    let jobs = rig.jobs().len();
+    assert!(rig.asked_discogs().is_empty());
+    rig.pass_time(HOUR + Duration::from_secs(1)).await;
+    until("answered", || rig.asked_discogs().len() == 1).await;
+    rig.settled(3).await;
+    {
+        let trouble = lock(&rig.core.crediting().trouble);
+        assert!(!trouble.out.contains("discogs") && trouble.deferred.is_empty());
+    }
+    assert_eq!((rig.asked_discogs().len(), rig.jobs().len()), (1, jobs));
+    for n in 1..=3 {
+        let id = edition(n.into(), 1);
+        rig.discogs.release(id, &printed(n, id, 3));
+    }
+    rig.pass_time(Duration::from_secs(121)).await;
+    until("recovered", || (1..=3).all(|n| rig.editions(n).is_some())).await;
+    rig.settled(3).await;
+    assert_eq!(rig.jobs().len(), jobs + 1);
+    rig.stop().await;
+}
+
+/// The operator pauses Discogs while the request that begins a cooldown is under way.
+#[tokio::test]
+async fn pause_during_a_refusal_defers_no_album() {
+    let mut rig = Rig::new(3, With::Token);
+    let held = [1, 2, 3].map(|n| {
+        rig.discogs
+            .refuse(edition(n, 1), 429, &[("Retry-After", "120")]);
+        rig.discogs.hold(edition(n, 1))
+    });
+    rig.start();
+    until("asked Discogs", || !rig.asked_discogs().is_empty()).await;
+    let pause = |on| {
+        let paused = rig
+            .core
+            .with_stores(|stores| stores.server().pause_provider(Some("discogs"), on));
+        paused.unwrap().unwrap();
+    };
+    pause(true);
+    drop(held);
+    rig.settled(3).await;
+    let trouble = &rig.core.crediting().trouble;
+    assert!(lock(trouble).provider.contains_key("discogs"));
+    assert!(lock(trouble).deferred.is_empty());
+    assert_eq!(rig.asked_discogs().len(), 1);
+    rig.stop().await;
+}
+
 /// Failures in a row are counted from one job to the next.
 #[tokio::test]
 async fn failures_are_counted_across_jobs() {

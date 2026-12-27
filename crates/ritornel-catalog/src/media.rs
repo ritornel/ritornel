@@ -649,6 +649,91 @@ mod tests {
         );
     }
 
+    /// `a.mp3` with its tag replaced by one that holds `image` as the front
+    /// cover, which the tag says is a `declared`. ID3v2.2 says it in exactly
+    /// three letters, and later versions in a string of any length.
+    fn mp3_with_cover(version: u8, declared: &str, image: &[u8]) -> Vec<u8> {
+        let mp3 = std::fs::read(crate::fixtures().join("a.mp3")).unwrap();
+        let old = mp3[6..10]
+            .iter()
+            .fold(0, |size, byte| size << 7 | usize::from(*byte));
+        let mut body = vec![0];
+        body.extend(declared.as_bytes());
+        // The end of the declared type, the picture's kind, and no description.
+        body.extend(if version == 2 {
+            &[3, 0][..]
+        } else {
+            &[0, 3, 0]
+        });
+        body.extend(image);
+        let size = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let mut frame = Vec::new();
+        if version == 2 {
+            frame.extend(b"PIC");
+            frame.extend(&size[1..]);
+        } else {
+            frame.extend(b"APIC");
+            frame.extend(size);
+            frame.extend([0, 0]);
+        }
+        frame.extend(body);
+        let mut file = vec![b'I', b'D', b'3', version, 0, 0];
+        file.extend([21, 14, 7, 0].map(|shift| (frame.len() >> shift & 0x7f) as u8));
+        file.extend(frame);
+        file.extend(&mp3[10 + old..]);
+        file
+    }
+
+    /// The one picture read from such a file.
+    fn cover_read(version: u8, declared: &str, image: &[u8]) -> Picture {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = mp3_with_cover(version, declared, image);
+        std::fs::write(scratch.path().join("track.mp3"), file).unwrap();
+        let mut read = read_file(scratch.path(), "track.mp3", 0, 0, Vec::new());
+        assert!(read.error.is_none(), "{:?}", read.error);
+        assert_eq!(read.pictures.len(), 1, "{declared:?}");
+        read.pictures.remove(0)
+    }
+
+    const LEGACY_TYPES: [(u8, &str); 8] = [
+        (2, "JPG"),
+        (2, "PNG"),
+        (2, "jpg"),
+        (3, "JPG"),
+        (3, "PNG"),
+        (3, "jpg"),
+        (3, "png"),
+        (3, ""),
+    ];
+
+    #[test]
+    fn legacy_cover_types_are_read_by_the_image_bytes() {
+        for (format, mime) in [
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+            (image::ImageFormat::Png, "image/png"),
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(30, 20, image::Rgb([200, 40, 40]))
+                .write_to(&mut bytes, format)
+                .unwrap();
+            for (version, declared) in LEGACY_TYPES {
+                let cover = cover_read(version, declared, bytes.get_ref());
+                assert_eq!(cover.mime, mime, "{declared:?}");
+                assert!(COVER_TYPES.contains(&format!("'{}'", cover.mime)));
+                assert_eq!((cover.width, cover.height), (Some(30), Some(20)));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_cover_types_do_not_pass_other_bytes_as_images() {
+        for (version, declared) in LEGACY_TYPES {
+            let cover = cover_read(version, declared, b"not an image");
+            assert!(!COVER_TYPES.contains(&format!("'{}'", cover.mime)));
+            assert_eq!((cover.width, cover.height), (None, None), "{declared:?}");
+        }
+    }
+
     #[test]
     fn a_decoder_panic_while_measuring_color_keeps_track_intact() {
         let fixtures = crate::fixtures();

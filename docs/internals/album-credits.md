@@ -161,19 +161,20 @@ Whenever a match changes, the job looks at whether the album that it asks about 
 | gives the release | What the reader took from it, in place of anything before | When the reader is another version |
 | says that there is no such release or master | That there is none, or, where something was read before, only that it was asked | When the reader is another version |
 | gives a reply that the reader cannot read, or one that is too large | That it cannot be read, or, where something was read before, only that it was asked. The job names it. | When the reader is another version |
-| does not answer, is busy, gives pages of a list that do not fit together, or fails in any other way | Nothing | After an hour |
+| asks for a cooldown longer than 20 seconds | Nothing | When the cooldown ends |
+| does not answer, exhausts its retries, gives pages of a list that do not fit together, or fails in any other way | Nothing | After an hour |
 
 **What could be read once is never given up for less.** Only another reply that can be read takes its place, for as long as it can still be read itself.
 
 **Every reply is stored as it comes,** and what is left is worked out from what is stored. So a job that is cancelled, or cut off by a stop or a crash, loses the one request that was under way, and at Discogs the list of the album that it was at.
 
-**Failures** are remembered for as long as the server runs, and not by the job (`Trouble`):
+**Failures and service waits.** The worker tracks individual album failures in memory. The shared gate applies service waits across callers and restarts.
 
 - An album that a service failed for is listed by the job, once, by what it failed for last, and asked about again an hour later, after those that did not fail. A job that a stop or a crash cut off is finished by the next run of the server, and lists and counts only what failed in that run.
-- After five requests in a row without a usable answer, a service is left alone for an hour. The other goes on, and the job says why as it ends. Replies that cannot be read count here too, as a service that is out of order may send any.
+- After five operations in a row without a usable answer across all callers, the hub leaves that service alone for an hour. The other goes on, and the job says why as it ends. Replies that cannot be read count here too, as a service that is out of order may send any.
 - When Discogs refuses the token (401 or 403), nothing more is sent to it until the server starts again. The job and the log say so once, without the token. MusicBrainz goes on.
 
-A job ends once nothing can be asked now. **A job is made for new work alone.** What failed is tried again each hour without one (`try_again`), so an outage of a day leaves one job and not one for each hour. The same goes for all that a service is to be asked which was left alone, until it gives a usable answer. Then a job says how far the rest is. A job that a listener cancelled is followed by another after the hour.
+A job ends once nothing can be asked now. **A job is made for new work alone.** What failed is tried again each hour without one (`try_again`), so an outage of a day leaves one job and not one for each hour. The same goes for all that a service is to be asked which was left alone, until it gives a usable answer. Then a job says how far the rest is. An album that a cooldown leaves unfinished is no new work until nothing is left of it (`Trouble::deferred`), so a service that asks for one cooldown after another leaves one job too. A job that a listener cancelled is followed by another after the hour.
 
 ### What is stored
 

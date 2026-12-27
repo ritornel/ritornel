@@ -577,13 +577,13 @@ async fn service_that_is_down_is_left_alone() {
     let first = rig.asked();
     assert_eq!(first.len(), 5);
     // An hour later it goes on with those that were not tried, and gives up
-    // after one fewer, as the last before them got no answer either.
+    // after five more failed requests in the shared bucket.
     rig.pass_time(Duration::from_secs(3_601)).await;
-    rig.asked_times(9).await;
+    rig.asked_times(10).await;
     rig.waiting().await;
     rig.look_again().await;
     let all = rig.asked();
-    assert_eq!(all.len(), 9);
+    assert_eq!(all.len(), 10);
     assert_eq!(rig.jobs().len(), 1);
     assert!(
         all[5..7].iter().all(|path| !first.contains(path)),
@@ -726,9 +726,14 @@ async fn what_a_scan_adds_during_a_retry_has_a_job() {
     rig.rescan().await;
     drop(held);
     let jobs = rig.ended(2).await;
-    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Succeeded, 3));
-    // The retry had asked about one alone, and left the rest to the job.
-    assert_eq!(rig.asked().len(), 6);
+    // Two failures in the first job, one in the retry and two in the new
+    // job open the same circuit. The unasked release is not a failure.
+    assert_eq!((jobs[0].state, jobs[0].failed), (JobState::Failed, 2));
+    assert_eq!((jobs[0].done, jobs[0].total), (2, Some(3)));
+    assert_eq!(rig.asked().len(), 5);
+    rig.pass_time(RETRY_AFTER + Duration::from_secs(1)).await;
+    rig.asked_times(8).await;
+    assert_eq!(rig.jobs().len(), 2);
     rig.stop().await;
 }
 
@@ -1498,7 +1503,7 @@ async fn releases_that_always_fail_starve_no_other() {
     rig.start();
     rig.ended(1).await;
     rig.pass_time(Duration::from_secs(3_601)).await;
-    rig.asked_times(9).await;
+    rig.asked_times(10).await;
     rig.waiting().await;
     // The last two are well again, and every other fails for good.
     for id in &order[5..] {

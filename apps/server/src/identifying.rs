@@ -29,8 +29,8 @@ use tracing::{debug, warn};
 
 use crate::dispatch::{Core, lock, stopped};
 use crate::lookup_job::{
-    Doing, End, Handover, LOOK_EVERY, RETRY_AFTER, Running, UNANSWERED_IN_A_ROW, cancel_of,
-    carried, ended_by, finish, start_job,
+    Doing, End, Handover, LOOK_EVERY, RETRY_AFTER, Running, cancel_of, carried, ended_by, finish,
+    start_job,
 };
 
 /// The kind of the job, as it is stored.
@@ -97,6 +97,13 @@ impl Online {
             Ok(found) => found.into_stored(evidence, self.versions.clone()).map(Ok),
             Err(failed) => Ok(Err(failed)),
         }
+    }
+
+    fn blocked(&self, core: &Core) -> Option<Option<Instant>> {
+        let now = Instant::now();
+        let key = self.releases.description().key;
+        let opens = lock(&core.crediting().trouble).opens(now, key);
+        (opens != Some(now)).then_some(opens)
     }
 
     /// What each decision is made with.
@@ -222,6 +229,9 @@ enum Work {
     None,
     /// Releases that no job has had. A job was started, unless on hold.
     New,
+    /// The same, while the shared circuit is open, the service asks for a rest or
+    /// the operator has paused requests.
+    Blocked(Option<Instant>),
     /// Only what a job or a retry left.
     Left,
 }
@@ -280,6 +290,7 @@ async fn look_again(core: &Arc<Core>, policy: &Arc<Policy>, state: &mut State) -
             state.seen = Some(mark);
             state.retry_at = match work {
                 Work::None => None,
+                Work::Blocked(until) => until.max(hold),
                 Work::New => Some(hold.unwrap_or(in_an_hour)),
                 Work::Left => Some(state.retry_at.unwrap_or(in_an_hour)),
             };
@@ -327,6 +338,11 @@ fn look(
     for (release, evidence) in &pending {
         let had = left.get(release).map(|of| of.evidence);
         if had != Some(evidence.hashes()?) {
+            if let Some(online) = core.services.providers.online.as_ref()
+                && let Some(until) = online.blocked(core)
+            {
+                return Ok(Some((mark, Work::Blocked(until))));
+            }
             if !hold {
                 start_job(core, JOB)?;
             }
@@ -448,10 +464,14 @@ fn warn_failures(failures: &Failures) {
 /// Carries out a pass, and remembers what it left. Returns how it ended, and
 /// the releases that a lookup failed for, or nothing as the server stops.
 async fn carry(pass: Pass, state: &mut State) -> Option<(End, Failures)> {
+    let mut deferred = None;
     let (end, failed) = match carried(pass.run()).await {
         (End::Stopping, None) => return None,
         (end, None) => (end, BTreeMap::new()),
         (end, Some(pass)) => {
+            if matches!(end, End::Done) {
+                deferred = pass.deferred.values().copied().min();
+            }
             if let Some(mark) = pass.mark {
                 state.seen = Some(mark);
                 let had = std::mem::take(&mut state.left);
@@ -467,7 +487,8 @@ async fn carry(pass: Pass, state: &mut State) -> Option<(End, Failures)> {
         }
     };
     let is_done = matches!(end, End::Done) && failed.is_empty();
-    state.retry_at = (!is_done).then(|| Instant::now() + RETRY_AFTER);
+    let retry = (!is_done).then(|| Instant::now() + RETRY_AFTER);
+    state.retry_at = retry.into_iter().chain(deferred).min();
     Some((end, failed))
 }
 
@@ -486,6 +507,8 @@ struct Pass {
     /// The releases that a lookup failed for, and why. They are not tried
     /// again by this pass.
     failed: Failures,
+    /// Until when those are on hold that a cooldown keeps from being looked up.
+    deferred: BTreeMap<Id, Instant>,
     /// The decisions that are yet to be stored.
     batch: Arc<BTreeMap<Id, StoredDecision>>,
     /// When decisions were last stored, or this began.
@@ -506,6 +529,7 @@ impl Pass {
             left: BTreeMap::new(),
             pending: BTreeMap::new(),
             failed: BTreeMap::new(),
+            deferred: BTreeMap::new(),
             batch: Arc::default(),
             stored_at: Instant::now(),
         }
@@ -540,7 +564,11 @@ impl Pass {
         loop {
             let (mark, mut pending) = self.read().await?;
             self.have_read(mark, &pending)?;
-            pending.retain(|(id, _)| !self.failed.contains_key(id) && !self.batch.contains_key(id));
+            pending.retain(|(id, _)| {
+                !self.failed.contains_key(id)
+                    && !self.batch.contains_key(id)
+                    && !self.deferred.contains_key(id)
+            });
             self.running.progress.total = Some(self.running.progress.done + pending.len() as i64);
             self.running.save_progress().await?;
             let mut current = true;
@@ -588,7 +616,6 @@ impl Pass {
         if let Some(stop) = self.running.is_stopped() {
             return Err(stop);
         }
-        self.running.progress.done += 1;
         let mut end = Ok(());
         match found.map_err(|failed| End::Failed(failed.to_string()))? {
             Ok(decision) => {
@@ -599,16 +626,28 @@ impl Pass {
                 }
             }
             Err(Failed { step, error }) => {
+                let key = self.online.releases.description().key;
+                let now = Instant::now();
+                let opens = lock(&self.running.core.crediting().trouble).hub_opens(now, key);
+                if opens != Some(now) {
+                    end = Err(End::Failed(error.to_string()));
+                }
+                if error.is_held() {
+                    // An outage or a pause goes before a cooldown.
+                    let Some(wait) = error.retry_after().filter(|_| end.is_ok()) else {
+                        return Err(End::Failed(error.to_string()));
+                    };
+                    self.deferred.insert(release, now + wait);
+                    return Ok(());
+                }
                 debug!(release = %release, step, %error, "a release was not identified");
                 let album = evidence.album.names.first().map_or("", String::as_str);
                 self.running.progress.failed += 1;
-                if *unanswered >= UNANSWERED_IN_A_ROW {
-                    end = Err(End::Failed(error.to_string()));
-                }
                 self.failed
                     .insert(release, (album.to_owned(), Failed { step, error }));
             }
         }
+        self.running.progress.done += 1;
         self.running.save_progress().await?;
         end
     }
