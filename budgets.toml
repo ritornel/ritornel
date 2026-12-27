@@ -156,13 +156,13 @@
 # when a source is asked again in the domain (24), the replica's table and the word
 # for the change in the store (8), and the two services' own descriptions (4).
 # Reading the playing song again in one place takes 4 from playback.
-# Choosing an album's cover adds 2,463: the look at one album ahead of all else, how
+# Choosing an album's cover adds 2,479: the look at one album ahead of all else, how
 # far each service is, the download of a picked cover and the four calls in the
-# server (907), the choices in the ledger, what shows by them and what a choice
-# rests on in the catalogue (874), one tile for each picture in the engine (212),
+# server (918), the choices in the ledger, what shows by them and what a choice
+# rests on in the catalogue (879), one tile for each picture in the engine (212),
 # the types of the calls (213), the commands in ritornelctl (232), and what runs at
 # the end of a catalog projection in the store (25).
-max_shipped_loc = 247224
+max_shipped_loc = 247247
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -301,8 +301,8 @@ max_loc = 9749
 baseline_loc = 37911
 shipped = true
 # Fetching covers adds 908 (46281 -> 47189), which takes the rest of the allowance.
-# Choosing a cover adds 907: the look, the states, picked covers and the calls.
-max_loc = 48093
+# Choosing a cover adds 918: the look, the states, picked covers and the calls.
+max_loc = 48107
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -387,8 +387,8 @@ shipped = true
 # Which albums a cover is wanted for, the check of a late answer or picture,
 # hiding a cover, also when its match is undone or replaced, where one comes from,
 # and which releases are still to be identified add 290.
-# Choices of a cover, what shows by them, and one download for one picture add 874.
-max_loc = 18387
+# Choices of a cover, what shows by them, and one download for one picture add 879.
+max_loc = 18396
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

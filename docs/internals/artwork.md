@@ -59,7 +59,7 @@ A choice is a row of `curation_decision` of the kind `cover_choice`, written as 
 | `releaseId` | The release that had them then. No choice is found by it |
 | `choice` | `picture`, or `none` for no cover |
 | `over` | The hash of the files' own art that it was made over. Left out where they had none |
-| `source`, `asset`, `address` | The service, its own name for the picture, and where that is. They are enough to download it again with no offer left |
+| `source`, `asset`, `address` | The service, its own name for the picture, and where that is. They are enough to download it again with no offer left. `address` may be left out |
 | `credit`, `link`, `editionUnsure` | What is shown with it |
 | `hash`, `width`, `height`, `foundBy` | The bytes that were picked, and what found them. Each may be left out |
 
@@ -68,6 +68,7 @@ A choice is a row of `curation_decision` of the kind `cover_choice`, written as 
 **What shows is projected** into `artwork_display`, as a row with `override_own = 1` (`project_choices`): in the transaction of every choice, in that of every catalog projection (`ProjectedHook`), as a scan may have changed the files or their art, and at start.
 
 - **Nothing replaces a pick.** While the cache does not have its bytes, the row names no picture and the album shows none. The task downloads it by what the record says, whether its match stands and its offer is there or not. A service that cannot be reached is tried again after an hour. One that has the picture no more is not asked again in this run, unless a listener looks. `pickState` of `artwork.offers` says what is in the way.
+- **A pick may outlive its address or its service.** One whose record has no `address`, or whose `source` this version does not know, shows for as long as the cache or a file has its bytes. After that nobody is asked for it and its `pickState` is `not_there`. The choice still stands, with its credit, and undoing it works as ever.
 - **The cache keeps what was picked,** also while the choice waits. Which picture that is stands in an offer of its own, with the `key_kind` `picked` and the ID of the choice as its key (`PICKED`), for as long as the choice stands and the cache or a file has the bytes. So a pick finds its picture again also when its record has no hash and its offer is gone. That offer is no tile, and no automatic cover rests on it. A choice that stands without one, in force or not, gets it back at start and after an undo if the cache has the bytes in its record (`Covers::show_held_picks`).
 - **A picture is had from the cache or from a file as it is now.** An `image` row that only an earlier revision of a file still has does not count (`HAS_A_FILE`).
 - **A refused match,** another one, or an offer that goes leaves the choice as it is.

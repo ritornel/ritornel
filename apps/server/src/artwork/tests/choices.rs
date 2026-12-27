@@ -1,6 +1,8 @@
 //! What a listener has an album show, and what becomes of that.
 
 use ritornel_contract::{ErrorCode, RpcError};
+use ritornel_engine::WriteRequest;
+use ritornel_engine::artwork::{CoverChoice, PickedCover};
 
 use super::*;
 
@@ -58,6 +60,37 @@ impl Rig {
         let mut of_source = tiles.filter(|tile| tile["sources"][0]["key"] == source);
         let tile = of_source.nth(nth).unwrap();
         self.chooses(json!({"type": "tile", "tileId": tile["tileId"]}))
+    }
+
+    /// Picks the second cover of the archive, as a record may have it that another
+    /// version wrote.
+    fn picks_as(&self, change: impl Fn(&mut PickedCover)) -> Value {
+        let album = serde_json::from_value(self.tile(1)["ref"].clone()).unwrap();
+        let picked = self.core.with_library(|server, library| {
+            let found = chooser(&self.core, server, library, album);
+            let Chooser { choices, tiles, .. } = found.unwrap().unwrap();
+            let mut picks = tiles.tiles.into_iter().filter_map(|tile| tile.pick);
+            let mut pick = picks.find(|pick| pick.asset == "2").unwrap();
+            pick.credit = Some("Data by Tin".to_owned());
+            pick.link = Some("https://tin.example/about/2".to_owned());
+            change(&mut pick);
+            let request = WriteRequest {
+                method: "test.choose",
+                command: None,
+                client: None,
+            };
+            let seen = (choices.record.of.release, choices.seen);
+            let finish = |_, _| String::new();
+            library.choose_cover(request, seen, CoverChoice::Picture(pick), None, finish)
+        });
+        picked.unwrap().unwrap();
+        self.chooser(1)["decisionId"].clone()
+    }
+
+    /// Stops it, and has the cache lose every picture, as after a restore.
+    async fn lose_pictures(&mut self) {
+        self.stop().await;
+        std::fs::remove_dir_all(self.scratch.path().join("data/cache/pictures")).unwrap();
     }
 
     fn undoes(&self, decision: &Value) -> Result<Value, RpcError> {
@@ -488,12 +521,92 @@ async fn picked_picture_that_is_offered_twice_is_chosen_once() {
     assert_eq!(rig.in_force().1, [true, false, false, false]);
 }
 
+/// Its match was refused, so nothing but the choice says what it is.
+#[tokio::test]
+async fn pick_without_an_address_shows_from_the_cache() {
+    let mut rig = choosing().await;
+    let decision = rig.picks_as(|pick| pick.address = None);
+    rig.refuse();
+    rig.settled().await;
+    rig.reopen(ON, "").await;
+    rig.start();
+    rig.settled().await;
+    assert!(is_near(rig.colour(1).await, GREEN));
+    let source = rig.page(1).cover_source.unwrap();
+    assert_eq!(source.credit.as_deref(), Some("Data by Tin"));
+    let offers = rig.chooser(1);
+    assert_eq!(
+        (&offers["decisionId"], &offers["pickState"]),
+        (&decision, &Value::Null)
+    );
+    let held = "SELECT coalesce(address, 'nowhere') FROM artwork_offer WHERE key_kind = 'picked'";
+    assert_eq!(rig.rows(held), ["nowhere"]);
+    rig.stop().await;
+}
+
+/// The cache has lost the picture of such a pick. The choice stands with its credit, and
+/// only the listener goes back to another.
+async fn stands_without_its_picture(change: impl Fn(&mut PickedCover), key: &str, name: &str) {
+    let mut rig = choosing().await;
+    let decision = rig.picks_as(change);
+    rig.refuse();
+    rig.settled().await;
+    rig.lose_pictures().await;
+    let asked = rig.fakes.asked_archive();
+    let stands = |rig: &Rig| {
+        assert_eq!(rig.page(1).tile.image_id, None);
+        let offers = rig.chooser(1);
+        assert_eq!(offers["inForce"], "picked");
+        assert_eq!(offers["pickState"], "not_there");
+        assert_eq!(offers["decisionId"], decision);
+        let tile = offers["tiles"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (&tile["tileId"], &tile["isChosen"]),
+            (&json!("picked"), &json!(true))
+        );
+        let source = json!([{"key": key, "name": name, "editionUnsure": false,
+            "credit": "Data by Tin", "creditUrl": "https://tin.example/about/2"}]);
+        assert_eq!(tile["sources"], source);
+    };
+    rig.reopen(OFF, "").await;
+    stands(&rig);
+    rig.reopen(ON, "").await;
+    rig.start();
+    rig.settled().await;
+    stands(&rig);
+    let services = rig.core.services.covers.clone().unwrap();
+    let left = plan(&rig.core, &services).unwrap();
+    assert_eq!((left.picks, left.asks_at), (Vec::new(), None));
+    rig.looked(1).await;
+    until("over", || *rig.core.artwork().looks.count().borrow() == 0).await;
+    rig.settled().await;
+    stands(&rig);
+    assert_eq!(rig.fakes.asked_archive(), asked);
+    rig.undoes(&decision).unwrap();
+    until("covered", || rig.source(1).is_some()).await;
+    assert_eq!(rig.in_force().0, "automatic");
+    assert!(is_near(rig.colour(1).await, BLUE));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn pick_without_an_address_stands_without_its_picture() {
+    let nowhere = |pick: &mut PickedCover| pick.address = None;
+    stands_without_its_picture(nowhere, "coverartarchive", "Cover Art Archive").await;
+}
+
+/// This version does not have the service, which is no switch that is off.
+#[tokio::test]
+async fn pick_of_an_unknown_source_stands_without_its_picture() {
+    let retired = |pick: &mut PickedCover| pick.source = "retired".to_owned();
+    stands_without_its_picture(retired, "retired", "retired").await;
+}
+
 impl Rig {
     /// Has the archive say that it has the second picture no more, which is picked, once
     /// the cache has lost it, and waits until it was asked for.
     async fn lose_second(&mut self) {
-        self.stop().await;
-        std::fs::remove_dir_all(self.scratch.path().join("data/cache/pictures")).unwrap();
+        self.lose_pictures().await;
         let gone = "2.png".to_owned();
         self.fakes.archive.reply(gone, 404, &[], "gone");
         self.reopen(ON, "").await;

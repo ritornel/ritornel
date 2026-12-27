@@ -31,8 +31,8 @@ pub(super) enum Tried {
     Picture {
         /// The source's own name for it.
         reference: String,
-        /// Where it is downloaded from.
-        address: String,
+        /// Where it is downloaded from, if that is known.
+        address: Option<String>,
     },
 }
 
@@ -200,6 +200,8 @@ fn ahead(
 ) -> Result<Option<Ahead>, Error> {
     let mut picks = library.missing_picks()?.into_iter();
     let pick = picks.find(|pick| pick.release == release && pick.picked.source == source);
+    // One without an address is nowhere to be had.
+    let pick = pick.filter(|pick| pick.picked.address.is_some());
     if let Some(pick) = pick.filter(|pick| !tried.contains(&Tried::pick(pick))) {
         return Ok(Some(Ahead::Pick(Box::new(pick))));
     }
@@ -352,8 +354,11 @@ mod tests {
         let (lane, count) = ((release, "tin"), looks.count());
         looks.begin(release, vec!["tin"]);
         assert_eq!(looks.new_lanes(), [lane]);
-        let (reference, address) = ("7".to_owned(), "https://tin.example/7".to_owned());
-        looks.note(lane, Tried::Picture { reference, address });
+        let picture = Tried::Picture {
+            reference: "7".to_owned(),
+            address: Some("https://tin.example/7".to_owned()),
+        };
+        looks.note(lane, picture);
         let had_tried = looks.tried(release, "tin").unwrap();
         looks.begin(release, vec!["tin"]);
         // It is the same lane.

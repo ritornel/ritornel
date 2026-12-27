@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use ritornel_contract::{AlbumRef, IMAGE_SIZES, IdentificationListParams, ListParams};
-use ritornel_domain::artwork::KeyKind;
+use ritornel_domain::artwork::{KeyKind, Picture};
 use ritornel_domain::identify::Identifier;
 use ritornel_playback::Catalog as _;
 
@@ -421,6 +421,49 @@ fn picture_that_is_lost_is_not_found_and_shows_no_longer() {
         assert_eq!(on_the_wall(&rig), Some(again));
         covers.render(&rig.library, &rig.server, again, 64).unwrap();
     }
+}
+
+/// Two keys found it, and neither says where it is. It never waits for a download, and
+/// it is not the same as one of its name that does.
+#[test]
+fn offer_without_an_address_takes_no_picture() {
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    let names = |value: &str| AskedBy {
+        value: value.to_owned(),
+        ..by(KeyKind::Names)
+    };
+    for value in ["a", "b"] {
+        let front = CoverOffer {
+            reference: "front".to_owned(),
+            address: None,
+            size: None,
+            credit: None,
+        };
+        let answer = CoverAnswer {
+            of: subject(&rig.library, release),
+            by: names(value),
+            cassette_only: false,
+            offers: vec![front],
+        };
+        assert!(rig.library.store_cover_answer(answer).unwrap());
+    }
+    let record = rig.library.cover_record(release).unwrap().unwrap();
+    let pictures = record.answers.iter().flat_map(|of| &of.offers);
+    let pictures: Vec<_> = pictures.map(|(_, picture)| *picture).collect();
+    assert_eq!(pictures, [Picture::Dropped; 2]);
+    let front = |value: &str| OfferId {
+        release,
+        by: names(value),
+        reference: "front".to_owned(),
+    };
+    let store = |value: &str| store(&rig, &covers, &front(value), png(80, [200, 30, 30]));
+    assert_eq!(store("a"), None);
+    assert_eq!(rig.one("SELECT count(*) FROM image"), "0");
+    answer_by(&rig.library, release, names("c"), &["front"]);
+    assert!(store("c").is_some());
+    let status = "SELECT status FROM artwork_offer ORDER BY lookup_key";
+    assert_eq!(rig.rows(status), ["pending", "pending", "stored"]);
 }
 
 /// The cache has lost a picture, or a part of it, that the library has as stored.

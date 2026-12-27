@@ -128,7 +128,8 @@ const STATUSES: [(&str, Picture); 3] = [
 pub(crate) const PICKED: &str = "picked";
 
 /// The offers of a release that wait for the same download as the one of row `?1`: a
-/// service may tell of one picture by several keys.
+/// service may tell of one picture by several keys. One without an address waits for
+/// none, and as NULL equals nothing it is not among them.
 const SAME_PICTURE: &str = "status = 'pending'
     AND (subject_kind, subject_key, source, reference, address) IN (
       SELECT subject_kind, subject_key, source, reference, address
@@ -488,8 +489,9 @@ fn write_answer(write: &Write<'_>, answer: &CoverAnswer) -> Result<(), Error> {
          WHERE (o.subject_kind, o.subject_key, o.source, o.key_kind, o.lookup_key)
              = ('album_cover', ?1, ?2, ?3, ?4)
            AND o.status = 'pending' AND s.status <> 'pending'
-           AND (s.subject_kind, s.subject_key, s.source, s.reference, s.address)
-             = (o.subject_kind, o.subject_key, o.source, o.reference, o.address)",
+           AND (s.subject_kind, s.subject_key, s.source, s.reference)
+             = (o.subject_kind, o.subject_key, o.source, o.reference)
+           AND s.address IS o.address",
         (&subject, &by.source, kind, &by.value),
     )?;
     let references: Vec<_> = answer.offers.iter().map(|offer| &offer.reference).collect();
@@ -659,7 +661,7 @@ impl Catalog {
                 return Ok(None);
             };
             let image = image_row(write, &picture)?;
-            connection.execute(
+            let stored = connection.execute(
                 &format!(
                     "UPDATE artwork_offer
                      SET status = 'stored', image_id = ?4, updated_at_ms = ?2, rev = ?3
@@ -667,6 +669,9 @@ impl Catalog {
                 ),
                 (offer, write.now_ms(), write.rev(), image),
             )?;
+            if stored == 0 {
+                return Ok(None);
+            }
             // The listener may have picked it before it was downloaded.
             project_choices(write)?;
             Ok(Some(image_id(connection, image)?.to_string()))

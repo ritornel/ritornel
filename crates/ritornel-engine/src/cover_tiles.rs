@@ -335,7 +335,7 @@ mod tests {
         for ((kind, reference), stored) in offers {
             let offer = CoverOffer {
                 reference: (*reference).to_owned(),
-                address: format!("https://pictures.invalid/{reference}"),
+                address: Some(format!("https://pictures.invalid/{reference}")),
                 size: None,
                 credit: None,
             };
@@ -356,7 +356,7 @@ mod tests {
         let picked = picked.map(|(kind, reference)| PickedCover {
             source: by(kind).source,
             asset: reference.to_owned(),
-            address: format!("https://pictures.invalid/{reference}"),
+            address: Some(format!("https://pictures.invalid/{reference}")),
             credit: None,
             link: None,
             hash: None,

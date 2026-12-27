@@ -65,6 +65,11 @@ impl LookupRun {
         self.services.iter().find(|service| service.key == key)
     }
 
+    /// Whether this build has a service of this key, switched on or not.
+    pub(crate) fn has_service(&self, key: &str) -> bool {
+        self.service(key).is_some()
+    }
+
     /// The name of a service, or its key where this build does not have it.
     pub(super) fn name_of<'a>(&'a self, key: &'a str) -> &'a str {
         self.service(key).map_or(key, |service| &service.name)

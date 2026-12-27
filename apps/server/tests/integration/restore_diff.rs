@@ -201,7 +201,7 @@ fn cover(data_dir: &Path, cover: Cover) {
         let picked = PickedCover {
             source: "invented".to_owned(),
             asset: "front".to_owned(),
-            address: "https://pictures.invalid/front".to_owned(),
+            address: Some("https://pictures.invalid/front".to_owned()),
             credit: None,
             link: None,
             hash,

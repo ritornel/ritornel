@@ -165,6 +165,10 @@ fn in_the_way(core: &Core, source: &str, is_taken: bool) -> Option<ArtworkKeySta
 /// Why a picked cover does not show.
 fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     let source = &pick.picked.source;
+    // Nothing says where it is, or this version does not know its source at all.
+    if pick.picked.address.is_none() || !core.services.lookups.has_service(source) {
+        return ArtworkKeyState::NotThere;
+    }
     let looked_for = core.artwork().looks.tried(pick.release, source);
     if looked_for.is_some_and(|tried| !tried.contains(&look::Tried::pick(pick))) {
         return ArtworkKeyState::Asking;
@@ -180,6 +184,7 @@ fn pick_state(core: &Core, pick: &MissingPick) -> ArtworkKeyState {
     let now = Instant::now();
     match services.and_then(|services| pick_opens(core, services, pick, now)) {
         Some(at) if at > now => ArtworkKeyState::NotNow,
-        _ => ArtworkKeyState::Asking,
+        Some(_) => ArtworkKeyState::Asking,
+        None => ArtworkKeyState::NotThere,
     }
 }

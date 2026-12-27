@@ -24,8 +24,8 @@ use crate::list::pages::group_and_release;
 use crate::match_decisions::releases_of;
 use crate::{Catalog, Error, Id, WriteRequest, Written};
 
-/// A cover that a listener picked: all that it takes to download and credit it, also
-/// once no source offers it any more.
+/// A cover that a listener picked: all that it takes to credit it and, while its address
+/// is known, to download it, also once no source offers it any more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PickedCover {
@@ -33,8 +33,10 @@ pub struct PickedCover {
     pub source: String,
     /// The source's own name for this one picture.
     pub asset: String,
-    /// Where it is downloaded from.
-    pub address: String,
+    /// Where it is downloaded from. Without it the cover shows for as long as the cache
+    /// or a file has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// The line to show with it, where the source asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<String>,
@@ -862,7 +864,7 @@ mod tests {
         let bare = PickedCover {
             source: "tin".to_owned(),
             asset: "7".to_owned(),
-            address: "https://tin.example/7".to_owned(),
+            address: Some("https://tin.example/7".to_owned()),
             credit: None,
             link: None,
             hash: None,
@@ -870,6 +872,10 @@ mod tests {
             height: None,
             found_by: None,
             edition_unsure: false,
+        };
+        let nowhere = PickedCover {
+            address: None,
+            ..bare.clone()
         };
         let whole = PickedCover {
             credit: Some("Data by Tin".to_owned()),
@@ -892,10 +898,15 @@ mod tests {
             "items": [4, 9], "releaseId": 7, "choice": "picture", "source": "tin", "asset": "7",
             "address": "https://tin.example/7", "editionUnsure": false,
         });
+        let nowhere_json = json!({
+            "items": [4, 9], "releaseId": 7, "choice": "picture", "source": "tin", "asset": "7",
+            "editionUnsure": false,
+        });
         let none_json = json!({"items": [4, 9], "releaseId": 7, "choice": "none"});
         for (shows, over, json) in [
             (Shows::Picture(whole), over, whole_json),
             (Shows::Picture(bare), None, bare_json),
+            (Shows::Picture(nowhere), None, nowhere_json),
             (Shows::None, None, none_json),
         ] {
             let record = Record {

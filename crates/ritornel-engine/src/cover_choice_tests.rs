@@ -67,7 +67,7 @@ fn picked(reference: &str, bytes: Option<Vec<u8>>) -> CoverChoice {
     CoverChoice::Picture(PickedCover {
         source: "itunes".to_owned(),
         asset: reference.to_owned(),
-        address: format!("https://pictures.invalid/{reference}"),
+        address: Some(format!("https://pictures.invalid/{reference}")),
         credit: None,
         link: None,
         hash: picture.map(|of| ritornel_contract::hex::encode(&of.content_hash())),
@@ -76,6 +76,17 @@ fn picked(reference: &str, bytes: Option<Vec<u8>>) -> CoverChoice {
         found_by: None,
         edition_unsure: true,
     })
+}
+
+/// The same, once it is not known where that is.
+fn picked_nowhere(reference: &str, bytes: Vec<u8>) -> CoverChoice {
+    match picked(reference, Some(bytes)) {
+        CoverChoice::Picture(picked) => CoverChoice::Picture(PickedCover {
+            address: None,
+            ..picked
+        }),
+        choice => choice,
+    }
 }
 
 /// What shows by a listener's word: `-` for no picture.
@@ -561,6 +572,26 @@ fn pick_that_is_put_back_while_it_waits_shows_from_the_cache() {
     std::fs::remove_file(&file).unwrap();
     rig.scan();
     is_served(&rig, &covers);
+}
+
+/// The bytes in its record are enough, and what is kept of it says no address either.
+#[test]
+fn pick_without_an_address_shows_from_the_cache() {
+    let (rig, covers, of) = album(&["front"]);
+    choose(&rig, of, picked_nowhere("front", png(80, RED))).unwrap();
+    answer(&rig.library, of, KeyKind::Names, &[]);
+    choose(&rig, of, CoverChoice::Nothing).unwrap();
+    undo(&rig, decision(&rig, of), Vec::new()).unwrap();
+    assert_eq!(chosen(&rig), ["-"]);
+    covers.show_held_picks(&rig.library, &rig.server).unwrap();
+    is_served(&rig, &covers);
+    let held = "SELECT key_kind || ' ' || status || ' ' || coalesce(address, 'nowhere')
+                FROM artwork_offer";
+    assert_eq!(rig.rows(held), ["picked stored nowhere"]);
+    let at = rig.revision();
+    let check = covers.reconcile_displayed_artwork(&rig.library, &rig.server);
+    check.unwrap();
+    assert_eq!(rig.revision(), at);
 }
 
 /// The server stopped right after the undo was written.

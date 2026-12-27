@@ -603,13 +603,15 @@ fn plan(core: &Core, services: &CoverServices) -> Result<Plan, Error> {
     Ok(plan)
 }
 
-/// When a picked cover can be downloaded. `None` when it never can in this run.
+/// When a picked cover can be downloaded. `None` when it never can in this run, as
+/// where nothing says its address or its source is not asked.
 fn pick_opens(
     core: &Core,
     services: &CoverServices,
     pick: &MissingPick,
     now: Instant,
 ) -> Option<Instant> {
+    pick.picked.address.as_ref()?;
     let source = services.by_key(&pick.picked.source)?;
     let opens = lock(&core.crediting().trouble).opens(now, source.description().key)?;
     let tried = lock(&core.artwork().picks).get(&pick.decision).copied();
@@ -966,7 +968,8 @@ impl Asking<'_> {
     /// Downloads a cover that a listener picked, by what the choice says of it, and
     /// has it show. It needs the turn of its source.
     async fn fetch_pick(&self, pick: MissingPick) -> Result<(), Error> {
-        let Some(source) = self.services.by_key(&pick.picked.source) else {
+        let source = self.services.by_key(&pick.picked.source);
+        let Some((source, address)) = source.zip(pick.picked.address.clone()) else {
             return Ok(());
         };
         let picture = PictureOffer {
@@ -974,7 +977,7 @@ impl Asking<'_> {
             // What found it may be gone, and says nothing of where it is.
             found_by: PictureKey::Id(ExternalId::new(&pick.picked.source, &pick.picked.asset)),
             reference: pick.picked.asset.clone(),
-            address: pick.picked.address.clone(),
+            address,
             size: None,
             credit: None,
         };
