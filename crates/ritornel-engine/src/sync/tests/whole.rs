@@ -1133,7 +1133,7 @@ fn plan_reads_only_what_is_wanted_or_recorded() {
     );
     // A plan that reads a copy of any other song fails on it.
     at.sql(&format!(
-        "UPDATE audio_asset SET audio_hash = X'00' WHERE id IN (
+        "UPDATE audio_asset SET audio_hash = substr(audio_hash, 1, 16) WHERE id IN (
            SELECT sr.audio_asset_id FROM source_item_revision sr
            JOIN source_item si ON si.id = sr.source_item_id
            WHERE si.provider_key IN ('{}', '{}'))",
