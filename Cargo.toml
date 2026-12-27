@@ -124,8 +124,8 @@ opt-level = 3
 [profile.dev.package.rten-gemm]
 opt-level = 3
 
-# Most tests open databases and many hash files. Unoptimised, SQLite takes over
-# twice as long and BLAKE3 over ten times, and both are built only once.
+# Many tests open databases or hash files. Optimising SQLite and BLAKE3 speeds
+# those tests up, and Cargo reuses the compiled dependencies.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
