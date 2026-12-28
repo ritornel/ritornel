@@ -562,11 +562,13 @@ impl PlayerBar {
         let mut previous = link.read(cx).net();
         let session = cx.subscribe(&link, move |bar: &mut Self, _, event: &LinkEvent, cx| {
             match event {
-                LinkEvent::Connected(net) | LinkEvent::Restated(net) => {
+                LinkEvent::Connected(net) => {
+                    previous = Some(net.clone());
+                    bar.covers.reset_session();
+                }
+                LinkEvent::Restated(net) => {
                     let before = previous.replace(net.clone());
-                    if matches!(event, LinkEvent::Restated(_))
-                        && !before.is_some_and(|old| crate::away::back(&old, net))
-                    {
+                    if !before.is_some_and(|old| crate::away::back(&old, net)) {
                         return;
                     }
                     bar.covers.reset_session();
