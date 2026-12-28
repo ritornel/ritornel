@@ -1010,6 +1010,14 @@ mod tests {
             assert_eq!(title, titles[scrobble]);
             assert_eq!((tier, second), (Some(Tier::During), false));
         }
+        // Stamped 11 s past each end, too late for B, and 6 s past the next
+        // track's start, C moves none: each has a stream of its own names.
+        let ends = |at: usize| (i64::try_from(at).unwrap() + 1) * 205;
+        let streams: Vec<Stream> = (0..3).map(|at| stream(titles[at], ends(at), 200)).collect();
+        let scrobbles: Vec<Scrobble> = (0..3)
+            .map(|at| scrobble(titles[at], ends(at) + 11))
+            .collect();
+        assert!(all(&streams, &scrobbles).is_empty());
     }
 
     #[test]

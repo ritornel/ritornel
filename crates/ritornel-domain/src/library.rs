@@ -10,8 +10,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use serde::Serialize;
-
 use crate::extract::Facts;
 use crate::key::{
     ArtistIdKey, AudioAssetKey, CreditKey, DecisionKey, EntityKey, ImageKey, RecordingKey,
@@ -294,8 +292,7 @@ pub struct ExistingCredit {
 }
 
 /// What an entity, alias, successor, or edit is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     /// A recording, and for an alias a title.
     Recording,

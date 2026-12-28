@@ -2456,11 +2456,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         .iter()
         .zip(&formed)
         .map(|(release, formed)| {
-            let Ref::Row(row) = release.r else {
-                return None;
-            };
-            let existing = library.releases.get(&row)?;
-            let current_group = existing.group;
+            let current_group = library.releases.get(&release.r.row()?)?.group;
             // If every member of this release came from an emptied owner-input
             // group, protect that owner group unless a standing answer joins it.
             let emptied_owner = formed

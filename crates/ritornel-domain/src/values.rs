@@ -251,12 +251,11 @@ pub fn preview_between(
 ) -> Preview {
     let before = crate::resolve(now, policy);
     let after = crate::resolve(after, policy);
-    let touched = touched.clone();
     // Every file on an album a touched file is on, now or after.
     let mut files = touched.clone();
     for resolution in [&before, &after] {
         let placed = placed(resolution);
-        let groups = groups_of(resolution, &placed, &touched);
+        let groups = groups_of(resolution, &placed, touched);
         files.extend(
             resolution
                 .items
