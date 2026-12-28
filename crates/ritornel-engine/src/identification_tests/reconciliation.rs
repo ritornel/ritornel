@@ -168,21 +168,27 @@ fn sets_stored(rig: &Rig) -> String {
 }
 
 /// What is shown of an invented library is written with it, and is not what its files say.
+/// In the larger one a file is also to be marked for review, which moves it nowhere.
 #[test]
 fn library_with_no_matches_is_left_as_it_is() {
-    let rig = Rig::new();
-    let plan = crate::invent::Plan {
-        albums: 2,
-        seed: 23,
-        root: rig.scratch.path().join("invented"),
-        now_ms: 1_794_780_000_000,
-        cover_sides: (16, 16),
-    };
-    crate::invent::seed(&rig.library, &rig.server, &plan, |_, _| {}).unwrap();
-    let revision = rig.revision();
-    assert!(!reconcile(&rig.library, &attaching("")).unwrap());
-    assert_eq!(rig.revision(), revision);
-    assert_eq!(rig.library.unreconciled().unwrap(), None);
+    for (albums, seed) in [(2, 23), (40, 3)] {
+        let rig = Rig::new();
+        let plan = crate::invent::Plan {
+            albums,
+            seed,
+            root: rig.scratch.path().join("invented"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (16, 16),
+        };
+        crate::invent::seed(&rig.library, &rig.server, &plan, |_, _| {}).unwrap();
+        let revision = rig.revision();
+        assert!(
+            !reconcile(&rig.library, &attaching("")).unwrap(),
+            "{albums}"
+        );
+        assert_eq!(rig.revision(), revision);
+        assert_eq!(rig.library.unreconciled().unwrap(), None);
+    }
 }
 
 mod disc_sets {

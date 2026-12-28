@@ -245,8 +245,8 @@
 # Choosing the album artist for search and matching adds 43 domain lines.
 # Automatic disc and name matching adds 823 lines, using 15 below the cap (#1090).
 # Review suggestions, saved comparisons and client explanations add 697 lines (#1091).
-# Joining artists, copies and disc sets, reversibly, adds 2,424 lines (#1092).
-max_shipped_loc = 266625
+# Joining artists, copies and disc sets, reversibly, adds 2,431 lines (#1092).
+max_shipped_loc = 266632
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -613,8 +613,8 @@ shipped = true
 # their rows, adds 3 (#1089).
 # Keeping track credits, disc evidence and length waivers adds 61 (#1090).
 # Storing and reading rejected releases and tie track lists adds 65 lines (#1091).
-# Storing disc sets, reconciling, merges and splits add 977 lines (#1092).
-max_loc = 21960
+# Storing disc sets, reconciling, merges and splits add 984 lines (#1092).
+max_loc = 21967
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670

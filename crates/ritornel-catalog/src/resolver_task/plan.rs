@@ -412,8 +412,15 @@ impl Plan {
                     != old_successors.get(&row).copied().map(Ref::Row)
             });
 
+        // A file whose mark for review alone is another is where it was.
+        let mut files = library.items.iter().zip(&resolution.items);
         regrouped |= successors_changed
-            || resolution.items.iter().any(|i| i.changed)
+            || files.any(|(was, is)| {
+                let at = was
+                    .current
+                    .map(|of| (Ref::Row(of.recording), of.appearance.map(Ref::Row)));
+                is.changed && at != is.recording.map(|of| (of, is.appearance))
+            })
             || resolution.credits.iter().any(|c| c.r.row().is_none());
 
         history.everything = wipe_display || successors_changed;
@@ -620,6 +627,7 @@ impl Plan {
     pub(crate) fn changes_shown(&self) -> bool {
         let any = |flags: &[bool]| flags.iter().any(|f| *f);
         self.regrouped
+            || self.resolution.items.iter().any(|i| i.changed)
             || any(&self.artists)
             || any(&self.recordings)
             || any(&self.groups)
