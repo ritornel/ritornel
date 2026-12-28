@@ -58,21 +58,12 @@ def parse_footprint(pids: list[int]) -> dict[int, dict]:
             cats = proc.get("categories", {})
 
             # `footprint -j` already includes swapped/compressed bytes inside `dirty`.
-            def cat_dirty(prefixes: tuple[str, ...]) -> int:
-                total = 0
-                for key, val in cats.items():
-                    low = key.lower()
-                    if any(low.startswith(prefix) for prefix in prefixes):
-                        total += int(val.get("dirty", 0))
-                return total
-
-            def cat_reclaimable(prefixes: tuple[str, ...]) -> int:
-                total = 0
-                for key, val in cats.items():
-                    low = key.lower()
-                    if any(low.startswith(prefix) for prefix in prefixes):
-                        total += int(val.get("reclaimable", 0))
-                return total
+            def cat_sum(field: str, *prefixes: str) -> int:
+                return sum(
+                    int(val.get(field, 0))
+                    for key, val in cats.items()
+                    if key.lower().startswith(prefixes)
+                )
 
             top_cats = sorted(
                 (
@@ -94,14 +85,14 @@ def parse_footprint(pids: list[int]) -> dict[int, dict]:
                 "footprint": int(proc.get("footprint", 0)),
                 "phys_footprint": int(aux.get("phys_footprint", proc.get("footprint", 0))),
                 "phys_footprint_peak": int(aux.get("phys_footprint_peak", 0)),
-                "gpu_ioaccel": cat_dirty(("ioaccelerator", "agx", "opengl")),
-                "iosurface": cat_dirty(("iosurface",)),
-                "coreanimation": cat_dirty(("coreanimation",)),
-                "malloc": cat_dirty(("malloc",)),
-                "vm_allocate": cat_dirty(("vm_allocate",)),
-                "cg_image": cat_dirty(("cg image", "imageio")),
-                "gpu_reclaimable": cat_reclaimable(("ioaccelerator", "agx", "opengl")),
-                "iosurface_reclaimable": cat_reclaimable(("iosurface",)),
+                "gpu_ioaccel": cat_sum("dirty", "ioaccelerator", "agx", "opengl"),
+                "iosurface": cat_sum("dirty", "iosurface"),
+                "coreanimation": cat_sum("dirty", "coreanimation"),
+                "malloc": cat_sum("dirty", "malloc"),
+                "vm_allocate": cat_sum("dirty", "vm_allocate"),
+                "cg_image": cat_sum("dirty", "cg image", "imageio"),
+                "gpu_reclaimable": cat_sum("reclaimable", "ioaccelerator", "agx", "opengl"),
+                "iosurface_reclaimable": cat_sum("reclaimable", "iosurface"),
                 "top_categories": [
                     {"name": k, "dirty": d, "reclaimable": r, "regions": n}
                     for k, d, r, n in top_cats
@@ -270,43 +261,32 @@ def git_revision(root: Path) -> str | None:
         return None
 
 
-def ensure_built_and_invented(root: Path, skip_build: bool) -> tuple[Path, Path, Path]:
+def build_release(root: Path, manifest: str, binary: str, feature: str) -> Path:
+    """Build a release binary and return the path Cargo reports for it."""
+    built = subprocess.run(
+        [
+            sys.executable,
+            str(root / "scripts" / "build-bin.py"),
+            manifest,
+            binary,
+            "--release",
+            "--quiet",
+            "--features",
+            feature,
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return Path(built.stdout.strip())
+
+
+def ensure_built_and_invented(root: Path) -> tuple[Path, Path, Path]:
     app_dir = root / "apps" / "desktop"
     data_dir = app_dir / ".invented" / "data"
-    server_bin = root / "target" / "release" / "ritornel-server"
-    gpui_bin = app_dir / "target" / "release" / "ritornel-gpui"
-
-    if not skip_build:
-        subprocess.run(
-            [
-                "cargo",
-                "build",
-                "--locked",
-                "--release",
-                "--quiet",
-                "-p",
-                "ritornel-server",
-                "--features",
-                "invent",
-            ],
-            cwd=root,
-            check=True,
-        )
-        subprocess.run(
-            [
-                "cargo",
-                "build",
-                "--locked",
-                "--release",
-                "--features",
-                "dev-tools",
-                "--quiet",
-                "--manifest-path",
-                str(app_dir / "Cargo.toml"),
-            ],
-            cwd=root,
-            check=True,
-        )
+    server_bin = build_release(root, "apps/server/Cargo.toml", "ritornel-server", "invent")
+    gpui_bin = build_release(root, "apps/desktop/Cargo.toml", "ritornel-gpui", "dev-tools")
 
     if not (data_dir / ".invented").exists():
         (app_dir / ".invented" / "root").mkdir(parents=True, exist_ok=True)
@@ -427,28 +407,19 @@ def print_summary(result: dict) -> None:
     srv_peak = max((s["server"]["footprint"] for s in samples if s.get("server")), default=0)
     srv_end = final["server"]["footprint"] if final.get("server") else 0
     print("\nSummary (MiB):")
-    print(
-        f"  First sample (t={first['t']:.1f}s): "
-        f"App {mib(first['app']['footprint']):.1f} MiB "
-        f"(GPU {mib(first['app']['gpu_ioaccel']):.1f}, "
-        f"IOSurf {mib(first['app']['iosurface']):.1f}, "
-        f"Malloc {mib(first['app']['malloc']):.1f})"
-    )
-    print(
-        f"  Sampled peak (t={peak['t']:.1f}s): "
-        f"App {mib(peak['app']['footprint']):.1f} MiB "
-        f"(GPU {mib(peak['app']['gpu_ioaccel']):.1f}, "
-        f"IOSurf {mib(peak['app']['iosurface']):.1f}, "
-        f"Malloc {mib(peak['app']['malloc']):.1f}; "
-        f"kernel peak {mib(kernel_peak):.1f} MiB)"
-    )
-    print(
-        f"  Last sample (t={final['t']:.1f}s):  "
-        f"App {mib(final['app']['footprint']):.1f} MiB "
-        f"(GPU {mib(final['app']['gpu_ioaccel']):.1f}, "
-        f"IOSurf {mib(final['app']['iosurface']):.1f}, "
-        f"Malloc {mib(final['app']['malloc']):.1f})"
-    )
+    for heading, sample, note in (
+        ("First sample", first, ""),
+        ("Sampled peak", peak, f"; kernel peak {mib(kernel_peak):.1f} MiB"),
+        ("Last sample", final, ""),
+    ):
+        app = sample["app"]
+        print(
+            f"  {heading:<12} (t={sample['t']:.1f}s): "
+            f"App {mib(app['footprint']):.1f} MiB "
+            f"(GPU {mib(app['gpu_ioaccel']):.1f}, "
+            f"IOSurf {mib(app['iosurface']):.1f}, "
+            f"Malloc {mib(app['malloc']):.1f}{note})"
+        )
     print(f"  Server:                 {mib(srv_end):.1f} MiB last / {mib(srv_peak):.1f} MiB peak")
     measure = result.get("measure") or {}
     if measure:
@@ -490,7 +461,6 @@ def main() -> int:
     ap.add_argument("--interval", type=float, default=2.0, help="Sampling interval in seconds")
     ap.add_argument("--size", default="1400x900", help="Window size WxH")
     ap.add_argument("--vmmap-at", default="", help="Comma-separated seconds for vmmap checkpoints")
-    ap.add_argument("--skip-build", action="store_true", help="Reuse existing release binaries")
     ap.add_argument(
         "--waits", action="store_true", help="Time how long tiles wait for their pictures"
     )
@@ -506,7 +476,7 @@ def main() -> int:
         return 1
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    server_bin, gpui_bin, data_dir = ensure_built_and_invented(repo_root, args.skip_build)
+    server_bin, gpui_bin, data_dir = ensure_built_and_invented(repo_root)
 
     measure_secs = args.albums_secs + args.artists_secs
     measure_json_path = args.out_dir / f"{args.label}-measure.json"
@@ -691,7 +661,6 @@ def main() -> int:
         result = {
             "label": args.label,
             "git_rev": git_revision(repo_root),
-            "skip_build": args.skip_build,
             "seed": args.seed,
             "size": args.size,
             "albums_secs": args.albums_secs,
