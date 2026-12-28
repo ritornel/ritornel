@@ -2279,6 +2279,10 @@ mod tests {
         fn count_opens_a_page_of_what_is_behind_it(cx: &mut gpui::TestAppContext) {
             let fake = FakeServer::new(true);
             let (_link, model) = lookups_open(&fake, cx);
+            // As it ends the page is read again, which could be asked for after the next one.
+            wait_until(cx, "first read", |cx| {
+                model.read_with(cx, |m, _| m.lookups.read.is_none())
+            });
             let asked = |cx: &mut gpui::TestAppContext, cursor: Value| {
                 wait_until(cx, "page", |_| {
                     let state = fake.lock();
