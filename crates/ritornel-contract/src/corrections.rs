@@ -364,9 +364,11 @@ pub enum CurationApplyParams {
     Decline(DeclineParams),
     /// Says releases are separate albums, or artists are separate artists.
     KeepApart(KeepApartParams),
-    /// Says two artists, or two releases, are one.
+    /// Says two artists, or two releases, are one. Since contract 27.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 27)))]
     Merge(MergeParams),
-    /// Takes apart the discs of a release that the hub put together.
+    /// Takes apart the discs of a release that the hub put together. Since contract 27.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 27)))]
     Split(SplitParams),
     /// Takes earlier answers back.
     Undo(UndoParams),
@@ -446,10 +448,12 @@ pub struct PreviewParams {
     /// Or two artists, to preview a merge of the first into the second.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistId>>"))]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 27)))]
     pub merge_artist_ids: Vec<ArtistId>,
     /// Or two releases, in the same way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<ReleaseId>>"))]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 27)))]
     pub merge_release_ids: Vec<ReleaseId>,
 }
 
@@ -627,15 +631,14 @@ pub struct KeepApartParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// Two releases, by their IDs: the files on each now are never put on
-    /// one release, or in one release group, with the other's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(test, ts(optional, as = "Option<Vec<ReleaseId>>"))]
+    /// one release, or in one release group, with the other's. Empty for artists.
     pub release_ids: Vec<ReleaseId>,
-    /// Or two artists, by their IDs. One may be a name that the other is
+    /// Or two artists, by their IDs, since contract 27. One may be a name that the other is
     /// [also tagged as](crate::ArtistPage::also_tagged_as), which then has a page of
     /// its own again. This goes before a merge of the two.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistId>>"))]
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 27)))]
     pub artist_ids: Vec<ArtistId>,
 }
 

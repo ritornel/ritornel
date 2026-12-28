@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 26
+public let CONTRACT_VERSION = 27
 public let MIN_CONTRACT_VERSION = 25
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -1281,8 +1281,8 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
     public struct KeepApart: Codable, Hashable, Sendable {
         public var artistIds: [RitornelID<IDKinds.artist>]?
         public var commandId: RitornelID<IDKinds.command>
-        public var releaseIds: [RitornelID<IDKinds.release>]?
-        public init(artistIds: [RitornelID<IDKinds.artist>]? = nil, commandId: RitornelID<IDKinds.command>, releaseIds: [RitornelID<IDKinds.release>]? = nil) {
+        public var releaseIds: [RitornelID<IDKinds.release>]
+        public init(artistIds: [RitornelID<IDKinds.artist>]? = nil, commandId: RitornelID<IDKinds.command>, releaseIds: [RitornelID<IDKinds.release>]) {
             self.artistIds = artistIds
             self.commandId = commandId
             self.releaseIds = releaseIds

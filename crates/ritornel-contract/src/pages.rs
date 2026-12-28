@@ -87,7 +87,7 @@ pub struct ArtistPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_source: Option<ArtworkSource>,
     /// The other names that files give them, each once. Left out when there are none.
-    /// Since contract 25.
+    /// Since contract 27.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<ArtistAlias>>"))]
     pub also_tagged_as: Vec<ArtistAlias>,
@@ -220,7 +220,7 @@ pub struct AlbumPage {
     pub tracks: Vec<TrackRow>,
     /// The discs of a release that the hub put together of discs filed apart, in order.
     /// Its files are as they were, and `curation.apply` splits it. Left out for any
-    /// other release. Since contract 25.
+    /// other release. Since contract 27.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<AlbumDisc>>"))]
     pub discs: Vec<AlbumDisc>,

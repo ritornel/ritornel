@@ -54,7 +54,7 @@ async fn artist_of_two_spellings_is_one_once_both_albums_are_matched() {
     assert_eq!(alias["name"], "Moss Trio");
 
     let both = json!([id, alias["artistId"]]);
-    let apart = json!({"type": "keep_apart", "artistIds": both});
+    let apart = json!({"type": "keep_apart", "releaseIds": [], "artistIds": both});
     let answer = apply(&rig, 0xd1, apart);
     assert_eq!(artists(&rig).len(), 2);
     // Nothing that runs by itself joins them again, nor does a restart.

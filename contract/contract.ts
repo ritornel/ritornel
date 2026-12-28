@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 26;
+export const CONTRACT_VERSION = 27;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 25;
@@ -656,7 +656,7 @@ export type AlbumPage = {
   /**
    * The discs of a release that the hub put together of discs filed apart, in order.
    * Its files are as they were, and `curation.apply` splits it. Left out for any
-   * other release. Since contract 25.
+   * other release. Since contract 27.
    */
   discs?: Array<AlbumDisc>,
   /**
@@ -1274,7 +1274,7 @@ export type ArtistPage = {
   headerSource?: ArtworkSource,
   /**
    * The other names that files give them, each once. Left out when there are none.
-   * Since contract 25.
+   * Since contract 27.
    */
   alsoTaggedAs?: Array<ArtistAlias>,
   /**
@@ -8408,11 +8408,11 @@ export type KeepApartParams = {
   commandId: `command_${string}`,
   /**
    * Two releases, by their IDs: the files on each now are never put on
-   * one release, or in one release group, with the other's.
+   * one release, or in one release group, with the other's. Empty for artists.
    */
-  releaseIds?: Array<`release_${string}`>,
+  releaseIds: Array<`release_${string}`>,
   /**
-   * Or two artists, by their IDs. One may be a name that the other is
+   * Or two artists, by their IDs, since contract 27. One may be a name that the other is
    * [also tagged as](crate::ArtistPage::also_tagged_as), which then has a page of
    * its own again. This goes before a merge of the two.
    */
@@ -15477,7 +15477,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"26":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"26":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"27":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 
