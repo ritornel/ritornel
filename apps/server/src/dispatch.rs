@@ -188,17 +188,16 @@ impl Drop for ScanGuard<'_> {
     }
 }
 
-/// How a call is ordered among those of its session. See "Transport-neutral
-/// dispatcher" in docs/internals/contract.md.
+/// How a call is ordered against the reads that run beside a session's ordered
+/// calls. See "Transport-neutral dispatcher" in docs/internals/contract.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Turn {
-    /// After every call before it, and before every call after it.
-    Ordered,
-    /// As `Ordered`, but a `Control` may pass it, as it changes nothing here.
-    Passable,
-    /// A command that this satellite's own player carries out without reading
-    /// tracks from the hub. It may pass calls that are `Passable`, and no other.
-    Control,
+    /// It is one of those reads.
+    Read,
+    /// It waits for the reads before it.
+    AfterReads,
+    /// It waits for the ordered calls before it, and for no read.
+    Beside,
 }
 
 /// Whether a call may run beside a session's ordered calls once the session
@@ -225,6 +224,35 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
+}
+
+/// Whether a call is a library or history read that can take tens of
+/// milliseconds on a large library, and so runs beside a session's ordered
+/// calls (docs/internals/contract.md, "Transport-neutral dispatcher"). A read
+/// of a player's state, such as its queue, is never one of these.
+pub(crate) fn is_heavy_read(method: &str) -> bool {
+    matches!(
+        method,
+        methods::LibraryStats::NAME
+            | methods::LibraryCoverage::NAME
+            | methods::LibraryCoverageSubjects::NAME
+            | methods::LibrarySearch::NAME
+            | methods::HistoryAlbums::NAME
+            | methods::HistoryArtists::NAME
+            | methods::HistorySearch::NAME
+            | methods::HistorySongs::NAME
+            | methods::HistorySpanCall::NAME
+            | methods::OpsIdentityReview::NAME
+    )
+}
+
+/// Whether a call waits for the heavy reads sent before it: every command but
+/// those for a player. So no read sent before a change is answered after it.
+pub(crate) fn waits_for_reads(method: &str) -> bool {
+    MethodId::from_name(method).is_some_and(|id| {
+        let row = id.info();
+        row.kind == MethodKind::Command && !row.needs.contains(&Permission::PlaybackControl)
+    })
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
@@ -1805,29 +1833,36 @@ impl Core {
         }
     }
 
-    /// The turn a call takes. Every call to a hub is `Ordered`: it answers them
-    /// all itself.
+    /// The turn a call takes. On a satellite every read may wait for the hub, and
+    /// only a command that its own player carries out alone waits for none.
     pub(crate) fn turn(&self, request: &Request) -> Turn {
-        let (Some(method), Some(_)) = (MethodId::from_name(&request.method), self.uplink()) else {
-            return Turn::Ordered;
+        let name = request.method.as_str();
+        if self.uplink().is_none() {
+            return match name {
+                _ if is_heavy_read(name) => Turn::Read,
+                _ if waits_for_reads(name) => Turn::AfterReads,
+                _ => Turn::Beside,
+            };
+        }
+        let Some(row) = MethodId::from_name(name).map(MethodId::info) else {
+            return Turn::AfterReads;
         };
-        let row = method.info();
         let params = request.params.as_ref();
         let given = |name| params.and_then(|p| p.get(name)).filter(|v| !v.is_null());
         let here = serde_json::json!(ritornel_contract::PlayerId::from(self.server_id));
         match row.kind {
-            MethodKind::Query => Turn::Passable,
+            MethodKind::Query if !is_slow_call(name) => Turn::Read,
             // It changes only the session at the hub, as `focus` does.
-            MethodKind::Session if row.on_satellite == OnSatellite::Forward => Turn::Passable,
+            MethodKind::Session if row.on_satellite == OnSatellite::Forward => Turn::Read,
             // One with a `source` names tracks, which are read from the hub.
             MethodKind::Command
                 if row.player_routed
                     && given("source").is_none()
                     && given("playerId").is_none_or(|player| *player == here) =>
             {
-                Turn::Control
+                Turn::Beside
             }
-            _ => Turn::Ordered,
+            _ => Turn::AfterReads,
         }
     }
 
@@ -3680,6 +3715,40 @@ mod tests {
         );
         clock.set(at - 1);
         assert!(!active(), "both activity timestamps are ahead of the clock");
+    }
+
+    #[test]
+    fn heavy_reads_change_nothing_and_are_never_about_a_player() {
+        let heavy: Vec<_> = ritornel_contract::METHODS
+            .iter()
+            .filter(|row| is_heavy_read(row.name))
+            .collect();
+        assert_eq!(heavy.len(), 10);
+        for row in heavy {
+            assert_eq!(row.kind, MethodKind::Query, "{}", row.name);
+            assert_ne!(row.on_satellite, OnSatellite::Local, "{}", row.name);
+            assert!(
+                !row.player_routed && !is_slow_call(row.name),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    #[test]
+    fn library_changes_wait_for_reads_and_playback_does_not() {
+        for waits in ["library.setRating", "sources.add", "providers.set"] {
+            assert!(waits_for_reads(waits), "{waits}");
+        }
+        for goes in [
+            "playback.pause",
+            "queue.edit",
+            "playback.move",
+            "focus",
+            "no.such",
+        ] {
+            assert!(!waits_for_reads(goes), "{goes}");
+        }
     }
 
     #[test]

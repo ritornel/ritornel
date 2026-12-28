@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ritornel_contract::{Id, PlayerId};
 use tokio::sync::oneshot;
 
-use crate::dispatch::is_slow_call;
+use crate::dispatch::{is_heavy_read, waits_for_reads};
 
 use super::*;
 
@@ -229,7 +229,7 @@ async fn order_holds_when_the_hub_is_lost() {
 }
 
 #[tokio::test]
-async fn waiting_calls_are_carried_out_for_a_client_that_has_gone() {
+async fn commands_sent_before_the_client_leaves_are_carried_out() {
     let mut desk = Desk::new();
     desk.send(&[
         ("history.songs", json!({})),
@@ -238,11 +238,13 @@ async fn waiting_calls_are_carried_out_for_a_client_that_has_gone() {
     ])
     .await;
     desk.to_server = None;
-    desk.from_server.close();
-    for id in 1..=3 {
-        assert_eq!(desk.started().await, [id]);
-        desk.answers.remove(&id).unwrap().send(ok()).unwrap();
-    }
+    assert_eq!(desk.started().await, [1]);
+    desk.answer(1, ok()).await;
+    assert_eq!(desk.started().await, [2]);
+    desk.answer(2, ok()).await;
+    assert_eq!(desk.started().await, [3]);
+    // The pump then hears that the client has left, and may not answer it.
+    desk.answers.remove(&3).unwrap().send(ok()).unwrap();
     desk.pump.await.unwrap();
 }
 
@@ -262,9 +264,9 @@ async fn waiting_calls_end_with_their_session() {
 }
 
 #[tokio::test]
-async fn no_more_calls_are_held_than_the_bound() {
+async fn no_more_reads_wait_than_the_bound() {
     let mut desk = Desk::new();
-    let reads = vec![("history.songs", json!({})); 1 + MAX_WAITING_CALLS + 3];
+    let reads = vec![("history.songs", json!({})); 1 + MAX_WAITING_HEAVY_READS + 3];
     desk.send(&reads).await;
     assert_eq!(desk.started().await, [1]);
     let to_server = desk.to_server.clone().unwrap();
@@ -298,9 +300,15 @@ async fn turns_follow_the_method_table() {
         names
     };
 
-    // A hub, and a server that is neither, keep every call in order.
-    assert_eq!(that_are(&json!({}), Turn::Control), [""; 0]);
-    assert_eq!(that_are(&json!({}), Turn::Passable), [""; 0]);
+    // A hub's do not depend on what a call names.
+    for (name, turn) in turns(&elsewhere()) {
+        let expected = match name {
+            _ if is_heavy_read(name) => Turn::Read,
+            _ if waits_for_reads(name) => Turn::AfterReads,
+            _ => Turn::Beside,
+        };
+        assert_eq!(turn, expected, "{name}");
+    }
 
     core.link_for_test();
     // `playback.play` and a `queue.edit` that adds always have a `source`.
@@ -317,24 +325,19 @@ async fn turns_follow_the_method_table() {
     ];
     let own = json!({ "playerId": PlayerId::from(core.server_id()) });
     for params in [json!({}), json!({ "playerId": null }), own] {
-        assert_eq!(that_are(&params, Turn::Control), controls, "{params}");
+        assert_eq!(that_are(&params, Turn::Beside), controls, "{params}");
     }
     for params in [
         elsewhere(),
         json!({ "source": {} }),
         json!({ "playerId": 7 }),
     ] {
-        assert_eq!(that_are(&params, Turn::Control), [""; 0], "{params}");
+        assert_eq!(that_are(&params, Turn::Beside), [""; 0], "{params}");
     }
-    let passable = turns(&json!({}));
+    let turns = turns(&json!({}));
     for row in ritornel_contract::METHODS {
-        let changes_nothing = row.kind == ritornel_contract::MethodKind::Query;
-        let is_passable = changes_nothing || row.name == "focus";
-        assert_eq!(
-            passable[row.name] == Turn::Passable,
-            is_passable,
-            "{}",
-            row.name
-        );
+        let is_query = row.kind == ritornel_contract::MethodKind::Query;
+        let is_read = (is_query && !is_slow_call(row.name)) || row.name == "focus";
+        assert_eq!(turns[row.name] == Turn::Read, is_read, "{}", row.name);
     }
 }

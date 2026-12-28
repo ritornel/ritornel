@@ -21,11 +21,6 @@ pub const MAX_SESSIONS: usize = 64;
 /// Maximum number of remote players one client session can watch.
 pub(crate) const MAX_FOLLOWED_PLAYERS: usize = 64;
 
-/// How many calls of one session a satellite holds while they wait their turn,
-/// to look among them for one that may go first (`dispatch::Turn`). It reads no
-/// more until there is room.
-pub(crate) const MAX_WAITING_CALLS: usize = 32;
-
 /// How many slow calls (`dispatch::is_slow_call`) one session may run
 /// concurrently alongside its ordered calls.
 pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
@@ -35,6 +30,11 @@ pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
 /// slow work well below Tokio's blocking thread pool limit even if clients
 /// disconnect and reconnect while slow calls are in flight.
 pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
+
+/// How many reads of one session (`dispatch::Turn::Read`) may wait
+/// for the one before them. The transport reads no more frames until one of
+/// them starts, so a client cannot make the queue grow.
+pub(crate) const MAX_WAITING_HEAVY_READS: usize = 32;
 
 /// How long a connection has to send the whole head of a request, counted
 /// from when the server starts waiting for one. It is also how long a

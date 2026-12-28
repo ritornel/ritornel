@@ -119,11 +119,6 @@ pub(crate) struct PtpDeviceInfo {
     pub(crate) model: String,
     pub(crate) device_version: String,
     pub(crate) serial_number: String,
-    /// True when `GetDeviceInfo::playback_formats` advertises `0xB218`
-    /// (`AbstractArtist`), as on Zune HD firmware, where track/album artist
-    /// strings are derived from `0xDAB9` (`ArtistId`) handles rather than
-    /// string `0xDC46` writes.
-    pub(crate) supports_abstract_artist: bool,
     /// Object format codes advertised by `GetDeviceInfo::playback_formats`.
     pub(crate) playback_formats: Vec<u16>,
 }
@@ -219,15 +214,6 @@ impl Stream for UploadStream {
             other => other,
         }
     }
-}
-
-fn abort_io_error(err: &DeviceError) -> io::Error {
-    let kind = match err {
-        DeviceError::Cancelled => io::ErrorKind::Interrupted,
-        DeviceError::DigestMismatch => io::ErrorKind::InvalidData,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, "upload stream aborted")
 }
 
 fn read_next_verified_chunk(
@@ -369,7 +355,7 @@ where
                     }
                 }
                 Err(err) => {
-                    let _ = sender.start_send(Err(abort_io_error(&err)));
+                    let _ = sender.start_send(Err(io::Error::other("upload stream aborted")));
                     stream_error = Some(err);
                     tx = None;
                 }
@@ -655,9 +641,6 @@ pub(crate) fn parse_u128_prop(data: &[u8]) -> Result<u128> {
 
 /// Parses an MTP `ObjectPropList` response (`0x9805`).
 pub(crate) fn parse_prop_list(data: &[u8]) -> Result<Vec<PropEntry>> {
-    if data.len() < 4 {
-        return Err(bad_data("ObjectPropList shorter than 4 bytes"));
-    }
     let mut cur = Cursor::new(data);
     let count = cur.read_u32()? as usize;
     let mut entries = Vec::with_capacity(count.min(4096));
@@ -673,14 +656,8 @@ pub(crate) fn parse_prop_list(data: &[u8]) -> Result<Vec<PropEntry>> {
             TYPE_INT128 | TYPE_UINT128 => PropValue::U128(cur.read_u128()?),
             TYPE_STR => PropValue::Str(cur.read_mtp_string()?),
             dt if (0x4001..=0x400a).contains(&dt) => {
-                let elem_len: usize = match dt {
-                    0x4001 | 0x4002 => 1,
-                    0x4003 | 0x4004 => 2,
-                    0x4005 | 0x4006 => 4,
-                    0x4007 | 0x4008 => 8,
-                    0x4009 | 0x400a => 16,
-                    _ => return Err(bad_data("unsupported MTP array datatype")),
-                };
+                // Signed and unsigned pairs, each twice as wide as the last.
+                let elem_len = 1usize << ((dt - 0x4001) / 2);
                 let elems = cur.read_u32()? as usize;
                 let byte_len = elems
                     .checked_mul(elem_len)
@@ -885,13 +862,11 @@ impl PtpTransport for MtpRsTransport {
             .collect();
         playback_formats.sort_unstable();
         playback_formats.dedup();
-        let supports_abstract_artist = playback_formats.contains(&FMT_ABSTRACT_ARTIST);
         Ok(PtpDeviceInfo {
             manufacturer: info.manufacturer,
             model: info.model,
             device_version: info.device_version,
             serial_number: info.serial_number,
-            supports_abstract_artist,
             playback_formats,
         })
     }

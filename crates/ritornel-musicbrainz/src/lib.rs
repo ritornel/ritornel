@@ -13,8 +13,8 @@
 //! [`AlbumSource`](ritornel_source::AlbumSource) it searches for an album by name
 //! and lists the editions of one.
 //!
-//! Asked about an artist ([`MusicBrainz::subject_links`]), it says what they are
-//! and where else they are known, so that other services can be asked for
+//! As a [`SubjectSource`](ritornel_source::SubjectSource) it says what an artist
+//! is and where else they are known, so that other services can be asked for
 //! pictures of them.
 //!
 //! [`CoverArtArchive`] is another service, asked by MusicBrainz's IDs through a

@@ -1,6 +1,6 @@
 use super::*;
 use crate::testing::{CountingEntropy, FixedClock};
-use crate::{FakeEncoder, GainTag, tests::mp3};
+use crate::{FakeEncoder, GainTag, Tags, tests::mp3};
 use ritornel_store::{JobStop, ServerStore};
 use std::fs;
 use std::io;
@@ -374,13 +374,11 @@ async fn retags_share_one_encode_and_each_copy_is_what_it_says() {
         let (one, two, ()) = tokio::join!(one, two, control);
         let (one, two) = (one.unwrap(), two.unwrap());
         assert_ne!(one.digest, two.digest);
-        assert_ne!(one.id(), two.id());
         assert!(started.try_recv().is_err());
         for copy in [&one, &two] {
             let bytes = bytes_of(copy).await;
             assert_eq!(copy.bytes, bytes.len() as u64);
             assert_eq!(copy.digest, blake3::hash(&bytes));
-            assert_eq!(copy.codec(), Codec::Mp3);
             // A short file's sample is all of it.
             assert_eq!(copy.sampled, copy.digest);
         }

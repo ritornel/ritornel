@@ -215,8 +215,8 @@ impl ZuneSession {
         mut transport: Box<dyn PtpTransport>,
         endpoint: MtpEndpoint,
     ) -> Result<Self> {
-        let (supports_abstract_artist, playback_formats) = match transport.get_device_info() {
-            Ok(info) => (info.supports_abstract_artist, info.playback_formats),
+        let playback_formats = match transport.get_device_info() {
+            Ok(info) => info.playback_formats,
             Err(err) => {
                 mtpz::end_handshake(transport.as_mut());
                 let _ = transport.close();
@@ -245,7 +245,7 @@ impl ZuneSession {
             transport,
             endpoint,
             storage_id,
-            supports_abstract_artist,
+            supports_abstract_artist: playback_formats.contains(&FMT_ABSTRACT_ARTIST),
             playback_formats,
             inventory: None,
             by_puoid: HashMap::new(),
@@ -1280,11 +1280,10 @@ impl ZuneSession {
             return 0;
         };
         let wire = ritornel_album_token(root, token);
-        let exists = self
-            .albums
-            .as_ref()
-            .is_some_and(|(_, albums)| albums.iter().any(|a| a.token == wire));
-        if exists { 0 } else { cluster_bytes }
+        match self.primary_managed_album(wire, None) {
+            Some(_) => 0,
+            None => cluster_bytes,
+        }
     }
 
     /// Checks whether the device has enough free room (preserving

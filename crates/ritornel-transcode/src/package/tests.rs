@@ -65,10 +65,6 @@ fn tags() -> Tags {
 
 fn source(codec: Codec, path: &Path) -> PackageSource<'_> {
     PackageSource::Master {
-        asset: AudioAsset {
-            scheme: 1,
-            hash: blake3::hash(b"audio"),
-        },
         path,
         facts: FileFacts::of(&path.metadata().unwrap()),
         codec,
@@ -82,9 +78,9 @@ fn a_recognizable_flac_with_a_truncated_metadata_block_fails_only_its_master() {
     let dir = tempfile::tempdir().unwrap();
     let master = dir.path().join("broken.flac");
     std::fs::write(&master, b"fLaC\x80\x00\x00\x22").unwrap();
-    let error = Package {
-        tags: &tags(),
-        artwork: None,
+    let error = Packaging {
+        tags: tags(),
+        cover: None,
         id3v1: false,
         minimal_id3: false,
     }
@@ -101,18 +97,15 @@ fn a_recognizable_flac_with_a_truncated_metadata_block_fails_only_its_master() {
 #[test]
 fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
     let dir = tempfile::tempdir().unwrap();
-    let cover = picture(221);
+    let cover = Cover::new(picture(221).into(), 10);
     let tags = tags();
     let not = AtomicBool::new(false);
     for codec in ALL {
         let master = fixture(codec);
         let hash = blake3::hash(&std::fs::read(&master).unwrap());
-        let package = Package {
-            tags: &tags,
-            artwork: Some(Artwork {
-                bytes: &cover,
-                max_side: 10,
-            }),
+        let package = Packaging {
+            tags: tags.clone(),
+            cover: Some(cover.clone()),
             id3v1: codec == Codec::Mp3,
             minimal_id3: false,
         };
@@ -165,9 +158,9 @@ fn all_three_formats_round_trip_projected_tags_and_baseline_front_cover() {
         assert_eq!(audio_hash(&path), audio_hash(&master));
         assert_eq!(hash, blake3::hash(&std::fs::read(&master).unwrap()));
 
-        let removed = Package {
-            tags: &Tags::default(),
-            artwork: None,
+        let removed = Packaging {
+            tags: Tags::default(),
+            cover: None,
             id3v1: false,
             minimal_id3: false,
         };
@@ -191,15 +184,12 @@ fn a_cover_of_any_format_read_is_embedded_as_a_jpeg() {
         image::ImageFormat::WebP,
         image::ImageFormat::Bmp,
     ] {
-        let cover = picture_in(221, format);
+        let cover = Cover::new(picture_in(221, format).into(), 10);
         for codec in ALL {
             let path = dir.path().join(format!("{format:?}.{}", codec.extension()));
-            Package {
-                tags: &tags(),
-                artwork: Some(Artwork {
-                    bytes: &cover,
-                    max_side: 10,
-                }),
+            Packaging {
+                tags: tags(),
+                cover: Some(cover.clone()),
                 id3v1: false,
                 minimal_id3: false,
             }
@@ -233,12 +223,9 @@ fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
         let master = fixture(codec);
         let copy = |name: &str, bytes: Option<&[u8]>| {
             let path = dir.path().join(format!("{name}.{}", codec.extension()));
-            Package {
-                tags: &tags,
-                artwork: bytes.map(|bytes| Artwork {
-                    bytes,
-                    max_side: 10,
-                }),
+            Packaging {
+                tags: tags.clone(),
+                cover: bytes.map(|bytes| Cover::new(bytes.into(), 10)),
                 id3v1: codec == Codec::Mp3,
                 minimal_id3: false,
             }
@@ -265,7 +252,7 @@ fn a_cover_that_cannot_be_decoded_is_left_out_of_the_copy() {
 #[test]
 fn a_copy_is_the_same_bytes_every_time_it_is_made() {
     let dir = tempfile::tempdir().unwrap();
-    let (cover, tags) = (picture(9), tags());
+    let (cover, tags) = (Cover::new(picture(9).into(), 10), tags());
     for codec in ALL {
         let master = fixture(codec);
         // A hash map's order is made afresh in each map, so this many would
@@ -273,12 +260,9 @@ fn a_copy_is_the_same_bytes_every_time_it_is_made() {
         let made: HashSet<_> = (0..24)
             .map(|n| {
                 let path = dir.path().join(format!("{n}.{}", codec.extension()));
-                Package {
-                    tags: &tags,
-                    artwork: Some(Artwork {
-                        bytes: &cover,
-                        max_side: 10,
-                    }),
+                Packaging {
+                    tags: tags.clone(),
+                    cover: Some(cover.clone()),
                     id3v1: codec == Codec::Mp3,
                     minimal_id3: false,
                 }
@@ -315,14 +299,11 @@ fn a_copy_is_the_same_bytes_every_time_it_is_made() {
 #[test]
 fn mp3_writes_text_frames_before_a_latin1_apic_frame() {
     let dir = tempfile::tempdir().unwrap();
-    let (cover, tags) = (picture(9), tags());
+    let (cover, tags) = (Cover::new(picture(9).into(), 10), tags());
     let path = dir.path().join("ordered.mp3");
-    Package {
-        tags: &tags,
-        artwork: Some(Artwork {
-            bytes: &cover,
-            max_side: 10,
-        }),
+    Packaging {
+        tags: tags.clone(),
+        cover: Some(cover.clone()),
         id3v1: false,
         minimal_id3: false,
     }
@@ -455,15 +436,11 @@ fn two_projections_say_what_changed_and_the_most_of_it() {
 #[test]
 fn what_a_format_cannot_carry_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let cover = picture(1);
     for (codec, id3v1, max_side) in [(Codec::Flac, true, 10), (Codec::Mp3, false, 0)] {
         let master = fixture(codec);
-        let package = Package {
-            tags: &Tags::default(),
-            artwork: Some(Artwork {
-                bytes: &cover,
-                max_side,
-            }),
+        let package = Packaging {
+            tags: Tags::default(),
+            cover: Some(Cover::new(picture(1).into(), max_side)),
             id3v1,
             minimal_id3: false,
         };
@@ -504,9 +481,9 @@ fn minimal_id3_writes_only_ritornel_id_and_rejects_incompatible_options() {
     let master = fixture(Codec::Mp3);
     let tags = tags();
     let path = dir.path().join("minimal.mp3");
-    Package {
-        tags: &tags,
-        artwork: None,
+    Packaging {
+        tags: tags.clone(),
+        cover: None,
         id3v1: false,
         minimal_id3: true,
     }
@@ -531,25 +508,18 @@ fn minimal_id3_writes_only_ritornel_id_and_rejects_incompatible_options() {
     }
 
     // Incompatible combinations are refused cleanly.
-    let cover = picture(5);
+    let cover = Cover::new(picture(5).into(), 10);
     for (codec, artwork, id3v1) in [
         (Codec::Flac, None, false),
         (Codec::Opus, None, false),
         (Codec::Mp3, None, true),
-        (
-            Codec::Mp3,
-            Some(Artwork {
-                bytes: &cover,
-                max_side: 10,
-            }),
-            false,
-        ),
+        (Codec::Mp3, Some(cover.clone()), false),
     ] {
         let bad = dir.path().join("bad");
         assert!(
-            Package {
-                tags: &tags,
-                artwork,
+            Packaging {
+                tags: tags.clone(),
+                cover: artwork,
                 id3v1,
                 minimal_id3: true,
             }
@@ -563,5 +533,5 @@ fn minimal_id3_writes_only_ritornel_id_and_rejects_incompatible_options() {
         assert!(!bad.exists());
     }
 
-    assert!(encode_cover_jpeg(&cover, 0).is_err());
+    assert!(encode_cover_jpeg(&cover.bytes, 0).is_err());
 }
