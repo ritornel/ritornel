@@ -432,28 +432,34 @@ fn correction_stays_on_its_album_in_the_first_scan() {
     assert_eq!(corrected(&rig), before);
 }
 
-#[test]
-fn folder_gone_after_the_walk_shows_nothing_again() {
+/// Scans five albums and then two hundred folders with nothing to show, which
+/// go once the walk is done if `is_gone`, and says how often it showed any.
+fn shown_before_nothing(is_gone: bool) -> usize {
     let mut rig = rig_of(&five_albums());
-    let gone = rig.root().join("Gone");
-    std::fs::create_dir_all(&gone).unwrap();
+    let empty = rig.root().join("Nothing");
     for n in 0..200 {
-        let folder = gone.join(format!("{n}"));
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join("1.wav"), wav(1000 + n, &[("TALB", "Gone")])).unwrap();
+        std::fs::create_dir_all(empty.join(format!("{n}"))).unwrap();
+        std::fs::write(empty.join(format!("{n}/1.flac")), b"not audio").unwrap();
     }
-    std::fs::rename(rig.root().join("Moss Arcade"), rig.root().join("A")).unwrap();
     let (run, row) = rig.start(settings(6));
-    let mut is_gone = false;
-    carry_on(&mut rig, run, row, |rig| {
-        if !is_gone && rig.root().join("Gone").exists() {
-            // The walk is done, and nothing has been read.
-            std::fs::remove_dir_all(rig.root().join("Gone")).unwrap();
-            is_gone = true;
+    let mut is_walked = false;
+    carry_on(&mut rig, run, row, |_| {
+        if is_gone && !std::mem::replace(&mut is_walked, true) {
+            std::fs::remove_dir_all(&empty).unwrap();
         }
     });
-    // After four files, eight and sixteen: the last four never double them.
-    assert_eq!(shown_early(&rig), 3);
+    shown_early(&rig)
+}
+
+/// After four files, eight and sixteen: the last four never double them.
+#[test]
+fn files_gone_after_the_walk_show_nothing_again() {
+    assert_eq!(shown_before_nothing(true), 3);
+}
+
+#[test]
+fn files_without_audio_show_nothing_again() {
+    assert_eq!(shown_before_nothing(false), 3);
 }
 
 /// Every album shown, by its folder and the files it is shown with.
