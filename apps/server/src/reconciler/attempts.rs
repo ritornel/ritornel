@@ -65,6 +65,9 @@ impl Attempts {
     /// Has this asked for no sooner than then, though it has not failed.
     pub(crate) fn put_off(&self, need: &Need, until: Instant) {
         let mut attempts = lock(&self.0);
+        // One that has not failed says nothing once its time is over.
+        let now = Instant::now();
+        attempts.retain(|_, of| of.failed_at.is_some() || of.until > now);
         let failed_at = attempts.get(&key_of(need)).and_then(|of| of.failed_at);
         attempts.insert(key_of(need), Attempt { failed_at, until });
     }
@@ -202,5 +205,10 @@ mod tests {
         assert_eq!(attempts.until(&need("a")), Some(until));
         assert_eq!(attempts.failed_at(&need("a")), None);
         assert_eq!(stored(&core), []);
+        // It is forgotten after that, also where nothing ever fails.
+        tokio::time::pause();
+        tokio::time::advance(RETRY_AFTER).await;
+        attempts.put_off(&need("b"), Instant::now() + RETRY_AFTER);
+        assert_eq!(lock(&attempts.0).len(), 1);
     }
 }

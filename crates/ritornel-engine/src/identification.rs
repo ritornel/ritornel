@@ -759,20 +759,20 @@ async fn by_search(
 const MOST_LISTED: u32 = 100;
 
 /// The editions of an album, page by page, and whether those are all that it has. An album
-/// that is gone has none. A list that ends early, or that skips or repeats an edition, is
-/// not all.
+/// that is gone has none. A list that ends early, that skips or repeats an edition, or whose
+/// length changes from page to page, is not all.
 async fn editions_of(
     source: &dyn AlbumSource,
     album: &ExternalId,
 ) -> Result<(Vec<DiscRelease>, bool), Error> {
     let (mut listed, mut seen) = (Vec::new(), BTreeSet::new());
-    let (mut offset, mut is_all) = (0, true);
+    let (mut offset, mut is_all, mut total) = (0, true, None);
     loop {
         let page = source.album_releases(album, offset, Priority::Background);
         let Some(page) = page.await? else {
             return Ok((listed, offset == 0));
         };
-        is_all &= page.offset == offset;
+        is_all &= page.offset == offset && *total.get_or_insert(page.count) == page.count;
         let given = u32::try_from(page.releases.len()).unwrap_or(u32::MAX);
         offset = offset.saturating_add(given);
         for release in page.releases {
@@ -782,9 +782,8 @@ async fn editions_of(
                 is_all = false;
             }
         }
-        let is_over = offset >= page.count;
-        if is_over || given == 0 || offset >= MOST_LISTED {
-            return Ok((listed, is_all && is_over));
+        if offset >= page.count || given == 0 || offset >= MOST_LISTED {
+            return Ok((listed, is_all && offset == page.count));
         }
     }
 }

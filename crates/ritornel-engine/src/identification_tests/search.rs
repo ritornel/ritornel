@@ -135,6 +135,21 @@ async fn edition_that_two_pages_list_is_no_miss() {
     assert_eq!(asked(&fake).len(), 3);
 }
 
+/// The one that fits moves to the page that was given already. All that the second page says
+/// goes with its own count.
+#[tokio::test]
+async fn album_that_loses_an_edition_between_pages_is_no_miss() {
+    let other = |number: usize| {
+        let of = if number == 26 { &FIRST } else { &SECOND };
+        pressing(&number.to_string(), "g", 1987, &[of])
+    };
+    let mut fake = finds(&(1..=50).map(other).collect::<Vec<_>>());
+    fake.loses_first = true;
+    let failed = by(&Policy::shipped().unwrap(), &bare(), &fake).await;
+    assert_eq!(failed.unwrap_err().step, "search");
+    assert_eq!(asked(&fake).len(), 3);
+}
+
 #[tokio::test]
 async fn search_alone_never_attaches() {
     let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use ritornel_contract::{CommandId, Frame, Request, RequestId};
+use ritornel_contract::{CommandId, Frame, Request, RequestId, Topic};
 use ritornel_engine::identification::{DecisionOutcome, Identifiable};
 use ritornel_engine::{Job, JobState, OsEntropy, ScanSettings, SystemClock};
 use ritornel_musicbrainz::MusicBrainz;
@@ -1504,7 +1504,11 @@ async fn album_that_is_opened_does_not_wait_to_be_stored() {
 impl Rig {
     /// What the page of the release at this place, by the plays, says that it is.
     fn opened(&self, place: usize) -> Value {
-        let release = ritornel_contract::ReleaseId::from(self.read().releases[place].0);
+        self.outcome_of(self.read().releases[place].0)
+    }
+
+    fn outcome_of(&self, release: Id) -> Value {
+        let release = ritornel_contract::ReleaseId::from(release);
         let album = json!({"ref": {"type": "release", "id": release}});
         self.call("albums.credits", album)["identification"]["outcome"].clone()
     }
@@ -1526,6 +1530,66 @@ async fn album_that_is_opened_is_stored_though_the_library_has_changed() {
     drop(held);
     rig.look_again().await;
     assert_eq!((rig.stored().len(), rig.asked().len()), (3, 3));
+    rig.stop().await;
+}
+
+/// The scan has stored other files, and the catalog has yet to show them.
+#[tokio::test]
+async fn album_that_is_opened_is_stored_while_the_catalog_is_behind() {
+    let (rig, held, _) = two_decided().await;
+    rig.tamper("UPDATE library_meta SET catalog_revision = catalog_revision + 1");
+    let mark = |library: &LibraryStore| library.identification_mark().unwrap();
+    assert_eq!(
+        rig.core.with_library(|_, library| mark(library)),
+        Some(None)
+    );
+    let decided = lock(&rig.core.identifying().decided).batch.clone();
+    let (&release, _) = decided.first_key_value().unwrap();
+    assert_eq!(rig.outcome_of(release), "nothing");
+    let left = lock(&rig.core.identifying().decided).batch.len();
+    assert_eq!((left, rig.writes()), (1, 1));
+    drop(held);
+    rig.stop().await;
+}
+
+/// Neither is a decision about files that are others by now, nor one about an album that a
+/// listener has chosen.
+#[tokio::test]
+async fn decision_that_does_not_stand_is_not_stored_for_whoever_opens_it() {
+    let (rig, held, _) = two_decided().await;
+    let decided = lock(&rig.core.identifying().decided).batch.clone();
+    let (&release, decision) = decided.first_key_value().unwrap();
+    let store = |decision: &StoredDecision| {
+        let store = |library: &LibraryStore| library.store_decision(release, decision.clone());
+        rig.core.with_library(|_, library| store(library).unwrap())
+    };
+    let mut other = decision.clone();
+    other.evidence.describing[0] ^= 1;
+    assert_eq!(store(&other), Some(false));
+    drop(held);
+    rig.settled().await;
+    let id = ritornel_contract::ReleaseId::from(release);
+    let listed = rig.call("identification.list", json!({"releaseId": id}));
+    let choice = json!({
+        "commandId": CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap()),
+        "releaseId": id, "seen": listed["identifications"][0]["seen"], "mode": "look_up",
+        "named": {"scheme": "musicbrainz:release", "value": release_id(1)},
+    });
+    let fitting = fitting_release(&release_id(1));
+    rig.fake.release(&release_id(1), &fitting);
+    let request = Request {
+        id: RequestId::Number(2),
+        method: "identification.choose".to_owned(),
+        params: Some(choice),
+    };
+    let (core, session) = (Arc::clone(&rig.core), Arc::clone(&rig.session));
+    let answer = Core::dispatch_request_async(core, session, request).await;
+    let Frame::Response(answer) = answer else {
+        panic!("a request gets a response");
+    };
+    answer.outcome.unwrap();
+    assert_eq!(store(decision), Some(false));
+    assert_eq!(rig.outcome_of(release), "chosen");
     rig.stop().await;
 }
 
@@ -1561,21 +1625,109 @@ async fn decisions_are_stored_after_30_seconds_whatever_is_under_way() {
     rig.stop().await;
 }
 
-/// They are kept, and tried again.
+/// Has no decision stored from now on, until it is dropped.
+const BROKEN: &str = "CREATE TRIGGER broken BEFORE INSERT ON release_identification
+    BEGIN SELECT RAISE(ABORT, 'broken'); END";
+
+impl Rig {
+    fn retry_at(&self) -> Option<Instant> {
+        lock(&self.core.identifying().decided).retry_at
+    }
+
+    /// Wakes the stages over and over, and has the reconciler look each time.
+    async fn wakes(&self, stages: &[Stage]) {
+        for _ in 0..3 {
+            for stage in stages {
+                self.core.reconciler().wake(*stage);
+                self.pass_time(Duration::ZERO).await;
+            }
+        }
+    }
+}
+
+/// They are kept, and tried again after 30 seconds and no sooner, whatever else goes on.
 #[tokio::test]
-async fn decisions_that_cannot_be_stored_are_not_lost() {
+async fn decisions_that_cannot_be_stored_are_tried_again_when_it_is_time() {
     let (rig, held, _) = two_decided().await;
-    rig.tamper(
-        "CREATE TRIGGER broken BEFORE INSERT ON release_identification
-         BEGIN SELECT RAISE(ABORT, 'broken'); END",
-    );
+    rig.tamper(BROKEN);
     drop(held);
     until("put off", || rig.waits_until().is_some()).await;
+    let (retry_at, waits_until) = (rig.retry_at(), rig.waits_until());
+    assert!(retry_at.is_some());
+    rig.session.subscribe(&[Topic::Lookups]);
+    rig.session.drain();
+    let others = [Stage::Credits, Stage::Artwork, Stage::Identification];
+    rig.wakes(&others).await;
+    assert_eq!((rig.retry_at(), rig.waits_until()), (retry_at, waits_until));
+    // Nor is a client told each time.
+    assert_eq!(rig.session.drain(), []);
     assert_eq!(rig.stored().len(), 0);
+    rig.pass_time(STORE_EVERY).await;
+    until("tried again", || rig.retry_at() > retry_at).await;
+    // The hour is that of the first failure.
+    assert_eq!(rig.waits_until(), waits_until);
     rig.tamper("DROP TRIGGER broken");
     rig.pass_time(STORE_EVERY).await;
     until("stored", || rig.stored().len() == 3).await;
     assert_eq!(rig.asked().len(), 3);
+    rig.stop().await;
+}
+
+/// What it would find could not be kept.
+#[tokio::test]
+async fn nothing_is_looked_up_for_an_hour_after_a_failed_write() {
+    let mut rig = Rig::with("", |music| write_all_tagged(music, 4));
+    let third = rig.read().releases[2].1.identifiers[0][0].value.clone();
+    let held = rig.fake.hold(&third);
+    rig.start();
+    rig.asked_times(3).await;
+    rig.tamper(BROKEN);
+    decided_since(&rig, Instant::now() - STORE_EVERY);
+    rig.core.reconciler().wake(Stage::Credits);
+    until("failed", || rig.retry_at().is_some()).await;
+    // The one that was under way ends, and is no reason to go on.
+    drop(held);
+    until("put off", || rig.waits_until().is_some()).await;
+    rig.wakes(&[Stage::Identification]).await;
+    assert_eq!(rig.asked().len(), 3);
+    // Nor is it that they are stored by then.
+    rig.tamper("DROP TRIGGER broken");
+    rig.pass_time(STORE_EVERY).await;
+    until("stored", || rig.stored().len() == 3).await;
+    rig.wakes(&[Stage::Identification]).await;
+    assert_eq!(rig.asked().len(), 3);
+    rig.pass_time(RETRY_AFTER).await;
+    until("went on", || rig.stored().len() == 4).await;
+    rig.stop().await;
+}
+
+/// The library is another than was checked, and is not checked before the scan ends.
+#[tokio::test]
+async fn decisions_are_not_tried_on_every_wake_during_a_scan() {
+    let (rig, held, _) = two_decided().await;
+    let scanning = rig.core.enter_scan();
+    rig.tamper(
+        "UPDATE library_meta SET catalog_revision = catalog_revision + 1,
+           projected_catalog_revision = projected_catalog_revision + 1",
+    );
+    drop(held);
+    until("decided", || {
+        lock(&rig.core.identifying().decided).batch.len() == 3
+    })
+    .await;
+    rig.wakes(&Stage::ALL).await;
+    assert_eq!((rig.retry_at(), rig.stored().len()), (None, 0));
+    // Once they are due they are tried, and that once.
+    decided_since(&rig, Instant::now() - STORE_EVERY);
+    rig.wakes(&[Stage::Credits]).await;
+    let retry_at = rig.retry_at();
+    assert!(retry_at.is_some());
+    rig.wakes(&Stage::ALL).await;
+    assert_eq!((rig.retry_at(), rig.stored().len()), (retry_at, 0));
+    assert_eq!(rig.waits_until(), None);
+    drop(scanning);
+    rig.look_again().await;
+    assert_eq!((rig.stored().len(), rig.asked().len()), (3, 3));
     rig.stop().await;
 }
 

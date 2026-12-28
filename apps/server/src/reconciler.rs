@@ -47,7 +47,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    const ALL: [Self; 3] = [Self::Identification, Self::Credits, Self::Artwork];
+    pub(crate) const ALL: [Self; 3] = [Self::Identification, Self::Credits, Self::Artwork];
 }
 
 /// What is done for a stage.
@@ -114,6 +114,10 @@ impl Reconciler {
     }
 }
 
+fn in_an_hour() -> Instant {
+    Instant::now() + RETRY_AFTER
+}
+
 /// Something to do in one lane.
 #[derive(Debug)]
 pub(crate) enum Task {
@@ -153,8 +157,12 @@ impl Plan {
 
     /// Nothing before an hour is over, as the library could not be read.
     fn on_hold() -> Self {
+        Self::held_until(in_an_hour())
+    }
+
+    fn held_until(at: Instant) -> Self {
         Self {
-            asks_at: Some(Instant::now() + RETRY_AFTER),
+            asks_at: Some(at),
             ..Self::default()
         }
     }
@@ -220,6 +228,9 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut plans: BTreeMap<Stage, Plan> = BTreeMap::new();
     let mut running = JoinSet::new();
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
+    // Until when no album is looked up, whatever wakes the stage, as what is found cannot be
+    // kept.
+    let mut held_until: Option<Instant> = None;
     while !*stop.borrow() {
         // A listener who looks at pictures goes first.
         let is_looking = *looks.borrow_and_update() > 0;
@@ -229,20 +240,27 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             let again = plans.get(&stage).and_then(Plan::again);
             if !is_planned || again.is_some_and(|at| at <= Instant::now()) {
                 seen.insert(stage, woken.get(&stage).copied());
-                plans.insert(stage, plan(&core, &policy, stage).await);
+                let mut plan = plan(&core, &policy, stage).await;
+                held_until = held_until.filter(|at| *at > Instant::now());
+                if let Some(at) = held_until.filter(|_| stage == Stage::Identification) {
+                    plan = Plan::held_until(at);
+                }
+                plans.insert(stage, plan);
             }
         }
         for (&stage, plan) in &mut plans {
             let is_idle = plan.is_empty() && !lanes.values().any(|(of, _)| *of == stage);
-            let stores_at = core.identifying().stores_at();
-            let is_due = stores_at.is_some_and(|at| at <= Instant::now());
-            // What was decided is not kept back once nothing more is on its way.
+            // What was decided is not kept back once nothing more is on its way. While a scan
+            // runs more may be, and the library is seldom as it was checked.
+            let stores_at = core.identifying().stores_at(is_idle && !core.is_scanning());
             if stage == Stage::Identification
-                && (is_idle || is_due)
+                && stores_at.is_some_and(|at| at <= Instant::now())
                 && let Err(error) = identifying::store_decided(&core).await
             {
-                warn!(%error, "what albums were identified as could not be stored yet");
-                *plan = Plan::on_hold();
+                if held_until.is_none() {
+                    warn!(%error, "what albums were identified as could not be stored yet");
+                }
+                *plan = Plan::held_until(*held_until.get_or_insert_with(in_an_hour));
             }
             for (service, tasks) in &mut plan.ready {
                 let lane = (stage, service.clone());
@@ -264,7 +282,7 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             reconciler.does(&core, stage, doing);
         }
         let again = plans.values().filter_map(Plan::again);
-        let again = again.chain(core.identifying().stores_at()).min();
+        let again = again.chain(core.identifying().stores_at(false)).min();
         tokio::select! {
             biased;
             () = stopped(&mut stop) => break,
@@ -279,7 +297,11 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
                     Ok(false) => {}
                     Err(why) => {
                         error!(?stage, service, error = %why, "a lookup could not be carried out");
-                        plans.insert(stage, Plan::on_hold());
+                        let at = match stage {
+                            Stage::Identification => *held_until.get_or_insert_with(in_an_hour),
+                            Stage::Credits | Stage::Artwork => in_an_hour(),
+                        };
+                        plans.insert(stage, Plan::held_until(at));
                     }
                 }
             }
