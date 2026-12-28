@@ -1302,9 +1302,9 @@ impl Plan {
                 .collect();
             let grown = after_live
                 .iter()
-                .filter(|(key, _)| key.1.raw() > newest && self.before_live.contains_key(key));
+                .filter(|(key, _)| key.1.raw() > newest && self.before_live.contains_key(*key));
             for (&(kind, entity), items) in grown {
-                for item in items.iter().filter(|item| !placed.contains(item)) {
+                for item in items.iter().filter(|item| !placed.contains(*item)) {
                     origin_memory_inserts.push((kind.entity_kind(), entity.raw(), item.raw()));
                 }
             }

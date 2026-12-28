@@ -493,13 +493,14 @@ impl Catalog {
 
     /// How many files the library has, and the ID of its newest entity.
     pub(crate) fn extent(&self) -> Result<(usize, i64), Error> {
+        let count = |files: i64| usize::try_from(files).unwrap_or(usize::MAX);
         self.read(|connection| {
             Ok(connection.query_row(
                 "SELECT (SELECT count(*) FROM source_item
                          WHERE item_kind = 'file' AND retired_at_ms IS NULL) AS files,
                         (SELECT coalesce(max(id), 0) FROM entity) AS newest",
                 [],
-                |row| Ok((row.get("files")?, row.get("newest")?)),
+                |row| Ok((count(row.get("files")?), row.get("newest")?)),
             )?)
         })
     }
