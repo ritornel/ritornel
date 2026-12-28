@@ -450,12 +450,25 @@ fn names_of_one_artist_do_not_collide() {
     let counts = import(&rig, folder.path(), 0xc3).unwrap();
     assert_eq!((counts.artists, counts.by_name), (2, 0));
     assert_eq!((counts.without, counts.ambiguous), (2, 2));
-    // The manifest names one of the merged artist's names, and nobody else's.
+    // The manifest names one of the merged artist's names, and nobody else's, for
+    // another picture. The survivor shows it, not the one that was held for them.
+    let shown = || {
+        let page = rig.library.list_artists(&ListParams::default()).unwrap();
+        let mut rows = page.items.into_iter();
+        let row = rows.find(|row| row.name.as_deref() == Some("Moss/Trio<"));
+        row.filter(|row| row.portrait).unwrap().image_id.unwrap()
+    };
+    let earlier = shown();
     named_portrait(folder.path(), "by-name/Moss_Trio_", Some("Moss?Trio<"));
+    let blue = jpeg(20, 20, [40, 40, 200]);
+    std::fs::write(folder.path().join("by-name/Moss_Trio_/me.jpg"), blue).unwrap();
     let counts = import(&rig, folder.path(), 0xc4).unwrap();
     assert_eq!((counts.artists, counts.by_name), (2, 1));
     assert_eq!((counts.without, counts.ambiguous), (1, 1));
 
+    assert_ne!(shown(), earlier);
+    let held = "SELECT p.width FROM artist_image ap JOIN image p ON p.id = ap.image_id";
+    assert_eq!(rig.rows(held), ["20", "20"]);
     // It names both artists, and then only the merged one, by the name of either row.
     let rename = |of: Id, name: &str| {
         let request = request("library.editMetadata");

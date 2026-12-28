@@ -522,30 +522,29 @@ impl Catalog {
         // them is kept rather than deleted.
         let mut held = HashSet::new();
         for artist in &artists {
-            let (dir, by_name) = match (&artist.mbid, &artist.name) {
-                (Some(mbid), _) if is_mbid(mbid) => (mbid.clone(), None),
-                (None, Some(name)) => (safe_name(name), Some(name.as_str())),
+            let (dir, by_mbid) = match (&artist.mbid, &artist.name) {
+                (Some(mbid), _) if is_mbid(mbid) => (mbid.clone(), true),
+                (None, Some(name)) => (safe_name(name), false),
                 _ => continue,
             };
-            let by_mbid = by_name.is_none();
-            let shared = by_name.and_then(|artist_name| {
-                sharing
-                    .get(&fold_name(&dir))
-                    .filter(|names| names.iter().any(|(now, _)| *now != artist.now))
-                    .map(|names| (artist_name, names))
-            });
+            let shared = sharing
+                .get(&fold_name(&dir))
+                .filter(|names| !by_mbid && names.iter().any(|(now, _)| *now != artist.now));
             let result = if by_mbid {
                 portrait(folder, &dir)
             } else {
                 portrait_by_name(folder, &dir)
             };
+            // A name of any row of theirs, and of nobody else's.
             let owns_manifest = |named: Option<&str>| {
-                shared.is_none_or(|(artist_name, names)| {
+                shared.is_none_or(|names| {
                     named.is_some_and(|named| {
-                        nfc_eq(named, artist_name)
-                            && names
-                                .iter()
-                                .all(|(now, name)| *now == artist.now || !nfc_eq(name, named))
+                        let owners: HashSet<i64> = names
+                            .iter()
+                            .filter(|(_, name)| nfc_eq(name, named))
+                            .map(|(now, _)| *now)
+                            .collect();
+                        owners == HashSet::from([artist.now])
                     })
                 })
             };
