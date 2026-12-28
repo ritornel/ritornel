@@ -16,6 +16,7 @@ use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use ritornel_audio::{FileFacts, audio_end};
 use ritornel_store::Id;
@@ -163,17 +164,17 @@ impl Tags {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Artwork<'a> {
-    pub bytes: &'a [u8],
-    /// Longest side in pixels. Smaller originals keep their dimensions.
-    pub max_side: u32,
+/// An immutable source picture and the longest side it is embedded at.
+/// Smaller originals keep their dimensions.
+#[derive(Clone, Debug)]
+pub struct Cover {
+    bytes: Arc<[u8]>,
+    max_side: u32,
 }
 
-impl Artwork<'_> {
-    /// The picture as it is embedded.
-    fn jpeg(self) -> io::Result<Vec<u8>> {
-        encode_cover_jpeg(self.bytes, self.max_side)
+impl Cover {
+    pub fn new(bytes: Arc<[u8]>, max_side: u32) -> Self {
+        Self { bytes, max_side }
     }
 }
 
@@ -188,11 +189,11 @@ pub fn encode_cover_jpeg(bytes: &[u8], max_side: u32) -> io::Result<Vec<u8>> {
         .map_err(|error| io::Error::other(format!("the cover could not be written: {error}")))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Package<'a> {
-    pub tags: &'a Tags,
+#[derive(Clone, Debug, Default)]
+pub struct Packaging {
+    pub tags: Tags,
     /// A cover that cannot be decoded, or is too large to be, is left out.
-    pub artwork: Option<Artwork<'a>>,
+    pub cover: Option<Cover>,
     /// Also write an ID3v1 trailer for older MP3 players.
     pub id3v1: bool,
     /// Write only an ID3v2.3 `TXXX:RITORNEL_ID` tag (no text frames, `APIC`,
@@ -202,17 +203,16 @@ pub struct Package<'a> {
 
 /// Keep the hold on a derivative until the package call returns.
 #[derive(Debug, Clone, Copy)]
-pub enum PackageSource<'a> {
+pub(crate) enum PackageSource<'a> {
     Derivative(&'a CacheEntry),
     Master {
-        asset: AudioAsset,
         path: &'a Path,
         facts: FileFacts,
         codec: Codec,
     },
 }
 impl PackageSource<'_> {
-    pub(crate) fn codec(self) -> Codec {
+    fn codec(self) -> Codec {
         match self {
             Self::Derivative(entry) => entry.codec(),
             Self::Master { codec, .. } => codec,
@@ -281,7 +281,7 @@ impl PackageSource<'_> {
     }
 }
 
-impl Package<'_> {
+impl Packaging {
     fn check(&self, codec: Codec) -> io::Result<()> {
         if self.id3v1 && codec != Codec::Mp3 {
             return Err(io::Error::other("ID3v1 requires MP3 audio"));
@@ -295,13 +295,13 @@ impl Package<'_> {
                     "minimal ID3 cannot be combined with ID3v1",
                 ));
             }
-            if self.artwork.is_some() {
+            if self.cover.is_some() {
                 return Err(io::Error::other(
                     "minimal ID3 cannot embed artwork in the MP3",
                 ));
             }
         }
-        if self.artwork.is_some_and(|art| art.max_side == 0) {
+        if self.cover.as_ref().is_some_and(|cover| cover.max_side == 0) {
             return Err(io::Error::other("cover size must be positive"));
         }
         Ok(())
@@ -332,16 +332,18 @@ impl Package<'_> {
         source.verify(&input).map_err(|e| source.input_error(e))?;
         output.rewind()?;
         let mut tag = self.tags.tag(expected.primary_tag_type());
-        let cover = self.artwork.and_then(|art| match art.jpeg() {
-            Ok(jpeg) => Some(
-                Picture::unchecked(jpeg)
-                    .pic_type(PictureType::CoverFront)
-                    .mime_type(MimeType::Jpeg)
-                    .build(),
-            ),
-            Err(error) => {
-                tracing::warn!(%error, "a cover could not be embedded, so a copy goes without");
-                None
+        let cover = self.cover.as_ref().and_then(|cover| {
+            match encode_cover_jpeg(&cover.bytes, cover.max_side) {
+                Ok(jpeg) => Some(
+                    Picture::unchecked(jpeg)
+                        .pic_type(PictureType::CoverFront)
+                        .mime_type(MimeType::Jpeg)
+                        .build(),
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "a cover could not be embedded, so a copy goes without");
+                    None
+                }
             }
         });
         super::check_cancel(cancel)?;
