@@ -8696,6 +8696,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "near": {
+              "$ref": "#/$defs/fromServer/$defs/RejectedRelease",
+              "description": "Since contract 26, on a miss with a candidate. Track lists for this and ties are served separately by `identification.compare`."
+            },
             "outcome": {
               "$ref": "#/$defs/fromServer/$defs/IdentificationOutcome",
               "description": "What came of it."
@@ -12129,6 +12133,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "nearDelta": {
+              "description": "Since contract 26, the difference shown for the closest rejected edition, if kept.",
+              "type": "string"
+            },
             "nextOffset": {
               "description": "The `offset` that reads the next of an album's editions, while there are any.",
               "format": "uint32",
@@ -15535,6 +15543,24 @@
           "required": [
             "facts",
             "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "RejectedRelease": {
+          "description": "The closest rejected edition. It can be compared, but cannot be accepted as a listed match.",
+          "properties": {
+            "candidate": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The edition or album the hub compared."
+            },
+            "delta": {
+              "description": "A short difference, such as “Track 2 · +51 s”. Positive means a longer file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "candidate",
+            "delta"
           ],
           "type": "object"
         },
@@ -27630,7 +27656,7 @@
       "since": 25
     }
   },
-  "contractVersion": 25,
+  "contractVersion": 26,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"

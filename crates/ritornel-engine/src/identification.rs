@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
+use ritornel_catalog::identification_store::Rejected;
 pub use ritornel_catalog::identification_store::{
     DecisionOutcome, Identifiable, Mark, PendingEvidence, StoredDecision, Versions, matched,
 };
@@ -103,9 +104,9 @@ pub enum Decision {
     Ask(Match),
     /// These releases fit it alike and cannot be told apart, and no step found
     /// one that fits better, so nothing is attached.
-    Tie(Vec<Summary>),
-    /// No release fits, and why the nearest did not.
-    Nothing(Misfit),
+    Tie(Vec<Candidate>),
+    /// No release fits. Keep the nearest rejection when there was a candidate.
+    Nothing(Misfit, Option<Box<Rejected>>),
 }
 
 /// The album that a release of the library is.
@@ -119,6 +120,8 @@ pub struct Match {
     /// by discs that are surely the files'. Otherwise another album may fit as
     /// well, which nobody would see.
     pub complete: bool,
+    /// The check that needs confirmation, independently of page coverage.
+    pub reason: Option<&'static str>,
 }
 
 impl Identified {
@@ -130,17 +133,23 @@ impl Identified {
         versions: Versions,
     ) -> Result<StoredDecision, crate::Error> {
         let mut tied = Vec::new();
+        let mut near = None;
         let (outcome, found, reason) = match self.decision {
             Decision::Attach(found) => (DecisionOutcome::Attached, Some(found), None),
             Decision::Ask(found) => {
-                let reason = (!found.complete).then_some("incomplete_answer");
+                let reason = found
+                    .reason
+                    .or((!found.complete).then_some("incomplete_answer"));
                 (DecisionOutcome::Suggested, Some(found), reason)
             }
             Decision::Tie(releases) => {
-                tied = releases;
+                tied = releases.into_iter().map(Into::into).collect();
                 (DecisionOutcome::Tie, None, None)
             }
-            Decision::Nothing(misfit) => (DecisionOutcome::Nothing, None, Some(misfit.name())),
+            Decision::Nothing(misfit, rejected) => {
+                near = rejected.map(|of| *of);
+                (DecisionOutcome::Nothing, None, Some(misfit.name()))
+            }
         };
         Ok(StoredDecision {
             outcome,
@@ -148,6 +157,7 @@ impl Identified {
             reason: reason.map(str::to_owned),
             matched: found.map(|of| of.found),
             tied,
+            near,
             evidence: evidence.hashes()?,
             versions,
         })
@@ -176,11 +186,11 @@ pub struct Checked {
 /// Only a search can show that a release is the one that fits. So a match is
 /// attached for no longer than the evidence and the policy are those of its
 /// search, unless another search could find no other: that is one of files that
-/// [name](is_named) it. After that it is a suggestion, if the policy might
-/// still find it. A tie is withdrawn then: nothing is kept that it could be
-/// compared by. An attached match or a tie of a policy that this one
+/// name it. After that it is a suggestion, if the policy might still find it.
+/// A tie needs a fresh lookup to rule out other rivals once the evidence
+/// changes. An attached match or a tie of a policy that this one
 /// [stands in for](Policy::keeps_matches_of) counts as this one's. Such a match
-/// is made again all the same where it [lacks](lacks_media) its media, and stays
+/// is made again all the same where it lacks its media, and stays
 /// attached until then.
 pub fn check(
     mut read: Identifiable,
@@ -258,9 +268,11 @@ fn facts_of(decision: &StoredDecision) -> DecisionFacts {
     DecisionFacts {
         policy: decision.versions.policy.clone(),
         reader: decision.versions.reader.clone(),
-        step: decision.step.clone(),
         is_settled: matches!(outcome, DecisionOutcome::Attached | DecisionOutcome::Tie),
-        is_suggested: outcome == DecisionOutcome::Suggested,
+        missing_audio: decision
+            .matched
+            .as_ref()
+            .is_some_and(Candidate::missing_audio),
         is_of_evidence: false,
         is_named: false,
         is_partial: false,
@@ -294,10 +306,34 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
     decision.matched.as_ref().is_none_or(|matched| {
         let fits = |of: &Evidence| {
             of.album.files.len() >= step.min_files()
-                && identify::fit(&of.album, matched, step.limits()).is_ok()
+                && (identify::fit(&of.album, matched, step.limits()).is_ok()
+                    || still_relaxed(step, matched, of))
         };
         matched.id().is_some_and(|id| step.may_find(&id.scheme)) && files.is_none_or(fits)
     })
+}
+
+/// The identifying hash already pins the IDs, their file positions and
+/// refusals. Only an actual length waiver carries the rival check forward.
+fn still_relaxed(step: Step<'_>, matched: &Candidate, files: &Evidence) -> bool {
+    matches!(step, Step::DiscId(_))
+        && matched.relaxed
+        && has_exact_discs(files)
+        && !files.discs.is_empty()
+        && files.discs.len() == matched.media.len()
+        && files
+            .discs
+            .iter()
+            .flat_map(|disc| &disc.files)
+            .copied()
+            .eq(files
+                .album
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !f.hidden)
+                .map(|(i, _)| i))
+        && matched.relaxed_names(&files.album, step.limits())
 }
 
 /// Whether a match that still fits is what the files name, so that a search
@@ -309,6 +345,14 @@ fn might_find(policy: &Policy, decision: &StoredDecision, files: Option<&Evidenc
 /// says of itself was stored among its album's notes, which the looser test
 /// excuses. The files are known to have the identifiers that they had then.
 fn is_named(policy: &Policy, decision: &StoredDecision, files: &Evidence) -> bool {
+    if decision.step.as_deref() == Some("disc_id")
+        && decision.versions.policy == policy.recorded_version()
+        && let Some(matched) = &decision.matched
+    {
+        return policy
+            .steps()
+            .any(|step| step.outcome() == Outcome::Attach && still_relaxed(step, matched, files));
+    }
     let found_by = policy.steps().next().filter(|step| {
         matches!(step, Step::FileIdentifier(_)) && decision.step.as_deref() == Some(step.name())
     });
@@ -333,7 +377,8 @@ impl Standing {
     fn new(step: Step<'_>, found: Result<Match, Unmatched>) -> Self {
         let (fit, decision) = match found {
             Ok(found) => {
-                let attaches = found.complete && step.outcome() == Outcome::Attach;
+                let attaches =
+                    found.reason.is_none() && found.complete && step.outcome() == Outcome::Attach;
                 let as_decided = if attaches {
                     Decision::Attach
                 } else {
@@ -342,7 +387,7 @@ impl Standing {
                 (Some(found.fit), as_decided(found))
             }
             Err(Unmatched::Tie(fit, tied)) => (Some(fit), Decision::Tie(tied)),
-            Err(Unmatched::Misfit(misfit)) => (None, Decision::Nothing(misfit)),
+            Err(Unmatched::Misfit(misfit)) => (None, Decision::Nothing(misfit, None)),
         };
         Self {
             found: Identified {
@@ -371,7 +416,7 @@ impl Standing {
             Ordering::Equal => {}
         }
         let tied = match (&self.found.decision, &later.found.decision) {
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => {
+            (Decision::Nothing(had, _), Decision::Nothing(misfit, _)) => {
                 // A name search can explain an empty lookup, but never replace
                 // the reason a specific release was rejected.
                 let better = if later.found.step == Some("search") {
@@ -382,19 +427,17 @@ impl Standing {
                 return if better { later } else { self };
             }
             (Decision::Ask(had), Decision::Attach(new) | Decision::Ask(new)) => {
-                let both = [had, new].map(|of| of.found.summary());
-                if is_one_album(&both[0], &both[1]) {
+                if is_one_album(&had.found, &new.found) {
                     let is_surer = later.is_settled() || new.complete && !had.complete;
                     return if is_surer { later } else { self };
                 }
-                both.to_vec()
+                vec![had.found.clone(), new.found.clone()]
             }
             (Decision::Ask(had), Decision::Tie(new)) => {
-                let own = had.found.summary();
-                if new.iter().any(|of| is_one_album(&own, of)) {
+                if new.iter().any(|of| is_one_album(&had.found, of)) {
                     return later;
                 }
-                let all = [own].into_iter().chain(new.iter().cloned());
+                let all = std::iter::once(&had.found).chain(new).cloned();
                 all.take(identify::MOST_TIED).collect()
             }
             _ => return self,
@@ -411,7 +454,7 @@ impl Standing {
 
 /// Whether two matches are of one album, or of one release where a service does
 /// not tell the album.
-fn is_one_album(a: &Summary, b: &Summary) -> bool {
+fn is_one_album(a: &Candidate, b: &Candidate) -> bool {
     match (&a.album, &b.album) {
         (Some(a), Some(b)) => a == b,
         _ => a.edition == b.edition,
@@ -425,8 +468,8 @@ fn is_one_album(a: &Summary, b: &Summary) -> bool {
 /// better. Names alone are searched for only while nothing fits. A
 /// step that has nothing to look up is passed over. A service that fails is an
 /// error, and never an answer: a later step might otherwise find what an earlier
-/// one would have ruled out. Nor is it an answer that nothing fits what a service
-/// listed, where that was not all it has.
+/// one would have ruled out. A search budget limits attachment but a
+/// consistent search at that limit can still settle a miss.
 ///
 /// What was said of any release goes into `said`, whatever comes of it: it says who
 /// made it too.
@@ -439,13 +482,18 @@ pub async fn identify(
     let mut nearest = Standing {
         found: Identified {
             step: None,
-            decision: Decision::Nothing(Misfit::NoEvidence),
+            decision: Decision::Nothing(Misfit::NoEvidence, None),
         },
         fit: None,
     };
     // Whether a service named any release to test.
     let mut seen = false;
-    // The last step whose service did not give all it has.
+    let mut disc_albums = Vec::new();
+    let mut pool = Pool::default();
+    let search_enabled = policy
+        .steps()
+        .any(|step| matches!(step, Step::Search { .. }));
+    // The last step whose reply could not settle a miss.
     let mut cut_short = None;
     for step in policy.steps() {
         let mut is_whole = true;
@@ -456,12 +504,34 @@ pub async fn identify(
             } if seen => continue,
             Step::Search { .. } if nearest.fit.is_some() => continue,
             Step::FileIdentifier(step) => {
-                by_file_identifier(evidence, step, services, &mut seen, said).await
+                by_file_identifier(evidence, step, services, &mut seen, said, &mut pool).await
             }
-            Step::DiscId(step) => by_disc_id(evidence, step, services, &mut seen).await,
-            Step::Toc { discs, .. } => by_toc(evidence, discs, services, &mut is_whole).await,
+            Step::DiscId(step) => {
+                let result = by_disc_id(
+                    evidence,
+                    step,
+                    services,
+                    &mut disc_albums,
+                    &mut pool,
+                    search_enabled && nearest.fit.is_none(),
+                )
+                .await;
+                seen |= !disc_albums.is_empty();
+                result
+            }
+            Step::Toc { discs, .. } => {
+                by_toc(evidence, discs, services, &mut is_whole, &mut pool).await
+            }
             Step::Search { discs, max_albums } => {
-                by_search(evidence, (discs, max_albums), services, &mut is_whole).await
+                by_search(
+                    evidence,
+                    (discs, max_albums),
+                    services,
+                    &mut is_whole,
+                    &disc_albums,
+                    &mut pool,
+                )
+                .await
             }
         };
         let found = found.map_err(|error| {
@@ -483,6 +553,9 @@ pub async fn identify(
             step,
             error: Error::source("the service did not list every release"),
         }),
+        _ if nearest.fit.is_none() => Ok(pool
+            .review(evidence, policy, &disc_albums)
+            .unwrap_or(nearest.found)),
         _ => Ok(nearest.found),
     }
 }
@@ -534,6 +607,7 @@ async fn by_file_identifier(
     services: Services<'_>,
     seen: &mut bool,
     said: &mut Vec<Document>,
+    pool: &mut Pool,
 ) -> Result<Tried, Error> {
     let id_of = |of: &Identifier| ExternalId::new(&of.scheme, &of.value);
     let taker = |id: &ExternalId| services.releases.iter().find(|of| of.takes(id));
@@ -576,10 +650,12 @@ async fn by_file_identifier(
     }
     *seen |= !candidates.is_empty();
     let found = identify::identify(&evidence.album, &candidates, step);
+    pool.add("file_identifier", candidates.iter().cloned());
     Ok(refusals.answer(found.map(|(fit, found)| Match {
         found: found.clone(),
         fit,
         complete: all,
+        reason: None,
     })))
 }
 
@@ -608,7 +684,9 @@ async fn by_disc_id(
     evidence: &Evidence,
     step: Discs<'_>,
     services: Services<'_>,
-    seen: &mut bool,
+    disc_albums: &mut Vec<BTreeSet<Identifier>>,
+    pool: &mut Pool,
+    search_enabled: bool,
 ) -> Result<Tried, Error> {
     if !any_disc(evidence) {
         return Ok(None);
@@ -616,9 +694,15 @@ async fn by_disc_id(
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
         return Ok(Some(Err(misfit.into())));
     }
+    // One-track IDs collide across albums, but they can confirm a
+    // companion disc when another ID distinguishes the set.
+    let mut tocs = evidence.discs.iter().flat_map(|disc| &disc.tocs);
+    if !tocs.any(|toc| toc.starts.len() >= 2 && toc.disc_id().is_some()) {
+        return Ok(None);
+    }
     let contradicts = |_| unusable(services.discs.description());
-    let refusals = Refusals::of(evidence);
-    let mut search = DiscSearch::new(&evidence.album, step);
+    let mut refusals = Refusals::of(evidence);
+    let mut search = disc_search(evidence, step);
     let mut found = Err(Misfit::NoCandidate.into());
     for disc in &evidence.discs {
         let mut releases = Vec::new();
@@ -634,33 +718,108 @@ async fn by_disc_id(
                 .map_err(contradicts)?;
             releases.extend(known);
         }
-        *seen |= !releases.is_empty();
+        if !releases.is_empty() {
+            disc_albums.push(
+                releases
+                    .iter()
+                    .filter_map(|(of, _)| of.album.clone())
+                    .collect(),
+            );
+        }
         search.add(&disc.files, releases).map_err(contradicts)?;
         found = search.found();
-        // Another disc may yet be known, and may yet settle a tie.
+        // Name matching will need to know if any disc names a
+        // different album, even when no single edition can still fit.
         if let Err(Unmatched::Misfit(misfit)) = found
             && misfit != Misfit::NoCandidate
             && !search.is_open()
+            && !search_enabled
         {
             break;
         }
     }
+    let mut safe = true;
+    let mut complete = has_exact_discs(evidence);
+    if matches!(found, Err(Unmatched::Misfit(_))) && complete && search_enabled {
+        match search.relaxed() {
+            Ok((fit, candidate)) => {
+                safe = !search.has_rival(&candidate);
+                if safe {
+                    let others = listed_by_name(
+                        evidence,
+                        step,
+                        services,
+                        3,
+                        candidate.album.as_ref(),
+                        &mut refusals,
+                    )
+                    .await?;
+                    complete = others.coverage == search::Coverage::Complete;
+                    safe = !others.releases.iter().any(|of| {
+                        identify::fit(&evidence.album, of, step.limits().strict()).is_ok()
+                    });
+                }
+                found = Ok((fit, candidate));
+            }
+            Err(tie @ Unmatched::Tie(..)) => found = Err(tie),
+            Err(_) => {}
+        }
+    }
+    pool.discs(search);
     Ok(refusals.answer(found.map(|(fit, found)| Match {
+        reason: if found.missing_audio() {
+            Some("part_of_set")
+        } else if !has_exact_discs(evidence) {
+            Some("missing_gaps")
+        } else {
+            (!safe).then_some("rival")
+        },
         found,
         fit,
-        complete: has_exact_discs(evidence),
+        complete,
     })))
 }
 
-/// Asks for the releases close to one disc after another, until one of all
-/// those found fits. Every disc must be one of its media, whichever disc it
-/// was found by. The answer that a release was found in says whether that is
-/// a complete match.
+fn disc_search<'a>(evidence: &'a Evidence, step: Discs<'a>) -> DiscSearch<'a> {
+    let mut search = DiscSearch::new(&evidence.album, step);
+    if evidence.discs.iter().any(|disc| disc.logged) {
+        let codes = evidence.discs.iter().flat_map(|disc| &disc.barcodes);
+        search.prefer_cd(codes.map(String::as_str));
+    }
+    search
+}
+
+fn disc_conflict(candidate: &Candidate, disc_albums: &[BTreeSet<Identifier>]) -> Option<Misfit> {
+    disc_albums
+        .iter()
+        .any(|ids| candidate.album.as_ref().is_none_or(|id| !ids.contains(id)))
+        .then_some(Misfit::DiscConflict)
+}
+
+fn format_conflict(evidence: &Evidence, candidate: &Candidate) -> Option<Misfit> {
+    (!evidence.discs.is_empty() && candidate.download_only()).then_some(Misfit::DownloadOnly)
+}
+
+fn text_hold(evidence: &Evidence, candidate: &Candidate, step: Discs<'_>) -> Option<&'static str> {
+    format_conflict(evidence, candidate)
+        .or_else(|| {
+            candidate.text_conflict(
+                &evidence.album,
+                &evidence.performers,
+                &evidence.composers,
+                step.limits(),
+            )
+        })
+        .map(Misfit::name)
+}
+
+/// Each disc can turn up another album that fits just as well.
 async fn by_toc(
     evidence: &Evidence,
     step: Discs<'_>,
     services: Services<'_>,
     is_whole: &mut bool,
+    pool: &mut Pool,
 ) -> Result<Tried, Error> {
     if !any_disc(evidence) {
         return Ok(None);
@@ -670,8 +829,6 @@ async fn by_toc(
     }
     let refusals = Refusals::of(evidence);
     let mut releases: Vec<Candidate> = Vec::new();
-    let mut found = Err(Misfit::NoCandidate.into());
-    let mut complete = true;
     for disc in &evidence.discs {
         // Those of one disc have the same lengths, which are what is compared.
         // Only those of files without their gaps may differ, and then the first
@@ -685,117 +842,30 @@ async fn by_toc(
         };
         let close = services.discs.close_releases(&toc, (services.priority)());
         let close = close.await?;
-        complete = close.complete;
-        *is_whole &= complete;
+        *is_whole &= close.complete;
         let close = close.releases.iter();
         let close = close.map(|of| disc_candidate(of, services.discs.page(&of.edition)));
         releases.extend(close.filter(|of| refusals.allow_release(of)));
-        let mut search = DiscSearch::new(&evidence.album, step);
-        for disc in &evidence.discs {
-            let named = releases.iter().map(|of| (of.clone(), None));
-            let added = search.add(&disc.files, named);
-            added.map_err(|_| unusable(services.discs.description()))?;
-        }
-        found = search.found();
-        if matches!(found, Ok(_) | Err(Unmatched::Tie(..))) {
-            break;
-        }
     }
-    Ok(refusals.answer(found.map(|(fit, found)| Match {
-        found,
-        fit,
-        complete: complete && has_exact_discs(evidence),
+    let search = search::compared(evidence, step, &releases)
+        .map_err(|_| unusable(services.discs.description()))?;
+    pool.add("toc", releases);
+    let found = search.found_preferring(|of| text_hold(evidence, of, step).is_none());
+    Ok(refusals.answer(found.map(|(fit, found)| {
+        Match {
+            reason: text_hold(evidence, &found, step)
+                .or((!has_exact_discs(evidence)).then_some("missing_gaps")),
+            found,
+            fit,
+            complete: *is_whole && has_exact_discs(evidence),
+        }
     })))
 }
 
-/// Searches for the names of the album and its artist, and looks at the editions of
-/// the likeliest albums, each by a request. As names say little, an edition has to
-/// fit exactly, have each disc that is known and be divided as the files' numbers
-/// say, and what is found is never the only one that could be.
-async fn by_search(
-    evidence: &Evidence,
-    (step, max_albums): (Discs<'_>, usize),
-    services: Services<'_>,
-    is_whole: &mut bool,
-) -> Result<Tried, Error> {
-    let album = &evidence.album;
-    let terms = SearchTerms::of(album, step.limits());
-    if terms.artist.is_empty() || terms.title.is_empty() {
-        return Ok(None);
-    }
-    if let Err(misfit) = identify::tells_enough(album, step.min_files()) {
-        return Ok(Some(Err(misfit.into())));
-    }
-    let source = services.albums;
-    let refusals = Refusals::of(evidence);
-    let hits = source.search_releases(&terms.artist, &terms.title, (services.priority)());
-    let hits = hits.await?;
-    let hits = hits.iter().map(search_hit);
-    let hits: Vec<_> = hits
-        .filter(|of| refusals.allow(&of.edition) && refusals.allow(&of.album))
-        .collect();
-    let likely = identify::albums_found(album, &hits, step.limits()).into_iter();
-    let likely = likely.filter(|of| of.is_alike).take(max_albums);
-    let mut releases: Vec<Candidate> = Vec::new();
-    for found in likely {
-        let album = external(&found.album);
-        let (listed, is_all) = editions_of(services, &album).await?;
-        *is_whole &= is_all;
-        let listed = listed
-            .iter()
-            .map(|of| disc_candidate(of, source.page(&of.edition)));
-        releases.extend(listed.filter(|of| refusals.allow_release(of)));
-    }
-    let contradicts = |_| unusable(source.description());
-    let mut search = DiscSearch::new(album, step);
-    if evidence.discs.is_empty() {
-        search.offer(releases).map_err(contradicts)?;
-    } else {
-        for disc in &evidence.discs {
-            let named = releases.iter().map(|of| (of.clone(), None));
-            search.add(&disc.files, named).map_err(contradicts)?;
-        }
-    }
-    Ok(refusals.answer(search.found().map(|(fit, found)| Match {
-        found,
-        fit,
-        complete: false,
-    })))
-}
-
-/// How many editions of an album a search by its names looks at, or a page more.
-const MOST_LISTED: u32 = 100;
-
-/// The editions of an album, page by page, and whether those are all that it has. An album
-/// that is gone has none. A list that ends early, that skips or repeats an edition, or whose
-/// length changes from page to page, is not all.
-async fn editions_of(
-    services: Services<'_>,
-    album: &ExternalId,
-) -> Result<(Vec<DiscRelease>, bool), Error> {
-    let (mut listed, mut seen) = (Vec::new(), BTreeSet::new());
-    let (mut offset, mut is_all, mut total) = (0, true, None);
-    loop {
-        let source = services.albums;
-        let page = source.album_releases(album, offset, (services.priority)());
-        let Some(page) = page.await? else {
-            return Ok((listed, offset == 0));
-        };
-        is_all &= page.offset == offset && *total.get_or_insert(page.count) == page.count;
-        let given = u32::try_from(page.releases.len()).unwrap_or(u32::MAX);
-        offset = offset.saturating_add(given);
-        for release in page.releases {
-            if seen.insert(release.edition.clone()) {
-                listed.push(release);
-            } else {
-                is_all = false;
-            }
-        }
-        if offset >= page.count || given == 0 || offset >= MOST_LISTED {
-            return Ok((listed, is_all && offset == page.count));
-        }
-    }
-}
+mod review;
+use review::Pool;
+mod search;
+use search::{by_search, listed_by_name};
 
 /// An edition as a search tells of it.
 pub(crate) fn search_hit(found: &FoundRelease) -> SearchHit {
@@ -809,6 +879,7 @@ pub(crate) fn search_hit(found: &FoundRelease) -> SearchHit {
         year: found.year,
         kinds: found.kinds.clone(),
         track_count: found.track_count,
+        media: found.media,
     }
 }
 
@@ -843,7 +914,7 @@ pub async fn named(
 pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
     let mut left = release.tracks.as_slice();
     let discs = release.disc_tracks.iter();
-    let discs = discs.map(|tracks| Some(music(left.split_off(..*tracks)?).len()));
+    let discs = discs.map(|tracks| Some(music(left.split_off(..*tracks)?, &[]).len()));
     let media: Option<Vec<usize>> = discs.collect();
     Candidate {
         edition: Some(identifier(&release.edition)),
@@ -858,9 +929,13 @@ pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
         version_notes: release.version_notes.clone(),
         disambiguation: release.disambiguation.clone(),
         artists: all_names(&release.artists, &release.album_artists),
-        tracks: music(&release.tracks),
+        tracks: music(&release.tracks, &[]),
         media: media.unwrap_or_default(),
         edition_track_count: None,
+        composers: Vec::new(),
+        barcode: release.details.barcode.clone(),
+        non_audio: Vec::new(),
+        relaxed: false,
     }
 }
 
@@ -874,7 +949,24 @@ fn on_disc(on: &DiscRelease, from: &dyn DiscSource) -> (Candidate, Option<Vec<us
 
 /// A release that came with its media. `link` is the page about it.
 pub(crate) fn disc_candidate(on: &DiscRelease, link: Option<String>) -> Candidate {
-    let media: Vec<_> = on.media.iter().map(|of| music(&of.tracks)).collect();
+    let media: Vec<_> = on
+        .media
+        .iter()
+        .map(|of| music(&of.tracks, &of.track_artists))
+        .collect();
+    let non_audio = on
+        .media
+        .iter()
+        .enumerate()
+        .filter_map(|(i, of)| {
+            let format = of.format.as_deref()?;
+            matches!(
+                format,
+                "DVD" | "DVD-Video" | "Blu-ray" | "Blu-ray-R" | "VCD" | "VHS" | "Video CD"
+            )
+            .then_some(i)
+        })
+        .collect();
     Candidate {
         edition: Some(identifier(&on.edition)),
         album: Some(identifier(&on.album)),
@@ -891,12 +983,19 @@ pub(crate) fn disc_candidate(on: &DiscRelease, link: Option<String>) -> Candidat
         media: media.iter().map(Vec::len).collect(),
         tracks: media.into_iter().flatten().collect(),
         edition_track_count: None,
+        non_audio,
+        composers: on
+            .composer_count
+            .and_then(|n| on.artists.get(..n))
+            .map_or_else(Vec::new, |credits| all_names(credits, &[])),
+        barcode: on.barcode.clone(),
+        relaxed: false,
     }
 }
 
 /// The tracks that files of the music may hold.
-fn music(tracks: &[Track]) -> Vec<CandidateTrack> {
-    let tracks = tracks.iter().filter_map(|track| {
+fn music(tracks: &[Track], artists: &[Vec<Contributor>]) -> Vec<CandidateTrack> {
+    let tracks = tracks.iter().enumerate().filter_map(|(i, track)| {
         let hidden = match track.kind {
             TrackKind::Ordinary => false,
             TrackKind::Pregap => true,
@@ -905,6 +1004,9 @@ fn music(tracks: &[Track]) -> Vec<CandidateTrack> {
         };
         let length_ms = track.length.and_then(|of| of.as_millis().try_into().ok());
         Some(CandidateTrack {
+            artists: artists
+                .get(i)
+                .map_or_else(Vec::new, |credit| all_names(credit, &[])),
             hidden,
             title: track.title.clone(),
             length_ms,
@@ -1007,6 +1109,39 @@ mod tests {
             links: Vec::new(),
             details: ritornel_source::Details::default(),
         }
+    }
+
+    #[test]
+    fn unnamed_candidate_cannot_hide_a_suggestion_or_be_saved_as_nearest() {
+        let mut of = candidate(&release(), None);
+        of.tracks.retain(|t| !t.hidden);
+        of.tracks[1].length_ms = Some(140_000);
+        of.version_notes.clear();
+        of.disambiguation = None;
+        let mut evidence = Evidence::default();
+        evidence.album.names.push(of.title.clone());
+        evidence.album.artists.push(of.artist.clone());
+        evidence.album.files = of
+            .tracks
+            .iter()
+            .map(|track| identify::File {
+                title: track.title.clone(),
+                length_ms: track.length_ms,
+                ..Default::default()
+            })
+            .collect();
+        let policy = Policy::shipped().unwrap();
+        let mut unnamed = of.clone();
+        unnamed.edition = None;
+        unnamed.album = None;
+        let mut pool = Pool::default();
+        pool.add("search", [unnamed.clone(), of]);
+        let result = pool.review(&evidence, &policy, &[]).unwrap();
+        assert!(matches!(result.decision, Decision::Ask(_)));
+        let mut pool = Pool::default();
+        unnamed.tracks.clear();
+        pool.add("search", [unnamed]);
+        assert_eq!(pool.review(&evidence, &policy, &[]), None);
     }
 
     #[test]

@@ -42,6 +42,8 @@ mod answer_tests;
 pub mod artist_links;
 #[cfg(test)]
 mod artist_pictures_tests;
+#[cfg(test)]
+mod artist_redirect_tests;
 pub mod artwork;
 #[cfg(test)]
 mod artwork_choice_tests;

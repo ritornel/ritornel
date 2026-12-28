@@ -15,7 +15,7 @@ use ritornel_contract::{
 use ritornel_domain::identify::{Candidate, Identifier, Summary};
 use ritornel_store::{InvalidationSet, WriteScope, list_catalog_revisions};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::artwork_store::{SubjectRow, settle, settle_artists};
 use crate::curation_store::release_row;
@@ -36,6 +36,34 @@ const METHOD: &str = "library.identify";
 /// whatever the services call their releases.
 const MOST_IN_A_PAGE: usize = 512 * 1024;
 
+/// Keep the summary at the top level so older ties remain readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alternative {
+    /// The part that goes into lists and listener decisions.
+    #[serde(flatten)]
+    pub summary: Summary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) basis: Option<StoredMatch>,
+}
+
+impl From<Candidate> for Alternative {
+    fn from(candidate: Candidate) -> Self {
+        Self {
+            summary: candidate.summary(),
+            basis: Some(StoredMatch::from(&candidate)),
+        }
+    }
+}
+
+/// The closest rejected release and the difference to show with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    /// The release, including the tracks that were compared.
+    pub candidate: Alternative,
+    /// The most informative difference from the files.
+    pub delta: String,
+}
+
 /// A decision about a release, as it is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredDecision {
@@ -50,7 +78,9 @@ pub struct StoredDecision {
     /// suggested release has one, and no other does.
     pub matched: Option<Candidate>,
     /// For a tie, what fits.
-    pub tied: Vec<Summary>,
+    pub tied: Vec<Alternative>,
+    /// Only for a miss. This is never an offer to accept or refuse.
+    pub near: Option<Rejected>,
     /// The evidence that it rests on.
     pub evidence: EvidenceHashes,
     /// The policy and the readers that it was made with.
@@ -61,7 +91,7 @@ impl StoredDecision {
     /// What it names: the match, or those of a tie.
     pub(crate) fn named(&self) -> impl Iterator<Item = Summary> {
         let matched = self.matched.iter().map(Candidate::summary);
-        matched.chain(self.tied.iter().cloned())
+        matched.chain(self.tied.iter().map(|of| of.summary.clone()))
     }
 }
 
@@ -212,6 +242,15 @@ fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
     let outcome: String = row.get("outcome")?;
     let basis: Option<String> = row.get("basis_json")?;
     let tied: Option<String> = row.get("tied_json")?;
+    let near: Option<String> = row.get("near_json")?;
+    let near: Option<Rejected> = near.map(|json| serde_json::from_str(&json)).transpose()?;
+    if let Some(of) = &near
+        && (of.delta.trim().is_empty()
+            || of.candidate.basis.is_none()
+            || of.candidate.summary.id().is_none())
+    {
+        return Err(Error::Corrupt("nearest release"));
+    }
     let edition = identifier(row.get("edition_scheme")?, row.get("edition_value")?);
     let album = identifier(row.get("album_scheme")?, row.get("album_value")?);
     Ok(StoredDecision {
@@ -223,6 +262,7 @@ fn decision(row: &rusqlite::Row<'_>) -> Result<StoredDecision, Error> {
             .map(|basis| serde_json::from_str::<StoredMatch>(&basis))
             .transpose()?
             .map(|basis| basis.candidate(edition, album)),
+        near,
         tied: tied
             .map(|tied| serde_json::from_str(&tied))
             .transpose()?
@@ -641,8 +681,8 @@ fn insert_decisions(
                    (release_id, outcome, step, reason, album_scheme, album_value,
                     edition_scheme, edition_value, basis_json, tied_json,
                     identifying_hash, describing_hash, policy_version, reader_version,
-                    decided_at_ms, rev)
-                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                    decided_at_ms, rev, near_json)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
                  FROM entity WHERE public_uuid = ?1",
     )?;
     for (release, decision) in decisions {
@@ -671,7 +711,12 @@ fn insert_decisions(
             decision.versions.policy,
             decision.versions.reader,
             now_ms,
-            rev
+            rev,
+            decision
+                .near
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?
         ])?;
     }
     settle_artwork(write, decisions.keys(), rules)

@@ -1,6 +1,7 @@
 use super::*;
 
 mod compare;
+mod review;
 mod search;
 mod tiers;
 
@@ -68,6 +69,7 @@ fn release(count: usize) -> Candidate {
         artists: texts(&[MOSS]),
         tracks: tracks
             .map(|(place, title)| CandidateTrack {
+                artists: Vec::new(),
                 hidden: false,
                 title: (*title).to_owned(),
                 length_ms: length(place),
@@ -75,12 +77,17 @@ fn release(count: usize) -> Candidate {
             .collect(),
         media: Vec::new(),
         edition_track_count: None,
+        composers: Vec::new(),
+        non_audio: Vec::new(),
+        barcode: None,
+        relaxed: false,
     }
 }
 
 /// A track that is none of the files.
 fn extra(place: usize) -> CandidateTrack {
     CandidateTrack {
+        artists: Vec::new(),
         hidden: false,
         title: "Weather Report".to_owned(),
         length_ms: length(place),
@@ -662,6 +669,7 @@ fn summary_counts_the_numbered_tracks() {
     candidate.tracks.insert(
         0,
         CandidateTrack {
+            artists: Vec::new(),
             hidden: true,
             ..extra(9)
         },
@@ -876,9 +884,9 @@ fn edition_is_told_of_in_one_way() {
         (|of| of.version_notes.push("Live".to_owned()), Err(Unusable)),
         (|of| of.tracks[3].length_ms = length(4), Err(Unusable)),
         (|of| of.media = vec![3, 1], Err(Unusable)),
+        (|of| of.formats = texts(&["CD"]), Err(Unusable)),
         // What is only shown does not contradict it.
         (|of| of.country = Some("JP".to_owned()), Ok(())),
-        (|of| of.formats = texts(&["CD"]), Ok(())),
         (|of| of.link = Some(String::new()), Ok(())),
     ];
     for (change, expected) in changes {
@@ -998,7 +1006,14 @@ fn files_tell_enough_or_none_is_asked_for() {
             Step::FileIdentifier(_) => Ok(()),
             _ => Err(Misfit::TooFewFiles),
         };
-        assert_eq!(tells(&files(2)), short);
+        assert_eq!(
+            tells(&files(2)),
+            if matches!(step, Step::DiscId(_)) {
+                Ok(())
+            } else {
+                short
+            }
+        );
         assert_eq!(tells(&files(1)), short);
         let mut album = files(3);
         album.files[1].length_ms = None;

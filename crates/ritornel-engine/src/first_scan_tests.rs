@@ -173,12 +173,14 @@ fn shown_early(rig: &Rig) -> usize {
 fn catalog(rig: &Rig) -> Vec<String> {
     let first = |column: &str| {
         format!(
-            "(SELECT min(o.provider_key) FROM placement s JOIN source_item o ON o.id = s.source_item_id
+            "(SELECT min(o.provider_key)
+              FROM placement s JOIN source_item o ON o.id = s.source_item_id
               WHERE s.{column} = p.{column})"
         )
     };
     let mut all = rig.rows(&format!(
-        "SELECT 'placement', si.provider_key, {}, {}, {}, {}, p.method, p.needs_review, p.across_albums
+        "SELECT 'placement', si.provider_key, {}, {}, {}, {},
+                p.method, p.needs_review, p.across_albums
          FROM source_item si LEFT JOIN placement p ON p.source_item_id = si.id
          ORDER BY si.provider_key",
         first("recording_id"),
@@ -189,7 +191,8 @@ fn catalog(rig: &Rig) -> Vec<String> {
     for table in ["artist", "recording", "release_group", "release", "track"] {
         let columns = rig.rows(&format!(
             "SELECT name FROM pragma_table_info('{table}')
-             WHERE name NOT IN ('id', 'rev', 'public_uuid', 'tile_key') AND name NOT LIKE '%\\_id' ESCAPE '\\'"
+             WHERE name NOT IN ('id', 'rev', 'public_uuid', 'tile_key')
+               AND name NOT LIKE '%\\_id' ESCAPE '\\'"
         ));
         let live = match table {
             "artist" => "1".to_owned(),
@@ -218,7 +221,8 @@ fn founders(rig: &Rig) -> BTreeSet<String> {
 /// The entities that a later file joined to another, all of which lead to it.
 fn emptied(rig: &Rig) -> usize {
     let gone = "FROM entity e WHERE e.kind <> 'artist' AND e.id NOT IN (
-        SELECT recording_id FROM placement UNION SELECT track_id FROM placement WHERE track_id IS NOT NULL
+        SELECT recording_id FROM placement
+        UNION SELECT track_id FROM placement WHERE track_id IS NOT NULL
         UNION SELECT release_id FROM placement WHERE release_id IS NOT NULL
         UNION SELECT release_group_id FROM placement WHERE release_group_id IS NOT NULL)";
     let stranded = rig.one(&format!(

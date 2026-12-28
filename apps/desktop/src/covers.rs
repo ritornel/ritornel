@@ -843,10 +843,6 @@ impl Cache {
         true
     }
 
-    pub(crate) fn has(&self, art: Id, px: u32) -> bool {
-        self.ready.get(&art).is_some_and(|ready| ready.px == px)
-    }
-
     /// Takes a cover in. `expected_px`, when nonzero, is the size the wall
     /// currently draws at so a stale-scale completion cannot displace a sharp
     /// cover. `on_screen` says whether its tile is in view now.
@@ -897,7 +893,7 @@ impl Cache {
         }
     }
 
-    /// At rest, keeps little more than what is on screen.
+    /// At rest, keeps little more than what is on screen and near it.
     pub(crate) fn trim(
         &mut self,
         frame: u64,
@@ -905,11 +901,14 @@ impl Cache {
         window: &mut gpui::Window,
         cx: &mut App,
     ) {
-        if self.bytes > keep {
-            let before = self.bytes;
+        let before = self.bytes;
+        if before > keep {
             // Inside a window's update, GPUI only drops the image from that
             // window's atlas if it is handed the window.
             self.shrink(frame, keep, Some(window), cx);
+        }
+        // What is wanted may stay over `keep`, with nothing to give back.
+        if self.bytes < before {
             crate::platform::give_back();
             crate::debug(format_args!(
                 "trim: {} MB to {} MB",
@@ -2113,8 +2112,8 @@ mod tests {
                 cx,
             );
         });
-        assert!(cache.has(art, 200));
-        assert!(!cache.has(art, 100));
+        assert!(cache.touch(art, 200, 2));
+        assert!(!cache.touch(art, 100, 2));
         assert!(
             cache
                 .image(art)

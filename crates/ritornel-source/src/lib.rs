@@ -50,7 +50,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-pub use albums::{AlbumReleases, AlbumSource, FoundRelease};
+pub use albums::{AlbumReleases, AlbumSource, FoundRelease, SearchPage};
 pub use credits::{
     Contributor, Credit, CreditDescription, CreditSource, Details, Edition, EditionSource,
     Evidence, ExternalId, Label, Picture, Pressing, Qualifier, ReleaseCredits, Role, Scope, Track,

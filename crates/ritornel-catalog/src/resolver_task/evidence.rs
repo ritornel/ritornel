@@ -216,6 +216,7 @@ pub(crate) fn values_of(facts: &Facts, field: &str) -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InRamDisc {
+    pub(crate) barcodes: Vec<String>,
     pub(crate) source: i64,
     pub(crate) root: String,
     pub(crate) folder: String,
@@ -558,6 +559,7 @@ fn derive_layouts(
                         .collect(),
                 };
                 discs.push(InRamDisc {
+                    barcodes: found.barcodes,
                     source,
                     root: root.clone(),
                     folder: folder.folder.clone(),

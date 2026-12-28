@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use super::names::key;
 use super::policy::Limits;
-use super::{Album, Candidate, Misfit, Said, Title, Titles, fitted, known};
+use super::{Album, Candidate, Misfit, Said, Title, Titles, fitted_with, known};
 
 /// Where a file or a track is on its album.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,15 +49,23 @@ type Pairs = Vec<(usize, usize)>;
 /// other, and the numbered by their order or by their numbers, by whichever more
 /// of them agree.
 pub fn compare(album: &Album, release: &Candidate, limits: Limits<'_>) -> Compared {
-    let found = fitted(album, release, limits);
-    let said = Said::new(album, limits.fit);
+    with_said(album, release, limits, &Said::new(album, limits.fit))
+}
+
+pub(super) fn with_said(
+    album: &Album,
+    release: &Candidate,
+    limits: Limits<'_>,
+    said: &Said,
+) -> Compared {
+    let found = fitted_with(album, release, limits, said);
     let sides = Sides {
         album,
         release,
         limits,
         files: album.places(),
         tracks: release.track_places(),
-        titles: Titles::new(&said, release, limits),
+        titles: Titles::new(said, release, limits),
     };
     let misfit = found.as_ref().err().copied();
     let mut pairs = found.map_or_else(|_| sides.nearest(), |found| found.pairs);
@@ -265,7 +273,7 @@ pub struct TrackList(Vec<(u32, bool, String, Option<u64>)>);
 impl Candidate {
     /// Where each track is. They are all on one disc where the media are not
     /// known.
-    fn track_places(&self) -> Vec<Place> {
+    pub(super) fn track_places(&self) -> Vec<Place> {
         let is_known = self.media.iter().sum::<usize>() == self.tracks.len();
         let all = [self.tracks.len()];
         let media: &[usize] = if is_known && !self.media.is_empty() {
