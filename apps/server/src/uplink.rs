@@ -11,11 +11,10 @@
 //! reads, and its listens.
 //!
 //! A session's connection that the hub closes, as it does when it stops,
-//! is let go at once, and all of them are when the hub stops answering, as
-//! one that died with the network may never close. While the session follows
-//! the hub's library or job events, a new one is opened and subscribed when
-//! the hub begins to answer again, or at the next check while it answers, so
-//! that the session hears the hub's events again without having to call.
+//! is let go at once. While the session follows the hub's library or job
+//! events, a new one is opened and subscribed when the hub begins to answer
+//! again, or at the next check while it answers, so that the session hears
+//! the hub's events again without having to call.
 //!
 //! A connection is made at the best address the routes give now, this
 //! network before a tailnet (`link::candidates`): at each, the satellite
@@ -37,7 +36,7 @@ use ritornel_client::{Client, Credential};
 use ritornel_engine::{Clock, HubLink, SessionToken};
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::dispatch::lock;
 use crate::link;
@@ -78,8 +77,6 @@ struct Reach {
     problem: Option<String>,
     /// When a connection was last tried and failed.
     failed_at_ms: Option<i64>,
-    /// Counts the hub's answers, for [`Uplink::lost`].
-    heard: u64,
     /// Whether the hub advertised portable sync, once it has answered hello.
     portable_sync: Option<bool>,
     /// The sizes that the hub last said it serves pictures at. Kept while it does not
@@ -143,9 +140,6 @@ pub(crate) struct HubInfo {
     pub(crate) image_sizes: Vec<u32>,
 }
 
-/// Each client session's connection to the hub, by the session's ID.
-type Sessions = Mutex<HashMap<u64, (Arc<Client>, Weak<Session>)>>;
-
 /// A satellite's link to its hub.
 #[derive(Debug)]
 pub(crate) struct Uplink {
@@ -167,9 +161,10 @@ pub(crate) struct Uplink {
     /// [`HUB_CALL_WAIT`](crate::bounds::HUB_CALL_WAIT), but for a test.
     call_wait: std::time::Duration,
     reach: Mutex<Reach>,
-    sessions: Arc<Sessions>,
-    /// The sessions whose connection was closed or let go while they followed
-    /// the hub's events: subscribed again on a new one once the hub answers.
+    /// Each client session's connection, by the session's ID.
+    sessions: Arc<Mutex<HashMap<u64, Arc<Client>>>>,
+    /// The sessions whose connection the hub closed while they followed
+    /// its events: subscribed again on a new one once the hub answers.
     cut: Arc<Cut>,
     /// Counts the times the hub began or stopped answering, for whoever
     /// tells this server's clients.
@@ -179,9 +174,6 @@ pub(crate) struct Uplink {
     recovered: std::sync::atomic::AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
-    /// Counts the times the hub was lost, for whoever holds a connection of
-    /// its own, to let it go too.
-    losses: tokio::sync::watch::Sender<u64>,
     /// The connections kept open for media, beside the sockets.
     media: media::Pool,
     /// Once the server is stopping: when every wait on the hub ends,
@@ -220,7 +212,6 @@ impl Uplink {
             changes: tokio::sync::watch::Sender::new(0),
             recovered: std::sync::atomic::AtomicBool::new(false),
             own: Mutex::default(),
-            losses: tokio::sync::watch::Sender::new(0),
             media: media::Pool::default(),
             stop_by: tokio::sync::watch::Sender::new(None),
         }
@@ -384,11 +375,10 @@ impl Uplink {
                     .ok_or_else(|| self.stopping())?
                     .map_err(|_| self.unreachable())?,
             );
-            let heard = self.heard();
             let (confirmed, _) = self
                 .ask_async(&client, LinkConfirm::NAME, serde_json::json!({}))
                 .await;
-            self.answer(confirmed, heard)?;
+            self.answer(confirmed)?;
             let mut own = lock(&self.own);
             if !self.ended() {
                 *own = Some(client);
@@ -408,13 +398,6 @@ impl Uplink {
     /// while the hub does not answer.
     pub(crate) fn route(&self) -> Option<SocketAddr> {
         route_of(&lock(&self.reach))
-    }
-
-    /// How many times the hub was lost: a connection made before the last is
-    /// not to be used.
-    #[cfg(feature = "media-session")]
-    pub(crate) fn losses(&self) -> u64 {
-        *self.losses.borrow()
     }
 
     /// What changes each time the hub begins or stops answering.
@@ -464,20 +447,17 @@ impl Uplink {
     /// is wrong, since when, and what still works.
     pub(crate) fn unreachable(&self) -> RpcError {
         let reach = lock(&self.reach).clone();
-        let hub = &self.link.hub_name;
-        let answers = reach.answers == Some(true);
-        let what = if answers {
-            format!("{hub} answers, but did not answer this.")
-        } else {
+        let mut error = RpcError::new(
+            ErrorCode::Unavailable,
             format!(
-                "{hub} does not answer, so the library cannot be read from here. What is playing \
-                 plays on, and listens wait on this server until it is back."
-            )
-        };
-        let mut error = RpcError::new(ErrorCode::Unavailable, what)
-            .with_reason(ErrorReason::HubUnreachable)
-            .with_detail("hub", hub.clone());
-        if let Some(since) = reach.since_ms.filter(|_| !answers) {
+                "{} does not answer, so the library cannot be read from here. What is playing \
+                 plays on, and listens wait on this server until it is back.",
+                self.link.hub_name
+            ),
+        )
+        .with_reason(ErrorReason::HubUnreachable)
+        .with_detail("hub", self.link.hub_name.clone());
+        if let Some(since) = reach.since_ms {
             error = error.with_detail("sinceAtMs", since);
         }
         if let Some(problem) = reach.problem {
@@ -487,13 +467,12 @@ impl Uplink {
     }
 
     /// Records that the hub answered, updating reachability and (when given)
-    /// its hello metadata in one transition. It is not marked reachable if no
-    /// `hub_info` is currently held and none was given, so reachability and
-    /// advertised hub metadata never disagree.
-    fn answered(&self, route: Option<(String, SocketAddr)>, info: Option<HubInfo>) {
+    /// its hello metadata in one transition. Returns `false` without marking
+    /// the hub reachable if no `hub_info` is currently held and none was given,
+    /// so reachability and advertised hub metadata never disagree.
+    fn answered(&self, route: Option<(String, SocketAddr)>, info: Option<HubInfo>) -> bool {
         let now = self.clock.now_ms();
         let mut reach = lock(&self.reach);
-        reach.heard += 1;
         let mut info_changed = false;
         if let Some(next_info) = info {
             reach.portable_sync = Some(
@@ -506,7 +485,7 @@ impl Uplink {
             info_changed = reach.hub_info.as_ref() != Some(&next_info);
             reach.hub_info = Some(next_info);
         } else if reach.hub_info.is_none() {
-            return;
+            return false;
         }
         if reach.answers == Some(false) {
             reach.reconnects = reach.reconnects.saturating_add(1);
@@ -532,40 +511,11 @@ impl Uplink {
         if answers_changed || info_changed {
             self.changes.send_modify(|count| *count += 1);
         }
+        true
     }
 
-    /// What every reply to a call or a media request comes through, so that
-    /// each is counted. A refusal is the hub answering too: only a connection
-    /// or a wait that failed is not.
-    fn replied<T>(
-        &self,
-        reply: Result<T, ritornel_client::Error>,
-    ) -> Result<T, ritornel_client::Error> {
-        use ritornel_client::Error::{Timeout, Transport};
-        if !matches!(reply, Err(Transport(_) | Timeout { .. })) {
-            self.answered(None, None);
-        }
-        reply
-    }
-
-    /// How many answers the hub has given: read before something is sent, for
-    /// [`lost`](Self::lost) should it fail.
-    fn heard(&self) -> u64 {
-        lock(&self.reach).heard
-    }
-
-    /// Records that the hub does not answer, unless it has answered anything
-    /// since `heard` was read: what failed then says nothing of the hub now.
-    ///
-    /// The connections to the hub are let go, as one that died with the
-    /// network may never close. A call waiting on one keeps it until its own
-    /// wait ends, as the hub may have carried it out.
-    fn lost(&self, why: &str, heard: u64) {
+    fn lost(&self, why: &str) {
         let mut reach = lock(&self.reach);
-        if reach.heard != heard {
-            debug!(hub = %self.link.hub, problem = why, "failed, but the hub has answered since");
-            return;
-        }
         let had_info = reach.hub_info.take().is_some();
         let answers_changed = reach.answers != Some(false);
         if answers_changed {
@@ -574,13 +524,6 @@ impl Uplink {
         }
         reach.answers = Some(false);
         reach.problem = Some(why.to_owned());
-        for (_, session) in std::mem::take(&mut *lock(&self.sessions)).into_values() {
-            if let Some(session) = session.upgrade() {
-                self.cut.mark(&session);
-            }
-        }
-        *lock(&self.own) = None;
-        self.losses.send_modify(|count| *count += 1);
         self.media.empty();
         drop(reach);
         if answers_changed || had_info {
@@ -653,7 +596,7 @@ impl Uplink {
 
     #[cfg(test)]
     pub(crate) fn lost_for_test(&self, why: &str) {
-        self.lost(why, self.heard());
+        self.lost(why);
     }
 
     async fn hello(
@@ -735,15 +678,14 @@ impl Uplink {
         presence: Option<PresenceHello>,
         report_loss: bool,
     ) -> Result<Client, String> {
-        let heard = {
+        {
             let reach = lock(&self.reach);
             if let (Some(failed), Some(problem)) = (reach.failed_at_ms, &reach.problem)
                 && (0..RETRY_AFTER_MS).contains(&self.clock.now_ms().saturating_sub(failed))
             {
                 return Err(problem.clone());
             }
-            reach.heard
-        };
+        }
         // Each route is resolved again at each dial, so a hub found by its
         // name is found wherever its address has moved, and the best way
         // to it is chosen again: this network before a tailnet, and the
@@ -778,7 +720,7 @@ impl Uplink {
                     Ok(info) => info,
                     Err(why) => {
                         if report_loss {
-                            self.lost(&why, heard);
+                            self.lost(&why);
                         }
                         return Err(why);
                     }
@@ -794,31 +736,29 @@ impl Uplink {
             tried.join("; ")
         };
         if report_loss {
-            let mut reach = lock(&self.reach);
-            if reach.heard == heard {
-                reach.failed_at_ms = Some(self.clock.now_ms());
-            }
-            drop(reach);
-            self.lost(&why, heard);
+            self.lost(&why);
+            lock(&self.reach).failed_at_ms = Some(self.clock.now_ms());
         }
         Err(why)
     }
 
-    /// What became of a call sent when the hub had answered `heard` times: the
-    /// hub's own answer, or the hub lost.
-    fn answer(
-        &self,
-        result: Result<Value, ritornel_client::Error>,
-        heard: u64,
-    ) -> Result<Value, RpcError> {
+    /// What became of a call: the hub's own answer, or the hub lost.
+    fn answer(&self, result: Result<Value, ritornel_client::Error>) -> Result<Value, RpcError> {
         match result {
-            Ok(value) => Ok(value),
-            Err(ritornel_client::Error::Call(error)) => Err(*error),
+            // An answer, even a refusal, is the hub answering.
+            Ok(value) => {
+                let _ = self.answered(None, None);
+                Ok(value)
+            }
+            Err(ritornel_client::Error::Call(error)) => {
+                let _ = self.answered(None, None);
+                Err(*error)
+            }
             // Cut short by the stop: the hub was not given the time to
             // answer, so nothing is known of it.
             Err(_) if self.stopped() => Err(self.stopping()),
             Err(other) => {
-                self.lost(&other.to_string(), heard);
+                self.lost(&other.to_string());
                 Err(self.unreachable())
             }
         }
@@ -842,11 +782,10 @@ impl Uplink {
                 return Err(self.stopping());
             }
             let client = get().await?;
-            let heard = self.heard();
             let (sent, again) = self.ask_async(&client, method, params.clone()).await;
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
-            result = Some((sent, heard));
+            result = Some(sent);
             if lost {
                 on_lost(&client);
             }
@@ -855,14 +794,20 @@ impl Uplink {
             }
         }
         match result {
-            Some((sent, heard)) => self.answer(sent, heard),
+            Some(result) => self.answer(result),
             None => Err(self.unreachable()),
         }
     }
 
-    /// See [`let_go`].
-    fn let_go(&self, session: &Arc<Session>, client: &Arc<Client>) {
-        let_go(&self.sessions, &self.cut, session, &Arc::downgrade(client));
+    /// Removes `session`'s hub connection if it is still `client`.
+    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&session.id())
+            .is_some_and(|held| Arc::ptr_eq(held, client))
+        {
+            sessions.remove(&session.id());
+        }
     }
 
     /// Sends a client's library call to the hub, unchanged, on the
@@ -882,7 +827,14 @@ impl Uplink {
             method,
             params,
             || self.session_client_async(session, Subscribe::OnConnect),
-            |client| self.let_go(session, client),
+            |client| {
+                // Only the connection that was lost: another call may
+                // have opened a new one meanwhile. Mark the session cut even
+                // if the retry opens a replacement before the old relay exits,
+                // so downstream clients still receive a reconcile nudge.
+                self.evict_session_client(session, client);
+                self.cut.mark(session);
+            },
         )
         .await
     }
@@ -912,7 +864,7 @@ impl Uplink {
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
         match self.wait_async(wait, client.call_raw(method, params)).await {
-            Some(reply) => (self.replied(reply), true),
+            Some(answer) => (answer, true),
             None => (
                 Err(ritornel_client::Error::Transport(match wait {
                     Some(wait) if !self.stopped() => {
@@ -950,7 +902,7 @@ impl Uplink {
         let _updating = session.upstream.lock().await;
         let held = lock(&self.sessions).get(&session.id()).cloned();
         let (client, subscribe) = match held {
-            Some((client, _)) => (client, subscribe),
+            Some(client) => (client, subscribe),
             None => {
                 let mut client = self
                     .wait_async(None, self.connect(None, true))
@@ -972,8 +924,7 @@ impl Uplink {
                             "the session has closed",
                         ));
                     }
-                    let held = (Arc::clone(&client), Arc::downgrade(session));
-                    sessions.insert(session.id(), held);
+                    sessions.insert(session.id(), Arc::clone(&client));
                 }
                 self.runtime.spawn(relay(
                     events,
@@ -1010,7 +961,8 @@ impl Uplink {
                 // one, and the session is subscribed on another later.
                 (Err(error), _) => {
                     warn!(%error, "the hub's events could not be subscribed to");
-                    self.let_go(session, &client);
+                    self.evict_session_client(session, &client);
+                    self.cut.mark(session);
                     return Err(self.unreachable());
                 }
             }
@@ -1066,11 +1018,11 @@ impl Uplink {
         &self,
         reply: Result<Value, ritornel_client::Error>,
     ) -> Result<Value, RpcError> {
-        reply.map_err(|error| match error {
-            ritornel_client::Error::Call(error) => *error,
-            _ if self.stopped() => self.stopping(),
-            _ => self.unreachable(),
-        })
+        match reply {
+            reply @ (Ok(_) | Err(ritornel_client::Error::Call(_))) => self.answer(reply),
+            Err(_) if self.stopped() => Err(self.stopping()),
+            Err(_) => Err(self.unreachable()),
+        }
     }
 
     /// Calls the hub on an already-open follower connection without opening a
@@ -1116,7 +1068,7 @@ impl Uplink {
         if followed(session).is_empty() {
             lock(&self.cut.sessions).remove(&session.id());
         }
-        let Some((client, _)) = lock(&self.sessions).get(&session.id()).cloned() else {
+        let Some(client) = lock(&self.sessions).get(&session.id()).cloned() else {
             return;
         };
         topics.retain(|topic| knows(&client, topic));
@@ -1127,7 +1079,8 @@ impl Uplink {
         if let (Err(error), _) = self.ask_async(&client, "events.unsubscribe", params).await {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {
-                self.let_go(session, &client);
+                self.evict_session_client(session, &client);
+                self.cut.mark(session);
             }
         }
     }
@@ -1212,11 +1165,6 @@ impl Uplink {
         lock(&self.cut.sessions).remove(&session);
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_own_for_test(&self, client: Client) {
-        *lock(&self.own) = Some(Arc::new(client));
-    }
-
     #[cfg(all(test, feature = "media-session"))]
     pub(crate) fn clear_own(&self) {
         *lock(&self.own) = None;
@@ -1272,17 +1220,6 @@ fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
     groups
 }
 
-/// Lets go of `session`'s connection if it is still `client`, and marks the
-/// session to be subscribed again. One let go already was marked then.
-fn let_go(sessions: &Sessions, cut: &Cut, session: &Arc<Session>, client: &Weak<Client>) {
-    let mut sessions = lock(sessions);
-    let held = sessions.get(&session.id());
-    if held.is_some_and(|(held, _)| Arc::as_ptr(held) == client.as_ptr()) {
-        sessions.remove(&session.id());
-        cut.mark(session);
-    }
-}
-
 /// Hands the hub's events on one connection to the session it is for,
 /// until the connection closes or the session goes. A connection that
 /// closes is let go, and a session that follows the hub's events is
@@ -1292,7 +1229,7 @@ async fn relay(
     hub: Id,
     session: Weak<Session>,
     client: Weak<Client>,
-    sessions: Arc<Sessions>,
+    sessions: Arc<Mutex<HashMap<u64, Arc<Client>>>>,
     cut: Arc<Cut>,
 ) {
     while let Some(item) = events.recv().await {
@@ -1314,8 +1251,11 @@ async fn relay(
             return;
         };
         let active = lock(&sessions);
-        let held = active.get(&session.id());
-        if held.is_none_or(|(held, _)| Arc::as_ptr(held) != client.as_ptr()) {
+        if !active
+            .get(&session.id())
+            .zip(client.upgrade())
+            .is_some_and(|(held, ours)| Arc::ptr_eq(held, &ours))
+        {
             break;
         }
         if event.topic().is_per_player() {
@@ -1327,9 +1267,25 @@ async fn relay(
             session.publish(event);
         }
     }
-    if let Some(session) = session.upgrade() {
-        let_go(&sessions, &cut, &session, &client);
+    let Some(session) = session.upgrade() else {
+        return;
+    };
+    {
+        // Let go if it is still held. Another in its place was opened, and
+        // subscribed, by a call meanwhile; none means a call let this one
+        // go and could not open another.
+        let mut sessions = lock(&sessions);
+        if let Some(held) = sessions.get(&session.id()) {
+            if !client
+                .upgrade()
+                .is_some_and(|ours| Arc::ptr_eq(held, &ours))
+            {
+                return;
+            }
+            sessions.remove(&session.id());
+        }
     }
+    cut.mark(&session);
 }
 
 /// How often a satellite asks its hub whether it answers, while nothing
@@ -1390,8 +1346,8 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
     }
 }
 
-/// Subscribes again the sessions whose connection was closed or let go, if there
-/// are any and the hub answers as last found: a hub that does not is tried by the
+/// Subscribes again the sessions whose connection the hub closed, if there are
+/// any and the hub answers as last found: a hub that does not is tried by the
 /// ping alone.
 async fn restore(uplink: &Arc<Uplink>) -> Vec<Arc<Session>> {
     let answers = lock(&uplink.reach).answers == Some(true);
@@ -1528,27 +1484,41 @@ impl PresenceBackoff {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReportEnd {
+enum ReportEnd {
     Closed,
     Refused,
 }
 
 /// Refreshes a hub watcher's snapshot on each connection and after a buffer overrun.
+#[cfg(test)]
 pub(crate) async fn send_player_events(
     core: &Arc<crate::dispatch::Core>,
-    uplink: &Uplink,
     client: &Client,
+    wait: std::time::Duration,
+) -> Result<(), &'static str> {
+    let accepted = AtomicBool::new(false);
+    send_player_events_tracked(core, client, wait, &accepted)
+        .await
+        .map(|_| ())
+}
+
+async fn send_player_events_tracked(
+    core: &Arc<crate::dispatch::Core>,
+    client: &Client,
+    wait: std::time::Duration,
     accepted: &AtomicBool,
-) -> ReportEnd {
-    use ritornel_contract::methods::{LinkEvent, Method};
+) -> Result<ReportEnd, &'static str> {
+    use ritornel_contract::methods::LinkEvent;
     use tokio::sync::broadcast::error::RecvError;
     loop {
         let source = Arc::clone(core);
-        let feed = tokio::task::spawn_blocking(move || source.player_feed()).await;
+        let feed = tokio::task::spawn_blocking(move || source.player_feed())
+            .await
+            .map_err(|_| "player feed task panicked")?;
         // An unavailable or poisoned local player is not a hub fault; close
         // without marking the hub lost.
-        let Ok(Ok((snapshot, mut live))) = feed else {
-            return ReportEnd::Closed;
+        let Ok((snapshot, mut live)) = feed else {
+            return Ok(ReportEnd::Closed);
         };
         let mut snapshot = snapshot.into_iter();
         loop {
@@ -1559,28 +1529,21 @@ pub(crate) async fn send_player_events(
                     Ok((id, event)) if id == core.server_id() => event,
                     Ok(_) => continue,
                     Err(RecvError::Lagged(_)) => break,
-                    Err(RecvError::Closed) => return ReportEnd::Closed,
+                    Err(RecvError::Closed) => return Ok(ReportEnd::Closed),
                 }
             };
-            let Ok(params) = serde_json::to_value(&event) else {
-                continue;
-            };
-            let heard = uplink.heard();
-            match uplink.ask_async(client, LinkEvent::NAME, params).await.0 {
-                Ok(_) => accepted.store(true, Ordering::Release),
-                Err(ritornel_client::Error::Call(error)) => {
+            match tokio::time::timeout(wait, client.call::<LinkEvent>(&event)).await {
+                Ok(Ok(_)) => accepted.store(true, Ordering::Release),
+                Ok(Err(ritornel_client::Error::Call(error))) => {
                     // A refusal means the hub answered. An obsolete or unpermitted
                     // presence must back off before registering again.
                     warn!(%error, "the hub refused a player report");
                     let refused = error.known_kind();
                     if matches!(refused, ErrorCode::Unavailable | ErrorCode::Forbidden) {
-                        return ReportEnd::Refused;
+                        return Ok(ReportEnd::Refused);
                     }
                 }
-                Err(_) => {
-                    uplink.lost("the player report was not answered", heard);
-                    return ReportEnd::Closed;
-                }
+                _ => return Err("the player report was not answered"),
             }
         }
     }
@@ -1611,7 +1574,6 @@ async fn presence_loop<F, Fut>(
     let run = async {
         let mut name = uplink.name.subscribe();
         let mut token = uplink.token.subscribe();
-        let mut losses = uplink.losses.subscribe();
         loop {
             name.borrow_and_update();
             token.borrow_and_update();
@@ -1627,12 +1589,7 @@ async fn presence_loop<F, Fut>(
             };
             let mut accepted = false;
             let mut rotated = false;
-            if let Ok((mut client, requests)) = connect(hello).await
-                && {
-                    losses.borrow_and_update();
-                    !uplink.away()
-                }
-            {
+            if let Ok((mut client, requests)) = connect(hello).await {
                 let mut events = client.take_events();
                 let client = Arc::new(client);
                 let ping_ok = AtomicBool::new(false);
@@ -1653,21 +1610,42 @@ async fn presence_loop<F, Fut>(
                             audio_problem: core.audio_problem(),
                         })
                         .unwrap_or_else(|_| serde_json::json!({}));
-                        let heard = uplink.heard();
                         let ping_started = std::time::Instant::now();
-                        match uplink.ask_async(&client, "link.ping", params).await.0 {
-                            Ok(_) => {
+                        match tokio::time::timeout(
+                            uplink.call_wait,
+                            client.call_raw("link.ping", params),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
                                 ping_ok.store(true, Ordering::Release);
                                 uplink.record_rtt(ping_started.elapsed());
+                                if !uplink.answered(None, None) {
+                                    match tokio::time::timeout(
+                                        uplink.call_wait,
+                                        uplink.hello(&client, None),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(info)) => {
+                                            let _ = uplink.answered(None, Some(info));
+                                        }
+                                        _ => {
+                                            uplink.lost("the hub did not answer hello");
+                                            break;
+                                        }
+                                    }
+                                }
                             }
-                            Err(ritornel_client::Error::Call(_)) => {
+                            Ok(Err(ritornel_client::Error::Call(_))) => {
                                 // Even a refusal is an answer. Back off before trying again.
                                 refused.store(true, Ordering::Release);
                                 uplink.record_rtt(ping_started.elapsed());
+                                let _ = uplink.answered(None, None);
                                 break;
                             }
-                            Err(_) => {
-                                uplink.lost("the presence ping was not answered", heard);
+                            _ => {
+                                uplink.lost("the presence ping was not answered");
                                 break;
                             }
                         }
@@ -1675,12 +1653,14 @@ async fn presence_loop<F, Fut>(
                             _ = name.changed() => {
                                 // A hello on the live link updates the name without interrupting playback presence.
                                 match tokio::time::timeout(uplink.call_wait, uplink.hello(&client, None)).await {
-                                    Ok(Ok(info)) => uplink.answered(None, Some(info)),
+                                    Ok(Ok(info)) => {
+                                        let _ = uplink.answered(None, Some(info));
+                                    }
                                     _ => break,
                                 }
                             }
                             _ = events.recv() => {
-                                uplink.lost("the presence connection closed", uplink.heard());
+                                uplink.lost("the presence connection closed");
                                 break;
                             }
                             _ = updates.changed() => (),
@@ -1692,18 +1672,15 @@ async fn presence_loop<F, Fut>(
                     // The old token's connections end, so this one is made
                     // again with the new before they do.
                     _ = token.changed() => rotated = true,
-                    // The hub was lost on another: this one may be dead too.
-                    _ = losses.changed() => (),
                     () = report => (),
-                    end = send_player_events(core, uplink, &client, &events_ok) => {
-                        refused.fetch_or(end == ReportEnd::Refused, Ordering::Release);
+                    result = send_player_events_tracked(core, &client, uplink.call_wait, &events_ok) => {
+                        match result {
+                            Ok(ReportEnd::Refused) => refused.store(true, Ordering::Release),
+                            Ok(ReportEnd::Closed) => (),
+                            Err(why) => uplink.lost(why),
+                        }
                     }
-                    // It ends with the connection, which `report` tells apart
-                    // from a ping left unanswered.
-                    () = async {
-                        answer_player_calls(core, &client, requests).await;
-                        std::future::pending().await
-                    } => (),
+                    () = answer_player_calls(core, &client, requests) => uplink.lost("the presence connection closed"),
                 }
                 accepted = ping_ok.load(Ordering::Acquire)
                     && events_ok.load(Ordering::Acquire)
@@ -1720,8 +1697,6 @@ async fn presence_loop<F, Fut>(
         }
     };
     tokio::select! {
-        // First, so that a wait the stop cut short is not the hub lost.
-        biased;
         () = uplink.stop_passed() => (),
         () = run => (),
     }
@@ -1758,17 +1733,6 @@ pub(crate) mod wait_tests {
             Some(crate::bounds::HUB_REBUILD_WAIT)
         );
         assert_eq!(super::wait_for("history.rebuild", usual), None);
-    }
-
-    /// What a hub of this version says of itself, with nothing more to offer.
-    pub(crate) fn hub_info() -> super::HubInfo {
-        super::HubInfo {
-            contract_version: ritornel_contract::CONTRACT_VERSION,
-            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-            capabilities: Vec::new(),
-            permissions: Vec::new(),
-            image_sizes: Vec::new(),
-        }
     }
 
     /// A link to a hub that is not there.
@@ -1841,281 +1805,14 @@ pub(crate) mod wait_tests {
 }
 
 #[cfg(test)]
-mod loss_tests {
-    use std::sync::Arc;
+mod report_tests {
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use ritornel_client::Client;
-    use ritornel_contract::{ErrorReason, Frame, Response, Topic};
-    use serde_json::{Value, json};
-    use tokio::net::TcpListener;
-    use tokio::sync::mpsc::{Receiver, Sender, channel};
-
-    use super::{
-        Uplink, lock, relay,
-        wait_tests::{hub_info, uplink},
-    };
-    use crate::session::{Session, SessionGrant};
-
-    /// A connection that stays open, and the hub's end of it: what comes on it,
-    /// and what answers.
-    fn open() -> (Client, Receiver<String>, Sender<String>) {
-        let (to_hub, asked) = channel(8);
-        let (answers, from_hub) = channel(8);
-        (Client::over_memory(to_hub, from_hub), asked, answers)
-    }
-
-    /// A link whose hub answers, with a route to `hub`, and the server's own
-    /// connection to it.
-    fn linked(hub: &TcpListener, own: Client) -> Uplink {
-        let mut uplink = uplink();
-        let route = hub.local_addr().unwrap().to_string();
-        uplink.link.routes.push(route);
-        uplink.answered_for_test(hub_info());
-        *lock(&uplink.own) = Some(Arc::new(own));
-        uplink
-    }
-
-    /// Makes `client` the session's connection, with its events handed on.
-    fn hold(uplink: &Uplink, session: &Arc<Session>, mut client: Client) {
-        let events = client.take_events();
-        let client = Arc::new(client);
-        tokio::spawn(relay(
-            events,
-            uplink.link.hub,
-            Arc::downgrade(session),
-            Arc::downgrade(&client),
-            Arc::clone(&uplink.sessions),
-            Arc::clone(&uplink.cut),
-        ));
-        lock(&uplink.sessions).insert(session.id(), (client, Arc::downgrade(session)));
-    }
-
-    /// `work`, which is done at once unless something it waits for never comes.
-    async fn within<T>(work: impl Future<Output = T>) -> T {
-        let done = tokio::time::timeout(Duration::from_secs(60), work).await;
-        done.expect("what the test waits for never came")
-    }
-
-    /// The request that comes next, answered with `outcome`.
-    async fn answer(asked: &mut Receiver<String>, answers: &Sender<String>, outcome: Value) {
-        let Ok(Frame::Request(request)) = Frame::decode(&asked.recv().await.unwrap()) else {
-            panic!("expected a request");
-        };
-        let reply = Response {
-            id: Some(request.id),
-            outcome: Ok(outcome),
-        };
-        answers.send(Frame::Response(reply).encode()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn own_call_after_loss_dials_anew() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (own, mut asked, _answers) = open();
-        let uplink = linked(&hub, own);
-        uplink.lost_for_test("the network went");
-        tokio::select! {
-            dialled = hub.accept() => { dialled.unwrap(); }
-            result = uplink.call_async("link.tracks", json!({})) => {
-                panic!("never dialled: {result:?}");
-            }
-        }
-        assert!(asked.try_recv().is_err(), "sent on the lost connection");
-    }
-
-    #[tokio::test]
-    async fn forwarded_call_after_loss_dials_anew() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let uplink = linked(&hub, open().0);
-        let session = Arc::new(Session::new(1, SessionGrant::OWNER));
-        let (held, mut asked, _answers) = open();
-        hold(&uplink, &session, held);
-        uplink.lost_for_test("the network went");
-        tokio::select! {
-            dialled = hub.accept() => { dialled.unwrap(); }
-            result = uplink.forward_async(&session, "albums.list", None) => {
-                panic!("never dialled: {result:?}");
-            }
-        }
-        assert!(asked.try_recv().is_err(), "sent on the lost connection");
-    }
-
-    /// A session that follows the hub's events is subscribed again once the hub
-    /// is back, though a long call of its own still holds the connection that
-    /// was lost, and only once: not again as that call ends.
-    #[tokio::test]
-    async fn following_session_is_marked_once_with_a_call_under_way() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let uplink = linked(&hub, open().0);
-        let session = Arc::new(Session::new(1, SessionGrant::OWNER));
-        session.subscribe(&[Topic::Library]);
-        let (old, mut asked, answers) = open();
-        hold(&uplink, &session, old);
-        let call = uplink.forward_async(&session, "history.rebuild", None);
-        let outage = async {
-            while asked.is_empty() {
-                tokio::task::yield_now().await;
-            }
-            uplink.lost_for_test("the network went");
-            uplink.answered_for_test(hub_info());
-            let (fresh, mut asked_again, answers_again) = open();
-            hold(&uplink, &session, fresh);
-            let subscribed = answer(&mut asked_again, &answers_again, json!({ "topics": [] }));
-            let restoring = async { tokio::join!(uplink.restore_async(), subscribed).0 };
-            let restored = within(restoring).await;
-            assert_eq!(restored.len(), 1, "marked as its connection was let go");
-            answer(&mut asked, &answers, json!({})).await;
-            // Its last holder gone, the lost connection closes.
-            assert!(asked.recv().await.is_none(), "sent again");
-            (asked_again, answers_again)
-        };
-        let (rebuilt, _open) = tokio::join!(call, outage);
-        rebuilt.unwrap();
-        assert!(lock(&uplink.cut.sessions).is_empty(), "marked twice");
-        assert!(lock(&uplink.sessions).contains_key(&session.id()));
-    }
-
-    /// A command under way as the hub is lost may have reached it: it is
-    /// neither cut short nor sent again, and takes the answer if one comes.
-    #[tokio::test]
-    async fn call_under_way_is_sent_once() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (own, mut asked, answers) = open();
-        let uplink = linked(&hub, own);
-        let outage = async {
-            while asked.is_empty() {
-                tokio::task::yield_now().await;
-            }
-            uplink.lost_for_test("a ping was not answered");
-            assert!(lock(&uplink.own).is_none());
-            answer(&mut asked, &answers, json!({ "taken": true })).await;
-            assert!(asked.recv().await.is_none(), "sent again");
-        };
-        let (taken, ()) = tokio::join!(uplink.call_async("link.observation", json!({})), outage);
-        assert_eq!(taken.unwrap(), json!({ "taken": true }));
-    }
-
-    /// The hub is lost, comes back and has a new connection, kept as the
-    /// server's own.
-    fn outage(uplink: &Uplink) -> Arc<Client> {
-        uplink.lost_for_test("the network went");
-        uplink.answered_for_test(hub_info());
-        let fresh = Arc::new(open().0);
-        *lock(&uplink.own) = Some(Arc::clone(&fresh));
-        fresh
-    }
-
-    /// What failed late left the hub answering, and `fresh` in its place.
-    fn assert_kept(uplink: &Uplink, fresh: &Arc<Client>) {
-        assert_eq!(uplink.status().answers, Some(true));
-        let own = lock(&uplink.own).clone();
-        assert!(own.is_some_and(|own| Arc::ptr_eq(&own, fresh)));
-        assert_eq!(lock(&uplink.reach).failed_at_ms, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_that_outlasts_an_outage_leaves_the_hub_answering() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (own, mut asked, _answers) = open();
-        let uplink = linked(&hub, own);
-        let outage = async {
-            asked.recv().await.unwrap();
-            outage(&uplink)
-        };
-        let call = uplink.call_async("link.observation", json!({}));
-        let (failed, fresh) = within(async { tokio::join!(call, outage) }).await;
-        let error = failed.unwrap_err();
-        assert_eq!(error.reason(), Some(ErrorReason::HubUnreachable));
-        assert!(error.message.contains("answers, but"), "{}", error.message);
-        assert!(!error.data.details.contains_key("sinceAtMs"));
-        assert_kept(&uplink, &fresh);
-    }
-
-    #[tokio::test]
-    async fn last_try_that_closes_after_an_outage_leaves_the_hub_answering() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (first, mut asked, answers) = open();
-        let uplink = linked(&hub, first);
-        let (second, mut asked_again, answers_again) = open();
-        let outage = async {
-            asked.recv().await.unwrap();
-            *lock(&uplink.own) = Some(Arc::new(second));
-            drop(answers);
-            asked_again.recv().await.unwrap();
-            let fresh = outage(&uplink);
-            drop(answers_again);
-            fresh
-        };
-        let (failed, fresh) = tokio::join!(uplink.call_async("link.tracks", json!({})), outage);
-        failed.unwrap_err();
-        assert_kept(&uplink, &fresh);
-    }
-
-    #[tokio::test]
-    async fn dial_from_before_an_outage_leaves_the_hub_answering() {
-        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let uplink = linked(&hub, open().0);
-        let session = Arc::new(Session::new(1, SessionGrant::OWNER));
-        let outage = async {
-            let (dialled, _) = hub.accept().await.unwrap();
-            let fresh = outage(&uplink);
-            drop(dialled);
-            fresh
-        };
-        let call = uplink.forward_async(&session, "albums.list", None);
-        let (failed, fresh) = within(async { tokio::join!(call, outage) }).await;
-        failed.unwrap_err();
-        assert_kept(&uplink, &fresh);
-    }
-
-    /// One slow call says nothing of the hub while it replies to anything else:
-    /// only the slow call's own connection goes.
-    #[tokio::test(start_paused = true)]
-    async fn slow_call_leaves_other_connections_while_the_hub_replies() {
-        for other in ["albums.list", "events.subscribe", "events.unsubscribe"] {
-            let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let (own, mut asked, _answers) = open();
-            let uplink = linked(&hub, own);
-            let session = Arc::new(Session::new(1, SessionGrant::OWNER));
-            session.subscribe(&[Topic::Library]);
-            let (held, mut asked_other, answers_other) = open();
-            hold(&uplink, &session, held);
-            let others = async {
-                asked.recv().await.unwrap();
-                let call = async {
-                    match other {
-                        "events.subscribe" => uplink.subscribe_async(&session, None).await,
-                        "events.unsubscribe" => {
-                            let topics = [Topic::Library];
-                            uplink.unsubscribe_async(&session, None, &topics).await;
-                        }
-                        read => drop(uplink.forward_async(&session, read, None).await.unwrap()),
-                    }
-                };
-                let answered = answer(&mut asked_other, &answers_other, json!({ "topics": [] }));
-                tokio::join!(call, answered);
-            };
-            let (slow, ()) = tokio::join!(uplink.call_async("link.tracks", json!({})), others);
-            slow.unwrap_err();
-            assert_eq!(uplink.status().answers, Some(true), "{other}");
-            assert!(lock(&uplink.own).is_none(), "{other}");
-            assert!(
-                lock(&uplink.sessions).contains_key(&session.id()),
-                "{other}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod report_tests {
-    use std::sync::atomic::AtomicBool;
-
-    use ritornel_client::Client;
     use serde_json::{Value, json};
 
-    use super::{ReportEnd, send_player_events, wait_tests::uplink};
+    use super::{ReportEnd, send_player_events_tracked};
     use crate::testing::{core, with_player};
 
     /// A newer hub's refusal of a player report, in a code this build does
@@ -2136,12 +1833,13 @@ mod report_tests {
             replies.send(refusal.to_string()).await.unwrap();
             std::future::pending::<()>().await;
         };
-        let (uplink, accepted) = (uplink(), AtomicBool::new(false));
+        let accepted = AtomicBool::new(false);
         let ended = tokio::select! {
             () = hub => unreachable!("the hub never stops answering"),
-            ended = send_player_events(&core, &uplink, &client, &accepted) => ended,
+            ended = send_player_events_tracked(&core, &client, Duration::from_secs(60), &accepted)
+                => ended,
         };
-        assert_eq!(ended, ReportEnd::Refused);
+        assert_eq!(ended, Ok(ReportEnd::Refused));
     }
 }
 
@@ -2208,7 +1906,7 @@ mod relay_tests {
         let (upstream, events, _keep_hub_open) = lagged_upstream().await;
         let sessions = Arc::new(Mutex::new(HashMap::from([(
             session.id(),
-            (Arc::clone(&upstream), Arc::downgrade(&session)),
+            Arc::clone(&upstream),
         )])));
         let cut = Arc::new(Cut::default());
 
@@ -2246,7 +1944,7 @@ mod relay_tests {
         // Simulate a concurrent forwarded RPC replacing the active upstream before lag is handled.
         let sessions = Arc::new(Mutex::new(HashMap::from([(
             session.id(),
-            (Arc::clone(&replacement), Arc::downgrade(&session)),
+            Arc::clone(&replacement),
         )])));
         let cut = Arc::new(Cut::default());
 
@@ -2267,7 +1965,7 @@ mod relay_tests {
             .get(&session.id())
             .cloned()
             .unwrap();
-        assert!(Arc::ptr_eq(&held.0, &replacement));
+        assert!(Arc::ptr_eq(&held, &replacement));
     }
 
     /// Subscribing and unsubscribing a session's topics of the hub's own
@@ -2299,7 +1997,7 @@ mod relay_tests {
         let session = Arc::new(Session::new(1, SessionGrant::OWNER));
         session.subscribe(&[Topic::Library]);
         let client = Arc::new(Client::over_memory(to_hub, from_hub));
-        super::lock(&uplink.sessions).insert(session.id(), (client, Arc::downgrade(&session)));
+        super::lock(&uplink.sessions).insert(session.id(), client);
 
         uplink.subscribe_async(&session, None).await;
         uplink
@@ -2403,8 +2101,7 @@ mod relay_tests {
             Topic::Lookups,
         ];
         session.subscribe(&topics);
-        let held = (Arc::clone(&client), Arc::downgrade(&session));
-        super::lock(&uplink.sessions).insert(session.id(), held);
+        super::lock(&uplink.sessions).insert(session.id(), Arc::clone(&client));
         tokio::spawn(relay(
             events,
             uplink.link.hub,
@@ -2493,10 +2190,7 @@ mod relay_tests {
         session.subscribe(&[Topic::Library]);
         super::lock(&uplink.sessions).insert(
             session.id(),
-            (
-                Arc::new(Client::over_memory(to_session_hub, from_session_hub)),
-                Arc::downgrade(&session),
-            ),
+            Arc::new(Client::over_memory(to_session_hub, from_session_hub)),
         );
         *super::lock(&uplink.own) = Some(Arc::new(Client::over_memory(to_own_hub, from_own_hub)));
 
@@ -2567,17 +2261,11 @@ mod relay_tests {
             let mut sessions = super::lock(&uplink.sessions);
             sessions.insert(
                 ok_session.id(),
-                (
-                    Arc::new(Client::over_memory(ok_to_hub, ok_from_hub)),
-                    Arc::downgrade(&ok_session),
-                ),
+                Arc::new(Client::over_memory(ok_to_hub, ok_from_hub)),
             );
             sessions.insert(
                 drop_session.id(),
-                (
-                    Arc::new(Client::over_memory(drop_to_hub, drop_from_hub)),
-                    Arc::downgrade(&drop_session),
-                ),
+                Arc::new(Client::over_memory(drop_to_hub, drop_from_hub)),
             );
         }
         uplink.cut.mark(&ok_session);
@@ -2649,7 +2337,7 @@ mod relay_tests {
         drop(from_client);
         let client = Client::over_memory(to_hub, from_hub);
         let uplink = super::wait_tests::uplink();
-        uplink.answered(None, None);
+        let _ = uplink.answered(None, None);
         assert!(!uplink.away());
         assert!(
             !uplink
@@ -2667,7 +2355,7 @@ mod relay_tests {
         drop(from_client);
         let client = Client::over_memory(to_hub, from_hub);
         let uplink = Arc::new(super::wait_tests::uplink());
-        uplink.answered(None, None);
+        let _ = uplink.answered(None, None);
         assert!(!uplink.away());
 
         let u = Arc::clone(&uplink);
@@ -2930,127 +2618,17 @@ mod relay_tests {
         })
     }
 
-    /// The hub's end of a presence connection.
-    struct PresenceHub {
-        asked: mpsc::Receiver<String>,
-        answers: mpsc::Sender<String>,
-        _requested: mpsc::Sender<ritornel_contract::Request>,
-    }
-
-    impl PresenceHub {
-        /// Answers the first ping and the first report but `leaving`, whose wait
-        /// goes on. Both have been sent once this returns.
-        async fn answer_but(&mut self, leaving: Option<&str>) {
-            let mut waiting = vec!["link.ping", "link.event"];
-            while !waiting.is_empty() {
-                let raw = self.asked.recv().await.unwrap();
-                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
-                    panic!("expected a request");
-                };
-                waiting.retain(|method| *method != request.method);
-                if leaving == Some(request.method.as_str()) {
-                    continue;
-                }
-                let reply = ritornel_contract::Response {
-                    id: Some(request.id),
-                    outcome: Ok(json!({})),
-                };
-                let reply = Frame::Response(reply).encode();
-                self.answers.send(reply).await.unwrap();
-            }
-        }
-
-        /// Answers all that comes but `leaving`, until the connection closes.
-        async fn answer_on(&mut self, leaving: Option<&str>) {
-            while let Some(raw) = self.asked.recv().await {
-                if let Ok(Frame::Request(request)) = Frame::decode(&raw)
-                    && leaving != Some(request.method.as_str())
-                {
-                    let reply = ritornel_contract::Response {
-                        id: Some(request.id),
-                        outcome: Ok(json!({})),
-                    };
-                    let _ = self.answers.send(Frame::Response(reply).encode()).await;
-                }
-            }
-        }
-    }
-
-    /// Runs `hub` beside the presence of a satellite whose hub answers, and
-    /// hands it the hub's end of each presence connection.
-    async fn with_presence<T>(
-        run_byte: u8,
-        hub: impl AsyncFnOnce(&super::Uplink, &mut mpsc::Receiver<PresenceHub>) -> T,
-    ) -> T {
-        let (core, _scratch) = start_satellite_with_null_player(run_byte).await;
-        let uplink = super::wait_tests::uplink();
-        uplink.answered_for_test(super::wait_tests::hub_info());
-        let (connected, mut connections) = mpsc::channel(4);
-        let presence = super::presence_loop(
-            &core,
-            &uplink,
-            super::PresenceBackoff::fixed(Duration::from_secs(1)),
-            |_| async {
-                let (to_hub, asked) = mpsc::channel::<String>(16);
-                let (answers, from_hub) = mpsc::channel::<String>(16);
-                let (_requested, requests) = mpsc::channel(4);
-                let hub = PresenceHub {
-                    asked,
-                    answers,
-                    _requested,
-                };
-                connected.send(hub).await.unwrap();
-                Ok((Client::over_memory(to_hub, from_hub), requests))
-            },
-        );
-        let hub = hub(&uplink, &mut connections);
-        tokio::select! {
-            () = presence => unreachable!("presence goes on while the link holds"),
-            done = tokio::time::timeout(Duration::from_secs(60), hub) => {
-                done.expect("what the test waits for never came")
-            }
-        }
-    }
-
-    /// A ping or a report left unanswered ends its own connection, and says
-    /// nothing of the hub once that has answered on another.
-    #[tokio::test(start_paused = true)]
-    async fn presence_wait_from_before_an_answer_leaves_the_hub_answering() {
-        for left in ["link.ping", "link.event"] {
-            with_presence(0xbd, async |uplink, connections| {
-                let mut first = connections.recv().await.unwrap();
-                first.answer_but(Some(left)).await;
-                uplink.answered_for_test(super::wait_tests::hub_info());
-                tokio::join!(first.answer_on(Some(left)), async {
-                    connections.recv().await.expect("presence connects again")
-                });
-                assert_eq!(uplink.status().answers, Some(true), "{left}");
-                assert_eq!(uplink.losses.borrow().to_owned(), 0, "{left}");
-            })
-            .await;
-        }
-    }
-
-    /// An idle presence connection that outlived a loss would be found dead only
-    /// after the hub is back, and be taken for the hub lost again.
-    #[tokio::test(start_paused = true)]
-    async fn presence_connection_goes_when_the_hub_is_lost() {
-        with_presence(0xbe, async |uplink, connections| {
-            let mut first = connections.recv().await.unwrap();
-            first.answer_but(None).await;
-            uplink.lost_for_test("a call was not answered");
-            uplink.answered_for_test(super::wait_tests::hub_info());
-            first.answer_on(None).await;
-            connections.recv().await.expect("presence connects again");
-        })
-        .await;
-    }
-
     #[tokio::test]
     async fn connected_satellite_clears_disposed_player_without_backoff() {
         let (core, _scratch) = start_satellite_with_null_player(0xbb).await;
         let uplink = Arc::new(super::wait_tests::uplink());
-        uplink.answered_for_test(super::wait_tests::hub_info());
+        uplink.answered_for_test(super::HubInfo {
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            image_sizes: Vec::new(),
+        });
 
         let (hello_tx, mut hello_rx) = mpsc::channel(4);
         let (ping_tx, mut ping_rx) = mpsc::channel(4);
@@ -3115,7 +2693,17 @@ mod relay_tests {
 
         let uplink = Arc::new(super::wait_tests::uplink());
         let media_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 48_000));
-        uplink.seed_media_route_for_test("lan", media_addr, super::wait_tests::hub_info());
+        uplink.seed_media_route_for_test(
+            "lan",
+            media_addr,
+            super::HubInfo {
+                contract_version: ritornel_contract::CONTRACT_VERSION,
+                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+                capabilities: Vec::new(),
+                permissions: Vec::new(),
+                image_sizes: Vec::new(),
+            },
+        );
         let emptied_before = uplink.media_pool_emptied_for_test();
         assert_eq!(uplink.route(), Some(media_addr));
 

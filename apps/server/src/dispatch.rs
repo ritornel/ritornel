@@ -5856,6 +5856,7 @@ mod tests {
     async fn a_slow_hub_gets_a_fresh_snapshot_when_the_player_feed_overflows() {
         use ritornel_client::Client;
         use ritornel_contract::LinkPlayerEvent;
+        use std::time::Duration;
         let (core, _scratch) = core();
         with_player(&core);
         let session = greeted(&core, SessionGrant::OWNER);
@@ -5893,13 +5894,9 @@ mod tests {
                     .unwrap();
             }
         };
-        let uplink = crate::uplink::wait_tests::uplink();
-        let accepted = std::sync::atomic::AtomicBool::new(false);
         tokio::select! {
             () = hub => (),
-            result = crate::uplink::send_player_events(&core, &uplink, &client, &accepted) => {
-                panic!("feed ended: {result:?}");
-            }
+            result = crate::uplink::send_player_events(&core,&client, Duration::from_secs(5)) => panic!("feed ended: {result:?}"),
         }
     }
 
@@ -6797,56 +6794,6 @@ mod tests {
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
         lock(&core.topology).topology = Topology::Satellite(Arc::clone(&uplink));
         uplink
-    }
-
-    /// A listen still on its way as the hub came back failed too late to be
-    /// rescheduled with the rest: it is due at once, not minutes later.
-    #[tokio::test]
-    async fn listen_that_waited_through_an_outage_is_due_at_once() {
-        let (core, _scratch) = crate::testing::core();
-        let uplink = commit_join(&core);
-        let clock = Arc::new(ritornel_engine::SystemClock);
-        let listen = Id::from_bytes([0x11; 16]);
-        let staged_at = clock.now_ms() - 60_000;
-        core.with_stores(|stores| {
-            stores.server.transact(move |db, _, _| {
-                crate::testing::stage_closed_in(db, listen, staged_at - 120_000);
-                // So many tries that the next would be five minutes away.
-                db.execute("UPDATE observation_outbox SET attempts = 9", [])?;
-                Ok(())
-            })
-        })
-        .unwrap()
-        .unwrap();
-        let (to_hub, mut asked) = tokio::sync::mpsc::channel(8);
-        let (answers, from_hub) = tokio::sync::mpsc::channel(8);
-        uplink.set_own_for_test(ritornel_client::Client::over_memory(to_hub, from_hub));
-
-        let delivering = tokio::task::spawn_blocking({
-            let (core, clock) = (Arc::clone(&core), Arc::clone(&clock));
-            move || {
-                let stamps = || ritornel_engine::SendStamps {
-                    sent_at_ms: clock.now_ms(),
-                    sent_mono_ms: 1,
-                    sent_boot: Id::from_bytes([6; 16]),
-                };
-                core.deliver_to_hub(&*clock, &stamps, &|| Ok(()))
-            }
-        });
-        let _: String = asked.recv().await.unwrap();
-        uplink.lost_for_test("the network went");
-        uplink.answered_for_test(crate::uplink::wait_tests::hub_info());
-        drop(answers);
-
-        let done = delivering.await.unwrap().unwrap().unwrap();
-        assert_eq!(done.failed.len(), 1, "{done:?}");
-        let now = clock.now_ms();
-        assert!(done.next_due_ms.is_some_and(|due| due <= now));
-        let kept = core
-            .with_stores(|stores| ritornel_playback::outbox_listens(&stores.server, false))
-            .unwrap()
-            .unwrap();
-        assert!(kept[0].next_attempt_at_ms.is_some_and(|due| due <= now));
     }
 
     #[tokio::test(start_paused = true)]

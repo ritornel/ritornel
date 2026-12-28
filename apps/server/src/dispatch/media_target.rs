@@ -211,7 +211,6 @@ impl Core {
             revision: None,
             local,
             feed,
-            losses: 0,
         };
         state
             .tasks
@@ -370,8 +369,6 @@ struct Following {
     revision: Option<u64>,
     local: broadcast::Receiver<Event>,
     feed: Feed,
-    /// [`Uplink::losses`](crate::uplink::Uplink::losses) as `feed` was opened.
-    losses: u64,
 }
 
 impl Following {
@@ -455,7 +452,6 @@ impl Following {
             let Some(uplink) = core.uplink() else {
                 return false;
             };
-            self.losses = uplink.losses();
             let Some((client, events)) = uplink.subscribe_media(self.player).await else {
                 return false;
             };
@@ -491,14 +487,12 @@ impl Following {
     /// Re-subscribes on a satellite before checking reachability so recovery
     /// reuses one hub connection instead of opening the server's own uplink,
     /// without waking the hub (`events.subscribe` and `players.list` are not
-    /// activity). When the hub was lost since the follower's socket was opened,
-    /// drops it, though the hub may answer again by now.
+    /// activity). When the satellite already knows its hub is away, drops any
+    /// stale follower socket and clears controls immediately.
     async fn look(&mut self, core: &Arc<Core>) {
         let (player, plays) = (self.player, core.media_plays(self.id));
-        let uplink = core.uplink();
-        let away = uplink.as_ref().is_some_and(|uplink| uplink.away());
-        let lost = uplink.is_some_and(|uplink| uplink.losses() != self.losses);
-        if lost && let Feed::Hub(stream) = &mut self.feed {
+        let away = core.uplink().is_some_and(|uplink| uplink.away());
+        if away && let Feed::Hub(stream) = &mut self.feed {
             *stream = None;
             core.set_media_hub(self.id, None);
         }

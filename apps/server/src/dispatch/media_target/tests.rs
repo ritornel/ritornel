@@ -1660,16 +1660,15 @@ async fn satellite_clears_and_releases_target_when_hub_becomes_away_with_open_st
 
         // Held target clears OS controls and becomes unreachable while staying
         // followed, then recovers immediately once the hub answers again.
+        desk_uplink.lost_for_test("presence ping timed out");
+        desk_core.hub_changed();
+        pair.desk_system.until_closed().await;
         until("held target marked unreachable on hub outage", || {
-            // At each look, as presence is soon back.
-            desk_uplink.lost_for_test("presence ping timed out");
-            desk_core.hub_changed();
             let heard = lock(&desk_core.media_target.0)
                 .followed
                 .as_ref()
                 .map(|followed| followed.heard);
-            let closed = pair.desk_system.shown().is_none();
-            (closed && heard == Some(Heard::Unreachable), heard)
+            (heard == Some(Heard::Unreachable), heard)
         })
         .await;
         assert_eq!(desk_core.media_followed().map(|(id, _)| id), Some(hub_id));
@@ -1686,42 +1685,6 @@ async fn satellite_clears_and_releases_target_when_hub_becomes_away_with_open_st
                 shown.is_some_and(|st| st.status == Some(Status::Playing))
             })
             .await;
-
-        pair.stop().await;
-    })
-    .await;
-}
-
-/// The follower's connection may have died with the network, so it goes with
-/// the others when the hub is lost, though the hub is back before it looks.
-#[tokio::test(flavor = "multi_thread")]
-async fn follower_connection_goes_though_the_hub_is_back_at_once() {
-    bounded(async {
-        let pair = Pair::start().await;
-        let desk_core = Arc::clone(pair.desk.core());
-        let desk_uplink = desk_core.uplink().unwrap();
-        pair.play(&pair.desk_client, Some(pair.hub.server_id()))
-            .await;
-        pair.desk_system
-            .until("satellite shows playing hub track", |shown| {
-                shown.is_some_and(|st| st.status == Some(Status::Playing))
-            })
-            .await;
-        let connection = || {
-            let state = lock(&desk_core.media_target.0);
-            state.followed.as_ref().and_then(|f| f.hub.clone())
-        };
-        let old = connection().unwrap();
-
-        let info = desk_uplink.snapshot().1.unwrap();
-        desk_uplink.lost_for_test("presence ping timed out");
-        desk_uplink.answered_for_test(info);
-        desk_core.hub_changed();
-        until("follower connects again", || {
-            let new = connection().is_some_and(|now| !Arc::ptr_eq(&now, &old));
-            (new, new)
-        })
-        .await;
 
         pair.stop().await;
     })
