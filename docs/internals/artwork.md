@@ -126,7 +126,7 @@ The engine reads only the release artists from each stored document in one pass 
 
 **The larger portrait goes first** of those that Fanart.tv and TheAudioDB have. Neither says how large its pictures are, so both are asked and the first of each is downloaded before the hub settles on one. Whichever is there first shows until then.
 
-**What shows** is, for a portrait, the listener's choice, or else the one in the picture folder, or else the one that was downloaded. An artist without any has the cover of a record in the lists, but not one whose portrait a listener turned off. For a header it is the choice, or else the one that was downloaded. Without one a client draws the page from the portrait.
+**What shows** is, for a portrait, the listener's choice, or else the one in the picture folder (theirs, or that of a row that redirects to them), or else the one that was downloaded. An artist without any has the cover of a record in the lists, but not one whose portrait a listener turned off. For a header it is the choice, or else the one that was downloaded. Without one a client draws the page from the portrait.
 
 ### Crops
 

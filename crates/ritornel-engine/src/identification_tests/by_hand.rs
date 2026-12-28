@@ -1722,3 +1722,17 @@ pub(super) fn decide_every(library: &LibraryStore, releases: &[Id], nth: usize) 
     }
     made
 }
+
+#[tokio::test]
+async fn automatic_summary_omits_pressing_details() {
+    let rig = ripped();
+    let mut edition = pressing("1", "g", 1987, &[&FIRST]);
+    edition.pressing = Pressing::new(["CD".to_owned()], Some("XW".to_owned()), Some(1987));
+    let decision = decided(&only(&rig), &known(&[edition])).await;
+    assert_eq!(decision.matched.as_ref().unwrap().formats, ["CD"]);
+    store(&rig, decision);
+    let summary = listed(&rig).remove(0).matched.unwrap();
+    assert!(summary.formats.is_empty());
+    assert_eq!(summary.country, None);
+    assert_eq!(summary.edition.unwrap().value, "1");
+}

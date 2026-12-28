@@ -19,6 +19,14 @@ pub struct SearchTerms {
 }
 
 impl SearchTerms {
+    /// Whether a larger set by this artist could contain this disc, even
+    /// when its title would keep it out of the ordinary search.
+    pub fn possible_set(album: &Album, hit: &SearchHit, limits: Limits<'_>) -> bool {
+        let count = album.files.iter().filter(|file| !file.hidden).count();
+        hit.track_count.is_none_or(|tracks| tracks > count)
+            && Said::new(album, limits.fit).artist_likeness(&hit.artists) >= limits.fit.artist
+    }
+
     /// What the files say of their album: its title without what taggers add to
     /// it and without a note at its end, which a service often has elsewhere, and
     /// its artist, or what services credit an album of many to.

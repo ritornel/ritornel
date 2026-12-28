@@ -178,6 +178,7 @@ fn with_second_first(count: u32, place: usize) -> (Album, Candidate) {
             ..file.clone()
         });
         release.tracks.push(CandidateTrack {
+            artists: Vec::new(),
             title,
             length_ms,
             ..track.clone()
@@ -322,6 +323,7 @@ fn hidden(title: &str) -> (File, CandidateTrack) {
     let length_ms = Some(33_000);
     let title = title.to_owned();
     let track = CandidateTrack {
+        artists: Vec::new(),
         hidden: true,
         title: title.clone(),
         length_ms,
