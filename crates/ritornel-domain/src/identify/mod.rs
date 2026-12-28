@@ -824,8 +824,8 @@ struct Said {
     versions: BTreeSet<&'static str>,
     /// The album's artists and the tracks', by [`plain`].
     artists: Vec<String>,
-    /// Whether the files are of various artists.
-    various: bool,
+    /// The artist to search for.
+    artist: search::Artist,
 }
 
 impl Said {
@@ -848,16 +848,20 @@ impl Said {
         credited.sort_by_key(|(_, files)| std::cmp::Reverse(*files));
         let track_artists: Vec<String> = credited.iter().map(|(name, _)| plain(name)).collect();
         let people = track_artists.iter().collect::<BTreeSet<_>>().len();
-        let various = album.artists.iter().any(|name| is_various(&plain(name)))
-            || people > limits.various_over && people > album.files.len() / limits.various_files;
+        let many =
+            people > limits.various_over && people > album.files.len() / limits.various_files;
+        let artist = search::Artist::of(album, many);
 
         let mut artists: Vec<String> = album_artists.take(limits.names).map(plain).collect();
+        if let search::Artist::Shared(name) = &artist {
+            artists.push(plain(name));
+        }
         artists.extend(track_artists.iter().take(limits.names).cloned());
         Self {
             names: names.take(limits.names).map(tidy).collect(),
             versions: album.names.iter().flat_map(|name| versions(name)).collect(),
             artists,
-            various,
+            artist,
         }
     }
 
@@ -865,7 +869,9 @@ impl Said {
     /// names that these go under.
     fn artist_likeness(&self, artists: &[String]) -> f64 {
         let artists: Vec<String> = artists.iter().map(|name| plain(name)).collect();
-        if self.various && artists.iter().any(|name| is_various(name)) {
+        if matches!(self.artist, search::Artist::Various)
+            && artists.iter().any(|name| is_various(name))
+        {
             return 1.0;
         }
         alike(&self.artists, &artists)
