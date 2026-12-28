@@ -114,7 +114,7 @@ impl Uplink {
                 .get_media(path, Some(&credential), max_bytes)
                 .await;
         }
-        let answer = answer?;
+        let answer = self.replied(answer)?;
         self.media.keep(on);
         Ok(answer)
     }
@@ -137,7 +137,8 @@ impl Uplink {
             on = self.media_connection().await?;
             body = on.connection.get_range(path, &credential, range).await;
         }
-        Ok(MediaRange { body: body?, on })
+        let body = self.replied(body)?;
+        Ok(MediaRange { body, on })
     }
 
     /// Keeps the connection of a range read to its end.
@@ -206,11 +207,8 @@ mod tests {
         let uplink = uplink();
         let says = |image_sizes: &[u32]| {
             uplink.answered_for_test(crate::uplink::HubInfo {
-                contract_version: ritornel_contract::CONTRACT_VERSION,
-                min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-                capabilities: Vec::new(),
-                permissions: Vec::new(),
                 image_sizes: image_sizes.to_vec(),
+                ..crate::uplink::wait_tests::hub_info()
             });
         };
         // It has said nothing yet, and then says that it serves none.
@@ -228,6 +226,48 @@ mod tests {
         assert_eq!(uplink.served_size(2048), 1536);
     }
 
+    /// A cover or a part of a master that comes shows the hub answering, as any
+    /// other reply does, and so does its refusal of one.
+    #[tokio::test]
+    async fn media_reply_is_counted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let uplink = uplink();
+        let route = SocketAddr::from(([127, 0, 0, 1], 1));
+        let info = crate::uplink::wait_tests::hub_info();
+        uplink.answered(Some((route.to_string(), route)), Some(info));
+        let place = uplink.media_place().unwrap();
+        let part =
+            "206 Partial Content\r\ncontent-range: bytes 0-1/2\r\ncontent-length: 2\r\n\r\nok";
+        let none = "404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        for (says, cover) in [(none, true), (part, false), (none, false)] {
+            let (near, mut far) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                while !asked.ends_with(b"\r\n\r\n") {
+                    asked.push(far.read_u8().await.unwrap());
+                }
+                let reply = format!("HTTP/1.1 {says}");
+                far.write_all(reply.as_bytes()).await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            uplink.media.empty();
+            let emptied = uplink.media.lock().emptied;
+            uplink.media.keep(Lent {
+                connection: Connection::over(near, place.route).await.unwrap(),
+                emptied,
+                kept: false,
+            });
+            let heard = uplink.heard();
+            if cover {
+                let _ = uplink.get_media("/v1/images/a/128", 64).await;
+            } else {
+                let _ = uplink.get_media_range("/v1/audio/a", 0..2).await;
+            }
+            assert_eq!(uplink.heard(), heard + 1, "{says}");
+        }
+    }
+
     #[tokio::test]
     async fn a_connection_made_on_a_route_since_changed_is_not_kept_and_evicts_none() {
         let uplink = uplink();
@@ -235,13 +275,7 @@ mod tests {
             let address = SocketAddr::from(([127, 0, 0, 1], port));
             uplink.answered(
                 Some((address.to_string(), address)),
-                Some(crate::uplink::HubInfo {
-                    contract_version: ritornel_contract::CONTRACT_VERSION,
-                    min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-                    capabilities: Vec::new(),
-                    permissions: Vec::new(),
-                    image_sizes: Vec::new(),
-                }),
+                Some(crate::uplink::wait_tests::hub_info()),
             );
             uplink.media_place().unwrap()
         };

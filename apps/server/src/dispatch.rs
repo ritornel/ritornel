@@ -6835,13 +6835,7 @@ mod tests {
         });
         let _: String = asked.recv().await.unwrap();
         uplink.lost_for_test("the network went");
-        uplink.answered_for_test(crate::uplink::HubInfo {
-            contract_version: ritornel_contract::CONTRACT_VERSION,
-            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-            capabilities: Vec::new(),
-            permissions: Vec::new(),
-            image_sizes: Vec::new(),
-        });
+        uplink.answered_for_test(crate::uplink::wait_tests::hub_info());
         drop(answers);
 
         let done = delivering.await.unwrap().unwrap().unwrap();
