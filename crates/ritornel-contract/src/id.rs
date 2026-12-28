@@ -225,7 +225,10 @@ impl<K: IdKind> FromStr for EntityId<K> {
     fn from_str(text: &str) -> Result<Self, NotAnId> {
         let (prefix, hex_part) = text.split_once('_').ok_or(NotAnId)?;
         // Decoding takes either case, and an ID has one spelling.
-        if prefix != K::PREFIX || hex_part.bytes().any(|b| b.is_ascii_uppercase()) {
+        if prefix != K::PREFIX
+            || hex_part.len() != 32
+            || hex_part.bytes().any(|b| b.is_ascii_uppercase())
+        {
             return Err(NotAnId);
         }
         crate::hex::decode_array::<16>(hex_part)
