@@ -233,7 +233,9 @@
 # 234, source 173, store 172, the engine 1 and the provider adapters 25.
 # Job summaries by kind and `library watch` in ritornelctl add 59, and keeping a
 # stepped test output from going stale adds 1 in playback.
-max_shipped_loc = 259262
+# Satellite and permission gating in Settings, ratings and Identify prefill
+# add 198 desktop lines.
+max_shipped_loc = 259460
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -377,7 +379,9 @@ shipped = true
 # navigation and playback add 194 lines.
 # Loading visible portraits at display scale, showing initials and applying
 # each credits reply before a queued artwork refresh add 185 lines.
-max_loc = 64427
+# Satellite and permission gating in Settings, ratings and Identify prefill
+# add 198 lines.
+max_loc = 64625
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
