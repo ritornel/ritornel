@@ -466,7 +466,9 @@ shipped = true
 # Setting providers and their credentials while the server runs, `library.coverage`
 # and the focus of each session add 1,250.
 # The calls of these, joining while idle and asking what a set has add 45 lines (#1092).
-max_loc = 50490
+# Running the slow reads of the library and the history beside a session's ordered calls,
+# one at a time and with a bound on how many wait, adds 55.
+max_loc = 50545
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
