@@ -5,6 +5,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,7 @@ use symphonia::core::units::{Time, TimeBase, Timestamp};
 use crate::audio_end;
 use crate::facts::FileFacts;
 use crate::gain::{GainTags, ReplayGain, from_metadata};
+use crate::skip::Skipped;
 
 /// What the output or encoder takes: its sample rate and channel count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,10 @@ pub trait ByteSource: fmt::Debug + Send + Sync {
     fn unchanged(&self) -> Result<(), DecodeError>;
     fn gave_up(&self) -> bool {
         false
+    }
+    /// Whether all these bytes can be read without waiting.
+    fn has(&self, _range: Range<u64>) -> bool {
+        true
     }
 }
 
@@ -219,7 +225,7 @@ pub struct Opened {
     /// Its length when it was opened.
     len: u64,
     /// Where its audio ends: before any tag after the last frame.
-    audio_end: u64,
+    pub(crate) audio_end: u64,
 }
 
 fn unreadable(error: &std::io::Error) -> DecodeError {
@@ -311,33 +317,51 @@ impl Opened {
         self.bytes.unchanged()
     }
 
-    fn reader(&self, len: u64) -> Held {
+    pub(crate) fn has(&self, range: Range<u64>) -> bool {
+        self.bytes.has(range)
+    }
+
+    pub(crate) fn reader(&self, len: u64) -> Held {
         Held {
             bytes: Arc::clone(&self.bytes),
             at: 0,
             len,
+            skipped: None,
         }
     }
 }
 
 /// A reader of a file held open, with a place of its own in it.
 #[derive(Debug)]
-struct Held {
+pub(crate) struct Held {
     bytes: Arc<dyn ByteSource>,
     at: u64,
     len: u64,
+    /// The frames it does not wait for.
+    skipped: Option<Skipped>,
 }
 
 impl Read for Held {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = usize::try_from(self.len.saturating_sub(self.at)).unwrap_or(usize::MAX);
+        // The frames skipped are read apart from what is on either side.
+        let skipped = self.skipped.as_ref().filter(|skipped| self.at < skipped.to);
+        let written = skipped.filter(|skipped| skipped.from <= self.at);
+        let end = skipped.map_or(self.len, |skipped| {
+            written.map_or(skipped.from, |skipped| skipped.to)
+        });
+        let left = usize::try_from(end.saturating_sub(self.at)).unwrap_or(usize::MAX);
         let Some(buffer) = buffer.get_mut(..buffer.len().min(left)) else {
             return Ok(0);
         };
         if buffer.is_empty() {
             return Ok(0);
         }
-        let read = self.bytes.read_at(buffer, self.at)?;
+        let read = if let Some(skipped) = written {
+            skipped.write(buffer, self.at);
+            buffer.len()
+        } else {
+            self.bytes.read_at(buffer, self.at)?
+        };
         self.at += read as u64;
         Ok(read)
     }
@@ -421,6 +445,14 @@ impl Source {
                 "unsupported_format",
                 format!("the track says it is at {rate} Hz, which no audio is recorded at"),
             ));
+        }
+        if start_ms > 0
+            && format.format_info().short_name == "mp3"
+            && let Some(skipped) = Skipped::before(opened, &track, rate, start_ms)
+        {
+            let mut reader = opened.reader(opened.audio_end);
+            reader.skipped = Some(skipped);
+            format = probe(Box::new(reader), &hint)?;
         }
         let channels = params
             .channels

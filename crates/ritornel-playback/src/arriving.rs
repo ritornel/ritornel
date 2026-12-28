@@ -172,7 +172,13 @@ impl Arriving {
 
     /// Whether all its bytes have come, kept or not.
     pub fn is_whole(&self) -> bool {
-        self.lock().is_ok_and(|s| s.missing_from(0) >= self.len)
+        self.has(0..self.len)
+    }
+
+    /// Whether all of `range` has come.
+    pub(crate) fn has(&self, range: Range<u64>) -> bool {
+        self.lock()
+            .is_ok_and(|s| s.missing_from(range.start) >= range.end)
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {

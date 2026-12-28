@@ -6,6 +6,7 @@ pub mod facts;
 pub mod gain;
 mod opus;
 pub mod platform;
+mod skip;
 mod wav;
 
 pub use facts::FileFacts;

@@ -5,6 +5,8 @@
 //! the ffmpeg that `mise.toml` pins (`fixtures/audio/generate.sh`), so no
 //! test needs ffmpeg.
 
+mod seek_ahead;
+
 use crate::Catalog;
 use crate::store::staged_listen;
 use std::path::{Path, PathBuf};

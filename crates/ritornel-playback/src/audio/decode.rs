@@ -1,7 +1,7 @@
 //! Playback adapter over `ritornel_audio::decode` supporting partially
 //! arrived remote streams (`Arriving`).
 
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -60,6 +60,10 @@ impl ByteSource for ArrivingBytes {
 
     fn gave_up(&self) -> bool {
         self.wait.gave_up().is_some()
+    }
+
+    fn has(&self, range: Range<u64>) -> bool {
+        self.arriving.has(range)
     }
 }
 

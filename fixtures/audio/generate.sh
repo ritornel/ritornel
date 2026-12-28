@@ -65,6 +65,11 @@ $FF -i "$tmp/a.wav" -c:a libmp3lame -b:a 32k -id3v2_version 4 "${PLAIN[@]}" \
     -metadata "MusicBrainz Album Id=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" a.mp3
 $FF -i a.mp3 -c copy -map_metadata -1 -id3v2_version 3 -write_id3v1 1 "${OTHER[@]}" a.retagged.mp3
 
+# An MP3 at the highest bitrate its sample rate allows, some of its frames
+# padded, each part of its sound unlike the rest.
+$FF -f lavfi -i "aevalsrc=0.4*sin(2*PI*(300+900*t)*t)+0.2*(random(0)-0.5):s=22050:d=1.5" -ac 1 \
+    -c:a libmp3lame -b:a 160k "${PLAIN[@]}" constant.mp3
+
 # AAC and ALAC in MP4.
 $FF -i "$tmp/a.wav" -c:a aac -b:a 32k "${PLAIN[@]}" -metadata "album_artist=Moss Arcade" \
     -metadata "disc=1/2" -metadata "compilation=1" a.m4a
