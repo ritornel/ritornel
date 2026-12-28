@@ -239,22 +239,6 @@ pub fn format_key(bytes: &[u8]) -> String {
     id_from_blob(bytes).map_or_else(|| hex::encode(bytes), |id| id.to_string())
 }
 
-fn is_hash_blob_column(column: &str) -> bool {
-    matches!(
-        column,
-        "checksum"
-            | "payload_hash"
-            | "audio_hash"
-            | "flac_md5"
-            | "request_fingerprint"
-            | "file_hash"
-            | "sampled_hash"
-            | "public_key"
-            | "peer_public_key"
-            | "hub_public_key"
-    )
-}
-
 fn path_carrying_setting_key(key: &str) -> bool {
     matches!(key, "backup_dir" | "backup.last" | "backup.failed")
 }
@@ -315,8 +299,9 @@ fn cell_to_json(column: &str, value: SqlValue) -> Value {
         SqlValue::Real(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
         SqlValue::Text(s) => Value::String(truncate_text(s)),
         SqlValue::Blob(bytes) => {
+            // `flac_md5` is the one hash that is as long as an ID.
             if bytes.len() == 16
-                && !is_hash_blob_column(column)
+                && column != "flac_md5"
                 && let Some(id) = id_from_blob(&bytes)
             {
                 Value::String(id.to_string())

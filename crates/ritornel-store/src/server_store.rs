@@ -684,11 +684,6 @@ impl ServerStore {
         self.pauses.clone()
     }
 
-    /// A new ID, for what this server makes.
-    pub fn fresh_id(&self) -> Result<Id, Error> {
-        self.new_id()
-    }
-
     /// Generates a new UUIDv7 using this store's clock and entropy source.
     pub fn new_id(&self) -> Result<Id, Error> {
         new_id(self.clock.now_ms(), &*self.entropy)

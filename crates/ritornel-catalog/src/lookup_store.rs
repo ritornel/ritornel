@@ -36,39 +36,13 @@ pub fn reads_as_disc_reply(disc_id: &str, status: u16, body: &str) -> bool {
 
 /// Which catalogue was asked what kind of question, with what inclusions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Asked<'a> {
+pub struct Asked {
     /// The catalog's name: `musicbrainz`.
-    pub catalog: &'a str,
+    pub catalog: &'static str,
     /// The kind of question: `disc`.
-    pub kind: &'a str,
+    pub kind: &'static str,
     /// What it asked to be included.
-    pub includes: &'a str,
-}
-
-/// The same, owned, for a closure that outlives the call.
-#[derive(Debug, Clone)]
-struct AskedOwned {
-    catalog: String,
-    kind: String,
-    includes: String,
-}
-
-impl AskedOwned {
-    fn of(asked: Asked<'_>) -> Self {
-        Self {
-            catalog: asked.catalog.to_owned(),
-            kind: asked.kind.to_owned(),
-            includes: asked.includes.to_owned(),
-        }
-    }
-
-    fn borrow(&self) -> Asked<'_> {
-        Asked {
-            catalog: &self.catalog,
-            kind: &self.kind,
-            includes: &self.includes,
-        }
-    }
+    pub includes: &'static str,
 }
 
 type CurrentReply = (i64, u16, [u8; 32]);
@@ -76,7 +50,7 @@ type CurrentReply = (i64, u16, [u8; 32]);
 /// The newest reply ID, status and body hash. Only album reads need the bytes.
 fn current(
     connection: &Connection,
-    asked: Asked<'_>,
+    asked: Asked,
     key: &str,
 ) -> Result<Option<CurrentReply>, Error> {
     Ok(connection
@@ -181,7 +155,7 @@ test_helper! {
 /// own credit, parsed on demand from `lookup_response.body_zstd`.
 fn albums(
     connection: &Connection,
-    asked: Asked<'_>,
+    asked: Asked,
     keys: &[String],
 ) -> Result<HashMap<String, Vec<CatalogAlbum>>, Error> {
     let mut by_key = HashMap::new();
@@ -306,16 +280,15 @@ impl Catalog {
     }
 
     /// Whether this key has a reply to this request already.
-    pub fn replied(&self, asked: Asked<'_>, key: &str) -> Result<bool, Error> {
-        let (asked, key) = (AskedOwned::of(asked), key.to_owned());
-        self.read(move |connection| Ok(current(connection, asked.borrow(), &key)?.is_some()))
+    pub fn replied(&self, asked: Asked, key: &str) -> Result<bool, Error> {
+        self.read(|connection| Ok(current(connection, asked, key)?.is_some()))
     }
 
     /// Keeps the replies to one request each, in one transaction.
     pub fn keep_replies<F>(
         &self,
         request: WriteRequest,
-        asked: Asked<'_>,
+        asked: Asked,
         replies: Vec<KeptReply>,
         keys: Vec<String>,
         finish: F,
@@ -323,12 +296,10 @@ impl Catalog {
     where
         F: FnOnce(i64, HashMap<String, Vec<CatalogAlbum>>) -> String + Send + 'static,
     {
-        let asked = AskedOwned::of(asked);
         let scoped = request
             .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
             .search_when_marked();
         self.write(scoped, move |write| {
-            let asked = asked.borrow();
             let connection = write.connection();
             for reply in &replies {
                 if read_disc_reply(&reply.key, reply.status, &reply.body).is_err() {

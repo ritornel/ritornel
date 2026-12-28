@@ -58,10 +58,7 @@ pub use library_store::{
     WriteRequest, WriteScope, Written, add_player_endpoint, list_catalog_revisions,
 };
 pub use link_store::{HubLink, LinkSession};
-pub use ops::{
-    LIBRARY_TABLES, LibraryTableManifest, LibraryTableRole, OpsTableError, SERVER_TABLES,
-    TableManifest, library_table, server_table,
-};
+pub use ops::{LIBRARY_TABLES, OpsTableError, SERVER_TABLES, server_table};
 pub use replica::REPLICA_SCHEMA;
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.

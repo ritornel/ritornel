@@ -16,10 +16,6 @@ use crate::artwork_store::OWN;
 use crate::curation_store::files_of;
 use crate::reconciliation::set_in_force;
 
-fn revisions(connection: &Connection) -> Result<(u64, u64), Error> {
-    ritornel_store::list_catalog_revisions(connection)
-}
-
 /// The page of the artist with this public ID, followed to the one they were
 /// merged into, without its colour.
 pub(super) fn artist(connection: &Connection, artist: Id) -> Result<Option<ArtistPage>, Error> {
@@ -32,7 +28,7 @@ pub(super) fn artist(connection: &Connection, artist: Id) -> Result<Option<Artis
     let header = fetched(connection, ArtworkRole::Header, key)?;
     let (header_image_id, header_source) = header.unzip();
     let (_, portrait_source) = fetched(connection, ArtworkRole::Portrait, key)?.unzip();
-    let (library_revision, catalog_revision) = revisions(connection)?;
+    let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     Ok(Some(ArtistPage {
         artist: row,
         dominant_color: None,
@@ -307,7 +303,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
             release_id: id.into(),
             title,
             year,
-            track_count: counts.get(&key).map_or(0, |(count, _)| *count),
+            track_count: counts.get(&key).copied().unwrap_or(0),
             quality: qualities.get(&key).cloned(),
             shown,
         })
@@ -315,7 +311,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
 
     let record_type = discography::record_type(group.primary.as_deref());
     let marks = discography::marks(group.marks.as_deref());
-    let (library_revision, catalog_revision) = revisions(connection)?;
+    let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     Ok(Some(AlbumPage {
         tile,
         release_id: release_id.into(),
