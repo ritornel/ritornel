@@ -553,7 +553,9 @@ shipped = true
 # credits and pictures alike, adds 451.
 # Preferring a supported ALBUMARTIST or a shared lead artist before falling
 # back to Various Artists adds 43.
-max_loc = 15564
+# Counting each file's own tags for the MBID of a name, and redirecting a name's
+# row to its artist, adds 7 (#1089).
+max_loc = 15571
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -592,7 +594,9 @@ shipped = true
 # storing the decision of one album by its own files add 97.
 # Reading which match and pictures each release and artist has, for coverage, adds
 # 115 net of the counts it replaces.
-max_loc = 20854
+# Listing redirected artists as their survivor, and importing the portraits of
+# their rows, adds 3 (#1089).
+max_loc = 20857
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -626,7 +630,8 @@ shipped = true
 # Showing downloaded covers in seven reads adds 23.
 # Downloaded portraits, and an artist who is to have none, add 10.
 # Seven reads that take the shared SQL for a shown cover add 7.
-max_loc = 31469
+# Reading the folder portrait of a redirected artist adds 5 (#1089).
+max_loc = 31474
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
@@ -776,7 +781,9 @@ shipped = true
 # Paging a job's failed items by row, and reading and recording failed lookups,
 # add 28.
 # Storing how providers are set and paused, and reading their last failures, add 103.
-max_loc = 7621
+# The SQL for an artist's folder portrait, for every crate that reads one, adds 15
+# (#1089).
+max_loc = 7636
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0
