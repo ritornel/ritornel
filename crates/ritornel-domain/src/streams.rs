@@ -57,33 +57,6 @@ pub enum Tier {
 impl Tier {
     /// Every tier, in the order they run.
     pub const ALL: [Self; 3] = [Self::Start, Self::During, Self::Renamed];
-
-    /// The tier as the schema writes it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::During => "during",
-            Self::Renamed => "renamed",
-        }
-    }
-}
-
-/// Which tiers past A the matcher runs. A always does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Tiers {
-    /// Tier B.
-    pub during: bool,
-    /// Tier C.
-    pub renamed: bool,
-}
-
-impl Tiers {
-    /// Every tier: the matcher as derivation and the dry run run it. Fewer
-    /// are for weighing one tier against another.
-    pub const ALL: Self = Self {
-        during: true,
-        renamed: true,
-    };
 }
 
 /// One stream, as the matcher reads it.
@@ -368,29 +341,24 @@ fn distance(a: i64, b: i64) -> i64 {
 }
 
 /// Takes pairs one to one, the closest first and the lower keys on a tie,
-/// and returns those taken.
+/// leaving out scrobbles and events already taken, and returns those it took.
 fn one_to_one(
     mut edges: Vec<Edge<'_>>,
-    scrobble_free: &mut [bool],
-    event_free: &mut [bool],
+    scrobbles_taken: &mut HashSet<usize>,
+    events_taken: &mut HashSet<usize>,
 ) -> Vec<(usize, usize)> {
     edges.sort_by(|a, b| {
         (a.distance, a.scrobble_key, a.event_key).cmp(&(b.distance, b.scrobble_key, b.event_key))
     });
-    let mut taken = Vec::new();
+    let mut pairs = Vec::new();
     for edge in edges {
-        let free = |flags: &[bool], at: usize| flags.get(at).copied().unwrap_or(false);
-        if free(scrobble_free, edge.scrobble) && free(event_free, edge.event) {
-            if let Some(flag) = scrobble_free.get_mut(edge.scrobble) {
-                *flag = false;
-            }
-            if let Some(flag) = event_free.get_mut(edge.event) {
-                *flag = false;
-            }
-            taken.push((edge.scrobble, edge.event));
+        if !scrobbles_taken.contains(&edge.scrobble) && !events_taken.contains(&edge.event) {
+            scrobbles_taken.insert(edge.scrobble);
+            events_taken.insert(edge.event);
+            pairs.push((edge.scrobble, edge.event));
         }
     }
-    taken
+    pairs
 }
 
 /// The events of each pair of names, each with its start, by start.
@@ -413,15 +381,9 @@ fn near<'a>(
 }
 
 /// Matches scrobbles to the events of these streams: pins first, then tier
-/// A, then B and C where they are in force, each over what the last left.
-/// The result depends on the records alone, never on the order they are
-/// given in.
-pub fn match_streams(
-    streams: &[Stream],
-    scrobbles: &[Scrobble],
-    tiers: Tiers,
-    pins: &Pins,
-) -> Matched {
+/// A, then B, then C, each over what the last left. The result depends on
+/// the records alone, never on the order they are given in.
+pub fn match_streams(streams: &[Stream], scrobbles: &[Scrobble], pins: &Pins) -> Matched {
     let events = events(streams);
     let event_key = |event: usize| -> &[u8] {
         events
@@ -486,24 +448,18 @@ pub fn match_streams(
         .filter_map(|(stream, scrobble)| pinned(stream, scrobble))
         .collect();
 
-    let mut scrobble_free = vec![true; scrobbles.len()];
-    let mut event_free = vec![true; events.len()];
+    let mut scrobbles_taken = HashSet::new();
+    let mut events_taken = HashSet::new();
     let mut joins = Vec::new();
 
     for (stream, scrobble) in &pins.together {
         let Some((event, scrobble)) = pinned(stream, scrobble) else {
             continue;
         };
-        if !scrobble_free.get(scrobble).copied().unwrap_or(false) {
+        if !scrobbles_taken.insert(scrobble) {
             continue;
         }
-        let second = !event_free.get(event).copied().unwrap_or(false);
-        if let Some(flag) = scrobble_free.get_mut(scrobble) {
-            *flag = false;
-        }
-        if let Some(flag) = event_free.get_mut(event) {
-            *flag = false;
-        }
+        let second = !events_taken.insert(event);
         joins.push(Join {
             event,
             scrobble,
@@ -526,13 +482,10 @@ pub fn match_streams(
 
     // Tier A.
     let mut edges = Vec::new();
-    for (scrobble, s) in scrobbles.iter().enumerate() {
-        if !scrobble_free.get(scrobble).copied().unwrap_or(false) {
+    for (scrobble, (s, names)) in scrobbles.iter().zip(&scrobble_names).enumerate() {
+        if scrobbles_taken.contains(&scrobble) {
             continue;
         }
-        let Some(names) = scrobble_names.get(scrobble) else {
-            continue;
-        };
         for &(start, event) in near(
             &by_names,
             names,
@@ -551,7 +504,7 @@ pub fn match_streams(
             });
         }
     }
-    for (scrobble, event) in one_to_one(edges, &mut scrobble_free, &mut event_free) {
+    for (scrobble, event) in one_to_one(edges, &mut scrobbles_taken, &mut events_taken) {
         joins.push(Join {
             event,
             scrobble,
@@ -565,159 +518,39 @@ pub fn match_streams(
     // any play that never counts, so a skip takes no scrobble from the play
     // after it; then an event that has one takes it as a second report,
     // stamped from as early as tier A takes one.
-    if tiers.during {
-        let longest = event_played.iter().copied().max().unwrap_or(0);
-        for second in [false, true] {
-            let mut edges = Vec::new();
-            for (scrobble, s) in scrobbles.iter().enumerate() {
-                if !scrobble_free.get(scrobble).copied().unwrap_or(false) {
-                    continue;
-                }
-                let Some(names) = scrobble_names.get(scrobble) else {
-                    continue;
-                };
-                let from = s.at_ms.saturating_sub(longest).saturating_sub(WITHIN_MS);
-                let to = if second {
-                    s.at_ms.saturating_add(WITHIN_MS)
-                } else {
-                    s.at_ms
-                };
-                for &(_, event) in near(&by_names, names, from, to) {
-                    let Some(e) = events.get(event) else {
-                        continue;
-                    };
-                    let has_own = !event_free.get(event).copied().unwrap_or(false);
-                    let earliest = if second {
-                        e.start_ms.saturating_sub(WITHIN_MS)
-                    } else {
-                        e.start_ms
-                    };
-                    if has_own != second
-                        || !allowed(event, scrobble)
-                        || s.at_ms < earliest
-                        || s.at_ms > e.end_ms.saturating_add(WITHIN_MS)
-                        || (!second && e.end_ms.saturating_sub(e.start_ms) <= NEVER_COUNTS_MS)
-                    {
-                        continue;
-                    }
-                    edges.push(Edge {
-                        distance: distance(s.at_ms, e.end_ms),
-                        scrobble_key: &s.key,
-                        event_key: event_key(event),
-                        scrobble,
-                        event,
-                    });
-                }
-            }
-            // A second report is one more for an event that has its own:
-            // each takes one at most.
-            let mut free: Vec<bool> = if second {
-                vec![true; events.len()]
-            } else {
-                event_free.clone()
-            };
-            for (scrobble, event) in one_to_one(edges, &mut scrobble_free, &mut free) {
-                if let Some(flag) = event_free.get_mut(event) {
-                    *flag = false;
-                }
-                joins.push(Join {
-                    event,
-                    scrobble,
-                    tier: Some(Tier::During),
-                    second,
-                });
-            }
-        }
-    }
-
-    // Tier C: renamed. Either the artist or the title is the same, the
-    // stamps are as close as in A, each is the other's only candidate, and
-    // neither has a record of its own names within the hour.
-    if tiers.renamed {
-        // Every event by its start, for finding those near a stamp.
-        let mut by_start: Vec<(i64, usize)> = events
-            .iter()
-            .enumerate()
-            .map(|(event, e)| (e.start_ms, event))
-            .collect();
-        by_start.sort_unstable();
-        let mut scrobbles_by_names: HashMap<&(String, String), Vec<i64>> = HashMap::new();
-        for (scrobble, names) in scrobble_names.iter().enumerate() {
-            if let Some(s) = scrobbles.get(scrobble) {
-                scrobbles_by_names.entry(names).or_default().push(s.at_ms);
-            }
-        }
-        for stamps in scrobbles_by_names.values_mut() {
-            stamps.sort_unstable();
-        }
-        let scrobble_partner = |names: &(String, String), at: i64| {
-            !near(
-                &by_names,
-                names,
-                at.saturating_sub(PARTNER_WITHIN_MS),
-                at.saturating_add(PARTNER_WITHIN_MS),
-            )
-            .is_empty()
-        };
-        let event_partner = |names: &(String, String), start: i64| {
-            scrobbles_by_names.get(names).is_some_and(|stamps| {
-                let first =
-                    stamps.partition_point(|at| *at < start.saturating_sub(PARTNER_WITHIN_MS));
-                stamps
-                    .get(first)
-                    .is_some_and(|at| *at <= start.saturating_add(PARTNER_WITHIN_MS))
-            })
-        };
-        let mut candidates: Vec<(usize, usize, i64)> = Vec::new();
-        for (scrobble, s) in scrobbles.iter().enumerate() {
-            if !scrobble_free.get(scrobble).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(names) = scrobble_names.get(scrobble) else {
-                continue;
-            };
-            let first =
-                by_start.partition_point(|(start, _)| *start < s.at_ms.saturating_sub(WITHIN_MS));
-            let last =
-                by_start.partition_point(|(start, _)| *start <= s.at_ms.saturating_add(WITHIN_MS));
-            for (start, event) in by_start.get(first..last).unwrap_or_default() {
-                let (Some(e), Some(own)) = (events.get(*event), event_names.get(*event)) else {
-                    continue;
-                };
-                // One of the two agrees, and a name that folds to nothing,
-                // as one of punctuation alone does, agrees with none.
-                let artist = !names.0.is_empty() && own.0 == names.0;
-                let title = !names.1.is_empty() && own.1 == names.1;
-                let renamed = artist != title && own != names;
-                if renamed
-                    && e.end_ms.saturating_sub(e.start_ms) >= THIRTY_SECONDS_MS
-                    && event_free.get(*event).copied().unwrap_or(false)
-                    && allowed(*event, scrobble)
-                {
-                    candidates.push((scrobble, *event, distance(s.at_ms, *start)));
-                }
-            }
-        }
-        let mut per_scrobble: HashMap<usize, usize> = HashMap::new();
-        let mut per_event: HashMap<usize, usize> = HashMap::new();
-        for (scrobble, event, _) in &candidates {
-            *per_scrobble.entry(*scrobble).or_default() += 1;
-            *per_event.entry(*event).or_default() += 1;
-        }
+    let longest = event_played.iter().copied().max().unwrap_or(0);
+    for second in [false, true] {
         let mut edges = Vec::new();
-        for (scrobble, event, distance) in candidates {
-            let only = per_scrobble.get(&scrobble) == Some(&1) && per_event.get(&event) == Some(&1);
-            let (Some(s), Some(e), Some(names), Some(own)) = (
-                scrobbles.get(scrobble),
-                events.get(event),
-                scrobble_names.get(scrobble),
-                event_names.get(event),
-            ) else {
+        for (scrobble, (s, names)) in scrobbles.iter().zip(&scrobble_names).enumerate() {
+            if scrobbles_taken.contains(&scrobble) {
                 continue;
+            }
+            let from = s.at_ms.saturating_sub(longest).saturating_sub(WITHIN_MS);
+            let to = if second {
+                s.at_ms.saturating_add(WITHIN_MS)
+            } else {
+                s.at_ms
             };
-            if only && !scrobble_partner(names, s.at_ms) && !event_partner(own, e.start_ms) {
+            for &(_, event) in near(&by_names, names, from, to) {
+                let Some(e) = events.get(event) else {
+                    continue;
+                };
+                let has_own = events_taken.contains(&event);
+                let earliest = if second {
+                    e.start_ms.saturating_sub(WITHIN_MS)
+                } else {
+                    e.start_ms
+                };
+                if has_own != second
+                    || !allowed(event, scrobble)
+                    || s.at_ms < earliest
+                    || s.at_ms > e.end_ms.saturating_add(WITHIN_MS)
+                    || (!second && e.end_ms.saturating_sub(e.start_ms) <= NEVER_COUNTS_MS)
+                {
+                    continue;
+                }
                 edges.push(Edge {
-                    distance,
+                    distance: distance(s.at_ms, e.end_ms),
                     scrobble_key: &s.key,
                     event_key: event_key(event),
                     scrobble,
@@ -725,14 +558,119 @@ pub fn match_streams(
                 });
             }
         }
-        for (scrobble, event) in one_to_one(edges, &mut scrobble_free, &mut event_free) {
+        // A second report is one more for an event that has its own:
+        // each takes one at most.
+        let mut again = HashSet::new();
+        let taken = if second {
+            &mut again
+        } else {
+            &mut events_taken
+        };
+        for (scrobble, event) in one_to_one(edges, &mut scrobbles_taken, taken) {
             joins.push(Join {
                 event,
                 scrobble,
-                tier: Some(Tier::Renamed),
-                second: false,
+                tier: Some(Tier::During),
+                second,
             });
         }
+    }
+
+    // Tier C: renamed. Either the artist or the title is the same, the
+    // stamps are as close as in A, each is the other's only candidate, and
+    // neither has a record of its own names within the hour.
+    // Every event by its start, for finding those near a stamp.
+    let mut by_start: Vec<(i64, usize)> = events
+        .iter()
+        .enumerate()
+        .map(|(event, e)| (e.start_ms, event))
+        .collect();
+    by_start.sort_unstable();
+    let mut scrobbles_by_names: HashMap<&(String, String), Vec<i64>> = HashMap::new();
+    for (s, names) in scrobbles.iter().zip(&scrobble_names) {
+        scrobbles_by_names.entry(names).or_default().push(s.at_ms);
+    }
+    for stamps in scrobbles_by_names.values_mut() {
+        stamps.sort_unstable();
+    }
+    let scrobble_partner = |names: &(String, String), at: i64| {
+        !near(
+            &by_names,
+            names,
+            at.saturating_sub(PARTNER_WITHIN_MS),
+            at.saturating_add(PARTNER_WITHIN_MS),
+        )
+        .is_empty()
+    };
+    let event_partner = |names: &(String, String), start: i64| {
+        scrobbles_by_names.get(names).is_some_and(|stamps| {
+            let first = stamps.partition_point(|at| *at < start.saturating_sub(PARTNER_WITHIN_MS));
+            stamps
+                .get(first)
+                .is_some_and(|at| *at <= start.saturating_add(PARTNER_WITHIN_MS))
+        })
+    };
+    let mut candidates: Vec<(usize, usize, i64)> = Vec::new();
+    for (scrobble, (s, names)) in scrobbles.iter().zip(&scrobble_names).enumerate() {
+        if scrobbles_taken.contains(&scrobble) {
+            continue;
+        }
+        let first =
+            by_start.partition_point(|(start, _)| *start < s.at_ms.saturating_sub(WITHIN_MS));
+        let last =
+            by_start.partition_point(|(start, _)| *start <= s.at_ms.saturating_add(WITHIN_MS));
+        for (start, event) in by_start.get(first..last).unwrap_or_default() {
+            let (Some(e), Some(own)) = (events.get(*event), event_names.get(*event)) else {
+                continue;
+            };
+            // One of the two agrees, and a name that folds to nothing,
+            // as one of punctuation alone does, agrees with none.
+            let artist = !names.0.is_empty() && own.0 == names.0;
+            let title = !names.1.is_empty() && own.1 == names.1;
+            let renamed = artist != title && own != names;
+            if renamed
+                && e.end_ms.saturating_sub(e.start_ms) >= THIRTY_SECONDS_MS
+                && !events_taken.contains(event)
+                && allowed(*event, scrobble)
+            {
+                candidates.push((scrobble, *event, distance(s.at_ms, *start)));
+            }
+        }
+    }
+    let mut per_scrobble: HashMap<usize, usize> = HashMap::new();
+    let mut per_event: HashMap<usize, usize> = HashMap::new();
+    for (scrobble, event, _) in &candidates {
+        *per_scrobble.entry(*scrobble).or_default() += 1;
+        *per_event.entry(*event).or_default() += 1;
+    }
+    let mut edges = Vec::new();
+    for (scrobble, event, distance) in candidates {
+        let only = per_scrobble.get(&scrobble) == Some(&1) && per_event.get(&event) == Some(&1);
+        let (Some(s), Some(e), Some(names), Some(own)) = (
+            scrobbles.get(scrobble),
+            events.get(event),
+            scrobble_names.get(scrobble),
+            event_names.get(event),
+        ) else {
+            continue;
+        };
+        if only && !scrobble_partner(names, s.at_ms) && !event_partner(own, e.start_ms) {
+            edges.push(Edge {
+                distance,
+                scrobble_key: &s.key,
+                event_key: event_key(event),
+                scrobble,
+                event,
+            });
+        }
+    }
+    for (scrobble, event) in one_to_one(edges, &mut scrobbles_taken, &mut events_taken) {
+        joins.push(Join {
+            event,
+            scrobble,
+            tier: Some(Tier::Renamed),
+            second: false,
+        });
     }
 
     Matched { events, joins }
@@ -894,7 +832,7 @@ mod tests {
     fn all(streams: &[Stream], scrobbles: &[Scrobble]) -> Vec<(String, usize, Option<Tier>, bool)> {
         joins(
             streams,
-            &match_streams(streams, scrobbles, Tiers::ALL, &Pins::default()),
+            &match_streams(streams, scrobbles, &Pins::default()),
         )
     }
 
@@ -925,7 +863,7 @@ mod tests {
         );
         // Eleven seconds is too far, and another title is not it.
         let scrobbles = [scrobble("Low Tide", -11), scrobble("Paper Lanterns", 0)];
-        let matched = match_streams(&streams, &scrobbles, Tiers::default(), &Pins::default());
+        let matched = match_streams(&streams, &scrobbles, &Pins::default());
         assert!(matched.joins.is_empty());
     }
 
@@ -933,7 +871,7 @@ mod tests {
     fn back_to_back_plays_of_one_track_each_take_their_own_scrobble() {
         let streams = [stream("Low Tide", 200, 200), stream("Low Tide", 400, 200)];
         let scrobbles = [scrobble("Low Tide", 201), scrobble("Low Tide", 1)];
-        let matched = match_streams(&streams, &scrobbles, Tiers::ALL, &Pins::default());
+        let matched = match_streams(&streams, &scrobbles, &Pins::default());
         let mut pairs: Vec<(i64, usize)> = matched
             .joins
             .iter()
@@ -957,12 +895,7 @@ mod tests {
         // "endplay" sorts before "trackdone", then the keys: the first's
         // key, of digits, before "sp1:again".
         assert_eq!(events[0].streams, [0, 2, 1]);
-        let matched = match_streams(
-            &streams,
-            &[scrobble("Low Tide", 0)],
-            Tiers::ALL,
-            &Pins::default(),
-        );
+        let matched = match_streams(&streams, &[scrobble("Low Tide", 0)], &Pins::default());
         assert_eq!(matched.joins.len(), 1);
     }
 
@@ -1010,7 +943,7 @@ mod tests {
                 ("Low Tide".to_owned(), 1, Some(Tier::During), true),
             ]
         );
-        let matched = match_streams(&streams, &scrobbles, Tiers::ALL, &Pins::default());
+        let matched = match_streams(&streams, &scrobbles, &Pins::default());
         assert_eq!(matched.scrobble_of().get(&0), Some(&0));
     }
 
@@ -1041,12 +974,6 @@ mod tests {
         assert_eq!(
             all(&streams, &scrobbles),
             [("Low Tide - Live".to_owned(), 0, Some(Tier::Renamed), false)]
-        );
-        // Tier A alone joins nothing.
-        assert!(
-            match_streams(&streams, &scrobbles, Tiers::default(), &Pins::default())
-                .joins
-                .is_empty()
         );
         // A scrobble with a stream of its own names within the hour is left
         // alone.
@@ -1083,25 +1010,12 @@ mod tests {
             assert_eq!(title, titles[scrobble]);
             assert_eq!((tier, second), (Some(Tier::During), false));
         }
-        // With B left out, each scrobble sits on the next track's start
-        // with the same artist, and C still moves none of them: each has a
-        // stream of its own names within the hour.
-        let c_alone = Tiers {
-            during: false,
-            renamed: true,
-        };
-        let matched = match_streams(&streams, &scrobbles, c_alone, &Pins::default());
-        assert!(matched.joins.is_empty(), "{:?}", matched.joins);
     }
 
     #[test]
     fn tier_c_takes_only_a_lone_candidate_within_ten_seconds_with_no_partner() {
-        let c_alone = Tiers {
-            during: false,
-            renamed: true,
-        };
         let joined = |streams: &[Stream], scrobbles: &[Scrobble]| {
-            match_streams(streams, scrobbles, c_alone, &Pins::default())
+            match_streams(streams, scrobbles, &Pins::default())
                 .joins
                 .len()
         };
@@ -1162,17 +1076,13 @@ mod tests {
             apart: HashSet::from([(key.clone(), obs(0))]),
             together: Vec::new(),
         };
-        assert!(
-            match_streams(&streams, &scrobbles, Tiers::ALL, &apart)
-                .joins
-                .is_empty()
-        );
+        assert!(match_streams(&streams, &scrobbles, &apart).joins.is_empty());
         let together = Pins {
             apart: HashSet::new(),
             together: vec![(key, obs(5000))],
         };
         let far = [scrobble("Paper Lanterns", 5000)];
-        let matched = match_streams(&streams, &far, Tiers::ALL, &together);
+        let matched = match_streams(&streams, &far, &together);
         assert_eq!(matched.joins.len(), 1);
         assert_eq!(matched.joins[0].tier, None);
     }
@@ -1205,7 +1115,7 @@ mod tests {
             ],
         ] {
             let scrobbles = [far.clone(), near.clone()];
-            let matched = match_streams(&streams, &scrobbles, Tiers::ALL, &pinned);
+            let matched = match_streams(&streams, &scrobbles, &pinned);
             assert_eq!(
                 joins(&streams, &matched),
                 [("Paper Lanterns".to_owned(), 0, None, false)]
@@ -1215,20 +1125,11 @@ mod tests {
         // split still keeps its own pair apart, which joins without it.
         corrections.push(correction(202, Verb::Split, vec![102, 5000]));
         let pinned = pins(&corrections, [(obs(101), &low), (obs(102), &lanterns)]);
-        assert!(
-            match_streams(&[lanterns], &[far], Tiers::ALL, &pinned)
-                .joins
-                .is_empty()
-        );
+        assert!(match_streams(&[lanterns], &[far], &pinned).joins.is_empty());
         let (low, near) = ([low], [near]);
         assert!(
-            match_streams(&low, &near, Tiers::ALL, &Pins::default())
-                .joins
-                .len()
-                == 1
-                && match_streams(&low, &near, Tiers::ALL, &pinned)
-                    .joins
-                    .is_empty()
+            match_streams(&low, &near, &Pins::default()).joins.len() == 1
+                && match_streams(&low, &near, &pinned).joins.is_empty()
         );
     }
 
@@ -1255,7 +1156,7 @@ mod tests {
             scrobble("Low Tide", 451),
         ];
         let canonical = |streams: &[Stream], scrobbles: &[Scrobble]| {
-            let matched = match_streams(streams, scrobbles, Tiers::ALL, &Pins::default());
+            let matched = match_streams(streams, scrobbles, &Pins::default());
             let mut pairs: Vec<Pair> = matched
                 .joins
                 .iter()

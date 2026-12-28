@@ -1055,7 +1055,7 @@ fn sets_of(library: &Library) -> HashMap<SourceItemKey, usize> {
 /// for files the resolver places, by the source item's key. The resolver
 /// reads it to tell two tracks of one release apart before anything is
 /// bound. An item with no album, or no audio, is on none.
-pub(crate) fn release_keys(library: &Library) -> HashMap<SourceItemKey, String> {
+pub fn release_keys(library: &Library) -> HashMap<SourceItemKey, String> {
     let items: Vec<&Item> = library
         .items
         .iter()
@@ -1357,9 +1357,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             })
             .collect();
         let distinct_owners: BTreeSet<ReleaseKey> = tagged.iter().filter_map(|(_, o)| *o).collect();
-        if let Some(&first_owner) = (distinct_owners.len() > 1)
-            .then(|| distinct_owners.iter().next())
-            .flatten()
+        if let Some(&first_owner) = distinct_owners.first()
+            && distinct_owners.len() > 1
         {
             let mut buckets: BTreeMap<ReleaseKey, Vec<usize>> = BTreeMap::new();
             for (member, owner) in tagged {
@@ -1429,7 +1428,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         })
         .collect();
-    for (release, row) in forming.iter_mut().zip(keep_rows(
+    let rows = keep_rows(
         &release_votes,
         &live_releases_before,
         &library.release_merges,
@@ -1437,8 +1436,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         &owner_releases,
         &no_preferred_rel,
         |_, _| true,
-    )) {
-        release.r = row.map_or(Ref::New(usize::MAX), Ref::Row);
+    );
+    for (index, (release, row)) in forming.iter_mut().zip(rows).enumerate() {
+        release.r = row.map_or(Ref::New(index), Ref::Row);
     }
     // Each pinned file joins the release it is on, or holds it alone.
     for (index, active) in actives.iter().enumerate() {
@@ -1463,9 +1463,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     let unknown = credit(&[UNKNOWN.to_owned()], &[], &[], None);
     for (index, release) in forming.iter_mut().enumerate() {
         release.members.sort_unstable();
-        if release.r == Ref::New(usize::MAX) {
-            release.r = Ref::New(index);
-        }
         let nameless = release.members.iter().all(|member| {
             actives
                 .get(*member)
@@ -2434,13 +2431,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
 
     // Release groups: owner choice, then shared release-group MBID, then same
     // album artist & title sharing >= half of the smaller release's recordings.
-    let chosen = |release: &ReleaseOut| match release.r {
-        Ref::Row(row) => library
-            .releases
-            .get(&row)
-            .and_then(|release| release.chosen_group),
-        Ref::New(_) => None,
-    };
+    let chosen = |release: &ReleaseOut| library.releases.get(&release.r.row()?)?.chosen_group;
     let mut parents: Vec<usize> = (0..releases.len()).collect();
     let mut by_album: BTreeMap<&str, Vec<ReleaseGroupKey>> = BTreeMap::new();
     for join in &library.answer_joins {
@@ -2512,42 +2503,48 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             })
             .collect(),
     );
-    let safe_union =
-        |parents: &mut [usize], comp_owner: &mut [Option<ReleaseGroupKey>], a: usize, b: usize| {
-            let (ra, rb) = (find(parents, a), find(parents, b));
-            if ra == rb {
-                return;
-            }
-            let (oa, ob) = (
-                comp_owner.get(ra).copied().flatten(),
-                comp_owner.get(rb).copied().flatten(),
-            );
-            if let (Some(g1), Some(g2)) = (oa, ob)
-                && g1 != g2
-            {
-                return;
-            }
-            let mut comp_sides = comp_sides.borrow_mut();
-            let both = comp_sides
-                .get(ra)
-                .zip(comp_sides.get(rb))
-                .is_some_and(|(left, right)| {
-                    left.iter()
-                        .any(|(pair, side)| right.contains(&(*pair, !side)))
-                });
-            if both {
-                return;
-            }
-            let root = ra.min(rb);
-            union(parents, ra, rb);
-            if let Some(slot) = comp_owner.get_mut(root) {
-                *slot = oa.or(ob);
-            }
-            let other = comp_sides.get(ra.max(rb)).cloned().unwrap_or_default();
-            if let Some(slot) = comp_sides.get_mut(root) {
-                slot.extend(other);
-            }
-        };
+    let union_pair = |parents: &mut [usize],
+                      comp_owner: &mut [Option<ReleaseGroupKey>],
+                      a: usize,
+                      b: usize,
+                      same_owner_only: bool| {
+        let (ra, rb) = (find(parents, a), find(parents, b));
+        if ra == rb {
+            return;
+        }
+        let (oa, ob) = (
+            comp_owner.get(ra).copied().flatten(),
+            comp_owner.get(rb).copied().flatten(),
+        );
+        if same_owner_only && (oa.is_none() || oa != ob) {
+            return;
+        }
+        if let (Some(g1), Some(g2)) = (oa, ob)
+            && g1 != g2
+        {
+            return;
+        }
+        let mut comp_sides = comp_sides.borrow_mut();
+        let both = comp_sides
+            .get(ra)
+            .zip(comp_sides.get(rb))
+            .is_some_and(|(left, right)| {
+                left.iter()
+                    .any(|(pair, side)| right.contains(&(*pair, !side)))
+            });
+        if both {
+            return;
+        }
+        let root = ra.min(rb);
+        union(parents, ra, rb);
+        if let Some(slot) = comp_owner.get_mut(root) {
+            *slot = oa.or(ob);
+        }
+        let other = comp_sides.get(ra.max(rb)).cloned().unwrap_or_default();
+        if let Some(slot) = comp_sides.get_mut(root) {
+            slot.extend(other);
+        }
+    };
     let mut by_mbid: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut families: BTreeMap<&(String, String), Vec<usize>> = BTreeMap::new();
     for (index, (release, formed)) in releases.iter().zip(&formed).enumerate() {
@@ -2559,20 +2556,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         families.entry(&formed.family).or_default().push(index);
     }
-    let union_pair = |parents: &mut [usize],
-                      comp_owner: &mut [Option<ReleaseGroupKey>],
-                      a: usize,
-                      b: usize,
-                      same_owner_only: bool| {
-        if same_owner_only {
-            let oa = comp_owner.get(find(parents, a)).copied().flatten();
-            let ob = comp_owner.get(find(parents, b)).copied().flatten();
-            if oa.is_none() || oa != ob {
-                return;
-            }
-        }
-        safe_union(parents, comp_owner, a, b);
-    };
     // Files may give one album's ID to releases with no track in common, which are albums
     // of their own unless a person said what they are.
     let is_said = |of: &Formed<'_>| {
@@ -2809,14 +2792,9 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .filter_map(|index| releases.get(*index)?.date.clone())
             .min();
         let (first_date, first_year) = dated(original.or(earliest));
-        let preferred = match r {
-            Ref::Row(row) => library.groups.get(row).and_then(|g| g.preferred_release),
-            Ref::New(_) => None,
-        };
-        let presentation = match r {
-            Ref::Row(row) => library.groups.get(row).and_then(|g| g.presentation.clone()),
-            Ref::New(_) => None,
-        };
+        let existing = r.row().and_then(|row| library.groups.get(&row));
+        let preferred = existing.and_then(|g| g.preferred_release);
+        let presentation = existing.and_then(|g| g.presentation.clone());
         let display_release = ordered
             .iter()
             .find(|index| {
@@ -2884,10 +2862,8 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     push_successors(&mut successors, Kind::TrackAppearance, track_successors);
     successors.sort();
 
-    let mut placed: HashMap<usize, &Active<'_>> = HashMap::new();
-    for active in &actives {
-        placed.insert(active.seq, active);
-    }
+    let placed: HashMap<usize, &Active<'_>> =
+        actives.iter().map(|active| (active.seq, active)).collect();
     let mut items = Vec::with_capacity(library.items.len());
     for (seq, (item, bound)) in library.items.iter().zip(folded.items).enumerate() {
         let current = item.current;
@@ -2907,7 +2883,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         let review_changed = match (&bound.decision, current) {
             (Some(decision), Some(current)) => {
                 decision.needs_review != current.needs_review
-                    || decision.evidence.across_albums.is_some() != current.across_albums
+                    || decision.evidence.across_albums != current.across_albums
             }
             _ => false,
         };

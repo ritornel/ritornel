@@ -325,7 +325,7 @@ Spotify's extended streaming history is a second source of import records beside
 | B, `Tier::During` | It names the same track and is stamped while the event played, up to 10 s past its end. An event with no scrobble takes it as its own when it played more than 15 s (`NEVER_COUNTS_MS`), so a skip takes no scrobble from the play after it; then an event that has one takes it as a second report, stamped from as early as tier A takes one |
 | C, `Tier::Renamed` | It is stamped as in A, the artist or the title agrees, each is the other's only candidate, the event played 30 s or more, and neither has a record of its own names within `PARTNER_WITHIN_MS` (an hour) |
 
-- **In force:** every tier (`Tiers::ALL`), in derivation and in the dry run alike. `Tiers` with fewer is for weighing one tier against another in tests.
+- **In force:** every tier, in derivation and in the dry run alike.
 
 - **Offered scrobbles:** a listener's streams are offered that listener's scrobbles alone. A scrobble an `exclude` correction that stands sets aside, as one an earlier read stored twice is, is offered to no stream, by the corrections as derivation reads them and never by what a play of it shows, and neither is the echo of a listen's delivery (`echo_of`), a second copy of one included: a listen and a stream are two players.
 - **Pins:** `Pins` names pairs a `split` or `join` correction that stands has kept apart or joined, read before the tiers: a stream by its key and a scrobble by its observation, so the same pins hold in any list of streams. `streams::pins` reads them from the corrections, for derivation and the dry run alike: of two that pin one listen, by any of its rows, and one scrobble, the newer says it. No correction writes them yet.
