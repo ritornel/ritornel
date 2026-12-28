@@ -558,11 +558,20 @@ impl PlayerBar {
         let placed = cx.observe(&places, |_, _, cx| cx.notify());
         let speaker = cx.new(|cx| Speaker::new(places.clone(), player.clone(), cx));
         let scrub = cx.new(|cx| ScrubBar::new(player.clone(), places.clone(), cx));
-        // A new session: the cover is asked for again at once, and a read
-        // through the session before is let go.
-        let session = cx.subscribe(&link, |bar: &mut Self, _, event: &LinkEvent, cx| {
+        // Retry missing and outstanding covers once per session or hub return.
+        let mut previous = link.read(cx).net();
+        let session = cx.subscribe(&link, move |bar: &mut Self, _, event: &LinkEvent, cx| {
             match event {
-                LinkEvent::Connected(_) => bar.covers.reset_session(),
+                LinkEvent::Connected(net) | LinkEvent::Restated(net) => {
+                    let before = previous.replace(net.clone());
+                    if matches!(event, LinkEvent::Restated(_))
+                        && !before.is_some_and(|old| crate::away::back(&old, net))
+                    {
+                        return;
+                    }
+                    bar.covers.reset_session();
+                }
+                LinkEvent::Away => previous = None,
                 LinkEvent::Server(Event::Library(event)) if crate::covers::have_changed(event) => {
                     bar.covers.retry_missing();
                 }
@@ -1380,6 +1389,38 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().flex().flex_col().child(self.0.clone())
         }
+    }
+
+    #[gpui::test]
+    fn hub_return_retries_the_missing_cover_once(cx: &mut gpui::TestAppContext) {
+        use crate::net::{Net, NoArt};
+        use crate::places::tests::{Answers, rig, scripted};
+
+        let rig = rig(cx, None);
+        let (client, _) = scripted(Answers::default(), None);
+        let bar = cx.new(|cx| PlayerBar::new(rig.link.clone(), rig.player, rig.places, cx));
+        let restate = |answers, cx: &mut gpui::TestAppContext| {
+            let net = Net::satellite(client.clone(), answers);
+            rig.link
+                .update(cx, |_, cx| cx.emit(LinkEvent::Restated(Arc::new(net))));
+        };
+        let art = Id::from_bytes([8; 16]);
+        let now = Instant::now();
+        let miss = |bar: &mut PlayerBar, _: &mut Context<PlayerBar>| {
+            let token = bar
+                .covers
+                .want(art, 50, now)
+                .unwrap_or_else(|| unreachable!());
+            bar.covers.land(art, 50, token, Err(NoArt::Missing), now);
+        };
+        restate(false, cx);
+        bar.update(cx, miss);
+        restate(true, cx);
+        bar.update(cx, miss);
+        restate(true, cx);
+        bar.update(cx, |bar, _| {
+            assert!(bar.covers.want(art, 50, now).is_none())
+        });
     }
 
     #[gpui::test]
