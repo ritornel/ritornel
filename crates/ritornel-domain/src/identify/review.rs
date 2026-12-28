@@ -39,7 +39,7 @@ impl Candidate {
                 return None;
             }
             return self
-                .uneven(album, tracks.len(), performers, composers, limits)
+                .uneven(album, tracks.len(), performers, composers, limits, &said)
                 .map(|why| (Difference::Uneven, why));
         }
         if !self.has_discs_of(album) {
@@ -122,6 +122,7 @@ impl Candidate {
         performers: &[String],
         composers: &[String],
         limits: Limits<'_>,
+        said: &Said,
     ) -> Option<&'static str> {
         let n = album.files.len();
         // Keep entire media, including a run of discs in a larger set.
@@ -137,10 +138,8 @@ impl Candidate {
                     if count >= n {
                         if count == n {
                             let part = self.part(&(first..=last).collect::<Vec<_>>());
-                            if super::fit(album, &part, limits).is_ok()
-                                && part
-                                    .text_conflict(album, performers, composers, limits)
-                                    .is_none()
+                            if fitted_with(album, &part, limits, said).is_ok()
+                                && part.conflict(album, performers, composers, said).is_none()
                             {
                                 return Some("part_of_set");
                             }
@@ -206,12 +205,14 @@ impl Candidate {
 
     /// Rank actual discrepancies, independently of the order in which
     /// strict fit checks fail. Use the same pairing and sign as the picker.
+    /// `disc_hold` carries conflicts that only the lookup can establish.
     pub fn distance(
         &self,
         album: &Album,
         performers: &[String],
         composers: &[String],
         limits: Limits<'_>,
+        disc_hold: Option<Misfit>,
     ) -> Distance {
         let fit = limits.fit;
         let said = Said::new(album, fit);
@@ -240,6 +241,7 @@ impl Candidate {
         let misfit = compared
             .misfit
             .or_else(|| self.conflict(album, performers, composers, &said))
+            .or(disc_hold)
             .unwrap_or(Misfit::Discs);
         let track = |at: Place| {
             if self.media.len() > 1 {
@@ -271,7 +273,9 @@ impl Candidate {
             Misfit::TrackArtists => "Track artists differ".into(),
             Misfit::Performer => "Performer differs".into(),
             Misfit::Discs => "Disc layout differs".into(),
-            _ => "No matching release".into(),
+            _ => ritornel_contract::identification_reason(misfit.name())
+                .unwrap_or("No matching release")
+                .into(),
         };
         Distance {
             rank: (

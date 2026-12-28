@@ -132,7 +132,8 @@ fn largest_delta_keeps_the_files_sign() {
     for (length, expected) in [(249_000, "Track 10 · +51 s"), (351_000, "Track 10 · -51 s")] {
         of.tracks[9].length_ms = Some(length);
         assert_eq!(
-            of.distance(&files(10), &[], &[], policy("").limits()).delta,
+            of.distance(&files(10), &[], &[], policy("").limits(), None)
+                .delta,
             expected
         );
     }
@@ -222,7 +223,7 @@ fn count_slack_requires_performer() {
 fn check_short(album: Album, mut of: Candidate, reason_code: &str, delta: &str) {
     of.media = vec![2];
     assert_eq!(reason(&album, &of), None);
-    let why = of.distance(&album, &[], &[], policy("").limits_by_numbers());
+    let why = of.distance(&album, &[], &[], policy("").limits_by_numbers(), None);
     assert_eq!(
         (why.misfit.name(), why.delta.as_str()),
         (reason_code, delta)
@@ -260,7 +261,7 @@ fn unpaired_hidden_track_reports_unknown_length() {
         },
     );
     of.media = vec![3];
-    let why = of.distance(&files(2), &[], &[], policy("").limits());
+    let why = of.distance(&files(2), &[], &[], policy("").limits(), None);
     assert_eq!(why.misfit, Misfit::UnknownLength);
     assert_eq!(why.delta, "Track length unknown");
 }
@@ -270,7 +271,7 @@ fn unknown_length_names_the_disc() {
     let mut of = release(4);
     of.media = vec![2, 2];
     of.tracks[2].length_ms = None;
-    let why = of.distance(&files(4), &[], &[], policy("").limits());
+    let why = of.distance(&files(4), &[], &[], policy("").limits(), None);
     assert_eq!(why.delta, "Disc 2 · Track 1 · Length unknown");
 }
 

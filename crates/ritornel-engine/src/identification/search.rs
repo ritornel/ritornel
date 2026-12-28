@@ -27,15 +27,11 @@ pub(super) async fn by_search(
     let Listing {
         releases,
         coverage,
-        strict_miss,
+        phase,
     } = listed_by_name(evidence, step, services, max_albums, None, &mut refusals).await?;
     // A fixed cutoff will recur on every retry. Only a broken sequence
     // of pages makes a miss unreliable enough to ask again.
     *is_whole = coverage != Coverage::Invalid;
-    if let Some(misfit) = strict_miss {
-        pool.add("search", releases);
-        return Ok(refusals.answer(Err(misfit.into())));
-    }
     if album.files.len() <= 2 {
         pool.add("search", releases);
         return Ok(refusals.answer(Err(Misfit::TooFewFiles.into())));
@@ -44,15 +40,17 @@ pub(super) async fn by_search(
         compared(evidence, step, &releases).map_err(|_| unusable(services.albums.description()))?;
     let safe = |of: &Candidate| text_hold(evidence, of, step).is_none();
     let matched = search.found_preferring(safe).map(|(fit, found)| {
-        let agrees = agrees_with_discs(&found, disc_albums);
         let sibling = releases
             .iter()
             .any(|other| other.contains_disc(album, &found, step.limits()));
         Match {
             reason: text_hold(evidence, &found, step)
-                .or((!agrees).then_some("disc_conflict"))
+                .or_else(|| disc_conflict(&found, disc_albums).map(Misfit::name))
                 .or(sibling.then_some("sibling_set"))
-                .or((album.files.len() < 4).then_some("short_release")),
+                .or((album.files.len() < 4).then_some("short_release"))
+                // The group credit can fill in a name missing from the
+                // search hit. Even an exact fit then needs confirmation.
+                .or((phase == Phase::Review).then_some("search_details")),
             found,
             fit,
             complete: coverage == Coverage::Complete,
@@ -89,11 +87,18 @@ pub(super) enum Coverage {
     Invalid,
 }
 
+/// Only the first two phases contribute to automatic match coverage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    BothNames,
+    CheckSets,
+    Review,
+}
+
 pub(super) struct Listing {
     pub(super) releases: Vec<Candidate>,
     pub(super) coverage: Coverage,
-    /// Editions opened solely for review cannot establish a strict match.
-    strict_miss: Option<Misfit>,
+    phase: Phase,
 }
 
 /// Count raw hits before applying refusals or grouping pressings. A missing
@@ -110,12 +115,12 @@ pub(super) async fn listed_by_name(
     let terms = SearchTerms::of(album, step.limits());
     let source = services.albums;
     let mut releases = Vec::new();
-    let mut strict_miss = None;
+    let mut phase = Phase::BothNames;
     if terms.artist.is_empty() || terms.title.is_empty() {
         return Ok(Listing {
             releases,
             coverage: Coverage::Limited,
-            strict_miss,
+            phase,
         });
     }
     let mut coverage = Coverage::Complete;
@@ -160,29 +165,32 @@ pub(super) async fn listed_by_name(
         .filter(|of| of.is_alike || !rivals && of.shares_name);
     let mut left = if rivals { 3 } else { 12 };
     let mut editions = BTreeSet::new();
-    let mut checking_sets = false;
     let mut opened = 0;
     for group in groups {
         // Both names first. A single strict match only needs a check for
         // larger sets. A miss can use the remaining budget for suggestions.
-        if !group.is_alike && !checking_sets && strict_miss.is_none() {
+        if !group.is_alike && phase == Phase::BothNames {
             let strict =
                 compared(evidence, step, &releases).map_err(|_| unusable(source.description()))?;
-            match strict.found() {
-                Ok(_) => checking_sets = true,
+            phase = match strict.found() {
+                Ok(_) => Phase::CheckSets,
                 Err(Unmatched::Tie(..)) => break,
-                Err(Unmatched::Misfit(why)) => strict_miss = Some(why),
-            }
+                Err(Unmatched::Misfit(_)) => Phase::Review,
+            };
         }
-        if checking_sets && !group.possible_set {
+        if phase == Phase::CheckSets && !group.possible_set {
             continue;
         }
         if opened >= max_albums || left == 0 {
-            coverage = coverage.max(Coverage::Limited);
+            if phase != Phase::Review {
+                coverage = coverage.max(Coverage::Limited);
+            }
             break;
         }
         opened += 1;
         let id = external(&group.album);
+        let mut group_ids = BTreeSet::new();
+        let mut candidates = Vec::new();
         let mut pages = Pages::default();
         while left > 0 {
             left -= 1;
@@ -195,14 +203,14 @@ pub(super) async fn listed_by_name(
             };
             let size = u32::try_from(page.releases.len()).unwrap_or(u32::MAX);
             for release in page.releases {
-                if release.album != id || !editions.insert(release.edition.clone()) {
+                if release.album != id
+                    || editions.contains(&release.edition)
+                    || !group_ids.insert(release.edition.clone())
+                {
                     pages.invalid = true;
                     continue;
                 }
-                let candidate = disc_candidate(&release, source.page(&release.edition));
-                if refusals.allow_release(&candidate) {
-                    releases.push(candidate);
-                }
+                candidates.push(disc_candidate(&release, source.page(&release.edition)));
             }
             if !pages.advance(Some(page.offset), Some(page.count), size) || rivals {
                 break;
@@ -211,17 +219,31 @@ pub(super) async fn listed_by_name(
         // Even stable totals can conceal a changed group between the
         // search and the browse. Account for each edition that led here.
         let mut expected = hits.iter().filter(|hit| hit.album == group.album);
-        let present = expected.all(|hit| editions.contains(&external(&hit.edition)));
-        let group_coverage = pages.coverage();
-        if group_coverage == Coverage::Complete && !present {
-            coverage = Coverage::Invalid;
+        if pages.coverage() == Coverage::Complete
+            && !expected.all(|hit| group_ids.contains(&external(&hit.edition)))
+        {
+            pages.invalid = true;
         }
-        coverage = coverage.max(group_coverage);
+        if phase == Phase::Review {
+            // A stale optional group contributes neither candidates nor
+            // evidence against the answer from the strict search.
+            if pages.invalid {
+                continue;
+            }
+        } else {
+            coverage = coverage.max(pages.coverage());
+        }
+        editions.extend(group_ids);
+        releases.extend(
+            candidates
+                .into_iter()
+                .filter(|of| refusals.allow_release(of)),
+        );
     }
     Ok(Listing {
         releases,
         coverage,
-        strict_miss,
+        phase,
     })
 }
 

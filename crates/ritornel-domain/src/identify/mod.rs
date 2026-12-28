@@ -360,6 +360,10 @@ pub enum Misfit {
     TrackArtists,
     /// The files do not confirm the classical performer.
     Performer,
+    /// The disc ID names a different album.
+    DiscConflict,
+    /// A physical rip cannot be the download-only edition.
+    DownloadOnly,
     /// A disc is not known to be the medium that its files' tracks are on.
     Discs,
     /// The listener said that the files are not of the release or its album.
@@ -410,6 +414,8 @@ impl Misfit {
             Self::Version => "version",
             Self::TrackArtists => "va_tracks",
             Self::Performer => "performer",
+            Self::DiscConflict => "disc_conflict",
+            Self::DownloadOnly => "download_only",
             Self::Discs => "discs",
             Self::Refused => "refused",
         }

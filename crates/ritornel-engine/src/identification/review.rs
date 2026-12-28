@@ -34,12 +34,12 @@ impl Pool {
     ) -> Option<Identified> {
         let album = &evidence.album;
         let limits = policy.limits_by_numbers();
+        let disc_hold = |of: &Candidate| {
+            format_conflict(evidence, of).or_else(|| disc_conflict(of, disc_albums))
+        };
         let mut offers = BTreeMap::new();
         for (step, of, eligible) in &self.0 {
-            if !eligible
-                || !agrees_with_discs(of, disc_albums)
-                || !evidence.discs.is_empty() && of.download_only()
-            {
+            if !eligible || disc_hold(of).is_some() {
                 continue;
             }
             let Some((level, reason)) =
@@ -87,7 +87,13 @@ impl Pool {
                 (
                     *step,
                     of,
-                    of.distance(album, &evidence.performers, &evidence.composers, limits),
+                    of.distance(
+                        album,
+                        &evidence.performers,
+                        &evidence.composers,
+                        limits,
+                        disc_hold(of),
+                    ),
                 )
             });
         let (step, of, why) =

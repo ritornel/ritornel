@@ -1053,3 +1053,87 @@ async fn download_only_blocks_a_second_difference_on_a_rip() {
     let result = shipped("", &evidence, &fake).await;
     rejected(result, "search", Misfit::Album);
 }
+
+#[tokio::test]
+async fn expansion_exact_fit_requires_review() {
+    // Search lists the edition artist alone. Only the group credits the
+    // artist from the files, so all four tracks first fit in the expansion.
+    let mut edition = pressing("1", "g", 1987, &[&FOUR]);
+    edition.artists[0].name = "Wind Terrace".into();
+    let fake = finds(&[edition]);
+    let result = shipped("", &four(), &fake).await;
+    assert_eq!(asked(&fake), [SEARCH, "editions of g"]);
+    asks(result, "search", "search_details");
+}
+
+fn stale_expansion(candidate: DiscRelease, missing: bool) -> Fake {
+    let mut other = pressing("2", "z", 1989, &[&FOUR]);
+    other.title = "Copper Hills".into();
+    let mut fake = finds(&[candidate, other]);
+    if missing {
+        fake.albums.remove("z");
+    } else {
+        // The edition that led here has moved. The replacement would
+        // compete with the suggestion if we kept the inconsistent page.
+        fake.albums.get_mut("z").unwrap()[0].edition.value = "3".into();
+    }
+    fake
+}
+
+#[tokio::test]
+async fn expansion_missing_group_keeps_suggestion() {
+    let mut of = pressing("1", "g", 1987, &[&FOUR]);
+    of.media[0].tracks[1].length = None;
+    let fake = stale_expansion(of, true);
+    let result = shipped("", &four(), &fake).await;
+    assert_eq!(asked(&fake), [SEARCH, "editions of g", "editions of z"]);
+    asks(result, "search", "unknown_length");
+}
+
+#[tokio::test]
+async fn expansion_stale_group_leaves_a_miss_settled() {
+    let fake = stale_expansion(pressing("1", "g", 1987, &[&SECOND]), false);
+    let result = shipped("", &four(), &fake).await;
+    assert_eq!(asked(&fake), [SEARCH, "editions of g", "editions of z"]);
+    rejected(result, "search", Misfit::TrackCount);
+}
+
+async fn short_cd_rejection(download: bool, reason: &str, delta: &str) {
+    let songs = &FIRST[..2];
+    let mut evidence = bare();
+    evidence.album.files.truncate(2);
+    evidence.identifiers.truncate(2);
+    evidence.discs.push(disc(songs, 0));
+    let mut of = pressing("1", "g", 1987, &[songs]);
+    if download {
+        of.pressing.formats = vec!["Digital Media".into()];
+    }
+    let mut fake = finds(&[of]);
+    if !download {
+        let other = pressing("2", "h", 1989, &[&SECOND]);
+        fake.discs.insert(disc_id(songs), vec![other]);
+    }
+    let decision = decided_by(&Policy::shipped().unwrap(), &evidence, &fake).await;
+    assert_eq!(decision.outcome, DecisionOutcome::Nothing);
+    let near = decision.near.unwrap();
+    assert_eq!(near.candidate.summary.edition.unwrap().value, "1");
+    assert_eq!(
+        (decision.reason.as_deref(), near.delta.as_str()),
+        (Some(reason), delta)
+    );
+}
+
+#[tokio::test]
+async fn short_cd_rejection_names_download_only() {
+    short_cd_rejection(
+        true,
+        "download_only",
+        "MusicBrainz lists a download for this CD rip",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn short_cd_rejection_names_disc_conflict() {
+    short_cd_rejection(false, "disc_conflict", "The CD ID points to another album").await;
+}

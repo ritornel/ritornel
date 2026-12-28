@@ -170,6 +170,7 @@ pub fn identification_reason(code: &str) -> Option<&'static str> {
         "album" => "Different album title",
         "version" => "Different version",
         "discs" => "Different disc layout",
+        "search_details" => "The artist or title differs in MusicBrainz search results",
         "short_release" => "Too few tracks for an automatic match",
         "album_type" => "Only the MusicBrainz album type differs",
         "part_of_set" => "The files cover only part of a multi-disc set",

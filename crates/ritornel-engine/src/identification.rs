@@ -789,23 +789,27 @@ fn disc_search<'a>(evidence: &'a Evidence, step: Discs<'a>) -> DiscSearch<'a> {
     search
 }
 
-fn agrees_with_discs(candidate: &Candidate, disc_albums: &[BTreeSet<Identifier>]) -> bool {
+fn disc_conflict(candidate: &Candidate, disc_albums: &[BTreeSet<Identifier>]) -> Option<Misfit> {
     disc_albums
         .iter()
-        .all(|ids| candidate.album.as_ref().is_some_and(|id| ids.contains(id)))
+        .any(|ids| candidate.album.as_ref().is_none_or(|id| !ids.contains(id)))
+        .then_some(Misfit::DiscConflict)
+}
+
+fn format_conflict(evidence: &Evidence, candidate: &Candidate) -> Option<Misfit> {
+    (!evidence.discs.is_empty() && candidate.download_only()).then_some(Misfit::DownloadOnly)
 }
 
 fn text_hold(evidence: &Evidence, candidate: &Candidate, step: Discs<'_>) -> Option<&'static str> {
-    if candidate.download_only() && !evidence.discs.is_empty() {
-        return Some("download_only");
-    }
-    candidate
-        .text_conflict(
-            &evidence.album,
-            &evidence.performers,
-            &evidence.composers,
-            step.limits(),
-        )
+    format_conflict(evidence, candidate)
+        .or_else(|| {
+            candidate.text_conflict(
+                &evidence.album,
+                &evidence.performers,
+                &evidence.composers,
+                step.limits(),
+            )
+        })
         .map(Misfit::name)
 }
 
