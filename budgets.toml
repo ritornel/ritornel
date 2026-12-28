@@ -331,7 +331,10 @@ max_wire_types = 608
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
-max_player_server_mib = 27
+# Raised from 27: stripped arm64 `ritornel-server` (`--no-default-features
+# --features audio-output`) measured 30,367 KiB (29.66 MiB) at c62ea016e, after
+# the identification, credits and artwork stacks. #1126 tracks the size audit.
+max_player_server_mib = 31
 max_ritornelctl_mib = 8
 
 # Each shipped crate's max_loc is its measured code lines at 5a2f7904 plus 3%
