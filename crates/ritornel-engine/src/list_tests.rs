@@ -3166,8 +3166,10 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
     ] {
         rig.put(path, fixture);
         let mut tags = Tag::new(TagType::VorbisComments);
+        let song = format!("Harbour ({edition})");
         for (key, value) in [
-            (ItemKey::TrackTitle, edition),
+            // One song on both.
+            (ItemKey::TrackTitle, song.as_str()),
             (ItemKey::AlbumTitle, edition),
             (ItemKey::TrackArtist, artist),
             (ItemKey::AlbumArtist, "Main Act"),
@@ -3221,7 +3223,7 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         .unwrap()
         .items
         .into_iter()
-        .find(|song| song.title.as_deref() == Some("Edition A"))
+        .find(|song| song.title.as_deref() == Some("Harbour (Edition A)"))
         .unwrap();
     let guest_id = guest.artist_credit.unwrap().artist_ids[0];
 
@@ -3658,7 +3660,7 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 artist: "Multi Release Artist",
                 album_artist: "Multi Release Artist",
                 album: "Multi Group",
-                title: "First Ed Track",
+                title: "Harbour (First Ed)",
                 date: "1990",
                 orig_date: "1990",
                 mb_rel: "44444444-4444-4444-8444-444444444401",
@@ -3670,7 +3672,7 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 artist: "Multi Release Artist",
                 album_artist: "Multi Release Artist",
                 album: "Multi Group",
-                title: "Second Ed Track",
+                title: "Harbour (Second Ed)",
                 date: "1995",
                 orig_date: "1990",
                 mb_rel: "44444444-4444-4444-8444-444444444402",
@@ -3682,7 +3684,7 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 artist: "Multi Release Artist",
                 album_artist: "Multi Release Artist",
                 album: "Multi Group",
-                title: "Third Ed Track",
+                title: "Harbour (Third Ed)",
                 date: "2000",
                 orig_date: "1990",
                 mb_rel: "44444444-4444-4444-8444-444444444403",
@@ -3694,7 +3696,7 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 artist: "Multi Release Artist",
                 album_artist: "Multi Release Artist",
                 album: "Multi Group",
-                title: "Fourth Ed Track",
+                title: "Harbour (Fourth Ed)",
                 date: "2005",
                 orig_date: "1990",
                 mb_rel: "44444444-4444-4444-8444-444444444404",
@@ -3738,7 +3740,7 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 |r| r.get(0),
             )?;
             let (tid, pid_bytes): (i64, Vec<u8>) = conn.query_row(
-                "SELECT id, public_uuid FROM track WHERE display_title = 'First Ed Track'",
+                "SELECT id, public_uuid FROM track WHERE display_title = 'Harbour (First Ed)'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -4171,7 +4173,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
                 artist: "Expanded Year Artist",
                 album_artist: "Expanded Year Artist",
                 album: "Expanded Year Album",
-                title: "Alpha 1990",
+                title: "Harbour (1990)",
                 date: "1990",
                 orig_date: "1990",
                 mb_rel: "22222222-2222-4222-8222-222222222201",
@@ -4183,7 +4185,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
                 artist: "Expanded Year Artist",
                 album_artist: "Expanded Year Artist",
                 album: "Expanded Year Album",
-                title: "Reissue 2020",
+                title: "Harbour (2020)",
                 date: "2020",
                 orig_date: "1990",
                 mb_rel: "22222222-2222-4222-8222-222222222202",
@@ -4280,7 +4282,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
     });
     let tracks = song_rows(&library, &reissue);
     assert_eq!(tracks.len(), 1);
-    assert_eq!(tracks[0].title.as_deref(), Some("Reissue 2020"));
+    assert_eq!(tracks[0].title.as_deref(), Some("Harbour (2020)"));
     assert_eq!(album_rows(&library, &reissue)[0].year, Some(2020));
 
     let replica_path = library.scratch.path().join("expanded-songs-sort.db");
@@ -4370,7 +4372,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
         .collect();
     assert_eq!(
         ordered_titles,
-        vec!["Alpha 1990", "Middle 2000", "Reissue 2020"]
+        vec!["Harbour (1990)", "Middle 2000", "Harbour (2020)"]
     );
 }
 

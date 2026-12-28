@@ -709,7 +709,9 @@ fn whole_release_goes_before_a_part_of_another() {
 fn text_guards_check_each_position_even_above_the_title_threshold() {
     let policy = policy("");
     let mut album = files(10);
-    let safe = |album: &Album, of: &Candidate| of.safe_by_text(album, &[], &[], policy.limits());
+    let safe = |album: &Album, of: &Candidate| {
+        of.text_conflict(album, &[], &[], policy.limits()).is_none()
+    };
     for marker in ["-JP ver.-", "(Clean)", "(Re-recorded)", "(Live)", "(Remix)"] {
         let mut of = release(10);
         of.tracks[2].title.push_str(marker);
@@ -736,9 +738,15 @@ fn various_artists_need_nine_of_ten_matching_credits() {
     }
     let policy = policy("");
     of.tracks[0].artists.clear();
-    assert!(of.safe_by_text(&album, &[], &[], policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &[], policy.limits())
+            .is_none()
+    );
     of.tracks[1].artists = texts(&["Vane"]);
-    assert!(!of.safe_by_text(&album, &[], &[], policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &[], policy.limits())
+            .is_some()
+    );
 }
 
 #[test]
@@ -747,7 +755,7 @@ fn classical_guard_keeps_players_who_also_have_track_credits() {
     let mut of = release(4);
     let policy = policy("");
     let safe = |a: &Album, c: &Candidate, people: &[String]| {
-        c.safe_by_text(a, people, &[], policy.limits())
+        c.text_conflict(a, people, &[], policy.limits()).is_none()
     };
     album.files[0].title = "Op. 14: I. Allegro".to_owned();
     assert!(safe(&album, &of, &[]));
@@ -818,7 +826,10 @@ fn composer_spellings_never_supply_the_missing_performer() {
             track.title.clone_from(&file.title);
             track.artists.clone_from(&of.artists);
         }
-        let safe = |album: &Album| of.safe_by_text(album, &[], &writers, policy.limits());
+        let safe = |album: &Album| {
+            of.text_conflict(album, &[], &writers, policy.limits())
+                .is_none()
+        };
         assert!(!safe(&album), "{credit}, {tag}");
         album.artists.push("Harbour Strings".to_owned());
         assert!(safe(&album), "{credit}, {tag}");
@@ -836,9 +847,15 @@ fn ensemble_can_share_a_composer_surname() {
     of.artist = of.artists.join(" & ");
     let writers = texts(&["Lute"]);
     album.artists = writers.clone();
-    assert!(!of.safe_by_text(&album, &[], &writers, policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &writers, policy.limits())
+            .is_some()
+    );
     album.artists.push("Lute Harbour Orchestra".to_owned());
-    assert!(of.safe_by_text(&album, &[], &writers, policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &writers, policy.limits())
+            .is_none()
+    );
 }
 
 #[test]
@@ -850,11 +867,17 @@ fn second_composer_on_one_track_is_not_a_performer() {
     album.files[1].title = "II. Largo".to_owned();
     album.files[3].artist = "Orla Finch".to_owned();
     of.tracks[3].artists = texts(&["Orla Finch"]);
-    assert!(!of.safe_by_text(&album, &[], &texts(&[MOSS]), policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &texts(&[MOSS]), policy.limits())
+            .is_some()
+    );
     // A shared first name alone does not make a credited player the writer.
     of.artists.push("Orla Gale".to_owned());
     album.artists.push("Orla Gale".to_owned());
-    assert!(of.safe_by_text(&album, &[], &texts(&[MOSS, "Orla Finch"]), policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &texts(&[MOSS, "Orla Finch"]), policy.limits())
+            .is_none()
+    );
 }
 
 #[test]
@@ -869,9 +892,18 @@ fn various_credits_follow_paired_hidden_tracks() {
     }
     of.tracks[0].hidden = true;
     album.files[0].hidden = true;
-    assert!(of.safe_by_text(&album, &[], &[], policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &[], policy.limits())
+            .is_none()
+    );
     of.tracks[0].artists.clear();
-    assert!(!of.safe_by_text(&album, &[], &[], policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &[], policy.limits())
+            .is_some()
+    );
     album.files.remove(0);
-    assert!(of.safe_by_text(&album, &[], &[], policy.limits()));
+    assert!(
+        of.text_conflict(&album, &[], &[], policy.limits())
+            .is_none()
+    );
 }

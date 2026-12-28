@@ -57,6 +57,12 @@ pub struct EvidenceHashes {
 }
 
 impl Evidence {
+    /// Whether the files have each of their discs to the sector. One that lacks its
+    /// gaps may be another disc, so what is found by it is only suggested.
+    pub fn has_exact_discs(&self) -> bool {
+        self.discs.iter().all(|disc| !disc.gapless)
+    }
+
     /// The hashes that a decision is stored with, to tell what has changed
     /// since.
     pub fn hashes(&self) -> Result<EvidenceHashes, Error> {
@@ -274,6 +280,11 @@ impl Releases {
     pub fn evidence(&self, release: Id) -> Option<Evidence> {
         let is_whole = !self.incomplete.contains(&release);
         is_whole.then(|| self.evidence_there(release)).flatten()
+    }
+
+    /// The files of a release that are there, in playing order: each with its copies.
+    pub(crate) fn files_of(&self, release: Id) -> &[Vec<i64>] {
+        self.files.get(&release).map_or(&[], Vec::as_slice)
     }
 
     /// What this file says, with its numbers.

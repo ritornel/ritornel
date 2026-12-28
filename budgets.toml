@@ -244,9 +244,11 @@
 # in the catalog, 103 in the store and 97 in smaller crates.
 # Choosing the album artist for search and matching adds 43 domain lines.
 # Automatic disc and name matching adds 823 lines, using 15 below the cap (#1090).
+# Review suggestions, saved comparisons and client explanations add 697 lines (#1091).
+# Joining artists, copies and disc sets, reversibly, adds 2,431 lines (#1092).
 # Looking up what to play from the IDs asked for, not by reading every file, adds 6
 # in playback.
-max_shipped_loc = 263510
+max_shipped_loc = 266638
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -340,7 +342,10 @@ max_rpcs = 138
 # Contract 24 adds ten types for match state, album searches and comparisons.
 # Contract 25 has the types of providers, coverage and focus in place of those of
 # `lookups.status` and `library.settings`: nine more.
-max_wire_types = 617
+# Contract 26 adds RejectedRelease for the closest unmatched candidate (#1091).
+# Contract 27 adds the params of a merge and a split, and the shapes of an artist in
+# a preview, of an artist's other names and of a disc: five (#1092).
+max_wire_types = 623
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
@@ -402,7 +407,8 @@ shipped = true
 # add 198 lines.
 # The Lookups section, with its services, tokens, coverage and what is behind each
 # count, and sending `focus` add 708.
-max_loc = 65333
+# Keep separate, Split and undo, other names and disc headings add 205 lines (#1092).
+max_loc = 65538
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -431,7 +437,9 @@ shipped = true
 # Explaining when MusicBrainz gets album names adds 1.
 # Describing each job in words for its kind adds 24, and `library watch` adds 35.
 # `providers` and `coverage` in place of `lookups status` add 159.
-max_loc = 10143
+# Listing rejections and comparing saved tracks adds 64 lines (#1091).
+# Merging, splitting, keeping artists apart and `artist show` add 148 lines (#1092).
+max_loc = 10355
 
 [crates."apps/server"]
 baseline_loc = 37911
@@ -455,7 +463,8 @@ shipped = true
 # state takes the cap down by 44.
 # Setting providers and their credentials while the server runs, `library.coverage`
 # and the focus of each session add 1,250.
-max_loc = 50445
+# The calls of these, joining while idle and asking what a set has add 45 lines (#1092).
+max_loc = 50490
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -493,7 +502,9 @@ shipped = true
 # The three identification queries, match state and the album filter add 128.
 # Edition offsets, comparison details and the release shown on a tile add 16.
 # The types of providers, coverage and focus, less those of `lookups.status`, add 170.
-max_loc = 11304
+# Rejected releases and shared comparison labels add 54 lines (#1091).
+# Merges, splits, disc sets and other names add 74 lines (#1092).
+max_loc = 11432
 
 [crates."crates/ritornel-crop"]
 baseline_loc = 0
@@ -559,7 +570,9 @@ shipped = true
 # Counting each file's own tags for the MBID of a name, and redirecting a name's
 # row to its artist, adds 7 (#1089).
 # Disc coverage, version and performer checks and pressing selection add 437 (#1090).
-max_loc = 16008
+# Single-difference checks and ranking rejected releases add 322 lines (#1091).
+# The rules that join artists, copies and disc sets add 670 lines (#1092).
+max_loc = 17000
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -601,7 +614,9 @@ shipped = true
 # Listing redirected artists as their survivor, and importing the portraits of
 # their rows, adds 3 (#1089).
 # Keeping track credits, disc evidence and length waivers adds 61 (#1090).
-max_loc = 20918
+# Storing and reading rejected releases and tie track lists adds 65 lines (#1091).
+# Storing disc sets, reconciling, merges and splits add 984 lines (#1092).
+max_loc = 21967
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -627,7 +642,9 @@ shipped = true
 # reconciler what identification needs, add 58.
 # Asking who waits before each request of an identification adds 3.
 # Bounded name searches, rival checks and match retention add 264 (#1090).
-max_loc = 13730
+# Comparing review candidates across lookups and explaining misses adds 200 lines (#1091).
+# Finding disc sets among matches and suggestions adds 233 lines (#1092).
+max_loc = 14163
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -679,7 +696,8 @@ shipped = true
 # Following rising counts and queuing name searches separately add 6.
 # Reading a page of editions from an offset adds 8.
 # Reading search pages, track credits and disc metadata adds 48 (#1090).
-max_loc = 1577
+# Reading the titles of media adds 13 lines (#1092).
+max_loc = 1590
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -779,7 +797,8 @@ shipped = true
 # Telling which requests are under way, and breaking off those that may not be sent
 # any more, add 65.
 # Search page totals and per-medium identification evidence add 13 (#1090).
-max_loc = 1699
+# The titles of media add 1 line (#1092).
+max_loc = 1700
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
@@ -792,7 +811,8 @@ shipped = true
 # Storing how providers are set and paused, and reading their last failures, add 103.
 # The SQL for an artist's folder portrait, for every crate that reads one, adds 15
 # (#1089).
-max_loc = 7636
+# Registering the nearest-release migration adds 5 lines (#1091).
+max_loc = 7641
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0

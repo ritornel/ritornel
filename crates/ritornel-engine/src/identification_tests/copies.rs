@@ -106,11 +106,10 @@ async fn copies_that_conflict_attach_nothing() {
     assert_eq!(evidence.album.files.len(), 6);
     for fake in [one(), close(&[pressing("1", "g", 1987, &[&FIRST])])] {
         let found = found(&evidence, &fake).await;
-        assert_eq!(
+        assert!(matches!(
             found.decision,
-            Decision::Nothing(Misfit::TrackCount),
-            "{found:?}"
-        );
+            Decision::Nothing(Misfit::TrackCount, Some(_))
+        ));
     }
 }
 
