@@ -2489,25 +2489,23 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .then(|| group_owner(current_group))
         })
         .collect();
-    let comp_sides: std::cell::RefCell<Vec<BTreeSet<(usize, bool)>>> = std::cell::RefCell::new(
-        formed
-            .iter()
-            .map(|formed| {
-                formed
-                    .members
-                    .iter()
-                    .filter_map(|active| sides.get(&active.item.id))
-                    .flatten()
-                    .copied()
-                    .collect()
-            })
-            .collect(),
-    );
-    let union_pair = |parents: &mut [usize],
-                      comp_owner: &mut [Option<ReleaseGroupKey>],
-                      a: usize,
-                      b: usize,
-                      same_owner_only: bool| {
+    let mut comp_sides: Vec<BTreeSet<(usize, bool)>> = formed
+        .iter()
+        .map(|formed| {
+            formed
+                .members
+                .iter()
+                .filter_map(|active| sides.get(&active.item.id))
+                .flatten()
+                .copied()
+                .collect()
+        })
+        .collect();
+    let mut union_pair = |parents: &mut [usize],
+                          comp_owner: &mut [Option<ReleaseGroupKey>],
+                          a: usize,
+                          b: usize,
+                          same_owner_only: bool| {
         let (ra, rb) = (find(parents, a), find(parents, b));
         if ra == rb {
             return;
@@ -2524,7 +2522,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         {
             return;
         }
-        let mut comp_sides = comp_sides.borrow_mut();
         let both = comp_sides
             .get(ra)
             .zip(comp_sides.get(rb))
@@ -2632,7 +2629,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     }
     let components: Vec<Vec<usize>> = components.into_values().collect();
     let sides_of = |members: &[usize]| -> BTreeSet<(usize, bool)> {
-        let comp_sides = comp_sides.borrow();
         members
             .iter()
             .filter_map(|index| comp_sides.get(*index))

@@ -934,6 +934,27 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_match_goes_before_a_loose_one() {
+        // Spelt as scrobbled on an edition of the album, and with a featured
+        // artist on the album itself: compared loosely first, the second wins.
+        let catalog = Catalog::new(vec![
+            recording(1, "Mira Vale", "Echo", &[(11, "Glass (Deluxe)")]),
+            recording(2, "Mira Vale", "Echo feat. Ninefold", &[(21, "Glass")]),
+        ]);
+        assert_eq!(
+            catalog.judge(Scrobbled {
+                artist: "Mira Vale",
+                album: Some("Glass"),
+                title: "Echo",
+            }),
+            Verdict::Bind {
+                recording: rk(1),
+                appearance: Some(tk(11)),
+            }
+        );
+    }
+
+    #[test]
     fn a_symbol_in_brackets_before_a_note_names_the_song_with_the_symbol() {
         let catalog = Catalog::new(vec![
             recording(13, "Mira Vale", "Night Drives (Deluxe)", &[(131, "Glass")]),
