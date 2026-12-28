@@ -99,7 +99,7 @@ impl Rig {
     }
 
     /// Adds a root named `name` in a folder of that name.
-    fn add_root(&mut self, name: &str) -> Source {
+    pub(crate) fn add_root(&mut self, name: &str) -> Source {
         let path = self.scratch.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
         self.server.add_root(name, path.to_str().unwrap()).unwrap();

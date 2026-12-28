@@ -84,6 +84,7 @@ mod media_fixtures;
 mod platform;
 #[cfg(test)]
 mod proposal_tests;
+pub mod reconciliation;
 #[cfg(test)]
 mod replay_gain_tests;
 #[cfg(test)]

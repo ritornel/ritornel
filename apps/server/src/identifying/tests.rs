@@ -281,21 +281,7 @@ impl Rig {
 
     /// Has the running worker scan the folder again, to its end.
     async fn rescan(&self) {
-        let sources = self.call("sources.list", json!({}));
-        let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
-        let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
-        let started = self.call("library.scan", params);
-        let job = started["job"]["jobId"].as_str().unwrap();
-        let id: ritornel_contract::JobId = job.parse().unwrap();
-        until("scanned", || {
-            let job = self
-                .core
-                .with_stores(|stores| stores.server().job(id.into()).unwrap());
-            let job = job.flatten().unwrap();
-            assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
-            job.state == JobState::Succeeded && !self.core.is_scanning()
-        })
-        .await;
+        rescan(&self.core, |method, params| self.call(method, params)).await;
     }
 
     fn folder(&self) -> std::path::PathBuf {
@@ -316,6 +302,23 @@ impl Rig {
             .unwrap();
         self.scratch
     }
+}
+
+/// Has the running worker of this core scan its only folder again, to its end.
+pub(crate) async fn rescan(core: &Core, call: impl Fn(&str, Value) -> Value) {
+    let sources = call("sources.list", json!({}));
+    let command = CommandId::from(ritornel_engine::new_id(1, &OsEntropy).unwrap());
+    let params = json!({"commandId": command, "sourceId": sources["sources"][0]["sourceId"]});
+    let started = call("library.scan", params);
+    let job = started["job"]["jobId"].as_str().unwrap();
+    let id: ritornel_contract::JobId = job.parse().unwrap();
+    until("scanned", || {
+        let job = core.with_stores(|stores| stores.server().job(id.into()).unwrap());
+        let job = job.flatten().unwrap();
+        assert_ne!(job.state, JobState::Failed, "{:?}", job.error);
+        job.state == JobState::Succeeded && !core.is_scanning()
+    })
+    .await;
 }
 
 /// Opens the databases of a core that has ended again, for one that is yet to

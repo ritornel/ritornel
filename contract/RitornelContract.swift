@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 26
+public let CONTRACT_VERSION = 27
 public let MIN_CONTRACT_VERSION = 25
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -1279,14 +1279,36 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
     }
     case decline(Decline)
     public struct KeepApart: Codable, Hashable, Sendable {
+        public var artistIds: [RitornelID<IDKinds.artist>]?
         public var commandId: RitornelID<IDKinds.command>
         public var releaseIds: [RitornelID<IDKinds.release>]
-        public init(commandId: RitornelID<IDKinds.command>, releaseIds: [RitornelID<IDKinds.release>]) {
+        public init(artistIds: [RitornelID<IDKinds.artist>]? = nil, commandId: RitornelID<IDKinds.command>, releaseIds: [RitornelID<IDKinds.release>]) {
+            self.artistIds = artistIds
             self.commandId = commandId
             self.releaseIds = releaseIds
         }
     }
     case keepApart(KeepApart)
+    public struct Merge: Codable, Hashable, Sendable {
+        public var artistIds: [RitornelID<IDKinds.artist>]?
+        public var commandId: RitornelID<IDKinds.command>
+        public var releaseIds: [RitornelID<IDKinds.release>]?
+        public init(artistIds: [RitornelID<IDKinds.artist>]? = nil, commandId: RitornelID<IDKinds.command>, releaseIds: [RitornelID<IDKinds.release>]? = nil) {
+            self.artistIds = artistIds
+            self.commandId = commandId
+            self.releaseIds = releaseIds
+        }
+    }
+    case merge(Merge)
+    public struct Split: Codable, Hashable, Sendable {
+        public var commandId: RitornelID<IDKinds.command>
+        public var releaseId: RitornelID<IDKinds.release>
+        public init(commandId: RitornelID<IDKinds.command>, releaseId: RitornelID<IDKinds.release>) {
+            self.commandId = commandId
+            self.releaseId = releaseId
+        }
+    }
+    case split(Split)
     public struct Undo: Codable, Hashable, Sendable {
         public var commandId: RitornelID<IDKinds.command>
         public var decisionIds: [RitornelID<IDKinds.decision>]
@@ -1303,6 +1325,8 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
         case "confirm": self = .confirm(try Confirm(from: decoder))
         case "decline": self = .decline(try Decline(from: decoder))
         case "keep_apart": self = .keepApart(try KeepApart(from: decoder))
+        case "merge": self = .merge(try Merge(from: decoder))
+        case "split": self = .split(try Split(from: decoder))
         case "undo": self = .undo(try Undo(from: decoder))
         default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
@@ -1321,6 +1345,14 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("keep_apart", forKey: .tag)
+        case let .merge(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("merge", forKey: .tag)
+        case let .split(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("split", forKey: .tag)
         case let .undo(payload):
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
@@ -3364,9 +3396,13 @@ public struct PresenceHello: Codable, Hashable, Sendable {
 
 public struct PreviewParams: Codable, Hashable, Sendable {
     public var choices: [Choice]?
+    public var mergeArtistIds: [RitornelID<IDKinds.artist>]?
+    public var mergeReleaseIds: [RitornelID<IDKinds.release>]?
     public var undoDecisionIds: [RitornelID<IDKinds.decision>]?
-    public init(choices: [Choice]? = nil, undoDecisionIds: [RitornelID<IDKinds.decision>]? = nil) {
+    public init(choices: [Choice]? = nil, mergeArtistIds: [RitornelID<IDKinds.artist>]? = nil, mergeReleaseIds: [RitornelID<IDKinds.release>]? = nil, undoDecisionIds: [RitornelID<IDKinds.decision>]? = nil) {
         self.choices = choices
+        self.mergeArtistIds = mergeArtistIds
+        self.mergeReleaseIds = mergeReleaseIds
         self.undoDecisionIds = undoDecisionIds
     }
 }
@@ -4337,10 +4373,20 @@ public struct AlbumCredits: Codable, Hashable, Sendable {
     }
 }
 
+public struct AlbumDisc: Codable, Hashable, Sendable {
+    public var disc: Int64
+    public var title: String?
+    public init(disc: Int64, title: String? = nil) {
+        self.disc = disc
+        self.title = title
+    }
+}
+
 public struct AlbumPage: Codable, Hashable, Sendable {
     public var artistCredit: Credit?
     public var catalogRevision: Int64
     public var coverSource: CoverSource?
+    public var discs: [AlbumDisc]?
     public var dominantColor: DominantColor?
     public var durationMs: Int64
     public var imageId: RitornelID<IDKinds.image>?
@@ -4359,10 +4405,11 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     public var versionCount: Int64
     public var versions: [AlbumVersion]
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, catalogRevision: Int64, coverSource: CoverSource? = nil, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, shownReleaseId: RitornelID<IDKinds.release>? = nil, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, catalogRevision: Int64, coverSource: CoverSource? = nil, discs: [AlbumDisc]? = nil, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, shownReleaseId: RitornelID<IDKinds.release>? = nil, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.catalogRevision = catalogRevision
         self.coverSource = coverSource
+        self.discs = discs
         self.dominantColor = dominantColor
         self.durationMs = durationMs
         self.imageId = imageId
@@ -4518,6 +4565,7 @@ public enum AnswerVerb: RawRepresentable, Codable, Hashable, Sendable {
     case decline
     case stopAsking
     case keepApart
+    case merge
     case undo
     case unrecognized(String)
     public init(rawValue: String) {
@@ -4526,6 +4574,7 @@ public enum AnswerVerb: RawRepresentable, Codable, Hashable, Sendable {
         case "decline": self = .decline
         case "stop_asking": self = .stopAsking
         case "keep_apart": self = .keepApart
+        case "merge": self = .merge
         case "undo": self = .undo
         default: self = .unrecognized(rawValue)
         }
@@ -4536,6 +4585,7 @@ public enum AnswerVerb: RawRepresentable, Codable, Hashable, Sendable {
         case .decline: return "decline"
         case .stopAsking: return "stop_asking"
         case .keepApart: return "keep_apart"
+        case .merge: return "merge"
         case .undo: return "undo"
         case let .unrecognized(s): return s
         }
@@ -4632,8 +4682,18 @@ public struct AppliedRun: Codable, Hashable, Sendable {
     }
 }
 
+public struct ArtistAlias: Codable, Hashable, Sendable {
+    public var artistId: RitornelID<IDKinds.artist>
+    public var name: String
+    public init(artistId: RitornelID<IDKinds.artist>, name: String) {
+        self.artistId = artistId
+        self.name = name
+    }
+}
+
 public struct ArtistPage: Codable, Hashable, Sendable {
     public var albumCount: Int64
+    public var alsoTaggedAs: [ArtistAlias]?
     public var artistId: RitornelID<IDKinds.artist>
     public var catalogRevision: Int64
     public var dominantColor: DominantColor?
@@ -4647,8 +4707,9 @@ public struct ArtistPage: Codable, Hashable, Sendable {
     public var portraitSource: ArtworkSource?
     public var sortName: String?
     public var trackCount: Int64
-    public init(albumCount: Int64, artistId: RitornelID<IDKinds.artist>, catalogRevision: Int64, dominantColor: DominantColor? = nil, headerImageId: RitornelID<IDKinds.image>? = nil, headerSource: ArtworkSource? = nil, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, name: String? = nil, playCount: Int64? = nil, portrait: Bool, portraitSource: ArtworkSource? = nil, sortName: String? = nil, trackCount: Int64) {
+    public init(albumCount: Int64, alsoTaggedAs: [ArtistAlias]? = nil, artistId: RitornelID<IDKinds.artist>, catalogRevision: Int64, dominantColor: DominantColor? = nil, headerImageId: RitornelID<IDKinds.image>? = nil, headerSource: ArtworkSource? = nil, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, name: String? = nil, playCount: Int64? = nil, portrait: Bool, portraitSource: ArtworkSource? = nil, sortName: String? = nil, trackCount: Int64) {
         self.albumCount = albumCount
+        self.alsoTaggedAs = alsoTaggedAs
         self.artistId = artistId
         self.catalogRevision = catalogRevision
         self.dominantColor = dominantColor
@@ -4683,6 +4744,17 @@ public struct ArtistRow: Codable, Hashable, Sendable {
         self.portrait = portrait
         self.sortName = sortName
         self.trackCount = trackCount
+    }
+}
+
+public struct ArtistShape: Codable, Hashable, Sendable {
+    public var albums: Int64
+    public var name: String
+    public var tracks: Int64
+    public init(albums: Int64, name: String, tracks: Int64) {
+        self.albums = albums
+        self.name = name
+        self.tracks = tracks
     }
 }
 
@@ -9334,14 +9406,18 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
 
 public struct PreviewShown: Codable, Hashable, Sendable {
     public var after: [AlbumShape]
+    public var artistsAfter: [ArtistShape]?
+    public var artistsNow: [ArtistShape]?
     public var libraryRevision: Int64
     public var now: [AlbumShape]
     public var recordingsJoined: Int64
     public var recordingsParted: Int64
     public var undoesDecisionIds: [RitornelID<IDKinds.decision>]
     public var values: [FileValue]
-    public init(after: [AlbumShape], libraryRevision: Int64, now: [AlbumShape], recordingsJoined: Int64, recordingsParted: Int64, undoesDecisionIds: [RitornelID<IDKinds.decision>], values: [FileValue]) {
+    public init(after: [AlbumShape], artistsAfter: [ArtistShape]? = nil, artistsNow: [ArtistShape]? = nil, libraryRevision: Int64, now: [AlbumShape], recordingsJoined: Int64, recordingsParted: Int64, undoesDecisionIds: [RitornelID<IDKinds.decision>], values: [FileValue]) {
         self.after = after
+        self.artistsAfter = artistsAfter
+        self.artistsNow = artistsNow
         self.libraryRevision = libraryRevision
         self.now = now
         self.recordingsJoined = recordingsJoined

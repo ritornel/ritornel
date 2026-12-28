@@ -59,8 +59,8 @@ impl Dice {
 
 type Tree = BTreeMap<String, Vec<u8>>;
 
-/// Albums of every layout, in a tree the dice choose: in one folder, on
-/// discs in folders of their own, of various artists, as a second edition or
+/// Albums of every layout, in a tree the dice choose: by artists whose ID only
+/// some files give, in one folder, on discs in folders of their own, of various artists, as a second edition or
 /// a copy elsewhere, with a file that is not audio, and files on none.
 fn tree(dice: &mut Dice) -> Tree {
     let mut tree = Tree::new();
@@ -71,6 +71,10 @@ fn tree(dice: &mut Dice) -> Tree {
         let title = format!("Album {album}");
         let folder = format!("{artist}/{title}");
         let layout = dice.below(6);
+        // Some files give an artist's ID, where others only name them.
+        let has_id = layout != 1 && dice.below(3) == 0;
+        let id = artist.replace("Artist ", "3f1c2d4e-5a6b-4c7d-8e9f-00000000000");
+        let id = format!("MusicBrainz Artist Id\0{id}");
         let mut own = Vec::new();
         for track in 1..=1 + dice.below(5) {
             audio += 1;
@@ -88,6 +92,9 @@ fn tree(dice: &mut Dice) -> Tree {
             ];
             if layout == 2 {
                 tags.push(("TPE2", artist.as_str()));
+            }
+            if has_id {
+                tags.push(("TXXX", id.as_str()));
             }
             let place = match layout {
                 3 => format!("{folder}/CD{}/{track}.wav", 1 + track % 2),
@@ -188,6 +195,16 @@ fn catalog(rig: &Rig) -> Vec<String> {
         first("release_id"),
         first("release_group_id"),
     ));
+    all.extend(rig.rows(
+        "SELECT 'credit', si.provider_key, n.position, a.display_name, k.key_kind, k.key_value
+         FROM placement p JOIN source_item si ON si.id = p.source_item_id
+         JOIN track t ON t.id = p.track_id
+         JOIN artist_credit_name n ON n.artist_credit_id = t.display_artist_credit_id
+         LEFT JOIN entity_successor s ON s.entity_id = n.artist_id
+         JOIN artist a ON a.id = coalesce(s.successor_id, n.artist_id)
+         LEFT JOIN artist_key k ON k.artist_id = a.id
+         ORDER BY si.provider_key, n.position, k.key_kind, k.key_value",
+    ));
     for table in ["artist", "recording", "release_group", "release", "track"] {
         let columns = rig.rows(&format!(
             "SELECT name FROM pragma_table_info('{table}')
@@ -195,7 +212,7 @@ fn catalog(rig: &Rig) -> Vec<String> {
                AND name NOT LIKE '%\\_id' ESCAPE '\\'"
         ));
         let live = match table {
-            "artist" => "1".to_owned(),
+            "artist" => "id NOT IN (SELECT entity_id FROM entity_successor)".to_owned(),
             _ => format!("id IN (SELECT {table}_id FROM placement)"),
         };
         let columns = columns.join(", ");
