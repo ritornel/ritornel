@@ -15,6 +15,7 @@ mod appearance;
 mod controls;
 mod lastfm;
 mod library;
+mod lookups;
 mod model;
 #[cfg(test)]
 pub(crate) use model::{Busy, Zones, new as new_model};
@@ -46,6 +47,10 @@ const WIDTH: f32 = 640.;
 /// Its height before it has been fitted to the section.
 const FIRST_HEIGHT: f32 = 460.;
 
+/// The points of a display's height that a section is never given: the
+/// window's header, and the system's menu bar and Dock or taskbar.
+const AROUND_SECTION: f32 = 200.;
+
 /// How long the window waits for what its section reads before it is
 /// fitted, and shown, at the height it has.
 const SHOW_WITHIN: Duration = Duration::from_millis(1000);
@@ -54,18 +59,26 @@ const SHOW_WITHIN: Duration = Duration::from_millis(1000);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Library,
+    Lookups,
     Appearance,
     Lastfm,
     About,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 4] = [Self::Library, Self::Appearance, Self::Lastfm, Self::About];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Library,
+        Self::Lookups,
+        Self::Appearance,
+        Self::Lastfm,
+        Self::About,
+    ];
 
     /// Its name, as remembered and as a script names it.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Library => "library",
+            Self::Lookups => "lookups",
             Self::Appearance => "appearance",
             Self::Lastfm => "lastfm",
             Self::About => "about",
@@ -75,6 +88,7 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Self::Library => "Library",
+            Self::Lookups => "Lookups",
             Self::Appearance => "Appearance",
             Self::Lastfm => "Last.fm",
             Self::About => "About",
@@ -84,6 +98,7 @@ impl Section {
     fn icon(self) -> &'static str {
         match self {
             Self::Library => "icons/settings/library.svg",
+            Self::Lookups => "icons/settings/lookups.svg",
             Self::Appearance => "icons/settings/appearance.svg",
             Self::Lastfm => "icons/settings/lastfm.svg",
             Self::About => "icons/settings/about.svg",
@@ -176,7 +191,7 @@ pub(crate) fn open(section: Option<Section>, cx: &mut App) {
     }
     let model = model::new(link, quiet, cx);
     model.update(cx, |model, cx| {
-        model.show_library(section == Section::Library, cx)
+        model.show_lookups(section == Section::Lookups, cx)
     });
     cx.spawn(async move |cx| {
         let asked = Instant::now();
@@ -237,7 +252,7 @@ pub(crate) struct Settings {
     model: Entity<Model>,
     section: Section,
     focus: FocusHandle,
-    tab_focus: [FocusHandle; 4],
+    tab_focus: [FocusHandle; 5],
     zones_focus: FocusHandle,
     zone: TimeZone,
     style: Style,
@@ -263,7 +278,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Self {
         model.update(cx, |model, cx| {
-            model.show_library(section == Section::Library, cx)
+            model.show_lookups(section == Section::Lookups, cx)
         });
         let followed = cx.observe(&model, |_, _, cx| cx.notify());
         let appearance = cx.observe_window_appearance(window, |_, window, _| {
@@ -327,7 +342,7 @@ impl Settings {
         if self.section != to {
             // Reset the zones list state whenever the section is revisited.
             self.model.update(cx, |model, cx| {
-                model.show_library(to == Section::Library, cx);
+                model.show_lookups(to == Section::Lookups, cx);
                 model.chosen = None;
                 model.adding = None;
             });
@@ -427,6 +442,9 @@ impl Settings {
             Section::Library => {
                 library::render(model, &self.model, &clock, active, cx).into_any_element()
             }
+            Section::Lookups => {
+                lookups::render(model, &self.model, &clock, window, cx).into_any_element()
+            }
             Section::Lastfm => {
                 lastfm::render(model, &self.model, &clock, &self.zones_focus, window, cx)
                     .into_any_element()
@@ -478,11 +496,18 @@ impl Render for Settings {
                 settings.update(cx, |settings, cx| settings.go(section, cx));
             }),
         );
+        // A section taller than the display has room for scrolls.
+        let display = window.display(cx).map(|display| display.bounds().size);
         let section = ritornel_ui::tab_group(
             2,
             div()
                 .id("settings-content")
                 .role(gpui::Role::Main)
+                .when_some(display, |content, display| {
+                    content
+                        .max_h(display.height - px(AROUND_SECTION))
+                        .overflow_y_scroll()
+                })
                 .pt(px(20.))
                 .px(px(24.))
                 .pb(px(24.))
@@ -540,7 +565,7 @@ type OnSection = Rc<dyn Fn(Section, &mut Window, &mut App)>;
 fn header(
     current: Section,
     app_buttons: bool,
-    tabs: &[FocusHandle; 4],
+    tabs: &[FocusHandle; 5],
     on_select: OnSection,
 ) -> impl IntoElement {
     let title_height = if app_buttons {
@@ -582,7 +607,7 @@ fn header(
         })
 }
 
-fn toolbar(current: Section, tabs: &[FocusHandle; 4], on_select: OnSection) -> impl IntoElement {
+fn toolbar(current: Section, tabs: &[FocusHandle; 5], on_select: OnSection) -> impl IntoElement {
     let tabs = Section::ALL.into_iter().zip(tabs).map(|(section, focus)| {
         let on = section == current;
         let group = format!("tab-{}", section.id());
@@ -650,7 +675,7 @@ mod tests {
     struct HeaderHost {
         section: Section,
         app_buttons: bool,
-        tab_focus: [FocusHandle; 4],
+        tab_focus: [FocusHandle; 5],
     }
 
     impl Render for HeaderHost {
@@ -823,17 +848,17 @@ mod tests {
             Section::Appearance
         );
 
-        // Tab traverses the 4 section tabs and reaches the Letters switch row
-        // on Tab #5 with zero ghost stops, where Space toggles Letters.
+        // Tab traverses the 5 section tabs and reaches the Letters switch row
+        // on Tab #6 with zero ghost stops, where Space toggles Letters.
         let before = cx.update(|_, cx| crate::remember::looks(cx).letters);
-        for _ in 0..5 {
+        for _ in 0..6 {
             press(cx, "tab");
         }
         press(cx, "space");
         assert_ne!(
             cx.update(|_, cx| crate::remember::looks(cx).letters),
             before,
-            "Tab #5 + Space must land directly on the Letters switch in Settings",
+            "Tab #6 + Space must land directly on the Letters switch in Settings",
         );
         // B2: Pressing Right while the Letters switch has focus unmounts that
         // switch, and on_focus_lost restores Settings focus so Left still works.
@@ -852,7 +877,7 @@ mod tests {
         press(cx, "right");
         assert_eq!(settings.read_with(cx, |s, _| s.section), Section::Lastfm);
         assert!(
-            cx.update(|window, cx| settings.read(cx).tab_focus[2].is_focused(window)),
+            cx.update(|window, cx| settings.read(cx).tab_focus[3].is_focused(window)),
             "Right on focused toolbar tab must move focus to the next tab",
         );
 
@@ -867,7 +892,7 @@ mod tests {
         cx.simulate_mouse_up(tab_at, gpui::MouseButton::Right, gpui::Modifiers::none());
         assert!(cx.refresh().is_ok());
         assert!(
-            cx.update(|window, cx| settings.read(cx).tab_focus[2].is_focused(window)),
+            cx.update(|window, cx| settings.read(cx).tab_focus[3].is_focused(window)),
             "right-click in Settings must not steal focus back to Settings root",
         );
         cx.simulate_mouse_down(

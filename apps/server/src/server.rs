@@ -60,7 +60,7 @@ async fn probe_encoders() -> Vec<EncoderId> {
 /// do that with.
 pub(crate) const DEFAULT_NAME: &str = "Ritornel server";
 
-/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`].
+/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`], or fails to start.
 /// After a clean stop the shutdown steps are idempotent no-ops.
 #[derive(Debug)]
 struct Transports(Arc<Core>);
@@ -366,7 +366,9 @@ impl Server {
         };
         let policy = Arc::new(run.identification.policy()?);
         let policies = run.artwork.policies()?;
-        let providers = Providers::new(&run, Arc::clone(&policy), &policies)
+        let stored = store.provider_settings()?;
+        let root = dir.root().to_owned();
+        let providers = Providers::new(&run, Arc::clone(&policy), &policies, stored, root)
             .with_lastfm(run.lastfm, dir.root());
         #[cfg(feature = "transcode")]
         let transcodes = Arc::new(Transcodes {
@@ -432,6 +434,8 @@ impl Server {
                  tokens, and renderer streams"
             );
         }
+        // From here on a start that fails tells what it started to end.
+        let transports = Transports(Arc::clone(&core));
         // Before any job is claimed: a run of a device that an earlier run of
         // the server left open is closed first.
         #[cfg(feature = "portable-sync")]
@@ -451,7 +455,7 @@ impl Server {
         background.spawn(crate::reconciler::run(Arc::clone(&core), policy));
         background.spawn(crate::artwork::looks(Arc::clone(&core)));
         background.spawn(crate::artwork::follow(Arc::clone(&core)));
-        background.spawn(crate::lookup_hints::run(Arc::clone(&core)));
+        background.spawn(crate::provider_hints::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(
@@ -463,7 +467,7 @@ impl Server {
         Ok(Self {
             #[cfg(feature = "transcode")]
             transcodes,
-            transports: Transports(Arc::clone(&core)),
+            transports,
             worker,
             playback,
             scrobbler,

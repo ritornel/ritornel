@@ -196,7 +196,7 @@ fn listen_only_write_preserves_evidence_cache_and_bumps_revision() {
     );
 }
 
-fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
+pub(crate) fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
     let queries: &[(&str, &str)] = &[
         (
             "artist",
@@ -652,7 +652,7 @@ fn worker_panic_recovers_without_hanging_explicit_resolve() {
 fn concurrent_decline_during_projection_is_not_skipped() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     assert!(!props.proposals.is_empty());
     let prop = props.proposals[0].clone();
     let cand = prop.candidates[0].clone();
@@ -729,7 +729,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         assert!(edit.projected);
     });
 
-    let after = store.curation_list().unwrap();
+    let after = store.curation_list(true).unwrap();
     let still_offered = after.proposals.iter().any(|p| {
         p.proposal_id == prop.proposal_id
             && p.candidates.iter().any(|c| {
@@ -749,7 +749,7 @@ fn confirm_rejects_stale_evidence_after_replacement_lookup_or_stop_asking() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     let prop = props
         .proposals
         .iter()
@@ -796,7 +796,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     let prop = props.proposals[0].clone();
     let cand = prop.candidates[0].clone();
     let cmd_id = Id::new_v7(30_000, [3; 10]);
@@ -825,7 +825,7 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
     // Proposal is now gone (sole candidate declined).
     assert!(
         !store
-            .curation_list()
+            .curation_list(true)
             .unwrap()
             .proposals
             .iter()
@@ -845,7 +845,7 @@ fn replayed_confirm_preserves_original_catalog_revision() {
 
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
-    let props = store.curation_list().unwrap();
+    let props = store.curation_list(true).unwrap();
     let prop = props
         .proposals
         .iter()
@@ -1253,7 +1253,7 @@ fn replayed_confirm_recovers_from_paused_transient_projection_failure() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
     let prop = store
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -1526,7 +1526,7 @@ fn confirm_rejects_stale_projection_without_writing_decision() {
     let (_scratch, store) = invented_test_store(24);
     seed_disc_replies_for_invented(&store, 4);
     let prop = store
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()

@@ -51,8 +51,8 @@ pub(crate) struct Fanout {
     search_warm: Arc<crate::search_warm::SearchWarmer>,
     /// What looks at whether anything is to be asked of online services.
     reconciler: Arc<Reconciler>,
-    /// What tells clients that the counts of the online lookups changed.
-    lookup_hints: Arc<crate::lookup_hints::LookupHints>,
+    /// What tells clients that the coverage of the library changed.
+    provider_hints: Arc<crate::provider_hints::ProviderHints>,
 }
 
 impl Fanout {
@@ -61,14 +61,14 @@ impl Fanout {
         #[cfg(feature = "portable-sync")] devices: Arc<crate::devices::Lines>,
         search_warm: Arc<crate::search_warm::SearchWarmer>,
         reconciler: Arc<Reconciler>,
-        lookup_hints: Arc<crate::lookup_hints::LookupHints>,
+        provider_hints: Arc<crate::provider_hints::ProviderHints>,
     ) -> Self {
         Self {
             #[cfg(feature = "portable-sync")]
             devices,
             search_warm,
             reconciler,
-            lookup_hints,
+            provider_hints,
             ..Self::default()
         }
     }
@@ -111,7 +111,7 @@ impl Fanout {
         if of_pictures.into_iter().any(touches) {
             self.reconciler.wake(Stage::Artwork);
             // Also while lookups are off, when nothing else looks at the library.
-            self.lookup_hints.counted();
+            self.provider_hints.changed();
         }
         if touches(InvalidationSet::ARTWORK) {
             self.reconciler.artwork.shows_another();

@@ -27,7 +27,7 @@
 //! - `menu <index>`: open that tile's context menu; `dismiss` puts it away;
 //!   `do <index> <item>`: what an item of it does, as `do 3 Play Next`
 //! - `settings <section>`: open Settings (as ⌘, does) on that section, `library`,
-//!   `appearance`, `lastfm` or `about`; `settings shot <path>`: a picture of it;
+//!   `lookups`, `appearance`, `lastfm` or `about`; `settings shot <path>`: a picture of it;
 //!   `settings letters on|off`, `settings watching on|off`: as its switches do;
 //!   `settings add <path>`: add that music folder, as the folder chooser does;
 //!   `settings zone`: open the form for a zone; `settings choose <n>`: choose the

@@ -290,8 +290,10 @@ struct Fake {
     /// The discs for which it may have more close releases than it says.
     cut_off: Vec<String>,
     releases: Vec<ReleaseCredits>,
-    /// Those that a search finds, whatever for.
+    /// Those that a search can find.
     found: Vec<FoundRelease>,
+    /// Only return hits that credit the requested artist.
+    filter_by_artist: bool,
     /// The editions of each album.
     albums: BTreeMap<String, Vec<DiscRelease>>,
     /// How many editions of an album it lists before it knows none.
@@ -386,7 +388,10 @@ impl AlbumSource for Fake {
     ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>> {
         Box::pin(async move {
             self.ask(&format!("search {title} by {artist}"), priority)?;
-            Ok(self.found.clone())
+            let hits = self.found.iter().filter(|hit| {
+                !self.filter_by_artist || hit.artists.iter().any(|credit| credit.name == artist)
+            });
+            Ok(hits.cloned().collect())
         })
     }
 
@@ -537,6 +542,7 @@ async fn by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> Result<Identif
         releases: &[fake],
         discs: fake,
         albums: fake,
+        priority: &|| Priority::Background,
     };
     identify(evidence, policy, services, &mut Vec::new()).await
 }
@@ -1604,6 +1610,7 @@ fn decision_is_made_under_the_version_of_every_reader() {
         releases: &[&fake, &fake],
         discs: &fake,
         albums: &fake,
+        priority: &|| Priority::Background,
     };
     let policy = Policy::shipped().unwrap();
     let key = DiscSource::description(&fake).key;

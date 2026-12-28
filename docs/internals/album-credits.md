@@ -119,9 +119,9 @@ A role that is only on other tracks than the person's is left out. One whose own
 
 ## How credits are fetched
 
-Credits are a stage of [the reconciler](plugins.md#the-reconciler) (`apps/server/src/crediting.rs`), and [`needs`](plugins.md#what-is-still-needed) says what is left to ask. They are fetched only while online lookups are on (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)), so `enabled = false` under `[lookups]` and `--no-lookups` stop it too.
+Credits are a stage of [the reconciler](plugins.md#the-reconciler) (`apps/server/src/crediting.rs`), and [`needs`](plugins.md#what-is-still-needed) says what is left to ask. They are fetched only while online lookups are on (["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups)), so `enabled` of `providers.set`, `enabled = false` under `[lookups]` and `--no-lookups` stop it too.
 
-**Each service has a switch.** With `discogs = false` there, Discogs is not asked, with a token or without. With `musicbrainz = false` MusicBrainz is not, and Discogs is asked about the albums whose release MusicBrainz has told of before, by whichever reader, and about no other: that release names the editions. A switch is no reason to choose an album's editions again. A server that is built without the feature `discogs` asks MusicBrainz alone.
+**Each service has a switch,** there and in `providers.set`. With Discogs off it is not asked, with a token or without. With MusicBrainz off that is not, and Discogs is asked about the albums whose release MusicBrainz has told of before, by whichever reader, and about no other: that release names the editions. A switch is no reason to choose an album's editions again. A server that is built without the feature `discogs` asks MusicBrainz alone.
 
 What is stored stays, and counts for an album for as long as its match stands, with lookups on or off.
 
@@ -219,20 +219,20 @@ What an older reader could not find or read is so no last word while the service
 
 **The pages of a service** are those of the releases behind an entry that is shown: the editions whose vote put somebody there, and MusicBrainz's release where its credits did, or where it named what the editions left open. A service that was read and has no part in the page has none.
 
-**The album that somebody looks at goes first.** While something about it can be asked right now, the call has that asked next of each service (`crediting::look_at`), before the rest of another album's editions, once the request under way is done. The other album goes on afterwards, by a list of then. What decides is what is left to ask, and not the state: an album with a page that a new reader has yet to read again goes first too, and one that waits for its hour does not. There is one such album, the last that somebody looked at, and none once nothing is left of it.
+**An album in view goes first.** What is left to ask about it, of each service, goes before the rest of another album's editions, once the request under way is done (["Focus" in `docs/internals/plugins.md`](plugins.md#focus)). The other album goes on afterwards. What decides is what is left to ask, and not the state: an album with a page that a new reader has yet to read again goes first too, and one that waits for its hour does not. Reading `albums.credits` puts nothing first.
 
-**Portraits.** An entry has the portrait of whoever it is about, where one is stored, and the call has the others looked for. Portraits take the room that the entries leave, so none is left out for a picture. Whom one is looked for is in ["People that an album credits" in `docs/internals/artwork.md`](artwork.md#people-that-an-album-credits). One that lands is told by the word `artwork`.
+**Portraits.** An entry has the portrait of whoever it is about, where one is stored, and the others are looked for while the album is in view. Portraits take the room that the entries leave, so none is left out for a picture. Whom one is looked for is in ["People that an album credits" in `docs/internals/artwork.md`](artwork.md#people-that-an-album-credits). One that lands is told by the word `artwork`.
 
 **Clients are told** by a `library` event of the word `credits` (`tell` in `apps/server/src/crediting.rs`). The stage keeps what clients know of each album: the last revision that changed any of its documents or its choice, and every state. Whatever differs is told, so a failure, a refused token, and an hour that begins or ends is told as a new document is, and so is an album that shares an edition with the one that was fetched. The word names no album, so whoever hears it reads the credits that they show again.
 
-- When the answer for the album that somebody looks at has changed, it is told at once.
+- When the answer for an album in view has changed, it is told at once.
 - Any other change is told half a minute after the last word at the soonest (`TELL_EVERY`), and together with all that changed by then. The first word of a run comes no sooner either while more is being asked.
 
 An album whose match changes has other credits too, and that is told as `identification`.
 
 **What it costs.** An album of 20 tracks, with 300 credits at MusicBrainz and 150 in each of eight editions, takes 9 ms to read, merge and arrange in a release build on an Apple silicon Mac with mains power that was at other work too, and its 175 entries are 52 KB. With 6,000 credits in each of the nine, which no album is known to have, it is half a second, and 2,137 of its 6,000 entries fit (`album_credits_cost` in `crates/ritornel-engine`). So nothing worked out is kept.
 
-**How far each service is with all albums together** is told by `lookups.status` ([`docs/internals/contract.md`](contract.md), "Lookups status"). It counts the same states (`tally` in `apps/server/src/crediting.rs`) without opening a document, so a damaged one counts as it was stored until the album's page is read, which a `lookups` event then tells. Reading it does not have any album asked first.
+**How far each service is with all albums together** is told by `library.coverage` (["Coverage" in `docs/internals/contract.md`](contract.md#coverage)). It counts the same states without opening a document, so a damaged one counts as it was stored until the album's page is read. Then the document is asked for again, and a `providers` event tells of it.
 
 ## Where this differs from the published rules
 

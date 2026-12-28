@@ -24,7 +24,7 @@ The [scan](identity.md#scanning-and-audio-hashing) keeps file names, sizes and m
 
 Pictures are a stage of [the reconciler](plugins.md#the-reconciler). Nobody is asked for them but while lookups are on and at least one service may be asked for pictures. What is sent to whom, and how to stop it, is in ["Online lookups" in `docs/internals/identification.md`](identification.md#online-lookups).
 
-**Which albums.** Those that have no usable local cover, or only [a small one](#a-small-cover-of-the-files), and for which no listener said what shows (`Catalog::artwork_wanted`). The one whose page was opened last goes first (`artwork::look_at`, which `albums.get` calls for an album without a cover), then the most played, then the newest in the library. Covers, portraits and headers take turns, so that none waits until all the others are done.
+**Which albums.** Those that have no usable local cover, or only [a small one](#a-small-cover-of-the-files), and for which no listener said what shows (`Catalog::artwork_wanted`). Those of an album that is [in view](plugins.md#focus) go first, then the most played, then the newest in the library. Covers, portraits and headers take turns, so that none waits until all the others are done.
 
 **One step at a time.** What is next for an album is worked out from what is stored: its match in force, the stored releases of MusicBrainz and Discogs, its artist and title, and what each service said before. `ArtworkPolicy::next_step` gives the step (["Which cover comes first" in `docs/internals/plugins.md`](plugins.md#which-cover-comes-first)): ask by a key, download a picture, or have a stored one show. Which cover ends the search is in ["Size and shape of a cover"](#size-and-shape-of-a-cover). Each answer is stored as it comes, and the album is read again before its next step, so a stop loses no more than the request that was under way. [`needs`](plugins.md#what-is-still-needed) goes by the same step (`PictureFacts::step`). Each service is asked beside the others, and for one thing after another. No request is made while a database transaction is open.
 
@@ -42,7 +42,7 @@ Pictures are a stage of [the reconciler](plugins.md#the-reconciler). Nobody is a
 
 **A cover that a listener picked** and that the cache does not have goes before all albums ([The listener's choice](#the-listeners-choice)).
 
-`lookups.status` says how far it is (["Lookups status" in `docs/internals/contract.md`](contract.md#lookups-status)), and the shared gate checks pauses and deadlines at each send.
+`library.coverage` says how far it is (["Coverage" in `docs/internals/contract.md`](contract.md#coverage)), and the shared gate checks pauses and deadlines at each send.
 
 The policy can be changed in `config.toml`. What cannot be used stops the start:
 
@@ -126,7 +126,7 @@ The engine reads only the release artists from each stored document in one pass 
 
 **The larger portrait goes first** of those that Fanart.tv and TheAudioDB have. Neither says how large its pictures are, so both are asked and the first of each is downloaded before the hub settles on one. Whichever is there first shows until then.
 
-**What shows** is, for a portrait, the listener's choice, or else the one in the picture folder, or else the one that was downloaded. An artist without any has the cover of a record in the lists, but not one whose portrait a listener turned off. For a header it is the choice, or else the one that was downloaded. Without one a client draws the page from the portrait.
+**What shows** is, for a portrait, the listener's choice, or else the one in the picture folder (theirs, or that of a row that redirects to them), or else the one that was downloaded. An artist without any has the cover of a record in the lists, but not one whose portrait a listener turned off. For a header it is the choice, or else the one that was downloaded. Without one a client draws the page from the portrait.
 
 ### Crops
 
@@ -145,7 +145,7 @@ A header is served up to 2,048 pixels wide, the largest of `IMAGE_SIZES`.
 
 An entry of `albums.credits` has a portrait where one is known. It is found, cropped and kept as an artist's is. What differs:
 
-**Only once somebody reads the credits.** `albums.credits` attaches the portraits that are stored, read from the same state of the library as the credits (`Catalog::credits_snapshot`), and then has those looked for that are missing, for the people in its answer and nobody else (`look_for_people`). A start, a scan, a match and credits that arrive have nobody looked for. Whoever is wanted is a list in memory (`Artwork::people`), those of the album that was read last first, also where they were on it already. It has 256 people at most (`MAX_PEOPLE`), and those of the albums that were read longest ago are left out. They go before all other pictures that are looked for by themselves, and after the ones that a listener picked. Somebody leaves the list once they have a portrait or nobody has one, and a service that failed is tried again after its hour for as long as the server runs. A restart forgets the list until the album is read again.
+**Only while the album is in view.** `albums.credits` attaches the portraits that are stored, read from the same state of the library as the credits (`Catalog::credits_snapshot`), and has nobody looked for. Neither does a start, a scan, a match or credits that arrive. While a client has the album [in view](plugins.md#focus), those whom its page credits and who have no portrait are looked for (`people_in_view`), in the order of the page and 256 at most (`MAX_PEOPLE`). They go after the album's own cover and before all other pictures that are looked for by themselves. Whoever is not found by the time the album leaves the screen is looked for when it is in view again.
 
 **Who may have one** (`Entry::may_have_portrait` in the domain, `person_of` in `credit_page.rs`):
 
@@ -160,7 +160,7 @@ An entry of `albums.credits` has a portrait where one is known. It is found, cro
 
 **The order** is Wikimedia Commons, Discogs and TheAudioDB (["Which picture of an artist comes first" in `docs/internals/plugins.md`](plugins.md#which-picture-of-an-artist-comes-first)).
 
-**No choice, no chooser and no counts.** `artwork.offers` is not about them, and `lookups.status` counts none, as nobody is wanted before an album is read.
+**No choice, no chooser and no counts.** `artwork.offers` is not about them, and `library.coverage` counts none, as nobody is wanted before an album is in view.
 
 **Credit.** `portraitSources` of the answer has the credits that the portraits in it require, each line with its link once, in the order of the page. A portrait from a source that asks for none, as TheAudioDB, shows without an entry there.
 

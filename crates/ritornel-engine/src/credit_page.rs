@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ritornel_catalog::artwork_store::{ARTIST, DISCOGS_ARTIST, PersonId, PersonPortraits};
+pub use ritornel_catalog::artwork_store::PersonPortraits;
+use ritornel_catalog::artwork_store::{ARTIST, DISCOGS_ARTIST, PersonId};
 pub use ritornel_catalog::credit_store::{CreditEvidence, MatchEvidence};
 use ritornel_contract::{
     AlbumCredits, CreditEntry, CreditHeading, CreditRole, CreditSection, ImageId,

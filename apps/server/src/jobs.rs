@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use ritornel_contract::Id;
 use ritornel_engine::{
-    Client, JobCancel, JobState, JobStop, Progress, ScanRun, ScanSettings, SubjectKind,
+    Client, Error, JobCancel, JobState, JobStop, Progress, ScanRun, ScanSettings, SubjectKind,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
@@ -74,6 +74,8 @@ pub struct Run {
     pub artwork: crate::ArtworkRun,
     /// What it asks for pictures of artists with.
     pub artist_keys: crate::ArtistKeys,
+    /// The credentials of providers that its environment has.
+    pub credential_variables: crate::CredentialVariables,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held
     /// open.
@@ -194,7 +196,7 @@ pub(crate) fn caught(
     job: ritornel_engine::Job,
     body: impl FnOnce(ritornel_engine::Job),
 ) {
-    let (row, job_id) = (job.id, job.public_id);
+    let job_key = (job.id, job.public_id);
     let Err(panicked) = std::panic::catch_unwind(AssertUnwindSafe(|| body(job))) else {
         return;
     };
@@ -204,23 +206,61 @@ pub(crate) fn caught(
         .or_else(|| panicked.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "no reason given".to_owned());
     let failure = format!("the job stopped on an error it did not expect: {why}");
-    error!(job_id = %job_id, error = %failure, "a job panicked");
-    let ended = core.with_stores(|stores| {
-        stores
-            .server()
-            .finish_job(row, JobState::Failed, Some(failure))
+    error!(job_id = %job_key.1, error = %failure, "a job panicked");
+    finish(core, job_key, JobState::Failed, Some(failure));
+    // Changes that waited for this job to end may go now.
+    core.wake_watch();
+    core.wake_search_warm();
+}
+
+/// Ends a job that this run claimed, by its row and its ID.
+pub(crate) fn finish(
+    core: &Core,
+    (row, job_id): (i64, Id),
+    state: JobState,
+    failure: Option<String>,
+) {
+    let ended = until_saved(core, job_id, "a job's end", || {
+        core.with_stores(|stores| stores.server().finish_job(row, state, failure.clone()))
     });
-    match ended {
-        Some(Ok(job)) => {
-            core.publish_job(&job);
-            // Changes that waited for this job to end may go now.
-            core.wake_watch();
-            core.wake_search_warm();
+    if let Some(job) = ended {
+        info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
+        core.publish_job(&job);
+    }
+}
+
+/// How long until an end that could not be saved is written again.
+const WRITE_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// Writes the end of a job or of its run, again and again until it is saved
+/// or the server stops: nothing else ends what this run claimed, and until
+/// it has ended no other like it can start. `what` it is goes in the log.
+/// `None` where it was not saved, or had ended already.
+pub(crate) fn until_saved<T>(
+    core: &Core,
+    job_id: Id,
+    what: &str,
+    write: impl Fn() -> Option<Result<T, Error>>,
+) -> Option<T> {
+    let mut is_logged = false;
+    loop {
+        match write()? {
+            Ok(saved) => return Some(saved),
+            Err(Error::Invalid(_)) => return None,
+            Err(failed) if !is_logged => {
+                error!(job_id = %job_id, error = %failed, "{what} could not be saved yet");
+                is_logged = true;
+            }
+            Err(_) => {}
         }
-        Some(Err(failed)) => {
-            error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
+        if !core.is_stopping() {
+            std::thread::sleep(WRITE_AGAIN_AFTER);
         }
-        None => {}
+        // What a stop leaves is the next run's, which may have begun by now
+        // where this server was only dropped.
+        if core.is_stopping() {
+            return None;
+        }
     }
 }
 
@@ -237,14 +277,7 @@ fn run(
         return crate::devices::start_run(core, job, shutdown);
     }
     if AUTOMATIC_LOOKUPS.contains(&job.kind.as_str()) {
-        let ended = core.with_stores(|stores| {
-            let server = stores.server();
-            server.finish_job(job.id, JobState::Canceled, None)
-        });
-        if let Some(Ok(job)) = ended {
-            core.publish_job(&job);
-        }
-        return;
+        return finish(core, (job.id, job.public_id), JobState::Canceled, None);
     }
     if matches!(job.kind.as_str(), ENCODE_JOB | PRUNE_JOB) {
         return core.run_transcode(job, shutdown);
@@ -268,17 +301,8 @@ fn run(
 #[cfg(feature = "lastfm")]
 fn sync(core: &Core, job: ritornel_engine::Job, shutdown: &Arc<AtomicBool>) {
     let Some(runtime) = core.runtime() else {
-        let ended = core.with_stores(|stores| {
-            stores.server().finish_job(
-                job.id,
-                JobState::Failed,
-                Some("this server cannot reach the network".to_owned()),
-            )
-        });
-        if let Some(Ok(job)) = ended {
-            core.publish_job(&job);
-        }
-        return;
+        let why = "this server cannot reach the network".to_owned();
+        return finish(core, (job.id, job.public_id), JobState::Failed, Some(why));
     };
     runtime.block_on(crate::lastfm::run_sync(core, job, shutdown));
 }
@@ -287,16 +311,8 @@ fn sync(core: &Core, job: ritornel_engine::Job, shutdown: &Arc<AtomicBool>) {
 /// fails, and says why.
 #[cfg(not(feature = "lastfm"))]
 fn sync(core: &Core, job: ritornel_engine::Job, _shutdown: &Arc<AtomicBool>) {
-    let ended = core.with_stores(|stores| {
-        stores.server().finish_job(
-            job.id,
-            JobState::Failed,
-            Some("this server was built without Last.fm".to_owned()),
-        )
-    });
-    if let Some(Ok(job)) = ended {
-        core.publish_job(&job);
-    }
+    let why = "this server was built without Last.fm".to_owned();
+    finish(core, (job.id, job.public_id), JobState::Failed, Some(why));
 }
 
 /// Opens a live cancel/shutdown handle for `job`.
@@ -304,7 +320,7 @@ pub(crate) fn cancel_handle(
     core: &Core,
     job: i64,
     shutdown: &Arc<AtomicBool>,
-) -> Option<Result<JobCancel, ritornel_engine::Error>> {
+) -> Option<Result<JobCancel, Error>> {
     core.with_stores(|stores| stores.server().job_cancel(job, Arc::clone(shutdown)))
 }
 
@@ -328,21 +344,11 @@ fn scan_with(
     let (row, job_id) = (job.id, job.public_id);
     let _scanning = core.enter_scan();
     info!(job_id = %job_id, kind = %job.kind, step = job.step, "a job is claimed");
-    let finish = |state: JobState, failure: Option<String>| {
-        let finished = core.with_stores(|stores| stores.server().finish_job(row, state, failure));
-        match finished {
-            Some(Ok(job)) => {
-                info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
-                core.publish_job(&job);
-                // Changes that waited for this scan to end may go now.
-                core.wake_watch();
-                core.wake_search_warm();
-            }
-            Some(Err(failed)) => {
-                error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
-            }
-            None => {}
-        }
+    let finish = |state, failure| {
+        finish(core, (row, job_id), state, failure);
+        // Changes that waited for this scan to end may go now.
+        core.wake_watch();
+        core.wake_search_warm();
     };
     let cancel = match cancel_handle(core, row, shutdown) {
         Some(Ok(cancel)) => cancel,
@@ -410,19 +416,19 @@ fn scan_with(
         let step = core.writing_both(|server, library| {
             let finished = scan.commit(library)?;
             server.add_job_items(row, scan.take_items())?;
-            Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server)?))
+            Ok::<_, Error>((finished, scan.save_progress(server)?))
         });
         let (finished, job) = match step {
             Some(Ok(step)) => step,
-            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
+            Some(Err(Error::JobStopped(JobStop::Cancelled))) => {
                 return finish(JobState::Canceled, None);
             }
-            Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => return,
+            Some(Err(Error::JobStopped(JobStop::Shutdown))) => return,
             // A crash test asked for the server to die here, between a
             // step's commit and its checkpoint. Only a build with fail points
             // can be asked; in any other this is a failure like the rest.
             #[cfg(any(test, feature = "test-hooks"))]
-            Some(Err(ritornel_engine::Error::FailPoint)) => crate::fail_point(),
+            Some(Err(Error::FailPoint)) => crate::fail_point(),
             Some(Err(failed)) => return finish(JobState::Failed, Some(failed.to_string())),
             None => return,
         };
@@ -473,7 +479,7 @@ impl From<Option<Client>> for AskedBy {
 mod tests {
     use ritornel_contract::CommandId;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use ritornel_contract::{CONTRACT_VERSION, Frame, Id, Request, RequestId};
     use ritornel_engine::{JobState, ScanSettings};
@@ -540,6 +546,30 @@ mod tests {
         (session, job_id)
     }
 
+    /// `library.coverage` is provisional until then, and nothing else tells.
+    #[test]
+    fn scan_that_changes_nothing_has_coverage_read_again() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let (session, _) = start_scan(&core, &root);
+        let is_provisional =
+            || call(&core, &session, "library.coverage", json!({}))["provisional"] == true;
+        let claimed = core.with_stores(|stores| stores.server().claim_job(id(5)).unwrap());
+        core.provider_hints().take_owed();
+        assert!(is_provisional());
+        let stop = Arc::new(AtomicBool::new(false));
+        scan_with(
+            &core,
+            claimed.flatten().unwrap(),
+            ScanSettings::default(),
+            &stop,
+            |_| {},
+        );
+        assert!(!is_provisional());
+        assert!(core.provider_hints().take_owed());
+    }
+
     #[test]
     fn a_scan_cancelled_before_commit_does_not_commit_the_prepared_step() {
         let (core, scratch) = crate::testing::core();
@@ -600,6 +630,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.state, JobState::Canceled);
+    }
+
+    /// A library with a scan of a folder claimed.
+    fn claimed_scan() -> (Arc<Core>, crate::testing::Scratch, ritornel_engine::Job) {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("track.flac"), b"not real audio").unwrap();
+        start_scan(&core, &root);
+        let claimed = core
+            .with_stores(|stores| stores.server().claim_job(id(0xb0)))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        (core, scratch, claimed)
+    }
+
+    fn state_of(core: &Core, job: Id) -> JobState {
+        core.with_stores(|stores| stores.server().job(job).unwrap().unwrap().state)
+            .unwrap()
+    }
+
+    #[test]
+    fn end_that_was_not_saved_is_written_again() {
+        let (core, _scratch, job) = claimed_scan();
+        let job_id = job.public_id;
+        let tries = crate::testing::refuse_job_end(&core);
+        let stop = Arc::new(AtomicBool::new(false));
+        scan_with(&core, job, ScanSettings::default(), &stop, |_| {});
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert_eq!(state_of(&core, job_id), JobState::Succeeded);
+    }
+
+    #[test]
+    fn stop_leaves_an_end_that_was_not_saved_to_the_next_run() {
+        let (core, _scratch, job) = claimed_scan();
+        let tries = crate::testing::refuse_job_end(&core);
+        core.begin_shutdown();
+        super::finish(&core, (job.id, job.public_id), JobState::Succeeded, None);
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert_eq!(state_of(&core, job.public_id), JobState::Running);
     }
 
     fn scan_backup_harness(
