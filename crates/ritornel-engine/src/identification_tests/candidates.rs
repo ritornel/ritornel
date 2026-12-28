@@ -109,7 +109,7 @@ async fn each_of_a_tie_is_compared() {
     let found = compared(&rig, &policy).comparisons;
     let editions: Vec<_> = found.iter().map(edition).collect();
     assert_eq!(editions, ["1", "2"]);
-    assert!(found.iter().all(|of| of.rows.is_empty()));
+    assert!(found.iter().all(|of| of.rows.len() == 3));
 }
 
 /// What the files name and what does not fit is the nearest there is, unless the
@@ -724,7 +724,7 @@ async fn split_over_other_discs_is_told_alike_everywhere() {
         let found = by(&policy, &evidence, &finds(&[release])).await.unwrap();
         match misfit {
             None => assert!(matches!(found.decision, Decision::Ask(_)), "{found:?}"),
-            Some(misfit) => assert_eq!(found, nothing(Some("search"), misfit)),
+            Some(misfit) => rejected(found, "search", misfit),
         }
     }
 }
@@ -737,4 +737,63 @@ async fn unknown_album_has_no_editions() {
     let of = about(&evidence, None);
     let found = editions(&of, &policy, &fake, (&album_g(), 0)).await;
     assert_eq!(found, Ok(None));
+}
+
+#[tokio::test]
+async fn nearest_rejection_survives_a_read_and_is_never_offered() {
+    let rig = ripped();
+    let policy = Policy::shipped().unwrap();
+    let mut of = pressing("near", "g", 2000, &[&FIRST]);
+    of.media[0].tracks[0].length = Some(Duration::from_secs(52));
+    let mut farther = pressing("far", "f", 1987, &[&FIRST]);
+    farther.media[0].tracks[0].length = Some(Duration::from_secs(72));
+    let decision = decided_by(&policy, &only(&rig), &finds(&[farther, of])).await;
+    assert_eq!(decision.outcome, DecisionOutcome::Nothing);
+    store(&rig, decision.clone());
+    let stored = rig.library.identifiable().unwrap().unwrap().decisions;
+    assert_eq!(stored[&only_id(&rig)], decision);
+    let result = compared(&rig, &policy);
+    assert_eq!(result.near_delta.as_deref(), Some("Track 1 · -51 s"));
+    assert_eq!(edition(&result.comparisons[0]), "near");
+    assert_eq!(result.comparisons[0].rows.len(), 3);
+    let row = rig
+        .library
+        .identifications(&Default::default(), true)
+        .unwrap()
+        .identifications
+        .remove(0);
+    assert!(row.matched.is_none() && row.tied.is_empty());
+    assert_eq!(row.near.unwrap().delta, "Track 1 · -51 s");
+    crate::invent::testing::tamper(
+        &rig.library,
+        "UPDATE release_identification SET near_json='{}'",
+    );
+    assert!(
+        rig.library
+            .identifiable()
+            .unwrap()
+            .unwrap()
+            .decisions
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn attachment_clears_saved_rejection() {
+    let rig = ripped();
+    let policy = Policy::shipped().unwrap();
+    let mut of = pressing("near", "g", 2000, &[&FIRST]);
+    of.media[0].tracks[0].length = Some(Duration::from_secs(52));
+    let evidence = only(&rig);
+    let missed = decided_by(&policy, &evidence, &finds(&[of])).await;
+    store(&rig, missed);
+    let cleared = "SELECT near_json IS NULL FROM release_identification";
+    assert_eq!(rig.one(cleared), "0");
+    let attached = decided_by(&policy, &evidence, &one()).await;
+    assert_eq!(attached.outcome, DecisionOutcome::Attached);
+    store(&rig, attached.clone());
+    assert_eq!(rig.one(cleared), "1");
+    let stored = rig.library.identifiable().unwrap().unwrap().decisions;
+    assert_eq!(stored[&only_id(&rig)], attached);
+    assert!(compared(&rig, &policy).near_delta.is_none());
 }

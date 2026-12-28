@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 25;
+export const CONTRACT_VERSION = 26;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 25;
@@ -6811,6 +6811,11 @@ export type Identification = {
    */
   tied: Array<MatchedRelease>,
   /**
+   * Since contract 26, on a miss with a candidate. Track lists for this and ties are served
+   * separately by `identification.compare`.
+   */
+  near?: RejectedRelease,
+  /**
    * When it was decided, as Unix milliseconds: 0 when nothing was.
    */
   decidedAtMs: number,
@@ -9639,6 +9644,10 @@ export type MatchComparisons = {
    */
   localArtist?: string,
   /**
+   * Since contract 26, the difference shown for the closest rejected edition, if kept.
+   */
+  nearDelta?: string,
+  /**
    * Whether a rip log or CUE sheet shows that files of the release are the
    * tracks of a CD, to show beside the `formats` of a candidate.
    */
@@ -12404,6 +12413,21 @@ export type RecordingHistoryParams = {
    * its record.
    */
   trackId: `track_${string}`,
+};
+
+/**
+ * The closest rejected edition. It can be compared, but cannot be accepted
+ * as a listed match.
+ */
+export type RejectedRelease = {
+  /**
+   * The edition or album the hub compared.
+   */
+  candidate: MatchedRelease,
+  /**
+   * A short difference, such as “Track 2 · +51 s”. Positive means a longer file.
+   */
+  delta: string,
 };
 
 /**
@@ -15336,7 +15360,7 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
-const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
+const listsByVersion: Record<number, ListSupport[]> = {"25":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}],"26":[{"kind":"artists","sorts":["name","plays"],"predicates":["plays","played_during","all"]},{"kind":"albums","sorts":["artist","title","year","added","discography","plays"],"predicates":["by_artist","with_artist","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","match","all"]},{"kind":"tracks","sorts":["title","album","plays"],"predicates":["by_artist","no_record","rated_at_least","added_within","played_within","plays","played_during","released","of_kind","artists","albums","tracks","all"]}]};
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 

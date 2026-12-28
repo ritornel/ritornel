@@ -239,8 +239,8 @@ mod tests {
         said.sort_by(|a, b| a.0.cmp(&b.0));
         let album = json!("album");
         let attached = ("\"attached\"".to_owned(), &Value::Null);
-        let nothing = ("\"nothing\"".to_owned(), &album);
-        assert_eq!(said, [attached, nothing.clone(), nothing]);
+        let suggestion = ("\"suggested\"".to_owned(), &album);
+        assert_eq!(said, [attached, suggestion.clone(), suggestion]);
         let releases: std::collections::HashSet<_> = lines
             .iter()
             .map(|line| line["release"].to_string())

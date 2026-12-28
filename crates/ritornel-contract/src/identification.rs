@@ -153,6 +153,50 @@ pub struct MatchDecision {
     pub release: MatchedRelease,
 }
 
+/// A short English label for a known identification reason. Clients can
+/// fall back to the outcome when a newer hub sends an unfamiliar code.
+pub fn identification_reason(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "incomplete_answer" => "Some possible matches couldn’t be checked",
+        "missing_gaps" => "The files omit gaps between CD tracks",
+        "no_evidence" => "Not enough information in the files",
+        "no_candidate" => "Album not found",
+        "too_few_files" => "Too few files to identify the album",
+        "unknown_length" => "Some MusicBrainz track lengths are missing",
+        "track_count" => "Different number of tracks",
+        "lengths" => "Track lengths differ",
+        "titles" => "Track titles differ",
+        "artist" => "Different artist",
+        "album" => "Different album title",
+        "version" => "Different version",
+        "discs" => "Different disc layout",
+        "search_details" => "The artist or title differs in MusicBrainz search results",
+        "short_release" => "Too few tracks for an automatic match",
+        "album_type" => "Only the MusicBrainz album type differs",
+        "part_of_set" => "The files cover only part of a multi-disc set",
+        "sibling_set" => "The same tracks also appear in a multi-disc set",
+        "disc_conflict" => "The CD ID points to another album",
+        "download_only" => "MusicBrainz lists a download for this CD rip",
+        "va_tracks" => "Track artists differ",
+        "performer" => "The files don’t confirm the performer",
+        "rival" => "Another album fits the same tracks",
+        "refused" => "Previous match removed",
+        _ => return None,
+    })
+}
+
+/// The closest rejected edition. It can be compared, but cannot be accepted
+/// as a listed match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedRelease {
+    /// The edition or album the hub compared.
+    pub candidate: MatchedRelease,
+    /// A short difference, such as “Track 2 · +51 s”. Positive means a longer file.
+    pub delta: String,
+}
+
 /// What was decided about one release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -194,6 +238,10 @@ pub struct Identification {
     /// For a `tie`: what fits, one of each album when a disc named them, and
     /// ten at most.
     pub tied: Vec<MatchedRelease>,
+    /// Since contract 26, on a miss with a candidate. Track lists for this and ties are served
+    /// separately by `identification.compare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near: Option<RejectedRelease>,
     /// When it was decided, as Unix milliseconds: 0 when nothing was.
     pub decided_at_ms: u64,
     /// For a `chosen` release: the listener's choice, which
@@ -467,10 +515,29 @@ pub struct MatchComparisons {
     /// a candidate. Left out when they do not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_artist: Option<String>,
+    /// Since contract 26, the difference shown for the closest rejected edition, if kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_delta: Option<String>,
     /// Whether a rip log or CUE sheet shows that files of the release are the
     /// tracks of a CD, to show beside the `formats` of a candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_has_disc_layout: Option<bool>,
+}
+
+impl MatchComparisons {
+    /// The specific reason takes precedence over the lookup method.
+    pub fn explanation(&self) -> Option<&'static str> {
+        if let Some(why) = self.reason.as_deref().and_then(identification_reason) {
+            return Some(why);
+        }
+        Some(match self.step.as_deref()? {
+            "file_identifier" => "Release ID in file tags",
+            "disc_id" => "CD ID match",
+            "toc" => "Several CDs can share these track lengths",
+            "search" => "Several albums can share this artist and title",
+            _ => return None,
+        })
+    }
 }
 
 /// The files of a release beside the track list of one candidate.
