@@ -260,8 +260,7 @@ impl Server {
             // server does not start on either unfinished: what it would
             // serve is derived under another build's rules, while what it
             // derived from then on would be under this one's.
-            let catalog_current = library.catalog_is_current().map_err(Error::Library)?;
-            if !catalog_current {
+            if !library.catalog_is_current().map_err(Error::Library)? {
                 catalog_catch_up(library, &steps).inspect_err(|failed| {
                     error!(
                         error = %failed,
@@ -280,24 +279,6 @@ impl Server {
                      start on it"
                 );
             })?;
-            // Nothing served today stands on it, and what is not read yet
-            // is said, so the server starts without it. A current catalog
-            // has read it all.
-            if !catalog_current {
-                let gain = library.read_replay_gain_with_progress(
-                    || steps.begin(PreparingPhase::Gain),
-                    |done, total| steps.set_progress(done, total),
-                );
-                steps.end_phase();
-                match gain {
-                    Ok(0) => {}
-                    Ok(files) => info!(files, "read the ReplayGain of files scanned before"),
-                    Err(failed) => warn!(
-                        error = %failed,
-                        "the ReplayGain of files scanned before could not be read"
-                    ),
-                }
-            }
             // A scrobble a dead run was sending may have arrived: only an
             // import can say.
             let abandoned = library.history().abandon_sending()?;
@@ -947,14 +928,7 @@ mod tests {
     async fn startup_projects_catalog_before_rebuilding_history() {
         let scratch = Scratch::new();
         let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
-        let args = ["invent", "--data-dir", data.to_str().unwrap()]
-            .into_iter()
-            .chain(["--root", root.to_str().unwrap(), "--albums", "3"])
-            .chain(["--cover-min", "100", "--cover-max", "140"])
-            .chain(["--plays", "60", "--years", "1", "--zone", "UTC"]);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = crate::run(args.map(Into::into), &|_| None, &mut out, &mut err);
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        invented(&data, &root);
         let path = data.join("library.db");
         let state = || -> (String, String, String, bool) {
             rusqlite::Connection::open(&path)
@@ -990,40 +964,17 @@ mod tests {
                  UPDATE library_meta SET projected_catalog_revision = 0;",
             )
             .unwrap();
-        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
-        let servers = ServerStore::open(&data.join("server.db"), clock.clone(), entropy.clone());
-        let servers = servers.unwrap();
-        let hub = servers.ensure_identity("desk").unwrap().0.server_id;
-        servers.close().unwrap();
-        let library = ritornel_engine::LibraryStore::open(&path, hub, clock, entropy).unwrap();
-        let request = ritornel_engine::WriteRequest {
-            method: "history.rebuild",
-            command: None,
-            client: None,
-        };
-        library.start_history_rebuild(request, None).unwrap();
+        let library = opened(&data);
+        library
+            .start_history_rebuild(HISTORY_REBUILD, None)
+            .unwrap();
         library.close().unwrap();
-        let held = HeldDir::take(data.clone()).unwrap();
-        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
-        let listen = Listen::on_port(0);
-        let server = Server::start_run(
-            held,
-            listen,
-            clock,
-            entropy,
-            Bounds::default(),
-            Run::default(),
-        );
-        server.await.unwrap().stop().await.unwrap();
+        start_and_stop(&data).await;
         assert_eq!(state(), normal);
     }
 
-    /// An invented library in `data` whose catalog and plays another build
-    /// left: what a start finds after an upgrade.
-    fn left_by_another_build(
-        data: &std::path::Path,
-        root: &std::path::Path,
-    ) -> rusqlite::Connection {
+    /// Fills `data` with an invented library of 3 albums and 60 plays.
+    fn invented(data: &std::path::Path, root: &std::path::Path) {
         let args = ["invent", "--data-dir", data.to_str().unwrap()]
             .into_iter()
             .chain(["--root", root.to_str().unwrap(), "--albums", "3"])
@@ -1032,15 +983,35 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = crate::run(args.map(Into::into), &|_| None, &mut out, &mut err);
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    }
+
+    /// As [`invented`], with its catalog and plays as another build's: what a
+    /// start finds after an upgrade.
+    fn left_by_another_build(
+        data: &std::path::Path,
+        root: &std::path::Path,
+    ) -> rusqlite::Connection {
+        invented(data, root);
         let connection = rusqlite::Connection::open(data.join("library.db")).unwrap();
         connection
             .execute_batch(
                 "INSERT INTO library_setting (key, value_json, rev)
                    VALUES ('identity.versions', '{\"extractor\":1}', 1);
-                 UPDATE play_event SET grouper_version = 1;",
+                 UPDATE play_event SET grouper_version = 1;
+                 UPDATE source_item_facts SET extractor_version = 1;",
             )
             .unwrap();
         connection
+    }
+
+    /// The library in `data`, opened as its server does.
+    fn opened(data: &std::path::Path) -> ritornel_engine::LibraryStore {
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers = ServerStore::open(&data.join("server.db"), clock.clone(), entropy.clone());
+        let servers = servers.unwrap();
+        let hub = servers.ensure_identity("desk").unwrap().0.server_id;
+        servers.close().unwrap();
+        ritornel_engine::LibraryStore::open(&data.join("library.db"), hub, clock, entropy).unwrap()
     }
 
     async fn start_and_stop(data: &std::path::Path) {
@@ -1068,25 +1039,21 @@ mod tests {
             library.query_row(&sql, [], |row| row.get(0)).unwrap()
         };
         start_and_stop(&data).await;
-        let (stale_play, unread) = (
+        let (stale_play, stale_facts) = (
             "play_event WHERE grouper_version = 1",
-            "source_item_facts WHERE NOT gain_read",
+            "source_item_facts WHERE extractor_version = 1",
         );
-        assert_eq!((count(stale_play), count(unread)), (0, 0));
-        assert_eq!(
-            count("library_setting WHERE key = 'identity.versions' AND value_json LIKE '%:1}'"),
-            0
-        );
+        assert_eq!((count(stale_play), count(stale_facts)), (0, 0));
         library
             .execute_batch(
-                "UPDATE source_item_facts SET gain_read = 0, extractor_version = 1
+                "UPDATE source_item_facts SET extractor_version = 1
                    WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts);
                  UPDATE play_event SET grouper_version = 1
                    WHERE id = (SELECT min(id) + 1 FROM play_event);",
             )
             .unwrap();
         start_and_stop(&data).await;
-        assert_eq!((count(stale_play), count(unread)), (1, 1));
+        assert_eq!((count(stale_play), count(stale_facts)), (1, 1));
     }
 
     /// A start cut off once the catalog has caught up, which derives plays
@@ -1096,12 +1063,7 @@ mod tests {
         let scratch = Scratch::new();
         let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
         let left = left_by_another_build(&data, &root);
-        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
-        let servers = ServerStore::open(&data.join("server.db"), clock.clone(), entropy.clone());
-        let servers = servers.unwrap();
-        let hub = servers.ensure_identity("desk").unwrap().0.server_id;
-        let path = data.join("library.db");
-        let library = ritornel_engine::LibraryStore::open(&path, hub, clock, entropy).unwrap();
+        let library = opened(&data);
         let steps = Steps::with_delay(&data.join("preparing.json"), Duration::from_secs(60));
         catalog_catch_up(&library, &steps).unwrap();
         library.close().unwrap();

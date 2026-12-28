@@ -2766,6 +2766,46 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
 }
 
+/// However a file comes to be the current one, the write that makes it so
+/// reads its gain, and nothing later would.
+#[test]
+fn file_made_current_any_way_has_its_gain_read() {
+    let mut rig = Rig::new();
+    let read = |rig: &Rig, how: &str| {
+        let live = "SELECT count(*) FROM source_item WHERE retired_at_ms IS NULL";
+        assert_eq!(rig.one(live), "1", "{how}");
+        assert_eq!(rig.library.replay_gain_unread().unwrap(), 0, "{how}");
+    };
+    rig.put("first.flac", "rg.flac");
+    let source = rig.main.clone();
+    let cut_off = rig.try_scan(
+        &source,
+        ScanSettings {
+            fail_after_step: Some(1),
+            ..ScanSettings::default()
+        },
+    );
+    assert!(matches!(cut_off, Err(Error::FailPoint)), "{cut_off:?}");
+    read(&rig, "recorded by a scan cut off before it resolved");
+    rig.resume(ScanSettings::default()).unwrap();
+
+    let (first, moved) = (rig.root().join("first.flac"), rig.root().join("moved.flac"));
+    std::fs::rename(&first, &moved).unwrap();
+    assert_eq!(rig.scan().moved, 1);
+    read(&rig, "moved");
+
+    let away = rig.scratch.path().join("away.flac");
+    std::fs::rename(&moved, &away).unwrap();
+    assert_eq!(rig.scan().missing, 1);
+    std::fs::rename(&away, &moved).unwrap();
+    assert_eq!(rig.scan().returned, 1);
+    read(&rig, "brought back");
+
+    rig.put("moved.flac", "b.flac");
+    assert_eq!(rig.scan().retired, 1);
+    read(&rig, "replaced by another recording");
+}
+
 #[cfg(feature = "transcode")]
 #[test]
 fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {

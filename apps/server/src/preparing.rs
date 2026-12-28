@@ -542,8 +542,7 @@ mod tests {
              DELETE FROM release;
              DELETE FROM release_group;
              UPDATE library_meta SET projected_catalog_revision = 0, history_rebuild_pending = 1
-               WHERE id = 1;
-             UPDATE source_item_facts SET gain_read = 0;",
+               WHERE id = 1;",
         )
         .unwrap();
         drop(conn);
@@ -616,15 +615,6 @@ mod tests {
             Some(true)
         );
 
-        let mut gain_ticks = Vec::new();
-        let gain_read = direct
-            .read_replay_gain_with_progress(|| {}, |done, total| gain_ticks.push((done, total)))
-            .unwrap();
-        assert_eq!(gain_read, seeded.tracks as u64);
-        assert_eq!(
-            gain_ticks.last().copied(),
-            Some((seeded.tracks as u64, seeded.tracks as u64))
-        );
         direct.close().unwrap();
 
         // Now run a real server start on the original scratch directory and

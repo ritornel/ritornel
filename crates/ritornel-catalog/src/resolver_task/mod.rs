@@ -180,20 +180,19 @@ fn versions(resolver: i64) -> String {
 }
 
 /// Whether nothing waits for a projection and the library's last one was by
-/// this build's versions, or `unrecorded` where it records none.
-fn projected_as_now(connection: &Connection, unrecorded: bool) -> Result<bool, Error> {
+/// this build's versions. `None` where it records no versions and nothing
+/// else says that it was not.
+fn projected_as_now(connection: &Connection) -> Result<Option<bool>, Error> {
     Ok(connection.query_row(
         "SELECT projected_catalog_revision >= catalog_revision
                 AND derived_schema_version = ?1 AND normalizer_version = ?2
-                AND coalesce(
-                  (SELECT value_json = ?3 FROM library_setting WHERE key = ?4), ?5)
+                AND (SELECT value_json = ?3 FROM library_setting WHERE key = ?4)
          FROM library_meta WHERE id = 1",
         (
             ritornel_store::DERIVED_SCHEMA_VERSION,
             NORMALIZER_VERSION,
             versions(RESOLVER_VERSION),
             VERSIONS_SETTING,
-            unrecorded,
         ),
         |r| r.get(0),
     )?)
@@ -202,12 +201,12 @@ fn projected_as_now(connection: &Connection, unrecorded: bool) -> Result<bool, E
 impl Catalog {
     /// Whether nothing derived from files can be stale, told without looking
     /// at any file. A write that gives a file another revision advances
-    /// `catalog_revision`, and the projection that catches up with it writes
-    /// every current revision's facts and ReplayGain in the transaction that
-    /// records its versions. Where none are recorded, the files must be
-    /// looked at.
+    /// `catalog_revision`, and the projection that catches up with it
+    /// extracts again whatever has no facts or another extractor's, in the
+    /// transaction that records its versions. Where none are recorded, the
+    /// files must be looked at.
     pub fn catalog_is_current(&self) -> Result<bool, Error> {
-        self.read(|connection| projected_as_now(connection, false))
+        Ok(self.read(projected_as_now)? == Some(true))
     }
 
     test_helper! {
@@ -219,7 +218,7 @@ impl Catalog {
     test_helper! {
         fn needs_resolving(&self) -> Result<bool, Error> {
             self.read_snapshot(|conn| {
-                if !projected_as_now(conn, true)? {
+                if projected_as_now(conn)? == Some(false) {
                     return Ok(true);
                 }
                 Ok(conn.query_row(

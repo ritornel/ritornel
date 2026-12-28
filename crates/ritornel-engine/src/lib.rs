@@ -80,7 +80,7 @@ mod media_fixtures;
 mod platform;
 #[cfg(test)]
 mod proposal_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "transcode"))]
 mod replay_gain_tests;
 #[cfg(test)]
 mod resolver_task_tests;

@@ -1022,43 +1022,6 @@ fn catch_up_restores_replay_gain_from_scan_payloads() {
 }
 
 #[test]
-fn replay_gain_backfill_keeps_resolver_resident() {
-    let (rig, release, _) = two_album_rig();
-    let scoped = req("test.clearGain").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
-    rig.library
-        .write(scoped, |write| {
-            write
-                .connection()
-                .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
-            Ok(String::new())
-        })
-        .unwrap();
-    let facts_revs = "SELECT revision_id, rev FROM source_item_facts ORDER BY revision_id";
-    let before = rig.rows(facts_revs);
-    let rehydrates = rig.library.resident_rehydrate_count();
-    let before_read = rig.revision();
-    assert_eq!(rig.library.read_replay_gain().unwrap(), 2);
-    assert_eq!(
-        rig.library.write_revs_since(before_read),
-        (false, false, false)
-    );
-    assert_eq!(rig.rows(facts_revs), before);
-    assert!(
-        rig.library
-            .set_metadata_edit(
-                req("edit.next"),
-                Kind::Release,
-                release,
-                "album",
-                "New title",
-            )
-            .unwrap()
-            .projected
-    );
-    assert_eq!(rig.library.resident_rehydrate_count(), rehydrates);
-}
-
-#[test]
 fn non_catalog_writes_do_not_rehydrate_resident() {
     let (rig, rel_a, _) = two_album_rig();
     // Warm resident via a metadata edit.
