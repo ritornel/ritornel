@@ -26,6 +26,21 @@ pub struct FoundRelease {
     pub kinds: Vec<String>,
     /// How many numbered tracks it has on all its media, where the source tells.
     pub track_count: Option<usize>,
+    /// How many media the search lists.
+    pub media: usize,
+}
+
+/// A page before any hits are excluded from consideration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    /// Releases with an album that can be opened.
+    pub hits: Vec<FoundRelease>,
+    /// Number returned, including hits without an album.
+    pub returned: u32,
+    /// Offset and total reported by the service, if known.
+    pub offset: Option<u32>,
+    /// Number of releases across all pages.
+    pub count: Option<u32>,
 }
 
 /// Some of the editions of one album, in the order that the source has them.
@@ -75,8 +90,9 @@ pub trait AlbumSource: fmt::Debug + Send + Sync {
         &'a self,
         artist: &'a str,
         title: &'a str,
+        offset: u32,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>>;
+    ) -> BoxFuture<'a, Result<SearchPage, Error>>;
 
     /// Asks for the editions of an album after the first `offset` of them, in the
     /// same way, with one request. It may not give all of the others, but gives

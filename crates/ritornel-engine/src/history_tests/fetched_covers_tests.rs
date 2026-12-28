@@ -349,4 +349,16 @@ fn every_read_for_display_takes_a_fetched_portrait() {
     }
     tamper(&library.store, "DELETE FROM artwork_display");
     assert_eq!(portraits(&library, listener), of_folder);
+    // A row that redirects to the artist has it, and not they themselves.
+    tamper(
+        &library.store,
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+         SELECT 900000 + id, 'artist', randomblob(16), 1 FROM artist;
+         INSERT INTO artist (id, public_uuid, display_name, rev)
+         SELECT id, public_uuid, 'An earlier row', 1 FROM entity WHERE id > 900000;
+         INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT id, 'artist', id - 900000, 1 FROM artist WHERE id > 900000;
+         UPDATE artist_image SET artist_id = 900000 + artist_id;",
+    );
+    assert_eq!(portraits(&library, listener), of_folder);
 }

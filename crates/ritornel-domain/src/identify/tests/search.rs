@@ -224,6 +224,7 @@ fn hit(album: &str, artist: &str, title: &str, track_count: usize) -> SearchHit 
         year: None,
         kinds: Vec::new(),
         track_count: Some(track_count),
+        media: 1,
     }
 }
 
