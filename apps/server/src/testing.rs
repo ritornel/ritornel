@@ -56,6 +56,40 @@ pub(crate) fn create_library(core: &Core) -> Arc<LibraryStore> {
         .unwrap()
 }
 
+/// What `library.coverage` says of one measure.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn measure(coverage: &serde_json::Value, name: &str) -> serde_json::Value {
+    let mut measures = coverage["measures"].as_array().unwrap().iter();
+    let measure = measures.find(|of| of["measure"] == name).unwrap().clone();
+    let counts = measure["states"].as_array().unwrap().iter();
+    let counted: u64 = counts.map(|of| of["count"].as_u64().unwrap()).sum();
+    assert_eq!(measure["total"], counted, "{measure}");
+    measure
+}
+
+/// How many are in each state of a measure or of a provider, as `fetched 1, waiting 2`.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn states(of: &serde_json::Value) -> String {
+    let states = of["states"].as_array().unwrap().iter();
+    let states = states.map(|of| format!("{} {}", of["state"].as_str().unwrap(), of["count"]));
+    states.collect::<Vec<_>>().join(", ")
+}
+
+/// Pauses a provider or with none all of them, or lets them go on.
+#[cfg(feature = "musicbrainz")]
+pub(crate) fn pause(core: &Core, provider: Option<&str>, on: bool) {
+    let command = ritornel_engine::Command {
+        id: ritornel_engine::new_id(core.clock_ms(), &OsEntropy).unwrap(),
+        fingerprint: ritornel_engine::Fingerprint::of("test", &[]),
+    };
+    let pauses = vec![(provider.map(str::to_owned), on)];
+    let set = |stores: &crate::dispatch::Stores| {
+        let server = stores.server();
+        server.set_providers(command, "test", Default::default(), pauses)
+    };
+    core.with_stores(set).unwrap().unwrap();
+}
+
 /// Gives the core a player on the null output, which opens nothing
 /// until a track is played.
 pub(crate) fn with_player(core: &Core) {

@@ -239,7 +239,8 @@ pub(crate) fn start_look(
     library: &LibraryStore,
     of: ArtworkOf,
 ) -> Result<bool, Error> {
-    let Some(services) = &core.services.providers.artwork else {
+    let providers = core.providers();
+    let Some(services) = &providers.artwork else {
         return Ok(false);
     };
     if let Some(links) = &services.links {
@@ -333,7 +334,7 @@ async fn run_lane(core: Arc<Core>, lane: (ArtworkOf, Source)) {
 /// Asks one source for all that is left, and tells clients of each answer. Says whether
 /// it has ended the lane, as nothing is.
 async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<bool, Error> {
-    let Some(services) = core.services.providers.artwork.clone() else {
+    let Some(services) = core.providers().artwork.clone() else {
         return Ok(false);
     };
     let asking = Asking {
@@ -355,7 +356,8 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
         };
         let had_tried = tried.clone();
         let next = move |core: &Core, _: &_, library: &LibraryStore| {
-            let services = core.services.providers.artwork.as_ref();
+            let providers = core.providers();
+            let services = providers.artwork.as_ref();
             let next =
                 services.map(|services| ahead(core, library, services, (of, source), &tried));
             next.transpose()
@@ -364,7 +366,8 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
         if next.is_none() && is_of_links {
             // Before this one ends, so that the look goes on.
             let rest = asking.library(move |core, _, library| {
-                let services = core.services.providers.artwork.as_ref();
+                let providers = core.providers();
+                let services = providers.artwork.as_ref();
                 let rest = services.map(|services| start_rest(core, library, services, of));
                 rest.transpose()
             });

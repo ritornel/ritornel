@@ -100,6 +100,7 @@ mod testing;
 #[cfg(feature = "transcode")]
 pub(crate) use ritornel_transcode as transcode;
 
+pub use ritornel_catalog::coverage;
 pub use ritornel_catalog::covers;
 #[cfg(test)]
 pub(crate) use ritornel_catalog::media;

@@ -33,6 +33,7 @@ mod album_credits;
 mod artwork;
 mod command;
 mod corrections;
+mod coverage;
 mod device;
 mod error;
 mod event;
@@ -50,7 +51,6 @@ mod library;
 mod link;
 mod list;
 pub mod local;
-mod lookups;
 mod media;
 pub mod methods;
 pub mod transcode;
@@ -72,6 +72,7 @@ mod pages;
 mod patch;
 mod permissions;
 mod platform;
+mod providers;
 pub use handoff::{
     HandoffEntry, HandoffResult, HandoffSnapshot, LinkHandoffParams, PlaybackMoveParams,
 };
@@ -101,6 +102,12 @@ pub use corrections::{
     KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, PreviewParams,
     PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams,
     ProposalGot, UndoParams,
+};
+pub use coverage::{
+    Coverage, CoverageCount, CoverageFailure, CoverageMeasure, CoverageOf, CoverageParams,
+    CoverageState, CoverageSubject, CoverageSubjects, CoverageSubjectsParams, CoverageUnit,
+    DEFAULT_COVERAGE_SUBJECTS, FocusParams, LibrarySubject, MAX_COVERAGE_SUBJECTS,
+    ProviderCoverage,
 };
 pub use device::{HardwareKind, Platform, PlayedVia};
 pub use error::{ErrorCode, ErrorData, ErrorReason, RpcError};
@@ -189,11 +196,6 @@ pub use list::{
     ListSupport, Located, MAX_FILTER_IDS, Page, Predicate, PredicateName, Quality, Query, Section,
     Shelf, Sort, SortKey, TrackCopy, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
-pub use lookups::{
-    ArtworkKind, ArtworkKindProgress, ArtworkStage, ArtworkState, ArtworkStateCount,
-    CreditStateCount, CreditsProgress, CreditsStage, DecisionCount, IdentificationStage,
-    LookupActivity, LookupRest, LookupService, LookupState, LookupToken, LookupsStatus,
-};
 pub use media::{IMAGE_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{
     HubOnly, LinkAccess, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite,
@@ -216,6 +218,11 @@ pub use playback::{
     QueueWindowParams, Repeat, SetMediaTargetParams, SkipDirection, SourceItems,
     SourcesItemsParams, TrackSummary,
 };
+pub use providers::{
+    CredentialState, Provider, ProviderCapability, ProviderChange, ProviderCredential,
+    ProviderList, ProviderOptions, ProviderOptionsChange, ProviderRequest, ProviderWait,
+    ProviderWaitCause, ProvidersSet, RequestPriority, SetProvidersParams,
+};
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, TrackFound};
 pub use secret::{SecretString, SecretUrl};
@@ -230,9 +237,8 @@ pub use server::{
     WatchingSet, descriptor_proof,
 };
 pub use settings::{
-    LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, OptionalSetting,
-    ServerSettings, ServerSettingsSet, SetBy, SetLibrarySettingsParams, SetServerSettingsParams,
-    Setting,
+    ListenNetwork, ListenOn, LogLevel, OptionalSetting, ServerSettings, ServerSettingsSet, SetBy,
+    SetServerSettingsParams, Setting,
 };
 pub use sync_device::*;
 pub use ticket::{SocketTicket, TICKET_PARAM};
@@ -242,12 +248,12 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 24;
+pub const CONTRACT_VERSION: u32 = 25;
 
 /// The oldest contract version this build accepts from a peer.
 ///
 /// Matches `min_contract_version` in `contract/version.toml`.
-pub const MIN_CONTRACT_VERSION: u32 = 18;
+pub const MIN_CONTRACT_VERSION: u32 = 25;
 
 /// A peer's advertised contract version and minimum accepted compatibility floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

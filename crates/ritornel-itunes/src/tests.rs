@@ -176,7 +176,9 @@ async fn no_name_is_sent_without_the_search() {
     let itunes = ITunes::on_loopback(&fake.base_url(), false).unwrap();
     let by_names = names("Moss Arcade", "Low Tide");
     assert!(!itunes.takes(&by_names));
-    assert!(itunes.offers(&by_names, Interactive).await.is_err());
+    // As where they are switched off between the question and its request.
+    let refused = itunes.offers(&by_names, Interactive).await;
+    assert!(refused.unwrap_err().is_held());
     let by_barcode = barcode("700000000012");
     let offers = itunes.offers(&by_barcode, Interactive).await.unwrap();
     assert_eq!(offers.len(), 1);
@@ -228,4 +230,41 @@ async fn reply_that_is_not_as_expected_is_a_failure() {
     let gone = names("Moss Arcade", "Low Tide");
     let gone = itunes.offers(&gone, Interactive).await.unwrap_err();
     assert_eq!(gone.to_string(), "iTunes failed (404)");
+}
+
+/// Whether it waits to be sent again or for its first turn. One by a barcode goes on.
+#[tokio::test]
+async fn search_under_way_ends_once_names_are_not_to_be_sent() {
+    let fake = fake();
+    let itunes = std::sync::Arc::new(itunes(&fake));
+    let ask = |key: PictureKey| {
+        let itunes = std::sync::Arc::clone(&itunes);
+        tokio::spawn(async move { itunes.offers(&key, Interactive).await })
+    };
+    fake.refuse_once(SEARCH.to_owned(), 503, &[("Retry-After", "15")]);
+    let search = ask(names("Moss Arcade", "Low Tide"));
+    let is_asked = || !fake.seen().is_empty();
+    ritornel_source::fake::until("searched", is_asked).await;
+    itunes.search_by_names(false);
+    assert!(search.await.unwrap().unwrap_err().is_held());
+    assert_eq!(fake.seen().len(), 1);
+
+    let fake = self::fake();
+    let itunes = std::sync::Arc::new(self::itunes(&fake));
+    let ask = |key: PictureKey| {
+        let itunes = std::sync::Arc::clone(&itunes);
+        tokio::spawn(async move { itunes.offers(&key, Interactive).await })
+    };
+    let found = album(7001, "Moss Arcade", "Low Tide");
+    fake.reply(LOOKUP.to_owned(), 200, &SCRIPT, reply(&[found]));
+    let held = fake.hold(LOOKUP);
+    let lookup = ask(barcode("700000000012"));
+    ritornel_source::fake::until("looked up", || !fake.seen().is_empty()).await;
+    let search = ask(names("Moss Arcade", "Low Tide"));
+    tokio::task::yield_now().await;
+    itunes.search_by_names(false);
+    assert!(search.await.unwrap().unwrap_err().is_held());
+    drop(held);
+    assert_eq!(lookup.await.unwrap().unwrap().len(), 1);
+    assert_eq!(fake.seen().len(), 1);
 }

@@ -32,8 +32,8 @@ use gpui::{
 use ritornel_contract::methods::{AlbumsGet, AlbumsList, HistoryAlbum};
 use ritornel_contract::{
     AlbumGetParams, AlbumPage, AlbumRef, AlbumTile, AlbumVersion, ContextKind, Event,
-    FILTER_VERSION, Filter, HistoryAlbumParams, HistoryOf, Id, LibraryChange, ListParams,
-    PlayContext, PlaySource, Predicate, Quality, SortKey,
+    FILTER_VERSION, Filter, HistoryAlbumParams, HistoryOf, Id, LibraryChange, LibrarySubject,
+    ListParams, PlayContext, PlaySource, Predicate, Quality, SortKey,
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
@@ -376,6 +376,14 @@ impl Album {
             dropped = true;
         }
         dropped
+    }
+
+    /// What the hub is told is on screen while this page is.
+    pub(crate) fn subject(&self) -> LibrarySubject {
+        match self.album {
+            AlbumRef::ReleaseGroup { id } => LibrarySubject::Album { id },
+            AlbumRef::Release { id } => LibrarySubject::Release { id },
+        }
     }
 
     /// Whether the server reported this record no longer exists.

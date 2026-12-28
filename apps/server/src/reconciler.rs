@@ -23,15 +23,17 @@ use tracing::{error, warn};
 
 use crate::artwork::{self, Artwork};
 use crate::crediting::{self, Crediting};
-use crate::dispatch::{Core, lock, stopped};
+use crate::dispatch::{Core, stopped};
 use crate::identifying::{self, Identifying};
 pub(crate) use attempts::Attempts;
 pub(crate) use availability::Availability;
 #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
 pub(crate) use availability::note_answer;
+pub(crate) use focus::Focuses;
 
 mod attempts;
 mod availability;
+mod focus;
 
 /// How long it is until something is asked for again that failed. The client has tried
 /// a few times by then, so it is an outage or a lost connection, which last from
@@ -50,17 +52,6 @@ impl Stage {
     pub(crate) const ALL: [Self; 3] = [Self::Identification, Self::Credits, Self::Artwork];
 }
 
-/// What is done for a stage.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Doing {
-    /// It waits for something to change.
-    #[default]
-    Nothing,
-    Asking,
-    /// It asks again by itself then.
-    WaitingUntil(Instant),
-}
-
 /// What the loop shares with the rest of the server.
 #[derive(Debug, Default)]
 pub(crate) struct Reconciler {
@@ -68,11 +59,12 @@ pub(crate) struct Reconciler {
     wakes: watch::Sender<BTreeMap<Stage, u64>>,
     /// The last catalog that a commit showed.
     catalog: AtomicI64,
-    doing: Mutex<BTreeMap<Stage, Doing>>,
     /// Who may be asked now.
     pub(crate) availability: Mutex<Availability>,
     /// What failed.
     pub(crate) attempts: Attempts,
+    /// What goes first.
+    pub(crate) focuses: Focuses,
     pub(crate) identifying: Identifying,
     pub(crate) crediting: Crediting,
     pub(crate) artwork: Artwork,
@@ -99,18 +91,6 @@ impl Reconciler {
     /// Resolves once any stage is woken.
     pub(crate) fn woken(&self) -> watch::Receiver<BTreeMap<Stage, u64>> {
         self.wakes.subscribe()
-    }
-
-    pub(crate) fn doing(&self, stage: Stage) -> Doing {
-        lock(&self.doing).get(&stage).copied().unwrap_or_default()
-    }
-
-    /// Notes what is done for a stage from now on, and tells clients of a change.
-    pub(crate) fn does(&self, core: &Core, stage: Stage, doing: Doing) {
-        let before = lock(&self.doing).insert(stage, doing);
-        if before.unwrap_or_default() != doing {
-            core.lookups_changed();
-        }
     }
 }
 
@@ -189,10 +169,15 @@ pub(crate) async fn on_library<T: Send + 'static>(
 /// Works out what there is to do for a stage.
 async fn plan(core: &Arc<Core>, policy: &Arc<Policy>, stage: Stage) -> Plan {
     let policy = Arc::clone(policy);
-    let planned = core.run_in_flight(move |core| match stage {
-        Stage::Identification => identifying::plan(core, &policy),
-        Stage::Credits => crediting::plan(core),
-        Stage::Artwork => artwork::plan(core),
+    let planned = core.run_in_flight(move |core| {
+        let focuses = &core.reconciler().focuses;
+        let resolved = core.with_library(|_, library| focuses.resolve(library));
+        resolved.transpose()?;
+        match stage {
+            Stage::Identification => identifying::plan(core, &policy),
+            Stage::Credits => crediting::plan(core),
+            Stage::Artwork => artwork::plan(core),
+        }
     });
     match planned.await {
         Some(Ok(plan)) => plan,
@@ -228,9 +213,6 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     let mut plans: BTreeMap<Stage, Plan> = BTreeMap::new();
     let mut running = JoinSet::new();
     let mut lanes: HashMap<tokio::task::Id, Lane> = HashMap::new();
-    // Until when no album is looked up, whatever wakes the stage, as what is found cannot be
-    // kept.
-    let mut held_until: Option<Instant> = None;
     while !*stop.borrow() {
         // A listener who looks at pictures goes first.
         let is_looking = *looks.borrow_and_update() > 0;
@@ -241,8 +223,9 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
             if !is_planned || again.is_some_and(|at| at <= Instant::now()) {
                 seen.insert(stage, woken.get(&stage).copied());
                 let mut plan = plan(&core, &policy, stage).await;
-                held_until = held_until.filter(|at| *at > Instant::now());
-                if let Some(at) = held_until.filter(|_| stage == Stage::Identification) {
+                if stage == Stage::Identification
+                    && let Some(at) = core.identifying().held_until()
+                {
                     plan = Plan::held_until(at);
                 }
                 plans.insert(stage, plan);
@@ -257,10 +240,11 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
                 && stores_at.is_some_and(|at| at <= Instant::now())
                 && let Err(error) = identifying::store_decided(&core).await
             {
-                if held_until.is_none() {
+                let (at, is_new) = core.identifying().hold();
+                if is_new {
                     warn!(%error, "what albums were identified as could not be stored yet");
                 }
-                *plan = Plan::held_until(*held_until.get_or_insert_with(in_an_hour));
+                *plan = Plan::held_until(at);
             }
             for (service, tasks) in &mut plan.ready {
                 let lane = (stage, service.clone());
@@ -273,13 +257,6 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
                     lanes.insert(task.id(), lane);
                 }
             }
-            let is_busy = lanes.values().any(|(of, _)| *of == stage) || !plan.is_empty();
-            let doing = match plan.asks_at {
-                _ if is_busy || stage == Stage::Artwork && is_looking => Doing::Asking,
-                Some(at) => Doing::WaitingUntil(at),
-                None => Doing::Nothing,
-            };
-            reconciler.does(&core, stage, doing);
         }
         let again = plans.values().filter_map(Plan::again);
         let again = again.chain(core.identifying().stores_at(false)).min();
@@ -298,7 +275,7 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
                     Err(why) => {
                         error!(?stage, service, error = %why, "a lookup could not be carried out");
                         let at = match stage {
-                            Stage::Identification => *held_until.get_or_insert_with(in_an_hour),
+                            Stage::Identification => core.identifying().hold().0,
                             Stage::Credits | Stage::Artwork => in_an_hour(),
                         };
                         plans.insert(stage, Plan::held_until(at));

@@ -259,8 +259,8 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 24
-public let MIN_CONTRACT_VERSION = 18
+public let CONTRACT_VERSION = 25
+public let MIN_CONTRACT_VERSION = 25
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
 public let MEDIA_TOKEN_PARAM = "token"
@@ -302,6 +302,7 @@ public enum MethodName: String, CaseIterable, Sendable {
     case devicesUnmanaged = "devices.unmanaged"
     case eventsSubscribe = "events.subscribe"
     case eventsUnsubscribe = "events.unsubscribe"
+    case focus = "focus"
     case healthDismiss = "health.dismiss"
     case historyAlbum = "history.album"
     case historyAlbums = "history.albums"
@@ -345,13 +346,13 @@ public enum MethodName: String, CaseIterable, Sendable {
     case lastfmSignOut = "lastfm.signOut"
     case lastfmStatus = "lastfm.status"
     case lastfmSync = "lastfm.sync"
+    case libraryCoverage = "library.coverage"
+    case libraryCoverageSubjects = "library.coverageSubjects"
     case libraryCreate = "library.create"
     case libraryEditMetadata = "library.editMetadata"
     case libraryScan = "library.scan"
     case librarySearch = "library.search"
     case librarySetRating = "library.setRating"
-    case librarySetSettings = "library.setSettings"
-    case librarySettings = "library.settings"
     case libraryStats = "library.stats"
     case linkConfirm = "link.confirm"
     case linkCopies = "link.copies"
@@ -364,7 +365,6 @@ public enum MethodName: String, CaseIterable, Sendable {
     case linkRenew = "link.renew"
     case linkStatus = "link.status"
     case linkTracks = "link.tracks"
-    case lookupsStatus = "lookups.status"
     case mediaToken = "media.token"
     case playbackGet = "playback.get"
     case playbackJump = "playback.jump"
@@ -379,6 +379,8 @@ public enum MethodName: String, CaseIterable, Sendable {
     case playbackStop = "playback.stop"
     case playerLoadTracks = "player.loadTracks"
     case playersList = "players.list"
+    case providersList = "providers.list"
+    case providersSet = "providers.set"
     case queueEdit = "queue.edit"
     case queueWindow = "queue.window"
     case serverBackup = "server.backup"
@@ -446,69 +448,70 @@ public let CAPABILITIES: [String: String] = [
 ]
 
 public let CAPABILITY_INFO: [Capability: CapabilityInfo] = [
-    .curationLookup: .init(since: 18, forwarded: true),
-    .devices: .init(since: 18, forwarded: true),
-    .lastfm: .init(since: 18, forwarded: true),
-    .link: .init(since: 18, forwarded: false),
-    .playback: .init(since: 18, forwarded: false),
-    .players: .init(since: 18, forwarded: false),
+    .curationLookup: .init(since: 25, forwarded: true),
+    .devices: .init(since: 25, forwarded: true),
+    .lastfm: .init(since: 25, forwarded: true),
+    .link: .init(since: 25, forwarded: false),
+    .playback: .init(since: 25, forwarded: false),
+    .players: .init(since: 25, forwarded: false),
 ]
 
 public let METHODS: [MethodName: MethodInfo] = [
     .albumsCredits: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
-    .albumsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .albumsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .albumsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .artistsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .artistsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .artistsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .albumsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .albumsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .albumsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .artistsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .artistsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .artistsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
     .artworkChoose: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
     .artworkLook: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
     .artworkOffers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
     .artworkUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 23),
-    .curationAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .curationAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .curationApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .curationDiscs: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .curationGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .curationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .curationLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .curationLookup, onSatellite: .forward, since: 18),
-    .curationPreview: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .devicesActions: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesAddFolder: .init(kind: .command, needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .refused, since: 18),
-    .devicesEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesForget: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesFormats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesMusic: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesResolve: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
-    .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .healthDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyAlbum: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyAlbums: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyArtist: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .curationAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .curationAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .curationApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .curationDiscs: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .curationGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .curationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .curationLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .curationLookup, onSatellite: .forward, since: 25),
+    .curationPreview: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .devicesActions: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesAddFolder: .init(kind: .command, needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .refused, since: 25),
+    .devicesEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesForget: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesFormats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesMusic: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesResolve: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 25),
+    .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .focus: .init(kind: .session, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .healthDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyAlbum: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyAlbums: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyArtist: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
     .historyNeighbors: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
-    .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
     .historyPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
-    .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyRecording: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyRecording: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
     .historySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historySession: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historySessions: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
-    .historySetTimeZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historySetTimeZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
     .historySongs: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
     .historySpan: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 20),
-    .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
     .identificationChoose: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .identificationCompare: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 24),
     .identificationEditions: .init(kind: .query, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 24),
@@ -516,82 +519,83 @@ public let METHODS: [MethodName: MethodInfo] = [
     .identificationRefuse: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
     .identificationSearch: .init(kind: .query, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 24),
     .identificationUndo: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 21),
-    .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .importsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .importsRun: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .importsStage: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .jobsCancel: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .jobsGet: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .jobsList: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .lastfmReport: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 18),
-    .lastfmSetScrobbling: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
-    .lastfmSignInFinish: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
-    .lastfmSignInStart: .init(kind: .session, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
-    .lastfmSignOut: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
-    .lastfmStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .lastfmSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 18),
-    .libraryCreate: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .libraryEditMetadata: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .libraryScan: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .librarySetRating: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .librarySetSettings: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .librarySettings: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkEvent: .init(kind: .session, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkHandoff: .init(kind: .session, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .linkInvite: .init(kind: .session, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: true, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkManage: .init(kind: .command, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkObservation: .init(kind: .command, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkPing: .init(kind: .session, needs: ["status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkRenew: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .linkTracks: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .lookupsStatus: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 22),
-    .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .players, onSatellite: .forward, since: 18),
-    .playbackPause: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackPlay: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackResume: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackSeek: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackSet: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackSetMediaTarget: .init(kind: .session, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .playbackSkip: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playbackStop: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playerLoadTracks: .init(kind: .command, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .playersList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .queueEdit: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .queueWindow: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
-    .serverBackup: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .serverHello: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .serverSetSettings: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .serverSettings: .init(kind: .query, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .serverStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .serversList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
-    .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .sourcesItems: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .sourcesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .sourcesSetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
-    .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .tracksList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .tracksLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
-    .transcodeRun: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .importsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .importsRun: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .importsStage: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .jobsCancel: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .jobsGet: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .jobsList: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .lastfmReport: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 25),
+    .lastfmSetScrobbling: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 25),
+    .lastfmSignInFinish: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 25),
+    .lastfmSignInStart: .init(kind: .session, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 25),
+    .lastfmSignOut: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 25),
+    .lastfmStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .lastfmSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 25),
+    .libraryCoverage: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .libraryCoverageSubjects: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .libraryCreate: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .libraryEditMetadata: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .libraryScan: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .librarySetRating: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkEvent: .init(kind: .session, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkHandoff: .init(kind: .session, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .linkInvite: .init(kind: .session, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: true, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkManage: .init(kind: .command, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkObservation: .init(kind: .command, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkPing: .init(kind: .session, needs: ["status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkRenew: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .linkTracks: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .players, onSatellite: .forward, since: 25),
+    .playbackPause: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackPlay: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackResume: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackSeek: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackSet: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackSetMediaTarget: .init(kind: .session, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .playbackSkip: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playbackStop: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playerLoadTracks: .init(kind: .command, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .playersList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .providersList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .providersSet: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .queueEdit: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .queueWindow: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 25),
+    .serverBackup: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .serverHello: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .serverSetSettings: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .serverSettings: .init(kind: .query, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .serverStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .serversList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 25),
+    .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .sourcesItems: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .sourcesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .sourcesSetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
+    .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .tracksList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .tracksLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 25),
+    .transcodeRun: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 25),
 ]
 
 public let TOPICS: [String: TopicInfo] = [
     "devices": .init(needsAny: ["library:read"], perPlayer: false),
     "jobs": .init(needsAny: ["status:read"], perPlayer: false),
     "library": .init(needsAny: ["library:read"], perPlayer: false),
-    "lookups": .init(needsAny: ["library:read"], perPlayer: false),
     "playback": .init(needsAny: ["playback:control"], perPlayer: true),
     "players": .init(needsAny: ["library:read", "playback:control", "status:read"], perPlayer: false),
     "progress": .init(needsAny: ["playback:control"], perPlayer: true),
+    "providers": .init(needsAny: ["library:read"], perPlayer: false),
     "queue": .init(needsAny: ["playback:control"], perPlayer: true),
     "servers": .init(needsAny: ["status:read", "library:read"], perPlayer: false),
 ]
@@ -1122,6 +1126,112 @@ public struct CopyInUse: Codable, Hashable, Sendable {
     }
 }
 
+public enum CoverageMeasure: RawRepresentable, Codable, Hashable, Sendable {
+    case identification
+    case credits
+    case covers
+    case portraits
+    case headers
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "identification": self = .identification
+        case "credits": self = .credits
+        case "covers": self = .covers
+        case "portraits": self = .portraits
+        case "headers": self = .headers
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .identification: return "identification"
+        case .credits: return "credits"
+        case .covers: return "covers"
+        case .portraits: return "portraits"
+        case .headers: return "headers"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct CoverageParams: Codable, Hashable, Sendable {
+    public var scope: LibrarySubject?
+    public init(scope: LibrarySubject? = nil) {
+        self.scope = scope
+    }
+}
+
+public enum CoverageState: RawRepresentable, Codable, Hashable, Sendable {
+    case local
+    case chosen
+    case fetched
+    case review
+    case waiting
+    case failed
+    case paused
+    case blocked
+    case noCredential
+    case credentialRefused
+    case off
+    case unreadable
+    case absent
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "local": self = .local
+        case "chosen": self = .chosen
+        case "fetched": self = .fetched
+        case "review": self = .review
+        case "waiting": self = .waiting
+        case "failed": self = .failed
+        case "paused": self = .paused
+        case "blocked": self = .blocked
+        case "no_credential": self = .noCredential
+        case "credential_refused": self = .credentialRefused
+        case "off": self = .off
+        case "unreadable": self = .unreadable
+        case "absent": self = .absent
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .local: return "local"
+        case .chosen: return "chosen"
+        case .fetched: return "fetched"
+        case .review: return "review"
+        case .waiting: return "waiting"
+        case .failed: return "failed"
+        case .paused: return "paused"
+        case .blocked: return "blocked"
+        case .noCredential: return "no_credential"
+        case .credentialRefused: return "credential_refused"
+        case .off: return "off"
+        case .unreadable: return "unreadable"
+        case .absent: return "absent"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct CoverageSubjectsParams: Codable, Hashable, Sendable {
+    public var cursor: String?
+    public var limit: Int64?
+    public var measure: CoverageMeasure
+    public var provider: String?
+    public var scope: LibrarySubject?
+    public var state: CoverageState
+    public init(cursor: String? = nil, limit: Int64? = nil, measure: CoverageMeasure, provider: String? = nil, scope: LibrarySubject? = nil, state: CoverageState) {
+        self.cursor = cursor
+        self.limit = limit
+        self.measure = measure
+        self.provider = provider
+        self.scope = scope
+        self.state = state
+    }
+}
+
 public enum CurationApplyParams: Codable, Hashable, Sendable {
     public struct Confirm: Codable, Hashable, Sendable {
         public var answers: [Confirmation]
@@ -1493,6 +1603,13 @@ public struct Filter: Codable, Hashable, Sendable {
     public init(version: Int64, `where`: Predicate) {
         self.version = version
         self.`where` = `where`
+    }
+}
+
+public struct FocusParams: Codable, Hashable, Sendable {
+    public var subject: LibrarySubject?
+    public init(subject: LibrarySubject? = nil) {
+        self.subject = subject
     }
 }
 
@@ -2027,6 +2144,56 @@ public struct LibraryCreateParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public init(commandId: RitornelID<IDKinds.command>) {
         self.commandId = commandId
+    }
+}
+
+public enum LibrarySubject: Codable, Hashable, Sendable {
+    public struct Album: Codable, Hashable, Sendable {
+        public var id: RitornelID<IDKinds.releasegroup>
+        public init(id: RitornelID<IDKinds.releasegroup>) {
+            self.id = id
+        }
+    }
+    case album(Album)
+    public struct Artist: Codable, Hashable, Sendable {
+        public var id: RitornelID<IDKinds.artist>
+        public init(id: RitornelID<IDKinds.artist>) {
+            self.id = id
+        }
+    }
+    case artist(Artist)
+    public struct Release: Codable, Hashable, Sendable {
+        public var id: RitornelID<IDKinds.release>
+        public init(id: RitornelID<IDKinds.release>) {
+            self.id = id
+        }
+    }
+    case release(Release)
+    private enum Keys: String, CodingKey { case tag = "type" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "album": self = .album(try Album(from: decoder))
+        case "artist": self = .artist(try Artist(from: decoder))
+        case "release": self = .release(try Release(from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .album(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("album", forKey: .tag)
+        case let .artist(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("artist", forKey: .tag)
+        case let .release(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("release", forKey: .tag)
+        }
     }
 }
 
@@ -3224,6 +3391,28 @@ public struct ProposalGetParams: Codable, Hashable, Sendable {
     }
 }
 
+public struct ProviderChange: Codable, Hashable, Sendable {
+    public var credential: Patch<SecretString>
+    public var key: String
+    public var on: Bool?
+    public var options: ProviderOptionsChange?
+    public var pause: Bool?
+    public init(credential: Patch<SecretString> = .omit, key: String, on: Bool? = nil, options: ProviderOptionsChange? = nil, pause: Bool? = nil) {
+        self.credential = credential
+        self.key = key
+        self.on = on
+        self.options = options
+        self.pause = pause
+    }
+}
+
+public struct ProviderOptionsChange: Codable, Hashable, Sendable {
+    public var searchByNames: Bool?
+    public init(searchByNames: Bool? = nil) {
+        self.searchByNames = searchByNames
+    }
+}
+
 public struct Query: Codable, Hashable, Sendable {
     public var filter: Filter?
     public var sort: [Sort]?
@@ -3527,19 +3716,23 @@ public struct SetDeviceParams: Codable, Hashable, Sendable {
     }
 }
 
-public struct SetLibrarySettingsParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var lookups: Bool?
-    public init(commandId: RitornelID<IDKinds.command>, lookups: Bool? = nil) {
-        self.commandId = commandId
-        self.lookups = lookups
-    }
-}
-
 public struct SetMediaTargetParams: Codable, Hashable, Sendable {
     public var playerId: RitornelID<IDKinds.player>?
     public init(playerId: RitornelID<IDKinds.player>? = nil) {
         self.playerId = playerId
+    }
+}
+
+public struct SetProvidersParams: Codable, Hashable, Sendable {
+    public var commandId: RitornelID<IDKinds.command>
+    public var enabled: Bool?
+    public var globalPause: Bool?
+    public var providers: [ProviderChange]?
+    public init(commandId: RitornelID<IDKinds.command>, enabled: Bool? = nil, globalPause: Bool? = nil, providers: [ProviderChange]? = nil) {
+        self.commandId = commandId
+        self.enabled = enabled
+        self.globalPause = globalPause
+        self.providers = providers
     }
 }
 
@@ -3859,7 +4052,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
     case progress
     case queue
     case devices
-    case lookups
+    case providers
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
@@ -3871,7 +4064,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
         case "progress": self = .progress
         case "queue": self = .queue
         case "devices": self = .devices
-        case "lookups": self = .lookups
+        case "providers": self = .providers
         default: self = .unrecognized(rawValue)
         }
     }
@@ -3885,7 +4078,7 @@ public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
         case .progress: return "progress"
         case .queue: return "queue"
         case .devices: return "devices"
-        case .lookups: return "lookups"
+        case .providers: return "providers"
         case let .unrecognized(s): return s
         }
     }
@@ -4587,42 +4780,6 @@ public enum ArtworkKeyState: RawRepresentable, Codable, Hashable, Sendable {
     }
 }
 
-public enum ArtworkKind: RawRepresentable, Codable, Hashable, Sendable {
-    case cover
-    case portrait
-    case header
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "cover": self = .cover
-        case "portrait": self = .portrait
-        case "header": self = .header
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .cover: return "cover"
-        case .portrait: return "portrait"
-        case .header: return "header"
-        case let .unrecognized(s): return s
-        }
-    }
-}
-
-public struct ArtworkKindProgress: Codable, Hashable, Sendable {
-    public var kind: ArtworkKind
-    public var outstanding: Int64
-    public var states: [ArtworkStateCount]
-    public var subjects: Int64
-    public init(kind: ArtworkKind, outstanding: Int64, states: [ArtworkStateCount], subjects: Int64) {
-        self.kind = kind
-        self.outstanding = outstanding
-        self.states = states
-        self.subjects = subjects
-    }
-}
-
 public struct ArtworkLookResult: Codable, Hashable, Sendable {
     public var catalogRevision: Int64?
     public var commandId: RitornelID<IDKinds.command>
@@ -4672,57 +4829,7 @@ public struct ArtworkSource: Codable, Hashable, Sendable {
     }
 }
 
-public struct ArtworkStage: Codable, Hashable, Sendable {
-    public var activity: LookupActivity
-    public var kinds: [ArtworkKindProgress]
-    public var searchByNames: Setting_of_boolean?
-    public init(activity: LookupActivity, kinds: [ArtworkKindProgress], searchByNames: Setting_of_boolean? = nil) {
-        self.activity = activity
-        self.kinds = kinds
-        self.searchByNames = searchByNames
-    }
-}
-
-public enum ArtworkState: RawRepresentable, Codable, Hashable, Sendable {
-    case fetched
-    case absent
-    case waiting
-    case failed
-    case lookupsOff
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "fetched": self = .fetched
-        case "absent": self = .absent
-        case "waiting": self = .waiting
-        case "failed": self = .failed
-        case "lookups_off": self = .lookupsOff
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .fetched: return "fetched"
-        case .absent: return "absent"
-        case .waiting: return "waiting"
-        case .failed: return "failed"
-        case .lookupsOff: return "lookups_off"
-        case let .unrecognized(s): return s
-        }
-    }
-}
-
-public struct ArtworkStateCount: Codable, Hashable, Sendable {
-    public var count: Int64
-    public var state: ArtworkState
-    public init(count: Int64, state: ArtworkState) {
-        self.count = count
-        self.state = state
-    }
-}
-
 public struct ArtworkTile: Codable, Hashable, Sendable {
-    public var cassetteOnly: Bool
     public var height: Int64?
     public var imageId: RitornelID<IDKinds.image>?
     public var isAutomatic: Bool
@@ -4731,8 +4838,7 @@ public struct ArtworkTile: Codable, Hashable, Sendable {
     public var sources: [ArtworkTileSource]
     public var tileId: String
     public var width: Int64?
-    public init(cassetteOnly: Bool, height: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, isAutomatic: Bool, isChosen: Bool, kind: ArtworkTileKind, sources: [ArtworkTileSource], tileId: String, width: Int64? = nil) {
-        self.cassetteOnly = cassetteOnly
+    public init(height: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, isAutomatic: Bool, isChosen: Bool, kind: ArtworkTileKind, sources: [ArtworkTileSource], tileId: String, width: Int64? = nil) {
         self.height = height
         self.imageId = imageId
         self.isAutomatic = isAutomatic
@@ -4976,6 +5082,128 @@ public struct CoverSource: Codable, Hashable, Sendable {
     }
 }
 
+public struct Coverage: Codable, Hashable, Sendable {
+    public var measures: [CoverageOf]
+    public var provisional: Bool
+    public init(measures: [CoverageOf], provisional: Bool) {
+        self.measures = measures
+        self.provisional = provisional
+    }
+}
+
+public struct CoverageCount: Codable, Hashable, Sendable {
+    public var count: Int64
+    public var state: CoverageState
+    public init(count: Int64, state: CoverageState) {
+        self.count = count
+        self.state = state
+    }
+}
+
+public struct CoverageFailure: Codable, Hashable, Sendable {
+    public var failedAtMs: Int64
+    public var provider: String
+    public var reason: String?
+    public var retryAtMs: Int64
+    public init(failedAtMs: Int64, provider: String, reason: String? = nil, retryAtMs: Int64) {
+        self.failedAtMs = failedAtMs
+        self.provider = provider
+        self.reason = reason
+        self.retryAtMs = retryAtMs
+    }
+}
+
+public struct CoverageOf: Codable, Hashable, Sendable {
+    public var covered: Int64
+    public var earliestRetryAtMs: Int64?
+    public var measure: CoverageMeasure
+    public var outstanding: Int64
+    public var providers: [ProviderCoverage]
+    public var states: [CoverageCount]
+    public var total: Int64
+    public var unit: CoverageUnit
+    public init(covered: Int64, earliestRetryAtMs: Int64? = nil, measure: CoverageMeasure, outstanding: Int64, providers: [ProviderCoverage], states: [CoverageCount], total: Int64, unit: CoverageUnit) {
+        self.covered = covered
+        self.earliestRetryAtMs = earliestRetryAtMs
+        self.measure = measure
+        self.outstanding = outstanding
+        self.providers = providers
+        self.states = states
+        self.total = total
+        self.unit = unit
+    }
+}
+
+public struct CoverageSubject: Codable, Hashable, Sendable {
+    public var artist: String?
+    public var failure: CoverageFailure?
+    public var state: CoverageState
+    public var subject: LibrarySubject
+    public var title: String
+    public init(artist: String? = nil, failure: CoverageFailure? = nil, state: CoverageState, subject: LibrarySubject, title: String) {
+        self.artist = artist
+        self.failure = failure
+        self.state = state
+        self.subject = subject
+        self.title = title
+    }
+}
+
+public struct CoverageSubjects: Codable, Hashable, Sendable {
+    public var nextCursor: String?
+    public var subjects: [CoverageSubject]
+    public init(nextCursor: String? = nil, subjects: [CoverageSubject]) {
+        self.nextCursor = nextCursor
+        self.subjects = subjects
+    }
+}
+
+public enum CoverageUnit: RawRepresentable, Codable, Hashable, Sendable {
+    case release
+    case artist
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "release": self = .release
+        case "artist": self = .artist
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .release: return "release"
+        case .artist: return "artist"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public enum CredentialState: RawRepresentable, Codable, Hashable, Sendable {
+    case `none`
+    case `set`
+    case unusable
+    case refused
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "none": self = .`none`
+        case "set": self = .`set`
+        case "unusable": self = .unusable
+        case "refused": self = .refused
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .`none`: return "none"
+        case .`set`: return "set"
+        case .unusable: return "unusable"
+        case .refused: return "refused"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
 public struct Credit: Codable, Hashable, Sendable {
     public var artistIds: [RitornelID<IDKinds.artist>]
     public var text: String
@@ -5115,37 +5343,6 @@ public enum CreditState: RawRepresentable, Codable, Hashable, Sendable {
     }
 }
 
-public struct CreditStateCount: Codable, Hashable, Sendable {
-    public var count: Int64
-    public var state: CreditState
-    public init(count: Int64, state: CreditState) {
-        self.count = count
-        self.state = state
-    }
-}
-
-public struct CreditsProgress: Codable, Hashable, Sendable {
-    public var key: String
-    public var outstanding: Int64
-    public var states: [CreditStateCount]
-    public init(key: String, outstanding: Int64, states: [CreditStateCount]) {
-        self.key = key
-        self.outstanding = outstanding
-        self.states = states
-    }
-}
-
-public struct CreditsStage: Codable, Hashable, Sendable {
-    public var activity: LookupActivity
-    public var albums: Int64
-    public var services: [CreditsProgress]
-    public init(activity: LookupActivity, albums: Int64, services: [CreditsProgress]) {
-        self.activity = activity
-        self.albums = albums
-        self.services = services
-    }
-}
-
 public struct CurationList: Codable, Hashable, Sendable {
     public var gains: Int64
     public var groups: Int64
@@ -5164,19 +5361,6 @@ public struct CurationList: Codable, Hashable, Sendable {
         self.moves = moves
         self.`open` = `open`
         self.proposals = proposals
-    }
-}
-
-public struct DecisionCount: Codable, Hashable, Sendable {
-    public var count: Int64
-    public var outcome: IdentificationOutcome
-    public var reason: String?
-    public var step: String?
-    public init(count: Int64, outcome: IdentificationOutcome, reason: String? = nil, step: String? = nil) {
-        self.count = count
-        self.outcome = outcome
-        self.reason = reason
-        self.step = step
     }
 }
 
@@ -6663,6 +6847,7 @@ public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
     case noTimeZones
     case scanRunning
     case lookupsOff
+    case setElsewhere
     case alreadyChosen
     case noDiscs
     case noDevices
@@ -6732,6 +6917,7 @@ public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
         case "no_time_zones": self = .noTimeZones
         case "scan_running": self = .scanRunning
         case "lookups_off": self = .lookupsOff
+        case "set_elsewhere": self = .setElsewhere
         case "already_chosen": self = .alreadyChosen
         case "no_discs": self = .noDiscs
         case "no_devices": self = .noDevices
@@ -6803,6 +6989,7 @@ public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
         case .noTimeZones: return "no_time_zones"
         case .scanRunning: return "scan_running"
         case .lookupsOff: return "lookups_off"
+        case .setElsewhere: return "set_elsewhere"
         case .alreadyChosen: return "already_chosen"
         case .noDiscs: return "no_discs"
         case .noDevices: return "no_devices"
@@ -6919,7 +7106,7 @@ public enum Event: Codable, Hashable, Sendable {
         }
     }
     case devices(Devices)
-    case lookups
+    case providers
     case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "topic" }
     public init(from decoder: Decoder) throws {
@@ -6933,7 +7120,7 @@ public enum Event: Codable, Hashable, Sendable {
         case "progress": self = .progress(try Progress(from: decoder))
         case "queue": self = .queue(try Queue(from: decoder))
         case "devices": self = .devices(try Devices(from: decoder))
-        case "lookups": self = .lookups
+        case "providers": self = .providers
         default: self = .unrecognized(try [String: JSONValue](from: decoder))
         }
     }
@@ -6970,9 +7157,9 @@ public enum Event: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("devices", forKey: .tag)
-        case .lookups:
+        case .providers:
             var c = encoder.container(keyedBy: Keys.self)
-            try c.encode("lookups", forKey: .tag)
+            try c.encode("providers", forKey: .tag)
         case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
@@ -7747,21 +7934,6 @@ public struct IdentificationList: Codable, Hashable, Sendable {
     }
 }
 
-public struct IdentificationStage: Codable, Hashable, Sendable {
-    public var activity: LookupActivity
-    public var decisions: [DecisionCount]
-    public var outstanding: Int64?
-    public var releases: Int64
-    public var undecided: Int64
-    public init(activity: LookupActivity, decisions: [DecisionCount], outstanding: Int64? = nil, releases: Int64, undecided: Int64) {
-        self.activity = activity
-        self.decisions = decisions
-        self.outstanding = outstanding
-        self.releases = releases
-        self.undecided = undecided
-    }
-}
-
 public struct ImageFolder: Codable, Hashable, Sendable {
     public var name: String
     public var path: String?
@@ -8384,30 +8556,6 @@ public struct LibraryRelease: Codable, Hashable, Sendable {
     }
 }
 
-public struct LibrarySettings: Codable, Hashable, Sendable {
-    public var lookups: Setting_of_boolean
-    public init(lookups: Setting_of_boolean) {
-        self.lookups = lookups
-    }
-}
-
-public struct LibrarySettingsSet: Codable, Hashable, Sendable {
-    public var catalogRevision: Int64?
-    public var commandId: RitornelID<IDKinds.command>
-    public var libraryRevision: Int64?
-    public var projected: Bool?
-    public var settings: LibrarySettings
-    public var status: ReceiptStatus
-    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, projected: Bool? = nil, settings: LibrarySettings, status: ReceiptStatus) {
-        self.catalogRevision = catalogRevision
-        self.commandId = commandId
-        self.libraryRevision = libraryRevision
-        self.projected = projected
-        self.settings = settings
-        self.status = status
-    }
-}
-
 public struct LibraryStats: Codable, Hashable, Sendable {
     public var artists: Int64
     public var codecs: [Count]
@@ -8641,15 +8789,6 @@ public enum LogLevel: String, Codable, Hashable, Sendable {
     case trace = "trace"
 }
 
-public struct LookupActivity: Codable, Hashable, Sendable {
-    public var nextAtMs: Int64?
-    public var state: LookupState
-    public init(nextAtMs: Int64? = nil, state: LookupState) {
-        self.nextAtMs = nextAtMs
-        self.state = state
-    }
-}
-
 public struct LookupDone: Codable, Hashable, Sendable {
     public var catalogRevision: Int64?
     public var commandId: RitornelID<IDKinds.command>
@@ -8672,99 +8811,6 @@ public enum LookupOutcome: String, Codable, Hashable, Sendable {
     case notFound = "not_found"
     case kept = "kept"
     case failed = "failed"
-}
-
-public struct LookupRest: Codable, Hashable, Sendable {
-    public var endsAtMs: Int64
-    public init(endsAtMs: Int64) {
-        self.endsAtMs = endsAtMs
-    }
-}
-
-public struct LookupService: Codable, Hashable, Sendable {
-    public var key: String
-    public var name: String
-    public var on: Setting_of_boolean
-    public var paceMs: Int64
-    public var resting: LookupRest?
-    public var token: LookupToken?
-    public var url: OptionalSetting
-    public init(key: String, name: String, on: Setting_of_boolean, paceMs: Int64, resting: LookupRest? = nil, token: LookupToken? = nil, url: OptionalSetting) {
-        self.key = key
-        self.name = name
-        self.on = on
-        self.paceMs = paceMs
-        self.resting = resting
-        self.token = token
-        self.url = url
-    }
-}
-
-public enum LookupState: RawRepresentable, Codable, Hashable, Sendable {
-    case off
-    case idle
-    case running
-    case waiting
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "off": self = .off
-        case "idle": self = .idle
-        case "running": self = .running
-        case "waiting": self = .waiting
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .off: return "off"
-        case .idle: return "idle"
-        case .running: return "running"
-        case .waiting: return "waiting"
-        case let .unrecognized(s): return s
-        }
-    }
-}
-
-public enum LookupToken: RawRepresentable, Codable, Hashable, Sendable {
-    case `none`
-    case `set`
-    case unusable
-    case refused
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "none": self = .`none`
-        case "set": self = .`set`
-        case "unusable": self = .unusable
-        case "refused": self = .refused
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .`none`: return "none"
-        case .`set`: return "set"
-        case .unusable: return "unusable"
-        case .refused: return "refused"
-        case let .unrecognized(s): return s
-        }
-    }
-}
-
-public struct LookupsStatus: Codable, Hashable, Sendable {
-    public var artwork: ArtworkStage?
-    public var credits: CreditsStage
-    public var enabled: Setting_of_boolean
-    public var identification: IdentificationStage
-    public var services: [LookupService]
-    public init(artwork: ArtworkStage? = nil, credits: CreditsStage, enabled: Setting_of_boolean, identification: IdentificationStage, services: [LookupService]) {
-        self.artwork = artwork
-        self.credits = credits
-        self.enabled = enabled
-        self.identification = identification
-        self.services = services
-    }
 }
 
 public struct MatchChosen: Codable, Hashable, Sendable {
@@ -9390,6 +9436,166 @@ public struct ProposalGot: Codable, Hashable, Sendable {
     }
 }
 
+public struct Provider: Codable, Hashable, Sendable {
+    public var active: [ProviderRequest]
+    public var capabilities: [ProviderCapability]
+    public var credential: ProviderCredential?
+    public var key: String
+    public var name: String
+    public var on: Setting_of_boolean
+    public var options: ProviderOptions
+    public var paceMs: Int64
+    public var pause: Bool
+    public var url: OptionalSetting
+    public var waits: [ProviderWait]
+    public init(active: [ProviderRequest], capabilities: [ProviderCapability], credential: ProviderCredential? = nil, key: String, name: String, on: Setting_of_boolean, options: ProviderOptions, paceMs: Int64, pause: Bool, url: OptionalSetting, waits: [ProviderWait]) {
+        self.active = active
+        self.capabilities = capabilities
+        self.credential = credential
+        self.key = key
+        self.name = name
+        self.on = on
+        self.options = options
+        self.paceMs = paceMs
+        self.pause = pause
+        self.url = url
+        self.waits = waits
+    }
+}
+
+public enum ProviderCapability: RawRepresentable, Codable, Hashable, Sendable {
+    case identification
+    case credits
+    case covers
+    case portraits
+    case headers
+    case history
+    case scrobbling
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "identification": self = .identification
+        case "credits": self = .credits
+        case "covers": self = .covers
+        case "portraits": self = .portraits
+        case "headers": self = .headers
+        case "history": self = .history
+        case "scrobbling": self = .scrobbling
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .identification: return "identification"
+        case .credits: return "credits"
+        case .covers: return "covers"
+        case .portraits: return "portraits"
+        case .headers: return "headers"
+        case .history: return "history"
+        case .scrobbling: return "scrobbling"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct ProviderCoverage: Codable, Hashable, Sendable {
+    public var covered: Int64
+    public var key: String
+    public var outstanding: Int64
+    public var states: [CoverageCount]
+    public init(covered: Int64, key: String, outstanding: Int64, states: [CoverageCount]) {
+        self.covered = covered
+        self.key = key
+        self.outstanding = outstanding
+        self.states = states
+    }
+}
+
+public struct ProviderCredential: Codable, Hashable, Sendable {
+    public var setBy: SetBy
+    public var state: CredentialState
+    public init(setBy: SetBy, state: CredentialState) {
+        self.setBy = setBy
+        self.state = state
+    }
+}
+
+public struct ProviderList: Codable, Hashable, Sendable {
+    public var enabled: Setting_of_boolean
+    public var globalPause: Bool
+    public var providers: [Provider]
+    public init(enabled: Setting_of_boolean, globalPause: Bool, providers: [Provider]) {
+        self.enabled = enabled
+        self.globalPause = globalPause
+        self.providers = providers
+    }
+}
+
+public struct ProviderOptions: Codable, Hashable, Sendable {
+    public var searchByNames: Setting_of_boolean?
+    public init(searchByNames: Setting_of_boolean? = nil) {
+        self.searchByNames = searchByNames
+    }
+}
+
+public struct ProviderRequest: Codable, Hashable, Sendable {
+    public var priority: RequestPriority
+    public var startedAtMs: Int64
+    public init(priority: RequestPriority, startedAtMs: Int64) {
+        self.priority = priority
+        self.startedAtMs = startedAtMs
+    }
+}
+
+public struct ProviderWait: Codable, Hashable, Sendable {
+    public var cause: ProviderWaitCause
+    public var endsAtMs: Int64
+    public init(cause: ProviderWaitCause, endsAtMs: Int64) {
+        self.cause = cause
+        self.endsAtMs = endsAtMs
+    }
+}
+
+public enum ProviderWaitCause: RawRepresentable, Codable, Hashable, Sendable {
+    case global
+    case search
+    case hub
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "global": self = .global
+        case "search": self = .search
+        case "hub": self = .hub
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .global: return "global"
+        case .search: return "search"
+        case .hub: return "hub"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
+public struct ProvidersSet: Codable, Hashable, Sendable {
+    public var catalogRevision: Int64?
+    public var commandId: RitornelID<IDKinds.command>
+    public var libraryRevision: Int64?
+    public var list: ProviderList
+    public var projected: Bool?
+    public var status: ReceiptStatus
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, list: ProviderList, projected: Bool? = nil, status: ReceiptStatus) {
+        self.catalogRevision = catalogRevision
+        self.commandId = commandId
+        self.libraryRevision = libraryRevision
+        self.list = list
+        self.projected = projected
+        self.status = status
+    }
+}
+
 public struct PublicDescriptor: Codable, Hashable, Sendable {
     public var capabilities: [String]
     public var contractVersion: Int64
@@ -9546,6 +9752,29 @@ public enum ReplayGain: String, Codable, Hashable, Sendable {
     case off = "off"
     case track = "track"
     case album = "album"
+}
+
+public enum RequestPriority: RawRepresentable, Codable, Hashable, Sendable {
+    case asked
+    case inView
+    case background
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "asked": self = .asked
+        case "in_view": self = .inView
+        case "background": self = .background
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .asked: return "asked"
+        case .inView: return "in_view"
+        case .background: return "background"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct RpcError: Codable, Hashable, Sendable {

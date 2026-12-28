@@ -57,7 +57,6 @@ mod link;
 mod listener;
 mod lock;
 mod logs;
-mod lookup_hints;
 mod masters;
 mod media;
 #[cfg(feature = "media-session")]
@@ -67,6 +66,7 @@ mod outbox;
 mod platform;
 mod playback;
 mod preparing;
+mod provider_hints;
 mod providers;
 mod reconciler;
 mod search_warm;
@@ -108,6 +108,7 @@ pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;
 pub use lastfm::LastfmRun;
 pub use playback::PlaybackRun;
+pub use providers::CredentialVariables;
 /// How the program reads an environment variable. It is passed in, so that a
 /// test can say what the environment holds without changing its own.
 pub use ritornel_contract::local::Env;

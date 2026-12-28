@@ -77,6 +77,9 @@ pub(crate) struct Lastfm {
     /// Why there is no client, when the credentials could not be read.
     #[cfg(feature = "lastfm")]
     problem: Option<String>,
+    /// What gave the credentials.
+    #[cfg(feature = "lastfm")]
+    set_by: ritornel_contract::SetBy,
     /// Sign-ins in progress or finished, by the ID handed out for each.
     #[cfg(feature = "lastfm")]
     sign_ins: std::sync::Mutex<std::collections::HashMap<ritornel_contract::Id, SignInSlot>>,
@@ -127,10 +130,17 @@ impl Lastfm {
     pub(crate) fn new(run: LastfmRun, data_dir: &std::path::Path) -> Self {
         #[cfg(feature = "lastfm")]
         {
+            use ritornel_contract::SetBy;
             use tracing::{debug, info, warn};
+            let is_given = run.credentials.is_some();
             let found = match run.credentials {
                 Some(credentials) => Ok(Some(credentials)),
                 None => ritornel_lastfm::ApiCredentials::find(|_| None, data_dir),
+            };
+            let set_by = match &found {
+                _ if is_given => SetBy::Environment,
+                Ok(None) => SetBy::Default,
+                Ok(Some(_)) | Err(_) => SetBy::File,
             };
             let settings = ritornel_lastfm::Settings::default();
             #[cfg(any(test, feature = "test-hooks"))]
@@ -179,6 +189,7 @@ impl Lastfm {
                 opened: AtomicBool::new(false),
                 client,
                 problem,
+                set_by,
                 sign_ins: std::sync::Mutex::default(),
                 next_sign_in_seq: std::sync::atomic::AtomicU64::new(0),
                 playing: Slots::default(),
@@ -190,6 +201,20 @@ impl Lastfm {
             wake: Notify::new(),
             opened: AtomicBool::new(false),
         }
+    }
+
+    /// How its API key and secret stand, and what gave them.
+    #[cfg(feature = "lastfm")]
+    pub(crate) fn credential(
+        &self,
+    ) -> (ritornel_contract::CredentialState, ritornel_contract::SetBy) {
+        use ritornel_contract::CredentialState;
+        let state = match (&self.client, &self.problem) {
+            (Some(_), _) => CredentialState::Set,
+            (None, Some(_)) => CredentialState::Unusable,
+            (None, None) => CredentialState::None,
+        };
+        (state, self.set_by.clone())
     }
 
     pub(crate) fn wake(&self) {

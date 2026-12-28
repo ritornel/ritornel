@@ -29,8 +29,6 @@ pub struct Tile {
     pub pick: Option<PickedPicture>,
     /// Who has it, each source once.
     pub sources: Vec<TileSource>,
-    /// Whether it was found by a release that is all cassettes.
-    pub cassette_only: bool,
     /// Whether it is what shows without a choice. A small cover of the files never is, though
     /// it shows until a better one is found: picking it is a choice.
     pub is_automatic: bool,
@@ -64,9 +62,8 @@ pub struct Tiles {
     pub seen: String,
 }
 
-/// An offer, with its key.
+/// An offer, with what its source was asked by.
 struct Offered<'a> {
-    key: &'a ArtworkKey,
     by: AskedBy,
     offer: &'a ArtworkOffer,
     picture: Option<&'a StoredPicture>,
@@ -150,7 +147,6 @@ pub fn tiles(
         let of = (by, offer.reference.clone());
         let stored = choices.pictures.get(&of);
         (*picture != Picture::Dropped).then_some(Offered {
-            key,
             edition_unsure: choices.record.of.is_edition_unsure(of.0.kind),
             by: of.0,
             offer,
@@ -166,7 +162,6 @@ pub fn tiles(
             picture: Some(own),
             pick: None,
             sources: Vec::new(),
-            cassette_only: false,
             is_automatic: choices.record.of.own_art == OwnArt::Usable,
             is_chosen: choices
                 .chosen
@@ -211,7 +206,6 @@ pub fn tiles(
             picture: of.picture.cloned(),
             pick: Some(of.pick()),
             sources: vec![of.source()],
-            cassette_only: of.key.key.cassette_only,
             is_automatic,
             is_chosen,
         };
@@ -231,7 +225,6 @@ pub fn tiles(
                 credit: picked.credit.clone(),
                 credit_url: picked.link.clone(),
             }],
-            cassette_only: false,
             is_automatic: false,
             is_chosen: true,
         });
@@ -430,7 +423,7 @@ mod tests {
     }
 
     /// The release is a cassette, and its cover is the one that iTunes has in another
-    /// file. That one comes first, and is no cassette's.
+    /// file. That one comes first.
     #[test]
     fn same_pixels_of_a_cassette_join_what_comes_first() {
         let offers = [
@@ -442,11 +435,7 @@ mod tests {
         assert_eq!(assets(&tiles), ["disc", "back"]);
         let expected = [("itunes", true), ("coverartarchive", false)];
         assert_eq!(sources(&tiles[0]), expected);
-        let is = |tile: &Tile| (tile.cassette_only, tile.is_automatic);
-        assert_eq!(
-            (is(&tiles[0]), is(&tiles[1])),
-            ((false, true), (true, false))
-        );
+        assert!(tiles[0].is_automatic && !tiles[1].is_automatic);
     }
 
     /// The archive has it for the very release as well as for the album.

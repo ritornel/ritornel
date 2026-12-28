@@ -31,7 +31,9 @@ use ritornel_source::{
 use serde::Deserialize;
 use serde_json::Value;
 
-pub use crate::key::{CLIENT_KEY_FILE, CLIENT_KEY_VARIABLE, KEY_FILE, KEY_VARIABLE, Key};
+pub use crate::key::{
+    CLIENT_KEY_FILE, CLIENT_KEY_VARIABLE, KEY_FILE, KEY_VARIABLE, Key, TOKEN_FILE,
+};
 
 /// Where the web service is.
 const BASE_URL: &str = "https://webservice.fanart.tv/v3/";

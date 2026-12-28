@@ -197,12 +197,12 @@ pub(crate) fn album_with(main: &[(&str, &str)]) -> Rig {
 #[test]
 fn the_bonus_disc_filed_apart_is_proposed_as_the_album_and_says_what_it_rests_on() {
     let rig = album();
-    let summary = rig.library.curation_list().unwrap().summary;
+    let summary = rig.library.curation_list(true).unwrap().summary;
     // Each disc as the album, and the two as one release of it.
     assert_eq!((summary.open, summary.groups, summary.moves), (3, 1, 3));
     let list: Vec<_> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -244,7 +244,7 @@ fn the_bonus_disc_filed_apart_is_proposed_as_the_album_and_says_what_it_rests_on
 #[test]
 fn the_preview_is_one_album_of_two_discs_and_writes_nothing() {
     let rig = album();
-    let list = rig.library.curation_list().unwrap().proposals;
+    let list = rig.library.curation_list(true).unwrap().proposals;
     let (revision, before) = (rig.revision(), rig.dump());
     let choices: Vec<Choice> = list
         .iter()
@@ -307,7 +307,7 @@ fn proposals_derived_again_keep_their_ids_and_write_nothing_new() {
     let mut rig = album();
     let ids: Vec<Id> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .iter()
@@ -325,7 +325,7 @@ fn proposals_derived_again_keep_their_ids_and_write_nothing_new() {
     rig.scan();
     let again: Vec<Id> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .iter()
@@ -343,7 +343,7 @@ fn proposals_are_derived_deterministically_in_ram_after_cache_invalidation() {
     let rig = album();
     let before: Vec<(Id, String)> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -353,7 +353,7 @@ fn proposals_are_derived_deterministically_in_ram_after_cache_invalidation() {
     rig.library.clear_evidence_cache();
     let after: Vec<(Id, String)> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .into_iter()
@@ -367,7 +367,7 @@ fn a_missing_file_keeps_its_place_and_its_proposal() {
     let mut rig = album();
     let ids: Vec<Id> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .iter()
@@ -381,7 +381,7 @@ fn a_missing_file_keeps_its_place_and_its_proposal() {
     rig.scan();
     let again: Vec<Id> = rig
         .library
-        .curation_list()
+        .curation_list(true)
         .unwrap()
         .proposals
         .iter()
@@ -391,13 +391,13 @@ fn a_missing_file_keeps_its_place_and_its_proposal() {
     std::fs::write(&gone, kept).unwrap();
     rig.stamp(&gone);
     rig.scan();
-    assert_eq!(rig.library.curation_list().unwrap().proposals.len(), 3);
+    assert_eq!(rig.library.curation_list(true).unwrap().proposals.len(), 3);
 }
 
 #[test]
 fn a_preview_refuses_a_proposal_twice_or_choices_that_disagree() {
     let rig = album();
-    let list = rig.library.curation_list().unwrap().proposals;
+    let list = rig.library.curation_list(true).unwrap().proposals;
     let twice = [
         Choice {
             proposal_id: list[0].proposal_id,
