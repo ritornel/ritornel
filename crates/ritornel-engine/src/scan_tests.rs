@@ -2773,9 +2773,11 @@ fn file_made_current_any_way_has_its_gain_read() {
     let mut rig = Rig::new();
     let read = |rig: &Rig, how: &str| {
         let live = "SELECT count(*) FROM source_item WHERE retired_at_ms IS NULL";
-        assert_eq!(rig.one(live), "1", "{how}");
+        assert_eq!(rig.one(live), "2", "{how}");
         assert_eq!(rig.library.replay_gain_unread().unwrap(), 0, "{how}");
     };
+    // One file stays: a folder with none is taken to be offline.
+    rig.put("stays.flac", "b.no-artist.flac");
     rig.put("first.flac", "rg.flac");
     let source = rig.main.clone();
     let cut_off = rig.try_scan(
