@@ -72,6 +72,20 @@ pub struct DiscogsRun {
 
 #[cfg(feature = "discogs")]
 impl DiscogsRun {
+    /// One client for release details, credits and pictures, sharing its request allowance.
+    #[cfg(any(feature = "musicbrainz", feature = "discs"))]
+    pub(crate) fn details_service(&self) -> Option<Arc<ritornel_discogs::Discogs>> {
+        let token = self.token.as_ref()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let url = self.base_url.as_deref();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let url = None;
+        ritornel_discogs::Discogs::new(token, url)
+            .inspect_err(|error| tracing::warn!(%error, "Discogs cannot be asked"))
+            .ok()
+            .map(Arc::new)
+    }
+
     /// The same with the token that is there now. One that cannot be used is said so in the
     /// log.
     pub(crate) fn found(

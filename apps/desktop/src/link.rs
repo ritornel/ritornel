@@ -71,7 +71,8 @@ impl Why {
         match self {
             Self::NotRunning => (
                 "No server is running.",
-                "Ritornel plays from a server on this computer. Start one, and this window will find it.",
+                "Ritornel plays from a server on this computer. Start one, and this window \
+                    will find it.",
                 true,
             ),
             Self::Starting => (

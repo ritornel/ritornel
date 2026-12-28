@@ -15,6 +15,8 @@ fn method_shape(method: &str) -> &'static Shape {
         "curation.preview" => &PREVIEW_PARAMS,
         "devices.resolve" => &RESOLVE_DEVICE_PARAMS,
         "devices.set" => &SET_DEVICE_PARAMS,
+        "discs.keep" => &DISC_KEEP_PARAMS,
+        "discs.rip" => &DISC_RIP_PARAMS,
         "focus" => &FOCUS_PARAMS,
         "history.album" => &HISTORY_ALBUM_PARAMS,
         "history.albums" => &HEARD_LIST_PARAMS,
@@ -130,6 +132,18 @@ static DEVICE_LOSSY_TARGET: Shape = Tagged("type", &[
     ("mp3", &Object(&[
         ("mode", &MP3),
     ])),
+]);
+
+static DISC_KEEP_PARAMS: Shape = Object(&[
+    ("manualMetadata", &Nullable(&DISC_MANUAL_METADATA)),
+]);
+
+static DISC_MANUAL_METADATA: Shape = Object(&[
+    ("tracks", &Items(&OBJECT)),
+]);
+
+static DISC_RIP_PARAMS: Shape = Object(&[
+    ("manualMetadata", &Nullable(&DISC_MANUAL_METADATA)),
 ]);
 
 static EDIT_METADATA_PARAMS: Shape = Object(&[
@@ -353,6 +367,7 @@ static SET_PROVIDERS_PARAMS: Shape = Object(&[
 
 static SET_SERVER_SETTINGS_PARAMS: Shape = Object(&[
     ("awake", &Nullable(&AWAKE)),
+    ("ripping", &Nullable(&OBJECT)),
 ]);
 
 static SET_TIME_ZONES_PARAMS: Shape = Object(&[

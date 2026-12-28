@@ -23,11 +23,12 @@ use crate::transcode::Mp3;
 use crate::{
     Answered, AnsweredCandidate, ArtworkChosen, AutoTrigger, Awake, BackupReason, CommandId,
     DeviceChoice, DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget,
-    Format, HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
+    DiscEffectiveOptions, DiscManualMetadata, DiscProfileSet, DiscTrackDetail, Format,
+    HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
     ListKind, LookupDone, MatchChosen, MatchRefused, MatchUndone, Permission, PlaybackChanged,
-    PlaybackMoveParams, Predicate, Query, RatingSet, Receipt, ScanSummary, SourceAdded,
-    SpotifyStream, SyncActionErrorCode, SyncActionReason, SyncRunErrorCode, SyncStepName,
-    SyncSummary, TokenRole, TranscodeOutcome,
+    PlaybackMoveParams, Predicate, Query, RatingSet, Receipt, ScanSummary,
+    SetRippingSettingsParams, SourceAdded, SpotifyStream, SyncActionErrorCode, SyncActionReason,
+    SyncRunErrorCode, SyncStepName, SyncSummary, TokenRole, TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`]. Opening the word
@@ -52,7 +53,9 @@ use crate::{
 /// that of contract 23 about a cover, so none was kept before in another shape.
 /// The contract-24 `match` predicate is list-only. No stored device rule can use it.
 /// Contract 25 has no `library.setSettings`, so its stored results are never read.
-const EXPECTED_DIGEST: &str = "3f8fe06e8e36eda1f75570d57f6b680a1742e0d47cdaa0563e6253f69c75146c";
+/// The contract-28 disc settings, receipts and rip reports are newly covered here;
+/// their on-disk representations are unchanged.
+const EXPECTED_DIGEST: &str = "30651f14051df9e3884a8a3cc21dedca132cb328372bf4e801fb6f8094d5da13";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -81,6 +84,10 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     DeviceLogClock => "`device.probe_json` and `sync_run.probe_json` in library.db",
     DeviceLogging => "`device.probe_json` and `sync_run.probe_json` in library.db",
     DeviceLossyTarget => "`device.format_json` in library.db",
+    DiscEffectiveOptions => "the effective options in a rip generation's `report.json`",
+    DiscManualMetadata => "the frozen rip plan in `manifest.json` and the rip's `report.json`",
+    DiscProfileSet => "`command_receipt.result_json` in server.db for `discs.setProfile`",
+    DiscTrackDetail => "audio and hidden track results in a rip generation's `report.json`",
     Format => "`sync_action.detail_json` in library.db, as a row's formats",
     HandoffResult => "`command_receipt.result_json` in server.db, for handoff steps",
     HistoryRebuilt => "`library_revision.result_json` in library.db",
@@ -105,6 +112,7 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     Receipt => "a stored command result",
     ScanSummary => "`job.checkpoint_json` of a scan, and `library_revision` step counts",
     ServerJson => "`server.json` in the data directory",
+    SetRippingSettingsParams => "`server_setting` `discs.ripping` in server.db",
     SourceAdded => "a stored command result",
     SpotifyStream => "a staged import run's files in the data directory, and \
         `history_observation.record` in library.db once applied",

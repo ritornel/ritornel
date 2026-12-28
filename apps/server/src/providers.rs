@@ -83,6 +83,9 @@ pub(crate) struct Providers {
     pub(crate) online: Option<Online>,
     /// Stored links can still lead to editions when MusicBrainz is off.
     pub(crate) credits: Option<crate::crediting::CreditServices>,
+    /// The same client that looks up credits and covers, while Discogs is on.
+    #[cfg(feature = "discs")]
+    pub(crate) discogs_details: Option<Arc<dyn ritornel_source::ReleaseDetailsSource>>,
     /// Who is asked for pictures. None when nobody is asked, or nobody may be.
     pub(crate) artwork: Option<crate::artwork::ArtworkServices>,
     /// Whether any of them is asked.
@@ -174,6 +177,8 @@ impl Providers {
             catalogue: None,
             online: None,
             credits: None,
+            #[cfg(feature = "discs")]
+            discogs_details: None,
             artwork: None,
             enabled: setting(false, None),
             inventory: Vec::new(),
@@ -431,7 +436,10 @@ impl CredentialVariables {
         Self(set.collect())
     }
 
-    #[cfg(any(feature = "discogs", feature = "artist-pictures"))]
+    #[cfg(any(
+        feature = "artist-pictures",
+        all(feature = "musicbrainz", feature = "discogs")
+    ))]
     fn get(&self, name: &str) -> Option<String> {
         self.0.get(name).cloned()
     }
@@ -702,6 +710,20 @@ impl Setup {
                 self.policies.clone(),
             ));
         }
+        #[cfg(all(feature = "discs", feature = "discogs", feature = "musicbrainz"))]
+        if providers.is_on(ritornel_discogs::KEY)
+            && let Some(client) = &self.clients.discogs
+        {
+            providers.discogs_details = Some(client.clone());
+        }
+        // A listener can name a Discogs release directly, without MusicBrainz links.
+        #[cfg(all(feature = "discs", feature = "discogs", not(feature = "musicbrainz")))]
+        if enabled
+            && switches.discogs
+            && let Some(client) = self.discogs.details_service()
+        {
+            providers.discogs_details = Some(client);
+        }
         providers.setup = Some(self);
         providers
     }
@@ -841,7 +863,10 @@ impl Registration {
                 ..provider((KEY, NAME, PACE), BASE_URL, &can, on)
             });
             if is_asked {
-                let client = clients.discogs.take().or_else(|| setup.discogs.client());
+                let client = clients
+                    .discogs
+                    .take()
+                    .or_else(|| setup.discogs.details_service());
                 if let Some(client) = client {
                     clients.discogs = Some(Arc::clone(&client));
                     registry.pictures.push(client.clone());
@@ -913,18 +938,6 @@ fn credential(is_there: bool, is_unusable: bool) -> CredentialState {
 impl DiscogsRun {
     pub(crate) fn credential_state(&self) -> CredentialState {
         credential(self.token.is_some(), self.token_is_unusable)
-    }
-
-    fn client(&self) -> Option<Arc<ritornel_discogs::Discogs>> {
-        let token = self.token.as_ref()?;
-        #[cfg(any(test, feature = "test-hooks"))]
-        let url = self.base_url.as_deref();
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let url = None;
-        ritornel_discogs::Discogs::new(token, url)
-            .inspect_err(|error| tracing::warn!(%error, "Discogs cannot be asked"))
-            .ok()
-            .map(Arc::new)
     }
 }
 

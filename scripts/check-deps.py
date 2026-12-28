@@ -207,6 +207,14 @@ for kind, deps in ((kind, table.get(kind, {})) for table in tables for kind in k
 # tests build on it.
 only("ritornel-windows")
 
+# Nor does what reads the machine's CD drives, which takes unsafe code too. The
+# ripper alone builds on it, and the server on the ripper.
+only("ritornel-cdrom")
+only("ritornel-rip", "ritornel-cdrom", "ritornel-domain", "ritornel-contract", "ritornel-musicbrainz", "ritornel-source")
+forbid("ritornel-rip", "rusqlite")
+forbid("ritornel-server", "ritornel-cdrom", direct=True)
+forbid("ritornel-engine", "ritornel-rip", "ritornel-cdrom")
+
 # Unshipped conformance and mixed-version test harness: never linked by shipped crates.
 forbid("ritornel-server", "ritornel-conformance-server")
 forbid("ritornel-engine", "ritornel-conformance-server")
@@ -252,7 +260,7 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ri
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # plugins that ask a web service bring.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "ritornel-rip", "ritornel-cdrom", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True
@@ -265,7 +273,7 @@ ios = names(
         "--edges", "normal", "--prefix", "none", "--format", "{p}",
     )
 )
-for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-crop", "mdns-sd", *PICTURE_SOURCES):
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-crop", "ritornel-rip", "ritornel-cdrom", "mdns-sd", *PICTURE_SOURCES):
     if crate in ios:
         print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True

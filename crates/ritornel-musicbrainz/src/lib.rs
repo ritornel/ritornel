@@ -40,6 +40,7 @@
 mod album;
 mod artist;
 mod covers;
+mod details;
 mod disc;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
@@ -56,6 +57,7 @@ use serde_json::Value;
 
 pub use crate::album::{read_album, read_search};
 pub use crate::covers::CoverArtArchive;
+pub use crate::details::{RIP_RELEASE_INCLUDES, read_release_details};
 pub use crate::disc::{read_close, read_disc};
 pub use crate::release::{RELEASE_INCLUDES, page, read_release, takes};
 pub use crate::server::{Server, ServerError};

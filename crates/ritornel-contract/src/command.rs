@@ -106,6 +106,8 @@ impl_command_result!(
     ArtworkChosen,
     ArtworkLookResult,
     BackedUp,
+    DiscJobStarted,
+    DiscProfileSet,
     Dismissed,
     HistoryExported,
     HistoryRebuilt,

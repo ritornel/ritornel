@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 27,
+  "contractVersion": 28,
   "name": "reconnect_refresh",
   "description": "Two real ritornel-server sessions proving missed mutations during disconnect are recovered via snapshot refresh on reconnect.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 27,
+              "contractVersion": 28,
               "kind": "cli",
               "minContractVersion": 25,
               "name": "conformance-client",
@@ -32,9 +32,10 @@
                 "players",
                 "devices",
                 "playback",
-                "lastfm"
+                "lastfm",
+                "discs"
               ],
-              "contractVersion": 27,
+              "contractVersion": 28,
               "imageSizes": [
                 64,
                 96,
@@ -160,7 +161,8 @@
                   "players",
                   "devices",
                   "playback",
-                  "lastfm"
+                  "lastfm",
+                  "discs"
                 ],
                 "server": {
                   "isThisServer": true,
@@ -250,7 +252,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 27,
+              "contractVersion": 28,
               "kind": "cli",
               "minContractVersion": 25,
               "name": "conformance-client",
@@ -269,9 +271,10 @@
                 "players",
                 "devices",
                 "playback",
-                "lastfm"
+                "lastfm",
+                "discs"
               ],
-              "contractVersion": 27,
+              "contractVersion": 28,
               "imageSizes": [
                 64,
                 96,
@@ -397,7 +400,8 @@
                   "players",
                   "devices",
                   "playback",
-                  "lastfm"
+                  "lastfm",
+                  "discs"
                 ],
                 "server": {
                   "isThisServer": true,

@@ -27,6 +27,7 @@
     )
 )]
 
+mod details;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod positions;
@@ -44,6 +45,7 @@ use ritornel_source::{
     PictureSource, Priority, ReleaseCredits,
 };
 
+pub use crate::details::read_release_details;
 pub use crate::reply::read_release;
 use crate::reply::{Pagination, read_artist, read_editions, unexpected};
 pub use crate::token::{NoToken, TOKEN_FILE, TOKEN_VARIABLE, Token};

@@ -41,6 +41,7 @@ pub mod fake;
 mod pictures;
 #[cfg(feature = "client")]
 mod platform;
+mod release_details;
 #[cfg(feature = "client")]
 pub mod secret;
 mod subjects;
@@ -58,6 +59,10 @@ pub use credits::{
 };
 pub use discs::{CloseReleases, DiscRelease, DiscSource, Medium, Toc};
 pub use pictures::{Download, PictureCredit, PictureKey, PictureKind, PictureOffer, PictureSource};
+pub use release_details::{
+    DetailArtist, DetailCredit, DetailLabel, DetailMedium, DetailTrack, ReleaseDetails,
+    ReleaseDetailsSource,
+};
 pub use subjects::{SubjectKind, SubjectLinks, SubjectSource, is_placeholder, is_wikidata_id};
 
 /// A boxed `Send` future returned by async plugin trait methods.

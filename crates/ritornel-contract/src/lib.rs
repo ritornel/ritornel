@@ -35,6 +35,7 @@ mod command;
 mod corrections;
 mod coverage;
 mod device;
+mod disc;
 mod error;
 mod event;
 mod frame;
@@ -110,10 +111,11 @@ pub use coverage::{
     ProviderCoverage,
 };
 pub use device::{HardwareKind, Platform, PlayedVia};
+pub use disc::*;
 pub use error::{ErrorCode, ErrorData, ErrorReason, RpcError};
 pub use event::{
-    EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ServersEvent, Subscriptions,
-    Topic, TopicsParams,
+    DiscsEvent, EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ServersEvent,
+    Subscriptions, Topic, TopicsParams,
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
@@ -237,8 +239,8 @@ pub use server::{
     WatchingSet, descriptor_proof,
 };
 pub use settings::{
-    ListenNetwork, ListenOn, LogLevel, OptionalSetting, ServerSettings, ServerSettingsSet, SetBy,
-    SetServerSettingsParams, Setting,
+    ListenNetwork, ListenOn, LogLevel, OptionalSetting, RippingSettings, ServerSettings,
+    ServerSettingsSet, SetBy, SetRippingSettingsParams, SetServerSettingsParams, Setting,
 };
 pub use sync_device::*;
 pub use ticket::{SocketTicket, TICKET_PARAM};
@@ -248,7 +250,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 27;
+pub const CONTRACT_VERSION: u32 = 28;
 
 /// The oldest contract version this build accepts from a peer.
 ///
@@ -327,6 +329,8 @@ pub enum Capability {
     CurationLookup,
     /// Last.fm scrobbling, import, and sign-in (`lastfm.*`).
     Lastfm,
+    /// CD drives and ripping (`discs.*`).
+    Discs,
 }
 
 impl Capability {
@@ -338,6 +342,7 @@ impl Capability {
         Self::Devices,
         Self::CurationLookup,
         Self::Lastfm,
+        Self::Discs,
     ];
 
     /// The wire string written in `PublicDescriptor.capabilities` and `CAPABILITIES`.
@@ -349,17 +354,24 @@ impl Capability {
             Self::Devices => capability::DEVICES,
             Self::CurationLookup => capability::CURATION_LOOKUP,
             Self::Lastfm => capability::LASTFM,
+            Self::Discs => capability::DISCS,
         }
     }
 
     /// The first contract version in which this capability flag existed.
     pub const fn since(self) -> u32 {
-        MIN_CONTRACT_VERSION
+        match self {
+            Self::Discs => 28,
+            _ => MIN_CONTRACT_VERSION,
+        }
     }
 
     /// Whether a satellite relies on its hub's advertised capability for this feature.
     pub const fn is_forwarded(self) -> bool {
-        matches!(self, Self::Devices | Self::CurationLookup | Self::Lastfm)
+        matches!(
+            self,
+            Self::Devices | Self::CurationLookup | Self::Lastfm | Self::Discs
+        )
     }
 }
 
@@ -392,6 +404,9 @@ pub mod capability {
     /// `available: false` and refuses the other `lastfm.*` calls with
     /// `reason: "not_built"`.
     pub const LASTFM: &str = "lastfm";
+    /// The server can read the CD drives of its machine: the `discs.*`
+    /// calls.
+    pub const DISCS: &str = "discs";
 }
 
 /// The HTTP routes. Each is a `GET` but [`TICKET`](route::TICKET) and

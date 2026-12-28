@@ -905,6 +905,7 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
         let (folder, trigger) = (watched.folder.clone(), watched.trigger.clone());
         let name = &folder.name;
         match folder.source {
+            Some(_) if core.awaits_music(&folder) => watched.clear(),
             Some(source) => {
                 match core.auto_scan(name, source, trigger.clone(), watched.last_mono_ms) {
                     Rescan::Busy => watched.busy = true,
@@ -944,6 +945,7 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
         }
         let folder = watched.folder.clone();
         match folder.source {
+            Some(_) if core.awaits_music(&folder) => {}
             Some(source) => {
                 let done = core.scan_if_stale(&folder.name, source, trigger.clone(), ms(after));
                 log(&folder.name, &trigger, &done);

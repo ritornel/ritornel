@@ -11,7 +11,7 @@
     clippy::indexing_slicing
 )]
 
-use ritornel_contract::{CommandId, DeviceId, ImportRunId, ServerId};
+use ritornel_contract::{BootId, CommandId, DeviceId, ImportRunId, ServerId};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,9 +22,9 @@ use ritornel_client::contract::methods::{
     LinkManage, LinkStatusCall, PlaybackGet, ServerStatus, SourcesAdd,
 };
 use ritornel_client::contract::{
-    CONTRACT_VERSION, Capability, ClientKind, ContractRange, ErrorCode, Id, ImageId, InviteLink,
-    LibraryCreateParams, LinkGranted, LinkInviteParams, LinkManageParams, MIN_CONTRACT_VERSION,
-    NoParams, SecretUrl, ServerRole, Topic, capability, hex, route,
+    CONTRACT_VERSION, Capability, ClientKind, ContractRange, ErrorCode, Event, Id, ImageId,
+    InviteLink, LibraryCreateParams, LinkGranted, LinkInviteParams, LinkManageParams,
+    MIN_CONTRACT_VERSION, NoParams, SecretUrl, ServerRole, Topic, capability, hex, route,
 };
 use ritornel_client::{Client, Credential, Error};
 use ritornel_conformance_server::{
@@ -567,6 +567,73 @@ async fn sizes_asked_through_a_satellite(hub: PeerConfig, wanted: &[(u32, u32)])
     asked
 }
 
+/// A hub rejects an entire subscription if even one topic is unknown.
+#[test]
+fn satellite_filters_discs_until_contract_28() {
+    run_async(async {
+        for version in [MIN_CONTRACT_VERSION, 27, 28] {
+            let hub = SyntheticPeer::start(PeerConfig {
+                contract_range: ContractRange::new(version, MIN_CONTRACT_VERSION),
+                ..PeerConfig::floor_compatible_hub(34)
+            })
+            .await
+            .unwrap();
+            let dir = scratch_dir();
+            let sat = start_real_server(dir.path()).await;
+            let mut client = connect_local_owner(dir.path(), &sat).await;
+            client
+                .call::<LinkManage>(&LinkManageParams::Join {
+                    command_id: test_id(34).into(),
+                    link: SecretUrl::new(hub.invite_link().to_string()),
+                })
+                .await
+                .unwrap();
+            let topics = [Topic::Providers, Topic::Discs];
+            let held = client.subscribe(&topics).await.unwrap().topics;
+            assert!(topics.iter().all(|topic| held.contains(topic)));
+            let boot = BootId::from(test_id(37));
+            if version == 28 {
+                hub.push_raw_notification(
+                    "event",
+                    json!({"topic": "discs", "bootId": boot, "revision": 5}),
+                );
+                let Event::Discs(event) = next_event(&mut client).await else {
+                    panic!("missing discs event from contract {version}");
+                };
+                assert_eq!((event.boot_id, event.revision), (boot, 5));
+            }
+            hub.push_raw_notification("event", json!({"topic": "providers"}));
+            assert!(matches!(next_event(&mut client).await, Event::Providers));
+
+            // The satellite refuses drive profile changes locally at every hub version.
+            let refused = client
+                .call_raw(
+                    "discs.setProfile",
+                    json!({
+                        "commandId": CommandId::from(test_id(35)),
+                        "driveKey": "drive-0000000000000000",
+                        "reset": true,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, Error::Call(ref e) if e.kind() == ErrorCode::Unsupported
+                    && e.reason() == Some(ritornel_contract::ErrorReason::HubOnly)),
+                "{refused:?}"
+            );
+            drop(client);
+            sat.stop().await.unwrap();
+            hub.stop().await;
+        }
+    });
+}
+
+async fn next_event(client: &mut Client) -> Event {
+    let event = client.next_event().await.expect("the stream is open");
+    event.expect("no decode error")
+}
+
 /// What a hub serves is by its own word, and not by its contract version: one of
 /// contract 23 may be from before the largest size.
 #[test]
@@ -753,7 +820,37 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
             .unwrap_err();
         assert_redacted_unknown_field_invalid(stream_bad);
 
-        // 4. Unknown future RPC method returns Unsupported.
+        // 4. Contract 28 discs.* and ripping settings reject unknown fields.
+        let set_profile_bad = client
+            .call_raw(
+                "discs.setProfile",
+                json!({
+                    "commandId": CommandId::from(test_id(58)),
+                    "driveKey": "drive-0000000000000000",
+                    "reset": true,
+                    "futureProfileFlag": true,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_unknown_field_invalid(set_profile_bad, "futureProfileFlag");
+
+        let ripping_settings_bad = client
+            .call_raw(
+                "server.setSettings",
+                json!({
+                    "commandId": CommandId::from(test_id(59)),
+                    "ripping": {
+                        "autoLookup": false,
+                        "futureRippingFlag": 1,
+                    },
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_unknown_field_invalid(ripping_settings_bad, "futureRippingFlag");
+
+        // 5. Unknown future RPC method returns Unsupported.
         let unknown_method = client
             .call_raw("catalog.futureV15Method", json!({}))
             .await
