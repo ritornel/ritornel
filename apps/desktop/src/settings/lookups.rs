@@ -21,7 +21,7 @@ use ritornel_contract::{
 use super::act;
 use super::controls::{
     actions, boxed, chosen, clickable, group, grow, heading, label_value, note, problem, push, row,
-    sub, switch_row, switch_row_with, text_field,
+    sub, sub_wraps, switch_row, switch_row_with, text_field,
 };
 use super::model::{Busy, Group, Model, NO_LIBRARY_YET, Trouble, ask, key};
 use super::words::{self, Clock};
@@ -61,7 +61,7 @@ pub(super) struct Behind {
 
 impl Lookups {
     pub(super) fn new(cx: &mut Context<Model>) -> Self {
-        let token = cx.new(|cx| Field::new("Token", cx));
+        let token = cx.new(|cx| Field::new("Token", cx).secret());
         let typed = cx.subscribe(&token, |model: &mut Model, _, event, cx| match event {
             FieldEvent::Entered => model.save_token(cx),
             FieldEvent::Escaped => model.type_token(None, cx),
@@ -82,8 +82,9 @@ impl Lookups {
         }
     }
 
-    /// Forgets what a session that has ended said.
-    pub(super) fn forget(&mut self) {
+    /// Forgets what a session that has ended said, and what was typed for it.
+    pub(super) fn forget(&mut self, cx: &mut Context<Model>) {
+        self.token.update(cx, |token, cx| token.clear_quiet(cx));
         (self.list, self.coverage) = (None, None);
         (self.behind, self.typing) = (None, None);
         (self.following, self.read) = (None, None);
@@ -282,6 +283,7 @@ impl Model {
             page: None,
             _read: None,
         });
+        self.problems.remove(&Group::Coverage);
         cx.notify();
     }
 
@@ -290,6 +292,7 @@ impl Model {
             (behind.state, behind.page) = (Some(state), None);
             behind.cursors.clear();
             self.read_behind(cx);
+            cx.notify();
         }
     }
 
@@ -348,11 +351,6 @@ impl Model {
     }
 }
 
-/// Whether a call may change this, by what set it.
-fn is_free(set_by: &SetBy) -> bool {
-    matches!(set_by, SetBy::Default | SetBy::Call)
-}
-
 pub(super) fn render(
     model: &Model,
     entity: &Entity<Model>,
@@ -407,7 +405,7 @@ pub(super) fn render(
             .children(joined(said).map(sub)),
         Some(pause.into_any_element()),
         is_on,
-        may_set && is_free(&list.enabled.set_by),
+        may_set && list.enabled.set_by.is_mutable(),
         active,
         act(entity, move |model, _, cx| {
             let set = move |params: &mut SetProvidersParams| params.enabled = Some(!is_on);
@@ -426,6 +424,12 @@ pub(super) fn render(
         .child(heading("Services"))
         .child(boxed(rows))
         .children(problem_of(Group::Lookups))
+        .children(
+            model
+                .server(cx)
+                .filter(|net| net.is_satellite())
+                .map(|net| note(format!("{}.", words::managed_on_hub(net.hub_name())))),
+        )
         .child(note(
             "Services receive IDs, track lengths, album titles and artist names. \
              File names and paths stay on the server.",
@@ -439,8 +443,15 @@ pub(super) fn render(
             thousands(of.total.into())
         );
         let id = gpui::SharedString::from(format!("coverage-{}", measure.as_str()));
+        let left = words::left(of, clock);
         clickable(
-            label_value(words::measure(&measure), counts),
+            row()
+                .child(
+                    grow()
+                        .child(words::measure(&measure))
+                        .children(left.map(sub)),
+                )
+                .child(div().text_color(theme::dim()).child(counts)),
             id,
             act(entity, move |model, _, cx| {
                 model.open_measure(Some(measure.clone()), cx);
@@ -472,37 +483,35 @@ fn provider(
         key: of.key.clone(),
         ..ProviderChange::default()
     };
-    let action = if of.pause {
-        let resume = ProviderChange {
-            pause: Some(false),
-            ..change.clone()
-        };
-        let id = gpui::SharedString::from(format!("resume-{}", of.key));
-        let resume = push(
-            id,
-            "Resume",
+    let is_paused = of.pause;
+    let pause = ProviderChange {
+        pause: Some(!is_paused),
+        ..change.clone()
+    };
+    // There is nothing to pause of one that is off.
+    let pause = (is_paused || of.on.value).then(|| {
+        push(
+            gpui::SharedString::from(format!("pause-{}", of.key)),
+            if is_paused { "Resume" } else { "Pause" },
             may_set,
             act(entity, move |model, _, cx| {
-                model.set_provider(resume.clone(), cx).detach();
+                model.set_provider(pause.clone(), cx).detach();
             }),
-        );
-        Some(resume.into_any_element())
-    } else {
-        of.credential.as_ref().map(|held| {
-            let (key, id) = (of.key.clone(), format!("token-{}", of.key));
-            push(
-                gpui::SharedString::from(id),
-                "Token…",
-                may_set && is_free(&held.set_by),
-                act(entity, move |model, window, cx| {
-                    model.type_token(Some(key.clone()), cx);
-                    let field = model.lookups.token.clone();
-                    field.update(cx, |field, cx| field.focus_all(window, cx));
-                }),
-            )
-            .into_any_element()
-        })
-    };
+        )
+    });
+    let token = of.credential.as_ref().map(|held| {
+        let key = of.key.clone();
+        push(
+            gpui::SharedString::from(format!("token-{key}")),
+            "Token…",
+            may_set && held.set_by.is_mutable(),
+            act(entity, move |model, window, cx| {
+                model.type_token(Some(key.clone()), cx);
+                let field = model.lookups.token.clone();
+                field.update(cx, |field, cx| field.focus_all(window, cx));
+            }),
+        )
+    });
     let on = ProviderChange {
         on: Some(!of.on.value),
         ..change
@@ -511,10 +520,10 @@ fn provider(
         gpui::SharedString::from(format!("provider-{}", of.key)),
         grow()
             .child(of.name.clone())
-            .child(sub(words::provider(of, clock))),
-        action,
+            .child(sub_wraps(words::provider(of, clock))),
+        Some(actions().children(token).children(pause).into_any_element()),
         of.on.value,
-        may_set && is_free(&of.on.set_by),
+        may_set && of.on.set_by.is_mutable(),
         active,
         act(entity, move |model, _, cx| {
             model.set_provider(on.clone(), cx).detach();
@@ -539,7 +548,7 @@ fn by_names(of: &Provider, may_set: bool, active: bool, entity: &Entity<Model>) 
             .child(label)
             .children(words::set_by(&option.set_by).map(sub)),
         option.value,
-        may_set && is_free(&option.set_by),
+        may_set && option.set_by.is_mutable(),
         active,
         act(entity, move |model, _, cx| {
             model.set_provider(change.clone(), cx).detach();
@@ -646,14 +655,12 @@ fn render_behind(
         .subjects
         .iter()
         .map(|of| {
-            let said = [
-                of.artist.clone(),
-                of.failure.as_ref().map(|f| words::failure(f, clock)),
-            ];
+            let failure = of.failure.as_ref().map(|of| words::failure(of, clock));
             row().child(
                 grow()
                     .child(div().truncate().child(of.title.clone()))
-                    .children(joined(said).map(sub)),
+                    .children(of.artist.clone().map(sub))
+                    .children(failure.map(sub_wraps)),
             )
         })
         .collect();

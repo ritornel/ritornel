@@ -4,6 +4,7 @@
 use ritornel_engine::artwork::PersonId;
 
 use super::*;
+use crate::session::SessionGrant;
 
 /// Somebody that MusicBrainz credits.
 const WREN: &str = "0000000b-0000-4000-8000-000000000000";
@@ -162,6 +163,50 @@ async fn only_people_of_an_album_in_focus_are_looked_for() {
     assert_eq!(credited(&rig.credits(1)), credited(&after));
     rig.settled().await;
     assert_eq!(rig.fakes.asked_about_people(), (at_discogs, others));
+    rig.stop().await;
+}
+
+/// Each client has a session of its own. What only the one that goes had on screen is let go
+/// of before anything more is sent for it, and what the other has goes on.
+#[tokio::test]
+async fn portraits_end_with_the_last_focus_on_their_album() {
+    let fakes = Fakes::start();
+    fakes.credits(1, &[("producer", WREN, "Wren Calloway")], &[]);
+    fakes.credits(2, &[("producer", BRAM, "Bram Holt")], &[]);
+    fakes.knows(WREN, json!("Person"), Some("Q42"), None);
+    fakes.knows(BRAM, json!("Person"), Some("Q43"), None);
+    fakes.has_commons((1500, 900), &face());
+    let mut rig = Rig::started(2, fakes);
+    rig.settled().await;
+    let held = rig.fakes.wikimedia.hold("claims");
+    rig.focus(1);
+    let about = |id: &str| {
+        let seen = rig.fakes.musicbrainz.seen();
+        seen.iter().any(|seen| seen.path.contains(id))
+    };
+    until("asked about her", || !rig.fakes.wikimedia.seen().is_empty()).await;
+    let other = rig.core.open_session(SessionGrant::OWNER).unwrap();
+    other.greet();
+    let subject = json!({"subject": {"type": "album", "id": rig.tile(2)["ref"]["id"]}});
+    let request = Frame::Request(Request {
+        id: RequestId::Number(1),
+        method: "focus".to_owned(),
+        params: Some(subject),
+    });
+    rig.core.dispatch(&other, request).unwrap();
+    // Closing it ends its focus as saying so does.
+    let mut woken = rig.core.reconciler().woken();
+    woken.borrow_and_update();
+    rig.core.close_session(&rig.session);
+    assert!(woken.has_changed().unwrap());
+    drop(held);
+    until("found his", || rig.shown() == 1).await;
+    idle(&rig.core).await;
+    assert!(about(BRAM));
+    // Her item came, and neither the file that it names nor that picture was asked for.
+    assert!(about(WREN));
+    assert_eq!(rig.fakes.wikimedia.seen().len(), 1 + 3);
+    rig.core.close_session(&other);
     rig.stop().await;
 }
 

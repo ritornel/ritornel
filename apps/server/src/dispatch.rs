@@ -183,6 +183,7 @@ impl Drop for ScanGuard<'_> {
         {
             self.0.wake_color_fill();
             self.0.reconciler.wake_all();
+            self.0.provider_hints().changed();
         }
     }
 }
@@ -1580,7 +1581,7 @@ impl Core {
         session.close();
         self.player_disconnected(session);
         self.fanout.remove(session.id());
-        self.reconciler.focuses.set(session.id(), None);
+        self.set_focus(session.id(), None);
         self.media_tokens.revoke(session.id());
         lock(&self.sessions).open.remove(&session.id());
         if let Some(uplink) = self.uplink() {
@@ -1911,9 +1912,7 @@ impl Core {
         match routed {
             Routed::Forward(uplink, method_id, params) => {
                 let shared = self.open_session_arc(session)?;
-                if method_id == MethodId::Focus {
-                    shared.note_focus(params.as_ref());
-                }
+                note_focus(&shared, method_id, params.as_ref())?;
                 let out = uplink
                     .forward_async(&shared, method_id.info().name, params)
                     .await?;
@@ -2201,9 +2200,7 @@ impl Core {
         match self.admit_call(session, method, params)? {
             Routed::Forward(uplink, method_id, params) => {
                 let shared = self.open_session_arc(session)?;
-                if method_id == MethodId::Focus {
-                    shared.note_focus(params.as_ref());
-                }
+                note_focus(&shared, method_id, params.as_ref())?;
                 let out = uplink.forward(&shared, method_id.info().name, params)?;
                 self.after_forward(method_id);
                 Ok(out)
@@ -3505,6 +3502,18 @@ enum Routed {
     Satellite(Id, &'static str, Option<Value>),
     Player(Id, &'static str, Option<Value>),
     Local(MethodId, Option<Id>, Option<Value>),
+}
+
+/// Keeps what a client says it has on screen, for a new connection to the hub.
+fn note_focus(
+    session: &Session,
+    method_id: MethodId,
+    params: Option<&Value>,
+) -> Result<(), RpcError> {
+    if method_id == MethodId::Focus {
+        session.note_focus(read_params::<methods::Focus>(params.cloned())?.subject);
+    }
+    Ok(())
 }
 
 async fn run_async<M: Method, Fut>(

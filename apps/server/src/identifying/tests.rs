@@ -356,7 +356,7 @@ pub(crate) async fn idle(core: &Arc<Core>) {
         let is_stored = core.identifying().stores_at(true).is_none()
             || lock(&core.identifying().decided).retry_at.is_some()
             || core.is_scanning();
-        looked == 0 && is_stored && core.providers().gates().all(|(_, gate)| gate.is_idle())
+        looked == 0 && is_stored && core.providers().gates().values().all(|gate| gate.is_idle())
     };
     let mut looks = 0;
     // The first look has it take up what it was woken for.

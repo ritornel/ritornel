@@ -185,19 +185,27 @@ fn write(path: &Path, token: &SessionToken, published: &AtomicBool) -> io::Resul
     write_whole(path, token.expose(), &path.with_extension("tmp"), published)
 }
 
+/// The name that a provider's credential is written under before it is in place.
+fn unfinished(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    name.into()
+}
+
 /// Keeps the credential of a provider in a file that the OS user alone can read, in place
 /// of the one before.
 pub(crate) fn write_secret(path: &Path, secret: &str) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    write_whole(path, secret, Path::new(&temporary), &AtomicBool::new(false))
+    write_whole(path, secret, &unfinished(path), &AtomicBool::new(false))
 }
 
-/// Forgets the credential of a provider, if there is any.
+/// Forgets the credential of a provider, if there is any, and one that a crash left half
+/// written.
 pub(crate) fn remove_secret(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-        _ => {}
+    for path in [path, &unfinished(path)] {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
     if let Some(parent) = path.parent() {
         let _ = platform::sync_dir(parent);
@@ -249,6 +257,17 @@ mod tests {
     use super::*;
     use crate::platform::assert_private_mode;
     use crate::testing::Scratch;
+
+    #[test]
+    fn clearing_leaves_no_half_written_secret() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("discogs.token");
+        write_secret(&path, "FIRST").unwrap();
+        std::fs::write(unfinished(&path), "SECOND").unwrap();
+        remove_secret(&path).unwrap();
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        remove_secret(&path).unwrap();
+    }
 
     fn store() -> ServerStore {
         ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()

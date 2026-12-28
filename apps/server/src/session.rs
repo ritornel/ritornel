@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ritornel_contract::{
-    EVENT_METHOD, Event, Frame, Id, Notification, Permission, PermissionSet, TokenRole, Topic,
+    EVENT_METHOD, Event, Frame, Id, LibrarySubject, Notification, Permission, PermissionSet,
+    TokenRole, Topic,
 };
 use ritornel_engine::Client;
 use tokio::sync::{Notify, watch};
@@ -92,9 +93,9 @@ struct State {
     /// The unsent event behind each [`Queued::Event`].
     events: HashMap<(Option<Id>, Topic, String), Event>,
     closed: bool,
-    /// On a satellite, the params of the last `focus` that this client made, for a new
+    /// On a satellite, the subject of the last `focus` that this client made, for a new
     /// connection to the hub, which knows nothing of the one before.
-    focus: Option<serde_json::Value>,
+    focus: Option<LibrarySubject>,
     next_request: i64,
     pending: HashMap<i64, tokio::sync::oneshot::Sender<PlayerAnswer>>,
 }
@@ -358,14 +359,12 @@ impl Session {
     }
 
     /// Notes what this client last said that it has on screen.
-    pub(crate) fn note_focus(&self, params: Option<&serde_json::Value>) {
-        self.state().focus = params.cloned();
+    pub(crate) fn note_focus(&self, subject: Option<LibrarySubject>) {
+        self.state().focus = subject;
     }
 
-    /// The params of that, if it has anything there.
-    pub(crate) fn focus(&self) -> Option<serde_json::Value> {
-        let focus = self.state().focus.clone();
-        focus.filter(|params| params.get("subject").is_some_and(|of| !of.is_null()))
+    pub(crate) fn focus(&self) -> Option<LibrarySubject> {
+        self.state().focus
     }
 
     pub(crate) fn subscriptions(&self) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {

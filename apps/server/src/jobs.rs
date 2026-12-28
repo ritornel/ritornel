@@ -542,6 +542,30 @@ mod tests {
         (session, job_id)
     }
 
+    /// `library.coverage` is provisional until then, and nothing else tells.
+    #[test]
+    fn scan_that_changes_nothing_has_coverage_read_again() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let (session, _) = start_scan(&core, &root);
+        let is_provisional =
+            || call(&core, &session, "library.coverage", json!({}))["provisional"] == true;
+        let claimed = core.with_stores(|stores| stores.server().claim_job(id(5)).unwrap());
+        core.provider_hints().take_owed();
+        assert!(is_provisional());
+        let stop = Arc::new(AtomicBool::new(false));
+        scan_with(
+            &core,
+            claimed.flatten().unwrap(),
+            ScanSettings::default(),
+            &stop,
+            |_| {},
+        );
+        assert!(!is_provisional());
+        assert!(core.provider_hints().take_owed());
+    }
+
     #[test]
     fn a_scan_cancelled_before_commit_does_not_commit_the_prepared_step() {
         let (core, scratch) = crate::testing::core();

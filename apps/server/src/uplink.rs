@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use ritornel_client::contract::{
-    CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, HubStatus, Id, MIN_CONTRACT_VERSION,
-    Permission, PresenceHello, RpcError, ServerRole, Topic, TopicsParams,
+    CONTRACT_VERSION, ClientKind, ErrorCode, FocusParams, HelloParams, HubStatus, Id,
+    MIN_CONTRACT_VERSION, Permission, PresenceHello, RpcError, ServerRole, Topic, TopicsParams,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{Clock, HubLink, SessionToken};
@@ -895,10 +895,13 @@ impl Uplink {
     /// Says on a new connection what the client has on screen, which the hub forgot with the
     /// one before. Where the hub cannot be told, that is only asked about in its turn.
     async fn repeat_focus(&self, session: &Session, client: &Arc<Client>) {
-        let Some(focus) = session.focus() else {
+        let Some(subject) = session.focus() else {
             return;
         };
-        let (said, _) = self.ask_async(client, "focus", focus).await;
+        let params = serde_json::json!(FocusParams {
+            subject: Some(subject),
+        });
+        let (said, _) = self.ask_async(client, "focus", params).await;
         if let Err(error) = said {
             debug!(%error, "the hub was not told what a client has on screen");
         }
@@ -1081,7 +1084,7 @@ impl Uplink {
         if topics.is_empty() {
             return;
         }
-        if followed(session).is_empty() {
+        if !needs_hub(session) {
             lock(&self.cut.sessions).remove(&session.id());
         }
         let Some(client) = lock(&self.sessions).get(&session.id()).cloned() else {
@@ -1120,8 +1123,8 @@ impl Uplink {
             .collect();
         let mut restored = Vec::new();
         for session in cut.iter().filter_map(Weak::upgrade) {
-            // Closed, or no longer following the hub, since it was marked.
-            if session.is_closed() || followed(&session).is_empty() {
+            // Closed, or no longer in need of the hub, since it was marked.
+            if session.is_closed() || !needs_hub(&session) {
                 continue;
             }
             if self
@@ -1192,11 +1195,11 @@ impl Uplink {
     }
 }
 
-/// The sessions that follow the hub's events and need their upstream
-/// subscriptions restored and/or a downstream reconcile nudge after a hub
-/// connection drop (including when a forwarded retry opened a replacement
-/// connection before the old relay exited). They are restored when the hub
-/// begins to answer again, or at the next check while it answers, never at
+/// The sessions that need their connection to the hub, as they follow its events or have
+/// something in focus. Those here need their upstream subscriptions restored and/or a
+/// downstream reconcile nudge after a hub connection drop (including when a forwarded
+/// retry opened a replacement connection before the old relay exited). They are restored
+/// when the hub begins to answer again, or at the next check while it answers, never at
 /// once: a hub that closes each new connection is not dialled in a loop.
 #[derive(Debug, Default)]
 struct Cut {
@@ -1205,10 +1208,10 @@ struct Cut {
 
 impl Cut {
     /// Marks `session` to be subscribed when the hub next answers, if it
-    /// is open and follows the hub's events.
+    /// is open and [needs the hub](needs_hub).
     fn mark(&self, session: &Arc<Session>) {
         let mut cut = lock(&self.sessions);
-        if !session.is_closed() && !followed(session).is_empty() {
+        if !session.is_closed() && needs_hub(session) {
             cut.insert(session.id(), Arc::downgrade(session));
         }
     }
@@ -1234,6 +1237,12 @@ fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
         }
     }
     groups
+}
+
+/// Whether the hub is to know of a session also while it makes no call: by the topics that
+/// it follows, or by what it has on screen.
+fn needs_hub(session: &Session) -> bool {
+    !followed(session).is_empty() || session.focus().is_some()
 }
 
 /// Hands the hub's events on one connection to the session it is for,
@@ -2266,13 +2275,30 @@ mod relay_tests {
         let client = Arc::new(Client::over_memory(to_hub, from_hub));
         let session = Session::new(7, SessionGrant::OWNER);
         uplink.repeat_focus(&session, &client).await;
-        let shown = json!({"subject": {"type": "artist", "id": "invented"}});
-        session.note_focus(Some(&shown));
+        let shown = ritornel_contract::LibrarySubject::Artist {
+            id: ritornel_contract::Id::from_bytes([1; 16]).into(),
+        };
+        session.note_focus(Some(shown));
         uplink.repeat_focus(&session, &client).await;
-        session.note_focus(Some(&json!({ "subject": null })));
+        session.note_focus(None);
         uplink.repeat_focus(&session, &client).await;
         drop(client);
-        assert_eq!(hub.await.unwrap(), [("focus".to_owned(), Some(shown))]);
+        let said = json!({ "subject": shown });
+        assert_eq!(hub.await.unwrap(), [("focus".to_owned(), Some(said))]);
+    }
+
+    /// Its client may follow nothing, and make no call for as long as the page is open.
+    #[test]
+    fn session_with_a_focus_alone_is_connected_again() {
+        let cut = super::Cut::default();
+        let session = Arc::new(crate::session::Session::new(7, SessionGrant::OWNER));
+        cut.mark(&session);
+        assert!(super::lock(&cut.sessions).is_empty());
+        session.note_focus(Some(ritornel_contract::LibrarySubject::Artist {
+            id: ritornel_contract::Id::from_bytes([1; 16]).into(),
+        }));
+        cut.mark(&session);
+        assert_eq!(super::lock(&cut.sessions).len(), 1);
     }
 
     #[tokio::test]

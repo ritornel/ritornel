@@ -1501,6 +1501,7 @@ mod tests {
             let mut lookup = Lookup {
                 client: &client,
                 place,
+                allowed: None,
             };
             let page = path(MOSS, 1);
             client.operation(lookup.get(&page, 1024)).await.map(|_| 1)

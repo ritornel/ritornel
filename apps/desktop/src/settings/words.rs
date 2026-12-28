@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use ritornel_contract::{
-    CoverageFailure, CoverageMeasure, CoverageState, CredentialState, ImagesImported,
+    CoverageFailure, CoverageMeasure, CoverageOf, CoverageState, CredentialState, ImagesImported,
     ImportSchedule, Job, JobState, Provider, ProviderCapability, ProviderWaitCause, ScanSummary,
     SetBy, TimeZonePeriod, WatchState, WatchedFolder, WatchedKind,
 };
@@ -20,14 +20,21 @@ use crate::words::thousands;
 
 /// What gave a setting that a call may not change.
 pub(super) fn set_by(set_by: &SetBy) -> Option<String> {
-    let place = match set_by {
-        SetBy::Default | SetBy::Call => return None,
-        SetBy::File => "in config.toml",
-        SetBy::Environment => "in the server’s environment",
-        SetBy::Flag => "on the server’s command line",
-        SetBy::Unrecognized(_) => "on the server",
-    };
-    Some(format!("Set {place}"))
+    match set_by {
+        SetBy::File => Some("Set in config.toml".to_owned()),
+        of => place(of).map(|at| format!("Set {at}")),
+    }
+}
+
+/// Where something is that a call may not change.
+fn place(set_by: &SetBy) -> Option<&'static str> {
+    match set_by {
+        SetBy::Default | SetBy::Call => None,
+        SetBy::File => Some("in the server’s data folder"),
+        SetBy::Environment => Some("in the server’s environment"),
+        SetBy::Flag => Some("on the server’s command line"),
+        SetBy::Unrecognized(_) => Some("on the server"),
+    }
 }
 
 /// A word this version does not know, as it came.
@@ -51,7 +58,7 @@ pub(super) fn provider(of: &Provider, clock: &Clock) -> String {
     }
     said.extend(of.credential.as_ref().and_then(|held| {
         Some(match &held.state {
-            CredentialState::Set => return None,
+            CredentialState::Set => return place(&held.set_by).map(|at| format!("Token {at}")),
             CredentialState::None => "Token missing".to_owned(),
             CredentialState::Unusable => "Token unreadable".to_owned(),
             CredentialState::Refused => "Token refused".to_owned(),
@@ -62,6 +69,8 @@ pub(super) fn provider(of: &Provider, clock: &Clock) -> String {
         let at = until(wait.ends_at_ms, clock);
         match wait.cause {
             ProviderWaitCause::Search => format!("Searches resume {at}"),
+            ProviderWaitCause::Global => format!("Rate limited · Next try {at}"),
+            ProviderWaitCause::Hub => format!("Not answering · Next try {at}"),
             _ => format!("Next try {at}"),
         }
     }));
@@ -95,7 +104,11 @@ pub(super) fn state(state: &CoverageState, of: &CoverageMeasure) -> String {
         CoverageState::Waiting => "Not looked up yet",
         CoverageState::Failed => "Failed",
         CoverageState::Paused => "Paused",
-        CoverageState::Blocked => "Needs a match first",
+        CoverageState::Blocked => match of {
+            CoverageMeasure::Identification => "Not enough to look up",
+            CoverageMeasure::Portraits | CoverageMeasure::Headers => "Needs an artist ID",
+            _ => "Needs a match first",
+        },
         CoverageState::NoCredential => "Token missing",
         CoverageState::CredentialRefused => "Token refused",
         CoverageState::Off => "Lookups off",
@@ -105,6 +118,14 @@ pub(super) fn state(state: &CoverageState, of: &CoverageMeasure) -> String {
         CoverageState::Unrecognized(word) => return spaced(word),
     };
     said.to_owned()
+}
+
+/// How many are still to be looked up, and when those that failed are.
+pub(super) fn left(of: &CoverageOf, clock: &Clock) -> Option<String> {
+    let left = thousands(of.outstanding.into());
+    let next = |at| format!("{left} to look up · Next try {}", until(at, clock));
+    let left = (of.outstanding > 0).then(|| format!("{left} to look up"));
+    left.map(|left| of.earliest_retry_at_ms.map_or(left, next))
 }
 
 /// Why the last try failed, and when the next one is.
@@ -635,8 +656,8 @@ mod tests {
         });
         assert_eq!(
             provider(&of, &clock()),
-            "Credits, Covers · Paused · Token refused · Next try today at 16:30 · \
-             Set in config.toml"
+            "Credits, Covers · Paused · Token refused · Not answering · Next try today at \
+             16:30 · Set in config.toml"
         );
     }
 
@@ -652,6 +673,53 @@ mod tests {
         let absent = CoverageState::Absent;
         assert_eq!(state(&absent, &CoverageMeasure::Identification), "No match");
         assert_eq!(state(&absent, &CoverageMeasure::Covers), "Nothing found");
+        let blocked = |of| state(&CoverageState::Blocked, &of);
+        assert_eq!(
+            blocked(CoverageMeasure::Identification),
+            "Not enough to look up"
+        );
+        assert_eq!(blocked(CoverageMeasure::Headers), "Needs an artist ID");
+        assert_eq!(blocked(CoverageMeasure::Credits), "Needs a match first");
+    }
+
+    #[test]
+    fn coverage_line_says_what_is_left() {
+        let mut of: CoverageOf = serde_json::from_value(serde_json::json!({
+            "measure": "covers", "unit": "release", "total": 1200, "covered": 1, "outstanding": 0,
+            "states": [], "providers": [],
+        }))
+        .unwrap_or_else(|error| unreachable!("a measure: {error}"));
+        assert_eq!(left(&of, &clock()), None);
+        of.outstanding = 1199;
+        assert_eq!(left(&of, &clock()).as_deref(), Some("1,199 to look up"));
+        of.earliest_retry_at_ms = u64::try_from(utc(2026, 11, 17, 16, 30)).ok();
+        assert_eq!(
+            left(&of, &clock()).as_deref(),
+            Some("1,199 to look up · Next try today at 16:30")
+        );
+    }
+
+    /// The button for it is off then.
+    #[test]
+    fn provider_says_where_its_token_is_that_a_call_may_not_change() {
+        let of = |set_by: &str| -> String {
+            let of = serde_json::from_value(serde_json::json!({
+                "key": "discogs", "name": "Discogs", "capabilities": ["credits"],
+                "on": {"value": true, "setBy": "default"}, "url": {"setBy": "default"},
+                "credential": {"state": "set", "setBy": set_by}, "paceMs": 1100, "options": {},
+                "pause": false, "waits": [], "active": [],
+            }));
+            provider(
+                &of.unwrap_or_else(|error| unreachable!("{error}")),
+                &clock(),
+            )
+        };
+        assert_eq!(of("call"), "Credits");
+        assert_eq!(
+            of("environment"),
+            "Credits · Token in the server’s environment"
+        );
+        assert_eq!(of("file"), "Credits · Token in the server’s data folder");
     }
 
     /// 17 November 2026, 15:00 in London.

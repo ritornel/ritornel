@@ -153,8 +153,10 @@ async fn client_is_kept_unless_its_credential_is_another() {
     let hub = Hub::new(&run, Scratch::new());
     let gate = || {
         let providers = hub.core.providers();
-        let gate = providers.gates().find(|(key, _)| *key == "discogs");
-        gate.map(|(_, gate)| std::ptr::from_ref(gate).addr())
+        let gates = providers.gates();
+        gates
+            .get("discogs")
+            .map(|gate| std::ptr::from_ref(*gate).addr())
     };
     assert_eq!(gate(), None);
     hub.set_one(json!({"key": "discogs", "credential": "FIRST"}))
@@ -174,7 +176,46 @@ async fn client_is_kept_unless_its_credential_is_another() {
         .unwrap();
     assert_eq!(hub.provider("discogs")["credential"]["state"], "set");
     let providers = hub.core.providers();
-    assert!(providers.gates().all(|(_, gate)| gate.is_bound()));
+    assert!(providers.gates().values().all(|gate| gate.is_bound()));
+}
+
+/// What cannot be kept changes nothing: the token of before is still asked with.
+#[tokio::test]
+async fn credential_that_cannot_be_kept_leaves_the_one_before() {
+    let fake = FakeMusicBrainz::start();
+    let hub = Hub::new(&run(&fake), Scratch::new());
+    hub.set_one(json!({"key": "discogs", "credential": "FIRST"}))
+        .unwrap();
+    let discogs = || {
+        let providers = hub.core.providers();
+        let sources = &providers.credits.as_ref().unwrap().sources;
+        let discogs = sources.iter().find(|of| of.description().key == "discogs");
+        Arc::as_ptr(discogs.unwrap()).addr()
+    };
+    let before = discogs();
+    // Nothing can take the place of a folder that holds something.
+    let file = hub.dir.path().join("discogs.token");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("in"), "").unwrap();
+    let second =
+        json!({"globalPause": true, "providers": [{"key": "discogs", "credential": "SECOND"}]});
+    let (why, _) = hub.set_as(9, second.clone()).unwrap_err();
+    assert!(why.contains("could not be kept"), "{why}");
+    assert_eq!(discogs(), before);
+    assert_eq!(
+        hub.call("providers.list", json!({})).unwrap()["globalPause"],
+        false
+    );
+    // The same call does all of it once it can.
+    std::fs::remove_dir_all(&file).unwrap();
+    hub.set_as(9, second).unwrap();
+    assert_ne!(discogs(), before);
+    assert_eq!(hub.file("discogs.token").as_deref(), Some("SECOND\n"));
+    assert_eq!(
+        hub.call("providers.list", json!({})).unwrap()["globalPause"],
+        true
+    );
 }
 
 #[tokio::test]

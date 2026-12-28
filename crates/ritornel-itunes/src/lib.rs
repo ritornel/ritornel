@@ -20,10 +20,9 @@
 
 mod names;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ritornel_source::client::{Client, Habits};
+use ritornel_source::client::{Client, Habits, Switch};
 use ritornel_source::{
     BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
     Priority,
@@ -65,7 +64,7 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 #[derive(Debug)]
 pub struct ITunes {
     client: Client,
-    by_names: AtomicBool,
+    by_names: Switch,
 }
 
 impl ITunes {
@@ -81,7 +80,7 @@ impl ITunes {
         let client = Client::new(&DESCRIPTION, BASE_URL, None)?.with(HABITS);
         Ok(Self {
             client,
-            by_names: AtomicBool::new(by_names),
+            by_names: Switch::new(by_names),
         })
     }
 
@@ -97,13 +96,14 @@ impl ITunes {
         let client = Client::on_loopback(&description, url, None)?.with(HABITS);
         Ok(Self {
             client,
-            by_names: AtomicBool::new(by_names),
+            by_names: Switch::new(by_names),
         })
     }
 
-    /// Has it asked by names too from now on, or no more.
+    /// Has it asked by names too from now on, or no more. A search that is queued or to be
+    /// sent again is then broken off, and one by a barcode goes on.
     pub fn search_by_names(&self, by_names: bool) {
-        self.by_names.store(by_names, Ordering::Relaxed);
+        self.by_names.set(by_names);
     }
 
     /// The request that a key makes, if iTunes is asked by it.
@@ -116,7 +116,7 @@ impl ITunes {
             }
             PictureKey::Names { artist, title } => {
                 let (artist, title) = (artist.trim(), title.trim());
-                if !self.by_names.load(Ordering::Relaxed) || artist.is_empty() || title.is_empty() {
+                if !self.by_names.is_on() || artist.is_empty() || title.is_empty() {
                     return None;
                 }
                 query.append_pair("term", &format!("{artist} {title}"));
@@ -134,11 +134,11 @@ impl ITunes {
         let path = self.path(key).ok_or_else(|| {
             Error::source("iTunes is asked here only by a barcode, or by an artist and a title")
         })?;
-        let reply = self
-            .client
-            .join(priority)
-            .get(&path, MAX_REPLY_BYTES)
-            .await?;
+        let mut lookup = self.client.join(priority);
+        if matches!(key, PictureKey::Names { .. }) {
+            lookup = lookup.only_while(&self.by_names);
+        }
+        let reply = lookup.get(&path, MAX_REPLY_BYTES).await?;
         if reply.status != 200 {
             return Err(Error::source(format!("iTunes failed ({})", reply.status)));
         }

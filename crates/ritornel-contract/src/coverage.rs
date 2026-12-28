@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ArtistId, Id, ReleaseGroupId, ReleaseId};
+use crate::{ArtistId, ReleaseGroupId, ReleaseId};
 
 /// How many subjects `library.coverageSubjects` gives when no limit is.
 pub const DEFAULT_COVERAGE_SUBJECTS: u32 = 50;
@@ -35,13 +35,13 @@ pub enum LibrarySubject {
     },
 }
 
-impl LibrarySubject {
-    /// The ID, whichever kind it is.
-    pub fn id(self) -> Id {
+impl std::fmt::Display for LibrarySubject {
+    /// Writes its ID.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Album { id } => id.into(),
-            Self::Artist { id } => id.into(),
-            Self::Release { id } => id.into(),
+            Self::Album { id } => id.fmt(f),
+            Self::Artist { id } => id.fmt(f),
+            Self::Release { id } => id.fmt(f),
         }
     }
 }

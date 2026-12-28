@@ -36,20 +36,20 @@ fn own_picture_is_covered_while_a_better_one_is_looked_for() {
         retry_at: None,
     };
     for state in every_state().filter(|state| *state != CoverageState::Fetched) {
-        let far = picture(OwnPicture::Local, Some(looked_for(state)), true);
+        let far = picture(OwnPicture::Local, Some(looked_for(state)), None);
         assert_eq!((far.state, far.is_left), (CoverageState::Local, true));
     }
     let better = picture(
         OwnPicture::Local,
         Some(looked_for(CoverageState::Fetched)),
-        true,
+        None,
     );
     assert_eq!(better.state, CoverageState::Fetched);
     // What a listener chose ends the search.
     let chosen = picture(
         OwnPicture::Chosen,
         Some(looked_for(CoverageState::Waiting)),
-        true,
+        None,
     );
     assert_eq!(
         (chosen.state, chosen.is_left),
@@ -100,4 +100,62 @@ fn focus_is_a_sessions_own_and_goes_with_it() {
     assert_eq!(core.reconciler().focuses.of(first.id()), None);
     assert_eq!(core.reconciler().focuses.of(second.id()), Some(on));
     assert_eq!(say(&second, serde_json::json!({})), None);
+}
+
+/// Nobody has said that there is none where nobody can be asked.
+#[test]
+fn picture_says_why_nobody_is_asked() {
+    let far = |state| Far {
+        state,
+        is_left: false,
+        retry_at: None,
+    };
+    let why = CoverageState::NoCredential;
+    for found in [
+        CoverageState::Absent,
+        CoverageState::Blocked,
+        CoverageState::Off,
+    ] {
+        let picture = |why| picture(OwnPicture::None, Some(far(found.clone())), why).state;
+        assert_eq!(picture(Some(&why)), why);
+        assert_eq!(picture(None), found);
+    }
+    for (own, state) in [
+        (OwnPicture::Local, CoverageState::Local),
+        (OwnPicture::Chosen, CoverageState::Chosen),
+        (OwnPicture::None, why.clone()),
+    ] {
+        assert_eq!(picture(own, None, Some(&why)).state, state);
+    }
+    // One that shows still does.
+    let shown = picture(
+        OwnPicture::None,
+        Some(far(CoverageState::Fetched)),
+        Some(&why),
+    );
+    assert_eq!(shown.state, CoverageState::Fetched);
+    let unknown = picture(OwnPicture::None, None, None);
+    assert_eq!(unknown.state, CoverageState::Blocked);
+}
+
+/// A satellite would say it again on each new connection to its hub.
+#[test]
+fn focus_that_cannot_be_read_is_not_kept() {
+    use crate::dispatch::{MethodId, note_focus};
+
+    let session = Session::new(1, crate::session::SessionGrant::OWNER);
+    let subject = serde_json::json!({"type": "tin", "id": 1});
+    let params = serde_json::json!({ "subject": subject });
+    assert!(note_focus(&session, MethodId::Focus, Some(&params)).is_err());
+    assert_eq!(session.focus(), None);
+    let on = LibrarySubject::Album {
+        id: Id::from_bytes([1; 16]).into(),
+    };
+    let params = serde_json::json!({ "subject": on });
+    note_focus(&session, MethodId::AlbumsGet, Some(&params)).unwrap();
+    assert_eq!(session.focus(), None);
+    note_focus(&session, MethodId::Focus, Some(&params)).unwrap();
+    assert_eq!(session.focus(), Some(on));
+    note_focus(&session, MethodId::Focus, None).unwrap();
+    assert_eq!(session.focus(), None);
 }

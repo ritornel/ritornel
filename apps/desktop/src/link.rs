@@ -185,8 +185,9 @@ pub(crate) struct Link {
     watching: Option<Task<()>>,
     /// The album or artist whose page is on screen.
     in_view: Option<LibrarySubject>,
-    /// What this session was last told of it.
-    told: Option<LibrarySubject>,
+    /// What this session was last told of it. `None` where that is not known, as after a
+    /// call that failed.
+    told: Option<Option<LibrarySubject>>,
     telling: Option<Task<()>>,
 }
 
@@ -228,7 +229,7 @@ impl Link {
             preparing: None,
             watching: None,
             in_view: None,
-            told: None,
+            told: Some(None),
             telling: None,
         }
     }
@@ -509,17 +510,20 @@ impl Link {
             return;
         };
         let subject = self.in_view;
-        if self.telling.is_some() || self.told == subject || !net.client.can::<Focus>() {
+        if self.telling.is_some() || self.told == Some(subject) || !net.client.can::<Focus>() {
             return;
         }
         let client = Arc::clone(&net.client);
         let call = rt().spawn(async move { client.call::<Focus>(&FocusParams { subject }).await });
         self.telling = Some(cx.spawn(async move |link, cx| {
-            // One that fails is not sent again: it only sets what is asked first.
-            let _ = call.await;
+            let is_told = matches!(call.await, Ok(Ok(_)));
             let _ = link.update(cx, |link, cx| {
-                (link.told, link.telling) = (subject, None);
-                link.tell_focus(cx);
+                (link.told, link.telling) = (is_told.then_some(subject), None);
+                // One that failed is said again once the server restates itself or
+                // another page is shown, and not at once.
+                if is_told || link.in_view != subject {
+                    link.tell_focus(cx);
+                }
             });
         }));
     }
@@ -580,7 +584,7 @@ impl Link {
         self.preparing = None;
         self.say_when_quiet_ends(&net, cx);
         // A new session has nothing in view until it is told.
-        (self.told, self.telling) = (None, None);
+        (self.told, self.telling) = (Some(None), None);
         self.tell_focus(cx);
         cx.emit(LinkEvent::Connected(net));
         cx.notify();

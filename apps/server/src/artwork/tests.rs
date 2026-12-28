@@ -297,7 +297,9 @@ impl Rig {
     fn over(fakes: Fakes, lookups: Lookups, policy: &str, write: impl FnOnce(&Path)) -> Self {
         let scratch = Scratch::new();
         write(&scratch.path().join("music"));
-        let services = fakes.services(lookups, policy);
+        let mut services = fakes.services(lookups, policy);
+        let providers = std::mem::take(&mut services.providers);
+        services.providers = providers.keeping_credentials_in(scratch.path().to_owned());
         let (core, scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
         Self {
             core,
@@ -388,6 +390,13 @@ impl Rig {
             panic!("a request gets a response");
         };
         response.outcome
+    }
+
+    /// Sets one of the providers otherwise, as a client does.
+    fn sets(&self, provider: Value) {
+        let id = CommandId::from(self.core.new_id().unwrap());
+        let params = json!({"commandId": id, "providers": [provider]});
+        self.call("providers.set", params);
     }
 
     /// The album number `n` on the wall.

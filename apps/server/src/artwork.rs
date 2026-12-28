@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ritornel_contract::{AlbumRef, CoverageState};
+use ritornel_contract::{AlbumRef, CoverageState, LibrarySubject};
 use ritornel_engine::artist_links::{links_in as artist_links_in, store_links};
 use ritornel_engine::artwork::{
     AlbumCoverInput, Answer, ArtistInput, ArtworkAnswer, ArtworkKey, ArtworkOf, ArtworkOffer,
@@ -76,7 +76,7 @@ impl ArtworkServices {
 
     /// Those that are asked for a picture of this role. A build without a face
     /// detector asks nobody for one of an artist.
-    fn sources_for(&self, role: ArtworkRole) -> &[Arc<dyn PictureSource>] {
+    pub(crate) fn sources_for(&self, role: ArtworkRole) -> &[Arc<dyn PictureSource>] {
         if role == ArtworkRole::Cover || self.cuts_artists {
             return &self.sources;
         }
@@ -881,21 +881,22 @@ pub(crate) fn far(
 }
 
 /// Whoever is credited on an album that is in view and has no portrait, in the order of its
-/// page. Nobody else is looked for.
+/// page, with the focuses that they are looked for because of. Nobody else is looked for.
 fn people_in_view(
     core: &Core,
     library: &LibraryStore,
     services: &ArtworkServices,
-) -> Result<Vec<ArtworkOf>, Error> {
-    let mut people = Vec::new();
+) -> Result<Vec<(ArtworkOf, Vec<LibrarySubject>)>, Error> {
+    let mut people: Vec<(ArtworkOf, Vec<LibrarySubject>)> = Vec::new();
     if services.sources_for(ArtworkRole::Person).is_empty() {
         return Ok(people);
     }
-    for album in &core.reconciler().focuses.view().albums {
-        for person in core.people_without_portrait(library, *album)? {
+    for (subject, album) in core.reconciler().focuses.view().albums {
+        for person in core.people_without_portrait(library, album)? {
             let person = ArtworkOf::Person(person);
-            if !people.contains(&person) {
-                people.push(person);
+            match people.iter_mut().find(|(of, _)| *of == person) {
+                Some((_, subjects)) => subjects.push(subject),
+                None => people.push((person, vec![subject])),
             }
         }
     }
@@ -922,8 +923,9 @@ fn next_for(
 #[derive(Debug)]
 pub(crate) enum Search {
     /// This album, artist or person, as far as this service can be asked, or for what is
-    /// done here.
-    For(String, Box<Wanted>),
+    /// done here. Somebody who is only credited is looked for because of these focuses, and
+    /// for as long as one of them lasts. There are none of anything else.
+    For(String, Box<Wanted>, Vec<LibrarySubject>),
     /// The one that a listener picked.
     Pick(MissingPick),
 }
@@ -944,7 +946,10 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         let roles = ArtworkRole::OF_LIBRARY.into_iter();
         let surveys = roles.map(|role| survey(core, library, services, role));
         let people = people_in_view(core, library, services)?.into_iter();
-        let people = people.map(|of| next_for(core, library, services, of));
+        let people = people.map(|(of, subjects)| {
+            let next = next_for(core, library, services, of)?;
+            Ok(next.map(|next| (next, subjects)))
+        });
         Ok::<_, Error>((
             library.missing_picks()?,
             surveys.collect::<Result<Vec<_>, _>>()?,
@@ -952,9 +957,10 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         ))
     });
     let (picks, surveys, people) = survey.transpose()?.unwrap_or_default();
-    let push = |plan: &mut Plan, step: &Step, wanted: Wanted| {
+    let push = |plan: &mut Plan, step: &Step, wanted: Wanted, because_of| {
         plan.push_first(step.service(), || {
-            let search = Search::For(step.service().to_owned(), Box::new(wanted));
+            let service = step.service().to_owned();
+            let search = Search::For(service, Box::new(wanted), because_of);
             Task::Picture(Box::new(search))
         });
     };
@@ -996,19 +1002,19 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         .into_iter()
         .partition(|(_, _, wanted)| view.has(wanted.of()));
     for (_, step, wanted) in in_view {
-        push(&mut plan, &step, wanted);
+        push(&mut plan, &step, wanted, Vec::new());
     }
     // The people of an album that is in view go after its cover, and before the rest.
-    for (wanted, next) in people.into_iter().flatten() {
+    for ((wanted, next), subjects) in people.into_iter().flatten() {
         match next {
-            Next::Do(step) => push(&mut plan, &step, wanted),
+            Next::Do(step) => push(&mut plan, &step, wanted, subjects),
             Next::Until(at) => plan.waits_until(at),
             // They have one by now, or nobody has any.
             Next::Paused | Next::Identify | Next::Nothing(_) => {}
         }
     }
     for (_, step, wanted) in others {
-        push(&mut plan, &step, wanted);
+        push(&mut plan, &step, wanted, Vec::new());
     }
     Ok(plan)
 }
@@ -1054,16 +1060,25 @@ pub(crate) async fn follow(core: Arc<Core>) {
     }
 }
 
-// Only what is looked for in the background gives way to a listener who looks. Withdraw
-// queued sends at admission without discarding an in-flight reply.
-tokio::task_local! {
-    static LOOKS: watch::Receiver<usize>;
+/// What a search in the background goes on for.
+struct Grounds {
+    /// It gives way to a listener who looks.
+    looks: watch::Receiver<usize>,
+    /// It ends with the last of these focuses, if it is because of any.
+    because_of: Vec<LibrarySubject>,
 }
 
-pub(crate) fn superseded() -> bool {
-    LOOKS
-        .try_with(|looks| looks.has_changed().unwrap_or(true))
-        .unwrap_or(false)
+// Withdraw queued sends at admission without discarding an in-flight reply.
+tokio::task_local! {
+    static GROUNDS: Grounds;
+}
+
+pub(crate) fn superseded(core: &Core) -> bool {
+    let is_over = |of: &Grounds| {
+        let is_in_focus = || core.reconciler().focuses.has_any(&of.because_of);
+        of.looks.has_changed().unwrap_or(true) || !of.because_of.is_empty() && !is_in_focus()
+    };
+    GROUNDS.try_with(is_over).unwrap_or(false)
 }
 
 /// Looks for one picture, for as long as its service is the one to ask.
@@ -1076,18 +1091,29 @@ pub(crate) async fn carry(core: &Arc<Core>, search: Search) -> Result<bool, Erro
     if *looks.borrow() > 0 {
         return Ok(true);
     }
+    let because_of = match &search {
+        Search::For(_, _, because_of) => because_of.clone(),
+        Search::Pick(_) => Vec::new(),
+    };
     let asking = Asking {
         core,
         services,
-        priority: Priority::Background,
+        priority: match because_of.is_empty() {
+            true => Priority::Background,
+            false => Priority::InView,
+        },
     };
     let done = async {
         match search {
             Search::Pick(pick) => asking.fetch_pick(pick).await,
-            Search::For(service, wanted) => asking.look_for(&service, *wanted).await,
+            Search::For(service, wanted, _) => {
+                // What is set otherwise meanwhile is planned again with who is asked then.
+                let is_current = || Arc::ptr_eq(&providers, &core.providers());
+                asking.look_for(&service, *wanted, is_current).await
+            }
         }
     };
-    LOOKS.scope(looks, done).await?;
+    GROUNDS.scope(Grounds { looks, because_of }, done).await?;
     Ok(true)
 }
 
@@ -1100,7 +1126,12 @@ struct Asking<'a> {
 }
 
 impl Asking<'_> {
-    async fn look_for(&self, service: &str, mut wanted: Wanted) -> Result<(), Error> {
+    async fn look_for(
+        &self,
+        service: &str,
+        mut wanted: Wanted,
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), Error> {
         let Self { core, services, .. } = *self;
         // The other picture of the artist may have come with an answer for this one, and
         // what they link to with one for whoever is credited by the same ID.
@@ -1109,15 +1140,18 @@ impl Asking<'_> {
                 Next::Do(step) if ["", service].contains(&step.service()) => step,
                 _ => return Ok(()),
             };
-            if core.is_stopping() || superseded() {
+            if core.is_stopping() || superseded(core) || !is_current() {
                 return Ok(());
             }
             let mut asking = *self;
             if core.reconciler().focuses.view().has(wanted.of()) {
                 asking.priority = Priority::InView;
             }
-            asking.take(&wanted, *step).await?;
+            let may_go_on = asking.take(&wanted, *step).await?;
             core.provider_hints().changed();
+            if !may_go_on {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -1149,7 +1183,10 @@ impl Asking<'_> {
         done.await.flatten().transpose()
     }
 
-    async fn take(&self, wanted: &Wanted, step: Step) -> Result<(), Error> {
+    /// Takes one step. Says whether the next may be taken by the same services: not once a
+    /// request is held for as long as nothing is set otherwise, as that is no failure and
+    /// would be made again at once.
+    async fn take(&self, wanted: &Wanted, step: Step) -> Result<bool, Error> {
         let of = wanted.of();
         let attempts = &self.core.reconciler().attempts;
         match step {
@@ -1159,7 +1196,7 @@ impl Asking<'_> {
             }
             Step::Ask(key) => {
                 let Some(source) = self.services.by_key(of.role(), &key.key.source) else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 let need = wanted.offers_need(&key.asked_by());
                 // It is the same answer for the other picture of an artist.
@@ -1168,6 +1205,7 @@ impl Asking<'_> {
                     ..need.clone()
                 });
                 let needs = other.into_iter().chain([need]);
+                let mut may_go_on = true;
                 match self.request(source.offers(&key.by, self.priority)).await {
                     Some(Ok(offers)) => {
                         self.keep(wanted, &key, &offers).await?;
@@ -1177,16 +1215,17 @@ impl Asking<'_> {
                     }
                     Some(Err(error)) => {
                         for need in needs {
-                            self.came_to_nothing(&need, &error).await;
+                            may_go_on = self.came_to_nothing(&need, &error).await;
                         }
                     }
                     None => {}
                 }
-                Ok(())
+                Ok(may_go_on)
             }
             Step::Keep(key) => {
                 let told = key.told.as_deref().unwrap_or_default();
-                self.keep(wanted, &key, told).await
+                self.keep(wanted, &key, told).await?;
+                Ok(true)
             }
             Step::Download(key, offer) => self.download(wanted, key, offer).await,
             Step::Show(offer) => {
@@ -1199,11 +1238,12 @@ impl Asking<'_> {
                     let need = wanted.download_need(&offer.by, &offer.reference);
                     attempts.put_off(&need, Instant::now() + RETRY_AFTER);
                 }
-                Ok(())
+                Ok(true)
             }
             Step::Hide(shown) => {
                 let hide = self.library(move |_, _, library| library.hide_artwork(of, shown));
-                hide.await.map(drop)
+                hide.await?;
+                Ok(true)
             }
         }
     }
@@ -1222,14 +1262,17 @@ impl Asking<'_> {
     }
 
     /// Notes that a request gave nothing. One on hold is no failure of the album's or the
-    /// artist's.
-    async fn came_to_nothing(&self, need: &Need, error: &SourceError) {
+    /// artist's. Says whether anything says when it may be made again.
+    async fn came_to_nothing(&self, need: &Need, error: &SourceError) -> bool {
         let attempts = &self.core.reconciler().attempts;
         if !error.is_held() {
             attempts.failed(self.core, need, error.to_string()).await;
         } else if let Some(wait) = error.retry_after() {
             attempts.put_off(need, Instant::now() + wait);
+        } else {
+            return false;
         }
+        true
     }
 
     /// Notes that a file came, whatever is made of it. A cache that is full may let go of it
@@ -1249,9 +1292,9 @@ impl Asking<'_> {
         need: &Need,
         source: &'static str,
         artist: Identifier,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let Some(links) = &self.services.links else {
-            return Ok(());
+            return Ok(true);
         };
         let id = ExternalId::new(&artist.scheme, &artist.value);
         match self.request(links.links(&id, self.priority)).await {
@@ -1262,9 +1305,9 @@ impl Asking<'_> {
                 let attempts = &self.core.reconciler().attempts;
                 attempts.answered(self.core, need).await;
             }
-            Some(Err(error)) => self.came_to_nothing(need, &error).await,
+            Some(Err(error)) => return Ok(self.came_to_nothing(need, &error).await),
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Stores what a source has, unless its subject is another by now. What it told of
@@ -1341,10 +1384,10 @@ impl Asking<'_> {
         wanted: &Wanted,
         key: ArtworkKey,
         offer: ArtworkOffer,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let (of, state) = (wanted.of(), wanted.record.of.clone());
         let Some(source) = self.services.by_key(of.role(), &key.key.source) else {
-            return Ok(());
+            return Ok(true);
         };
         let id = OfferId {
             of,
@@ -1356,13 +1399,12 @@ impl Asking<'_> {
         // A record has no such picture as one that waits.
         let Some(picture) = key.picture(of.role(), &offer) else {
             attempts.put_off(&need, Instant::now() + RETRY_AFTER);
-            return Ok(());
+            return Ok(true);
         };
         let file = match self.fetch(source, &picture).await {
-            None => return Ok(()),
+            None => return Ok(true),
             Some(Err(error)) => {
-                self.came_to_nothing(&need, &error).await;
-                return Ok(());
+                return Ok(self.came_to_nothing(&need, &error).await);
             }
             Some(Ok(file)) => file,
         };
@@ -1373,7 +1415,7 @@ impl Asking<'_> {
                     let drop = self.library(move |_, _, library| library.drop_offer(state, id));
                     drop.await?;
                     attempts.answered(self.core, &need).await;
-                    return Ok(());
+                    return Ok(true);
                 };
                 let store = self.library(move |core, server, library| {
                     let covers = core.covers();
@@ -1385,7 +1427,7 @@ impl Asking<'_> {
             Err(error) => Err(error),
         };
         self.came(&need, stored).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Downloads a picture that a listener picked, by what the choice says of it, and

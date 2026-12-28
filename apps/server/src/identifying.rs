@@ -537,6 +537,7 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
                 attempts
                     .failed(core, &need, format!("{error} ({step})"))
                     .await;
+                core.provider_hints().changed();
             } else if let Some(wait) = error.retry_after() {
                 attempts.put_off(&need, Instant::now() + wait);
             }

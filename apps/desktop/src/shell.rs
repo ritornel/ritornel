@@ -5556,6 +5556,8 @@ pub(crate) mod reopen_tests {
         pub(crate) wall_albums: Option<(Id, usize)>,
         /// Index returned by `albums.locate`.
         pub(crate) locate_index: Option<u64>,
+        /// Whether `focus` fails.
+        refuses_focus: bool,
     }
 
     impl Default for LibraryState {
@@ -5566,6 +5568,7 @@ pub(crate) mod reopen_tests {
                 albums: HashMap::new(),
                 wall_albums: None,
                 locate_index: None,
+                refuses_focus: false,
             }
         }
     }
@@ -5667,6 +5670,9 @@ pub(crate) mod reopen_tests {
                     ritornel_contract::CONTRACT_VERSION,
                     None,
                 ))),
+                "focus" if state.refuses_focus => {
+                    Err(RpcError::new(ErrorCode::Unavailable, "the hub is away"))
+                }
                 "focus" => Ok(json!({})),
                 "events.unsubscribe" => Ok(json!({
                     "playerId": params.get("playerId"),
@@ -5825,6 +5831,21 @@ pub(crate) mod reopen_tests {
         until(cx, "the artist in view", |_| {
             told(&fake).last() == Some(&artist_said)
         });
+        // One that failed counts as unsaid, and is said again with the next.
+        fake.edit(|s| s.refuses_focus = true);
+        let count = told(&fake).len();
+        let (link, subject) = (
+            state.link.clone(),
+            ritornel_contract::LibrarySubject::Release {
+                id: Id::from_bytes([4; 16]).into(),
+            },
+        );
+        for asked in 1..=2 {
+            link.update(cx, |link, cx| link.focus(Some(subject), cx));
+            until(cx, "told again", |_| told(&fake).len() == count + asked);
+            flush_client(&net.client, cx);
+        }
+        fake.edit(|s| s.refuses_focus = false);
         close_window(win, cx);
         until(cx, "nothing in view", |_| {
             told(&fake).last() == Some(&Value::Null)

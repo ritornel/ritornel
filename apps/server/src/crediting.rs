@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use ritornel_contract::CreditState;
+use ritornel_contract::{CoverageState, CreditState};
 use ritornel_engine::album_credits::identifier;
 use ritornel_engine::credit_sources::{
     Asked, Choice, Credited, Document, Linked, MOST_EDITIONS, Matched, RELEASE, Said, Stored,
@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::dispatch::{Core, lock, stopped};
-use crate::providers::CREDIT_SOURCES;
+use crate::providers::{CREDIT_SOURCES, Providers};
 use crate::reconciler::{Attempts, Availability, Plan, Stage, Task, on_library};
 use progress::{AlbumProgress, Reach, Side, Word};
 
@@ -91,7 +91,8 @@ impl DiscogsRun {
         Self {
             token,
             token_is_unusable,
-            ..self.clone()
+            #[cfg(any(test, feature = "test-hooks"))]
+            base_url: self.base_url.clone(),
         }
     }
 }
@@ -186,12 +187,6 @@ impl CreditServices {
             off,
             policy,
         }
-    }
-
-    /// Whether every source that there is to ask is switched off.
-    pub(crate) fn is_off(&self) -> bool {
-        let mut sources = self.sources.iter();
-        sources.all(|source| self.off.contains(key_of(&**source)))
     }
 
     /// Interrupts what is asked of the sources that nothing else asks.
@@ -381,6 +376,7 @@ fn word_of<'a>(said: impl IntoIterator<Item = &'a Asked>) -> Word {
 
 /// What is the same for every album that is looked at in one go.
 pub(crate) struct Glance<'a> {
+    providers: Arc<Providers>,
     services: Option<CreditServices>,
     there: &'a Stored,
     needs: Needs,
@@ -399,10 +395,12 @@ impl<'a> Glance<'a> {
         there: &'a Stored,
         albums: impl IntoIterator<Item = &'b Matched>,
     ) -> Self {
-        let services = core.providers().credits.clone();
+        let providers = core.providers();
+        let services = providers.credits.clone();
         let needs = services.as_ref();
         let needs = needs.map(|services| services.needs(albums, there));
         Self {
+            providers,
             services,
             there,
             needs: needs.unwrap_or_default(),
@@ -444,6 +442,11 @@ impl<'a> Glance<'a> {
         let until = self.attempts.until(need);
         let at = until.map_or(opens, |until| until.max(opens));
         (at > self.now).then_some(at)
+    }
+
+    /// Why this source cannot be asked about anything before a listener sets it otherwise.
+    pub(crate) fn why_not(&self, key: &str) -> Option<CoverageState> {
+        self.providers.why_not(key, &self.availability.denied)
     }
 
     /// Whether an operator paused this source.

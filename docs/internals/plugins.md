@@ -30,7 +30,7 @@ This boundary is checked in CI by `scripts/check-deps.py`:
 
 ### The registry
 
-`Registry` in `apps/server/src/providers.rs` holds the providers as they are set now: the clients, who is asked for what, and the inventory for `providers.list`, with those that are off or lack a credential. They are one `Providers`, which never changes. `providers.set` has another made from the settings that the server started with and what calls have set since (`Setup`), and puts it in place of the last. A client that is there already is used again, with its gate and its rests, also when a provider was switched off for a while. One whose credential was replaced is stopped, which breaks off its requests as held and not as failed, and another is made.
+`Registry` in `apps/server/src/providers.rs` holds the providers as they are set now: the clients, who is asked for what, and the inventory for `providers.list`, with those that are off or lack a credential. They are one `Providers`, which never changes. `providers.set` has another made from the settings that the server started with and what calls have set since (`Setup`), binds each new client to its allowance (`admission::bind`), stores the change, and only then puts it in place of the last (`Registry::prepare` and `Registry::publish`). A client that is there already is used again, with its gate and its rests, also when a provider was switched off for a while. One whose credential was replaced is stopped, which breaks off its requests as held and not as failed, and another is made. A lane that carried one of them out ends, and what it was for is planned again with the providers of then.
 
 **What gives a setting** goes in this order: a flag or variable of the server, `config.toml`, what a call set (`provider_settings` in `crates/ritornel-store/src/provider_state.rs`) and the default. So a call cannot change what the listener wrote down.
 
@@ -75,7 +75,7 @@ What clients have on screen goes before all that nobody waits for (`apps/server/
 - **An album or a release:** its releases are identified, have their credits asked for and a cover looked for, and then the people whom it credits have [portraits](artwork.md#people-that-an-album-credits) looked for. Nobody else has those people looked for.
 - **An artist:** their portrait and header are looked for. Where their tags have no MusicBrainz ID, their releases go first as those of an album do, as a match may give the artist an ID.
 
-Requests for it have the priority `InView` at [the shared client](#the-shared-client). A focus only decides what goes first. It asks for nothing that is not outstanding, and what failed still waits for its hour.
+Requests for it have the priority `InView` at [the shared client](#the-shared-client). What is no longer in focus has that priority for no further request, and a portrait of somebody that only an ended focus was on is not asked for any further. A focus only decides what goes first. It asks for nothing that is not outstanding, and what failed still waits for its hour.
 
 ## Traits and storage boundary
 

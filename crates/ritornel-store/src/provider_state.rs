@@ -38,7 +38,7 @@ pub struct ProviderSetting {
 
 impl ProviderSettings {
     /// These with what is set of `newer` in its place.
-    fn with(mut self, newer: Self) -> Self {
+    pub fn with(mut self, newer: Self) -> Self {
         self.enabled = newer.enabled.or(self.enabled);
         for (key, newer) in newer.providers {
             let kept = self.providers.entry(key).or_default();

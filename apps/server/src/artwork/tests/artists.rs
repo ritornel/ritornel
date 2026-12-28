@@ -858,6 +858,88 @@ mod asking {
         rig.stop().await;
     }
 
+    /// The request goes with the key that it was made with, and is made again with the
+    /// other. It is no failure of the artist's.
+    #[tokio::test]
+    async fn replaced_key_goes_on_with_what_was_under_way() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(300, RED)], &[]);
+        let list = format!("music/{ARTIST}");
+        let held = fakes.fanarttv.hold(&list);
+        let mut rig = by_artist(fakes, Some(ARTIST));
+        rig.start();
+        until("asked", || !rig.fakes.fanarttv.seen().is_empty()).await;
+        rig.sets(json!({"key": "fanarttv", "credential": "SECOND"}));
+        rig.settled().await;
+        assert_eq!(rig.middle().await, Some(RED));
+        let seen = rig.fakes.fanarttv.seen().into_iter();
+        let keys: Vec<_> = seen
+            .filter(|seen| seen.path.contains(&list))
+            .map(|seen| seen.header("api-key").unwrap().to_owned())
+            .collect();
+        assert_eq!(keys, ["SENTINEL", "SECOND"]);
+        assert_eq!(rig.failures(), 0);
+        drop(held);
+        rig.stop().await;
+    }
+
+    /// Nothing more is sent to it, and nobody goes on trying.
+    #[tokio::test]
+    async fn service_switched_off_meanwhile_is_let_go() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        fakes.has_fanart(&[square(300, RED)], &[]);
+        let list = format!("music/{ARTIST}");
+        let held = fakes.fanarttv.hold(&list);
+        let mut rig = by_artist(fakes, Some(ARTIST));
+        rig.start();
+        until("asked", || !rig.fakes.fanarttv.seen().is_empty()).await;
+        rig.sets(json!({"key": "fanarttv", "on": false}));
+        drop(held);
+        rig.settled().await;
+        assert_eq!(rig.fakes.fanarttv.seen().len(), 1);
+        assert_eq!(rig.middle().await, None);
+        rig.stop().await;
+    }
+
+    /// Each kind of picture goes by those that have it, whatever others are asked for.
+    #[tokio::test]
+    async fn kind_that_nobody_is_asked_for_says_why() {
+        let fakes = Fakes::start();
+        fakes.is_a(json!("Person"), None, None);
+        let mut rig = started(fakes).await;
+        let states = |rig: &Rig| {
+            let states = ["covers", "portraits", "headers"];
+            states.map(|measure| states_of(&rig.coverage(measure)))
+        };
+        assert_eq!(states(&rig), ["absent 1", "absent 1", "absent 1"]);
+        for key in ["fanarttv", "theaudiodb", "wikimedia"] {
+            rig.sets(json!({"key": key, "on": false}));
+        }
+        // Discogs has portraits and no headers.
+        rig.settled().await;
+        assert_eq!(states(&rig), ["absent 1", "absent 1", "off 1"]);
+        lock(&rig.core.reconciler().availability)
+            .denied
+            .insert("discogs");
+        assert_eq!(states(&rig), ["absent 1", "credential_refused 1", "off 1"]);
+        // With its key gone Fanart.tv has none, whoever else is off.
+        rig.sets(json!({"key": "fanarttv", "on": true, "credential": null}));
+        assert_eq!(
+            states(&rig),
+            ["absent 1", "credential_refused 1", "no_credential 1"]
+        );
+        for key in ["coverartarchive", "itunes", "discogs"] {
+            rig.sets(json!({"key": key, "on": false}));
+        }
+        assert_eq!(
+            states(&rig),
+            ["off 1", "no_credential 1", "no_credential 1"]
+        );
+        rig.stop().await;
+    }
+
     #[tokio::test]
     async fn coverage_has_each_kind_of_picture() {
         let fakes = Fakes::start();

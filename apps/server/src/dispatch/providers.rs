@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use super::playback::refused;
 use super::{Core, Stores, fingerprint, lock};
-use crate::providers::{Providers, is_credential};
+use crate::providers::{Prepared, Providers, is_credential};
 
 /// The key of Last.fm, which none of the others has.
 const LASTFM: &str = "lastfm";
@@ -27,13 +27,8 @@ fn invalid(why: impl Into<String>) -> RpcError {
     RpcError::new(ErrorCode::Invalid, why)
 }
 
-/// Whether a call may set this, by what set it.
-fn is_free(set_by: &SetBy) -> bool {
-    matches!(set_by, SetBy::Default | SetBy::Call)
-}
-
 fn free(what: &str, set_by: &SetBy) -> Result<(), RpcError> {
-    if is_free(set_by) {
+    if set_by.is_mutable() {
         return Ok(());
     }
     let place = match set_by {
@@ -140,7 +135,6 @@ impl Core {
             let Some(of) = list.iter_mut().find(|of| of.key == key) else {
                 continue;
             };
-            // Two clients may share one, which is counted once.
             of.waits = Vec::from_iter(gate.search_rests_until().map(|until| ProviderWait {
                 cause: ProviderWaitCause::Search,
                 ends_at_ms: self.unix_ms(until),
@@ -209,42 +203,17 @@ impl Core {
         let done = stores.server().stored_result(command).map_err(refused)?;
         if done.is_none() {
             check(&self.providers(), params)?;
-            let could_look_up = self.providers().catalogue.is_some();
             let mut renewed = Vec::new();
-            let written = params.providers.iter().try_for_each(|change| {
-                let Some(credential) = change.credential.as_change() else {
-                    return Ok(());
-                };
-                let file = registry
-                    .token_file(&change.key)
-                    .ok_or_else(|| invalid("this server keeps no credential of that provider"))?;
-                renewed.push(&*change.key);
-                let secret = credential.map(|secret| secret.expose().trim());
-                let kept = match secret {
-                    Some(secret) => crate::credential::write_secret(&file, secret),
-                    None => crate::credential::remove_secret(&file),
-                };
-                kept.map_err(|error| {
-                    let why = format!("the credential could not be kept: {}", error.kind());
-                    RpcError::new(ErrorCode::Internal, why)
-                })
-            });
-            let pauses = params.providers.iter();
-            let pauses = pauses.filter_map(|of| Some((Some(of.key.clone()), of.pause?)));
-            let pauses = params
-                .global_pause
-                .map(|on| (None, on))
-                .into_iter()
-                .chain(pauses);
-            let kept = written.and_then(|()| {
-                let (server, pauses) = (stores.server(), pauses.collect());
-                let kept =
-                    server.set_providers(command, ProvidersSetCall::NAME, settings(params), pauses);
-                kept.map_err(refused)
-            });
-            // Also where it could not be kept whole, as a file may be another by now.
-            self.follow_providers(stores, &renewed, could_look_up)?;
-            kept?;
+            if let Err(error) = self.change_providers(stores, command, params, &mut renewed) {
+                // A file may be another by now all the same, and is what counts.
+                if !renewed.is_empty()
+                    && let Ok(stored) = stores.server().provider_settings()
+                    && let Ok(prepared) = self.prepare_providers(stores, stored, &renewed)
+                {
+                    self.follow_providers(prepared, &renewed);
+                }
+                return Err(error);
+            }
         }
         Ok(ProvidersSet {
             receipt: Receipt::done(params.command_id, None),
@@ -252,17 +221,74 @@ impl Core {
         })
     }
 
-    /// Goes by the providers as they are stored now.
-    fn follow_providers(
+    /// Carries a change out. All that can fail comes before the receipt is kept, so that a
+    /// call that was acknowledged is in force. `renewed` gets each provider whose credential
+    /// was replaced or removed, also where something fails later.
+    fn change_providers<'a>(
         &self,
         stores: &Stores,
-        renewed: &[&str],
-        could_look_up: bool,
+        command: Command,
+        params: &'a SetProvidersParams,
+        renewed: &mut Vec<&'a str>,
     ) -> Result<(), RpcError> {
+        for change in &params.providers {
+            let Some(credential) = change.credential.as_change() else {
+                continue;
+            };
+            let file = self
+                .registry()
+                .token_file(&change.key)
+                .ok_or_else(|| invalid("this server keeps no credential of that provider"))?;
+            let kept = match credential {
+                Some(secret) => crate::credential::write_secret(&file, secret.expose().trim()),
+                None => crate::credential::remove_secret(&file),
+            };
+            kept.map_err(|error| {
+                let why = format!("the credential could not be kept: {}", error.kind());
+                RpcError::new(ErrorCode::Internal, why)
+            })?;
+            renewed.push(&change.key);
+        }
+        let changed = settings(params);
         let stored = stores.server().provider_settings().map_err(refused)?;
-        self.registry().set(stored, renewed);
+        let prepared = self.prepare_providers(stores, stored.with(changed.clone()), renewed)?;
+        let pauses = params.providers.iter();
+        let pauses = pauses.filter_map(|of| Some((Some(of.key.clone()), of.pause?)));
+        let pauses = params
+            .global_pause
+            .map(|on| (None, on))
+            .into_iter()
+            .chain(pauses);
+        stores
+            .server()
+            .set_providers(command, ProvidersSetCall::NAME, changed, pauses.collect())
+            .map_err(refused)?;
+        self.follow_providers(prepared, renewed);
+        Ok(())
+    }
+
+    /// Makes the providers as they are to be, with every client bound to its allowance.
+    fn prepare_providers(
+        &self,
+        stores: &Stores,
+        settings: ProviderSettings,
+        renewed: &[&str],
+    ) -> Result<Option<Prepared>, RpcError> {
+        let prepared = self.registry().prepare(settings, renewed);
         #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
-        crate::admission::bind(self, stores.server()).map_err(refused)?;
+        if let Some(prepared) = &prepared {
+            crate::admission::bind(self, stores.server(), &prepared.providers).map_err(refused)?;
+        }
+        let _ = stores;
+        Ok(prepared)
+    }
+
+    /// Goes by these providers from now on.
+    fn follow_providers(&self, prepared: Option<Prepared>, renewed: &[&str]) {
+        let could_look_up = self.providers().catalogue.is_some();
+        if let Some(prepared) = prepared {
+            self.registry().publish(prepared);
+        }
         {
             let mut availability = lock(&self.reconciler().availability);
             for key in renewed {
@@ -275,7 +301,6 @@ impl Core {
             // A capability that this server advertises.
             self.changed(&mut lock(&self.topology));
         }
-        Ok(())
     }
 
     /// A moment of the reconciler's timers, by the clock of this run.

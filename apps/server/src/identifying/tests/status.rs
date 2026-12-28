@@ -125,10 +125,19 @@ async fn failed_release_has_the_time_of_its_retry() {
     let now = ritornel_engine::Clock::now_ms(&SystemClock);
     let wait = coverage["earliestRetryAtMs"].as_i64().unwrap() - now;
     assert!((3_400_000..=3_600_000).contains(&wait), "{wait}");
+    // Nothing is promised while it is paused, as that is not said to end.
+    crate::testing::pause(&rig.core, Some("musicbrainz"), true);
+    let paused = rig.coverage("identification");
+    assert_eq!(states(&paused), "paused 1");
+    assert!(paused.get("earliestRetryAtMs").is_none(), "{paused}");
+    crate::testing::pause(&rig.core, Some("musicbrainz"), false);
     let held = rig.fake.hold(DISC);
     rig.pass_time(RETRY_AFTER).await;
     rig.asked_times(2).await;
+    rig.core.provider_hints().take_owed();
     drop(held);
     rig.settled().await;
+    // It failed by itself, which leaves nobody alone.
+    assert!(rig.core.provider_hints().take_owed());
     rig.stop().await;
 }

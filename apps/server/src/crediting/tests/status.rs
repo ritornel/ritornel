@@ -1,6 +1,8 @@
 //! What `library.coverage` and `providers.list` say of the credits while they are fetched.
 
-use ritornel_contract::{CredentialState, Topic};
+use std::collections::BTreeSet;
+
+use ritornel_contract::{CredentialState, ProviderCapability, Topic};
 
 use super::*;
 
@@ -191,13 +193,34 @@ async fn stage_is_off_when_nobody_is_left_to_ask() {
             Some(source),
             &run.artwork.policies().unwrap(),
         );
-        assert_eq!(
-            providers.credits.unwrap().is_off(),
-            is_off,
-            "{:?}",
-            run.lookups
-        );
+        let why = providers.why_nobody(&ProviderCapability::Credits, &BTreeSet::new());
+        assert_eq!(why.is_some(), is_off, "{:?}", run.lookups);
     }
+}
+
+/// An album that is still to be matched says of each provider what one that is matched
+/// says: why it is not asked, before that it waits.
+#[tokio::test]
+async fn album_without_a_match_says_what_is_in_the_way() {
+    let rig = Rig::new(1, With::NoToken);
+    assert_eq!(states(&rig), ["waiting 1", "no_credential 1"]);
+    assert_eq!(outstanding(&rig), [1, 0]);
+    crate::testing::pause(&rig.core, Some("musicbrainz"), true);
+    assert_eq!(states(&rig), ["paused 1", "no_credential 1"]);
+    assert_eq!(outstanding(&rig), [1, 0]);
+
+    let rig = Rig::new(1, With::Token);
+    assert_eq!(states(&rig), ["waiting 1", "waiting 1"]);
+    lock(&rig.core.reconciler().availability)
+        .denied
+        .insert("discogs");
+    assert_eq!(states(&rig), ["waiting 1", "credential_refused 1"]);
+    assert_eq!(outstanding(&rig), [1, 0]);
+
+    let rig = Rig::new(1, With::NoDiscogs);
+    assert_eq!(states(&rig), ["waiting 1", "off 1"]);
+    let rig = Rig::new(1, With::NoLookups);
+    assert_eq!(states(&rig), ["off 1", "off 1"]);
 }
 
 #[tokio::test]

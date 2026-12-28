@@ -489,7 +489,7 @@ fn identification_is_shown_in_a_terminal() {
     std::fs::write(&token, "invented-token\n").unwrap();
     let token = token.to_str().unwrap();
     let shown = ok(&["providers", "set", "discogs", "--credential-file", token]);
-    assert!(shown.contains("credential set (set by a call)"), "{shown}");
+    assert!(shown.contains("credential set (by call)"), "{shown}");
     assert!(!shown.contains("invented-token"), "{shown}");
     let shown = ok(&["providers", "set", "--enabled", "off"]);
     assert!(

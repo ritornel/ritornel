@@ -344,7 +344,7 @@ impl Model {
                 model.scans.clear();
                 model.busy.clear();
                 // What was read, and what went wrong, was the last session's.
-                model.forget_reads();
+                model.forget_reads(cx);
                 model.problems.clear();
                 model.sign_in = None;
                 model.signing_in = SigningIn::Idle;
@@ -365,7 +365,7 @@ impl Model {
                 model.read_all(cx);
             }
             LinkEvent::Away => {
-                model.forget_reads();
+                model.forget_reads(cx);
                 model.zones = Zones::Loading;
                 model.chosen = None;
                 model.adding = None;
@@ -680,8 +680,8 @@ impl Model {
 
     /// Forgets what was read through a session that has ended, so none of
     /// it stands for the next server if a read of it fails or is late.
-    fn forget_reads(&mut self) {
-        self.lookups.forget();
+    fn forget_reads(&mut self, cx: &mut Context<Self>) {
+        self.lookups.forget(cx);
         self.sources = None;
         self.pictures = None;
         self.lastfm = None;
@@ -2235,14 +2235,16 @@ mod tests {
             let (_, cx) = cx.add_window_view(|_, _| LookupsHost(shown));
             let button = cx.debug_bounds("control-provider-discogs");
             let button = button.unwrap_or_else(|| unreachable!("the token button is drawn"));
-            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            // The first of the two is the token's, and the other the pause.
+            let token = button.center() - gpui::point(button.size.width / 4., gpui::px(0.));
+            cx.simulate_click(token, gpui::Modifiers::none());
             cx.run_until_parked();
             assert_eq!(
                 model.read_with(cx, |m, _| m.lookups.typing.clone()),
                 Some("discogs".to_owned())
             );
             assert_eq!(fake.asked("providers.set"), 0);
-            let switch = button.center() + gpui::point(button.size.width, gpui::px(0.));
+            let switch = gpui::point(button.right() + gpui::px(30.), button.center().y);
             cx.simulate_click(switch, gpui::Modifiers::none());
             wait_until(cx, "the switch turned", |_| {
                 fake.asked("providers.set") == 1

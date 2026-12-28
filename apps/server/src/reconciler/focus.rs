@@ -6,7 +6,7 @@
 //! and a satellite that goes takes those of all its clients.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use ritornel_contract::{AlbumRef, LibrarySubject};
 use ritornel_engine::artwork::{ArtworkOf, KnownBy};
@@ -17,18 +17,19 @@ use crate::dispatch::lock;
 #[derive(Debug, Default)]
 pub(crate) struct Focuses {
     by_session: Mutex<BTreeMap<u64, LibrarySubject>>,
-    view: Mutex<Arc<View>>,
+    /// What each subject stood for in the library as it was read last.
+    resolved: Mutex<BTreeMap<LibrarySubject, View>>,
 }
 
-/// What all focuses stand for in the library as it was read last.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// What focuses stand for in the library.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct View {
     /// The releases to identify, to credit and to find covers for.
     pub(crate) releases: BTreeSet<Id>,
     /// The artists to find pictures of.
     pub(crate) artists: BTreeSet<Id>,
-    /// The albums whose people are shown.
-    pub(crate) albums: Vec<AlbumRef>,
+    /// The albums whose people are shown, and what each is the focus on.
+    pub(crate) albums: Vec<(LibrarySubject, AlbumRef)>,
 }
 
 impl Focuses {
@@ -48,50 +49,71 @@ impl Focuses {
         lock(&self.by_session).get(&session).copied()
     }
 
-    /// What they stood for when it was worked out last.
-    pub(crate) fn view(&self) -> Arc<View> {
-        Arc::clone(&lock(&self.view))
+    fn subjects(&self) -> BTreeSet<LibrarySubject> {
+        lock(&self.by_session).values().copied().collect()
+    }
+
+    /// Whether any of these is still in focus.
+    pub(crate) fn has_any(&self, subjects: &[LibrarySubject]) -> bool {
+        let by_session = lock(&self.by_session);
+        by_session.values().any(|of| subjects.contains(of))
+    }
+
+    /// What the focuses of now stand for, as far as that was worked out. What is no longer
+    /// in focus is not among it, whenever that was.
+    pub(crate) fn view(&self) -> View {
+        let subjects = self.subjects();
+        let resolved = lock(&self.resolved);
+        let mut view = View::default();
+        for of in subjects.iter().filter_map(|subject| resolved.get(subject)) {
+            view.releases.extend(&of.releases);
+            view.artists.extend(&of.artists);
+            view.albums.extend(&of.albums);
+        }
+        view
     }
 
     /// Works out what they stand for now, as an album may be another since.
     pub(crate) fn resolve(&self, library: &LibraryStore) -> Result<(), Error> {
-        let subjects: BTreeSet<_> = lock(&self.by_session).values().copied().collect();
-        let mut view = View::default();
-        for subject in subjects {
-            view.add(library, subject)?;
-        }
-        *lock(&self.view) = Arc::new(view);
+        let resolved = self.subjects().into_iter();
+        let resolved = resolved.map(|subject| Ok((subject, View::of(library, subject)?)));
+        *lock(&self.resolved) = resolved.collect::<Result<_, Error>>()?;
         Ok(())
     }
 }
 
 impl View {
-    fn add(&mut self, library: &LibraryStore, subject: LibrarySubject) -> Result<(), Error> {
+    fn of(library: &LibraryStore, subject: LibrarySubject) -> Result<Self, Error> {
+        let mut view = Self::default();
         match subject {
-            LibrarySubject::Album { id } => self.albums.push(AlbumRef::ReleaseGroup { id }),
-            LibrarySubject::Release { id } => self.albums.push(AlbumRef::Release { id }),
+            LibrarySubject::Album { id } => {
+                view.albums.push((subject, AlbumRef::ReleaseGroup { id }));
+            }
+            LibrarySubject::Release { id } => {
+                view.albums.push((subject, AlbumRef::Release { id }));
+            }
             LibrarySubject::Artist { id } => {
                 let Some(record) = library.artwork_record(ArtworkOf::Portrait(id.into()))? else {
-                    return Ok(());
+                    return Ok(view);
                 };
-                self.artists.extend(record.of.of.library_id());
+                view.artists.extend(record.of.of.library_id());
                 // One whose tags have no ID gets it from the credits of an album.
                 if !matches!(record.of.known_by, KnownBy::Artist(None)) {
-                    return Ok(());
+                    return Ok(view);
                 }
             }
         }
-        self.releases.extend(library.releases_of(subject)?);
-        Ok(())
+        view.releases.extend(library.releases_of(subject)?);
+        Ok(view)
     }
 
-    /// Whether the pictures of this are in view. Nobody who is only credited is ever looked
-    /// for but for an album that is.
+    /// Whether the pictures of this are in view. Those of somebody who is only credited go
+    /// by the album that they are looked for because of.
     pub(crate) fn has(&self, of: ArtworkOf) -> bool {
         match of {
             ArtworkOf::Cover(id) => self.releases.contains(&id),
             ArtworkOf::Portrait(id) | ArtworkOf::Header(id) => self.artists.contains(&id),
-            ArtworkOf::Person(_) => true,
+            ArtworkOf::Person(_) => false,
         }
     }
 }
@@ -113,5 +135,26 @@ mod tests {
         assert!(focuses.set(1, None));
         assert!(!focuses.set(1, None));
         assert_eq!(*lock(&focuses.by_session), [(2, on(1))].into());
+    }
+
+    /// It is not waited for that the library is read again.
+    #[test]
+    fn view_loses_a_focus_as_it_ends() {
+        let focuses = Focuses::default();
+        let on = |byte| LibrarySubject::Release {
+            id: Id::from_bytes([byte; 16]).into(),
+        };
+        for byte in [1, 2] {
+            focuses.set(byte.into(), Some(on(byte)));
+            let view = View {
+                releases: [Id::from_bytes([byte; 16])].into(),
+                ..View::default()
+            };
+            lock(&focuses.resolved).insert(on(byte), view);
+        }
+        assert_eq!(focuses.view().releases.len(), 2);
+        focuses.set(1, None);
+        assert_eq!(focuses.view().releases, [Id::from_bytes([2; 16])].into());
+        assert!(focuses.has_any(&[on(1), on(2)]) && !focuses.has_any(&[on(1)]));
     }
 }

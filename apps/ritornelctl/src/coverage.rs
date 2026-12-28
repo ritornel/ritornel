@@ -137,12 +137,7 @@ fn render_subjects(page: &CoverageSubjects, now_ms: u64) -> String {
 }
 
 fn subject(of: &CoverageSubject, now_ms: u64) -> String {
-    let id = match of.subject {
-        LibrarySubject::Album { id } => id.to_string(),
-        LibrarySubject::Artist { id } => id.to_string(),
-        LibrarySubject::Release { id } => id.to_string(),
-    };
-    let mut text = format!("{id}  {}", safe_text(&of.title));
+    let mut text = format!("{}  {}", of.subject, safe_text(&of.title));
     if let Some(artist) = &of.artist {
         let _ = write!(text, " by {}", safe_text(artist));
     }

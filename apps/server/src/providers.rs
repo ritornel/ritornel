@@ -1,7 +1,7 @@
 //! The providers that the hub asks: which there are, how each is set, and the clients
 //! that ask them. See "Plugin model" and "The registry" in docs/internals/plugins.md.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
     all(feature = "musicbrainz", feature = "discogs")
 ))]
 use ritornel_contract::ProviderCredential;
-use ritornel_contract::{CredentialState, Provider, SetBy, Setting};
+use ritornel_contract::{
+    CoverageState, CredentialState, Provider, ProviderCapability, SetBy, Setting,
+};
 #[cfg(any(feature = "musicbrainz", feature = "itunes", feature = "lastfm"))]
-use ritornel_contract::{OptionalSetting, ProviderCapability, ProviderOptions};
+use ritornel_contract::{OptionalSetting, ProviderOptions};
 use ritornel_engine::identification::Policy;
 use ritornel_engine::provider_state::ProviderSettings;
 #[cfg(feature = "musicbrainz")]
@@ -148,6 +150,13 @@ impl Providers {
         setup.assemble()
     }
 
+    /// The same, where calls can set credentials too.
+    #[cfg(all(test, feature = "artist-pictures"))]
+    pub(crate) fn keeping_credentials_in(mut self, data_dir: PathBuf) -> Self {
+        self.setup.as_mut().unwrap().data_dir = Some(data_dir);
+        self
+    }
+
     /// Those of a hub that only this answers for.
     #[cfg(test)]
     pub(crate) fn answered_by(catalogue: Option<Arc<dyn Catalogue>>) -> Self {
@@ -208,10 +217,43 @@ impl Providers {
         is_lacking && self.is_on(key)
     }
 
-    /// The allowance of each provider that has one, by its key. One that several clients
-    /// share is given for each.
+    /// Why a provider cannot be asked before a listener sets it otherwise, if so. Those in
+    /// `denied` refused their credential. A pause is no reason, as it is to end.
+    pub(crate) fn why_not(&self, key: &str, denied: &BTreeSet<&str>) -> Option<CoverageState> {
+        if !self.is_on(key) {
+            Some(CoverageState::Off)
+        } else if denied.contains(key) {
+            Some(CoverageState::CredentialRefused)
+        } else if self.lacks_token(key) {
+            Some(CoverageState::NoCredential)
+        } else {
+            None
+        }
+    }
+
+    /// The same of all that have something, where none of them can be asked: what a listener
+    /// can mend by a credential is said before that others are off.
+    pub(crate) fn why_nobody(
+        &self,
+        has: &ProviderCapability,
+        denied: &BTreeSet<&str>,
+    ) -> Option<CoverageState> {
+        let of = self.inventory.iter();
+        let of = of.filter(|of| of.capabilities.contains(has));
+        let why: Option<Vec<_>> = of.map(|of| self.why_not(&of.key, denied)).collect();
+        let why = why?;
+        let mendable = [
+            CoverageState::CredentialRefused,
+            CoverageState::NoCredential,
+        ];
+        let mendable = mendable.into_iter().find(|state| why.contains(state));
+        Some(mendable.unwrap_or(CoverageState::Off))
+    }
+
+    /// The allowance of each provider that has one, by its key. Whatever is asked of one
+    /// shares it, so each is given once.
     #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
-    pub(crate) fn gates(&self) -> impl Iterator<Item = (&'static str, &Gate)> {
+    pub(crate) fn gates(&self) -> BTreeMap<&'static str, &Gate> {
         let catalogue = self.catalogue.iter();
         let catalogue = catalogue.map(|of| (of.description().key, of.gate()));
         let credits = self.credits.iter().flat_map(|of| &of.sources);
@@ -219,7 +261,7 @@ impl Providers {
         let pictures = self.artwork.iter().flat_map(|of| &of.sources);
         let pictures = pictures.map(|of| (of.description().key, of.gate()));
         let all = catalogue.chain(credits).chain(pictures);
-        all.filter_map(|(key, gate)| Some((key, gate?)))
+        all.filter_map(|(key, gate)| Some((key, gate?))).collect()
     }
 
     fn stop(&self) {
@@ -236,6 +278,13 @@ impl Providers {
             artwork.stop();
         }
     }
+}
+
+/// Providers that are not in force yet.
+pub(crate) struct Prepared {
+    pub(crate) providers: Arc<Providers>,
+    /// The clients of the credentials that others took the place of.
+    retired: Vec<Arc<dyn PictureSource>>,
 }
 
 /// The providers of a running hub, which a call may set otherwise at any time.
@@ -270,17 +319,27 @@ impl Registry {
         lock(&self.changing)
     }
 
-    /// Has the providers as calls have set them by now. Whoever's credential was `renewed`
-    /// is asked with the one that is there now, and what is under way with the one before is
-    /// broken off. Every other keeps its client, and so its allowance.
-    pub(crate) fn set(&self, stored: ProviderSettings, renewed: &[&str]) {
-        let Some(mut setup) = self.now().setup.clone() else {
-            return;
-        };
+    /// Makes the providers as these settings of calls have them. Whoever's credential was
+    /// `renewed` is to be asked with the one that is there now, and every other keeps its
+    /// client, and so its allowance. Nothing that is in force changes before
+    /// [`publish`](Self::publish). `None` where they are never set otherwise, as in a test.
+    pub(crate) fn prepare(&self, stored: ProviderSettings, renewed: &[&str]) -> Option<Prepared> {
+        let mut setup = self.now().setup.clone()?;
         setup.stored = stored;
-        setup.renew(renewed);
+        let retired = setup.renew(renewed);
         let providers = Arc::new(setup.assemble());
-        *self.now.write().unwrap_or_else(PoisonError::into_inner) = providers;
+        Some(Prepared { providers, retired })
+    }
+
+    /// Has these in force. What is under way with a credential that was replaced is broken
+    /// off.
+    pub(crate) fn publish(&self, prepared: Prepared) {
+        let Prepared { providers, retired } = prepared;
+        *self.now.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&providers);
+        if let Some(setup) = &providers.setup {
+            setup.follow_options(&providers.inventory);
+        }
+        retired.iter().for_each(|client| client.stop());
         self.changes.send_replace(());
     }
 
@@ -443,29 +502,32 @@ struct Clients {
     discogs: Option<Arc<ritornel_discogs::Discogs>>,
 }
 
-/// Interrupts what is asked through this client, and has another made.
+/// Lets go of this client, so that another is made.
 #[cfg(any(feature = "musicbrainz", feature = "itunes"))]
-fn retire<T: PictureSource>(client: &mut Option<Arc<T>>) {
-    if let Some(client) = client.take() {
-        client.stop();
-    }
+fn retire<T: PictureSource + 'static>(
+    client: &mut Option<Arc<T>>,
+) -> Option<Arc<dyn PictureSource>> {
+    client.take().map(|client| client as Arc<dyn PictureSource>)
 }
 
 impl Clients {
     fn stop(mut self) {
-        #[cfg(feature = "musicbrainz")]
-        retire(&mut self.coverartarchive);
-        #[cfg(feature = "itunes")]
-        retire(&mut self.itunes);
-        #[cfg(feature = "artist-pictures")]
-        {
-            retire(&mut self.fanarttv);
-            retire(&mut self.theaudiodb);
-            retire(&mut self.wikimedia);
-        }
-        #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
-        retire(&mut self.discogs);
+        let all: Vec<Option<Arc<dyn PictureSource>>> = vec![
+            #[cfg(feature = "musicbrainz")]
+            retire(&mut self.coverartarchive),
+            #[cfg(feature = "itunes")]
+            retire(&mut self.itunes),
+            #[cfg(feature = "artist-pictures")]
+            retire(&mut self.fanarttv),
+            #[cfg(feature = "artist-pictures")]
+            retire(&mut self.theaudiodb),
+            #[cfg(feature = "artist-pictures")]
+            retire(&mut self.wikimedia),
+            #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
+            retire(&mut self.discogs),
+        ];
         let _ = &mut self;
+        all.iter().flatten().for_each(|client| client.stop());
     }
 }
 
@@ -506,18 +568,20 @@ impl Setup {
         self.clients.clone().stop();
     }
 
-    /// Reads the credentials of these providers again.
-    fn renew(&mut self, providers: &[&str]) {
+    /// Reads the credentials of these providers again. Gives the clients that are to be
+    /// stopped once others are in their place.
+    fn renew(&mut self, providers: &[&str]) -> Vec<Arc<dyn PictureSource>> {
+        let mut retired: Vec<Option<Arc<dyn PictureSource>>> = Vec::new();
         let Some(data_dir) = &self.data_dir else {
-            return;
+            return Vec::new();
         };
-        let _ = data_dir;
+        let _ = (data_dir, providers);
         #[cfg(all(feature = "musicbrainz", feature = "discogs"))]
         if providers.contains(&ritornel_discogs::KEY) {
             self.discogs = self
                 .discogs
                 .found(|name| self.variables.get(name), data_dir);
-            retire(&mut self.clients.discogs);
+            retired.push(retire(&mut self.clients.discogs));
         }
         #[cfg(feature = "artist-pictures")]
         {
@@ -529,14 +593,26 @@ impl Setup {
                 self.artist_keys = crate::ArtistKeys::find(get, data_dir);
             }
             if fanarttv {
-                retire(&mut self.clients.fanarttv);
+                retired.push(retire(&mut self.clients.fanarttv));
             }
             if theaudiodb {
-                retire(&mut self.clients.theaudiodb);
+                retired.push(retire(&mut self.clients.theaudiodb));
             }
         }
-        #[cfg(not(any(feature = "discogs", feature = "artist-pictures")))]
-        let _ = providers;
+        retired.drain(..).flatten().collect()
+    }
+
+    /// Has the clients that were kept go by the options that are in force now.
+    fn follow_options(&self, inventory: &[Provider]) {
+        let _ = inventory;
+        #[cfg(feature = "itunes")]
+        if let Some(itunes) = &self.clients.itunes {
+            let key = ritornel_itunes::ITunes::DESCRIPTION.key;
+            let of = inventory.iter().find(|of| of.key == key);
+            if let Some(by_names) = of.and_then(|of| of.options.search_by_names.as_ref()) {
+                itunes.search_by_names(by_names.value);
+            }
+        }
     }
 
     /// What gave a provider its credential.
@@ -707,9 +783,6 @@ impl Registration {
             provider.options.search_by_names = Some(by_names);
             let build = || setup.artwork.itunes(is_by_names);
             registry.add(enabled, provider, &mut clients.itunes, build);
-            if let Some(itunes) = &clients.itunes {
-                itunes.search_by_names(is_by_names);
-            }
         }
         #[cfg(feature = "artist-pictures")]
         {

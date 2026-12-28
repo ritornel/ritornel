@@ -246,6 +246,7 @@ impl Client {
         Lookup {
             client: self,
             place: self.gate.join(priority, Zone::Global),
+            allowed: None,
         }
     }
 
@@ -254,6 +255,7 @@ impl Client {
         Lookup {
             client: self,
             place: self.gate.join(priority, Zone::Search),
+            allowed: None,
         }
     }
 
@@ -513,14 +515,44 @@ impl fmt::Debug for Client {
     }
 }
 
+/// Whether requests of one kind may be sent, which may be set otherwise at any time.
+#[derive(Debug)]
+pub struct Switch(watch::Sender<bool>);
+
+impl Switch {
+    /// One that is on or off to begin with.
+    pub fn new(is_on: bool) -> Self {
+        Self(watch::Sender::new(is_on))
+    }
+
+    /// Turns it. Whatever went [only while](Lookup::only_while) it was on ends with it.
+    pub fn set(&self, is_on: bool) {
+        self.0.send_replace(is_on);
+    }
+
+    /// Whether it is on.
+    pub fn is_on(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
 /// A lookup queued with one client, for one request or several.
 #[derive(Debug)]
 pub struct Lookup<'a> {
     client: &'a Client,
     place: Place<'a>,
+    /// Sends nothing once this is false.
+    allowed: Option<watch::Receiver<bool>>,
 }
 
 impl Lookup<'_> {
+    /// Breaks this lookup off, as held, as soon as `allowed` is off, whether it waits for
+    /// its turn, is under way or is to be sent again.
+    pub fn only_while(mut self, allowed: &Switch) -> Self {
+        self.allowed = Some(allowed.0.subscribe());
+        self
+    }
+
     /// Sends one request on this lookup's next turn and returns the reply:
     /// JSON, with status 200 or 404, of `max_bytes` at most, as it is sent
     /// and once it is decompressed.
@@ -568,13 +600,24 @@ impl Lookup<'_> {
         max_bytes: usize,
         read: impl FnOnce(Answer) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let Self { client, place } = self;
+        let Self {
+            client,
+            place,
+            allowed,
+        } = self;
         let mut stopped = client.stopped.subscribe();
+        let withdrawn = async {
+            match allowed {
+                Some(allowed) => allowed.wait_for(|is_allowed| !*is_allowed).await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => {
                 Err(client.when_stopped())
             }
+            true = withdrawn => Err(Error::held(None)),
             result = async { client.ask(place, url?, wanted, max_bytes, read).await } => result,
         }
     }

@@ -168,7 +168,7 @@ fn credential_line(of: &ProviderCredential) -> String {
         SetBy::Default => "built in",
         SetBy::File => "key file",
         SetBy::Environment => "environment",
-        SetBy::Call => "set by a call",
+        SetBy::Call => "by call",
         by => &said(by),
     };
     format!("{state} ({place})")
@@ -238,7 +238,7 @@ musicbrainz  MusicBrainz
 discogs  Discogs
     on (set by a call), paused
     for credits
-    credential refused (set by a call)
+    credential refused (by call)
     https://api.discogs.com/
 
 itunes  iTunes

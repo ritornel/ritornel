@@ -95,7 +95,6 @@ mod tests {
 
     impl ProviderHints {
         /// Whether a change is yet to be told, of which this forgets.
-        #[cfg(feature = "musicbrainz")]
         pub(crate) fn take_owed(&self) -> bool {
             std::mem::take(&mut lock(&self.state).is_owed)
         }

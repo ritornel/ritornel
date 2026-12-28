@@ -43,21 +43,23 @@ pub(crate) fn load(core: &Core) -> Result<(), ritornel_engine::Error> {
         let now_ms = core.clock_ms();
         let failures = server.provider_failures(now_ms)?;
         core.reconciler().attempts.load(failures, now_ms);
-        bind(core, server)
+        bind(core, server, &core.providers())
     });
     loaded.ok_or(ritornel_engine::Error::Invalid("server store closed"))?
 }
 
 /// Has the allowance of each client go by what an operator says and by the waits that are
-/// stored, unless it does already.
-pub(crate) fn bind(core: &Core, server: &ServerStore) -> Result<(), ritornel_engine::Error> {
-    let providers = core.providers();
-    let mut state = lock(&core.reconciler().availability);
+/// stored, unless it does already. These may not be in force yet.
+pub(crate) fn bind(
+    core: &Core,
+    server: &ServerStore,
+    providers: &Providers,
+) -> Result<(), ritornel_engine::Error> {
     for (service, gate) in providers.gates() {
         if gate.is_bound() {
             continue;
         }
-        let scope = scope(&providers, service);
+        let scope = scope(providers, service);
         let waits = server.provider_waits(&scope)?;
         let now = Instant::now();
         let clock = core.clock_ms();
@@ -70,6 +72,7 @@ pub(crate) fn bind(core: &Core, server: &ServerStore) -> Result<(), ritornel_eng
             server.limit_provider_waits(scope.clone(), latest)?;
         }
         let (mut global, mut search) = (now, now);
+        let mut state = lock(&core.reconciler().availability);
         for wait in waits {
             let deadline = match wait.cause.as_str() {
                 "hub" => wait.until_ms,
@@ -93,6 +96,7 @@ pub(crate) fn bind(core: &Core, server: &ServerStore) -> Result<(), ritornel_eng
                 }
             }
         }
+        drop(state);
         let bucket = Bucket {
             core: core.weak(),
             service,
@@ -134,7 +138,7 @@ impl Control for Bucket {
     fn check(&self) -> Result<(), Error> {
         let core = self.core.upgrade().ok_or_else(|| Error::held(None))?;
         if core.is_stopping()
-            || crate::artwork::superseded()
+            || crate::artwork::superseded(&core)
             || !core.providers().is_on(self.service)
         {
             return Err(Error::held(None));

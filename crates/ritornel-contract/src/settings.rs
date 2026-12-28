@@ -28,6 +28,13 @@ open_enum! {
     }
 }
 
+impl SetBy {
+    /// Whether a call may set what this set. Everything else is changed where it was set.
+    pub const fn is_mutable(&self) -> bool {
+        matches!(self, Self::Default | Self::Call)
+    }
+}
+
 /// A setting's value, and what gave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
