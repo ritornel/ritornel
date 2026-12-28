@@ -235,13 +235,14 @@ type Free<'a> = BTreeMap<usize, &'a Title>;
 
 /// Which of the listener's tracks each line of a stored list is, by place: the
 /// one with the same title, or else the nearest spelling, or else, in lists of
-/// one length, the one in its place. Two versions of a song are never the same.
+/// one length, the one in its place, where neither title is another one elsewhere.
+/// Two versions of a song are never the same.
 ///
 /// Each track is one line, so the second of a title is the second there, unless a
-/// whole title that each list has once tells them apart. Only where the lists
-/// have a title in different numbers may a line be several tracks, or a track
-/// several lines: those of the same whole title, or else all that share the
-/// plain one.
+/// whole title that both lists have as often tells them apart. Only where the
+/// lists have a title in different numbers may a line be several tracks, or a
+/// track several lines: those of the same whole title, or else all that share
+/// the plain one.
 ///
 /// It also says whether the lists are the same: every track is one line, and
 /// every line one track.
@@ -254,6 +255,8 @@ pub(super) fn match_titles(ours: &[Title], stored: &[Title]) -> (Vec<BTreeSet<us
     for title in stored {
         times.entry(title).or_default().1 += 1;
     }
+    times.retain(|_, (ours, stored)| ours == stored);
+    let is_even = |title: &Title| times.contains_key(title);
     let mut free: Free = ours.iter().enumerate().collect();
     let mut found: Vec<Option<usize>> = vec![None; stored.len()];
     let mut take = |pick: &dyn Fn(&Free, usize, &Title) -> Option<usize>| {
@@ -267,10 +270,7 @@ pub(super) fn match_titles(ours: &[Title], stored: &[Title]) -> (Vec<BTreeSet<us
     let first = |free: &Free, is: &dyn Fn(&Title) -> bool| {
         free.iter().find(|(_, of)| is(of)).map(|(place, _)| *place)
     };
-    take(&|free, _, title| {
-        let is_sole = times.get(title) == Some(&(1, 1));
-        first(free, &|of| is_sole && of == title)
-    });
+    take(&|free, _, title| is_even(title).then(|| first(free, &|of| of == title))?);
     take(&|free, _, title| first(free, &|of| of.plain == title.plain));
     take(&|free, _, title| {
         let near = free
@@ -282,10 +282,25 @@ pub(super) fn match_titles(ours: &[Title], stored: &[Title]) -> (Vec<BTreeSet<us
         near.map(|(.., place)| place)
     });
     if ours.len() == stored.len() {
-        take(&|free, line, title| {
-            let of = free.get(&line)?;
-            (version(&of.plain) == version(&title.plain)).then_some(line)
-        });
+        // A title is one other title at most: what is left of one that is matched
+        // is only there more often.
+        let pairs = stored.iter().zip(&found);
+        let pairs = pairs.filter_map(|(of, at)| Some((&of.plain, &ours.get((*at)?)?.plain)));
+        let mut pairs: BTreeSet<(&String, &String)> = pairs.collect();
+        for (line, (title, found)) in stored.iter().zip(&mut found).enumerate() {
+            let Some(of) = free.get(&line).filter(|_| found.is_none()) else {
+                continue;
+            };
+            let pair = (&title.plain, &of.plain);
+            let mut others = pairs.iter();
+            if version(pair.0) == version(pair.1)
+                && others.all(|other| (other.0 == pair.0) == (other.1 == pair.1))
+            {
+                pairs.insert(pair);
+                free.remove(&line);
+                *found = Some(line);
+            }
+        }
     }
 
     let all = free.is_empty() && found.iter().all(Option::is_some);
@@ -296,10 +311,14 @@ pub(super) fn match_titles(ours: &[Title], stored: &[Title]) -> (Vec<BTreeSet<us
     let lines = stored.iter().zip(&found).map(|(title, found)| {
         let mut places: BTreeSet<usize> = found.iter().copied().collect();
         if uneven.contains(title.plain.as_str()) {
-            let alike = ours
-                .iter()
-                .enumerate()
-                .filter(|(_, of)| *of == title || of.plain == title.plain && !stored.contains(of));
+            // Only its whole title can say which track a line is here.
+            let is_even = is_even(title);
+            if !is_even {
+                places.clear();
+            }
+            let alike = ours.iter().enumerate().filter(|(_, of)| {
+                !is_even && *of == title || of.plain == title.plain && !stored.contains(of)
+            });
             places.extend(alike.map(|(place, _)| place));
         }
         places

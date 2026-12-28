@@ -211,14 +211,15 @@ pub fn arrange(
         }
     }
 
-    // Nobody needs to be told that a band performs where most of it is somebody's.
+    // Nobody needs to be told that a band performs where others do on at least
+    // half of its tracks.
     if let Some(people) = headings.get_mut(&Heading::Performers) {
         let named = people
             .iter()
             .filter(|(keys, (_, of))| !bands.contains(*keys) && !of.placeholder && !of.is_company);
         let named: Tracks = named.flat_map(|(_, (_, of))| of.tracks.clone()).collect();
+        let all = sources.on(&Scope::Album);
         people.retain(|keys, (_, of)| {
-            let all = sources.on(&Scope::Album);
             let on = if of.tracks.is_empty() {
                 &all
             } else {

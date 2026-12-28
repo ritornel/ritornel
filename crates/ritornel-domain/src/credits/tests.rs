@@ -194,6 +194,11 @@ fn titles_match_by_spelling_and_then_by_place() {
     // Exactly 0.8 alike is near enough, and a little less is not.
     assert_eq!(matched(&["Vanes", "x"], &["Vanet"]), pairs(&[("vanet", 0)]));
     assert_eq!(matched(&["Vane", "x"], &["Vano"]), pairs(&[]));
+    // Also each of a title that is another there throughout.
+    assert_eq!(
+        matched(&["Relay", "Vane", "Vane"], &["Relay", "Copper", "Copper"]),
+        pairs(&[("copper", 1), ("copper", 2), ("relay", 0)])
+    );
     // No place where the lists differ in length.
     assert_eq!(
         matched(&["Relay", "Vane"], &["Relay", "Copper", "Static"]),
@@ -362,6 +367,15 @@ fn edition_with_a_title_more_or_less_often_does_not_match() {
             &["Relay", "Relay", "Low Sun"],
             &["Relay", "Low Sun", "Low Sun"],
         ),
+        // The last of each is in the same place.
+        (
+            &["Relay", "Low Sun", "Relay"],
+            &["Relay", "Low Sun", "Low Sun"],
+        ),
+        (
+            &["Relay", "Low Sun", "Copper"],
+            &["Relais", "Low Sun", "Relais"],
+        ),
     ] {
         let credits = [("artwork", "Lena#4", WHOLE), ("producer", "Ivo#2", WHOLE)];
         let print = release("print", stored, &credits);
@@ -399,7 +413,7 @@ fn credit_on_a_title_that_comes_twice_is_on_its_own_track() {
     let each = [Some(on(&[0])), Some(on(&[2]))];
     assert_eq!(players(&titles, &titles), each);
     // The second is spelled otherwise there, or has a note.
-    assert_eq!(players(&titles, &["Relay", "Low Sun", "Relais"]), each);
+    assert_eq!(players(&titles, &["Relay", "Low Sun", "Relays"]), each);
     assert_eq!(
         players(&titles, &["Relay", "Low Sun", "Relay (Slowly)"]),
         each
@@ -413,6 +427,12 @@ fn credit_on_a_title_that_comes_twice_is_on_its_own_track() {
     let turned = ["Relay (Part 2)", "Low Sun", "Relay (Part 1)"];
     assert_eq!(players(&notes, &notes), each);
     assert_eq!(players(&notes, &turned), [Some(on(&[2])), Some(on(&[0]))]);
+    // One more there, which only its note tells from the two of the listener.
+    let more = ["Relay (Intro)", "Relay", "Relay"];
+    assert_eq!(players(&["Relay", "Relay"], &more), [None, Some(on(&[1]))]);
+    // Either of the two is the plain one here, and so none with a note.
+    let noted = ["Relay (Part 1)", "Relay", "Relay (Part 3)"];
+    assert_eq!(players(&["Relay", "Relay"], &noted), [None, None]);
     // The listener has only one of them, which its note tells.
     assert_eq!(players(&notes[1..], &notes), [None, Some(on(&[1]))]);
     // And without a note it may be either.
