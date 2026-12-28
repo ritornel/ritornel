@@ -2248,9 +2248,10 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
     let _ = ritornel_catalog::Catalog::search_connection(&conn, "AC/DC", 10).unwrap();
     let acdc_stmts = stmts.load(Ordering::Relaxed) - before_acdc;
     // A SELECT within a statement counts too, as the one in each read of covers that tells
-    // whether a release's own art is small.
+    // whether a release's own art is small, and the two in each read of portraits: of an
+    // artist's own, and of one that a redirect to them has.
     assert!(
-        short_stmts <= 56 && long_stmts <= 35 && acdc_stmts <= 25,
+        short_stmts <= 58 && long_stmts <= 35 && acdc_stmts <= 25,
         "too many SELECTs: short={short_stmts}, long={long_stmts}, acdc={acdc_stmts}"
     );
     let pine_prefix = ritornel_catalog::list::song_search_sql_for("pine")[1];

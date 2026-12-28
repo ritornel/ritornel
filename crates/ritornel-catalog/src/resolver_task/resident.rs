@@ -1125,8 +1125,8 @@ impl ResidentCatalog {
         self.shown.live_artists = patch
             .artist_rows
             .iter()
-            .copied()
-            .map(ArtistIdKey::from_raw)
+            .filter(|row| !patch.resolved_successors.contains_key(row))
+            .map(|&row| ArtistIdKey::from_raw(row))
             .collect();
         for (row, key) in &patch.rekeyed {
             if let Some(entry) = self.shown.artists.get_mut(row) {

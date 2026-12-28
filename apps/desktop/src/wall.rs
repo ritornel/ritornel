@@ -2839,7 +2839,6 @@ impl Wall {
         };
         let regions = self.regions(viewport, now);
         let header = HEADER + self.panel_height();
-        let moving = self.motion.moving(now, Duration::from_secs(3)) || self.fling.is_some();
         let capacity = (self.covers_capacity(px) * 4 / 5).max(32);
         let mut ids = Vec::new();
         let mut wanted = HashSet::new();
@@ -2868,15 +2867,11 @@ impl Wall {
                     if self.covers.missing.contains(&(art, px)) || !wanted.insert(art) {
                         continue;
                     }
-                    let cached = if moving {
-                        self.covers.touch(art, px, self.frame)
-                    } else {
-                        self.covers.has(art, px)
-                    };
-                    if cached {
-                        continue;
+                    // At rest too: one let go while still wanted comes straight
+                    // back, and each that comes draws the window again.
+                    if !self.covers.touch(art, px, self.frame) {
+                        ids.push(art);
                     }
-                    ids.push(art);
                 }
             }
         }
@@ -3150,7 +3145,8 @@ impl Wall {
             self.plan(viewport, px_size, scale, started, cx);
         }
         theme::flush_soft(window, cx);
-        // Three seconds at rest, the covers held come down to about two screens.
+        // Three seconds at rest, the covers held come down to about two
+        // screens, or to what `plan` wants where that is more.
         if !self.motion.moving(started, Duration::from_secs(3)) && self.fling.is_none() {
             let screen = self.layout.as_ref().map_or(1., |layout| {
                 (viewport / layout.pitch + 1.) * layout.columns as f32
@@ -7668,11 +7664,55 @@ mod tests {
             assert!(wall.covers.evicted > 0, "expected LRU eviction to trigger");
             for art in imminent {
                 assert!(
-                    wall.covers.has(art, px_size),
+                    wall.covers.touch(art, px_size, 20),
                     "imminent cover above viewport was evicted during upward flick"
                 );
             }
         });
+    }
+
+    /// Each cover asked for at rest comes once and is kept, whatever the
+    /// window, the layout and the place, however the covers are spread over
+    /// frames. One let go would be asked for again, and draw the window again,
+    /// for as long as the wall rests.
+    #[gpui::test]
+    fn resting_wall_asks_for_each_cover_once(cx: &mut gpui::TestAppContext) {
+        let (wall, fake, cx) = seeded_cover_wall(cx);
+        for (width, height) in [(860., 560.), (1000., 980.), (1400., 900.), (2560., 1400.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            for style in WallKind::Artists.styles() {
+                let px_size = (style.max_side() * 2.).ceil() as u32;
+                for place in [0.13, 0.61, 1.] {
+                    let at = format!("{width}x{height}, {style:?}, {place} of the way down");
+                    wall.update(cx, |wall, cx| {
+                        wall.style = *style;
+                        wall.top = place * wall.content_height();
+                        wall.motion = Motion::default();
+                        wall.covers.drain(None, cx);
+                        cx.notify();
+                    });
+                    draw(&wall, &fake, 1, cx);
+                    let mut coming = wall.read_with(cx, |wall, _| planned_ids(wall));
+                    assert!(!coming.is_empty(), "{at}: nothing asked for");
+                    // Out of order, over more frames than an unused cover outlives.
+                    coming.sort_by_key(|art| art.as_bytes()[7].wrapping_mul(97));
+                    for batch in coming.chunks(coming.len().div_ceil(4)) {
+                        wall.update(cx, |wall, cx| {
+                            for art in batch {
+                                land_cover(wall, *art, px_size, wall.frame, cx);
+                            }
+                            cx.notify();
+                        });
+                        draw(&wall, &fake, 1, cx);
+                    }
+                    draw(&wall, &fake, 3, cx);
+                    wall.read_with(cx, |wall, _| {
+                        assert_eq!(planned_ids(wall), [], "{at}: asked for again");
+                        assert_eq!(wall.covers.len(), coming.len(), "{at}: held");
+                    });
+                }
+            }
+        }
     }
 
     #[gpui::test]

@@ -62,7 +62,10 @@ fn hashes_of_single_copies_are_these() {
     let hashes = [set(), rip()].map(|rig| {
         let evidence = only(&rig);
         let [now, seven, six] = ["8-a", "7-a", "6-a"].map(|of| evidence.hashes_for(of).unwrap());
-        assert_eq!(now, evidence.hashes().unwrap());
+        assert_eq!(
+            evidence.hashes_for("10-a").unwrap(),
+            evidence.hashes().unwrap()
+        );
         assert_eq!((seven, seven.identifying), (six, now.identifying));
         [now.identifying, now.describing, seven.describing].map(hex)
     });
@@ -124,6 +127,8 @@ fn log_of_each_copy_is_of_the_one_disc() {
     let both = Disc {
         files: vec![0, 1, 2],
         tocs: vec![toc(&FIRST, 0), toc(&FIRST, 30)],
+        logged: true,
+        barcodes: Default::default(),
         gapless: false,
     };
     assert_eq!(put(30), [both]);

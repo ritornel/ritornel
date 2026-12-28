@@ -228,8 +228,8 @@ pub struct ExistingArtistKey {
     pub kind: ArtistKeyKind,
     /// The MBID or normalised name.
     pub value: String,
-    /// The artist row that owns this key, which may redirect to another via
-    /// [`Library::artist_merges`].
+    /// The artist row that owns this key, which may redirect to another by
+    /// [`Library::artist_merges`] or by what the files say.
     pub artist: ArtistIdKey,
     /// The normaliser version that made `value` when `kind` is
     /// [`ArtistKeyKind::Name`]; `None` for [`ArtistKeyKind::Mbid`].

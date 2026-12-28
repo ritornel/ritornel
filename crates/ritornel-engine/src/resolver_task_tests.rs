@@ -196,7 +196,7 @@ fn listen_only_write_preserves_evidence_cache_and_bumps_revision() {
     );
 }
 
-fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
+pub(crate) fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<String>)> {
     let queries: &[(&str, &str)] = &[
         (
             "artist",
