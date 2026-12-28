@@ -817,6 +817,9 @@ pub(crate) struct Wall {
     pending_anchor: Option<Anchor>,
     /// Deferred type-to-find jump waiting for `replace` to catch up.
     pending_jump: bool,
+    /// The row a typed name found, with its epoch and index: what stands
+    /// there until its page is read.
+    matched: Option<(u64, usize, Row)>,
     /// Bumped with each open or refresh, and whenever the wall or the
     /// session changes: an answer to any but the latest is let go.
     opening: u64,
@@ -1013,6 +1016,7 @@ impl Wall {
             failures: 0,
             pending_anchor: None,
             pending_jump: false,
+            matched: None,
             opening: 0,
             heard_revision: 0,
             heard_library_revision: 0,
@@ -2182,6 +2186,7 @@ impl Wall {
                     wall.schedule_replace(cx);
                 } else if rev == wall.revision {
                     wall.pending_jump = false;
+                    wall.matched = Some((asked_epoch, index, row));
                     wall.jump(index);
                 } else {
                     wall.pending_jump = true;
@@ -2648,7 +2653,10 @@ impl Wall {
                 *used = self.frame;
                 rows.get(index % PAGE).cloned().flatten()
             }
-            _ => None,
+            _ => match &self.matched {
+                Some((epoch, at, row)) if (*epoch, *at) == (self.epoch, index) => Some(row.clone()),
+                _ => None,
+            },
         }
     }
 
@@ -2880,20 +2888,19 @@ impl Wall {
                 }
             }
         }
-        let shown: Vec<usize> = layout
-            .lines_between(self.top - header, self.top + viewport - header)
-            .iter()
-            .flat_map(|line| [line.first / PAGE, (line.first + line.count - 1) / PAGE])
-            .collect();
+        let edge = self.top - header;
+        let mut shown = layout.lines_between(edge, edge + viewport);
+        shown.retain(|line| layout.shows(line.y - edge, self.strip(), viewport));
+        let shown = shown.first().zip(shown.last()).map_or(0..0, |(a, b)| {
+            a.first / PAGE..(b.first + b.count).div_ceil(PAGE)
+        });
         // A page more each way, for the start of the next flick.
-        if let [first, .., last] = shown[..] {
-            pages.extend([last + 1, first.saturating_sub(1)]);
-        }
+        pages.extend([shown.end, shown.start.saturating_sub(1)]);
         // Return and the arrow keys still address a selection scrolled out of view.
         pages.extend(self.selected.as_ref().map(|selected| selected.index / PAGE));
         // What is on screen comes first and may take every read. The rest leave
         // one free: a read is never cancelled, and a fling's guesses go stale.
-        for page in shown.iter().copied().chain(pages) {
+        for page in shown.clone().chain(pages) {
             let most = PAGES_IN_FLIGHT - usize::from(!shown.contains(&page));
             if self.pages_in_flight < most
                 && page * PAGE < self.total
@@ -3371,7 +3378,7 @@ impl Wall {
             let _ = moving;
             for line in &lines {
                 let y = header + line.y - top;
-                let visible = y + layout.row_height > strip && y < viewport;
+                let visible = layout.shows(y, strip, viewport);
                 for index in line.first..line.first + line.count {
                     if self.kind == WallKind::Songs {
                         if visible {
@@ -4908,8 +4915,7 @@ mod tests {
         wall.update(cx, |wall, cx| wall.replace(cx));
         until(&wall, &fake, cx, |wall| wall.revision == 2);
         draw(&wall, &fake, 10, cx);
-        let refreshed = wall.read_with(cx, |wall, _| held(wall));
-        assert!(refreshed.len() <= 4, "{refreshed:?}");
+        assert_eq!(wall.read_with(cx, |wall, _| held(wall)), [4, 5, 6]);
     }
 
     #[gpui::test]
@@ -4927,6 +4933,87 @@ mod tests {
             wall.plan(600., 464, 2., now + Duration::from_secs(1), cx);
             assert!(wall.pages.contains_key(&9), "the page on screen waits");
         });
+    }
+
+    #[gpui::test]
+    fn jump_reads_the_page_on_screen_before_one_behind_the_header(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        // Five columns end the group before each letter in a line of its own.
+        cx.simulate_resize(size(px(1100.), px(900.)));
+        until(&wall, &fake, cx, settled);
+        wall.update(cx, |wall, cx| {
+            wall.letters = true;
+            wall.sections = vec![("A".into(), 0), ("B".into(), 350), ("C".into(), 700)];
+            wall.layout = None;
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, cx| {
+            let now = Instant::now() + Duration::from_secs(1);
+            wall.jump(350);
+            wall.plan(772., 464, 2., now, cx);
+            assert_eq!(wall.pages_in_flight, PAGES_IN_FLIGHT - 1);
+            // Row 699 is within the viewport, wholly behind the header.
+            wall.jump(700);
+            wall.plan(772., 464, 2., now, cx);
+            assert!(wall.pages.contains_key(&7), "the page on screen waits");
+            assert!(!wall.pages.contains_key(&6));
+        });
+    }
+
+    #[gpui::test]
+    fn return_opens_a_typed_match_before_its_page_is_read(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(500);
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, settled);
+        draw(&wall, &fake, 1, cx);
+        let opened = Rc::new(Cell::new(None));
+        let heard = opened.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, event: &OpenAlbum, _| {
+                heard.set(Some(event.row.subject));
+            })
+        });
+        wall.update_in(cx, |wall, window, cx| {
+            // Every read is taken, so the match's page has to wait.
+            wall.pages_in_flight = PAGES_IN_FLIGHT;
+            wall.typed = "Invented Artist 0500".into();
+            wall.ask(window, cx);
+        });
+        let began = Instant::now();
+        while wall.read_with(cx, |wall, _| wall.selected.is_none()) {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the name was never found"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        let mut press_return = |change: fn(&mut Wall)| {
+            wall.update_in(cx, |wall, window, cx| {
+                change(wall);
+                assert!(!wall.pages.contains_key(&5));
+                wall.open_selected(window, cx);
+            });
+            opened.take()
+        };
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&500u64.to_be_bytes());
+        let found = Some(Subject::Artist(Id::from_bytes(id)));
+        assert_eq!(press_return(|_| ()), found);
+        // Not once the list has been read again: another row may stand there.
+        let refreshed = |wall: &mut Wall| {
+            wall.epoch += 1;
+            if let Some(selected) = &mut wall.selected {
+                selected.epoch = wall.epoch;
+            }
+        };
+        assert_eq!(press_return(refreshed), None);
     }
 
     #[gpui::test]
