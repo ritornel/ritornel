@@ -88,7 +88,6 @@ impl Default for FakeState {
                 model: "Zune".to_owned(),
                 device_version: "03.30.00039.00-00435".to_owned(),
                 serial_number: "00000000-0000-0000-0000-000000000042".to_owned(),
-                supports_abstract_artist: false,
                 playback_formats: vec![FMT_UNDEFINED, FMT_MP3, FMT_ABSTRACT_AUDIO_ALBUM, 0xb901],
             },
             friendly_name: Some("Travel Zune".to_owned()),
@@ -179,7 +178,6 @@ impl FakeState {
     fn zune_hd() -> (Self, u32) {
         let mut state = Self::default();
         state.info.device_version = "04.05.00114.00-04.05.00114.00-04.05.00114.00".to_owned();
-        state.info.supports_abstract_artist = true;
         state.info.playback_formats = vec![
             FMT_UNDEFINED,
             0x3001, // Association

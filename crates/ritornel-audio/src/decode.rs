@@ -893,7 +893,7 @@ impl Convert {
         let dropped = made.min(self.delay);
         self.delay -= dropped;
         // Nothing is handed on past the track's length at the new rate.
-        let expected = self.taken * u64::from(self.to.rate) / u64::from(self.from_rate.max(1));
+        let expected = self.boundary();
         let room = usize::try_from(expected.saturating_sub(self.given)).unwrap_or(usize::MAX);
         let give = (made - dropped).min(room);
         self.given += give as u64;
@@ -910,7 +910,7 @@ impl Convert {
         if self.resampler.is_none() {
             return Ok(());
         }
-        let expected = self.taken * u64::from(self.to.rate) / u64::from(self.from_rate.max(1));
+        let expected = self.boundary();
         // Each round feeds a chunk, the last of the track and then silence,
         // until the whole length has come out. The bound stops a resampler
         // that makes nothing.

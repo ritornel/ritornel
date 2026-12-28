@@ -5,16 +5,17 @@
 mod cache;
 mod cli;
 mod package;
-pub use cache::{CacheEntry, Derivative, Pin, PinOwner, TranscodeCache};
+pub use cache::{CacheEntry, Derivative, TranscodeCache};
+use package::PackageSource;
 pub use package::{
-    Artwork, COVER_SIZES, Changed, Codec, Package, PackageSource, ProjectionKey, RitornelId, Sent,
+    COVER_SIZES, Changed, Codec, Cover, Packaging, ProjectionKey, RitornelId, Sent,
     TAGGING_VERSION, Tags, encode_cover_jpeg, out_of_band_projection_key, projection_key,
 };
 mod platform;
 mod pool;
 pub use pool::{
-    Cover, EncodeItem, Encoded, Encoding, Master, Packaging, PreparedTransfer, SYNC_WINDOW,
-    TranscodePool, Transfer, TransferAudio, TransferError, TransferItem, TransferReader,
+    EncodeItem, Encoded, Encoding, Master, PreparedTransfer, SYNC_WINDOW, TranscodePool, Transfer,
+    TransferAudio, TransferError, TransferItem, TransferReader,
 };
 mod quantise;
 

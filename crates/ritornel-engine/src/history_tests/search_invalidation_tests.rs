@@ -49,7 +49,6 @@ const WHEN_MARKED: &[&str] = &[
     "crates/ritornel-catalog/src/lookup_store.rs keep_replies",
     "crates/ritornel-catalog/src/match_decisions.rs decide",
     "crates/ritornel-catalog/src/reconciliation.rs reconcile",
-    "crates/ritornel-catalog/src/replay_gain.rs read_replay_gain_with_progress",
     "crates/ritornel-catalog/src/scan_store.rs add_source",
     "crates/ritornel-catalog/src/scan_store.rs mark_missing",
     "crates/ritornel-catalog/src/scan_store.rs record_sidecars",

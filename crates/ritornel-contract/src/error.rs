@@ -183,7 +183,7 @@ open_enum! {
         UnknownFamily = "unknown_family",
         /// The device is syncing.
         Syncing = "syncing",
-        /// The library's volume levels are still being read.
+        /// Some of the library's volume levels have not been read.
         ReplayGainUnread = "replay_gain_unread",
         /// The device's play log is too long to read.
         LogTooLong = "log_too_long",

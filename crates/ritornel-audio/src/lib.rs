@@ -204,25 +204,16 @@ pub fn failed(kind: &str, message: impl Into<String>) -> ReadError {
 /// a BMP.
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let be16 = |at: usize| {
-        bytes
-            .get(at..at + 2)
-            .and_then(|pair| <[u8; 2]>::try_from(pair).ok())
-            .map(|pair| u32::from(u16::from_be_bytes(pair)))
+        let pair = bytes.get(at..)?.first_chunk()?;
+        Some(u32::from(u16::from_be_bytes(*pair)))
     };
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let be32 = |at: usize| {
-            bytes
-                .get(at..at + 4)
-                .and_then(|word| <[u8; 4]>::try_from(word).ok())
-                .map(u32::from_be_bytes)
-        };
+        let be32 = |at: usize| Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?));
         return Some((be32(16)?, be32(20)?));
     }
     let le16 = |at: usize| {
-        bytes
-            .get(at..at + 2)
-            .and_then(|pair| <[u8; 2]>::try_from(pair).ok())
-            .map(|pair| u32::from(u16::from_le_bytes(pair)))
+        let pair = bytes.get(at..)?.first_chunk()?;
+        Some(u32::from(u16::from_le_bytes(*pair)))
     };
     let le32 = |at: usize| Some(le16(at)? | le16(at + 2)? << 16);
     if bytes.starts_with(b"GIF8") {
