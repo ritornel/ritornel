@@ -63,6 +63,18 @@ fn hear(coming: &Coming, bytes: &[u8], start_ms: u64) -> u64 {
     came
 }
 
+/// The first samples `source` gives, this many of them.
+fn heard(source: Source, samples: usize) -> Vec<f32> {
+    let mut heard = Vec::new();
+    decode::run(source, SPEC, &AtomicBool::new(false), &mut |frames| {
+        heard.extend_from_slice(frames);
+        heard.len() < samples
+    })
+    .unwrap();
+    heard.truncate(samples);
+    heard
+}
+
 fn arriving(bytes: &[u8]) -> Coming {
     Coming::holding("constant.mp3", bytes.to_vec(), 1).0
 }
@@ -121,20 +133,90 @@ fn uncertain_frames_are_counted_from_the_start() {
     }
 }
 
+/// Frames in an order no encoder uses, which keep their count and their
+/// length: 948 padded, 400 padded as usual from there, and 1,163 not padded.
+/// All are silent but the first few of `constant.mp3`, put near 28.7 s.
+fn oddly_padded() -> Vec<u8> {
+    let constant = constant();
+    let sizes = |frames: &[usize]| -> Vec<usize> {
+        let sizes = frames.windows(2).map(|pair| pair[1] - pair[0]);
+        sizes.collect()
+    };
+    let begins = frames(&constant);
+    let loud = sizes(&begins[..8]);
+    let usual: Vec<usize> = (949..=1_349)
+        .map(|frame| frame * 11_520_000 / 22_050)
+        .collect();
+    let mut all = vec![523; 948];
+    all.extend(sizes(&usual));
+    all.extend([522; 1_163]);
+    let place = (1_102..).find(|at| all[*at..].starts_with(&loud)).unwrap();
+
+    let mut bytes = constant[..AUDIO].to_vec();
+    bytes[INFO + 8..INFO + 12].copy_from_slice(&2_511_u32.to_be_bytes());
+    for (at, size) in all.into_iter().enumerate() {
+        if let Some(frame) = at.checked_sub(place).filter(|frame| *frame < loud.len()) {
+            bytes.extend_from_slice(&constant[begins[frame]..][..size]);
+        } else {
+            let mut silent = vec![0; size];
+            silent[..4].copy_from_slice(&constant[AUDIO..AUDIO + 4]);
+            silent[2] = (silent[2] & !0x02) | if size == 523 { 0x02 } else { 0 };
+            bytes.extend_from_slice(&silent);
+        }
+    }
+    assert_eq!(bytes.len() - AUDIO, 2_511 * 11_520_000 / 22_050);
+    bytes
+}
+
+/// What the module of `Skipped` says such a file can do, and no more.
+#[test]
+fn oddly_padded_frames_put_the_target_one_frame_out() {
+    let bytes = oddly_padded();
+    let coming = arriving(&bytes);
+    let readied = coming.with_feeder(&bytes, 512, 1, || coming.ready(28_700, 2_000));
+    assert_eq!(readied, Readied::Ready);
+    assert!(coming.arriving.come() < 100_000);
+    let ahead = heard(coming.source(28_700).unwrap(), 40_000);
+    let scratch = crate::testing::scratch();
+    let path = scratch.path().join("whole.mp3");
+    std::fs::write(&path, &bytes).unwrap();
+    let whole = heard(Source::open(&path, 28_700).unwrap(), 40_000);
+    assert!(whole.iter().any(|sample| sample.abs() > 0.1));
+    assert!(ahead[576..] == whole[..whole.len() - 576]);
+}
+
+/// Readies `coming` at `LATE_MS`, and does `then` once that waits for bytes,
+/// which may say that it is no longer wanted.
+fn interrupted(coming: &Coming, then: impl FnOnce(&AtomicBool)) -> Readied {
+    let unwanted = std::sync::Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&unwanted);
+        let asked = std::sync::Arc::clone(&unwanted);
+        let wanted = move || !asked.load(Ordering::SeqCst);
+        let readied = scope.spawn(|| ready(&coming.path, &coming.arriving, (LATE_MS, 20), wanted));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !coming.arriving.waits_for_bytes(1) {
+            assert!(Instant::now() < deadline, "readying never waited for bytes");
+            std::thread::yield_now();
+        }
+        then(&unwanted);
+        while !readied.is_finished() {
+            assert!(Instant::now() < deadline, "readying never ended");
+            std::thread::yield_now();
+        }
+        readied.join().unwrap()
+    })
+}
+
 #[test]
 fn link_lost_at_the_target_is_resumed_there() {
     let bytes = constant();
     let coming = arriving(&bytes);
     coming.bring_start(&bytes);
-    let readied = std::thread::scope(|scope| {
-        let readied = scope.spawn(|| coming.ready(LATE_MS, 20));
-        while !coming.arriving.waits_for_bytes(1) {
-            std::thread::yield_now();
-        }
+    let readied = interrupted(&coming, |_| {
         let wanted = coming.arriving.next().unwrap().unwrap();
-        coming.arriving.cut_off("the hub has gone".to_owned());
         assert!(wanted.start > 20_000, "it waits for {wanted:?}");
-        readied.join().unwrap()
+        coming.arriving.cut_off("the hub has gone".to_owned());
     });
     assert_eq!(readied, Readied::CutOff("the hub has gone".to_owned()));
     assert!(coming.source(LATE_MS).unwrap_err().is_not_arrived());
@@ -147,25 +229,13 @@ fn seek_replaced_by_another_leaves_both_places_exact() {
     let bytes = constant();
     let coming = arriving(&bytes);
     coming.bring_start(&bytes);
-    let wanted = std::sync::Arc::new(AtomicBool::new(true));
-    let readied = std::thread::scope(|scope| {
-        let asked = std::sync::Arc::clone(&wanted);
-        let readied = scope.spawn(|| {
-            ready(&coming.path, &coming.arriving, (LATE_MS, 20), move || {
-                asked.load(Ordering::SeqCst)
-            })
-        });
-        while !coming.arriving.waits_for_bytes(1) {
-            std::thread::yield_now();
-        }
+    let readied = interrupted(&coming, |unwanted| {
         // Some of what it waits for comes first.
         coming.arriving.bring(&bytes, 512);
-        wanted.store(false, Ordering::SeqCst);
-        readied.join().unwrap()
+        unwanted.store(true, Ordering::SeqCst);
     });
     assert_eq!(readied, Readied::Unwanted);
     for start_ms in [700, LATE_MS] {
-        let coming = &coming;
         let readied = coming.with_feeder(&bytes, 512, 1, || coming.ready(start_ms, 20));
         assert_eq!(readied, Readied::Ready, "at {start_ms}");
     }
