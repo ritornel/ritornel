@@ -29,8 +29,7 @@ const CACHE_SIZE_KIB: i64 = -65_536;
 
 /// How much of a database file each reader maps: the most the bundled SQLite
 /// allows (`SQLITE_MAX_MMAP_SIZE`, 64 KiB short of 2 GiB). A mapping is never
-/// longer than the file. Mapped pages stay in the system's file cache, and
-/// pages past the limit are copied into the reader's own page cache.
+/// longer than the file. See "SQLite" in docs/internals/server.md.
 const READER_MMAP_BYTES: i64 = 2_147_418_112;
 
 /// Soft WAL size limit after checkpoints (64 MiB).
