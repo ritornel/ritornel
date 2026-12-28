@@ -11,19 +11,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, atomic::AtomicBool};
 
-#[derive(Debug, Clone, Copy)]
-pub enum PinOwner {
-    SyncBatch,
-    HttpTransfer,
-}
-
-/// One run-scoped consumer can hold several files under the same id.
-#[derive(Debug, Clone, Copy)]
-pub struct Pin {
-    pub id: Id,
-    pub owner: PinOwner,
-}
-
 #[derive(Debug)]
 pub struct Derivative<'a> {
     pub asset: AudioAsset,
@@ -97,14 +84,14 @@ impl CacheEntry {
 }
 
 /// Process-local pin leases guarding cached transcode entries from eviction,
-/// as (pin, entry) pairs. Pins exist only while the owning process runs, so
-/// they live in RAM rather than SQLite.
+/// as (pin, entry) pairs: one pin may hold several entries. Pins exist only
+/// while the owning process runs, so they live in RAM rather than SQLite.
 #[derive(Debug, Default)]
 struct PinTable(HashSet<(Id, i64)>);
 
 impl PinTable {
-    fn hold(&mut self, entry: i64, pin: Pin) {
-        self.0.insert((pin.id, entry));
+    fn hold(&mut self, entry: i64, pin: Id) {
+        self.0.insert((pin, entry));
     }
 
     fn release(&mut self, pin_id: Id) {
@@ -230,7 +217,7 @@ impl TranscodeCache {
         &self,
         store: &ServerStore,
         spec: Derivative<'_>,
-        pin: Pin,
+        pin: Id,
         produce: impl FnOnce(&Path, blake3::Hash) -> io::Result<()>,
     ) -> Result<CacheEntry, Error> {
         let object = spec.object()?;
@@ -243,7 +230,7 @@ impl TranscodeCache {
         &self,
         store: &ServerStore,
         object: Object,
-        pin: Pin,
+        pin: Id,
         cancel: &AtomicBool,
         produce: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<CacheEntry, Error> {
@@ -326,7 +313,7 @@ impl TranscodeCache {
         &self,
         store: &ServerStore,
         object: Object,
-        pin: Pin,
+        pin: Id,
     ) -> Result<Option<CacheEntry>, Error> {
         let mut pins = self.lock_pins()?;
         self.hit(store, &mut pins, object, pin)
@@ -338,7 +325,7 @@ impl TranscodeCache {
         store: &ServerStore,
         pins: &mut PinTable,
         object: Object,
-        pin: Pin,
+        pin: Id,
     ) -> Result<Option<CacheEntry>, Error> {
         let path = object.path(&self.root);
         let found = store.read(|db| {
@@ -459,25 +446,6 @@ impl TranscodeCache {
         outcome
     }
 
-    /// The length of an encode that was made once, and whether it is in the
-    /// cache now.
-    pub fn known(
-        &self,
-        store: &ServerStore,
-        key: blake3::Hash,
-    ) -> Result<Option<(u64, bool)>, Error> {
-        store.read(|db| {
-            Ok(db
-                .prepare_cached(
-                    "SELECT size_bytes, present FROM transcode_entry WHERE cache_key=?1",
-                )?
-                .query_row([key.to_hex().as_str()], |row| {
-                    Ok((size_column(row, 0)?, row.get(1)?))
-                })
-                .optional()?)
-        })
-    }
-
     /// Every encode whose length is known, whether in the cache now (`true`)
     /// or only remembered as a size hint (`false`), read in one snapshot.
     pub fn known_all(
@@ -496,18 +464,6 @@ impl TranscodeCache {
                 }
             }
             Ok(found)
-        })
-    }
-
-    pub fn size_hint(&self, store: &ServerStore, key: blake3::Hash) -> Result<Option<u64>, Error> {
-        store.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT size_bytes FROM transcode_entry WHERE cache_key=?1",
-                    [key.to_hex().as_str()],
-                    |row| size_column(row, 0),
-                )
-                .optional()?)
         })
     }
 }
@@ -675,7 +631,7 @@ impl TranscodeCache {
         &self,
         store: &ServerStore,
         key: blake3::Hash,
-        pin: Pin,
+        pin: Id,
     ) -> Result<Option<CacheEntry>, Error> {
         let mut pins = self.lock_pins()?;
         let codec: Option<String> = store.read(|db| {
