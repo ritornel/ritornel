@@ -269,10 +269,6 @@ async fn state(
         .await
 }
 
-fn key() -> Result<Id, ritornel_client::Error> {
-    ritornel_client::idempotency_key()
-}
-
 /// What `play` was given: IDs of tracks, or a folder of a root.
 enum Target {
     Tracks(Vec<TrackId>),
@@ -343,7 +339,7 @@ pub(crate) fn play(
         client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player_id: player.map(Into::into),
-                command_id: (key()?).into(),
+                command_id: (ritornel_client::idempotency_key()?).into(),
                 source,
                 start,
                 context,
@@ -408,7 +404,7 @@ pub(crate) fn transport(
         async |client, player| {
             let params = PlaybackCommandParams {
                 player_id: player.map(Into::into),
-                command_id: (key()?).into(),
+                command_id: (ritornel_client::idempotency_key()?).into(),
             };
             match which {
                 "pause" => client.call::<PlaybackPause>(&params).await?,
@@ -440,7 +436,7 @@ pub(crate) fn skip(
                 client
                     .call::<PlaybackSkip>(&PlaybackSkipParams {
                         player_id: player.map(Into::into),
-                        command_id: (key()?).into(),
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         from_entry_id,
                         direction,
                     })
@@ -486,7 +482,7 @@ pub(crate) fn seek(
                 client
                     .call::<PlaybackSeek>(&PlaybackSeekParams {
                         player_id: player.map(Into::into),
-                        command_id: (key()?).into(),
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         entry_id,
                         position_ms,
                     })
@@ -532,7 +528,7 @@ pub(crate) fn volume(
                 client
                     .call::<PlaybackSet>(&PlaybackSetParams {
                         player_id: player.map(Into::into),
-                        command_id: (key()?).into(),
+                        command_id: (ritornel_client::idempotency_key()?).into(),
                         volume,
                         muted,
                         shuffle: None,
@@ -611,7 +607,7 @@ async fn run_move(
     };
     client
         .call::<PlaybackMove>(&PlaybackMoveParams {
-            command_id: (key()?).into(),
+            command_id: (ritornel_client::idempotency_key()?).into(),
             from_player_id: from.into(),
             to_player_id: to.into(),
             entry_id,
