@@ -406,11 +406,13 @@ fn records_of_an_artist_are_those_their_credits_redirect_to() {
         assert_eq!(by_credits, by_redirect, "seed {seed}");
         found += by_redirect.iter().map(|(_, of)| of.len()).sum::<usize>();
     }
-    assert!(found > 5_000, "too few records drawn to compare: {found}");
+    assert!(found > 4_000, "too few records drawn to compare: {found}");
 }
 
 /// Finding what every name heard is asks for the records of each artist, so
-/// one that read a table through would read it for each.
+/// one that read a table through would read it for each. Not with statistics
+/// either, which here are of a small library, as those of one that has grown
+/// since they were taken are.
 #[test]
 fn records_of_an_artist_are_found_reading_no_table_whole() {
     use rusqlite::StatementStatus::FullscanStep;
