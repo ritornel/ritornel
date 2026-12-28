@@ -2484,7 +2484,7 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
     let rev_before = rig.library.meta().unwrap().revision;
     let run_id = Id::from_bytes([0x41; 16]);
     let outcome = cancel_while_queued(&rig.library, &server, &apply_job, 12, || {
-        rig.library.history().apply_streams_guarded(
+        rig.library.history().apply_streams_with(
             WriteRequest {
                 method: crate::APPLY_METHOD,
                 command: None,
@@ -2493,7 +2493,7 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
             run_id,
             vec![stream(T0 - HOUR, 250_000, "Paper Kites")],
             "ritornelctl 0.1.0".to_owned(),
-            apply_cancel,
+            Some(apply_cancel),
         )
     });
     assert!(
@@ -2510,14 +2510,14 @@ fn cancellation_while_queued_on_the_library_writer_aborts_apply_undo_and_ingest(
     let applied_run = Id::from_bytes([2; 16]);
     let (undo_job, undo_cancel) = claim("imports.undo", 21);
     let outcome = cancel_while_queued(&rig.library, &server, &undo_job, 22, || {
-        rig.library.history().undo_streams_guarded(
+        rig.library.history().undo_streams_with(
             WriteRequest {
                 method: crate::UNDO_METHOD,
                 command: None,
                 client: None,
             },
             applied_run,
-            undo_cancel,
+            Some(undo_cancel),
         )
     });
     assert!(
