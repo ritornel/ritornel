@@ -2181,12 +2181,12 @@ impl Wall {
                     epoch: asked_epoch,
                     revision: rev,
                 });
+                wall.matched = Some((asked_epoch, index, row));
                 if wall.query().live() && page.library_revision != wall.library_revision {
                     wall.pending_jump = true;
                     wall.schedule_replace(cx);
                 } else if rev == wall.revision {
                     wall.pending_jump = false;
-                    wall.matched = Some((asked_epoch, index, row));
                     wall.jump(index);
                 } else {
                     wall.pending_jump = true;
@@ -4464,6 +4464,8 @@ mod tests {
         drift_locate: Arc<std::sync::atomic::AtomicBool>,
         fail_locate: Arc<std::sync::atomic::AtomicBool>,
         album_year: Arc<std::sync::atomic::AtomicI64>,
+        /// The copy every album shows, when not its own.
+        album_copy: Arc<std::sync::atomic::AtomicU8>,
         queries: Arc<Mutex<Vec<(String, Value)>>>,
         rotate_albums: Arc<std::sync::atomic::AtomicBool>,
         artist_shift: Arc<std::sync::atomic::AtomicU64>,
@@ -4701,6 +4703,12 @@ mod tests {
                             for (i, item) in items.iter_mut().enumerate() {
                                 let original = (offset + i as u64 + ROWS - 300) % ROWS;
                                 *item = albums(original, 1).remove(0);
+                            }
+                        }
+                        let copy = self.album_copy.load(Ordering::SeqCst);
+                        if copy != 0 {
+                            for item in &mut items {
+                                item.shown_release_id = Some(Id::from_bytes([copy; 16]).into());
                             }
                         }
                         let year = self.album_year.load(Ordering::SeqCst);
@@ -4962,6 +4970,25 @@ mod tests {
         });
     }
 
+    /// Types a name and waits for its answer, whatever else is being read.
+    fn find_typed(wall: &gpui::Entity<Wall>, name: &str, cx: &mut gpui::VisualTestContext) {
+        wall.update_in(cx, |wall, window, cx| {
+            wall.typed = name.into();
+            wall.ask(window, cx);
+        });
+        let began = Instant::now();
+        while wall.read_with(cx, |wall, _| {
+            wall.shown.as_ref().is_none_or(|(typed, _)| typed != name)
+        }) {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the name was never found"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+    }
+
     #[gpui::test]
     fn return_opens_a_typed_match_before_its_page_is_read(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
@@ -4979,21 +5006,9 @@ mod tests {
                 heard.set(Some(event.row.subject));
             })
         });
-        wall.update_in(cx, |wall, window, cx| {
-            // Every read is taken, so the match's page has to wait.
-            wall.pages_in_flight = PAGES_IN_FLIGHT;
-            wall.typed = "Invented Artist 0500".into();
-            wall.ask(window, cx);
-        });
-        let began = Instant::now();
-        while wall.read_with(cx, |wall, _| wall.selected.is_none()) {
-            assert!(
-                began.elapsed() < Duration::from_secs(60),
-                "the name was never found"
-            );
-            cx.run_until_parked();
-            std::thread::yield_now();
-        }
+        // Every read is taken, so the match's page has to wait.
+        wall.update(cx, |wall, _| wall.pages_in_flight = PAGES_IN_FLIGHT);
+        find_typed(&wall, "Invented Artist 0500", cx);
         let mut press_return = |change: fn(&mut Wall)| {
             wall.update_in(cx, |wall, window, cx| {
                 change(wall);
@@ -5014,6 +5029,53 @@ mod tests {
             }
         };
         assert_eq!(press_return(refreshed), None);
+    }
+
+    #[gpui::test]
+    fn return_opens_the_copy_the_latest_typed_answer_named(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        // The fake's unmatched albums are ten more than its library revision.
+        fake.library_revision.store(500, Ordering::SeqCst);
+        fake.album_copy.store(1, Ordering::SeqCst);
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(505);
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |wall, cx| {
+            wall.reset(WallKind::Albums, BY_TITLE, cx);
+            wall.rules = Rules::default().toggle(Rule::Unmatched, 0);
+            wall.open(cx);
+        });
+        until(&wall, &fake, cx, settled);
+        draw(&wall, &fake, 1, cx);
+        let opened = Rc::new(Cell::new(None));
+        let heard = opened.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, event: &OpenAlbum, _| {
+                heard.set(Some(event.row.destination()));
+            })
+        });
+        wall.update(cx, |wall, _| {
+            // The match's page has to wait, and so does the next refresh.
+            wall.pages_in_flight = PAGES_IN_FLIGHT;
+            wall.last_replace = Some(Instant::now() + Duration::from_secs(3600));
+        });
+        find_typed(&wall, "Invented Album 050", cx);
+
+        // Another copy is matched: the same catalog, group and place.
+        fake.library_revision.store(501, Ordering::SeqCst);
+        fake.album_copy.store(2, Ordering::SeqCst);
+        find_typed(&wall, "Invented Album 0505", cx);
+        wall.update_in(cx, |wall, window, cx| {
+            assert_eq!((wall.revision, wall.library_revision), (1, 500));
+            assert!(wall.replacing.is_some() && !wall.pages.contains_key(&5));
+            wall.open_selected(window, cx);
+        });
+        let copy = AlbumRef::Release {
+            id: Id::from_bytes([2; 16]).into(),
+        };
+        assert_eq!(opened.get(), Some(Subject::Album(copy)));
     }
 
     #[gpui::test]
