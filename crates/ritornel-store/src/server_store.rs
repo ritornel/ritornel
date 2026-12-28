@@ -170,10 +170,10 @@ sql_row! {
 #[derive(Debug)]
 pub struct ServerStore {
     location: Location,
-    writer: Writer,
-    pauses: Pauses,
+    pub(crate) writer: Writer,
+    pub(crate) pauses: Pauses,
     reader: Reader,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
     migrated: Migrated,
     /// Active jobs asked to stop during this run, updated after
@@ -678,11 +678,6 @@ impl ServerStore {
             transaction.commit()?;
             Ok(done)
         })
-    }
-
-    /// With no provider, pause or resume all providers, including later connections.
-    pub fn pause_provider(&self, provider: Option<&str>, paused: bool) -> Result<(), Error> {
-        self.pauses.set(&self.writer, provider, paused)
     }
 
     pub fn provider_pauses(&self) -> Pauses {

@@ -98,6 +98,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
         jobs.artist_keys = crate::ArtistKeys::find(text, held.dir().root());
     }
+    jobs.credential_variables = crate::CredentialVariables::read(env);
     #[cfg(any(test, feature = "test-hooks"))]
     apply_test_hooks(&mut jobs, env);
     jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
@@ -145,6 +146,7 @@ pub(crate) fn configured(settings: &Settings) -> Run {
         lastfm: Default::default(),
         discogs: Default::default(),
         artist_keys: Default::default(),
+        credential_variables: Default::default(),
         computer_name: None,
         #[cfg(any(test, feature = "test-hooks"))]
         audio_pace: None,
@@ -319,26 +321,16 @@ fn lastfm_credentials(env: Env<'_>) -> Option<ritornel_lastfm::ApiCredentials> {
 }
 
 /// How Discogs is reached: with the listener's token, from the environment or
-/// from a file in the data directory. One that cannot be used is said so in the
-/// log.
+/// from a file in the data directory.
 #[cfg(feature = "discogs")]
 pub(crate) fn discogs(env: Env<'_>, data_dir: &std::path::Path) -> crate::DiscogsRun {
-    use ritornel_discogs::{NoToken, Token};
     let env = |name: &str| env(name).and_then(|value| value.into_string().ok());
-    let (token, token_is_unusable) = match Token::find(env, data_dir) {
-        Ok(token) => (Some(token), false),
-        Err(NoToken::Missing) => (None, false),
-        Err(why @ NoToken::Unusable(_)) => {
-            tracing::warn!(%why, "credits are fetched without Discogs");
-            (None, true)
-        }
-    };
-    crate::DiscogsRun {
-        token,
-        token_is_unusable,
+    let run = crate::DiscogsRun {
         #[cfg(any(test, feature = "test-hooks"))]
         base_url: env("RITORNEL_TEST_DISCOGS_URL"),
-    }
+        ..Default::default()
+    };
+    run.found(env, data_dir)
 }
 
 /// Sends a stop when standard input reaches its end: the program that

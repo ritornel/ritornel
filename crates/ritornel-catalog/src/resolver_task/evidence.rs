@@ -22,7 +22,7 @@ use super::plan::year;
 use super::resident::{claims_for_revision, reset_answers_for_undo};
 use super::worker::{ResolverHandle, SnapState};
 use super::{Which, rows, unsigned, watermarks};
-use crate::lookup_store::{lookups_enabled_in, parse_disc_reply};
+use crate::lookup_store::parse_disc_reply;
 use crate::walk::folder_of;
 use crate::{Catalog, Error, Id};
 
@@ -1055,9 +1055,10 @@ impl Catalog {
         })
     }
 
-    /// Where curation stands, and every open proposal, from one read.
-    pub fn curation_list(&self) -> Result<CurationList, Error> {
-        let (library_revision, cache, lookups) = self.resolver.evidence_with(lookups_enabled_in)?;
+    /// Where curation stands, and every open proposal, from one read. `lookups` says whether
+    /// `curation.lookup` asks anybody, which the library does not know.
+    pub fn curation_list(&self, lookups: bool) -> Result<CurationList, Error> {
+        let (library_revision, cache) = self.resolver.evidence()?;
         let groups: HashSet<Id> = cache.proposals.iter().map(|p| p.group_id).collect();
         let (mut moves, mut gains, mut knows) = (0u64, 0u64, 0u64);
         for cached in &cache.proposals {

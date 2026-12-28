@@ -15,6 +15,7 @@ fn method_shape(method: &str) -> &'static Shape {
         "curation.preview" => &PREVIEW_PARAMS,
         "devices.resolve" => &RESOLVE_DEVICE_PARAMS,
         "devices.set" => &SET_DEVICE_PARAMS,
+        "focus" => &FOCUS_PARAMS,
         "history.album" => &HISTORY_ALBUM_PARAMS,
         "history.albums" => &HEARD_LIST_PARAMS,
         "history.artists" => &HEARD_LIST_PARAMS,
@@ -31,6 +32,8 @@ fn method_shape(method: &str) -> &'static Shape {
         "identification.editions" => &IDENTIFICATION_EDITIONS_PARAMS,
         "identification.refuse" => &IDENTIFICATION_REFUSE_PARAMS,
         "imports.stage" => &IMPORTS_STAGE_PARAMS,
+        "library.coverage" => &COVERAGE_PARAMS,
+        "library.coverageSubjects" => &COVERAGE_SUBJECTS_PARAMS,
         "library.editMetadata" => &EDIT_METADATA_PARAMS,
         "link.event" => &LINK_PLAYER_EVENT,
         "link.handoff" => &LINK_HANDOFF_PARAMS,
@@ -39,6 +42,7 @@ fn method_shape(method: &str) -> &'static Shape {
         "ops.entity" => &OPS_ENTITY_PARAMS,
         "playback.play" => &PLAYBACK_PLAY_PARAMS,
         "player.loadTracks" => &PLAYER_LOAD_TRACKS_PARAMS,
+        "providers.set" => &SET_PROVIDERS_PARAMS,
         "queue.edit" => &QUEUE_EDIT_PARAMS,
         "server.hello" => &HELLO_PARAMS,
         "server.setSettings" => &SET_SERVER_SETTINGS_PARAMS,
@@ -102,6 +106,14 @@ static ARTWORK_TARGET: Shape = Tagged("type", &[]);
 
 static AWAKE: Shape = Tagged("type", &[]);
 
+static COVERAGE_PARAMS: Shape = Object(&[
+    ("scope", &Nullable(&LIBRARY_SUBJECT)),
+]);
+
+static COVERAGE_SUBJECTS_PARAMS: Shape = Object(&[
+    ("scope", &Nullable(&LIBRARY_SUBJECT)),
+]);
+
 static CURATION_APPLY_PARAMS: Shape = Tagged("type", &[
     ("confirm", &Object(&[
         ("answers", &Items(&OBJECT)),
@@ -126,6 +138,10 @@ static EDIT_METADATA_PARAMS: Shape = Object(&[
 
 static FILTER: Shape = Object(&[
     ("where", &PREDICATE),
+]);
+
+static FOCUS_PARAMS: Shape = Object(&[
+    ("subject", &Nullable(&LIBRARY_SUBJECT)),
 ]);
 
 static HANDOFF_ENTRY: Shape = Object(&[
@@ -207,6 +223,8 @@ static IDENTIFICATION_REFUSE_PARAMS: Shape = Object(&[
 static IMPORTS_STAGE_PARAMS: Shape = Object(&[
     ("streams", &Items(&OBJECT)),
 ]);
+
+static LIBRARY_SUBJECT: Shape = Tagged("type", &[]);
 
 static LINK_HANDOFF_PARAMS: Shape = Tagged("type", &[
     ("take", &Object(&[
@@ -298,6 +316,10 @@ static PREVIEW_PARAMS: Shape = Object(&[
     ("choices", &Items(&OBJECT)),
 ]);
 
+static PROVIDER_CHANGE: Shape = Object(&[
+    ("options", &Nullable(&OBJECT)),
+]);
+
 static QUERY: Shape = Object(&[
     ("filter", &Nullable(&FILTER)),
     ("sort", &Items(&OBJECT)),
@@ -323,6 +345,10 @@ static RESOLVE_DEVICE_PARAMS: Shape = Object(&[
 static SET_DEVICE_PARAMS: Shape = Object(&[
     ("format", &Nullable(&DEVICE_FORMAT)),
     ("rules", &Items(&SYNC_RULE_SPEC)),
+]);
+
+static SET_PROVIDERS_PARAMS: Shape = Object(&[
+    ("providers", &Items(&PROVIDER_CHANGE)),
 ]);
 
 static SET_SERVER_SETTINGS_PARAMS: Shape = Object(&[

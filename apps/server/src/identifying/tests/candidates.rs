@@ -243,12 +243,11 @@ async fn nothing_is_asked_while_lookups_are_off() {
     rig.settled().await;
     let asked = rig.asked().len();
     rig.restart(false).await;
-    for (method, params, why) in [
-        (SEARCH, json!({"releaseId": rig.release()}), "searched for"),
-        (EDITIONS, rig.of_group(GROUP), "editions"),
+    for (method, params) in [
+        (SEARCH, json!({"releaseId": rig.release()})),
+        (EDITIONS, rig.of_group(GROUP)),
     ] {
         let refused = rig.ask(method, params).await.unwrap_err();
-        assert!(refused.message.contains(why), "{refused}");
         assert_eq!(refused.kind(), ErrorCode::Unavailable, "{method}");
         assert_eq!(refused.reason(), Some(ErrorReason::LookupsOff), "{method}");
     }
@@ -355,7 +354,7 @@ async fn cooldown_does_not_shorten_the_wait_of_what_failed() {
     rig.fake.reply(DISC, 400, "bad");
     rig.start();
     rig.settled().await;
-    let failed = rig.waits_until().unwrap();
+    let failed = plan(&rig.core, &policy("")).unwrap().asks_at.unwrap();
     let until = Instant::now() + Duration::from_secs(120);
     let waits_with = |until| {
         lock(&rig.core.reconciler().availability)
@@ -448,12 +447,7 @@ async fn outage_and_pause_go_before_a_cooldown() {
         }
         rig.start();
         rig.asked_times(1).await;
-        let pause = |on| {
-            let paused = rig
-                .core
-                .with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), on));
-            paused.unwrap().unwrap();
-        };
+        let pause = |on| crate::testing::pause(&rig.core, Some("musicbrainz"), on);
         pause(is_paused);
         drop(held);
         rig.settled().await;

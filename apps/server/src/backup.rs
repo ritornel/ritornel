@@ -155,11 +155,12 @@ itself: Last.fm may already have taken plays after the backup was taken.
 /// What the README always explains about credentials.
 const OMIT_CREDENTIALS: &str = "
 Last.fm API credentials (RITORNEL_LASTFM_API_KEY, RITORNEL_LASTFM_API_SECRET,
-and lastfm.env) and the Discogs token (RITORNEL_DISCOGS_TOKEN, or
-discogs.token) are never written into backups. If you used Last.fm
-scrobbling or history import, set RITORNEL_LASTFM_API_KEY and
+and lastfm.env) and the tokens and keys of the services that are asked online
+(such as discogs.token and fanarttv.key) are never written into backups. If
+you used Last.fm scrobbling or history import, set RITORNEL_LASTFM_API_KEY and
 RITORNEL_LASTFM_API_SECRET or place lastfm.env in the restored data
-directory before starting the server. Do the same for the Discogs token.
+directory before starting the server. Set the others again with
+`ritornelctl providers set`.
 ";
 
 /// A backup that could not be taken.
@@ -3533,6 +3534,9 @@ mod tests {
         )
         .unwrap();
         crate::platform::close_to_others(&dir.root().join("lastfm.env")).unwrap();
+        for name in ["discogs.token", "fanarttv.token", "theaudiodb.token"] {
+            crate::credential::write_secret(&dir.root().join(name), "invented").unwrap();
+        }
 
         {
             let server_conn = rusqlite::Connection::open(dir.server_db()).unwrap();
@@ -3631,6 +3635,7 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.includes_derived_tables, Some(true));
         assert!(files.contains(&"backup.json".to_owned()));
+        assert!(!files.iter().any(|name| name.ends_with(".token")));
 
         let readme = readme_of(&taken.path);
         assert!(readme.contains("RITORNEL_LASTFM_API_KEY"));

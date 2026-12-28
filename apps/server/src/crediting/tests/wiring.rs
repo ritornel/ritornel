@@ -58,9 +58,7 @@ async fn scanned(server: &crate::Server, music: &Path) {
 
 /// Waits until a server has nothing left to look up.
 async fn settled(server: &crate::Server) {
-    for stage in [Stage::Identification, Stage::Credits] {
-        idle(server.core(), stage).await;
-    }
+    idle(server.core()).await;
 }
 
 /// The release is looked up for credits. Its artist has no pictures to ask for.
@@ -203,11 +201,13 @@ async fn token_is_read_from_its_file_at_each_start() {
 fn registry(run: crate::Run) -> Providers {
     let dir = Scratch::new();
     let policies = run.artwork.policies().unwrap();
-    Providers::new(&run, policy(""), &policies).with_lastfm(run.lastfm, dir.path())
+    let data_dir = dir.path().to_owned();
+    Providers::new(&run, policy(""), &policies, Default::default(), data_dir)
+        .with_lastfm(run.lastfm, dir.path())
 }
 
 #[test]
-fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
+fn switch_of_all_leaves_lastfm_alone() {
     let fake = FakeMusicBrainz::start();
     let mut run = crate::Run {
         musicbrainz: crate::MusicBrainzServer::new(Some(&fake.base_url()), Some(0)).unwrap(),
@@ -215,13 +215,15 @@ fn automatic_switch_leaves_manual_corrections_and_lastfm_available() {
     };
     let providers = registry(run.clone());
     assert!(!providers.enabled.value);
-    assert!(providers.catalogue.is_some());
+    assert!(providers.catalogue.is_none());
     assert!(providers.online.is_none());
     assert!(providers.credits.is_none());
     assert!(providers.artwork.is_none());
     assert!(providers.lastfm.is_some());
-    assert!(!providers.has_service("lastfm"));
+    assert!(!providers.has("lastfm"));
 
+    run.lookups.enabled = true;
+    assert!(registry(run.clone()).catalogue.is_some());
     run.lookups.musicbrainz = false;
     assert!(registry(run).catalogue.is_none());
 }
@@ -275,7 +277,7 @@ fn at_mirror(fake: &FakeMusicBrainz) -> CoreServices {
 }
 
 async fn manual(core: &Core) -> Result<ritornel_source::Reply, SourceError> {
-    let catalog = core.services.providers.catalogue.as_ref().unwrap();
+    let catalog = core.providers().catalogue.clone().unwrap();
     let question = catalog.disc(crate::dispatch::corrections::tests::DISC);
     catalog.ask(&question, Priority::Interactive).await
 }
@@ -320,7 +322,7 @@ async fn credit_failures_hold_manual_corrections_across_restart() {
     let rig = Rig::new(1, With::Token);
     let reopen = || reopened(&rig.core, &rig.scratch, at_mirror(&fake)).0;
     let core = reopen();
-    let credits = core.services.providers.credits.as_ref().unwrap();
+    let credits = core.providers().credits.clone().unwrap();
     let source = credits.by_key("musicbrainz").unwrap();
     for n in 1..=5 {
         fake.refuse(&release_id(n), 400);
@@ -343,12 +345,7 @@ async fn credit_failures_hold_manual_corrections_across_restart() {
 async fn pause_covers_a_service_connected_later() {
     let fake = FakeMusicBrainz::start();
     let rig = Rig::new(1, With::NoLookups);
-    let pause = |on| {
-        rig.core
-            .with_stores(|s| s.server().pause_provider(None, on))
-            .unwrap()
-            .unwrap()
-    };
+    let pause = |on| crate::testing::pause(&rig.core, None, on);
     pause(true);
     let (core, _) = reopened(&rig.core, &rig.scratch, at_mirror(&fake));
     assert!(manual(&core).await.unwrap_err().is_held());
@@ -368,9 +365,7 @@ async fn a_pause_during_the_first_request_blocks_a_redirect() {
     let active = Arc::clone(&core);
     let task = tokio::spawn(async move { manual(&active).await });
     until("first send", || !fake.seen().is_empty()).await;
-    core.with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), true))
-        .unwrap()
-        .unwrap();
+    crate::testing::pause(&core, Some("musicbrainz"), true);
     drop(held);
     assert!(task.await.unwrap().unwrap_err().is_held());
     assert_eq!(fake.seen().len(), 1);
