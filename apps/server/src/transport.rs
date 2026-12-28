@@ -13,7 +13,7 @@ use ritornel_contract::{ErrorCode, ErrorReason, Frame, Request, Response, RpcErr
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::bounds::{MAX_SESSION_HEAVY_READS, MAX_SESSION_SLOW_CALLS, MAX_WAITING_HEAVY_READS};
+use crate::bounds::{MAX_SESSION_SLOW_CALLS, MAX_WAITING_HEAVY_READS};
 use crate::dispatch::{Core, Received, is_heavy_read, is_slow_call, waits_for_reads};
 use crate::session::Session;
 
@@ -80,8 +80,8 @@ pub(crate) trait Wire: Send {
 
 /// A [`JoinSet`] whose tasks detach instead of aborting on drop, so an
 /// accepted slow call goes on to its end where it is even if the session
-/// closes, disconnects, or times out. A heavy read's task returns its method.
-struct DetachedSet(JoinSet<Option<String>>);
+/// closes, disconnects, or times out.
+struct DetachedSet(JoinSet<()>);
 
 impl Drop for DetachedSet {
     fn drop(&mut self) {
@@ -116,12 +116,11 @@ enum Next {
 /// reply is queued, and any accepted slow call detaches on session exit while
 /// keeping its server-wide permit until it finishes.
 ///
-/// Heavy reads ([`is_heavy_read`]) also start only after any earlier ordered
-/// call has finished, and later calls may overtake them, but they are queued
-/// and never refused: at most [`MAX_SESSION_HEAVY_READS`] run for a session,
-/// and no two of one method, so that their replies come in the order they were
-/// asked for. A command that is not for a player ([`waits_for_reads`]) waits
-/// for them all. A satellite has none: it forwards them, in order.
+/// Heavy reads ([`is_heavy_read`]) run one at a time in arrival order as well,
+/// but beside the ordered calls: one starts only after any ordered call before
+/// it has finished, and later calls may overtake it. They are queued and never
+/// refused. A command that is not for a player ([`waits_for_reads`]) waits for
+/// them all. A satellite has none: it forwards them, in order.
 ///
 /// Whatever this is waiting on, it stops waiting when the session closes.
 /// A write to a client that has stopped reading never finishes by itself,
@@ -163,7 +162,7 @@ pub(crate) async fn pump_with<W, F>(
     }
 }
 
-async fn finish_serial<T>(serial: &mut Option<JoinHandle<T>>) -> Result<T, tokio::task::JoinError> {
+async fn finish_serial(serial: &mut Option<JoinHandle<()>>) -> Result<(), tokio::task::JoinError> {
     match serial.as_mut() {
         Some(handle) => handle.await,
         None => std::future::pending().await,
@@ -226,13 +225,28 @@ async fn exchange_async<W, F, Fut>(
     let closed = session.closed();
     tokio::pin!(closed);
     let session_permits = Arc::new(Semaphore::new(max_session_slow));
-    let mut serial: Option<JoinHandle<_>> = None;
+    let mut serial: Option<JoinHandle<()>> = None;
     let mut concurrent = DetachedSet(JoinSet::new());
-    // The heavy reads: the methods of those started, and those yet to start.
-    let mut reading: Vec<String> = Vec::new();
+    // The heavy read that runs, and those that wait for it.
+    let mut reading: Option<JoinHandle<()>> = None;
     let mut waiting: VecDeque<Request> = VecDeque::new();
     // A command that waits for all of them. Nothing is read while there is one.
     let mut held: Option<Request> = None;
+    let begin = |request: Request, permits: Option<_>| {
+        let guard = core.enter_in_flight();
+        let (core, session, answer) = (Arc::clone(core), Arc::clone(session), answer.clone());
+        async move {
+            let _guard = guard;
+            // Rebind after `_guard` so these drop before releasing the
+            // in-flight slot.
+            let (core, session, answer) = (core, session, answer);
+            let reply = answer(core, Arc::clone(&session), request).await;
+            // Free permits before queuing the reply so the caller can
+            // reuse the slot as soon as it receives the response.
+            drop(permits);
+            session.reply(reply);
+        }
+    };
     // Whether the client can still be told that the server is closing.
     let goodbye = loop {
         if !matches!(ping, Some((PingMode::Presence, _))) {
@@ -252,30 +266,10 @@ async fn exchange_async<W, F, Fut>(
                 ping = Some((mode, interval));
             }
         }
-        while reading.len() < MAX_SESSION_HEAVY_READS
-            && let Some(next) = waiting
-                .iter()
-                .position(|read| !reading.contains(&read.method))
-            && let Some(request) = waiting.remove(next)
+        if reading.is_none()
+            && let Some(request) = waiting.pop_front()
         {
-            let method = request.method.clone();
-            reading.push(method.clone());
-            let permits = Arc::clone(core.heavy_reads());
-            let guard = core.enter_in_flight();
-            let (core, session, answer) = (Arc::clone(core), Arc::clone(session), answer.clone());
-            concurrent.0.spawn(async move {
-                let _guard = guard;
-                let (session, answer) = (session, answer);
-                let permit = tokio::select! {
-                    biased;
-                    () = session.closed() => return None,
-                    permit = permits.acquire_owned() => permit,
-                };
-                let reply = answer(core, Arc::clone(&session), request).await;
-                drop(permit);
-                session.reply(reply);
-                Some(method)
-            });
+            reading = Some(tokio::spawn(begin(request, None)));
         }
         let room = waiting.len() < MAX_WAITING_HEAVY_READS;
         tokio::select! {
@@ -299,10 +293,14 @@ async fn exchange_async<W, F, Fut>(
                 }
             }
             Some(finished) = concurrent.0.join_next(), if !concurrent.0.is_empty() => {
-                match finished {
-                    Ok(Some(method)) => reading.retain(|read| *read != method),
-                    Ok(None) => {}
-                    Err(_) => break false,
+                if finished.is_err() {
+                    break false;
+                }
+            }
+            read = finish_serial(&mut reading), if reading.is_some() => {
+                reading = None;
+                if read.is_err() {
+                    break false;
                 }
             }
             // The held command is taken and given in one poll, so it cannot be lost.
@@ -311,7 +309,7 @@ async fn exchange_async<W, F, Fut>(
                     Some(request) => Some(Next::Held(request)),
                     None => wire.recv().await.map(Next::Heard),
                 }
-            }, if serial.is_none() && room && (held.is_none() || reading.is_empty()) => {
+            }, if serial.is_none() && room && (held.is_none() || reading.is_none()) => {
                 let request = match next {
                     None => break false,
                     Some(Next::Held(request)) => request,
@@ -330,7 +328,7 @@ async fn exchange_async<W, F, Fut>(
                     waiting.push_back(request);
                     continue;
                 }
-                if !reading.is_empty() && waits_for_reads(&request.method) {
+                if reading.is_some() && waits_for_reads(&request.method) {
                     held = Some(request);
                     continue;
                 }
@@ -360,25 +358,10 @@ async fn exchange_async<W, F, Fut>(
                 } else {
                     None
                 };
-                let guard = core.enter_in_flight();
-                let (core, session, answer) =
-                    (Arc::clone(core), Arc::clone(session), answer.clone());
-                let run = async move {
-                    let _guard = guard;
-                    // Rebind after `_guard` so `session` and `answer` drop before
-                    // releasing the in-flight slot.
-                    let (session, answer) = (session, answer);
-                    let reply = answer(core, Arc::clone(&session), request).await;
-                    // Free permits before queuing the reply so the caller can
-                    // reuse the slot as soon as it receives the response.
-                    drop(permits);
-                    session.reply(reply);
-                    None
-                };
                 if slow {
-                    concurrent.0.spawn(run);
+                    concurrent.0.spawn(begin(request, permits));
                 } else {
-                    serial = Some(tokio::spawn(run));
+                    serial = Some(tokio::spawn(begin(request, None)));
                 }
             }
             frame = session.next() => {
@@ -1031,83 +1014,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn burst_of_heavy_reads_is_queued_and_bounded() {
-        let count = MAX_WAITING_HEAVY_READS as i64 + 8;
+    async fn heavy_reads_are_queued_and_answered_in_order() {
+        let unread = 8;
+        let count = 1 + (MAX_WAITING_HEAVY_READS + unread) as i64;
         let mut reads = Reads::open(0..count);
-        let methods = ["history.songs", "library.stats", "history.span"];
+        let methods = ["history.songs", "library.stats", "library.search"];
         for id in 0..count {
             reads.send(id, methods[id as usize % 3]).await;
         }
-        let mut running = Vec::new();
-        for ended in 0..count {
-            while running.len() < MAX_SESSION_HEAVY_READS.min((count - ended) as usize) {
-                running.push(reads.started().await);
-            }
-            assert!(reads.started.try_recv().is_err(), "no more than the bound");
-            assert!(running.iter().skip(1).all(|id| id % 3 != running[0] % 3));
-            let id = running.remove(0);
+        // Behind more reads than may wait, so it is not read before room is made.
+        reads.send(count, "playback.get").await;
+        for id in 0..count {
+            // One that does not run yet is let go first, and still waits.
+            reads.let_go(id + 1);
             reads.let_go(id);
-            assert_eq!(reads.answered().await, id);
+            let mut answered = reads.answered().await;
+            if answered == count {
+                assert!(id >= unread as i64, "read after {id} had ended");
+                answered = reads.answered().await;
+            }
+            assert_eq!(answered, id);
         }
-    }
-
-    #[tokio::test]
-    async fn heavy_reads_of_one_method_are_answered_in_order() {
-        let mut reads = Reads::open(1..3);
-        reads.send(1, "library.search").await;
-        reads.send(2, "library.search").await;
-        reads.send(3, "playback.get").await;
-        assert_eq!(reads.answered().await, 3);
-        reads.let_go(2);
-        reads.let_go(1);
-        assert_eq!(reads.answered().await, 1);
-        assert_eq!(reads.answered().await, 2);
     }
 
     #[tokio::test]
     async fn heavy_reads_that_have_not_started_end_with_their_session() {
         let mut reads = Reads::open(1..4);
-        let permits = Arc::clone(reads.core.heavy_reads());
-        let others = Arc::clone(&permits)
-            .try_acquire_many_owned(crate::bounds::MAX_SERVER_HEAVY_READS as u32)
-            .unwrap();
-        for (id, method) in [
-            (1, "library.stats"),
-            (2, "history.songs"),
-            (3, "history.span"),
-        ] {
-            reads.send(id, method).await;
+        for id in 1..4 {
+            reads.send(id, "library.stats").await;
         }
         reads.send(4, "playback.get").await;
         assert_eq!(reads.answered().await, 4);
         reads.session.close();
         reads.pump.await.unwrap();
+        reads.gates.clear();
         tokio::time::timeout(Duration::from_secs(60), reads.core.wait_in_flight())
             .await
-            .expect("nothing is left waiting for a turn");
-        drop(others);
-        assert_eq!(reads.started.recv().await, Some(4));
-        assert_eq!(reads.started.recv().await, None, "no read started");
+            .expect("only what had started is waited for");
+        let mut started = vec![reads.started.recv().await, reads.started.recv().await];
+        started.sort_unstable();
+        assert_eq!(started, [Some(1), Some(4)]);
+        assert_eq!(reads.started.recv().await, None, "another read started");
     }
 
-    #[tokio::test]
-    async fn satellite_keeps_every_call_in_order() {
-        let mut reads = Reads::open(1..2);
-        reads.core.link_for_test();
-        // A read that ran beside others would wait here for ever.
-        let _others = Arc::clone(reads.core.heavy_reads())
-            .try_acquire_many_owned(crate::bounds::MAX_SERVER_HEAVY_READS as u32)
-            .unwrap();
-        reads.send(1, "library.stats").await;
-        reads.send(2, "playback.pause").await;
-        assert_eq!(reads.started().await, 1);
-        assert!(reads.started.try_recv().is_err());
-        reads.let_go(1);
-        assert_eq!(reads.answered().await, 1);
-        assert_eq!(reads.answered().await, 2);
-    }
-
-    /// What a connection may be asked in the test below.
+    /// What a connection may be asked in the tests below.
     #[derive(Clone, Copy, PartialEq)]
     enum Asked {
         Heavy(&'static str),
@@ -1143,8 +1093,7 @@ mod tests {
     /// lets it go, over a library that others change as well. A read answers with
     /// the revision it began at. Half of the connections end on the way, at either
     /// side.
-    #[tokio::test]
-    async fn random_calls_are_answered_as_if_in_order() {
+    async fn answer_random_calls(on_satellite: bool) {
         const CALLS: i64 = 60;
         let heavy: Vec<_> = ritornel_contract::METHODS
             .iter()
@@ -1162,6 +1111,9 @@ mod tests {
                 })
                 .collect();
             let (core, _scratch) = crate::testing::core();
+            if on_satellite {
+                core.link_for_test();
+            }
             let session = core.open_session(SessionGrant::OWNER).unwrap();
             session.greet();
             let (to_server, incoming) = mpsc::channel(CALLS as usize);
@@ -1191,10 +1143,9 @@ mod tests {
                             let mut running = running.lock().unwrap();
                             running.push(call);
                             let heavy = running.iter().filter(|c| matches!(c, Asked::Heavy(_)));
-                            let heavy: Vec<_> = heavy.map(|c| c.method()).collect();
-                            assert!(heavy.len() <= MAX_SESSION_HEAVY_READS, "seed {seed}");
-                            assert!(heavy.len() < 2 || heavy[0] != heavy[1], "seed {seed}");
-                            assert!(running.len() <= heavy.len() + 1, "seed {seed}");
+                            let heavy = heavy.count();
+                            assert!(heavy <= 1, "seed {seed}");
+                            assert!(running.len() <= heavy + 1, "seed {seed}");
                         }
                         let began = revision.load(Ordering::SeqCst);
                         let _ = waits[id as usize].lock().unwrap().recv();
@@ -1254,20 +1205,17 @@ mod tests {
                     for &(before, was) in &answered {
                         assert_ne!(before, id, "seed {seed}: answered twice");
                         let (one, other) = (asked[before], asked[id]);
-                        let same = one.method() == other.method();
                         // Only a heavy read is overtaken, and by no change.
-                        let heavy = |call| matches!(call, Asked::Heavy(_));
-                        let may_overtake = (heavy(one) || heavy(other))
-                            && !same
-                            && one != Asked::Change
-                            && other != Asked::Change;
+                        let may_overtake = matches!(other, Asked::Heavy(_))
+                            && matches!(one, Asked::Ordered(_) | Asked::Playback)
+                            && !on_satellite;
                         assert!(
                             may_overtake || before < id,
                             "seed {seed}: {before} over {id}"
                         );
                         // Nothing after the answer to a change is from before it,
                         // and what is read again is never older.
-                        if one == Asked::Change || same {
+                        if one == Asked::Change || one.method() == other.method() {
                             assert!(was <= at, "seed {seed}: {id} is older than {before}");
                         }
                     }
@@ -1281,12 +1229,17 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("seed {seed}: a call is left"));
             assert!(running.lock().unwrap().is_empty(), "seed {seed}");
-            assert_eq!(
-                core.heavy_reads().available_permits(),
-                crate::bounds::MAX_SERVER_HEAVY_READS,
-                "seed {seed}"
-            );
         }
+    }
+
+    #[tokio::test]
+    async fn random_calls_are_answered_as_if_in_order() {
+        answer_random_calls(false).await;
+    }
+
+    #[tokio::test]
+    async fn satellite_keeps_every_call_in_order() {
+        answer_random_calls(true).await;
     }
 
     #[tokio::test]

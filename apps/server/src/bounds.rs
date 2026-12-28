@@ -31,16 +31,8 @@ pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
 /// disconnect and reconnect while slow calls are in flight.
 pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
 
-/// How many heavy reads (`dispatch::is_heavy_read`) one session may run beside
-/// its ordered calls. The rest wait their turn.
-pub(crate) const MAX_SESSION_HEAVY_READS: usize = 2;
-
-/// How many heavy reads may use this server's databases at once. One fewer than
-/// the connections a database has for reading, so that they never hold them
-/// all: ordered calls, playback, covers and jobs share what is left.
-pub(crate) const MAX_SERVER_HEAVY_READS: usize = 3;
-
-/// How many heavy reads of one session may wait. The transport reads no more
+/// How many heavy reads (`dispatch::is_heavy_read`) of one session may wait
+/// for the one before them. The transport reads no more
 /// frames until one of them starts, so a client cannot make the queue grow.
 pub(crate) const MAX_WAITING_HEAVY_READS: usize = 32;
 

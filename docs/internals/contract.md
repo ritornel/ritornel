@@ -126,9 +126,9 @@ Heavy reads (`dispatch::is_heavy_read`: `library.stats`, `library.coverage`, `li
 
 - **Start:** One starts only after every ordered call sent before it has finished, so it sees what they wrote.
 - **Overtaking:** The replies to later calls may come before its reply, those to playback commands above all. Clients match replies by `id`.
-- **Order kept:** Two heavy reads of one method are answered in the order they were sent, so an answer to a repeated read is never older than the one before it. A command that is not for a player (`dispatch::waits_for_reads`: every `Command` without `playback:control`) waits for the heavy reads sent before it, so none of them is answered after it.
-- **Bounds:** They are queued and never refused with `too_many_calls`. Two run at once for a session (`MAX_SESSION_HEAVY_READS`) and three across the server (`MAX_SERVER_HEAVY_READS`), so that they never hold all four of a database's read connections, which playback, covers and jobs use as well. When 32 of a session's wait (`MAX_WAITING_HEAVY_READS`), the server reads no more of its frames until one starts. Those not yet started when the session closes are dropped.
-- **On a satellite:** There are none. A satellite forwards these calls, and its hub may answer them in turn, so they keep their place among a session's ordered calls.
+- **Order kept:** They run one at a time and are answered in the order they were sent, so an answer to a repeated read is never older than the one before it. A command that is not for a player (`dispatch::waits_for_reads`: every `Command` without `playback:control`) waits for the heavy reads sent before it, so none of them is answered after it.
+- **Bounds:** They are queued and never refused with `too_many_calls`. A session runs no more of them at once than it would if they were ordered, so a busy client leaves as many of a database's four read connections to the others. When 32 of a session's wait (`MAX_WAITING_HEAVY_READS`), the server reads no more of its frames until one starts. When a session closes, those that wait are dropped, and the one that runs goes on to its end.
+- **On a satellite:** There are none. A satellite does with these calls what it does with any other (it forwards them to its hub, and refuses `ops.identityReview` itself), and they keep their place among a session's ordered calls, because the hub may answer in turn.
 
 A new method is ordered unless it is put on a list. Only a `Query` that answers from the library or the history belongs on this one, where a client waits for something else meanwhile.
 

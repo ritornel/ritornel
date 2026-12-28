@@ -503,8 +503,6 @@ pub(crate) struct Core {
     /// Server-wide bound on concurrent slow calls across all sessions,
     /// including calls detached after a session closes.
     slow_calls: Arc<tokio::sync::Semaphore>,
-    /// Server-wide bound on heavy reads running at once.
-    heavy_reads: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<Sessions>,
     /// What wakes the worker that runs jobs.
     jobs: crate::playback::Wake,
@@ -752,9 +750,6 @@ impl Core {
             entropy,
             slow_calls: Arc::new(tokio::sync::Semaphore::new(
                 crate::bounds::MAX_SERVER_SLOW_CALLS,
-            )),
-            heavy_reads: Arc::new(tokio::sync::Semaphore::new(
-                crate::bounds::MAX_SERVER_HEAVY_READS,
             )),
             server_id: identity.server_id,
             started_at_ms,
@@ -1791,11 +1786,6 @@ impl Core {
     /// sessions, including calls detached when a session closes.
     pub(crate) fn slow_calls(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.slow_calls
-    }
-
-    /// Server-wide semaphore bounding the heavy reads that run at once.
-    pub(crate) fn heavy_reads(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.heavy_reads
     }
 
     /// Takes one frame as text from a session's transport.
