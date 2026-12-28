@@ -6,11 +6,8 @@ fn fixture(codec: Codec) -> PathBuf {
     Path::new("../../fixtures/audio").join(format!("a.{}", codec.extension()))
 }
 
-fn pin(n: u8) -> Pin {
-    Pin {
-        id: Id::from_bytes([n; 16]),
-        owner: PinOwner::SyncBatch,
-    }
+fn pin(n: u8) -> Id {
+    Id::from_bytes([n; 16])
 }
 
 fn store() -> ServerStore {
@@ -61,15 +58,15 @@ fn a_hold_keeps_an_encode_over_the_budget_and_a_hit_only_touches_the_index() {
             .unwrap();
     }
     assert_eq!(cache.active_pins(), 3);
-    cache.release(&db, pin(2).id).unwrap();
-    cache.release(&db, pin(5).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
+    cache.release(&db, pin(5)).unwrap();
     assert_eq!(cache.active_pins(), 1);
     assert_eq!(mtime, base.path().metadata().unwrap().modified().unwrap());
-    cache.release(&db, pin(6).id).unwrap();
+    cache.release(&db, pin(6)).unwrap();
     assert!(!base.path().exists());
     assert_eq!(
-        cache.size_hint(&db, base.key()).unwrap(),
-        Some(base.size_bytes)
+        cache.known_all(&db).unwrap().get(&base.key()),
+        Some(&(base.size_bytes, false))
     );
     assert_eq!(cache.usage(&db).unwrap(), (0, 0));
 }
@@ -86,7 +83,7 @@ fn room_is_made_before_an_encode_is_published() {
             .unwrap()
     };
     let first = build(1, 2);
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
     // Six bytes would not fit in five: the one not in use goes first.
     let second = build(2, 3);
     assert!(!first.path().exists());
@@ -95,7 +92,7 @@ fn room_is_made_before_an_encode_is_published() {
     let third = build(3, 4);
     assert!(second.path().exists() && third.path().exists());
     assert_eq!(cache.usage(&db).unwrap(), (6, 2));
-    cache.release(&db, pin(3).id).unwrap();
+    cache.release(&db, pin(3)).unwrap();
     assert_eq!(cache.usage(&db).unwrap(), (3, 1));
 }
 
@@ -241,15 +238,15 @@ fn a_hit_protects_the_recently_used_derivative_at_eviction() {
             .unwrap()
     };
     let first = build(1);
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
     clock.set(20);
     let second = build(2);
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
     clock.set(30);
     cache
         .derivative(&db, spec(&id, 1), pin(2), |_, _| panic!())
         .unwrap();
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
     clock.set(40);
     let third = build(3);
     assert!(first.path().exists() && third.path().exists());
@@ -279,9 +276,9 @@ fn competing_producers_return_the_same_published_bytes_and_both_hold_pins() {
     });
     assert_eq!(a.file_hash, b.file_hash);
     assert_eq!(a.file_hash, blake3::hash(&fs::read(a.path()).unwrap()));
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
     assert!(a.path().exists());
-    cache.release(&db, pin(3).id).unwrap();
+    cache.release(&db, pin(3)).unwrap();
     assert!(!a.path().exists());
 }
 
@@ -298,8 +295,8 @@ fn eviction_can_skip_an_unremovable_file_and_meet_the_budget() {
     };
     let first = build(1);
     let second = build(2);
-    cache.release(&db, pin(2).id).unwrap();
-    cache.release(&db, pin(3).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
+    cache.release(&db, pin(3)).unwrap();
     fs::remove_file(first.path()).unwrap();
     fs::create_dir(first.path()).unwrap();
     let third = build(3);
@@ -320,7 +317,7 @@ fn known_all_reports_cached_entries_and_evicted_size_hints() {
             fs::write(path, b"1234")
         })
         .unwrap();
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
     clock.set(20);
     let second = cache
         .derivative(&db, spec(&id, 2), pin(3), |path, _| {
@@ -357,7 +354,7 @@ fn eviction_keeps_only_newest_size_hints() {
             fs::write(path, b"1234")
         })
         .unwrap();
-    cache.release(&db, pin(2).id).unwrap();
+    cache.release(&db, pin(2)).unwrap();
 
     let (hints, oldest): (i64, i64) = db
         .read(|db| {
@@ -370,7 +367,10 @@ fn eviction_keeps_only_newest_size_hints() {
         .unwrap();
     assert_eq!(hints, MAX_SIZE_HINTS);
     assert_eq!(oldest, 2);
-    assert_eq!(cache.size_hint(&db, evicted.key()).unwrap(), Some(4));
+    assert_eq!(
+        cache.known_all(&db).unwrap().get(&evicted.key()),
+        Some(&(4, false))
+    );
 }
 
 #[test]
@@ -405,7 +405,7 @@ fn hint_trim_failure_preserves_evicted_state_in_known_all_and_usage() {
     })
     .unwrap();
 
-    assert!(cache.release(&db, pin(2).id).is_err());
+    assert!(cache.release(&db, pin(2)).is_err());
     assert!(!evicted.path().exists());
     assert_eq!(cache.usage(&db).unwrap(), (0, 0));
     assert_eq!(
