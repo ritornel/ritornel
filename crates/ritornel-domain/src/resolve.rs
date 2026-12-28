@@ -997,15 +997,19 @@ impl<'a> Fold<'a> {
             if let Some(duration) = probe.duration {
                 claims.push(("duration_ms".to_owned(), duration.to_string()));
             }
-            let mut indexes = self.by_core.get(core).cloned().unwrap_or_default();
-            if let Some(aliases) = self.title_alias.get(full) {
-                for alias in aliases {
-                    indexes.extend(self.by_full.get(alias).into_iter().flatten());
-                }
-                indexes.sort_unstable();
-                indexes.dedup();
+            let mut indexes: BTreeSet<usize> = self
+                .by_core
+                .get(core)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            for alias in self.title_alias.get(full).into_iter().flatten() {
+                indexes.extend(self.by_full.get(alias).into_iter().flatten().copied());
             }
-            let mut copies: Vec<Weighed> = Vec::new();
+            // Keep the closest evidence overall and the closest eligible to
+            // bind. A runner-up can narrow the gap even above bind_max.
+            let mut best: HashMap<usize, (Weighed, Option<Weighed>)> = HashMap::new();
             let mut clashes: HashMap<usize, SourceItemKey> = HashMap::new();
             for index in indexes {
                 let Some(ev) = self.evs.get(index) else {
@@ -1035,7 +1039,7 @@ impl<'a> Fold<'a> {
                     clashes.entry(ev.rec).or_insert(ev.item);
                 }
                 if let Some((distance, penalties)) = self.distance(probe, ev) {
-                    copies.push(Weighed {
+                    let weighed = Weighed {
                         distance,
                         penalties,
                         rec: ev.rec,
@@ -1043,21 +1047,20 @@ impl<'a> Fold<'a> {
                         across: self.same_album(probe, ev) == Some(false),
                         apart_ms: probe.duration.zip(ev.duration).map(|(a, b)| (a - b).abs()),
                         clash: None,
-                    });
+                    };
+                    let (nearest, eligible) = best.entry(ev.rec).or_insert((weighed, None));
+                    if distance < nearest.distance {
+                        *nearest = weighed;
+                    }
+                    if weighed.may_bind(policy) && eligible.is_none_or(|e| distance < e.distance) {
+                        *eligible = Some(weighed);
+                    }
                 }
             }
-            // Keep the closest evidence overall and the closest eligible to
-            // bind, the first of any as close. A runner-up can narrow the gap
-            // even above bind_max.
-            let closest = |a: &&Weighed, b: &&Weighed| a.distance.total_cmp(&b.distance);
-            copies.sort_by_key(|copy| copy.rec);
-            for copies in copies.chunk_by(|a, b| a.rec == b.rec) {
-                let may_bind = copies.iter().filter(|copy| copy.may_bind(policy));
-                let eligible = may_bind.min_by(closest).copied();
-                let close = eligible.filter(|copy| copy.distance <= policy.bind_max);
-                let Some(mut nearest) = close.or(copies.iter().min_by(closest).copied()) else {
-                    continue;
-                };
+            for (mut nearest, eligible) in best.into_values() {
+                if let Some(close) = eligible.filter(|e| e.distance <= policy.bind_max) {
+                    nearest = close;
+                }
                 nearest.clash = clashes.get(&nearest.rec).copied();
                 // A clash rules out every copy of the recording.
                 if nearest.clash.is_none() {
