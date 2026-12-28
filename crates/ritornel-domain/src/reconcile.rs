@@ -166,19 +166,20 @@ pub(crate) type ArtistRef = Ref<ArtistIdKey>;
 pub(crate) struct ArtistRows<'a> {
     apart: &'a [(ArtistIdKey, ArtistIdKey)],
     into: HashMap<ArtistRef, ArtistRef>,
-    tagged: HashMap<ArtistRef, BTreeSet<&'a str>>,
+    /// The IDs of each artist, with those of all that were joined to them.
+    ids: HashMap<ArtistRef, BTreeSet<&'a str>>,
 }
 
 impl<'a> ArtistRows<'a> {
     /// The rows by themselves, each with the IDs that files give it.
     pub(crate) fn new(
         apart: &'a [(ArtistIdKey, ArtistIdKey)],
-        tagged: HashMap<ArtistRef, BTreeSet<&'a str>>,
+        ids: HashMap<ArtistRef, BTreeSet<&'a str>>,
     ) -> Self {
         Self {
             apart,
             into: HashMap::new(),
-            tagged,
+            ids,
         }
     }
 
@@ -198,11 +199,28 @@ impl<'a> ArtistRows<'a> {
             return false;
         }
         if from != to {
-            let ids = self.tagged.remove(&from).unwrap_or_default();
-            self.tagged.entry(to).or_default().extend(ids);
+            let ids = self.ids.remove(&from).unwrap_or_default();
+            self.ids.entry(to).or_default().extend(ids);
             self.into.insert(from, to);
         }
         true
+    }
+
+    /// Adds what else says who an artist is.
+    pub(crate) fn tell(&mut self, of: ArtistRef, ids: BTreeSet<&'a str>) {
+        let of = self.root(of);
+        self.ids.entry(of).or_default().extend(ids);
+    }
+
+    /// Joins two artists by how their names are written or matched, unless their IDs,
+    /// with those of all that were joined to either, tell them apart.
+    pub(crate) fn join_alike(&mut self, from: ArtistRef, to: ArtistRef) -> bool {
+        let none = BTreeSet::new();
+        let ids = |of| self.ids.get(&self.root(of)).unwrap_or(&none);
+        let (one, other) = (ids(from), ids(to));
+        let is_unknown = one.is_empty() || other.is_empty();
+        let agree = is_unknown || one.is_subset(other) || other.is_subset(one);
+        agree && self.join(from, to)
     }
 
     /// The merges a person made that hold. One of two artists whom files give
@@ -221,11 +239,7 @@ impl<'a> ArtistRows<'a> {
     }
 
     fn are_two(&self, one: ArtistRef, other: ArtistRef) -> bool {
-        let ids = |row| {
-            self.tagged
-                .get(&self.root(row))
-                .filter(|ids| !ids.is_empty())
-        };
+        let ids = |row| self.ids.get(&self.root(row)).filter(|ids| !ids.is_empty());
         let both = ids(one).zip(ids(other));
         both.is_some_and(|(one, other)| one.is_disjoint(other))
     }

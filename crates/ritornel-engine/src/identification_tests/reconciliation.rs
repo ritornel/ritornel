@@ -163,6 +163,24 @@ fn sets_stored(rig: &Rig) -> String {
     rig.one("SELECT count(*) FROM curation_decision WHERE kind = 'disc_set'")
 }
 
+/// What is shown of an invented library is written with it, and is not what its files say.
+#[test]
+fn library_with_no_matches_is_left_as_it_is() {
+    let rig = Rig::new();
+    let plan = crate::invent::Plan {
+        albums: 2,
+        seed: 23,
+        root: rig.scratch.path().join("invented"),
+        now_ms: 1_794_780_000_000,
+        cover_sides: (16, 16),
+    };
+    crate::invent::seed(&rig.library, &rig.server, &plan, |_, _| {}).unwrap();
+    let revision = rig.revision();
+    assert!(!reconcile(&rig.library, &attaching("")).unwrap());
+    assert_eq!(rig.revision(), revision);
+    assert_eq!(rig.library.unreconciled().unwrap(), None);
+}
+
 mod disc_sets {
     use super::*;
 

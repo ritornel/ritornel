@@ -139,6 +139,7 @@ pub(crate) struct Plan {
     artist_key_writes: Vec<(usize, ArtistKeyKind, String)>,
     stale_artist_key_deletes: Vec<(ArtistIdKey, String)>,
     successors_changed: bool,
+    regrouped: bool,
     /// Whether every list column is projected again, and not only what changed: a
     /// redirect moves all that credits its artist, and an earlier version may have
     /// filed by other rules.
@@ -208,6 +209,8 @@ impl Plan {
         // credits, release groups, the titles of releases and the names of
         // artists.
         let mut history = HistoryInputs::default();
+        // Whether anything is credited to others than it was, or of another album.
+        let mut regrouped = false;
         let artists = resolution
             .artists
             .iter()
@@ -235,6 +238,7 @@ impl Plan {
                 if let Some(r) = o.r.row()
                     && held.is_none_or(|(_, c)| o.projected && !same_ref(credit(o.credit), *c))
                 {
+                    regrouped = true;
                     history.entities.push(r.raw());
                 }
                 match held {
@@ -284,6 +288,8 @@ impl Plan {
                 if let Some(r) = o.r.row() {
                     let was = held.and_then(|(_, _, c, ..)| *c);
                     let recredited = held.is_some() && !same_ref(credit(o.credit), was);
+                    let is_moved = held.is_none_or(|(of, ..)| !same_ref(grp, Some(*of)));
+                    regrouped |= recredited || is_moved;
                     if recredited {
                         history.credits.extend(was.map(|c| c.raw()));
                         if let Some(c) = was
@@ -293,9 +299,7 @@ impl Plan {
                             recredited_artists.extend(cr.names.iter().map(|n| n.0.raw()));
                         }
                     }
-                    if held.is_none_or(|(hg, t, ..)| {
-                        recredited || *t != o.title || !same_ref(grp, Some(*hg))
-                    }) {
+                    if recredited || is_moved || held.is_some_and(|(_, t, ..)| *t != o.title) {
                         history.entities.push(r.raw());
                     }
                 }
@@ -324,6 +328,7 @@ impl Plan {
             if let Some(r) = o.r.row()
                 && held.is_none_or(|(_, c, ..)| !same_ref(credit(o.credit), *c))
             {
+                regrouped = true;
                 history.entities.push(r.raw());
             }
             appearances.push(
@@ -406,6 +411,10 @@ impl Plan {
                 artist_successors.get(&row).copied()
                     != old_successors.get(&row).copied().map(Ref::Row)
             });
+
+        regrouped |= successors_changed
+            || resolution.items.iter().any(|i| i.changed)
+            || resolution.credits.iter().any(|c| c.r.row().is_none());
 
         history.everything = wipe_display || successors_changed;
 
@@ -561,6 +570,7 @@ impl Plan {
             artist_key_writes,
             stale_artist_key_deletes,
             successors_changed,
+            regrouped,
             relists: artist_successors_changed,
             old_successors,
             before_live,
@@ -601,11 +611,15 @@ impl Plan {
             && self.disagreed_releases.is_empty()
     }
 
+    /// Whether any file, album or credit is of another than it was: what the matches and
+    /// disc sets decide. What is shown of each is by its files alone.
+    pub(crate) fn regroups(&self) -> bool {
+        self.regrouped
+    }
+
     pub(crate) fn changes_shown(&self) -> bool {
         let any = |flags: &[bool]| flags.iter().any(|f| *f);
-        self.successors_changed
-            || self.resolution.items.iter().any(|i| i.changed)
-            || self.resolution.credits.iter().any(|c| c.r.row().is_none())
+        self.regrouped
             || any(&self.artists)
             || any(&self.recordings)
             || any(&self.groups)

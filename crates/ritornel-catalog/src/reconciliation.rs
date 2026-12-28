@@ -380,8 +380,9 @@ impl Catalog {
     }
 
     /// Keeps these disc sets, takes away those whose release a listener has refused
-    /// since, and shows the catalog as all matches have it now. Says whether anything
-    /// changed. Nothing is written otherwise.
+    /// since, and shows the catalog as all matches have it now. Says whether these put
+    /// anything together or apart. Nothing is written otherwise, also where what is shown
+    /// is not what the files say, which is for the next change of those.
     ///
     /// `looked_at` is what [`Catalog::unreconciled`] said before the sets were looked for.
     /// What was stored since then is left for the next time.
@@ -389,7 +390,7 @@ impl Catalog {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
-        let (found, parted, is_shown) = self.resolver.with_resident(|resident| {
+        let (found, parted, regroups) = self.resolver.with_resident(|resident| {
             let library = &resident.library;
             let resolved = ritornel_domain::resolve(library, &policy);
             let on = resolved_releases_by_item(&resolved, library);
@@ -400,7 +401,7 @@ impl Catalog {
             let parted: Vec<DiscSet> = parted.cloned().collect();
             let found = resident.effective_sets(found, &policy)?;
             let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-            Ok((found, parted, !plan.changes_shown()))
+            Ok((found, parted, plan.regroups()))
         })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
@@ -431,7 +432,7 @@ impl Catalog {
             let gone: BTreeSet<i64> = gone.iter().copied().chain(replaced).collect();
             Ok((new, gone))
         })?;
-        if is_shown && sets.is_empty() && gone.is_empty() {
+        if !regroups && sets.is_empty() && gone.is_empty() {
             self.resolver.set_reconciled(looked_at)?;
             return Ok(false);
         }

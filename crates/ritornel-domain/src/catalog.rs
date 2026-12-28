@@ -77,6 +77,22 @@ enum ArtistKey {
     Name(String),
 }
 
+/// The IDs that the tags and the matches give an artist.
+fn ids_of<'a>(
+    key: &'a ArtistKey,
+    tagged: &'a HashMap<String, HashSet<String>>,
+    matched: &NameIds<'a>,
+) -> BTreeSet<&'a str> {
+    match key {
+        ArtistKey::Mbid(id) => BTreeSet::from([id.as_str()]),
+        ArtistKey::Name(name) => {
+            let tagged = tagged.get(name).into_iter().flatten();
+            let ids = tagged.map(String::as_str).chain(matched.all(name));
+            ids.collect()
+        }
+    }
+}
+
 /// A credit as the tags give it, before its artists are rows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CreditSpec {
@@ -1868,22 +1884,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    // The IDs that the tags and the matches give these artists. What is only written
-    // alike never joins two of them.
-    let ids_of = |keys: &[&ArtistKey]| -> HashSet<String> {
-        let mut ids = HashSet::new();
-        for key in keys {
-            match key {
-                ArtistKey::Mbid(id) => ids.extend([id.clone()]),
-                ArtistKey::Name(name) => {
-                    let tagged = tagged_names.get(name).into_iter().flatten();
-                    ids.extend(tagged.map(|id| (*id).to_owned()));
-                    ids.extend(name_ids.all(name).map(str::to_owned));
-                }
-            }
-        }
-        ids
-    };
     let by_sort = |key: &ArtistKey| -> Option<ArtistKey> {
         let ArtistKey::Name(name) = key else {
             return None;
@@ -1892,30 +1892,22 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             return None;
         }
         match sorted_as.get(name)?.iter().collect::<Vec<_>>().as_slice() {
-            [one] => {
-                let agrees = may_stand_for(key, one) && ids_of(&[key, one]).len() < 2;
-                agrees.then(|| (*one).clone())
-            }
+            [one] => may_stand_for(key, one).then(|| (*one).clone()),
             _ => None,
         }
     };
     // `X, The` is `The X` where the library has both, by whichever ID files give the
-    // latter. All of them, with whom its sort name leads to, have one ID at most.
+    // latter where that is one.
     let by_article = |key: &ArtistKey, entry: &Seen| -> Option<ArtistKey> {
         if matches!(key, ArtistKey::Mbid(_)) {
             return None;
         }
         let target = ArtistKey::Name(reconcile::article_first(&entry.names)?);
-        let sorted = by_sort(&target);
-        let ids = match &sorted {
-            Some(sorted) => ids_of(&[key, &target, sorted]),
-            None => ids_of(&[key, &target]),
-        };
-        match ids.len() {
-            0 | 1 if seen.contains_key(&target) => Some(target),
-            1 => credited_under(&target),
-            _ => None,
+        if seen.contains_key(&target) {
+            return Some(target);
         }
+        let is_one = ids_of(&target, &tagged_names, &name_ids).len() == 1;
+        is_one.then(|| credited_under(&target)).flatten()
     };
     // Compilations of `Various` or `VA` are by the artist that all others are by.
     let on_albums: HashMap<&ArtistKey, bool> = {
@@ -1993,9 +1985,10 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
-    // Whom each name stands for, by the ID or the sort name in the files, or else by a
-    // rule. One that a person keeps apart from that artist stands for itself. A name that
-    // is only written otherwise comes last, as it goes where the other name does.
+    // Whom each name stands for, by the ID in the files, or else by a sort name or a rule.
+    // Those lead to no artist whom a person keeps apart from the name, or whose IDs are
+    // others on the whole way there. A name that is only written otherwise comes last, as
+    // it goes where the other name does.
     let mut standing: HashMap<ArtistKey, ArtistKey> = HashMap::new();
     // Those whose own spellings are not what the artist is called.
     let mut unlike: HashSet<&ArtistKey> = HashSet::new();
@@ -2006,36 +1999,54 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         let new = || Ref::New(*unlisted.entry(key.clone()).or_insert(next));
         row_of(key).map_or_else(new, Ref::Row)
     };
-    let told = |key: &ArtistKey| credited_under(key).or_else(|| by_sort(key));
+    // A name that files give with an ID is that artist, whatever else is matched to it.
+    for (key, _) in &ordered {
+        let mut ids = ids_of(key, &tagged_names, &name_ids);
+        if let Some(ArtistKey::Mbid(id)) = credited_under(key) {
+            ids.retain(|of| *of == id);
+        }
+        artist_rows.tell(artist_ref(key), ids);
+    }
     let written = |key: &ArtistKey, entry: &Seen| {
         let to = by_article(key, entry).or_else(|| by_various(key));
-        to.filter(|_| told(key).is_none())
+        to.filter(|to| may_stand_for(key, to))
     };
-    let (last, first): (Vec<_>, Vec<_>) = ordered
-        .iter()
-        .partition(|(key, entry)| written(key, entry).is_some());
+    let (last, first): (Vec<_>, Vec<_>) = ordered.iter().partition(|(key, entry)| {
+        let is_told = credited_under(key).or_else(|| by_sort(key)).is_some();
+        !is_told && written(key, entry).is_some()
+    });
     for (key, entry) in first.into_iter().chain(last) {
-        let ruled = || {
-            let to = written(key, entry).or_else(|| by_match.get(key).cloned())?;
-            may_stand_for(key, &to).then_some(to)
-        };
-        let told = told(key);
-        let is_ruled = told.is_none();
-        let Some(to) = told.or_else(ruled) else {
-            continue;
-        };
         // One that leads back here is no other artist.
-        let end = follow_merge(&standing, to.clone());
-        if end == *key || !artist_rows.join(artist_ref(key), artist_ref(&end)) {
+        let end = |to: &ArtistKey| {
+            let end = follow_merge(&standing, to.clone());
+            (end != *key).then_some(end)
+        };
+        if let Some(to) = credited_under(key) {
+            let end = end(&to);
+            if end.is_some_and(|end| artist_rows.join(artist_ref(key), artist_ref(&end))) {
+                standing.insert(key.clone(), to);
+            }
             continue;
         }
-        if is_ruled {
-            by_rule.insert(key);
-        }
-        if credited_under(key).is_none() {
+        let matched = || by_match.get(key).filter(|to| may_stand_for(key, to));
+        let is_one = |key: &ArtistKey| ids_of(key, &tagged_names, &name_ids).len() < 2;
+        let alike = [
+            (by_sort(key), false),
+            (written(key, entry), true),
+            (matched().cloned(), true),
+        ];
+        let mut alike = alike.into_iter().filter_map(|(to, rule)| Some((to?, rule)));
+        let found = alike.find(|(to, _)| {
+            let end = end(to).filter(|_| is_one(key) && is_one(to));
+            end.is_some_and(|end| artist_rows.join_alike(artist_ref(key), artist_ref(&end)))
+        });
+        if let Some((to, is_ruled)) = found {
+            if is_ruled {
+                by_rule.insert(key);
+            }
             unlike.insert(key);
+            standing.insert(key.clone(), to);
         }
-        standing.insert(key.clone(), to);
     }
     let stands_for = |key: &ArtistKey| follow_merge(&standing, key.clone());
     let mut merged_artists: HashMap<ArtistKey, Seen> = HashMap::new();

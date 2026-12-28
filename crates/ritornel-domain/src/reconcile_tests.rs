@@ -262,6 +262,59 @@ mod names {
         assert!(redirects(&resolution).iter().all(|(led, _)| *led != from));
     }
 
+    /// Neither of two steps says that they are one, and so do not both together. The sort
+    /// name is there from the start, or comes once the others are joined.
+    #[test]
+    fn sort_name_and_article_join_no_two_ids_between_them() {
+        for comes_later in [false, true] {
+            let mut world = World::default();
+            let trio = world.add(tagged(album(1, "Low Field", "The Moss Trio"), TRIO));
+            world.add(album(2, "Tin Weather", "Moss Trio, The"));
+            let other = world.add(album(3, "Salt Road", "Trio, The Moss"));
+            let sorted = |world: &mut World| {
+                let sort = Some("Trio, The Moss".to_owned());
+                world.library.items[1].facts.artist_sort = sort;
+            };
+            if !comes_later {
+                sorted(&mut world);
+            }
+            world.settle();
+            matched(&mut world, other, "r3", ("Trio, The Moss", OTHER));
+            if comes_later {
+                settled(&mut world);
+                sorted(&mut world);
+            }
+            for _ in 0..2 {
+                let resolution = settled(&mut world);
+                let artist_of = |item| {
+                    let release = resolution.releases.iter();
+                    let of = Ref::Row(release_of(&world, item));
+                    let credit = release.clone().find(|out| out.r == of).unwrap().credit;
+                    resolution.credits[credit.unwrap()].names[0].0
+                };
+                assert_ne!(artist_of(trio), artist_of(other), "{comes_later}");
+            }
+        }
+    }
+
+    /// What a person merged counts on the way, too.
+    #[test]
+    fn rules_join_no_other_id_to_what_a_person_merged() {
+        let mut world = World::default();
+        world.add(tagged(album(1, "Low Field", "Iris Vane"), TRIO));
+        world.add(album(2, "Tin Weather", "The Moss Trio"));
+        let comma = world.add(album(3, "Salt Road", "Moss Trio, The"));
+        world.settle();
+        let rows = [TRIO, "the moss trio", "moss trio the"].map(|key| row(&world, key));
+        world.library.artist_merges.insert(rows[1], rows[0]);
+        assert_eq!(redirects(&settled(&mut world)).len(), 2);
+        matched(&mut world, comma, "r3", ("The Moss Trio", OTHER));
+        let led = redirects(&settled(&mut world));
+        assert_eq!(led, [(rows[1], Ref::Row(rows[0]))]);
+        matched(&mut world, comma, "r3", ("The Moss Trio", TRIO));
+        assert_eq!(redirects(&settled(&mut world)).len(), 2);
+    }
+
     #[test]
     fn article_leads_to_a_name_that_files_only_give_with_an_id() {
         let mut world = World::default();
