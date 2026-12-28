@@ -16,6 +16,10 @@
 //! again, or at the next check while it answers, so that the session hears
 //! the hub's events again without having to call.
 //!
+//! Anything that fails, such as a call, a dial or a name that no longer
+//! resolves, closes no connection but its own. It has each of the others
+//! check itself (`Uplink::lost`).
+//!
 //! A connection is made at the best address the routes give now, this
 //! network before a tailnet (`link::candidates`): at each, the satellite
 //! checks that the server there proves it holds the hub's pinned key
@@ -1840,6 +1844,243 @@ pub(crate) mod wait_tests {
         // Only an accepted session resets back to the minimum wait.
         assert_eq!(backoff.delay(true), Duration::from_millis(250));
         assert_eq!(backoff.delay(false), Duration::from_millis(500));
+    }
+}
+
+/// What the hub being doubted does to the connections there are.
+#[cfg(test)]
+mod check_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use ritornel_client::{Client, Credential};
+    use ritornel_contract::{Frame, Id, LibrarySubject, Response, Topic};
+    use serde_json::json;
+    use tokio::io::DuplexStream;
+    use tokio::net::TcpListener;
+    use tokio::time::{advance, resume, sleep, timeout};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::wait_tests::uplink;
+    use super::{RETRY_AFTER_MS, Uplink, lock, relay};
+    use crate::bounds::HUB_CALL_WAIT;
+    use crate::session::{Session, SessionGrant};
+    use crate::testing::SetClock;
+
+    /// Longer than a connection that checks itself waits to hear anything.
+    const CHECKED: Duration = Duration::from_secs(4);
+    /// A route whose name never resolves, and asks no resolver.
+    const NOWHERE: &str = "a name with no port";
+
+    /// The hub's end of a connection. Held and not read, it is a hub that the
+    /// network has gone to: nothing comes, and nothing closes.
+    type HubEnd = WebSocketStream<DuplexStream>;
+
+    async fn connection(uplink: &Uplink) -> (Client, HubEnd) {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (address, credential) = (([127, 0, 0, 1], 1).into(), Credential::new("held"));
+        let (client, hub) = tokio::join!(
+            Client::connect_over(near, address, &credential),
+            tokio_tungstenite::accept_async(far),
+        );
+        let client = client.unwrap().with_call_timeout(None);
+        lock(&uplink.checks).push(client.check());
+        (client, hub.unwrap())
+    }
+
+    /// A hub that is there. As a real one, it reads nothing while it carries out
+    /// a call, which takes it `takes`. Counts the pings that come.
+    fn answering(mut hub: HubEnd, takes: Duration) -> Arc<AtomicUsize> {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&pings);
+        tokio::spawn(async move {
+            while let Some(Ok(message)) = hub.next().await {
+                if matches!(message, Message::Ping(_)) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                let Ok(Frame::Request(request)) = Frame::decode(message.to_text().unwrap_or(""))
+                else {
+                    continue;
+                };
+                // sleep: how long the call takes, on the paused clock.
+                sleep(takes).await;
+                let reply = Response {
+                    id: Some(request.id),
+                    outcome: Ok(json!({ "topics": [] })),
+                };
+                let reply = Frame::Response(reply).encode();
+                let _ = hub.send(Message::Text(reply.into())).await;
+            }
+        });
+        pings
+    }
+
+    /// A link by `route`, and the server's own connection.
+    async fn linked(route: &str) -> (Uplink, Arc<Client>, HubEnd) {
+        let mut uplink = uplink();
+        uplink.link.routes.push(route.to_owned());
+        let (own, hub) = connection(&uplink).await;
+        let own = Arc::new(own);
+        *lock(&uplink.own) = Some(Arc::clone(&own));
+        (uplink, own, hub)
+    }
+
+    fn session() -> Arc<Session> {
+        Arc::new(Session::new(1, SessionGrant::OWNER))
+    }
+
+    fn is_open(client: &Client) -> bool {
+        client.check().upgrade().is_some()
+    }
+
+    /// The hub's name no longer resolves, first as it is asked for and then as
+    /// that is remembered, and the hub is there all the same.
+    #[tokio::test(start_paused = true)]
+    async fn failed_lookup_keeps_a_healthy_connection() {
+        let (mut uplink, own, hub) = linked(NOWHERE).await;
+        answering(hub, Duration::ZERO);
+        // Each time past the wait before another try, so that the name is asked for.
+        for now in [0, RETRY_AFTER_MS] {
+            uplink.clock = Arc::new(SetClock::at(now));
+            let dialled = uplink.forward_async(&session(), "albums.list", None).await;
+            dialled.unwrap_err();
+            assert!(uplink.away());
+            // sleep: until a connection that failed its check has ended.
+            sleep(CHECKED).await;
+            assert!(is_open(&own));
+        }
+        uplink.call_async("link.tracks", json!({})).await.unwrap();
+        assert!(Arc::ptr_eq(&own, lock(&uplink.own).as_ref().unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_past_its_wait_keeps_the_other_connections() {
+        let (uplink, _own, hub) = linked(NOWHERE).await;
+        answering(hub, HUB_CALL_WAIT * 2);
+        let (other, hub) = connection(&uplink).await;
+        answering(hub, Duration::ZERO);
+        let slow = uplink.call_async("link.tracks", json!({})).await;
+        slow.unwrap_err();
+        // sleep: until a connection that failed its check has ended.
+        sleep(CHECKED).await;
+        assert!(is_open(&other));
+    }
+
+    /// A hub at a call answers no ping, so its silence then says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn slow_call_is_answered_though_the_hub_is_doubted() {
+        let (uplink, own, hub) = linked(NOWHERE).await;
+        answering(hub, HUB_CALL_WAIT - Duration::from_millis(1));
+        let doubts = async {
+            loop {
+                // sleep: between doubts, on the paused clock.
+                sleep(Duration::from_millis(500)).await;
+                uplink.lost("a flapping network");
+            }
+        };
+        tokio::select! {
+            answered = uplink.call_async("link.tracks", json!({})) => { answered.unwrap(); }
+            () = doubts => {}
+        }
+        assert!(is_open(&own));
+    }
+
+    /// Each connection that died ends by itself, and a session is marked to be
+    /// connected again if it only has something on screen.
+    #[tokio::test(start_paused = true)]
+    async fn network_gone_ends_every_idle_connection() {
+        let (uplink, own, _gone) = linked(NOWHERE).await;
+        let session = session();
+        session.note_focus(Some(LibrarySubject::Artist {
+            id: Id::from_bytes([1; 16]).into(),
+        }));
+        let (mut client, _gone_too) = connection(&uplink).await;
+        let events = client.take_events();
+        let client = Arc::new(client);
+        let relaying = tokio::spawn(relay(
+            events,
+            uplink.link.hub,
+            Arc::downgrade(&session),
+            Arc::downgrade(&client),
+            Arc::clone(&uplink.sessions),
+            Arc::clone(&uplink.cut),
+        ));
+        lock(&uplink.sessions).insert(session.id(), client);
+        uplink.lost("the presence ping was not answered");
+        let ended = timeout(CHECKED, relaying).await;
+        ended.expect("the dead connection never ended").unwrap();
+        // sleep: the server's own ends in the same moment, on the paused clock.
+        sleep(Duration::from_millis(1)).await;
+        assert!(!is_open(&own));
+        assert!(lock(&uplink.sessions).is_empty());
+        assert!(lock(&uplink.cut.sessions).contains_key(&session.id()));
+    }
+
+    /// The network comes back before the check is done, with the hub at another
+    /// address: a call made meanwhile goes out again, to where the hub is now.
+    #[tokio::test(start_paused = true)]
+    async fn call_during_a_check_goes_to_where_the_hub_is_now() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut uplink, own, _gone) = linked(NOWHERE).await;
+        let moved = hub.local_addr().unwrap().to_string();
+        uplink.link.routes.push(moved);
+        uplink.lost("the presence ping was not answered");
+        // The ping goes out before the call.
+        tokio::task::yield_now().await;
+        let dialled = async {
+            let ended = async {
+                while is_open(&own) {
+                    // sleep: between looks, on the paused clock.
+                    sleep(Duration::from_millis(100)).await;
+                }
+            };
+            timeout(CHECKED, ended).await.expect("never ended");
+            resume();
+            let dialled = timeout(Duration::from_secs(60), hub.accept()).await;
+            dialled.expect("never dialled").unwrap()
+        };
+        tokio::select! {
+            _dialled = dialled => {}
+            result = uplink.call_async("link.tracks", json!({})) => {
+                panic!("never dialled: {result:?}");
+            }
+        }
+    }
+
+    /// After hours asleep, a connection whose hub is there goes on, and one whose
+    /// hub is not is found out as soon as anything fails.
+    #[tokio::test(start_paused = true)]
+    async fn long_sleep_ends_only_a_dead_connection() {
+        let (uplink, dead, _gone) = linked(NOWHERE).await;
+        let (alive, hub) = connection(&uplink).await;
+        answering(hub, Duration::ZERO);
+        advance(Duration::from_secs(8 * 60 * 60)).await;
+        uplink.lost("the first call was not answered");
+        // sleep: until the keep-alive ping of a waking connection is overdue.
+        sleep(Duration::from_secs(20)).await;
+        assert!(is_open(&alive));
+        assert!(!is_open(&dead));
+    }
+
+    /// However many things fail at once, a healthy connection is pinged for all
+    /// of them together, and none is made anew.
+    #[tokio::test(start_paused = true)]
+    async fn many_failures_at_once_neither_flood_nor_redial() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (uplink, own, near) = linked(&hub.local_addr().unwrap().to_string()).await;
+        let pings = answering(near, Duration::ZERO);
+        for _ in 0..100 {
+            uplink.lost("a flapping network");
+        }
+        // sleep: until a connection that failed its check has ended.
+        sleep(CHECKED).await;
+        assert_eq!(pings.load(Ordering::SeqCst), 1);
+        assert!(is_open(&own));
+        let dialled = timeout(Duration::from_millis(1), hub.accept()).await;
+        assert!(dialled.is_err());
     }
 }
 

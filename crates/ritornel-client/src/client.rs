@@ -894,24 +894,20 @@ async fn run(
                 }
                 last_seen_rx.mark_unchanged();
                 ping.notify_one();
-                let mut quiet = if asked {
+                let quiet = if asked {
                     CHECK_TIMEOUT
                 } else {
                     HEARTBEAT_TIMEOUT
                 };
-                loop {
-                    tokio::select! {
-                        biased;
-                        changed = last_seen_rx.changed() => {
-                            if changed.is_err() {
-                                return std::future::pending().await;
-                            }
-                            break;
+                tokio::select! {
+                    biased;
+                    changed = last_seen_rx.changed() => {
+                        if changed.is_err() {
+                            return std::future::pending().await;
                         }
-                        () = check.notified(), if idle && !asked => quiet = CHECK_TIMEOUT,
-                        () = tokio::time::sleep(quiet) => {
-                            return Lost::Transport("the server did not answer ping".to_owned());
-                        }
+                    }
+                    () = tokio::time::sleep(quiet) => {
+                        return Lost::Transport("the server did not answer ping".to_owned());
                     }
                 }
             }
@@ -1894,6 +1890,16 @@ mod tests {
             );
             assert_eq!(begun.elapsed(), HEARTBEAT_INTERVAL + HEARTBEAT_TIMEOUT);
             assert_eq!(client.next_event().await, None);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn silent_idle_socket_ends_once_checked() {
+            let (mut client, _silent_server) = ws_pair().await;
+            let begun = tokio::time::Instant::now();
+            client.check().upgrade().unwrap().notify_one();
+            assert_eq!(client.next_event().await, None);
+            assert_eq!(begun.elapsed(), CHECK_TIMEOUT);
+            assert!(client.check().upgrade().is_none());
         }
 
         #[tokio::test(start_paused = true)]
