@@ -387,7 +387,8 @@ struct KeepRank {
 
 /// Gives each cluster the row that best preserves its identity: first live
 /// rows its members sit on now (protecting owner-input rows and native
-/// members ahead of guests from emptied rows), then currently-empty rows
+/// members ahead of guests from emptied rows, and of equals the one with the
+/// files that the row was made for), then currently-empty rows
 /// remembered by its members' origin or emptied memory. Each row goes to at
 /// most one cluster.
 fn keep_rows<K: Copy + Eq + Hash + Ord>(
@@ -409,6 +410,7 @@ fn keep_rows<K: Copy + Eq + Hash + Ord>(
         }
         for (row, (total, native)) in live_counts {
             let has_native = native > 0;
+            let founders = cluster.members.iter().map(|item| (row, *item));
             let rank = KeepRank {
                 live: true,
                 owner: owner_rows.contains(&row),
@@ -416,7 +418,7 @@ fn keep_rows<K: Copy + Eq + Hash + Ord>(
                 primary_votes: if has_native { native } else { total },
                 secondary_votes: total,
                 preferred: preferred.contains(&(row, index)),
-                origin_votes: 0,
+                origin_votes: founders.filter(|of| memory.origin_set.contains(of)).count(),
                 emptied_rev: 0,
             };
             ballots.push((rank, row, index));

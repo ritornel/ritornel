@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ritornel_domain::library::Kind;
 
@@ -401,35 +401,110 @@ fn corrected(rig: &Rig) -> Vec<String> {
     )
 }
 
-#[test]
-fn correction_stays_on_its_album_in_a_later_scan() {
-    let (one, other) = alike();
-    let mut rig = rig_of(&one);
-    scan(&mut rig, AT_ONCE);
-    correct(&rig, "A/1.wav");
-    let before = corrected(&rig);
-    assert_eq!(before.len(), 10);
-    write(&mut rig, &other);
-    scan(&mut rig, settings(5));
-    assert_eq!(shown_early(&rig), 1, "only what the correction showed");
-    assert_eq!(corrected(&rig), before);
+/// Corrects the first album once this many files are recorded, wherever the scan
+/// is then, and says which files are corrected in the end.
+fn corrected_at(rig: &mut Rig, files: usize) -> Vec<String> {
+    let (run, row) = rig.start(settings(5));
+    let mut is_corrected = false;
+    carry_on(rig, run, row, |rig| {
+        let recorded = rig.one("SELECT count(*) FROM source_item");
+        if !is_corrected && recorded.parse::<usize>().unwrap() >= files {
+            correct(rig, "A/1.wav");
+            is_corrected = true;
+        }
+    });
+    assert!(is_corrected);
+    corrected(rig)
 }
 
 #[test]
-fn correction_stays_on_its_album_in_the_first_scan() {
+fn correction_stays_on_its_album() {
     let (one, other) = alike();
-    let mut rig = rig_of(&one);
-    write(&mut rig, &other);
-    let (run, row) = rig.start(settings(5));
-    let mut before = Vec::new();
+    let first: Vec<String> = one.keys().cloned().collect();
+    // Before the other album, beside half of it, and once it is whole.
+    for files in [10, 15, 20, 25] {
+        let mut rig = rig_of(&one);
+        write(&mut rig, &other);
+        assert_eq!(corrected_at(&mut rig, files), first, "first scan, {files}");
+        let mut rig = rig_of(&one);
+        scan(&mut rig, AT_ONCE);
+        write(&mut rig, &other);
+        assert_eq!(corrected_at(&mut rig, files), first, "later scan, {files}");
+    }
+}
+
+#[test]
+fn choice_ends_showing_early() {
+    let mut rig = rig_of(&five_albums());
+    let (run, row) = rig.start(settings(4));
+    let mut is_corrected = false;
     carry_on(&mut rig, run, row, |rig| {
-        if before.is_empty() && shown_early(rig) == 1 {
-            correct(rig, "A/1.wav");
-            before = corrected(rig);
+        if !is_corrected && shown_early(rig) == 1 {
+            correct(rig, "Moss Arcade/Album 1/CD1/2.wav");
+            is_corrected = true;
         }
     });
-    assert_eq!(before.len(), 10);
-    assert_eq!(corrected(&rig), before);
+    assert_eq!(shown_early(&rig), 2, "the first album and its correction");
+    assert_eq!(albums(&rig).len(), 5);
+}
+
+#[test]
+fn imported_plays_are_matched_after_a_scan_cut_off() {
+    // A scan that was killed is taken up again, and has no end.
+    for end in [Some(JobState::Canceled), Some(JobState::Failed), None] {
+        let mut rig = rig_of(&five_albums());
+        scrobble(&rig, "Moss Arcade", "Song 1 1");
+        let (mut run, row) = rig.start(settings(4));
+        let stop = AtomicBool::new(false);
+        while shown_early(&rig) == 0 {
+            run.prepare(&stop, &mut |_| {}).unwrap();
+            run.commit(&rig.library).unwrap();
+            run.save_progress(&rig.server).unwrap();
+        }
+        // What was not read is gone, so nothing is left to resolve.
+        for album in 2..=5 {
+            let folder = rig.root().join(format!("Moss Arcade/Album {album}"));
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        if let Some(end) = end {
+            rig.server.finish_job(row, end, None).unwrap();
+            scan(&mut rig, settings(4));
+        } else {
+            rig.resume(settings(4)).unwrap();
+        }
+        let bound = "SELECT count(current_recording_id) FROM source_item
+                     WHERE item_kind = 'scrobble_subject'";
+        assert_eq!(rig.one(bound), "1", "{end:?}");
+    }
+}
+
+#[test]
+fn stop_after_a_batch_shows_nothing() {
+    let mut rig = rig_of(&five_albums());
+    let (run, row) = rig.start(settings(4));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let cancel = rig.server.job_cancel(row, Arc::clone(&stopped)).unwrap();
+    let mut run = run.with_cancel(cancel);
+    rig.library.on_commit(Arc::new(move |committed| {
+        if committed.method == "scan.step" {
+            stopped.store(true, Ordering::SeqCst);
+        }
+    }));
+    for _ in 0..2 {
+        run.prepare(&AtomicBool::new(false), &mut |_| {}).unwrap();
+        run.commit(&rig.library).unwrap();
+    }
+    assert_eq!(rig.one("SELECT count(*) FROM source_item"), "4");
+    assert_eq!(shown_early(&rig), 0);
+}
+
+#[test]
+fn failed_resolve_leaves_the_rest_to_the_end() {
+    let mut rig = rig_of(&five_albums());
+    rig.library.fail_next_catalog_projections(1);
+    scan(&mut rig, settings(4));
+    assert_eq!(shown_early(&rig), 0);
+    assert_eq!(albums(&rig).len(), 5);
 }
 
 /// Scans five albums and then two hundred folders with nothing to show, which

@@ -52,6 +52,7 @@ use crate::media::{
     FolderImageRead, MAX_SCAN_COLOR_DECODES, ScanColors, UNAVAILABLE, read_file_with_colors,
     read_folder_image_with_color,
 };
+use crate::resolver_task::CATALOG_PROJECT_METHOD;
 use crate::scan_store::{Known, KnownSidecar, RecordOp, SIDECARS_METHOD, SidecarOp, Source};
 use crate::walk::{Seen, Walked, folder_id, folder_of, read_under, walk};
 use crate::{Catalog, Command, Error, Fingerprint, Resolved, ServerStore, WriteRequest};
@@ -290,10 +291,11 @@ impl Linked {
     }
 }
 
-/// How much a library's first scan shows on the way. A later scan shows what it
-/// reads at its end: an early resolve may give one album the ID of another, and
-/// with it what a person chose by that ID. So a first scan stops showing
-/// anything early once a person has chosen something, too.
+/// How much a library's first scan shows on the way. An early resolve sees part
+/// of what is added, and can give one album the ID of another. So a later scan
+/// shows what it reads at its end, and a first scan resolves nothing early of
+/// its own accord once a person has chosen something by an ID. A correction
+/// shows what is recorded by then, in any scan.
 #[derive(Debug)]
 pub(crate) struct FirstScan {
     /// The files with audio that the catalog shows.
@@ -702,6 +704,8 @@ impl ScanRun {
             shown: 0,
             waiting: 0,
         });
+        // What an earlier try showed may have imported plays to match still.
+        dirty |= first.is_some();
         Ok(Self {
             job,
             source,
@@ -1016,7 +1020,7 @@ impl ScanRun {
         let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
         let due = self.first.as_ref().map_or(usize::MAX, |first| {
             let due = first.shown.saturating_sub(first.waiting);
-            due.max(self.settings.show_files)
+            due.max(self.settings.show_files).max(1)
         });
         (self.cursor.saturating_add(due)..=end)
             .find(|at| self.is_between_albums(*at))
@@ -1039,15 +1043,20 @@ impl ScanRun {
         let Some(mut first) = first.filter(|first| left >= first.shown + first.waiting) else {
             return Ok(());
         };
-        let enough = first.shown.max(self.settings.show_files);
+        let enough = first.shown.max(self.settings.show_files).max(1);
         if first.waiting >= enough && self.is_between_albums(self.cursor) {
             if library.first_files()?.is_none() {
                 return Ok(());
             }
-            let Ok(done) = library.catch_up_catalog_unbounded() else {
+            let request = WriteRequest {
+                method: CATALOG_PROJECT_METHOD,
+                command: None,
+                client: None,
+            };
+            let Ok(shown) = library.resolve_with(request, self.cancel.clone()) else {
                 return Ok(());
             };
-            self.count(done.resolved);
+            self.count(shown.map(|(_, resolved)| resolved).unwrap_or_default());
             first.shown += std::mem::take(&mut first.waiting);
         }
         self.first = Some(first);

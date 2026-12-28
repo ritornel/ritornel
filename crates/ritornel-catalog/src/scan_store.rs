@@ -500,7 +500,7 @@ impl Catalog {
             Ok(connection.query_row(
                 "SELECT count(si.current_recording_id) AS shown,
                         count(*) - count(si.current_recording_id) AS waiting,
-                        EXISTS (SELECT 1 FROM curation_decision WHERE kind <> 'disc_set')
+                        EXISTS (SELECT 1 FROM curation_decision WHERE decision_origin = 'actor')
                           OR EXISTS (SELECT 1 FROM listener_rating WHERE recording_id IS NOT NULL)
                           OR EXISTS (SELECT 1 FROM sync_rule) AS has_choices
                  FROM source_item si
