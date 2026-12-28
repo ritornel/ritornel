@@ -335,12 +335,13 @@ fn tracks(rig: &Rig) -> BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-/// Five albums of four files, each album's on two discs or one.
+/// Five albums of four files, the first and every other on two discs in
+/// folders of their own.
 fn five_albums() -> Tree {
     let mut tree = Tree::new();
     for album in 1..=5_u16 {
         for track in 1..=4_u16 {
-            let disc = if album % 2 == 0 {
+            let disc = if album % 2 == 1 {
                 format!("CD{}/", 1 + track % 2)
             } else {
                 String::new()
