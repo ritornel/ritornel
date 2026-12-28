@@ -450,10 +450,38 @@ async fn editions_count_once_each() {
     let counted = Counted::of(&evidence.matched.unwrap(), None, |_, _| true).editions;
     let ids: Vec<_> = counted.iter().map(|of| &*of.edition.value).collect();
     assert_eq!(ids, ["1", "2"]);
-    // Nothing is made from a source that is not among those that count.
+    // What a source said that is not known any more is there all the same.
     let evidence = library.credit_evidence(album, true, &["musicbrainz"], links_in);
     let matched = evidence.unwrap().unwrap().matched.unwrap();
-    assert!(matched.album.choices.is_empty() && matched.documents.is_empty());
+    assert_eq!(matched.sources, ["musicbrainz", "discogs"]);
+    let counted = Counted::of(&matched, None, |_, _| false).editions;
+    assert_eq!(counted.len(), 2);
+}
+
+/// By the order that is given, and not by their names.
+#[tokio::test]
+async fn first_source_of_a_release_decides() {
+    let (rig, release) = attached_match().await;
+    let of = |source, title: &str| {
+        let mut document = played_by(source, 1, &[title.to_owned()], 1);
+        document.of.id = release_of("1");
+        document
+    };
+    let both = ["atlas", "musicbrainz"].map(|source| of(source, source));
+    keep(&rig.library, both.to_vec()).unwrap();
+    let album = AlbumRef::Release { id: release.into() };
+    for (order, first) in [
+        (&["musicbrainz", "atlas"][..], "musicbrainz"),
+        (&["atlas", "musicbrainz"], "atlas"),
+        // One that is no longer known comes after those that are.
+        (&["musicbrainz"], "musicbrainz"),
+        (&[], "atlas"),
+    ] {
+        let evidence = rig.library.credit_evidence(album, true, order, links_in);
+        let matched = evidence.unwrap().unwrap().matched.unwrap();
+        let counted = Counted::of(&matched, None, |_, _| true).release.unwrap();
+        assert_eq!(counted.tracks[0].title, first, "{order:?}");
+    }
 }
 
 /// Prints what reading a page costs, for an album of 20 tracks with eight

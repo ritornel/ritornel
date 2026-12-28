@@ -12,6 +12,8 @@ pub use ritornel_catalog::artwork_store::{
     DISCOGS_ARTIST, KnownBy, OfferId, PersonId, ShownPicture, StoredAnswer, StoredLinks,
     StoredOffer, SubjectState,
 };
+pub use ritornel_catalog::credit_store::MatchIds;
+use ritornel_domain::artwork::takes_suggestion;
 pub use ritornel_domain::artwork::{
     Answer, ArtworkPolicy, ArtworkRole, Asked, At, Key, KeyKind, NextStep, Offered, OwnArt,
     Picture, Rule,
@@ -48,8 +50,8 @@ pub struct MatchedAlbum<'a> {
     pub release: Option<&'a ReleaseCredits>,
     /// The releases at other services that it links to.
     pub linked: &'a [LinkedRelease],
-    /// Whether it is only suggested. Then it gives the keys of the Cover Art Archive alone,
-    /// also where more is stored of the release.
+    /// Whether it is only suggested. Then it gives keys to the sources alone that
+    /// [take those](takes_suggestion), also where more is stored of the release.
     pub is_suggested: bool,
 }
 
@@ -305,7 +307,7 @@ impl LookedFor for ArtistInput<'_> {
 
 impl LookedFor for AlbumCoverInput<'_> {
     fn by(&self, kind: KeyKind, source: &str) -> Option<(PictureKey, Option<&ReleaseCredits>)> {
-        let gives = |of: &&MatchedAlbum<'_>| kind.is_of_archive() || !of.is_suggested;
+        let gives = |of: &&MatchedAlbum<'_>| !of.is_suggested || takes_suggestion(source, kind);
         let matched = self.matched.as_ref().filter(gives);
         Some(match kind {
             KeyKind::Release => {

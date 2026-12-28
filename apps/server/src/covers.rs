@@ -126,7 +126,15 @@ impl ArtworkRun {
     pub(crate) fn policies(&self) -> Result<ArtworkPolicies, ConfigError> {
         let effective = |role, name, overrides| {
             let policy = ArtworkPolicy::effective(role, overrides);
-            policy.map_err(|error| ConfigError::Policy(name, error))
+            let policy = policy.map_err(|error| ConfigError::Policy(name, error))?;
+            for rule in policy.dormant() {
+                tracing::warn!(
+                    setting = name,
+                    rule,
+                    "this version has no such artwork rule"
+                );
+            }
+            Ok(policy)
         };
         let changes = &self.changes;
         let (portrait, header) = ("artwork.portrait_policy", "artwork.header_policy");

@@ -79,6 +79,37 @@ async fn album_without_an_id_or_a_log_is_suggested() {
     assert_eq!(suggested(found), suggests("search", "g", "2"));
 }
 
+/// An album of this many editions, of which only the last is what the files are.
+fn many_editions(count: usize) -> Fake {
+    let other = |number: usize| {
+        let of = if number == count { &FIRST } else { &SECOND };
+        pressing(&number.to_string(), "g", 1987, &[of])
+    };
+    finds(&(1..=count).map(other).collect::<Vec<_>>())
+}
+
+#[tokio::test]
+async fn editions_after_the_first_page_are_looked_at() {
+    let fake = many_editions(60);
+    let found = shipped("", &bare(), &fake).await;
+    assert_eq!(suggested(found), suggests("search", "g", "60"));
+    let pages = [
+        "editions of g",
+        "editions of g after 25",
+        "editions of g after 50",
+    ];
+    assert_eq!(asked(&fake)[1..], pages);
+}
+
+/// Nobody has looked at the rest, so it is no answer that nothing fits.
+#[tokio::test]
+async fn album_with_more_editions_than_are_looked_at_is_no_miss() {
+    let fake = many_editions(101);
+    let failed = by(&Policy::shipped().unwrap(), &bare(), &fake).await;
+    assert_eq!(failed.unwrap_err().step, "search");
+    assert_eq!(asked(&fake).len(), 5);
+}
+
 #[tokio::test]
 async fn search_alone_never_attaches() {
     let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);

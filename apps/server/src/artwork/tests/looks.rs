@@ -24,10 +24,10 @@ async fn album_with_its_own_art_is_asked_about() {
     let mut rig = matched(1, fakes).await;
     let own = rig.scratch.path().join("music/Album 1/cover.png");
     std::fs::write(own, png([10, 90, 90])).unwrap();
-    rig.start_without_covers();
+    rig.start_worker();
     rig.rescan();
     until("scanned", || rig.page(1).tile.image_id.is_some()).await;
-    rig.start_covers();
+    rig.start_lookups();
     rig.settled().await;
     let offers = rig.chooser(1);
     let not_asked = [
@@ -162,10 +162,10 @@ async fn short_cooldown_keeps_the_explicit_look_alive() {
     let mut rig = matched(1, fakes).await;
     let own = rig.scratch.path().join("music/Album 1/cover.png");
     std::fs::write(own, png(RED)).unwrap();
-    rig.start_without_covers();
+    rig.start_worker();
     rig.rescan();
     until("scanned", || rig.page(1).tile.image_id.is_some()).await;
-    rig.start_covers();
+    rig.start_lookups();
     rig.settled().await;
     assert!(rig.look(1));
     until("first answer", || {
@@ -218,7 +218,7 @@ async fn refused_token_is_told() {
     fakes.prints(1, Some(BLUE));
     let rig = matched(1, fakes).await;
     let refused: Result<(), _> = Err(SourceError::source("the token is refused"));
-    crate::crediting::note_answer(&rig.core, "discogs", true, refused.as_ref().err());
+    crate::reconciler::note_answer(&rig.core, "discogs", true, refused.as_ref().err());
     let offers = rig.chooser(1);
     assert_eq!(states(&offers)[4], "linked_release token_refused");
 }

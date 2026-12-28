@@ -12,7 +12,8 @@ use crate::credit_store::{matches, unpacked};
 use crate::match_row::cover_match;
 use crate::{Error, SuggestedCovers};
 
-pub(crate) const RELEASE: &str = "musicbrainz:release";
+/// The scheme of a release at MusicBrainz.
+pub const RELEASE: &str = "musicbrainz:release";
 
 /// The engine reads its stored credit format and validates MusicBrainz IDs.
 #[derive(Clone, Copy, Debug)]

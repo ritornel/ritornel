@@ -448,9 +448,7 @@ impl Server {
         background.spawn(crate::imports::sweep(Arc::clone(&core)));
         background.spawn(Arc::clone(&core).run_color_fill());
         background.spawn(crate::search_warm::run(Arc::clone(&core)));
-        background.spawn(crate::identifying::run(Arc::clone(&core), policy));
-        background.spawn(crate::crediting::run(Arc::clone(&core)));
-        background.spawn(crate::artwork::run(Arc::clone(&core)));
+        background.spawn(crate::reconciler::run(Arc::clone(&core), policy));
         background.spawn(crate::artwork::looks(Arc::clone(&core)));
         background.spawn(crate::artwork::follow(Arc::clone(&core)));
         background.spawn(crate::lookup_hints::run(Arc::clone(&core)));

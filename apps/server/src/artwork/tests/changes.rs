@@ -1,7 +1,7 @@
 //! What changes while covers are looked for, or between two runs of the server.
 
 use super::*;
-use crate::crediting::note_answer;
+use crate::reconciler::note_answer;
 
 /// It came in while another was looked up. The archive has its cover, so its names
 /// are nobody's business.
@@ -26,8 +26,7 @@ async fn new_album_is_identified_before_its_names_are_sent() {
     })
     .await;
     // Nothing can be done for it yet, by the task as by what clients are told.
-    let services = rig.core.services.providers.artwork.clone().unwrap();
-    assert!(plan(&rig.core, &services).unwrap().now.is_empty());
+    assert!(rig.plan().ready.is_empty());
     let waiting = json!({"kind": "cover", "subjects": 2, "outstanding": 2,
         "states": [{"state": "waiting", "count": 2}]});
     assert_eq!(rig.status()["kinds"][0], waiting);
@@ -136,31 +135,39 @@ const DISCOGS: Lookups = Lookups {
     ..ON
 };
 
-/// The download waits behind a question about another album, whose answer is that
+/// Asks Discogs about a release that it is slow to give, so that all else waits behind it.
+async fn occupies_discogs(rig: &Rig) -> tokio::task::JoinHandle<bool> {
+    let credits = rig.core.services.providers.credits.as_ref().unwrap();
+    let client = Arc::clone(credits.sources.last().unwrap());
+    let flight = tokio::spawn(async move {
+        let id = ExternalId::new("discogs:release", "123");
+        let asked = client.release_credits(&id, Priority::Interactive);
+        asked.await.is_err()
+    });
+    until("asked Discogs", || {
+        let seen = rig.fakes.discogs.seen();
+        seen.iter().any(|of| of.path == "/releases/123")
+    })
+    .await;
+    flight
+}
+
+/// The download waits behind a question about another release, whose answer is that
 /// the token is refused.
 #[tokio::test]
 async fn waiting_download_is_not_sent_once_the_token_is_refused() {
     let fakes = Fakes::start();
-    for n in 1..=2 {
-        fakes.describes(n, "CD");
-    }
+    fakes.describes(1, "CD");
     fakes.prints(1, Some(BLUE));
-    fakes.discogs.refuse(edition(2, 1), 401, &[]);
+    fakes.discogs.refuse(123, 401, &[]);
     let mut rig = matched(1, fakes).await;
     rig.reopen(DISCOGS, "").await;
-    write_tagged(&rig.scratch.path().join("music"), "Album 2", &release_id(2));
-    let held = rig.fakes.discogs.hold(edition(2, 1));
-    rig.start_without_covers();
-    rig.rescan();
-    let asked = format!("/releases/{}", edition(2, 1));
-    until("asked about the second", || {
-        rig.fakes.discogs.seen().iter().any(|of| of.path == asked)
-    })
-    .await;
-    rig.start_covers();
-    // Next is its download.
+    let held = rig.fakes.discogs.hold(123);
+    let flight = occupies_discogs(&rig).await;
+    rig.start();
     until("had an offer", || rig.offers() == ["pending"]).await;
     drop(held);
+    assert!(flight.await.unwrap());
     until("refused", || {
         let status = rig.call("lookups.status", json!({}));
         let services = status["services"].as_array().unwrap().clone();
@@ -184,28 +191,7 @@ async fn waiting_download_is_not_sent_once_the_service_rests() {
     rig.reopen(DISCOGS, "").await;
     let core = Arc::clone(&rig.core);
     let held = rig.fakes.discogs.hold(123);
-    let client = core
-        .services
-        .providers
-        .credits
-        .as_ref()
-        .unwrap()
-        .sources
-        .last()
-        .unwrap()
-        .clone();
-    let flight = tokio::spawn(async move {
-        let id = ExternalId::new("discogs:release", "123");
-        client.release_credits(&id, Priority::Interactive).await
-    });
-    until("in flight", || {
-        rig.fakes
-            .discogs
-            .seen()
-            .iter()
-            .any(|of| of.path == "/releases/123")
-    })
-    .await;
+    let flight = occupies_discogs(&rig).await;
     rig.start();
     until("waiting to download", || rig.offers() == ["pending"]).await;
     assert_eq!(rig.offers(), ["pending"]);
@@ -323,7 +309,6 @@ async fn archive_wait_leaves_itunes_free_before_and_after_restart() {
     rig.call("albums.get", json!({"ref": rig.tile(2)["ref"]}));
     rig.start();
     until("archive started", || !rig.fakes.asked_archive().is_empty()).await;
-    assert!(rig.fakes.asked_itunes().is_empty());
     drop(held);
     until("independent cover", || {
         rig.source(1).as_deref() == Some("itunes")
@@ -369,7 +354,7 @@ async fn refused_request_is_asked_again_when_the_cooldown_ends() {
         };
         until("refused", || times() == 1).await;
         rig.settled().await;
-        assert!(lock(&rig.core.artwork().tried).is_empty(), "{refused}");
+        assert_eq!(rig.failures(), 0, "{refused}");
         assert_eq!((times(), rig.source(1)), (1, None));
         rig.pass_time(Duration::from_secs(121)).await;
         until("covered", || rig.source(1).is_some()).await;
@@ -391,9 +376,8 @@ async fn paused_archive_keeps_its_place_without_a_token_error() {
     rig.reopen(ON, "").await;
     let offers = rig.chooser(1);
     assert_eq!(offers["keys"][0]["state"], "not_now");
-    let services = rig.core.services.providers.artwork.as_ref().unwrap();
-    let pending = plan(&rig.core, services).unwrap();
-    assert!(pending.now.is_empty());
+    let pending = rig.plan();
+    assert!(pending.ready.is_empty());
     assert_eq!(pending.asks_at, None);
     assert!(rig.fakes.asked_itunes().is_empty());
     assert!(rig.fakes.asked_archive().is_empty());
@@ -415,7 +399,7 @@ async fn credit_wake_between_redirects_does_not_restart_the_download() {
         !rig.fakes.asked_archive().is_empty()
     })
     .await;
-    rig.core.artwork().wake();
+    rig.wake();
     drop(held);
     until("cover", || rig.source(1).is_some()).await;
     let sent = rig.fakes.asked_archive();

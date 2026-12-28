@@ -1,7 +1,7 @@
 //! Covers that are small, or not square.
 
 use super::*;
-use crate::crediting::note_answer;
+use crate::reconciler::note_answer;
 
 /// The front of a digipak, or one with the spine of its case.
 const SPINE: (u32, u32) = (1200, 1020);
@@ -272,15 +272,10 @@ async fn service_that_failed_is_waited_for_and_no_stored_cover() {
     rig.start();
     until("covered", || rig.source(1).is_some()).await;
     rig.settled().await;
-    let failed_at = Instant::now() + HOUR / 2;
-    for ((_, _, picture), at) in lock(&rig.core.artwork().tried).iter_mut() {
-        if picture.is_none() {
-            *at = failed_at;
-        }
-    }
-    let services = rig.core.services.providers.artwork.clone().unwrap();
-    let plan = plan(&rig.core, &services).unwrap();
-    assert_eq!(plan.asks_at, Some(failed_at + RETRY_AFTER));
+    let hour = rig.plan().asks_at.unwrap() - Instant::now();
+    assert!(hour <= RETRY_AFTER && hour > RETRY_AFTER - Duration::from_secs(60));
+    // The one failure is of the group, and the cover that shows is waited for by nobody.
+    assert_eq!(rig.failures(), 1);
     rig.stop().await;
 }
 

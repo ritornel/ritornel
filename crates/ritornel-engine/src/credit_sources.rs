@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use ritornel_catalog::artist_ids::RELEASE;
 use ritornel_catalog::artist_ids::{ArtistReader, CreditedArtist};
 pub use ritornel_catalog::credit_store::{
     Asked, Choice, Credited, Document, Matched, Said, Subject,

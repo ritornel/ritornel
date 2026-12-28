@@ -197,6 +197,8 @@ pub struct MatchEvidence {
     /// What each source said about the release, about what was chosen for it, and
     /// about what it links to.
     pub documents: BTreeMap<Subject, (Document, Asked)>,
+    /// The sources that said any of it, that which goes before the others first.
+    pub sources: Vec<String>,
 }
 
 /// What a release of the library is matched to, by its IDs at the service.
@@ -323,7 +325,8 @@ pub struct CreditsSnapshot<'a> {
 
 impl CreditsSnapshot<'_> {
     /// What the credits of an album are made from, or `None` when the library has
-    /// no such album. `sources` are the keys of those that count, and `links`
+    /// no such album. `sources` are the keys of those that are known, that which goes
+    /// before the others first. What any other said before counts after them. `links`
     /// reads what a release links to. `automatic_lookups` is as for
     /// [`Catalog::identifications`].
     pub fn evidence(
@@ -686,8 +689,8 @@ fn album_of(
     }
 }
 
-/// Reads by key what these sources have said about the release that an album is
-/// matched to, and what was chosen for it.
+/// Reads by key what these sources and then any others have said about the release that
+/// an album is matched to, and what was chosen for it.
 fn match_evidence(
     connection: &Connection,
     to: Identifier,
@@ -701,8 +704,17 @@ fn match_evidence(
         ))?
         .query_map((&to.scheme, &to.value), choice)?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut choices: Choices = choices.into_iter().flatten().collect();
-    choices.retain(|source, _| sources.contains(&source.as_str()));
+    let choices: Choices = choices.into_iter().flatten().collect();
+    let others = connection
+        .prepare_cached("SELECT source FROM credit_document WHERE scheme = ?1 AND value = ?2")?
+        .query_map((&to.scheme, &to.value), |row| row.get("source"))?
+        .collect::<Result<BTreeSet<String>, _>>()?;
+    let mut sources: Vec<String> = sources.iter().map(|&source| source.to_owned()).collect();
+    for other in others.into_iter().chain(choices.keys().cloned()) {
+        if !sources.contains(&other) {
+            sources.push(other);
+        }
+    }
     let mut documents = BTreeMap::new();
     let read = |documents: &mut BTreeMap<_, _>, source: &str, id: &Identifier| {
         let of = Subject {
@@ -716,7 +728,7 @@ fn match_evidence(
         }
         Ok::<_, Error>(())
     };
-    for source in sources {
+    for source in &sources {
         read(&mut documents, source, &to)?;
     }
     let of_release = documents.values();
@@ -728,10 +740,11 @@ fn match_evidence(
     }
     let asked = documents.iter();
     let asked = asked.map(|(of, (_, asked))| (of.clone(), *asked)).collect();
-    let sources = sources.iter().copied().collect();
+    let keys = sources.iter().map(String::as_str).collect();
     Ok(MatchEvidence {
-        album: album_of(to, of, choices, &asked, &sources),
+        album: album_of(to, of, choices, &asked, &keys),
         documents,
+        sources,
     })
 }
 

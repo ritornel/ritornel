@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::identify::as_written;
 use crate::payload::{Payload, Tag};
 
 /// The version of this extractor. Claims are rebuilt when it changes.
@@ -360,7 +361,7 @@ pub(crate) fn mbid(text: &str) -> Option<String> {
                 c.is_ascii_hexdigit()
             }
         });
-    shaped.then(|| text.to_ascii_lowercase())
+    shaped.then(|| as_written("musicbrainz", text))
 }
 
 /// The bytes of a `UFID` frame, which the payload holds as hex, as text.
@@ -730,25 +731,16 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
         "mb_album_artist",
         ids(listed(payload, names::MB_ALBUM_ARTIST)),
     );
-    let plain = |names: &[&str]| -> Vec<String> {
+    for (scheme, names) in [("isrc", names::ISRC), ("acoustid", names::ACOUSTID)] {
         let mut found: Vec<String> = Vec::new();
         for value in values(payload, names) {
-            let value = value.to_ascii_uppercase();
+            let value = as_written(scheme, value);
             if !found.contains(&value) {
                 found.push(value);
             }
         }
-        found
-    };
-    identifier(Scope::Recording, "isrc", plain(names::ISRC));
-    identifier(
-        Scope::Recording,
-        "acoustid",
-        plain(names::ACOUSTID)
-            .into_iter()
-            .map(|id| id.to_lowercase())
-            .collect(),
-    );
+        identifier(Scope::Recording, scheme, found);
+    }
     claims
 }
 

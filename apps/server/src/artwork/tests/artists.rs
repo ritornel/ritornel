@@ -628,14 +628,11 @@ mod asking {
         rig.fakes.is_a(json!("Person"), Some("Q42"), None);
         rig.fakes.has_commons((1300, 900), &square(300, GREEN));
         // On a thread of its own, as one that waits for itself never ends.
-        let (core, services) = (
-            Arc::clone(&rig.core),
-            rig.core.services.providers.artwork.clone(),
-        );
+        let core = Arc::clone(&rig.core);
         let (done, planned) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let plan = plan(&core, &services.unwrap()).unwrap();
-            done.send(plan.now.len())
+            let plan = plan(&core).unwrap();
+            done.send(plan.ready.values().flatten().count())
         });
         let planned = planned.recv_timeout(Duration::from_secs(60));
         // The portrait and the header.
@@ -690,7 +687,7 @@ mod asking {
         rig.settled().await;
         assert!(is_near(rig.middle().await, BLUE));
         std::fs::remove_dir_all(rig.scratch.path().join("pictures").join(ARTIST)).unwrap();
-        let wakes = rig.core.artwork().wakes.subscribe();
+        let wakes = rig.core.reconciler().woken();
         assert_eq!(rig.imports_folder()["dropped"], 1);
         assert!(wakes.has_changed().unwrap());
         until("fetched", || rig.artist().portrait_source.is_some()).await;
@@ -1085,8 +1082,7 @@ mod choices {
         let mut services = rig.fakes.services(ON, "");
         services.providers.artwork.as_mut().unwrap().cuts_artists = false;
         (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
-        let services = rig.core.services.providers.artwork.clone().unwrap();
-        assert!(plan(&rig.core, &services).unwrap().picks.is_empty());
+        assert!(rig.plan().ready.is_empty());
         let offers = rig.artist_offers(kind);
         assert_eq!(offers["pickState"], "off");
         let command = CommandId::from(rig.core.new_id().unwrap());
@@ -1150,11 +1146,11 @@ async fn release_credits_wake_both_artist_lookups() {
         ["attached"]
     );
     assert_eq!(rig.fakes.asked_about_artists(), [0; 5]);
-    let wakes = rig.core.artwork().wakes.subscribe();
+    let wakes = rig.core.reconciler().woken();
     release["artist-credit"][0]["artist"]["id"] = json!(ARTIST);
     crate::crediting::tests::store_release(&rig.core, release).await;
     assert!(wakes.has_changed().unwrap());
-    rig.core.crediting().wake();
+    rig.core.reconciler().wake(Stage::Credits);
     rig.settled().await;
     assert!(is_near(rig.middle().await, RED));
     assert_eq!(rig.sizes("artist_header"), ["1200 x 400"]);
@@ -1202,8 +1198,11 @@ async fn look_retries_a_missing_pick_from_the_second_alias() {
     rig.fakes.has_fanart(&[], &[]);
     rig.lose_pictures_and_offers().await;
     assert!(rig.sizes(kind).is_empty());
-    let services = rig.core.services.providers.artwork.as_ref().unwrap();
-    assert_eq!(plan(&rig.core, services).unwrap().picks.len(), 1);
+    let plan = rig.plan();
+    let picks = plan.ready.values().flatten().filter(
+        |task| matches!(task, Task::Picture(search) if matches!(**search, Search::Pick(_))),
+    );
+    assert_eq!(picks.count(), 1);
 
     // Only the interactive look can recover the picture, now absent from the offers.
     let worker = tokio::spawn(looks(Arc::clone(&rig.core)));

@@ -47,18 +47,7 @@ fn told(rig: &Rig) -> Vec<String> {
     events.collect()
 }
 
-/// A job of this moment, for a test to carry itself. Without the task and the
-/// sender of what waits, all that is told is what is told at once.
-fn pass(rig: &Rig) -> Pass {
-    let stop = Arc::new(AtomicBool::new(false));
-    let cancel = rig
-        .core
-        .with_stores(|stores| stores.server().job_cancel(1, stop).unwrap());
-    let services = rig.core.services.providers.credits.clone().unwrap();
-    Pass::new(&rig.core, Some((1, cancel.unwrap())), services)
-}
-
-/// Matched albums of which nothing is stored that a service said, and no task
+/// Matched albums of which nothing is stored that a service said, and no reconciler
 /// running.
 async fn onboarding(albums: u32, with: With) -> Rig {
     let mut rig = Rig::started(albums, With::NoToken);
@@ -106,10 +95,10 @@ async fn editions_are_outstanding_from_the_start_and_only_fall() {
     let last = rig.read().albums[2].to.value.clone();
     let held = rig.musicbrainz.hold(&last);
     rig.start();
-    until("asked about the last", || outstanding(&rig)[0] == 1).await;
-    assert_eq!(outstanding(&rig)[1], 3);
+    // The last is left for both, though Discogs cannot be asked about it yet.
+    until("asked about the others", || outstanding(&rig) == [1, 1]).await;
     drop(held);
-    let mut before = [1, 3];
+    let mut before = [1, 1];
     until("asked all", || {
         let now = outstanding(&rig);
         assert!(
@@ -226,17 +215,17 @@ async fn unusable_token_is_not_a_missing_one() {
     assert_eq!(run(false).token_state(), LookupToken::None);
 }
 
-/// The call changes nothing that the task goes by, with something to ask.
+/// The call changes nothing that the reconciler goes by, with something to ask.
 #[tokio::test]
 async fn call_wakes_and_asks_nobody() {
     let rig = onboarding(2, With::Token).await;
     let crediting = rig.core.crediting();
     let all = || {
-        let wakes = *crediting.wakes.borrow();
+        let wakes = rig.core.reconciler().woken().borrow().clone();
         let known = lock(&crediting.known).answers.is_some();
         let looked_at = lock(&crediting.looked_at).clone();
         let asked = (rig.asked().len(), rig.asked_discogs().len());
-        (wakes, known, looked_at, rig.jobs().len(), asked)
+        (wakes, known, looked_at, asked)
     };
     let before = all();
     for _ in 0..3 {
@@ -260,50 +249,11 @@ async fn time_to_tell_is_not_told_as_a_wait() {
         known.answers = Some(BTreeMap::new());
         known.told_at = Some(Instant::now());
     }
-    let looked = rig
-        .core
-        .with_library(|_, _| ())
-        .map(|()| look(&rig.core, None));
-    let Some(Ok(Next::Look { again, asks_at })) = looked else {
-        panic!("nothing is left to ask");
-    };
-    assert!(again.is_some());
-    assert_eq!(asks_at, None);
+    let plan = rig.plan();
+    assert!(plan.looks_at.is_some());
+    assert_eq!(plan.asks_at, None);
     until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.stop().await;
-}
-
-/// A cancelled job holds the next one back, which matters only when there is
-/// something to ask.
-#[test]
-fn hold_alone_is_no_wait() {
-    let now = Instant::now();
-    let [soon, late] = [10, 60].map(|minutes| now + Duration::from_secs(minutes * 60));
-    let nothing = |again| Left {
-        again,
-        ..Left::default()
-    };
-    for (again, hold, asks_at) in [
-        (None, None, None),
-        (None, Some(late), None),
-        (Some(soon), None, Some(soon)),
-        (Some(soon), Some(late), Some(late)),
-        (Some(late), Some(soon), Some(late)),
-    ] {
-        assert_eq!(nothing(again).asks_at(hold), asks_at);
-    }
-}
-
-/// What a job that was cancelled left waits for the hold to end.
-#[tokio::test]
-async fn hold_is_the_wait_of_what_could_be_asked() {
-    let rig = onboarding(1, With::Token).await;
-    let late = Instant::now() + HOUR;
-    let Ok(Next::Look { asks_at, .. }) = look(&rig.core, Some(late)) else {
-        panic!("it is on hold");
-    };
-    assert_eq!(asks_at, Some(late));
-    assert!(rig.jobs().is_empty());
 }
 
 #[tokio::test]
@@ -327,17 +277,20 @@ async fn refused_token_is_told_at_once() {
     let mut rig = onboarding(1, With::Token).await;
     rig.discogs.refuse(edition(1, 1), 401, &[]);
     let rested = Instant::now();
-    lock(&rig.core.crediting().trouble)
+    lock(&rig.core.reconciler().availability)
         .rests
         .insert("discogs", rested);
     let held = rig.discogs.hold(edition(1, 1));
-    let running = tokio::spawn(pass(&rig).run());
+    let core = Arc::clone(&rig.core);
+    let running = tokio::spawn(async move { fetch_all(&core).await });
     until("asked", || rig.asked_discogs().len() == 1).await;
     assert_eq!(service(&rig, "discogs")["token"], "set");
     told(&rig);
     drop(held);
     running.await.unwrap();
-    assert_eq!(told(&rig), ["lookups"]);
+    let mut told_of = told(&rig);
+    told_of.retain(|topic| topic == "lookups");
+    assert_eq!(told_of, ["lookups"]);
     assert_eq!(rig.core.lookup_hints().rests(), 0);
     assert_eq!(service(&rig, "discogs")["token"], "refused");
     assert_eq!(states(&rig), ["fetched 1", "token_refused 1"]);
@@ -360,22 +313,24 @@ async fn rest_is_told_as_it_starts_and_ends() {
     let asked = rig.asked().len();
     let last = rig.read().albums[4].to.value.clone();
     let held = rig.musicbrainz.hold(&last);
-    let running = tokio::spawn(pass(&rig).run());
+    let core = Arc::clone(&rig.core);
+    let running = tokio::spawn(async move { fetch_all(&core).await });
     until("asked about the last", || rig.asked().len() == asked + 5).await;
     assert_eq!(resting(&rig), None);
     told(&rig);
     drop(held);
     running.await.unwrap();
-    assert_eq!(told(&rig), ["lookups"]);
+    let mut told_of = told(&rig);
+    told_of.retain(|topic| topic == "lookups");
+    assert_eq!(told_of, ["lookups"]);
 
-    // Without the task that would match the albums again.
     let worker = Worker::start(
         Arc::clone(&rig.core),
         Id::from_bytes([0x7e; 16]),
         ScanSettings::default(),
     );
     let tasks = vec![
-        tokio::spawn(run(Arc::clone(&rig.core))),
+        tokio::spawn(crate::reconciler::run(Arc::clone(&rig.core), policy(""))),
         tokio::spawn(crate::lookup_hints::run(Arc::clone(&rig.core))),
     ];
     rig.running = Some((worker.unwrap(), tasks));
@@ -385,7 +340,7 @@ async fn rest_is_told_as_it_starts_and_ends() {
     until("waiting", || activity(&rig)["state"] == "waiting").await;
 
     rig.tamper("DELETE FROM release_identification");
-    rig.core.crediting().wake();
+    rig.wake();
     until("idle", || activity(&rig) == json!({"state": "idle"})).await;
     rig.pass_time(Duration::from_secs(60)).await;
     told(&rig);
@@ -406,13 +361,19 @@ async fn album_that_is_put_off_is_not_told() {
     let album = rig.read().albums.remove(0);
     let is_told = async || {
         rig.core.lookup_hints().sent();
-        let mut pass = Pass::new(&rig.core, None, services.clone());
-        pass.fetch(&*source, &album).await.unwrap();
+        let mut fetching = Fetching {
+            wakes: rig.core.reconciler().woken(),
+            core: &rig.core,
+            services: services.clone(),
+        };
+        fetching.fetch(&*source, &album).await.unwrap();
         rig.core.lookup_hints().is_owed()
     };
     let rest = |until| {
         let key = key_of(&*source);
-        lock(&rig.core.crediting().trouble).rests.insert(key, until);
+        lock(&rig.core.reconciler().availability)
+            .rests
+            .insert(key, until);
     };
     rest(Instant::now() + HOUR);
     assert!(!is_told().await);

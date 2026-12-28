@@ -1072,14 +1072,20 @@ impl ServerStore {
         })
     }
 
-    /// The items of a job that failed: what each was and the detail, at
-    /// most `limit` of them.
-    pub fn failed_job_items(&self, job: i64, limit: u32) -> Result<Vec<(String, String)>, Error> {
+    /// The items of a job that failed: what each was and the detail, in order, without
+    /// the first `after` of them, and at most `limit`.
+    pub fn failed_job_items(
+        &self,
+        job: i64,
+        after: usize,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>, Error> {
         self.read(|connection| {
             let rows = FailedJobItemRow::query_all(
                 connection,
-                "FROM job_item WHERE job_id = ?1 AND state = 'failed' ORDER BY id LIMIT ?2",
-                (job, limit),
+                "FROM job_item WHERE job_id = ?1 AND state = 'failed'
+                 ORDER BY id LIMIT ?3 OFFSET ?2",
+                (job, after as i64, limit),
             )?;
             Ok(rows
                 .into_iter()
@@ -1748,7 +1754,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.failed_job_items(job.id, 10).unwrap(),
+            store.failed_job_items(job.id, 0, 10).unwrap(),
             [("a/1.flac".to_owned(), "{\"kind\":\"io\"}".to_owned())]
         );
     }

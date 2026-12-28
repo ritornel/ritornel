@@ -18,7 +18,9 @@ use crate::crediting::DiscogsRun;
 use crate::crediting::tests::{described, edition, printed};
 use crate::dispatch::CoreServices;
 use crate::dispatch::corrections::tests::scanned_with;
-use crate::identifying::tests::{policy, release_id, reopened, until, write_tagged};
+use crate::identifying::tests::{
+    idle, pass_time, policy, release_id, reopened, until, write_tagged,
+};
 use crate::jobs::Worker;
 use crate::providers::{Providers, services_over};
 use crate::session::Session;
@@ -306,33 +308,32 @@ impl Rig {
         }
     }
 
-    /// Runs the worker and the tasks, as a server does.
+    /// Runs the worker and the reconciler, as a server does.
     fn start(&mut self) {
-        self.start_without_covers();
-        self.start_covers();
+        self.start_worker();
+        self.start_lookups();
     }
 
-    fn start_covers(&mut self) {
+    fn start_lookups(&mut self) {
+        let policy = policy(self.fakes.identification);
+        let reconciler = crate::reconciler::run(Arc::clone(&self.core), policy);
         let (_, tasks) = self.running.as_mut().unwrap();
-        tasks.push(tokio::spawn(run(Arc::clone(&self.core))));
-        tasks.push(tokio::spawn(looks(Arc::clone(&self.core))));
+        tasks.extend([
+            tokio::spawn(reconciler),
+            tokio::spawn(looks(Arc::clone(&self.core))),
+            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
+        ]);
     }
 
-    fn start_without_covers(&mut self) {
+    /// The worker alone, so that music can be scanned before anything is looked up.
+    fn start_worker(&mut self) {
         self.boots += 1;
         let boot = Id::from_bytes([self.boots; 16]);
         self.core
             .with_stores(|stores| stores.server().requeue_jobs_of_other_runs(boot).unwrap());
         let worker = Worker::start(Arc::clone(&self.core), boot, ScanSettings::default());
-        let identifying =
-            crate::identifying::run(Arc::clone(&self.core), policy(self.fakes.identification));
-        let tasks = vec![
-            tokio::spawn(identifying),
-            tokio::spawn(crate::crediting::run(Arc::clone(&self.core))),
-            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
-        ];
         self.session.subscribe(&[Topic::Library, Topic::Lookups]);
-        self.running = Some((worker.unwrap(), tasks));
+        self.running = Some((worker.unwrap(), Vec::new()));
     }
 
     fn started(albums: u32, fakes: Fakes) -> Self {
@@ -353,13 +354,16 @@ impl Rig {
         self.core.wait_in_flight().await;
     }
 
-    /// Stops it, and opens its databases again with these settings.
+    /// Stops it, and opens its databases again with these settings later, once whatever
+    /// failed may be asked for again.
     async fn reopen(&mut self, lookups: Lookups, policy: &str) {
         if self.running.is_some() {
             self.stop().await;
         }
         let services = self.fakes.services(lookups, policy);
         (self.core, self.session) = reopened(&self.core, &self.scratch, services);
+        self.core
+            .with_stores(|stores| stores.server().provider_failures(i64::MAX).unwrap());
     }
 
     fn call(&self, method: &str, params: Value) -> Value {
@@ -435,11 +439,7 @@ impl Rig {
             };
             let credits = status["credits"]["services"].as_array().unwrap();
             let is_owed = |of: &Value| of["outstanding"] != 0;
-            let services = self.core.services.providers.artwork.clone();
-            let is_left = services.is_some_and(|of| {
-                let plan = plan(&self.core, &of).unwrap();
-                !plan.now.is_empty() || !plan.picks.is_empty()
-            });
+            let is_left = !self.plan().ready.is_empty();
             status["identification"]["outstanding"] == 0
                 && !credits.iter().any(is_owed)
                 && ["identification", "credits", "artwork"]
@@ -449,6 +449,24 @@ impl Rig {
                 && mark() == before
         })
         .await;
+        for stage in [Stage::Identification, Stage::Credits, Stage::Artwork] {
+            idle(&self.core, stage).await;
+        }
+    }
+
+    /// What there is to do, as it is worked out now.
+    fn plan(&self) -> Plan {
+        plan(&self.core).unwrap()
+    }
+
+    fn wake(&self) {
+        self.core.reconciler().wake(Stage::Artwork);
+    }
+
+    /// How many lookups failed and wait for their hour.
+    fn failures(&self) -> usize {
+        let stores = |stores: &crate::dispatch::Stores| stores.server().provider_failures(0);
+        self.core.with_stores(stores).unwrap().unwrap().len()
     }
 
     /// What clients were told of the library since this was last asked.
@@ -508,18 +526,8 @@ impl Rig {
         response.outcome.unwrap()["decisionId"].clone()
     }
 
-    /// Lets this much time pass for tasks that have nothing to do.
     async fn pass_time(&self, time: Duration) {
-        let looked = self.core.in_flight_rx();
-        until("rested", || *looked.borrow() == 0).await;
-        tokio::time::pause();
-        // sleep: on the paused clock, which passes only once the tasks wait for
-        // their next turn.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::advance(time).await;
-        // sleep: the same, so that they have begun what is due.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::time::resume();
+        pass_time(&self.core, time).await;
     }
 }
 
@@ -897,7 +905,7 @@ async fn upload_that_is_gone_too_is_not_asked_for_again() {
     .await;
     rig.settled().await;
     let asked = rig.fakes.asked_archive();
-    rig.core.artwork().wake();
+    rig.wake();
     rig.pass_time(HOUR + Duration::from_secs(60)).await;
     rig.settled().await;
     assert_eq!(rig.fakes.asked_archive(), asked);
@@ -919,7 +927,7 @@ async fn cover_that_cannot_be_replaced_yet_stays() {
     // Each has its two attempts.
     let asked = rig.fakes.asked_archive().len();
     assert_eq!(asked, before + 4);
-    rig.core.artwork().wake();
+    rig.wake();
     rig.pass_time(HOUR / 2).await;
     rig.settled().await;
     assert_eq!(rig.fakes.asked_archive().len(), asked);

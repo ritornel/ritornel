@@ -1667,8 +1667,8 @@ mod tests {
 
         let refused = |file: &str| read(file).unwrap_err().to_string();
         assert_eq!(
-            refused("[artwork.policy]\nshop.names.on = false"),
-            "artwork.policy in config.toml: there is no source `shop`"
+            refused("[artwork.policy]\nitunes.title.on = false"),
+            "artwork.policy in config.toml: `itunes.title` names no rule"
         );
         assert!(refused("[artwork]\nbudget = 1").contains("unknown field `budget`"));
         for wrong in ["1", "\"true\"", "[true]"] {
@@ -1677,17 +1677,23 @@ mod tests {
         }
         // Each kind of picture has one of its own.
         assert_eq!(
-            refused("[artwork.portrait_policy]\nitunes.names.on = false"),
-            "artwork.portrait_policy in config.toml: there is no source `itunes`"
+            refused("[artwork.portrait_policy]\nfanarttv = false"),
+            "artwork.portrait_policy in config.toml: there is no setting `fanarttv`"
         );
         assert_eq!(
-            refused("[artwork.header_policy]\ndiscogs.linked_artist.on = false"),
-            "artwork.header_policy in config.toml: there is no source `discogs`"
+            refused("[artwork.header_policy]\ndiscogs.artists.on = false"),
+            "artwork.header_policy in config.toml: `discogs.artists` names no rule"
         );
         assert_eq!(
-            refused("[artwork.person_policy]\nfanarttv.artist.on = false"),
-            "artwork.person_policy in config.toml: there is no source `fanarttv`"
+            refused("[artwork.person_policy]\nfanarttv.on = false"),
+            "artwork.person_policy in config.toml: `fanarttv.on` names no rule"
         );
+        // Settings outlive the rules that they were written for.
+        let before =
+            "[artwork.policy]\norder = [\"itunes.names\", \"shop.names\"]\nshop.names.on = true";
+        let kept = read(before).unwrap();
+        assert_eq!(kept.rules().next().unwrap().source, "itunes");
+        assert_eq!(kept.rules().count(), shipped.rules().count());
     }
 
     #[test]

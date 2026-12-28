@@ -36,6 +36,36 @@ MusicBrainz shares one client across manual corrections, identification, credits
 
 The registry also holds Last.fm. Its account, import jobs, Now Playing and scrobble delivery run independently of the lookup switches and stay out of `lookups.status`.
 
+### What is still needed
+
+`needs` (`crates/ritornel-domain/src/needs.rs`) says what online services are still to be asked, for identification, credits and pictures alike. It is a pure function with no I/O and no clock, of three things:
+
+- **`LibraryFacts`** is what the library holds: the evidence of each release and the decision about it, what was said of each release that an album is matched to and the editions chosen for it, and what is stored of the pictures of each album, artist or person.
+- **`Policy`** has the identification policy, the artwork policy of each role, and the moment that the age of an answer is told by.
+- **`ProviderFacts`** has those who may be asked by the settings, what each can do and how its replies are read. A service that is only paused or waited for is among them.
+
+It gives a set of `Need`: the subject, the key of the provider, the operation and an `InputVersion`.
+
+- **An `InputVersion` is a hash of all that an answer would rest on.** For identification that is the set of files with all that they say, the policy and the reader. For credits it is the release and the reader, and for editions also the stored release that names them. For pictures it is all IDs that the subject goes by, with the key or the picture that is asked for. So a merge or a split of releases changes what they are identified by, and one of artists changes only what their pictures are looked for by.
+- **A subject is named by what it is now.** What was joined to another (`entity_successor`) is asked about as the one that is left, once.
+- **A complete miss is an answer.** That there is no such release satisfies a need for good, and that a source has no picture for `not_there_days`. What is partial, damaged, or made by another reader or of another input does not.
+- **What an earlier shipped policy settled is an answer** (`identify::Policy::keeps_matches_of`), though its recorded version is another. A policy with a listener's overrides decides again.
+- **A need stays while it cannot be met.** One that failed or that waits for a service is outstanding all the same.
+
+### The reconciler
+
+One loop in the server (`apps/server/src/reconciler.rs`) has all of it asked. It replaces a queue: what there is to do is worked out again from the library, the settings and what failed whenever any of them changes, so a restart loses nothing but what was under way. It makes no job, as a row in `jobs.list` is for work that somebody asked for. A lookup job that an earlier version left in `server.db` is ended as cancelled and not carried out.
+
+- **Three stages,** [identification](identification.md#how-a-hub-identifies-its-albums), [credits](album-credits.md#how-credits-are-fetched) and [artwork](artwork.md#how-pictures-are-fetched). A commit to the library, a page that is opened, the end of a scan or an answer wakes those stages whose needs it may change (`Reconciler::wake`), and only they are worked out again.
+- **A lane for each service in each stage.** One lane does one thing after another. A service that is slow or left alone keeps no other waiting, and [the shared client](#the-shared-client) decides between the lanes that ask it.
+- **A need is checked twice.** Before anything is sent, the lane looks whether it still stands, as another answer may have met it. Before what came is stored, it is checked that the subject still has the same input, in the transaction that writes it or under the lock that the next check takes.
+- **Reads are shared.** While a release is on its way, whoever else wants it waits for the same request (`SharedReads`), unless theirs is more urgent. Each makes its own use of the reply, and one that is cancelled takes it from no other.
+- **What failed is tried again in an hour** (`RETRY_AFTER`), after all that did not fail. The failure is kept by the whole `Need` in `provider_attempt`, so a restart asks no sooner, and a subject whose input has changed is asked about at once. The first of several failures alike is logged as a warning, without what it was about.
+- **A service that gives no usable answer to five requests in a row is left alone for an hour,** whoever asked (`Availability`). Every usable answer starts the count again. A pause, a refused credential and a rest that the service asks for stop it as well. All but the refusal survive a restart. What a cooldown stops has not failed, and is asked for when that ends.
+- **No album is identified and no picture is looked for while a scan runs,** as the scan has yet to say what there is. Credits go on, as they go by matches that stand.
+
+How far each stage is, and when it goes on, is told by `lookups.status` (["Lookups status" in `docs/internals/contract.md`](contract.md#lookups-status)).
+
 ## Traits and storage boundary
 
 `crates/ritornel-source` defines the traits and wire-independent data types shared between the core engine and plugins.
@@ -59,10 +89,10 @@ The `client` feature of `ritornel-source` holds what the clients of web services
 
 - **One gate per quota bucket.** Each send competes for a turn, including a page, retry, redirect or picture download. The gate enforces the pace and concurrency in the service description. Explicit requests (`Interactive`) go first, then `InView`, then `Background`, newest request first within a class. After eight other sends, the oldest continuously eligible request gets the next turn. A search waiting on its own cooldown earns no turns while blocked.
 - **Admission and cancellation.** Each client checks permission at the send boundary. Dropping a waiting request removes it from the queue. An adapter releases its turn before requesting another page. On the final page the hub counts the decoded result before releasing the turn, so a refused credential or a fifth consecutive failure can stop a queued request.
-- **Restart.** The hub reloads provider and search waits and its own circuit deadline independently from `server.db`. The latest applicable deadline wins. Long provider waits return control to the worker so other services can proceed. A global pause applies even to providers connected later. Clearing a pause leaves deadlines intact. MusicBrainz quotas follow the configured origin, so an independent mirror can use the same catalog identity without inheriting a wait.
+- **Restart.** The hub reloads provider and search waits and its own circuit deadline independently from `server.db`. The latest applicable deadline wins. Long provider waits return control to [the reconciler](#the-reconciler), which goes on with what else there is. A global pause applies even to providers connected later. Clearing a pause leaves deadlines intact. MusicBrainz quotas follow the configured origin, so an independent mirror can use the same catalog identity without inheriting a wait.
 - **A service that refuses is left alone.** A 429 or 503 holds requests in the affected zone back for as long as the reply advises: `Retry-After`, or else MusicBrainz's `X-RateLimit-Reset-In` or `X-RateLimit-Reset`. A header that gives a wait of 0 is passed over, so a `Retry-After` of 0 beside a positive `X-RateLimit-Reset-In` means the latter. Without a positive wait in any of them, the rest grows with each refusal in a row by the `backoff` in the `Description`: 2, 4, 8, 16 and 30 seconds for MusicBrainz and the Cover Art Archive, 15, 30 and 60 for Discogs, and 30, 60 and 120 for iTunes. A refusal with advice counts as one of the row, and an answer ends the row. A reply that is refused for its type, encoding or size is no answer, and leaves the row as it is. A new wait never shortens one in force. The client adds up to half a second of jitter. The total wait is capped at 24 hours. When a wait that applies asks for longer, the client logs a warning and saves the capped deadline so a restart cannot renew the wait. A reset time in a reply that has requests left starts no wait. A reply that says no requests remain (`X-RateLimit-Remaining`, `X-Discogs-Ratelimit-Remaining`) starts a rest too, as soon as its headers are in and whatever becomes of its body.
 - **Search has its own cooldown.** MusicBrainz name searches use `Client::join_search`. A refusal with `X-RateLimit-Zone: search`, or one without a zone on a search request, delays searches alone. Only a search answer resets that refusal count. Global and per-address limits still delay every request. All requests share one pace and concurrency limit. While searches wait, the first eligible lookup can go ahead. A listener's search uses the later of the two deadlines for its wait and `retry_after`.
-- **A cooldown is no failure of what was asked for.** The client alone decides that a cooldown stops a request, and marks its error once (`Error::is_held`) with the time left in its zone (`Error::retry_after`). That goes for a request that is not sent and for the one whose 429 or 503 began the cooldown. The hub counts the refusal towards its circuit. The workers for identification, credits and artwork leave a held request pending, whatever the time left is by then. A request that is refused five times and whose last rest is 20 seconds or less has failed.
+- **A cooldown is no failure of what was asked for.** The client alone decides that a cooldown stops a request, and marks its error once (`Error::is_held`) with the time left in its zone (`Error::retry_after`). That goes for a request that is not sent and for the one whose 429 or 503 began the cooldown. The hub counts the refusal towards its circuit. The reconciler leaves what a held request was for pending, whatever the time left is by then. A request that is refused five times and whose last rest is 20 seconds or less has failed.
 - **A refused request is sent again, in its turn.** It retains the priority and recency of the original request. It is sent 5 times at most to one address. A listener's never starts later than 20 seconds after it was asked for, whether it was refused, waits for its first turn or is behind a slow request, and it gives up sooner once it is clear that it could not. A 500, 502 or 504, or no reply in 30 seconds, is tried twice, after the same rest as a refusal: what a 500, 502 or 504 advises, or else one that grows. In the background it is tried once where that rest is longer than 20 seconds. Any other failure is final at once. So one refusal of a later page does not lose the pages before it.
 - **An error says what was refused.** One for a 401 or 403 from the service's own address is marked (`Error::is_denied`), as nothing else is worth asking with that credential either. So is a reply that came and cannot be read (`Error::is_unreadable`), as the same reader will not read it later either. It has the status and, where MusicBrainz names the limit that was reached, whose it was, in the client's own words. Nothing from the reply is repeated. A picture that is refused is not marked, as its address may have run out.
 - **Every request goes to one origin,** unless the service is known to use other hosts (`Habits::hosts`, see "Downloading a picture"). A redirect (301, 302, 307 or 308) is followed only to the same scheme, host and port, or to such a host, four times at most, each time by a request that waits its turn like any other. Each address has its attempts to itself, so a lookup that is redirected four times, and refused four times at each of the five addresses, is 25 requests. A listener's 20 seconds are for all of them. MusicBrainz answers so for a release that was merged into another. A redirect to anywhere else is a failure, so none leads past the pace of the service it goes to. A credential goes in the `Authorization` header, or in one that the service names (`Client::with_credential`), is marked sensitive, and appears in no error or `Debug`. As TheAudioDB takes its key as a part of the address, no error and no `Debug` shows an address either.
@@ -71,7 +101,7 @@ The `client` feature of `ritornel-source` holds what the clients of web services
 
 Its `fake` feature adds the loopback service that the plugins' tests ask. A client in a build with it fails every request whose host is not a loopback address, before a name is resolved or anything is sent. The server's `test-hooks` feature turns it on (`scripts/check-deps.py`), and no shipped build has it (`scripts/check-shipped-server.py`).
 
-Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource` and six `PictureSource`. The server asks MusicBrainz to identify albums (["The background job" in `docs/internals/identification.md`](identification.md#the-background-job)), and both who made them (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). `ritornel-device` now serves both mounted-volume families and USB MTP families.
+Traits in `ritornel-source` are treated as unstable until at least two plugins have used them. Two implement `CreditSource` and six `PictureSource`. The server asks MusicBrainz to identify albums (["How a hub identifies its albums" in `docs/internals/identification.md`](identification.md#how-a-hub-identifies-its-albums)), and both who made them (["How credits are fetched" in `docs/internals/album-credits.md`](album-credits.md#how-credits-are-fetched)). `ritornel-device` now serves both mounted-volume families and USB MTP families.
 
 ### Credentials
 
@@ -142,7 +172,7 @@ Every request goes through one gate, 1.1 seconds apart, which stays within the 6
 
 ### Pictures
 
-A `PictureSource` tells which pictures of an album or an artist its service has. The provider registry says which of them the settings allow, and a background task asks them (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)).
+A `PictureSource` tells which pictures of an album or an artist its service has. The provider registry says which of them the settings allow, and the reconciler has them asked (["How pictures are fetched" in `docs/internals/artwork.md`](artwork.md#how-pictures-are-fetched)).
 
 A source is asked by a `PictureKey`: an ID, a barcode with the artist and title of its release, or an artist and title alone. `takes` says whether it can be asked by one, and a key that it does not take is refused before anything is sent. What it finds are offers, in the service's own order. None is an answer, and a failure is an `Error`. A source chooses nothing and writes nothing. Each `PictureOffer` has:
 
@@ -204,7 +234,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 
 #### Which cover comes first
 
-`ArtworkPolicy` (`ritornel-domain`, `artwork/covers.toml`) lists where the cover of an album without art of its own, or with only a small cover, is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`.
+`ArtworkPolicy` (`ritornel-domain`, `artwork/covers.toml`) lists where the cover of an album without art of its own, or with only a small cover, is looked for. The core names no source: a rule is the key of a source and what it is asked by (`KeyKind`), and goes by both. `ArtworkPolicy::effective` can turn a rule off, put them in another order, and change `not_there_days`, by `[artwork.policy]` in `config.toml`. A rule also says whether its source may be asked by a match that is only suggested (`by_suggestion`), and whether it has several fronts of a release (`several_fronts`). Both are of the source, and no setting changes them.
 
 | Rule | Asked by | Needs a match | May be another edition's |
 |---|---|---|---|
@@ -214,7 +244,7 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 | `itunes.names` | The album's artist and title in the library | No | Yes |
 | `discogs.linked_release` | Nothing: its pictures came with its credits | Yes | No |
 
-`cover_keys` (`ritornel-engine`, `artwork.rs`) gives the keys that an album has for the sources that the settings allow. A key that lacks something, such as a title, or that its source does not take is left out. `ArtworkPolicy::next_step` goes down them and says what to do next: ask, download, wait, or nothing more.
+`cover_keys` (`ritornel-engine`, `artwork.rs`) gives the keys that an album has for the sources that the settings allow. A key that lacks something, such as a title, or that its source does not take is left out. `ArtworkPolicy::next_step` goes down them and says what to do next: ask, download, wait, or nothing more. [`needs`](#what-is-still-needed) goes by it.
 
 - **The first cover that can be had ends the search,** unless it is small or far from square (["Size and shape of a cover" in `docs/internals/artwork.md`](artwork.md#size-and-shape-of-a-cover)). A key that comes before it and was not asked yet, as when an album is matched later, is still tried, and its cover takes the other's place.
 - **A failure is waited for.** A source or a download that fails for now stops the search there. So an archive that is down never sends an album's name to Apple.
@@ -223,7 +253,9 @@ Requests are 2.1 seconds apart, a little under the 30 a minute that the free key
 - **Cassettes come last.** A key that names a release whose every medium is stated to be a cassette comes after every other key, as its covers are cut for another shape. So it is not asked, and nothing of it is downloaded, until the others have nothing to give, and a stored cover of another key ends the search before it. The release is the one that the key names, so this goes for the matched release and its barcode by MusicBrainz's media, and for the linked one by Discogs's. A release group and names are of no one release, and never count as a cassette. Nor does a release with a medium whose format is not stated.
 - **A cover that may be another edition's** says so (`KeyKind::is_edition_unsure`), and keeps its place.
 - **A match that is refused** takes with it what was found by every key but the names (`KeyKind::depends_on_match`).
-- **A suggested match counts as none** unless the settings say otherwise. Then it gives the two keys of the archive, and what they find may be another edition's (["Covers of suggested matches" in `docs/internals/artwork.md`](artwork.md#covers-of-suggested-matches)).
+- **A suggested match counts as none** unless the settings say otherwise. Then it gives keys to the sources alone that take a suggestion (`takes_suggestion`), which are the two of the archive, and what they find may be another edition's (["Covers of suggested matches" in `docs/internals/artwork.md`](artwork.md#covers-of-suggested-matches)).
+
+**Settings outlive the rules that they were written for.** A rule that `order` does not name comes after those that it does, in the shipped order. So a version with a new rule starts with a listener's old order, and the new one takes the place of none before it. A setting for a rule that this version does not have, as when a source was removed, changes nothing and is named in the log as the server starts (`ArtworkPolicy::dormant`). What is no rule at all still stops the start: one whose name is not a source and a kind of key, one that is named twice, or a value that is none.
 
 What is stored of the answers, and where the pictures are kept, is in [`docs/internals/artwork.md`](artwork.md).
 
@@ -349,6 +381,7 @@ Alongside `lastfm`, `mtp`, `musicbrainz`, `discogs`, `itunes`, and `artist-pictu
 - **An incomplete reply is a failure.** `read_release` requires the fields its request asks for, the target of each relationship it reads, and as many tracks as each disc says it has. A cut-down reply would otherwise read as a release that credits nobody.
 - **Clients on the contract are not plugins.** `ritornelctl`, the desktop app, and any future external script or adapter communicate over the wire contract rather than linking into the server. A future integration that cannot be written in Rust or must run out-of-process can connect as an ordinary contract client without adding a separate plugin host.
 - **Accepted trade-offs.** Compiled-in plugins share the server's address space (a panic or fatal failure in a plugin can affect the server process) and adding a new plugin requires rebuilding `ritornel-server`.
+- **Needs are worked out and not queued.** A stored queue would have to be kept in step with each change of a match, a setting or a file, and could be wrong after a restore. What was asked and failed is all that cannot be worked out again.
 
 ## Later
 
@@ -357,6 +390,7 @@ Alongside `lastfm`, `mtp`, `musicbrainz`, `discogs`, `itunes`, and `artist-pictu
 
 ## Known limits
 
+- A failure that a restart remembers holds its need back for the rest of its hour, also where the listener restarted the server because the network is back.
 - An incorrect provider deadline holds requests back for up to 24 hours, also across a restart. There is no operator reset for provider deadlines.
 - The shared client decompresses a reply on the async worker that asked, once all of it is in. The two limits on the reply's size, as it is sent and decompressed, bound how long that takes.
 - iTunes is asked of its store in the United States alone.

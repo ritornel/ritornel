@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};
 
-pub use self::policy::{ArtworkPolicy, Rule};
+pub use self::policy::{ArtworkPolicy, Rule, takes_suggestion};
 use self::search::Search;
 pub use self::search::may_show;
 
@@ -57,7 +57,7 @@ impl ArtworkRole {
 }
 
 /// What a source is asked by for the pictures of an album or an artist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyKind {
     /// The release that the album is matched to.
@@ -116,12 +116,6 @@ impl KeyKind {
     /// MusicBrainz ID.
     pub fn depends_on_match(self) -> bool {
         self != Self::Names
-    }
-
-    /// Whether it is one that the Cover Art Archive is asked by, and nobody else. Such a
-    /// key is no more than an ID of the match, so an album has it by a suggestion too.
-    pub fn is_of_archive(self) -> bool {
-        matches!(self, Self::Release | Self::ReleaseGroup)
     }
 
     /// Whether what is found by it may be another edition's cover. That is only
@@ -315,8 +309,8 @@ impl ArtworkPolicy {
     /// - A small one does not end the search. That goes on until there is a large one, and
     ///   comes to the largest that was found if there is none. Where the album's own is small,
     ///   it comes to none rather than to another small one.
-    /// - A front of the Cover Art Archive that is not quite square gives way to a square
-    ///   one among the next few that the archive has by the same key.
+    /// - A front of a source that has several, as the Cover Art Archive does, gives way
+    ///   where it is not quite square to a square one among the next few by the same key.
     /// - One whose size is known is judged by that before it is downloaded, which it is only
     ///   if it is the one to show. So what the cache lost of the others stays lost.
     ///

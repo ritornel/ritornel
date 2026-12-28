@@ -65,7 +65,7 @@ sql_row! {
 }
 
 /// The complete identity of one unmet need. Subject includes its kind.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AttemptKey {
     pub subject: String,
     pub provider: String,
@@ -73,12 +73,23 @@ pub struct AttemptKey {
     pub input_version: Vec<u8>,
 }
 
+/// Why a need could not be met, and when it may be asked for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub failed_at_ms: i64,
+    pub failure: String,
+    pub retry_at_ms: i64,
+}
+
 sql_row! {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct Failure {
-        pub failed_at_ms: i64,
-        pub failure: String,
-        pub retry_at_ms: i64,
+    struct AttemptRow {
+        subject: String,
+        provider: String,
+        operation: String,
+        input_version: Vec<u8>,
+        failed_at_ms: i64,
+        failure: String,
+        retry_at_ms: i64,
     }
 }
 
@@ -118,19 +129,33 @@ impl ServerStore {
         })
     }
 
-    pub fn provider_failure(&self, key: &AttemptKey) -> Result<Option<Failure>, Error> {
+    /// What failed and is not to be asked again by `now`. The rest holds nothing back any
+    /// more, and is forgotten.
+    pub fn provider_failures(&self, now: i64) -> Result<Vec<(AttemptKey, Failure)>, Error> {
+        self.transact(move |tx, _, _| {
+            tx.execute(
+                "DELETE FROM provider_attempt WHERE retry_at_ms <= ?1",
+                [now],
+            )?;
+            Ok(())
+        })?;
         self.read(|db| {
-            Ok(Failure::query_optional(
-                db,
-                "FROM provider_attempt WHERE subject = ?1 AND provider = ?2
-                 AND operation = ?3 AND input_version = ?4",
-                (
-                    &key.subject,
-                    &key.provider,
-                    &key.operation,
-                    &key.input_version,
-                ),
-            )?)
+            let rows = AttemptRow::query_all(db, "FROM provider_attempt", [])?;
+            let failures = rows.into_iter().map(|row| {
+                let key = AttemptKey {
+                    subject: row.subject,
+                    provider: row.provider,
+                    operation: row.operation,
+                    input_version: row.input_version,
+                };
+                let failure = Failure {
+                    failed_at_ms: row.failed_at_ms,
+                    failure: row.failure,
+                    retry_at_ms: row.retry_at_ms,
+                };
+                (key, failure)
+            });
+            Ok(failures.collect())
         })
     }
 
@@ -271,11 +296,15 @@ mod tests {
                 ..key.clone()
             },
         ] {
-            assert_eq!(store.provider_failure(&other).unwrap(), None);
             store.record_attempt(other, None).unwrap();
         }
-        assert_eq!(store.provider_failure(&key).unwrap(), Some(failure));
+        let stored = [(key.clone(), failure.clone())];
+        assert_eq!(store.provider_failures(699).unwrap(), stored);
         store.record_attempt(key.clone(), None).unwrap();
-        assert_eq!(store.provider_failure(&key).unwrap(), None);
+        assert_eq!(store.provider_failures(699).unwrap(), []);
+        // One whose time has come holds nothing back, after a restart either.
+        store.record_attempt(key, Some(failure)).unwrap();
+        assert_eq!(store.provider_failures(700).unwrap(), []);
+        assert_eq!(store.provider_failures(0).unwrap(), []);
     }
 }

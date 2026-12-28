@@ -12,7 +12,7 @@ fn releases(rig: &Rig) -> BTreeMap<u32, String> {
     let number = |id: &Identifier| id.value.rsplit('-').next().unwrap().parse().unwrap();
     albums
         .map(|album| {
-            let release = ReleaseId::from(album.release).to_string();
+            let release = ritornel_contract::ReleaseId::from(album.release).to_string();
             (number(&album.to), release)
         })
         .collect()
@@ -24,7 +24,7 @@ fn only_release(rig: &Rig) -> String {
     let db = rusqlite::Connection::open(library).unwrap();
     let id = "SELECT public_uuid FROM release";
     let id: [u8; 16] = db.query_row(id, [], |row| row.get(0)).unwrap();
-    ReleaseId::from(Id::from_bytes(id)).to_string()
+    ritornel_contract::ReleaseId::from(Id::from_bytes(id)).to_string()
 }
 
 fn credits(rig: &Rig, release: &str) -> Value {
@@ -419,9 +419,10 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         replace(rig, of(1), &other);
     };
     let of_another_source = |rig: &Rig| {
-        // As many as the others, so that they would count.
-        let documents = [7, 8, 9].map(|id: u64| {
-            let body = body_of(rig, 1).replace("Tom Reed", "Wrong Person");
+        // It still counts, for one vote among four.
+        let documents = [7].map(|id: u64| {
+            let body = body_of(rig, 1).replace("Tom Reed", "Other Person");
+            let body = body.replace("discogs:release", "press:release");
             Document {
                 of: subject_of("press:release", id),
                 snapshot: None,
@@ -450,7 +451,7 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         ("none, for a link that is damaged", &without_reason, false),
         ("one is another album", &rejected, false),
         (
-            "one more is of a source that is not asked",
+            "one more is of a source that is gone",
             &of_another_source,
             true,
         ),
@@ -467,17 +468,16 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         assert_eq!(names(&page), [shown], "{what}");
         let state = if is_usable { "fetched" } else { "waiting" };
         assert_eq!(states(&page), ["fetched", state], "{what}");
-        let (is_owed, told) = rig
+        let told = rig
             .core
             .with_library(|_, library| {
-                let left = left(&rig.core, library).unwrap().0;
                 let (read, there) = super::super::read(&rig.core, library).unwrap();
                 let glance = Glance::new(&rig.core, &there);
                 let told = glance.progress_of(&["discogs"], &read.albums[0], &[]);
-                (!left.now.is_empty(), told.states())
+                told.states()
             })
             .unwrap();
-        assert_eq!(is_owed, !is_usable, "{what}");
+        assert_eq!(rig.plan().ready.is_empty(), is_usable, "{what}");
         assert_eq!(told[1] == CreditState::Fetched, is_usable, "{what}");
         // It is made good.
         rig.start();
@@ -489,7 +489,7 @@ async fn choice_that_is_not_usable_shows_nothing_and_is_owed() {
         if expected == 2 {
             // It is the album after all by the next reply, in the same run.
             rig.old_reader("discogs");
-            rig.core.crediting().wake();
+            rig.wake();
             rig.settled(1).await;
             let page = credits(&rig, &only_release(&rig));
             assert_eq!(pages(&page)[1].len(), 3, "{what}");
@@ -949,9 +949,9 @@ async fn album_that_is_looked_at_goes_first() {
     assert_eq!(asked[3..9], expected);
     assert_eq!(asked.len(), 17);
     // Another look at what is all there asks for nothing.
-    let wakes = *rig.core.crediting().wakes.borrow();
+    let woken = rig.core.reconciler().woken();
     credits(&rig, &releases[&oldest]);
-    assert_eq!(*rig.core.crediting().wakes.borrow(), wakes);
+    assert!(!woken.has_changed().unwrap());
     rig.stop().await;
 }
 
@@ -969,6 +969,26 @@ async fn album_that_is_looked_at_is_asked_about_to_its_end() {
     until("asked for its editions", || rig.asked_discogs().len() == 4).await;
     drop(held);
     rig.settled(3).await;
+    rig.stop().await;
+}
+
+/// It has yet to have a release that names its editions, so Discogs goes on with the others.
+#[tokio::test]
+async fn album_that_is_looked_at_holds_no_service_that_it_does_not_need() {
+    let mut rig = Rig::started(3, With::NoToken);
+    rig.settled(3).await;
+    let releases = releases(&rig);
+    rig.crash(With::Token).await;
+    let id = release_id(1);
+    rig.tamper(&format!("DELETE FROM credit_document WHERE value = '{id}'"));
+    let held = rig.musicbrainz.hold(&id);
+    credits(&rig, &releases[&1]);
+    rig.start();
+    until("asked about the others", || rig.asked_discogs().len() == 8).await;
+    assert!(rig.editions(1).is_none());
+    drop(held);
+    rig.settled(3).await;
+    assert_eq!(rig.asked_discogs().len(), 12);
     rig.stop().await;
 }
 
@@ -1010,7 +1030,7 @@ async fn album_that_was_looked_at_is_let_go() {
     until("asked for the newest", || rig.asked_discogs().len() == 7).await;
     assert_eq!(*lock(&rig.core.crediting().looked_at), None);
     // As for a match that changed elsewhere.
-    rig.core.crediting().wake();
+    rig.wake();
     drop(held);
     rig.settled(2).await;
     let asked = rig.asked_discogs();
@@ -1030,7 +1050,7 @@ fn say_again(rig: &Rig) {
     rig.core
         .with_library(|_, library| read(&rig.core, library))
         .unwrap();
-    rig.core.crediting().wake();
+    rig.wake();
 }
 
 /// Clients are told together of all that changed in half a minute, and of
@@ -1062,7 +1082,7 @@ async fn clients_are_told_every_half_minute_at_most() {
     assert!(!told(&rig));
     rig.pass_time(TELL_EVERY / 3).await;
     until("told once more", || told(&rig)).await;
-    rig.core.crediting().wake();
+    rig.wake();
     rig.pass_time(HOUR).await;
     assert!(!told(&rig));
     rig.stop().await;
@@ -1287,7 +1307,7 @@ async fn album_is_found_as_its_page_is() {
     rig.halt().await;
 
     let row = |n: u32| {
-        let id: ReleaseId = releases[&n].parse().unwrap();
+        let id: ritornel_contract::ReleaseId = releases[&n].parse().unwrap();
         format!(
             "(SELECT id FROM release WHERE hex(public_uuid) = '{}')",
             hex(Id::from(id))
@@ -1327,7 +1347,7 @@ fn hex(id: Id) -> String {
 #[tokio::test]
 async fn album_that_is_not_there_is_not_found() {
     let rig = Rig::new(1, With::NoLookups);
-    let unknown = ReleaseId::from(Id::from_bytes([9; 16]));
+    let unknown = ritornel_contract::ReleaseId::from(Id::from_bytes([9; 16]));
     let refused = refusal(
         &rig,
         "albums.credits",

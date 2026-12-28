@@ -347,8 +347,8 @@ pub struct CoverMatch {
     /// What it is matched to. There is no ID where it is not.
     pub ids: MatchIds,
     /// Whether that is only a suggestion, which counts here where the settings say so. Only
-    /// a key [of the archive](KeyKind::is_of_archive) comes from one, and whatever is
-    /// found by it may be of another edition.
+    /// the sources that [take those](ritornel_domain::artwork::takes_suggestion) are asked by
+    /// one, and whatever they have may be of another edition.
     pub is_suggested: bool,
 }
 

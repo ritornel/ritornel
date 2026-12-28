@@ -5,7 +5,11 @@
 #
 # A rule is a source and what it is asked by, and goes by both, such as
 # `itunes.names`. An override can turn one off, or put them in another order
-# with `order`, which names every rule.
+# with `order`. Those that it does not name come after.
+#
+# `by_suggestion` lets a source be asked by a match that is only suggested, where the
+# listener's `suggested_covers` is on, and `several_fronts` says that it has the fronts of
+# a release in an order of its own. Both are of the source, and no override changes them.
 
 # How many days until a source that had nothing is asked again.
 not_there_days = 30
@@ -15,12 +19,16 @@ not_there_days = 30
 source = "coverartarchive"
 key = "release"
 on = true
+by_suggestion = true
+several_fronts = true
 
 # The covers of any edition of that release's album.
 [[rule]]
 source = "coverartarchive"
 key = "release_group"
 on = true
+by_suggestion = true
+several_fronts = true
 
 # By the barcode of the release.
 [[rule]]

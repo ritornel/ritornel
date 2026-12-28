@@ -77,7 +77,7 @@ async fn status_changes_nothing() {
     let fakes = Fakes::start();
     fakes.describes(1, "CD");
     let rig = matched(1, fakes).await;
-    let wakes = rig.core.artwork().wakes.subscribe();
+    let wakes = rig.core.reconciler().woken();
     for _ in 0..3 {
         rig.status();
     }
@@ -143,9 +143,8 @@ async fn nothing_there_is_asked_again_after_its_days() {
         rig.status()["kinds"][0]["states"],
         json!([{"state": "absent", "count": 1}])
     );
-    let services = rig.core.services.providers.artwork.clone().unwrap();
-    let plan = plan(&rig.core, &services).unwrap();
-    let ahead = plan.asks_again.unwrap() - Instant::now();
+    let plan = rig.plan();
+    let ahead = plan.looks_at.unwrap() - Instant::now();
     let days = Duration::from_secs(30 * 24 * 60 * 60);
     assert!(ahead <= days && ahead > days - HOUR, "{ahead:?}");
     assert_eq!(plan.asks_at, None);

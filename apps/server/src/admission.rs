@@ -9,8 +9,8 @@ use ritornel_source::{BoxFuture, Error};
 use tokio::time::Instant;
 use tracing::warn;
 
-use crate::crediting::note_answer;
 use crate::dispatch::{Core, lock};
+use crate::reconciler::note_answer;
 
 #[derive(Debug)]
 struct Bucket {
@@ -56,7 +56,7 @@ pub(crate) fn bind(core: &Arc<Core>) -> Result<(), ritornel_engine::Error> {
         .map(|of| (of.description().key, of.gate()));
     core.with_stores(|stores| {
         let server = stores.server();
-        let mut state = lock(&core.crediting().trouble);
+        let mut state = lock(&core.reconciler().availability);
         state.pauses = server.provider_pauses();
         let mut bound = std::collections::BTreeSet::new();
         for (service, gate) in catalog.chain(credits).chain(pictures) {
@@ -150,7 +150,7 @@ impl Control for Bucket {
             return Err(Error::held(None));
         }
         let now = Instant::now();
-        let state = lock(&core.crediting().trouble);
+        let state = lock(&core.reconciler().availability);
         let opens = state
             .hub_opens(now, self.service)
             .ok_or_else(|| Error::held(None))?;
@@ -165,7 +165,7 @@ impl Control for Bucket {
             && until > Instant::now()
             && let Some(core) = self.core.upgrade()
         {
-            lock(&core.crediting().trouble)
+            lock(&core.reconciler().availability)
                 .provider
                 .entry(self.service)
                 .and_modify(|at| *at = (*at).max(until))
@@ -185,7 +185,9 @@ impl Control for Bucket {
             if let Some(why) = note_answer(&core, self.service, denied, error) {
                 warn!(service = self.service, %why, "provider requests suspended");
                 if !denied
-                    && let Some(&until) = lock(&core.crediting().trouble).rests.get(self.service)
+                    && let Some(&until) = lock(&core.reconciler().availability)
+                        .rests
+                        .get(self.service)
                 {
                     return self.save("hub", until);
                 }

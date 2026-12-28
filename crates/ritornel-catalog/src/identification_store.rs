@@ -126,6 +126,8 @@ pub struct Identifiable {
     /// The releases with a decision that has nothing to say any more: they were
     /// joined to another or undone, or a listener chose their album.
     pub gone: Vec<Id>,
+    /// What each release became that was joined to another.
+    pub successors: BTreeMap<Id, Id>,
 }
 
 /// The releases of the library by what is decided about them, as one read of it
@@ -539,7 +541,20 @@ impl Catalog {
                 .into_iter()
                 .filter(|id| open.contains(id))
                 .filter_map(|id| Some((id, releases.evidence(id)?)));
+            let successors = rows(
+                connection,
+                "SELECT old.public_uuid AS old, now.public_uuid AS now
+                 FROM entity_successor s
+                 JOIN entity old ON old.id = s.entity_id
+                 JOIN entity now ON now.id = s.successor_id
+                 WHERE s.kind = 'release'",
+                |row| {
+                    let [old, now] = [row.get("old")?, row.get("now")?].map(Id::from_bytes);
+                    Ok((old, now))
+                },
+            )?;
             Ok(Some(Identifiable {
+                successors: successors.into_iter().collect(),
                 mark,
                 releases: with_files.collect(),
                 decisions,

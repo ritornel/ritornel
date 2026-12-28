@@ -24,7 +24,8 @@ use super::album_credits::address;
 use super::corrections::{musicbrainz_off, stored};
 use super::playback::refused;
 use super::{Core, Stores, command_write, revision};
-use crate::identifying::Online;
+use crate::identifying::{Online, open};
+use crate::reconciler::Stage;
 use crate::session::Session;
 
 /// The most characters of a name that is searched for.
@@ -61,13 +62,9 @@ fn unanswered(error: ritornel_source::Error) -> RpcError {
     }
 }
 
-/// What a call names. The services' IDs are compared as they write
-/// them, which is without capitals.
+/// What a call names, as its service writes it.
 fn identifier(of: &NamedId) -> Identifier {
-    Identifier {
-        scheme: of.scheme.clone(),
-        value: of.value.to_ascii_lowercase(),
-    }
+    Identifier::given(&of.scheme, &of.value)
 }
 
 /// The result of a choice to keep with the write. `misfit` is why a release
@@ -97,6 +94,9 @@ impl Core {
     ) -> Result<IdentificationList, RpcError> {
         let lookups = self.services.providers.online.is_some();
         self.library(stores, |library| {
+            if let Some(release) = params.release_id {
+                open(self, library, release.into()).map_err(refused)?;
+            }
             library.identifications(params, lookups).map_err(refused)
         })
     }
@@ -145,7 +145,7 @@ impl Core {
         self.lookup_library_async(move |library| store(library, said).map_err(match_refused))
             .await?;
         // That stays, also when nothing is chosen.
-        self.crediting().wake();
+        self.reconciler().wake(Stage::Credits);
         let (named, misfit) = found.ok_or_else(|| {
             RpcError::new(
                 ErrorCode::NotFound,
@@ -266,7 +266,7 @@ impl Core {
         let written = self
             .lookup_library_async(move |library| keep(library).map_err(match_refused))
             .await?;
-        self.identifying().wake();
+        self.reconciler().wake(Stage::Identification);
         stored(IdentificationChoose::NAME, &written.result_json)
     }
 
@@ -294,7 +294,7 @@ impl Core {
                 .refuse_match(request, shown, edition, finish)
                 .map_err(match_refused)
         })?;
-        self.identifying().wake();
+        self.reconciler().wake(Stage::Identification);
         stored(IdentificationRefuse::NAME, &written.result_json)
     }
 
@@ -322,7 +322,7 @@ impl Core {
                 .undo_match_decision(request, decision, finish)
                 .map_err(match_refused)
         })?;
-        self.identifying().wake();
+        self.reconciler().wake(Stage::Identification);
         stored(IdentificationUndo::NAME, &written.result_json)
     }
 }

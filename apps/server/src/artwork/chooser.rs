@@ -12,7 +12,7 @@ use ritornel_engine::covers::CoverError;
 use ritornel_engine::{LibraryStore, ServerStore};
 use tokio::time::Instant;
 
-use super::{Wanted, learnt_by, look, one, pick_opens};
+use super::{Step, Wanted, look, one, pick_opens};
 use crate::ArtworkRun;
 use crate::dispatch::{Core, lock};
 
@@ -144,8 +144,7 @@ fn state_of(
         }
         _ => {}
     }
-    let tried = lock(&artwork.tried).get(&(wanted.of(), by, None)).copied();
-    let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > Instant::now());
+    let is_waiting = is_waiting(core, wanted, &Step::Ask(key.clone()));
     match in_the_way(core, (wanted.of().role(), source), is_taken) {
         Some(state) => state,
         None if is_waiting => State::NotNow,
@@ -174,15 +173,20 @@ fn learns(core: &Core, wanted: &Wanted) -> Option<ArtworkKeyState> {
     }
     let (_, id) = wanted.to_learn(services, core.clock_ms())?;
     let now = Instant::now();
-    let opens = lock(&core.crediting().trouble).opens(now, source);
-    let tried = (wanted.of(), learnt_by(source, &id), None);
-    let tried = lock(&artwork.tried).get(&tried).copied();
-    let is_waiting = tried.is_some_and(|at| at + super::RETRY_AFTER > now);
+    let opens = lock(&core.reconciler().availability).opens(now, source);
+    let is_waiting = is_waiting(core, wanted, &Step::Learn(source, id));
     Some(if opens == Some(now) && !is_waiting {
         State::NotAsked
     } else {
         State::NotNow
     })
+}
+
+/// Whether this failed, and is not tried again by itself yet.
+fn is_waiting(core: &Core, wanted: &Wanted, step: &Step) -> bool {
+    let services = core.services.providers.artwork.as_ref();
+    let need = services.and_then(|services| wanted.need(services, step));
+    need.is_some_and(|need| core.reconciler().attempts.until(&need).is_some())
 }
 
 /// Why a source is not to be asked now, if it is not. `is_taken` says whether it may
@@ -202,9 +206,9 @@ fn in_the_way(
         });
     };
     let now = Instant::now();
-    let trouble = lock(&core.crediting().trouble);
-    match trouble.opens(now, service.description().key) {
-        None if trouble.pauses.contains(source) => Some(ArtworkKeyState::NotNow),
+    let availability = lock(&core.reconciler().availability);
+    match availability.opens(now, service.description().key) {
+        None if availability.pauses.contains(source) => Some(ArtworkKeyState::NotNow),
         None => Some(ArtworkKeyState::TokenRefused),
         Some(_) if !is_taken => Some(ArtworkKeyState::Off),
         Some(at) if at > now => Some(ArtworkKeyState::NotNow),

@@ -18,6 +18,7 @@ use tracing::warn;
 
 use super::{ArtworkServices, Asking, Step, Wanted, is_as_told, learnt_by, one};
 use crate::dispatch::{Core, lock, stopped};
+use crate::reconciler::Stage;
 
 /// The key of a source.
 type Source = &'static str;
@@ -146,7 +147,7 @@ impl Drop for Ends<'_> {
             artwork.looks.end(self.lane, |_| true);
         }
         // What was found may be the cover to show.
-        artwork.wake();
+        self.core.reconciler().wake(Stage::Artwork);
     }
 }
 
@@ -170,7 +171,7 @@ pub(super) fn left(
         }
         let asked = Asked {
             key: key.key.clone(),
-            answer: wanted.answer(key, |_| false, now_ms),
+            answer: wanted.answer(key, now_ms),
         };
         // A listener sees what there is, whatever it has of its own.
         if let NextStep::Ask(_) = policy.next_step(&[asked], OwnArt::None, now_ms) {
@@ -288,7 +289,7 @@ fn can_say(
     lane: (ArtworkOf, &str),
 ) -> Result<bool, Error> {
     let now = Instant::now();
-    if lock(&core.crediting().trouble).opens(now, lane.1) != Some(now) {
+    if lock(&core.reconciler().availability).opens(now, lane.1) != Some(now) {
         return Ok(false);
     }
     Ok(ahead(core, library, services, lane, &HashSet::new())?.is_some())
@@ -344,7 +345,9 @@ async fn ask_all(core: &Arc<Core>, (of, source): (ArtworkOf, Source)) -> Result<
     let is_of_links = services.links.as_ref().map(|of| of.description().key) == Some(source);
     loop {
         let now = Instant::now();
-        if core.is_stopping() || lock(&core.crediting().trouble).opens(now, source) != Some(now) {
+        if core.is_stopping()
+            || lock(&core.reconciler().availability).opens(now, source) != Some(now)
+        {
             return Ok(false);
         }
         let Some(tried) = looks.tried(of, source) else {
