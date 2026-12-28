@@ -251,9 +251,10 @@ fn retagging_never_changes_the_hash_and_other_audio_always_does() {
     }
     let all: std::collections::HashSet<&str> = PINNED.iter().map(|(.., hash)| *hash).collect();
     // Eight encodings of one tone, one of another, the two halves of a
-    // third in three encodings each, a square wave, and one Opus stream
-    // with a different output gain in its hashed decoder configuration.
-    assert_eq!(all.len(), 17);
+    // third in three encodings each, a square wave, a rising tone, and one
+    // Opus stream with a different output gain in its hashed decoder
+    // configuration.
+    assert_eq!(all.len(), 18);
 }
 
 #[test]
