@@ -32,8 +32,8 @@ pub(crate) const MAX_SESSION_SLOW_CALLS: usize = 6;
 pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
 
 /// How many heavy reads (`dispatch::is_heavy_read`) of one session may wait
-/// for the one before them. The transport reads no more
-/// frames until one of them starts, so a client cannot make the queue grow.
+/// for the one before them. The transport reads no more frames until one of
+/// them starts, so a client cannot make the queue grow.
 pub(crate) const MAX_WAITING_HEAVY_READS: usize = 32;
 
 /// How long a connection has to send the whole head of a request, counted

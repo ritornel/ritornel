@@ -89,12 +89,6 @@ impl Drop for DetachedSet {
     }
 }
 
-/// What the pump turns to next: a frame, or the command it held.
-enum Next {
-    Heard(Incoming),
-    Held(Request),
-}
-
 /// Moves frames between a session and its transport until either side
 /// closes.
 ///
@@ -231,7 +225,7 @@ async fn exchange_async<W, F, Fut>(
     let mut reading: Option<JoinHandle<()>> = None;
     let mut waiting: VecDeque<Request> = VecDeque::new();
     // A command that waits for all of them. Nothing is read while there is one.
-    let mut held: Option<Request> = None;
+    let mut held: Option<Incoming> = None;
     let begin = |request: Request, permits: Option<_>| {
         let guard = core.enter_in_flight();
         let (core, session, answer) = (Arc::clone(core), Arc::clone(session), answer.clone());
@@ -265,6 +259,10 @@ async fn exchange_async<W, F, Fut>(
                 interval.reset();
                 ping = Some((mode, interval));
             }
+        }
+        // Neither a read nor a held command starts once the session has closed.
+        if session.is_closed() {
+            break true;
         }
         if reading.is_none()
             && let Some(request) = waiting.pop_front()
@@ -304,24 +302,19 @@ async fn exchange_async<W, F, Fut>(
                 }
             }
             // The held command is taken and given in one poll, so it cannot be lost.
-            next = async {
+            message = async {
                 match held.take() {
-                    Some(request) => Some(Next::Held(request)),
-                    None => wire.recv().await.map(Next::Heard),
+                    Some(command) => Some(command),
+                    None => wire.recv().await,
                 }
             }, if serial.is_none() && room && (held.is_none() || reading.is_none()) => {
-                let request = match next {
-                    None => break false,
-                    Some(Next::Held(request)) => request,
-                    Some(Next::Heard(message)) => {
-                        session.heard();
-                        let Incoming::Text(text) = message else { continue };
-                        match core.receive(session, &text) {
-                            Received::Request(request) => request,
-                            Received::Handled => continue,
-                            Received::Refused => break false,
-                        }
-                    }
+                let Some(message) = message else { break false };
+                session.heard();
+                let Incoming::Text(text) = message else { continue };
+                let request = match core.receive(session, &text) {
+                    Received::Request(request) => request,
+                    Received::Handled => continue,
+                    Received::Refused => break false,
                 };
                 // A satellite's hub may answer in turn, so what it is asked keeps its order.
                 if session.greeted() && is_heavy_read(&request.method) && core.uplink().is_none() {
@@ -329,7 +322,7 @@ async fn exchange_async<W, F, Fut>(
                     continue;
                 }
                 if reading.is_some() && waits_for_reads(&request.method) {
-                    held = Some(request);
+                    held = Some(Incoming::Text(text));
                     continue;
                 }
                 let slow = session.greeted() && is_slow_call(&request.method);
@@ -1024,16 +1017,55 @@ mod tests {
         }
         // Behind more reads than may wait, so it is not read before room is made.
         reads.send(count, "playback.get").await;
+        let mut answered = Vec::new();
         for id in 0..count {
             // One that does not run yet is let go first, and still waits.
             reads.let_go(id + 1);
             reads.let_go(id);
-            let mut answered = reads.answered().await;
-            if answered == count {
-                assert!(id >= unread as i64, "read after {id} had ended");
-                answered = reads.answered().await;
-            }
-            assert_eq!(answered, id);
+            answered.push(reads.answered().await);
+        }
+        answered.push(reads.answered().await);
+        let playback = answered.iter().position(|id| *id == count).unwrap();
+        // All are read once the unread ones have found places, and playback
+        // itself once one more has ended.
+        assert!(playback > unread, "read after {playback} had ended");
+        answered.remove(playback);
+        assert_eq!(answered, (0..count).collect::<Vec<_>>());
+    }
+
+    /// The read under way closes its session as it ends, so the pump finds both
+    /// at once, with another read or a change waiting for the read.
+    #[tokio::test]
+    async fn nothing_that_waits_starts_in_a_session_that_has_closed() {
+        for round in 0..64 {
+            let (core, _scratch) = crate::testing::core();
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            session.greet();
+            let (to_server, incoming) = mpsc::channel(2);
+            let (outgoing, _from_server) = mpsc::channel(2);
+            let waits = ["history.songs", "library.setRating"][round % 2];
+            to_server.send(req(1, "library.stats")).await.unwrap();
+            to_server.send(req(2, waits)).await.unwrap();
+            let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let answer = {
+                let (started, to_server) = (Arc::clone(&started), to_server.clone());
+                move |_, session: Arc<Session>, request: Request| {
+                    started.lock().unwrap().push(request.id.clone());
+                    let to_server = to_server.clone();
+                    async move {
+                        // Until the pump has taken what waits.
+                        while to_server.capacity() < to_server.max_capacity() {
+                            tokio::task::yield_now().await;
+                        }
+                        session.close();
+                        ok_frame(request.id, json!({}))
+                    }
+                }
+            };
+            let mut wire = ChannelWire { incoming, outgoing };
+            let permits = Arc::clone(core.slow_calls());
+            exchange_async(&core, &session, &mut wire, 1, permits, answer).await;
+            assert_eq!(*started.lock().unwrap(), [RequestId::Number(1)], "{waits}");
         }
     }
 
