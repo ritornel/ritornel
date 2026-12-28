@@ -830,24 +830,54 @@ mod tests {
         assert!(shared.resident.is_poisoned());
     }
 
-    #[test]
-    fn unused_resident_is_let_go() {
-        let resolver = resolver();
-        resolver.with_resident(|_| Ok(())).unwrap();
+    /// Has the time come for the catalog to be let go, and waits until the worker did.
+    fn let_go(resolver: &ResolverHandle) {
         let shared = &resolver.shared;
-        assert!(shared.resident().unwrap().is_some());
         shared.ctrl().unwrap().lets_go_at = Some(Instant::now());
         shared.wake_worker.notify_one();
         let deadline = Instant::now() + Duration::from_secs(60);
-        while shared.resident().unwrap().is_some() {
+        while shared.ctrl().unwrap().lets_go_at.is_some() {
             assert!(Instant::now() < deadline, "the catalog was never let go");
             // sleep: the worker tells nobody.
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(shared.ctrl().unwrap().lets_go_at, None);
-        // It is read again for the next who asks.
+        assert!(shared.resident().unwrap().is_none());
+    }
+
+    #[test]
+    fn unused_resident_is_let_go() {
+        let resolver = resolver();
         resolver.with_resident(|_| Ok(())).unwrap();
-        assert!(shared.ctrl().unwrap().lets_go_at.is_some());
+        assert!(resolver.shared.resident().unwrap().is_some());
+        let_go(&resolver);
+        // It is read again for the next who asks, also once a scan had it unloaded.
+        resolver.with_resident(|_| Ok(())).unwrap();
+        resolver.unload();
+        resolver.with_resident(|_| Ok(())).unwrap();
+        assert!(resolver.shared.resident().unwrap().is_some());
+        resolver.unload();
+        let_go(&resolver);
+    }
+
+    /// Whoever uses the catalog has it locked, and keeps it.
+    #[test]
+    fn resident_in_use_is_kept() {
+        let resolver = resolver();
+        let shared = &resolver.shared;
+        let kept = resolver.with_resident(|_| {
+            let due = Instant::now();
+            shared.ctrl()?.lets_go_at = Some(due);
+            shared.wake_worker.notify_one();
+            let deadline = due + Duration::from_secs(60);
+            while shared.ctrl()?.lets_go_at == Some(due) {
+                assert!(Instant::now() < deadline, "the worker never looked");
+                // sleep: the worker tells nobody.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(shared.ctrl()?.lets_go_at)
+        });
+        assert!(kept.unwrap().is_some());
+        assert!(shared.resident().unwrap().is_some());
     }
 
     #[test]
