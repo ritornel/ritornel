@@ -2880,26 +2880,27 @@ impl Wall {
                 }
             }
         }
+        // A page more each way, for the start of the next flick.
+        if let (Some(first), Some(last)) = (pages.iter().min(), pages.iter().max()) {
+            pages.extend([last + 1, first.saturating_sub(1)]);
+        }
         // Return and the arrow keys still address a selection scrolled out of view.
         if let Some(selected) = &self.selected {
             pages.push(selected.index / PAGE);
         }
-        // Then every other page, while there is nothing nearer to read:
-        // rows are small (8,600 are about 2 MB), and a tile whose row is
-        // read can show its colour the moment it is in view.
-        if self.kind != WallKind::Songs && self.pages.len() < KEEP_PAGES {
-            let all = self.total.div_ceil(PAGE).min(KEEP_PAGES);
-            pages.extend(
-                (0..all)
-                    .filter(|page| !self.pages.contains_key(page))
-                    .take(PAGES_IN_FLIGHT),
-            );
-        }
-        for page in pages {
-            if self.pages_in_flight >= PAGES_IN_FLIGHT {
-                break;
-            }
-            if page * PAGE < self.total && !self.pages.contains_key(&page) {
+        // What is on screen comes first and may take every read. The rest
+        // leave one free: a read is never cancelled, and a fling's guesses go stale.
+        let shown = layout.lines_between(self.top - header, self.top + viewport - header);
+        let shown = shown
+            .iter()
+            .flat_map(|line| [line.first, line.first + line.count - 1].map(|row| row / PAGE))
+            .collect::<Vec<_>>();
+        for page in shown.iter().copied().chain(pages) {
+            let most = PAGES_IN_FLIGHT - usize::from(!shown.contains(&page));
+            if self.pages_in_flight < most
+                && page * PAGE < self.total
+                && !self.pages.contains_key(&page)
+            {
                 self.fetch_page(page, cx);
             }
         }
@@ -4868,6 +4869,68 @@ mod tests {
             .count()
     }
 
+    /// Whether the wall holds what it reads at rest: the page on screen and
+    /// one beside it.
+    fn settled(wall: &Wall) -> bool {
+        wall.open && read(wall) > 1
+    }
+
+    /// Reads every page, for a test that looks at rows far from the screen.
+    fn read_all(wall: &gpui::Entity<Wall>, fake: &Fake, cx: &mut gpui::VisualTestContext) {
+        until(wall, fake, cx, settled);
+        wall.update(cx, |wall, cx| {
+            for page in 0..PAGES {
+                if !wall.pages.contains_key(&page) {
+                    wall.fetch_page(page, cx);
+                }
+            }
+        });
+        until(wall, fake, cx, |wall| read(wall) == PAGES);
+    }
+
+    #[gpui::test]
+    fn only_pages_near_the_screen_are_read(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        let held = |wall: &Wall| {
+            let mut pages: Vec<usize> = wall.pages.keys().copied().collect();
+            pages.sort_unstable();
+            pages
+        };
+        until(&wall, &fake, cx, settled);
+        draw(&wall, &fake, 10, cx);
+        assert_eq!(wall.read_with(cx, |wall, _| held(wall)), [0, 1]);
+
+        wall.update(cx, |wall, _| wall.jump(550));
+        draw(&wall, &fake, 10, cx);
+        assert_eq!(wall.read_with(cx, |wall, _| held(wall)), [0, 1, 4, 5, 6]);
+
+        // A refresh reads again what is near, and not what was left behind.
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        wall.update(cx, |wall, cx| wall.replace(cx));
+        until(&wall, &fake, cx, |wall| wall.revision == 2);
+        draw(&wall, &fake, 10, cx);
+        let refreshed = wall.read_with(cx, |wall, _| held(wall));
+        assert!(refreshed.len() <= 4, "{refreshed:?}");
+    }
+
+    #[gpui::test]
+    fn fling_leaves_a_read_for_what_is_on_screen(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, settled);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, cx| {
+            // No answer is taken in here, so what is asked stays in flight.
+            let now = scroll_steady(wall, 0., 20_000., 600.);
+            wall.plan(600., 464, 2., now, cx);
+            assert_eq!(wall.pages_in_flight, PAGES_IN_FLIGHT - 1);
+            wall.jump(950);
+            wall.plan(600., 464, 2., now + Duration::from_secs(1), cx);
+            assert!(wall.pages.contains_key(&9), "the page on screen waits");
+        });
+    }
+
     #[gpui::test]
     fn a_wall_whose_windows_fail_asks_again_only_after_waits_that_grow(
         cx: &mut gpui::TestAppContext,
@@ -4892,10 +4955,10 @@ mod tests {
         assert!(minute <= first + 5 * PAGES_IN_FLIGHT, "{minute}");
         assert_eq!(wall.read_with(cx, |wall, _| wall.failures), 6);
 
-        // The server answers again: after the wait, every page is read.
+        // The server answers again: after the wait, the page is read.
         fake.failing.store(false, Ordering::SeqCst);
         cx.executor().advance_clock(RETRY_MOST);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         assert_eq!(fake.asked_opens("artists.list"), 1);
     }
 
@@ -4917,29 +4980,29 @@ mod tests {
         assert_eq!(fake.asked_pages("artists.list"), 0);
         assert_eq!(fake.asked_opens("artists.list"), 1);
 
-        // Back: refreshed once, and the rest of the wall is read.
+        // Back: refreshed once, and the page beside it is read.
         let back = || Arc::new(Net::satellite(Arc::clone(&client), true));
         wall.update(cx, |wall, cx| wall.restated(back(), cx));
         cx.executor().advance_clock(Duration::from_secs(1));
         until(&wall, &fake, cx, |wall| {
-            read(wall) == PAGES && wall.replacing.is_none()
+            settled(wall) && wall.replacing.is_none()
         });
         assert_eq!(fake.asked_opens("artists.list"), 2);
-        assert_eq!(fake.asked_pages("artists.list"), PAGES - 1);
+        assert_eq!(fake.asked_pages("artists.list"), 1);
 
         // Told again that it answers, the wall asks nothing more.
         wall.update(cx, |wall, cx| wall.restated(back(), cx));
         cx.executor().advance_clock(Duration::from_secs(5));
         draw(&wall, &fake, 10, cx);
         assert_eq!(fake.asked_opens("artists.list"), 2);
-        assert_eq!(fake.asked_pages("artists.list"), PAGES - 1);
+        assert_eq!(fake.asked_pages("artists.list"), 1);
     }
 
     #[gpui::test]
     fn restored_visit_retries_a_late_hub_failure(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let visit = wall.update(cx, |w, cx| {
             w.jump(500);
@@ -4947,7 +5010,7 @@ mod tests {
             w.collection(WallKind::Albums, cx);
             visit
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         let anchor = visit.anchor.unwrap_or_else(|| unreachable!("saved anchor"));
         *fake
             .locate_index
@@ -4961,7 +5024,7 @@ mod tests {
         assert!(wall.read_with(cx, |w, _| w.failed_for_hub));
         fake.failing.store(false, Ordering::SeqCst);
         cx.executor().advance_clock(RETRY_MOST);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         assert_eq!(wall.read_with(cx, |w, _| w.top), visit.top);
     }
@@ -4975,7 +5038,7 @@ mod tests {
         // The server answers again; the wait is the old wall's, not the new one's.
         fake.failing.store(false, Ordering::SeqCst);
         wall.update(cx, |wall, cx| wall.collection(WallKind::Albums, cx));
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         assert_eq!(fake.asked_opens("artists.list"), 1);
         assert_eq!(fake.asked_opens("albums.list"), 1);
     }
@@ -4992,7 +5055,7 @@ mod tests {
 
         let back = Arc::new(Net::satellite(Arc::clone(&client), true));
         wall.update(cx, |wall, cx| wall.restated(back, cx));
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         assert_eq!(fake.asked_opens("artists.list"), 1);
     }
 
@@ -5005,7 +5068,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         assert_eq!(fake.asked_opens("artists.list"), 1);
         assert_eq!(wall.read_with(cx, |wall, _| wall.revision), 1);
@@ -5041,7 +5104,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let (top, missing_epoch) = wall.update(cx, |wall, _| {
             wall.top = 900.;
@@ -5099,7 +5162,7 @@ mod tests {
                 changed: vec![LibraryChange::Artwork],
             })));
         });
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         cx.executor().advance_clock(Duration::from_secs(2));
         until(&wall, &fake, cx, |wall| {
             fake.asked_opens("artists.list") == 2 && wall.replacing.is_none()
@@ -5120,7 +5183,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         assert_eq!(fake.asked_opens("artists.list"), 1);
 
@@ -5252,7 +5315,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, _link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         assert_eq!(fake.asked_opens("artists.list"), 1);
 
@@ -5351,7 +5414,7 @@ mod tests {
             wall.reset(WallKind::Albums, by_year.unwrap_or(BY_ARTIST), cx);
             wall.open(cx);
         });
-        until(&wall, &fake, cx, |wall| wall.open && read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         wall.update_in(cx, |wall, window, cx| {
@@ -5437,7 +5500,7 @@ mod tests {
                 .toggle(Rule::Stars(80), 1000);
             w.open(cx);
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let first = wall.read_with(cx, |w, _| w.rules.instant());
         assert!(first.is_some_and(|t| t > 123));
@@ -5456,9 +5519,7 @@ mod tests {
             })))
         });
         cx.executor().advance_clock(Duration::from_secs(2));
-        until(&wall, &fake, cx, |w| {
-            w.library_revision == 2 && read(w) == PAGES
-        });
+        until(&wall, &fake, cx, |w| w.library_revision == 2 && settled(w));
         let calls = fake
             .queries
             .lock()
@@ -5557,7 +5618,7 @@ mod tests {
     ) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         wall.update(cx, |w, cx| w.edit(&Choice::Display(Style::List), cx));
         draw(&wall, &fake, 1, cx);
         let original = wall.update(cx, |w, cx| {
@@ -5601,7 +5662,7 @@ mod tests {
     fn list_density_preserves_the_anchor_without_a_reread(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |w, cx| {
             w.jump(500);
@@ -5939,7 +6000,7 @@ mod tests {
             w.reset(WallKind::Albums, year.unwrap_or(BY_ARTIST), cx);
             w.open(cx);
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let visit = wall.update_in(cx, |w, window, cx| {
             w.jump(200);
@@ -5957,7 +6018,7 @@ mod tests {
             .as_ref()
             .unwrap_or_else(|| unreachable!("arrow target"));
         assert_ne!(anchor.index, selected.index);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         assert!(wall.read_with(cx, |w, _| w.index_of(selected.subject).is_none()));
 
         fake.rotate_albums.store(true, Ordering::SeqCst);
@@ -5975,9 +6036,7 @@ mod tests {
                 .insert(id.to_string(), Some(index as u64 + 300));
         }
         wall.update(cx, |w, cx| w.restore(&visit, cx));
-        until(&wall, &fake, cx, |w| {
-            w.open && w.revision == 2 && read(w) == PAGES
-        });
+        until(&wall, &fake, cx, |w| w.revision == 2 && settled(w));
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |w, _| {
             assert_eq!(w.order.key, SortKey::Year);
@@ -5997,7 +6056,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, _link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         let mut id = [0; 16];
@@ -6206,7 +6265,7 @@ mod tests {
             cx.set_reduce_motion(true);
             w.collection(WallKind::Albums, cx);
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |w, _| {
             w.jump(50);
@@ -6265,7 +6324,7 @@ mod tests {
             w.collection(WallKind::Albums, cx);
             w.panel.lists = ritornel_contract::ListSupport::all();
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let header = |cx: &mut gpui::VisualTestContext| {
             cx.debug_bounds("library-header-row")
@@ -6301,7 +6360,7 @@ mod tests {
         wall.update(cx, |w, cx| {
             w.start(Arc::new(Net::satellite(fake.client(), true)), cx);
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         assert_eq!(header(cx), compact);
         assert!(cx.debug_bounds("filter-done").is_some());
@@ -6339,7 +6398,7 @@ mod tests {
         wall.update(cx, |w, cx| {
             w.start(Arc::new(Net::satellite(fake.client(), true)), cx);
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         assert_eq!(header(cx), compact);
         assert!(cx.debug_bounds("filter-done").is_some());
@@ -6355,7 +6414,7 @@ mod tests {
             w.collection(WallKind::Albums, cx);
             w.panel.lists = ritornel_contract::ListSupport::all();
         });
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |w, cx| w.toggle_filters(cx));
         draw(&wall, &fake, 1, cx);
@@ -6509,7 +6568,7 @@ mod tests {
     fn header_keeps_focus_and_blocks_the_tiles_beneath_it(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let opened = Rc::new(Cell::new(false));
         let flag = opened.clone();
@@ -6569,7 +6628,7 @@ mod tests {
     fn lettered_jump_anchors_the_first_visible_line(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         cx.simulate_window_resize(cx.window_handle(), size(px(1100.), px(740.)));
         draw(&wall, &fake, 1, cx);
         let first = wall.update(cx, |w, _| {
@@ -6598,7 +6657,7 @@ mod tests {
     fn opening_a_jump_never_moves_the_wall(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         for shape in [Shape::Lettered, Shape::Headed, Shape::Dated] {
             wall.update(cx, |w, cx| {
                 if shape == Shape::Dated {
@@ -6608,7 +6667,7 @@ mod tests {
                 w.letters = shape == Shape::Lettered;
                 cx.notify();
             });
-            until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+            until(&wall, &fake, cx, settled);
             draw(&wall, &fake, 1, cx);
             wall.update(cx, |w, _| {
                 assert_eq!(w.shape(), shape);
@@ -6633,7 +6692,7 @@ mod tests {
     fn index_veil_puts_the_index_away_and_nothing_under_it_answers(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let opened = Rc::new(Cell::new(0));
         let count = Rc::clone(&opened);
@@ -6709,7 +6768,7 @@ mod tests {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         cx.simulate_window_resize(cx.window_handle(), gpui::size(px(860.), px(560.)));
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         // Anchor to a letter near the bottom-left edge of an 860×560 window:
@@ -6773,7 +6832,7 @@ mod tests {
         wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));
         // Five columns put row 200 at the start of a line.
         cx.simulate_resize(size(px(1100.), px(900.)));
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |wall, _| {
             if let Some(layout) = &wall.layout {
@@ -6874,7 +6933,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(20);
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         // Once the first row crosses the compact strip, it becomes the
         // anchor. Until then keep the amount of header showing unchanged.
@@ -6909,7 +6968,7 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         // Five columns put row 200 at the start of a line.
         cx.simulate_resize(size(px(1100.), px(900.)));
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         wall.update(cx, |wall, _| {
             if let Some(layout) = &wall.layout {
@@ -6963,7 +7022,7 @@ mod tests {
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         // Five columns put row 200 at the start of a line.
         cx.simulate_resize(size(px(1100.), px(900.)));
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let moves: [(&str, Move); 3] = [
             ("scroll", |wall, _, _| {
@@ -7048,7 +7107,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, _link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         let mut id = [0; 16];
@@ -7100,7 +7159,7 @@ mod tests {
         let fake = Fake::default();
         fake.catalog_revision.store(1, Ordering::SeqCst);
         let (wall, _link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         fake.catalog_revision.store(2, Ordering::SeqCst);
@@ -7235,7 +7294,7 @@ mod tests {
     fn wall_static_holds_arm_one_shot_wakes_and_clear_on_expiry(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         // Scroll sets moved_at and arms one-shot scroll_wake during the 450 ms hold.
@@ -7300,7 +7359,7 @@ mod tests {
         };
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
         cx.simulate_resize(size(px(1440.), px(900.)));
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        read_all(&wall, &fake, cx);
         draw(&wall, &fake, 1, cx);
         (wall, fake, cx)
     }
@@ -7679,7 +7738,7 @@ mod tests {
     fn filter_sort_and_collection_edits_keep_listed_true(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         assert!(wall.read_with(cx, |w, _| w.listed()));
 
         // Editing a filter, sort order, or collection drops `open` during the
@@ -7711,7 +7770,7 @@ mod tests {
     fn confirmed_empty_requires_explicit_zero_song_count(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
 
         wall.update(cx, |w, _| {
             w.kind = WallKind::Artists;
@@ -7760,7 +7819,7 @@ mod tests {
     ) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
 
         wall.update(cx, |wall, cx| {
@@ -7894,7 +7953,7 @@ mod tests {
     fn orderly_restart_keeps_wall_during_grace_and_expires_after_5s(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let art = Id::from_bytes([9; 16]);
         wall.update(cx, |w, cx| {
@@ -7969,7 +8028,7 @@ mod tests {
             cx.emit(LinkEvent::Connected(again));
             cx.notify();
         });
-        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         link.update(cx, |link, cx| {
             link.state = State::Away {
                 why: Why::Lost,
@@ -8000,12 +8059,12 @@ mod tests {
     ) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let artists_visit = wall.update(cx, |w, _| w.visit());
 
         wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let art = Id::from_bytes([10; 16]);
         wall.update(cx, |w, cx| {
@@ -8063,7 +8122,7 @@ mod tests {
             Net::satellite(fake.client(), true).with_library_id(lib1),
             cx,
         );
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         wall.update(cx, |wall, cx| {
             wall.top = 300.;
             cx.notify();
@@ -8096,14 +8155,14 @@ mod tests {
             assert!(w.pages.is_empty());
             assert_eq!(w.top, 0.);
         });
-        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
     }
 
     #[gpui::test]
     fn brief_reconnect_invalidates_when_server_prepares_or_stops(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
         draw(&wall, &fake, 1, cx);
         let art = Id::from_bytes([12; 16]);
         wall.update(cx, |w, cx| {
@@ -8180,7 +8239,7 @@ mod tests {
     ) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        until(&wall, &fake, cx, settled);
 
         let key_down = |key: &str, key_char: Option<&str>| gpui::KeyDownEvent {
             keystroke: gpui::Keystroke {
@@ -8303,7 +8362,7 @@ mod tests {
     ) {
         let fake = Fake::default();
         let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        until(&wall, &fake, cx, settled);
         wall.update(cx, |w, _| {
             w.letters = true;
             w.sections = vec![("A".into(), 0), ("B".into(), 6)];
