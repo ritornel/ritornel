@@ -134,7 +134,7 @@ async fn own_player_obeys_while_its_hub_never_answers() {
 
         desk.relay.hold(true);
         let songs = desk.send("history.songs", json!({ "limit": 10 })).await;
-        let span = desk.send("history.span", json!({})).await;
+        let span = desk.send("history.span", json!({ "by": "year" })).await;
         let set = json!({ "commandId": command(), "volume": 0.25 });
         desk.ask("playback.set", set).await;
         let skip =
@@ -240,7 +240,8 @@ fn calls_of(seed: u64, desk: &Desk, entries: &[String]) -> Vec<(&'static str, Va
                     "queue.window",
                     "history.span",
                 ];
-                calls.push((reads[at % 4], json!({})));
+                let params = json!({ "by": "year" });
+                calls.push((reads[at % 4], params));
                 continue;
             }
         };

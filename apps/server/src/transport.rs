@@ -256,8 +256,9 @@ async fn exchange_async<W, F, Fut>(
             (None, None) => Some(0),
             (Some(_), None) if passable => waiting
                 .iter()
-                .position(|(turn, _)| *turn != Turn::Passable)
-                .filter(|&at| waiting[at].0 == Turn::Control),
+                .enumerate()
+                .find(|(_, (turn, _))| *turn != Turn::Passable)
+                .and_then(|(at, (turn, _))| (*turn == Turn::Control).then_some(at)),
             _ => None,
         };
         let hears = passable && !heard_all && waiting.len() < MAX_WAITING_CALLS;
