@@ -1049,7 +1049,6 @@ impl Shell {
         self.link.read(cx).net()
     }
 
-    /// The album page open, if one is.
     pub(crate) fn album_page(&self) -> Option<Entity<Album>> {
         match self.pages.current() {
             Page::Album { album, .. } => Some(album.clone()),
@@ -1057,7 +1056,6 @@ impl Shell {
         }
     }
 
-    /// The devices page open, if it is.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn devices_page(&self) -> Option<Entity<DevicesPage>> {
         match self.pages.current() {
@@ -1066,7 +1064,6 @@ impl Shell {
         }
     }
 
-    /// The artist page open, if one is.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn artist_page(&self) -> Option<Entity<Artist>> {
         match self.pages.current() {
@@ -1075,7 +1072,6 @@ impl Shell {
         }
     }
 
-    /// The History page open, if it is.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn history_page(&self) -> Option<Entity<HistoryPage>> {
         matches!(self.pages.current(), Page::History(_)).then(|| self.history.clone())
@@ -1649,7 +1645,6 @@ impl Shell {
         self.open_album(Arc::clone(row), small, takeoff, window, cx);
     }
 
-    /// Opens an artist's page.
     pub(crate) fn open_artist(
         &mut self,
         artist: Id,
@@ -1997,7 +1992,6 @@ impl Shell {
         }
     }
 
-    /// Says which page is open now, for a developer's trace.
     /// The frames of a change of page, once it has settled: how many, the
     /// longest gap between two and when it came, and every gap over 12 ms.
     fn trace_move(&mut self) {

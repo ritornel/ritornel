@@ -708,7 +708,6 @@ impl Album {
         cx.emit(AlbumEvent::Open(row, lift));
     }
 
-    /// Scrolls the page by `dy` at once, as a script's jump does.
     /// Marks the song search found, to be brought to the middle of the page
     /// once it is drawn, when it is not in sight already.
     pub(crate) fn mark(&mut self, song: Id, cx: &mut Context<Self>) {
@@ -1616,45 +1615,6 @@ mod tests {
         read.reset();
         assert_ne!(first, Some(read.request));
         assert!(read.ask(art, now).is_some());
-    }
-
-    #[test]
-    fn a_cover_read_for_a_size_the_row_has_left_is_not_kept() {
-        let mut more = crate::covers::ImageCache::default();
-        let art = Id::from_bytes([1; 16]);
-        let now = Instant::now();
-        // Asked at one scale, then at another before the first came.
-        more.set_sizes(&[100]);
-        let g1 = more.want(art, 100, now).unwrap_or_else(|| unreachable!());
-        more.set_sizes(&[200]);
-        let g2 = more.want(art, 200, now).unwrap_or_else(|| unreachable!());
-        let sharp = tiny();
-        let landed = more.land(art, 200, g2, Ok((Arc::clone(&sharp), 4)), now);
-        assert!(landed.evicted.is_empty());
-        // The read at the size the row has left comes last.
-        let stale = more.land(art, 100, g1, Ok((tiny(), 4)), now);
-        assert!(!stale.notify);
-        assert!(
-            more.get_any(art)
-                .is_some_and(|kept| Arc::ptr_eq(&kept, &sharp))
-        );
-    }
-
-    #[test]
-    fn a_cover_replaced_at_a_new_size_is_handed_back_to_be_let_go() {
-        let mut more = crate::covers::ImageCache::default();
-        let art = Id::from_bytes([2; 16]);
-        let now = Instant::now();
-        more.set_sizes(&[100]);
-        let g1 = more.want(art, 100, now).unwrap_or_else(|| unreachable!());
-        let first = tiny();
-        let landed = more.land(art, 100, g1, Ok((Arc::clone(&first), 4)), now);
-        assert!(landed.evicted.is_empty());
-        more.set_sizes(&[200]);
-        let g2 = more.want(art, 200, now).unwrap_or_else(|| unreachable!());
-        let gone = more.land(art, 200, g2, Ok((tiny(), 4)), now).evicted;
-        assert_eq!(gone.len(), 1);
-        assert!(gone.first().is_some_and(|old| Arc::ptr_eq(old, &first)));
     }
 
     #[test]

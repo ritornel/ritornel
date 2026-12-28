@@ -142,7 +142,6 @@ pub(crate) fn menus(cx: &mut App) {
     };
     cx.set_menus([
         app,
-        // Up Next and Lean Back in the View menu.
         Menu::new("View").items([
             MenuItem::action("Up Next", ToggleUpNext),
             MenuItem::action("Lean Back", LeanBack),

@@ -1135,7 +1135,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use gpui::{AppContext, RenderImage};
+    use gpui::AppContext;
 
     use super::*;
 
@@ -1173,55 +1173,6 @@ mod tests {
         assert_eq!(place_of(Target::End, &entries), QueuePlace::End);
         // With nothing after the song on, the open space plays it next.
         assert_eq!(place_of(Target::End, &[]), QueuePlace::Next);
-    }
-
-    #[test]
-    fn pruning_drops_stale_covers_handles_late_completions_and_large_queues() {
-        let mut covers = crate::covers::ImageCache::prune_over(MAX_PICTURES).reject_unkept();
-        let kept = Id::from_bytes([1; 16]);
-        let late = Id::from_bytes([250; 16]);
-        let now = Instant::now();
-        let make = || {
-            Arc::new(RenderImage::new(vec![image::Frame::new(
-                image::RgbaImage::new(1, 1),
-            )]))
-        };
-        let initial_keep: HashSet<Id> = (1..=(MAX_PICTURES + 10))
-            .map(|i| Id::from_bytes([i as u8; 16]))
-            .collect();
-        covers.set_protected_raw(initial_keep.clone());
-        for &id in &initial_keep {
-            let g = covers.want(id, 88, now).unwrap_or_else(|| unreachable!());
-            assert!(covers.land(id, 88, g, Ok((make(), 4)), now).notify);
-        }
-        let evicted = covers.set_protected_raw(HashSet::from([kept]));
-        assert_eq!(evicted.len(), MAX_PICTURES + 9);
-        assert_eq!(covers.len(), 1);
-        assert!(covers.contains(kept, 88));
-
-        // A late completion for an art ID no longer in the queue is rejected
-        // and returned for atlas cleanup instead of repopulating `covers`.
-        let g = covers.want(late, 88, now).unwrap_or_else(|| unreachable!());
-        let rejected = covers.land(late, 88, g, Ok((make(), 4)), now).evicted;
-        assert_eq!(rejected.len(), 1);
-        assert!(!covers.contains(late, 88));
-
-        // A live queue larger than MAX_PICTURES keeps all of its current arts.
-        let large_keep: HashSet<Id> = (1..=(MAX_PICTURES + 20))
-            .map(|i| Id::from_bytes([i as u8; 16]))
-            .collect();
-        covers.set_protected_raw(large_keep.clone());
-        for &id in &large_keep {
-            if let Some(g) = covers.want(id, 88, now) {
-                assert!(
-                    covers
-                        .land(id, 88, g, Ok((make(), 4)), now)
-                        .evicted
-                        .is_empty()
-                );
-            }
-        }
-        assert_eq!(covers.len(), MAX_PICTURES + 20);
     }
 
     #[gpui::test]

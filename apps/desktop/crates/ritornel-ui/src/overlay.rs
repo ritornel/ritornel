@@ -336,12 +336,11 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn overlay_tiers_strictly_order_popover_menu_modal_toast() {
-        assert!(OverlayTier::Popover.priority() < OverlayTier::Menu.priority());
-        assert!(OverlayTier::Menu.priority() < OverlayTier::Modal.priority());
-        assert!(OverlayTier::Modal.priority() < OverlayTier::Toast.priority());
-    }
+    const _: () = assert!(
+        OverlayTier::Popover.priority() < OverlayTier::Menu.priority()
+            && OverlayTier::Menu.priority() < OverlayTier::Modal.priority()
+            && OverlayTier::Modal.priority() < OverlayTier::Toast.priority()
+    );
 
     struct PopoverHarness {
         opener_focus: FocusHandle,

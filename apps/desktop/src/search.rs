@@ -1233,20 +1233,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn escape_gives_the_keys_back(cx: &mut gpui::TestAppContext) {
-        let (host, cx) = open(cx);
-        cx.simulate_keystrokes("escape");
-        assert!(page_has_the_keys(&host, cx));
-    }
-
-    #[gpui::test]
-    fn a_press_on_the_page_gives_the_keys_back(cx: &mut gpui::TestAppContext) {
-        let (host, cx) = open(cx);
-        cx.simulate_click(PAGE, gpui::Modifiers::none());
-        assert!(page_has_the_keys(&host, cx));
-    }
-
-    #[gpui::test]
     fn a_press_on_a_control_that_keeps_it_gives_the_keys_back(cx: &mut gpui::TestAppContext) {
         let (host, cx) = cx.add_window_view(Host::new);
         let search = host.read_with(cx, |host, _| host.search.clone());

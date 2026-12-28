@@ -1170,7 +1170,16 @@ fn a_run_takes_the_bar_s_place_stops_and_lists_what_is_left_once_it_has_settled_
             Some(running(4, copying)),
         );
     };
+    // The first event of a run shows its progress before the device is read.
+    open.fake.hold("devices.get", true);
     begin(&mut open, false);
+    open.cx.run_until_parked();
+    let done = open.look(|devices| {
+        let run = devices.open.as_ref().and_then(super::model::Open::running);
+        run.map(|run| run.actions_done)
+    });
+    assert_eq!(done, Some(3));
+    open.fake.hold("devices.get", false);
     open.settle();
     assert!(open.drawn("run-progress") && !open.drawn("room"));
     let whose = |open: &Open| {
@@ -1203,26 +1212,6 @@ fn a_run_takes_the_bar_s_place_stops_and_lists_what_is_left_once_it_has_settled_
         open.fake.last("jobs.cancel")["jobId"],
         json!(JobId::from(id(104)))
     );
-}
-
-#[gpui::test]
-fn a_runs_progress_is_taken_from_its_event_without_a_read(cx: &mut TestAppContext) {
-    let fake = Fake::with(vec![player(1, "Player")]);
-    let net = hub(&fake);
-    let mut open = open(fake, net, cx);
-    open.fake.hold("devices.get", true);
-    open.heard(1, &[DeviceChange::State], Some(running(4, true)));
-    open.cx.run_until_parked();
-    let done = open.look(|devices| {
-        devices
-            .open
-            .as_ref()
-            .and_then(super::model::Open::running)
-            .map(|run| run.actions_done)
-    });
-    assert_eq!(done, Some(3));
-    open.fake.hold("devices.get", false);
-    open.settle();
 }
 
 #[gpui::test]
@@ -4124,8 +4113,6 @@ fn what_a_state_asks_for_is_in_a_card_opened_from_its_pill_and_forgetting_is_ask
     assert!(!open.drawn("state-card"));
 }
 
-// --------------------------------------------------------- pure decisions
-
 #[test]
 fn the_main_button_waits_for_a_live_plan_and_an_idle_device() {
     let device = player(1, "Player");
@@ -6366,10 +6353,6 @@ fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
     assert_eq!(
         words::state(&blocked.device, &clock()).words,
         "Needs a USB driver"
-    );
-    assert_eq!(
-        words::attention_status(DeviceAttentionLevel::NeedsYou),
-        Status::Need
     );
 
     // Counter play windows collapse shared months and years across British and

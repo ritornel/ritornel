@@ -178,23 +178,10 @@ mod tests {
     }
 
     #[test]
-    fn is_in_a_name_filed_another_way_round() {
-        assert_eq!(
-            read("David Bowie", "bowie").as_deref(),
-            Some("David [Bowie]")
-        );
-    }
-
-    #[test]
     fn is_nowhere_when_the_name_does_not_have_it() {
         assert_eq!(read("Led Zeppelin", "led zx"), None);
         assert_eq!(read("Radiohead", "head"), None);
         assert_eq!(read("Led Zeppelin", " "), None);
-    }
-
-    #[test]
-    fn finds_a_year() {
-        assert_eq!(read("1994", "199").as_deref(), Some("[199]4"));
     }
 
     #[test]

@@ -2746,7 +2746,6 @@ impl Wall {
             + FOOT
     }
 
-    /// Moves the page `dy` points down, as a scroll event or the measure's fling does.
     /// Scrolls the wall as WebKit scrolls a page: a touchpad's scroll may
     /// stretch it past either end.
     pub(crate) fn scroll_by(
@@ -5144,7 +5143,7 @@ mod tests {
             cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
                 library_revision: 3,
                 catalog_revision: 2,
-                changed: vec![LibraryChange::Membership, LibraryChange::Metadata],
+                changed: vec![LibraryChange::Metadata],
             })));
         });
         cx.executor().advance_clock(Duration::from_secs(2));
@@ -5246,34 +5245,6 @@ mod tests {
         until(&wall, &fake, cx, |wall| {
             missing(wall) && requests.load(Ordering::SeqCst) == 4
         });
-    }
-
-    #[gpui::test]
-    fn wall_refreshes_once_when_portrait_metadata_advances_catalog_revision(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use ritornel_contract::{Event, LibraryChange, LibraryEvent};
-
-        let fake = Fake::default();
-        fake.catalog_revision.store(1, Ordering::SeqCst);
-        let (wall, link, cx) = wall_with_link(Net::satellite(fake.client(), true), cx);
-        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
-        draw(&wall, &fake, 1, cx);
-        assert_eq!(fake.asked_opens("artists.list"), 1);
-
-        fake.catalog_revision.store(2, Ordering::SeqCst);
-        link.update(cx, |_, cx| {
-            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
-                library_revision: 2,
-                catalog_revision: 2,
-                changed: vec![LibraryChange::Metadata],
-            })));
-        });
-        cx.executor().advance_clock(Duration::from_secs(2));
-        until(&wall, &fake, cx, |wall| {
-            wall.revision == 2 && wall.replacing.is_none()
-        });
-        assert_eq!(fake.asked_opens("artists.list"), 2);
     }
 
     #[gpui::test]

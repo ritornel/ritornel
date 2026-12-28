@@ -49,8 +49,7 @@ pub(crate) struct RiverHover {
 type OnPick = Rc<dyn Fn(&HistoryWhen, &mut Window, &mut App)>;
 type OnHover = Rc<dyn Fn(&Option<RiverHover>, &mut Window, &mut App)>;
 
-/// Shared per-page cache of poured river geometry and built paths so hover and
-/// scroll frames reuse geometry without recomputing band curves or outlines.
+/// Per-page cache of poured geometry and paths; a move rebuilds only the paths.
 pub(crate) type RiverCache = Rc<RefCell<Option<CachedRiver>>>;
 
 pub(crate) fn river_cache() -> RiverCache {
@@ -952,49 +951,8 @@ mod tests {
     }
 
     #[test]
-    fn river_opens_active_years_and_months_and_blocks_zero_play_periods() {
+    fn river_hover_is_clickable_only_where_there_are_plays() {
         let cal = gap_calendar();
-        let spread = cal.flow.spread(&Shape {
-            width: 900.,
-            height: RIVER_HEIGHT,
-            column: 0.,
-            open: 0.,
-        });
-        let (a14, b14) = spread.column(0.);
-        let (a15, b15) = spread.column(1.);
-        let (a16, b16) = spread.column(2.);
-        assert_eq!(
-            River::pickable_when(&cal, None, 0., &spread, (a14 + b14) / 2.),
-            Some(HistoryWhen::Year(2014))
-        );
-        assert_eq!(
-            River::pickable_when(&cal, None, 0., &spread, (a15 + b15) / 2.),
-            None
-        );
-        assert_eq!(
-            River::pickable_when(&cal, None, 0., &spread, (a16 + b16) / 2.),
-            Some(HistoryWhen::Year(2016))
-        );
-
-        let open_spread = cal.flow.spread(&Shape {
-            width: 900.,
-            height: RIVER_HEIGHT,
-            column: 2.,
-            open: 1.,
-        });
-        // Active month (April 2016, index 3) inside open 2016 is pickable;
-        // silent May (index 4) is not.
-        let apr_mid = (open_spread.x(27.) + open_spread.x(28.)) / 2.;
-        let may_mid = (open_spread.x(28.) + open_spread.x(29.)) / 2.;
-        assert_eq!(
-            River::pickable_when(&cal, Some(2016), 1., &open_spread, apr_mid),
-            HistoryWhen::month(2016, 4)
-        );
-        assert_eq!(
-            River::pickable_when(&cal, Some(2016), 1., &open_spread, may_mid),
-            None
-        );
-
         let palette = RiverPalette::from_accent(theme::acc(), theme::bg(), 1, true);
         let base = river("r", Arc::clone(&cal), palette.clone())
             .on_pick(|_, _, _| {})
@@ -1120,7 +1078,6 @@ mod tests {
         assert!(cx.refresh().is_ok());
         assert!(poured_again());
 
-        // Changing a palette field other than first_band/ground must invalidate the cache.
         view.update(cx, |host, cx| {
             host.palette.dim = 0.5;
             cx.notify();
@@ -1154,13 +1111,19 @@ mod tests {
         cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(400.)));
         assert!(cx.refresh().is_ok());
 
-        // Clicking the middle column (silent 2015) must not pick; clicking 2016 must pick 2016.
+        // The middle column (silent 2015) must not pick; those on either side pick their years.
         cx.simulate_mouse_down(
             point(px(450.), px(100.)),
             MouseButton::Left,
             gpui::Modifiers::none(),
         );
         assert_eq!(picked.get(), None);
+        cx.simulate_mouse_down(
+            point(px(150.), px(100.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert_eq!(picked.get(), Some(HistoryWhen::Year(2014)));
         cx.simulate_mouse_down(
             point(px(750.), px(100.)),
             MouseButton::Left,
@@ -1189,7 +1152,7 @@ mod tests {
             }
         }
 
-        let cal = gap_calendar(); // 2016 has plays in Apr (idx 3) and Nov (idx 10), silent in Feb
+        let cal = gap_calendar();
         let spread = cal.flow.spread(&Shape {
             width: 900.,
             height: RIVER_HEIGHT,

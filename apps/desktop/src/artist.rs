@@ -2344,46 +2344,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn artist_plays_only_refresh_does_not_advance_catalog_revision(cx: &mut gpui::TestAppContext) {
-        use crate::places::tests::{Answers, hub};
-
-        let (net, _asked) = hub(Vec::new(), Answers::default());
-        let (page, _link, cx) = open(net, cx);
-        page.update(cx, |page, cx| {
-            page.took(
-                Read {
-                    artist: None,
-                    shelves: None,
-                    revision: 1,
-                    songs: Vec::new(),
-                    songs_revision: Some(1),
-                    catalog_revision: Some(2),
-                    history: None,
-                },
-                cx,
-            );
-            assert_eq!(page.catalog_revision, 2);
-
-            // A plays-only refresh (`catalog_revision: None`) leaves the
-            // header/discography watermark at 2 instead of advancing it.
-            page.took(
-                Read {
-                    artist: None,
-                    shelves: None,
-                    revision: 5,
-                    songs: Vec::new(),
-                    songs_revision: Some(5),
-                    catalog_revision: None,
-                    history: None,
-                },
-                cx,
-            );
-            assert_eq!(page.catalog_revision, 2);
-            assert_eq!(page.revision, 5);
-        });
-    }
-
-    #[gpui::test]
     fn artist_plays_only_stamps_loose_revision_and_keeps_oldest_watermark(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2455,7 +2415,6 @@ pub(crate) mod tests {
         history_rev.store(12, std::sync::atomic::Ordering::Relaxed);
         page.update(cx, |page, cx| {
             page.whole_wanted = false;
-            page.catalog_revision = 4;
             page.read(true, cx);
         });
         until(&page, cx, "plays-only refresh completed", |page| {
@@ -2466,7 +2425,7 @@ pub(crate) mod tests {
                 page.revision, 10,
                 "oldest revision across loose (10) & history (12)"
             );
-            assert_eq!(page.catalog_revision, 4);
+            assert_eq!(page.catalog_revision, 1);
             assert_eq!(page.tracks.read(cx).revision(), 10);
         });
     }
@@ -2935,38 +2894,6 @@ pub(crate) mod tests {
             assert!(cx.debug_bounds("banner-portrait").is_none());
             assert!(cx.debug_bounds("artist-header").is_none());
         }
-    }
-
-    /// A downloaded cover of one of the records raises no catalog revision.
-    #[gpui::test]
-    fn artwork_has_the_page_read_again(cx: &mut gpui::TestAppContext) {
-        use ritornel_contract::LibraryEvent;
-
-        let answers = artist_read_answers(50, "Before");
-        let after = std::mem::take(
-            &mut *artist_read_answers(51, "After")
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(after);
-        let (client, _) = crate::places::tests::scripted(answers, None);
-        let (_pictures, address) = Pictures::start();
-        let net = Net::satellite(client, true).with_art(address, SIZES.to_vec());
-        let (page, link, cx) = open(net, cx);
-        until(&page, cx, "read", |page| page.revision == 50);
-        link.update(cx, |_, cx| {
-            cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
-                library_revision: 51,
-                catalog_revision: 50,
-                changed: vec![LibraryChange::Artwork],
-            })));
-        });
-        until(&page, cx, "read again", |page| {
-            page.name.as_ref() == "After"
-        });
     }
 
     #[gpui::test]

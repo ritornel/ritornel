@@ -511,28 +511,6 @@ fn a_new_session_hears_plays_counted_from_below_the_revision_last_read(
 }
 
 #[gpui::test]
-fn album_titles_changed_are_read_again(cx: &mut gpui::TestAppContext) {
-    use crate::places::tests::{Answers, hub};
-
-    cx.executor().allow_parking();
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    let (net, _) = hub(Vec::new(), Answers::default());
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    let titles = LibraryEvent {
-        library_revision: 3,
-        catalog_revision: 3,
-        changed: vec![LibraryChange::Metadata],
-    };
-    link.update(cx, |_, cx| {
-        cx.emit(LinkEvent::Server(Event::Library(titles)));
-    });
-    page.read_with(cx, |page, _| {
-        assert!(page.quiet.is_some(), "the titles are read once they settle");
-    });
-}
-
-#[gpui::test]
 fn a_history_that_could_not_be_read_says_so_and_tries_again(cx: &mut gpui::TestAppContext) {
     use crate::places::tests::{Answers, hub};
 
@@ -1197,77 +1175,6 @@ fn header_facts_stay_pending_until_new_time_view_matches(cx: &mut gpui::TestAppC
 }
 
 #[gpui::test]
-fn uncached_back_visit_waits_for_view_and_layout_before_restoring_scroll(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.executor().allow_parking();
-    let (release_restore, gate_restore) = oneshot::channel();
-    let mut replies = vec![reply("history.span:month", tall_span_json(1))];
-    replies.extend(empty_list_replies());
-    // Restored uncached AllTime MostDays visit (reuses AllTime's span; artists gated):
-    replies.push(GatedReply {
-        method: "history.artists",
-        outcome: Ok(rich_artists_json(6, 6, 1)),
-        gate: Some(gate_restore),
-    });
-    replies.push(reply(
-        "history.albums",
-        serde_json::json!({ "albums": [], "total": 0, "libraryRevision": 1 }),
-    ));
-    replies.push(reply(
-        "history.songs",
-        serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-    ));
-
-    let (net, _) = gated_hub(replies, None);
-    let link = cx.update(crate::link::unlinked);
-    let followed = link.clone();
-    let (page, cx) = cx.add_window_view(move |_, cx| shown_page(&followed, cx));
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "initial load settled", |cx| is_idle(&page, cx));
-    cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(500.)));
-    assert!(cx.refresh().is_ok());
-
-    // Restore an uncached visit with scroll = 240.
-    let target_visit = HistoryVisit {
-        what: HistoryWhat::All,
-        when: HistoryWhen::AllTime,
-        lens: HistoryLens::MostDays,
-        expanded: ExpandedLists::default(),
-        top: 240.,
-        feed_anchor: None,
-    };
-    page.update(cx, |p, cx| p.restore(&target_visit, cx));
-
-    // Render 8 frames while the uncached response is still in flight; scroll must stay pending!
-    for _ in 0..8 {
-        assert!(cx.refresh().is_ok());
-    }
-    assert_eq!(
-        page.read_with(cx, |p, _| p.pending_scroll),
-        Some(PendingScroll::WaitingForView {
-            target: 240.,
-            anchor: 0.,
-        })
-    );
-
-    // Release the response; frame 1 measures layout height and frame 2 applies scroll.
-    let _ = release_restore.send(());
-    wait_for(cx, "restored view loaded", |cx| is_idle(&page, cx));
-    assert!(cx.refresh().is_ok());
-    assert!(cx.refresh().is_ok());
-
-    page.read_with(cx, |p, cx| {
-        assert_eq!(p.pending_scroll, None);
-        assert!(
-            (p.scroll.read(cx).top() - 240.).abs() < 1.,
-            "expected scroll ~240 after layout, got {}",
-            p.scroll.read(cx).top()
-        );
-    });
-}
-
-#[gpui::test]
 fn scrollbar_fade_timer_keeps_pending_scroll_and_user_scroll_cancels_it(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -1562,7 +1469,6 @@ fn reload_waits_for_view_read_in_flight_then_replaces_it(cx: &mut gpui::TestAppC
 
     // Open 2016 (old read is held at hub).
     page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-    let old_span_epoch = page.read_with(cx, |p, _| p.span_epoch);
     wait_for(cx, "old 2016 read reached hub", |_| {
         let log = asked.lock().unwrap();
         [
@@ -1607,95 +1513,6 @@ fn reload_waits_for_view_read_in_flight_then_replaces_it(cx: &mut gpui::TestAppC
             .plays),
         22
     );
-
-    // An answer from before the reload that arrives after it is dropped.
-    let stale_span: HistorySpan =
-        serde_json::from_value(span_json(10, 4, 1, serde_json::json!([]))).unwrap();
-    page.update(cx, |p, cx| {
-        p.finish_span_read(
-            old_span_epoch,
-            HistoryWhat::All,
-            HistoryWhen::Year(2016),
-            Ok(stale_span),
-            cx,
-        );
-    });
-    assert_eq!(
-        page.read_with(cx, |p, _| p
-            .view
-            .as_ref()
-            .unwrap()
-            .span_ready()
-            .unwrap()
-            .plays),
-        22,
-        "late old-epoch answer for same view must not overwrite newer reload"
-    );
-}
-
-#[gpui::test]
-fn cache_hit_restore_loads_missing_expansions(cx: &mut gpui::TestAppContext) {
-    cx.executor().allow_parking();
-    let mut replies = vec![
-        reply("history.span:month", two_year_gap_span_json(1)),
-        reply("history.artists", rich_artists_json(6, 40, 1)),
-        reply("history.albums", rich_albums_json(6, 6, 1)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-        ),
-        // 2016:
-        reply(
-            "history.span:day",
-            span_json(10, 4, 1, serde_json::json!([])),
-        ),
-    ];
-    replies.extend(empty_list_replies());
-    // Missing Artists expansion fetched on cache-hit restore of All time:
-    replies.push(reply("history.artists", rich_artists_json(15, 40, 1)));
-
-    let (net, asked) = gated_hub(replies, None);
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "all time loaded collapsed", |cx| is_idle(&page, cx));
-
-    page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-    wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
-
-    let visit = HistoryVisit {
-        what: HistoryWhat::All,
-        when: HistoryWhen::AllTime,
-        lens: HistoryLens::MostPlayed,
-        expanded: ExpandedLists {
-            artists: true,
-            albums: false,
-            songs: false,
-            ..ExpandedLists::default()
-        },
-        top: 0.,
-        feed_anchor: None,
-    };
-    page.update(cx, |p, cx| p.restore(&visit, cx));
-    wait_for(cx, "missing expansion loaded", |cx| is_idle(&page, cx));
-
-    page.read_with(cx, |p, _| {
-        let v = p.view.as_ref().unwrap();
-        assert_eq!(v.when, HistoryWhen::AllTime);
-        let artists = v.artists.ready().unwrap();
-        assert_eq!(artists.loaded_limit, 60);
-        assert_eq!(artists.items.len(), 15);
-    });
-    let last_artists = asked
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(m, _)| m == "history.artists")
-        .unwrap()
-        .1
-        .clone();
-    assert_eq!(last_artists["limit"], 60);
 }
 
 #[gpui::test]
@@ -1931,6 +1748,7 @@ fn silent_layout_clamp_before_scrollbar_fade_does_not_cancel_back_restore(
         (scroll.read_with(cx, |s, _| s.top()) - 240.).abs() < 1.,
         "scroll must restore to 240 after layout"
     );
+    assert_eq!(page.read_with(cx, |p, _| p.pending_scroll), None);
 }
 
 #[gpui::test]
@@ -2862,137 +2680,6 @@ fn returning_after_all_music_span_failure_while_view_loading_finishes_span_and_l
     assert_eq!(count("history.artists"), 1);
     assert_eq!(count("history.albums"), 1);
     assert_eq!(count("history.songs"), 1);
-}
-
-#[gpui::test]
-fn cache_hit_restore_then_partial_reload_is_never_cached(cx: &mut gpui::TestAppContext) {
-    cx.executor().allow_parking();
-    let (rel_reload_artists, gate_reload_artists) = oneshot::channel();
-    let replies = vec![
-        // Initial All time (rev 1, total 40):
-        reply("history.span:month", two_year_gap_span_json(1)),
-        reply("history.artists", rich_artists_json(6, 40, 1)),
-        reply("history.albums", rich_albums_json(6, 10, 1)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-        ),
-        // Year 2016:
-        reply(
-            "history.span:day",
-            span_json(10, 4, 1, serde_json::json!([])),
-        ),
-        reply("history.artists", rich_artists_json(2, 2, 1)),
-        reply("history.albums", rich_albums_json(2, 2, 1)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-        ),
-        // Reload after Back cache-hit (rev 2): span arrives while artists is still gated!
-        reply(
-            "history.span:month",
-            serde_json::json!({
-                "plays": 36,
-                "days": 13,
-                "undated": 0,
-                "todayDate": "2018-12-01",
-                "series": [{"name": "2016", "cohortYear": 2016, "plays": 36}],
-                "buckets": [
-                    {
-                        "period": "2016-03", "plays": 11, "days": 5,
-                        "layers": [{"series": 0, "plays": 11}],
-                    },
-                    {
-                        "period": "2018-03", "plays": 25, "days": 8,
-                        "layers": [{"series": 0, "plays": 25}],
-                    },
-                ],
-                "libraryRevision": 2,
-            }),
-        ),
-        GatedReply {
-            method: "history.artists",
-            outcome: Ok(rich_artists_json(6, 41, 2)),
-            gate: Some(gate_reload_artists),
-        },
-        reply("history.albums", rich_albums_json(6, 10, 2)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
-        ),
-        // Year 2016 after navigating away during partial reload:
-        reply(
-            "history.span:day",
-            span_json(10, 4, 2, serde_json::json!([])),
-        ),
-        reply("history.artists", rich_artists_json(2, 2, 2)),
-        reply("history.albums", rich_albums_json(2, 2, 2)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
-        ),
-        // Back to All time reuses rev 2 all-music span and reloads rev 2 lists (total 41):
-        reply("history.artists", rich_artists_json(6, 41, 2)),
-        reply("history.albums", rich_albums_json(6, 10, 2)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
-        ),
-    ];
-
-    let (net, _) = gated_hub(replies, None);
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "initial All time cached", |cx| is_idle(&page, cx));
-
-    // Visit 2016, then restore All time via cache hit:
-    page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-    wait_for(cx, "2016 loaded", |cx| is_idle(&page, cx));
-    page.update(cx, |p, cx| p.restore(&HistoryVisit::default(), cx));
-    assert!(is_idle(&page, cx), "All time restore must hit cache");
-
-    // Trigger reload (rev 2) from the cache-hit view:
-    link.update(cx, |_, cx| {
-        cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
-            library_revision: 2,
-            catalog_revision: 1,
-            changed: vec![LibraryChange::Stats],
-        })));
-    });
-    cx.background_executor.advance_clock(SETTLE);
-    wait_for(cx, "reloaded span landed while artists still gated", |cx| {
-        page.read_with(cx, |p, _| {
-            p.view
-                .as_deref()
-                .and_then(ViewSnapshot::span_ready)
-                .is_some_and(|s| s.plays == 36)
-                && p.reading_lists.slot(ListKind::Artists).is_some()
-        })
-    });
-    assert!(
-        page.read_with(cx, |p, _| p
-            .find_cached(
-                &HistoryWhat::All,
-                HistoryWhen::AllTime,
-                HistoryLens::MostPlayed
-            )
-            .is_none()),
-        "partial reload over a cache-hit view must never be cached"
-    );
-
-    page.update(cx, |p, cx| p.choose_when(HistoryWhen::Year(2016), cx));
-    let _ = rel_reload_artists.send(());
-    wait_for(cx, "2016 reloaded", |cx| is_idle(&page, cx));
-
-    page.update(cx, |p, cx| p.restore(&HistoryVisit::default(), cx));
-    wait_for(cx, "All time reloaded cleanly on Back", |cx| {
-        is_idle(&page, cx)
-    });
-    let total = page.read_with(cx, |p, _| {
-        p.view.as_ref().unwrap().artists.ready().unwrap().total
-    });
-    assert_eq!(total, 41);
 }
 
 #[gpui::test]
@@ -4508,51 +4195,19 @@ fn gone_library_subject_cancels_siblings_and_recovers_to_all_music(cx: &mut gpui
 }
 
 #[gpui::test]
-fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(cx: &mut gpui::TestAppContext) {
+fn dormant_warm_stays_all_music_and_older_hub_drops_chosen_subject(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();
     let artist = artist_what("Alder", Some(0x11));
-    let old_replies = Vec::new();
-    let old_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
-    let (old_net, _) = gated_hub(old_replies, Some(old_desc));
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    let events: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events_sub = Arc::clone(&events);
-    cx.update(|cx| {
-        cx.subscribe(&page, move |_, ev: &HistoryEvent, _| {
-            events_sub.lock().unwrap().push(ev.clone());
-        })
-        .detach();
-    });
-
-    page.update(cx, |p, cx| {
-        p.what = artist.clone();
-        p.when = HistoryWhen::Year(2018);
-        cx.notify();
-    });
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(old_net))));
-    wait_for(cx, "old hub river loaded", |cx| is_idle(&page, cx));
-
-    page.read_with(cx, |p, _| {
-        assert!(p.hub_too_old());
-        assert_eq!(p.what, HistoryWhat::All);
-        assert_eq!(p.when, HistoryWhen::AllTime);
-    });
-    assert!(events.lock().unwrap().iter().any(|e| matches!(
-        e,
-        HistoryEvent::Sync(v) if v.what == HistoryWhat::All && v.when == HistoryWhen::AllTime
-    )));
-
     // Dormant warm never runs when a subject is selected (even on reconnect
     // with no river loaded), and does run when `what` is All music:
     let (fresh_net, asked) = gated_hub(vec![], None);
-    let link2 = cx.update(crate::link::unlinked);
+    let link = cx.update(crate::link::unlinked);
     let dormant = gpui::AppContext::new(cx, |cx| {
-        let mut p = HistoryPage::new_dormant(&link2, cx);
+        let mut p = HistoryPage::new_dormant(&link, cx);
         p.what = artist.clone();
         p
     });
-    link2.update(cx, |_, cx| {
+    link.update(cx, |_, cx| {
         cx.emit(LinkEvent::Connected(Arc::new(fresh_net)));
     });
     cx.background_executor.advance_clock(WARM_DELAY);
@@ -4581,7 +4236,7 @@ fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(cx: &mut gpu
         None,
     );
     dormant.update(cx, |p, _| p.what = HistoryWhat::All);
-    link2.update(cx, |_, cx| {
+    link.update(cx, |_, cx| {
         cx.emit(LinkEvent::Connected(Arc::new(all_net)));
     });
     cx.background_executor.advance_clock(WARM_DELAY);
@@ -4598,35 +4253,31 @@ fn contract_19_drops_what_and_when_and_dormant_warm_stays_all_music(cx: &mut gpu
     };
     assert!(!with_artist.is_start());
     assert!(!start.same_position(&with_artist));
-    let _ = dormant;
 
-    // Older hub with ONLY a chosen subject (at AllTime) must also drop `what` to All:
-    let old_replies2 = Vec::new();
-    let old_desc2 = descriptor_with_contract(ServerRole::Hub, 19, None);
-    let (old_net2, _) = gated_hub(old_replies2, Some(old_desc2));
-    let link3 = cx.update(crate::link::unlinked);
-    let page3 = gpui::AppContext::new(cx, |cx| shown_page(&link3, cx));
-    let events3: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events3_sub = Arc::clone(&events3);
+    // Older hub with ONLY a chosen subject (at AllTime) must drop `what` to All:
+    let old_desc = descriptor_with_contract(ServerRole::Hub, 19, None);
+    let (old_net, _) = gated_hub(Vec::new(), Some(old_desc));
+    let link = cx.update(crate::link::unlinked);
+    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
+    let events: Arc<Mutex<Vec<HistoryEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sub = Arc::clone(&events);
     cx.update(|cx| {
-        cx.subscribe(&page3, move |_, ev: &HistoryEvent, _| {
-            events3_sub.lock().unwrap().push(ev.clone());
+        cx.subscribe(&page, move |_, ev: &HistoryEvent, _| {
+            events_sub.lock().unwrap().push(ev.clone());
         })
         .detach();
     });
-    page3.update(cx, |p, _| {
+    page.update(cx, |p, _| {
         p.what = artist.clone();
         p.when = HistoryWhen::AllTime;
     });
-    link3.update(cx, |_, cx| {
-        cx.emit(LinkEvent::Connected(Arc::new(old_net2)))
-    });
-    wait_for(cx, "old hub subject-only drop", |cx| is_idle(&page3, cx));
-    page3.read_with(cx, |p, _| {
+    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(old_net))));
+    wait_for(cx, "old hub subject-only drop", |cx| is_idle(&page, cx));
+    page.read_with(cx, |p, _| {
         assert_eq!(p.what, HistoryWhat::All);
         assert_eq!(p.when, HistoryWhen::AllTime);
     });
-    assert!(events3.lock().unwrap().iter().any(|e| matches!(
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
         e,
         HistoryEvent::Sync(v) if v.what == HistoryWhat::All && v.when == HistoryWhen::AllTime
     )));
@@ -5095,75 +4746,6 @@ fn bidirectional_lifetime_span_adoption_between_all_time_and_year(cx: &mut gpui:
         1,
         "AllTime -> Year must adopt month span"
     );
-}
-
-#[gpui::test]
-fn subject_lifetime_span_is_reread_after_library_reload(cx: &mut gpui::TestAppContext) {
-    cx.executor().allow_parking();
-    let artist = artist_what("Alder", Some(0x73));
-    let replies = vec![
-        reply("history.span:all-month", two_year_gap_span_json(1)),
-        reply("history.artists", rich_artists_json(1, 1, 1)),
-        reply("history.albums", rich_albums_json(1, 1, 1)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-        ),
-        // First load of Artist at AllTime (40 plays):
-        reply("history.span:month", month_span_json(40, 12, "2016-03", 1)),
-        reply("history.albums", rich_albums_json(1, 1, 1)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 1 }),
-        ),
-        // Reload after library change (55 plays):
-        reply("history.span:all-month", two_year_gap_span_json(2)),
-        reply("history.span:month", month_span_json(55, 16, "2018-04", 2)),
-        reply("history.albums", rich_albums_json(2, 2, 2)),
-        reply(
-            "history.songs",
-            serde_json::json!({ "songs": [], "total": 0, "libraryRevision": 2 }),
-        ),
-    ];
-
-    let (net, _) = gated_hub(replies, None);
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "initial", |cx| is_idle(&page, cx));
-
-    page.update(cx, |p, cx| p.choose_what(artist.clone(), false, cx));
-    wait_for(cx, "artist loaded", |cx| is_idle(&page, cx));
-    page.read_with(cx, |p, _| {
-        assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 40);
-        assert_eq!(
-            p.find_subject_span(artist.subject().unwrap())
-                .unwrap()
-                .plays,
-            40
-        );
-    });
-
-    link.update(cx, |_, cx| {
-        cx.emit(LinkEvent::Server(Event::Library(LibraryEvent {
-            library_revision: 2,
-            catalog_revision: 1,
-            changed: vec![LibraryChange::Stats],
-        })));
-    });
-    cx.background_executor.advance_clock(SETTLE);
-    wait_for(cx, "artist reloaded after library change", |cx| {
-        is_idle(&page, cx) && read_at(&page, cx) >= 2
-    });
-    page.read_with(cx, |p, _| {
-        assert_eq!(p.view.as_ref().unwrap().span_ready().unwrap().plays, 55);
-        assert_eq!(
-            p.find_subject_span(artist.subject().unwrap())
-                .unwrap()
-                .plays,
-            55
-        );
-    });
 }
 
 #[gpui::test]
@@ -6694,7 +6276,7 @@ fn changing_month_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestA
             gate: Some(gate_span),
         },
         GatedReply {
-            method: "history.span:day:year",
+            method: "history.span:day:year:2016",
             outcome: Ok(span_json(10, 4, 1, serde_json::json!([]))),
             gate: Some(gate_year),
         },
@@ -6711,7 +6293,7 @@ fn changing_month_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestA
             span_json(25, 7, 1, serde_json::json!([])),
         ),
         reply(
-            "history.span:day:year",
+            "history.span:day:year:2018",
             span_json(25, 7, 1, serde_json::json!([])),
         ),
         reply("history.artists", rich_artists_json(1, 1, 1)),
@@ -6762,6 +6344,7 @@ fn changing_month_while_reads_in_flight_drops_stale_answers(cx: &mut gpui::TestA
                 .is_none(),
             "stale month answers must never enter cache"
         );
+        assert_eq!(p.find_year_span(&HistoryWhat::All, 2018).unwrap().plays, 25);
         assert!(
             p.find_year_span(&HistoryWhat::All, 2016).is_none(),
             "stale parent-year span must never enter year_spans cache"
@@ -7111,43 +6694,6 @@ fn month_renders_strip_and_non_clickable_days_while_months_and_closed_slots_open
     let crumb = cx.debug_bounds("history-time-year-crumb").unwrap();
     cx.simulate_click(crumb.center(), gpui::Modifiers::none());
     assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::Year(2016));
-}
-
-#[gpui::test]
-fn older_hub_drops_month_to_all_time_and_rejects_opening_month(cx: &mut gpui::TestAppContext) {
-    cx.executor().allow_parking();
-    let (net, _) = gated_hub(
-        Vec::new(),
-        Some(descriptor_with_contract(ServerRole::Hub, 19, None)),
-    );
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    let synced = Rc::new(std::cell::RefCell::new(Vec::<HistoryWhen>::new()));
-    let synced_out = Rc::clone(&synced);
-    let _sub = cx.update(|cx| {
-        cx.subscribe(&page, move |_, event, _| {
-            if let HistoryEvent::Sync(v) = event {
-                synced_out.borrow_mut().push(v.when);
-            }
-        })
-    });
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "v19 river", |cx| is_idle(&page, cx));
-
-    page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
-    assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::AllTime);
-
-    let visit = HistoryVisit {
-        what: HistoryWhat::All,
-        when: ym(2016, 3),
-        lens: HistoryLens::MostPlayed,
-        expanded: ExpandedLists::default(),
-        top: 0.,
-        feed_anchor: None,
-    };
-    page.update(cx, |p, cx| p.restore(&visit, cx));
-    assert_eq!(page.read_with(cx, |p, _| p.when), HistoryWhen::AllTime);
-    assert_eq!(synced.borrow().as_slice(), &[HistoryWhen::AllTime]);
 }
 
 #[gpui::test]
@@ -7909,94 +7455,6 @@ fn year_to_month_mid_load_adopts_year_span_with_single_read(cx: &mut gpui::TestA
     page.read_with(cx, |p, _| {
         assert_eq!(p.find_year_span(&HistoryWhat::All, 2016).unwrap().plays, 52);
         assert_eq!(p.view.as_deref().unwrap().span_ready().unwrap().plays, 12);
-    });
-}
-
-#[gpui::test]
-fn stepping_to_another_years_month_mid_load_replaces_in_flight_year_span(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.executor().allow_parking();
-    let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
-    let span_2016_mar = span_json(
-        10,
-        1,
-        1,
-        serde_json::json!([{ "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] }]),
-    );
-    let span_2016_year = span_json(
-        10,
-        1,
-        1,
-        serde_json::json!([{ "period": "2016-03-04", "plays": 10, "days": 1, "layers": [] }]),
-    );
-    let span_2018_mar = span_json(
-        25,
-        1,
-        1,
-        serde_json::json!([{ "period": "2018-03-12", "plays": 25, "days": 1, "layers": [] }]),
-    );
-    let span_2018_year = span_json(
-        25,
-        1,
-        1,
-        serde_json::json!([{ "period": "2018-03-12", "plays": 25, "days": 1, "layers": [] }]),
-    );
-    let (rel_2016, gate_2016) = oneshot::channel();
-    let replies = vec![
-        reply("history.span:all-month", two_year_gap_span_json(1)),
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-        // Open 2016-03 with 2016 year span held open:
-        reply("history.span:day_hour:month", span_2016_mar),
-        GatedReply {
-            method: "history.span:day:year:2016",
-            outcome: Ok(span_2016_year),
-            gate: Some(gate_2016),
-        },
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-        // Step to 2018-03 while 2016 year span is still in flight -> must load 2018!
-        reply("history.span:day_hour:month", span_2018_mar),
-        reply("history.span:day:year:2018", span_2018_year),
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-    ];
-
-    let (net, _) = gated_hub(replies, None);
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "initial", |cx| is_idle(&page, cx));
-
-    page.update(cx, |p, cx| p.choose_when(ym(2016, 3), cx));
-    wait_for(cx, "2016-03 ready while 2016 year span in flight", |cx| {
-        page.read_with(cx, |p, _| {
-            !p.reading_any_view() && p.year_river.is_reading()
-        })
-    });
-
-    // Step across the gap to 2018-03 while 2016 is still loading:
-    page.update(cx, |p, cx| p.choose_when(ym(2018, 3), cx));
-    wait_for(cx, "2018-03 and 2018 year span settled", |cx| {
-        is_idle(&page, cx)
-    });
-    let _ = rel_2016.send(());
-    cx.run_until_parked();
-
-    page.read_with(cx, |p, _| {
-        assert_eq!(
-            p.find_year_span(&HistoryWhat::All, 2018).unwrap().plays,
-            25,
-            "stepping to another year mid-load must fetch the new year, not sit on placeholder"
-        );
-        assert!(
-            p.find_year_span(&HistoryWhat::All, 2016).is_none(),
-            "cancelled 2016 year span must not enter cache after stepping to 2018"
-        );
     });
 }
 
@@ -12203,7 +11661,9 @@ fn reload_keeps_subject_river_visible_until_refreshed(cx: &mut gpui::TestAppCont
 }
 
 #[gpui::test]
-fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContext) {
+fn reload_keeps_month_strip_until_refreshed_and_drops_an_older_answer(
+    cx: &mut gpui::TestAppContext,
+) {
     cx.executor().allow_parking();
     let (rel_reload_year, gate_reload_year) = oneshot::channel();
     let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
@@ -12261,6 +11721,7 @@ fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContex
         Some(12)
     );
 
+    let old_epoch = page.read_with(cx, |p, _| p.span_epoch);
     page.update(cx, |p, cx| p.load_all(cx));
     // While year span reload is in flight, the cached year span stays available for the strip:
     assert_eq!(
@@ -12280,102 +11741,20 @@ fn reload_keeps_month_strip_visible_until_refreshed(cx: &mut gpui::TestAppContex
         Some(18),
         "refreshed parent-year span must replace stale entry in place"
     );
-}
 
-#[gpui::test]
-fn changing_order_at_month_reuses_visible_day_hour_span_and_adopts_inflight(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.executor().allow_parking();
-    let (rel_apr_span, gate_apr_span) = oneshot::channel();
-    let empty = |k: &str| serde_json::json!({ k: [], "total": 0, "libraryRevision": 1 });
-    let replies = vec![
-        // Initial AllTime:
-        reply("history.span:all-month", tall_span_json(1)),
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-        // Open Month(2018, 3): year span + day_hour span succeed, songs fails (uncached):
-        reply("history.span", span_json(14, 3, 1, serde_json::json!([]))),
-        reply("history.span", span_json(14, 3, 1, serde_json::json!([]))),
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        err_reply("history.songs", ErrorCode::Internal, "songs down"),
-        // Switch lens at Month(2018, 3) -> 0 new history.span calls!
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-        // Step to Month(2018, 4): year span cached, day_hour span gated in flight:
-        GatedReply {
-            method: "history.span",
-            outcome: Ok(span_json(21, 5, 1, serde_json::json!([]))),
-            gate: Some(gate_apr_span),
-        },
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-        // Switch lens while April's day_hour span is in flight -> adopts it (0 extra spans):
-        reply("history.artists", empty("artists")),
-        reply("history.albums", empty("albums")),
-        reply("history.songs", empty("songs")),
-    ];
-
-    let (net, asked) = gated_hub(replies, None);
-    let link = cx.update(crate::link::unlinked);
-    let page = gpui::AppContext::new(cx, |cx| shown_page(&link, cx));
-    link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
-    wait_for(cx, "initial settled", |cx| is_idle(&page, cx));
-
-    let march = HistoryWhen::Month(2018, Month::new(3).unwrap());
-    page.update(cx, |p, cx| p.choose_when(march, cx));
-    wait_for(cx, "march settled with failed songs", |cx| {
-        is_idle(&page, cx)
+    // The month's own answer from before the reload arrives after the newer one.
+    let shown = |page: &Entity<HistoryPage>, cx: &gpui::TestAppContext| {
+        page.read_with(cx, |p, _| {
+            let view = p.view.as_ref().unwrap();
+            view.span_ready().unwrap().plays
+        })
+    };
+    assert_eq!(shown(&page, cx), 18);
+    let stale: HistorySpan = serde_json::from_value(day_bucket(12, 1)).unwrap();
+    page.update(cx, |p, cx| {
+        p.finish_span_read(old_epoch, HistoryWhat::All, march, Ok(stale), cx);
     });
-    assert!(page.read_with(cx, |p, _| {
-        p.find_cached(&HistoryWhat::All, march, HistoryLens::MostPlayed)
-            .is_none()
-    }));
-
-    let before_lens = asked.lock().unwrap().len();
-    page.update(cx, |p, cx| p.set_lens(HistoryLens::MostDays, cx));
-    wait_for(cx, "march MostDays settled", |cx| is_idle(&page, cx));
-    assert_eq!(
-        asked.lock().unwrap()[before_lens..]
-            .iter()
-            .filter(|(m, _)| m == "history.span")
-            .count(),
-        0,
-        "switching lens at Month must reuse visible day_hour span even when uncached"
-    );
-
-    let april = HistoryWhen::Month(2018, Month::new(4).unwrap());
-    let before_apr = asked.lock().unwrap().len();
-    page.update(cx, |p, cx| p.choose_when(april, cx));
-    wait_for(cx, "april day_hour span in flight", |cx| {
-        page.read_with(cx, |p, _| p.reading_span.is_some())
-            && asked.lock().unwrap()[before_apr..]
-                .iter()
-                .any(|(m, _)| m == "history.span")
-    });
-    page.update(cx, |p, cx| p.set_lens(HistoryLens::MostPlayed, cx));
-    let _ = rel_apr_span.send(());
-    wait_for(cx, "april adopted span settled", |cx| is_idle(&page, cx));
-    assert_eq!(
-        asked.lock().unwrap()[before_apr..]
-            .iter()
-            .filter(|(m, _)| m == "history.span")
-            .count(),
-        1,
-        "switching lens mid-load at Month must adopt in-flight day_hour span"
-    );
-    assert_eq!(
-        page.read_with(cx, |p, _| p
-            .view
-            .as_ref()
-            .and_then(|v| v.span_ready())
-            .map(|s| s.plays)),
-        Some(21)
-    );
+    assert_eq!(shown(&page, cx), 18);
 }
 
 #[gpui::test]

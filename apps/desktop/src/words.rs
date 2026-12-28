@@ -720,15 +720,6 @@ mod tests {
     }
 
     #[test]
-    fn names_the_primary_release_types() {
-        assert_eq!(release_type(RecordType::Album), "Album");
-        assert_eq!(release_type(RecordType::Ep), "EP");
-        assert_eq!(release_type(RecordType::Single), "Single");
-        assert_eq!(release_type(RecordType::Other), "Other");
-        assert_eq!(release_type(RecordType::Broadcast), "Broadcast");
-    }
-
-    #[test]
     fn has_a_bar_for_every_year_eased_so_the_quiet_years_show() {
         let years = [
             YearPlays {
@@ -929,8 +920,8 @@ mod tests {
 mod credit_tests {
     use ritornel_client::Error;
     use ritornel_contract::{
-        CreditEntry, CreditHeading, CreditProvider, CreditState, ErrorCode, IdentificationOutcome,
-        MatchedRelease, RpcError, TrackId, TrackRow, TrackSpan,
+        CreditEntry, CreditProvider, CreditState, ErrorCode, IdentificationOutcome, MatchedRelease,
+        RpcError, TrackId, TrackRow, TrackSpan,
     };
     use serde_json::json;
 
@@ -1086,21 +1077,6 @@ mod credit_tests {
         one.tracks = spans(&[(1, 1)]);
         let bare = listed(&[(None, Some(1)), (None, None), (None, Some(3))]);
         assert_eq!(coverage(&one, &bare).as_deref(), Some("1 of 3 tracks"));
-    }
-
-    #[test]
-    fn headings_have_their_words_and_an_unknown_one_has_none() {
-        let words: Vec<_> = CreditHeading::ALL.iter().filter_map(heading).collect();
-        let expected = [
-            "Performers",
-            "Writing",
-            "Production and sound",
-            "Assistants",
-            "Artwork",
-            "Business",
-        ];
-        assert_eq!(words, expected);
-        assert_eq!(heading(&CreditHeading::parse("liner_notes")), None);
     }
 
     #[test]

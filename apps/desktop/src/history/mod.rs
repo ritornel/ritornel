@@ -462,7 +462,6 @@ impl HistoryWhen {
     }
 }
 
-/// Section heading and lowercase error noun for the finer time list below a level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FinerUnit {
     pub heading: &'static str,
@@ -2130,7 +2129,6 @@ impl HistoryPage {
         cx.notify();
     }
 
-    /// Handles keyboard input on History (scrolling keys).
     pub(crate) fn key(&mut self, keys: &Keystroke, cx: &mut Context<Self>) -> bool {
         self.scroll.update(cx, |s, cx| s.scroll_key(keys, cx))
     }

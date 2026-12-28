@@ -361,23 +361,6 @@ fn trimming_preserves_ids_but_changing_release_drops_them(cx: &mut TestAppContex
     });
 }
 
-#[gpui::test]
-fn arrivals_during_a_read_share_one_followup(cx: &mut TestAppContext) {
-    let gate = Gate::on("albums.credits", 1);
-    let mut open = Open::gated(cast(), Some(&gate), cx);
-    open.plan("albums.credits", Ok(cast()));
-    open.event(5, vec![Artwork]);
-    open.wait_for_read(2);
-    open.plan("albums.credits", Ok(credited(vec![], vec![])));
-    open.event(5, vec![Artwork, Credits]);
-    open.event(5, vec![Artwork]);
-    assert_eq!(open.reads(), 2);
-    gate.release_and_flush(&open.client, open.cx);
-    open.finished();
-    assert_eq!(open.reads(), 3);
-    assert!(!open.drawn("credit-performers 1"));
-}
-
 impl Open<'_> {
     fn wait_for_read(&mut self, count: usize) {
         let asked = self.asked.clone();

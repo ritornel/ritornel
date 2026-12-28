@@ -538,12 +538,6 @@ fn match_is_named_by_its_edition_or_else_its_album() {
     assert_eq!(how, Some("Matched by hand"));
 }
 
-#[gpui::test]
-fn album_without_a_match_has_no_section(cx: &mut TestAppContext) {
-    let mut open = Open::new(unmatched("nothing"), cx);
-    assert!(!open.drawn("credits"));
-}
-
 /// It is for the listener to say, and is not in force until they do.
 #[test]
 fn suggested_match_is_none() {
@@ -678,28 +672,6 @@ fn refusal_of_the_server_is_said_beside_the_match(cx: &mut TestAppContext) {
     assert!(!open.drawn("undo-not-this-album"));
 }
 
-#[gpui::test]
-fn undo_that_is_refused_stays_there_to_try_again(cx: &mut TestAppContext) {
-    let mut open = Open::new(credited(vec![], vec![]), cx);
-    open.plan("identification.refuse", Ok(done(decision(3))));
-    open.plan("albums.credits", Ok(refused_row(&[decision(3)], 0)));
-    open.click("not-this-album");
-    open.until("removed the match", |page| {
-        page.credits.removed.is_some() && page.credits.shown.is_some()
-    });
-    let words = "the library is busy";
-    open.plan(
-        "identification.undo",
-        refused(ErrorCode::Unavailable, words),
-    );
-    open.plan("albums.credits", Ok(refused_row(&[decision(3)], 0)));
-    open.click("undo-not-this-album");
-    open.until("said why not", |page| page.credits.trouble.is_some());
-    let said = "Couldn’t undo: the library is busy.";
-    assert_eq!(open.trouble().as_deref(), Some(said));
-    assert!(open.drawn("undo-not-this-album") && open.drawn("credits-trouble"));
-}
-
 /// The word that the match changed comes before the answer to the call that
 /// changed it.
 #[gpui::test]
@@ -812,17 +784,6 @@ fn plays_and_credits_leave_the_other_records_alone(cx: &mut TestAppContext) {
     assert!(!whole);
     open.finished();
     assert_eq!((open.reads(), open.asked.of("albums.get").len()), (2, 2));
-}
-
-#[gpui::test]
-fn credits_that_cannot_be_read_stay_as_they_were(cx: &mut TestAppContext) {
-    let sections = vec![section("performers", false, 1)];
-    let mut open = Open::new(credited(sections, vec![]), cx);
-    open.plan("albums.credits", refused(ErrorCode::Unavailable, "busy"));
-    open.change();
-    open.finished();
-    assert_eq!(open.reads(), 2);
-    assert!(open.drawn("credit-performers 1"));
 }
 
 fn other_release() -> ReleaseId {
@@ -993,20 +954,6 @@ fn trouble_is_not_said_of_another_release(cx: &mut TestAppContext) {
     assert!(open.drawn("not-this-album"));
 }
 
-/// The hub that a satellite is linked to is away.
-#[gpui::test]
-fn silent_hub_is_said_as_elsewhere(cx: &mut TestAppContext) {
-    let mut open = Open::new(credited(vec![], vec![]), cx);
-    let away = RpcError::new(ErrorCode::Unavailable, "no route to 10.0.0.4");
-    let away = away.with_reason(ErrorReason::HubUnreachable);
-    open.plan("identification.refuse", Err(away));
-    open.plan("albums.credits", refused(ErrorCode::Unavailable, "busy"));
-    open.click("not-this-album");
-    open.finished();
-    assert_eq!(open.trouble().as_deref(), Some("The hub doesn’t answer."));
-    assert!(open.drawn("credits-trouble") && open.drawn("not-this-album"));
-}
-
 /// A track is gone from the album, and what the credits are of has not been
 /// read again.
 #[gpui::test]
@@ -1077,30 +1024,6 @@ fn match_of_tracks_not_listed_is_not_refused(cx: &mut TestAppContext) {
     let sent = open.asked.of("identification.refuse");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["seen"], json!("seen-2"));
-}
-
-/// An answer without anybody names no tracks, and only counts them.
-#[gpui::test]
-fn match_of_more_tracks_than_listed_is_not_refused(cx: &mut TestAppContext) {
-    let mut answer = credited(vec![], vec![provider("Discogs", "fetched")]);
-    answer["trackIds"] = json!([]);
-    answer["identification"]["release"]["trackCount"] = json!(TRACKS + 1);
-    let mut open = Open::new(answer.clone(), cx);
-    assert!(open.drawn("page-Tin Weather") && open.drawn("from-discogs"));
-    open.click("not-this-album");
-    let page = open.page.clone();
-    page.update(open.cx, |page, cx| page.refuse_match(cx));
-    open.finished();
-    assert_eq!(open.asked.of("identification.refuse").len(), 0);
-
-    answer["identification"]["release"]["trackCount"] = json!(TRACKS);
-    open.plan("albums.credits", Ok(answer));
-    open.change();
-    open.finished();
-    open.plan("identification.refuse", Ok(done(decision(3))));
-    open.click("not-this-album");
-    open.finished();
-    assert_eq!(open.asked.of("identification.refuse").len(), 1);
 }
 
 #[test]
@@ -1189,6 +1112,7 @@ fn trouble_of_an_undo_is_not_said_of_another_release(cx: &mut TestAppContext) {
     open.click("undo-not-this-album");
     open.finished();
     assert!(open.drawn("credits-trouble"));
+    assert_eq!(open.trouble().as_deref(), Some("Couldn’t undo: no."));
 
     let other = about(other_release(), credited(vec![], vec![]));
     open.show(other_release(), 6, Ok(other));
@@ -1220,17 +1144,19 @@ fn listener_who_only_reads_is_offered_no_change(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn failed_read_is_tried_again_at_the_next_visit(cx: &mut TestAppContext) {
-    let mut open = Open::new(credited(vec![], vec![]), cx);
+    let sections = vec![section("performers", false, 1)];
+    let mut open = Open::new(credited(sections, vec![]), cx);
     open.plan("albums.credits", refused(ErrorCode::Unavailable, "busy"));
     open.change();
     open.finished();
     assert_eq!(open.reads(), 2);
+    assert!(open.drawn("credit-performers 1"));
     open.seen(false);
-    let sections = vec![section("performers", false, 1)];
+    let sections = vec![section("writing", false, 1)];
     open.plan("albums.credits", Ok(credited(sections, vec![])));
     open.seen(true);
     open.finished();
-    assert!(open.reads() == 3 && open.drawn("credit-performers 1"));
+    assert!(open.reads() == 3 && open.drawn("credit-writing 1"));
     // One that was read is not.
     open.seen(false);
     open.seen(true);

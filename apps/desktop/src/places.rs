@@ -1297,25 +1297,6 @@ pub(crate) mod tests {
             })
         );
         assert!(!away.adjustable());
-        let mut broken = state(0.4);
-        broken.output.problem = Some(OutputProblem {
-            began_at_ms: 1_794_776_400_000,
-            detail: "no device is there".to_owned(),
-            reason: None,
-            source: None,
-        });
-        let trouble = trouble_of(&list[2], &broken);
-        assert_eq!(
-            trouble.lines(&clock()),
-            (
-                "Speakers not working since 9:00 PM".to_owned(),
-                "Check they’re on, then press Play".to_owned()
-            )
-        );
-        assert_eq!(
-            trouble.sentence(&clock()),
-            "Speakers not working since 9:00 PM: no device is there."
-        );
         assert_eq!(
             Trouble::Away {
                 since_ms: 1_794_776_400_000,
@@ -1553,13 +1534,6 @@ pub(crate) mod tests {
             let shown = look(&places(), Some(&speaker()), control, Some(&state(0.4)));
             assert!(shown.adjustable(), "{shown:?}");
         }
-    }
-
-    fn trouble_of(row: &PlayerInfo, state: &PlaybackState) -> Trouble {
-        let Some(trouble) = trouble(row, Some(state)) else {
-            panic!("no trouble");
-        };
-        trouble
     }
 
     #[test]

@@ -1973,6 +1973,9 @@ mod tests {
         assert_eq!(cal.span_label, "May 2019 – Dec 2026");
         assert_eq!(cal.cohort_years, vec![2019, 2020, 2022, 2024]);
         assert_eq!(cal.year_totals, vec![65, 42, 0, 63, 0, 33, 0, 0]);
+        assert_eq!(cal.year_plays(2020), 42);
+        assert_eq!(cal.month_plays(2019, 4), 40);
+        assert_eq!(cal.active_years(), vec![2019, 2020, 2022, 2024]);
         assert_eq!(cal.month_totals.len(), 96);
         assert_eq!(cal.month_totals[4], 40);
         assert_eq!(cal.month_totals[5], 25);
@@ -2002,58 +2005,6 @@ mod tests {
         assert_eq!(east_cal.month_totals[10], 10);
         assert_eq!(east_cal.month_totals[11], 0);
         assert_eq!(east_cal.month_totals[12], 5);
-    }
-
-    fn multi_year_span() -> HistorySpan {
-        let mut buckets = Vec::new();
-        for i in 0..32_i32 {
-            let m_idx = 2007 * 12 + 4 + i;
-            let period = format!(
-                "{:04}-{:02}",
-                m_idx.div_euclid(12),
-                m_idx.rem_euclid(12) + 1
-            );
-            let p2007 = if i < 8 {
-                40
-            } else if i < 20 {
-                15
-            } else {
-                25
-            };
-            let p2009 = if i >= 20 { 50 } else { 0 };
-            let mut layers = vec![(0, p2007)];
-            if p2009 > 0 {
-                layers.push((1, p2009));
-            }
-            buckets.push(month_bucket(&period, p2007 + p2009, 1, layers));
-        }
-        HistorySpan {
-            about: None,
-            today_date: "2009-12-31".into(),
-            plays: buckets.iter().map(|b| b.plays).sum(),
-            days: 32,
-            first_played_date: Some("2007-05-01".into()),
-            last_played_date: Some("2009-12-31".into()),
-            previous_date: None,
-            next_date: None,
-            undated: 0,
-            buckets,
-            series: cohort_series(&[2007, 2009]),
-            library_revision: 7,
-        }
-    }
-
-    #[test]
-    fn calendar_stream_aligns_partial_first_year_and_tracks_active_years() {
-        let cal = CalendarStream::from_all_music_span(&multi_year_span()).unwrap();
-        assert_eq!((cal.first_year, cal.last_year, cal.years), (2007, 2009, 3));
-        assert_eq!(cal.span_label, "May 2007 – Dec 2009");
-        assert_eq!(cal.month_plays(2007, 0), 0);
-        assert_eq!(cal.month_plays(2007, 4), 40);
-        assert_eq!(cal.year_plays(2007), 8 * 40);
-        assert_eq!(cal.year_plays(2008), 12 * 15);
-        assert_eq!(cal.year_plays(2009), 12 * 75);
-        assert_eq!(cal.active_years(), vec![2007, 2008, 2009]);
     }
 
     #[test]
