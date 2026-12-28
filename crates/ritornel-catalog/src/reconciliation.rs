@@ -14,10 +14,12 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::artist_ids::{ArtistReader, RELEASE};
-use crate::credit_store::{Document, Said, Subject, document, matches, unpacked};
+use crate::credit_store::{
+    Document, MatchIds, Said, Subject, document, held_parts, matches, unpacked,
+};
 use crate::curation_store::{DecisionKind, insert_row, resolved_releases_by_item};
 use crate::identification::{Evidence, Releases, public_id};
-use crate::identification_store::decision_about;
+use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
 use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo};
@@ -62,6 +64,16 @@ pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Err
 /// of the document that they were read from.
 pub(crate) type CreditCache = HashMap<String, (i64, Vec<CreditedArtist>)>;
 
+fn matched_at(ids: MatchIds) -> Matched {
+    let of = |id: Option<Identifier>, scheme: &str| {
+        id.filter(|id| id.scheme == scheme).map(|id| id.value)
+    };
+    Matched {
+        release: of(ids.edition, RELEASE),
+        album: of(ids.album, RELEASE_GROUP),
+    }
+}
+
 /// Gives the library what its releases are matched to, and who those are by.
 /// Documents that were read before are not read again.
 pub(crate) fn load(
@@ -70,18 +82,9 @@ pub(crate) fn load(
     cache: &mut CreditCache,
     library: &mut Library,
 ) -> Result<(), Error> {
-    let of = |id: Option<Identifier>, scheme: &str| {
-        id.filter(|id| id.scheme == scheme).map(|id| id.value)
-    };
     library.matched = matches(connection)?
         .into_iter()
-        .map(|(release, ids)| {
-            let matched = Matched {
-                release: of(ids.edition, RELEASE),
-                album: of(ids.album, RELEASE_GROUP),
-            };
-            (ReleaseKey::from_raw(release), matched)
-        })
+        .map(|(release, ids)| (ReleaseKey::from_raw(release), matched_at(ids)))
         .collect();
     let releases = library.matched.values();
     let releases = releases.filter_map(|of| of.release.clone());
@@ -201,6 +204,8 @@ pub struct SetPart {
     pub edition: Option<String>,
     /// The match with its tracks, where it was not a listener that chose it.
     pub matched: Option<Candidate>,
+    /// Whether it is only suggested, as the release has other discs of audio.
+    pub is_held: bool,
     /// What its files say.
     pub evidence: Evidence,
     /// The rows of each of those files and its copies.
@@ -249,14 +254,27 @@ fn audio_source(
 }
 
 /// The releases that share an album with another by their matches, for discs of one
-/// release to be found among them.
-fn set_parts(connection: &Connection, resident: &ResidentCatalog) -> Result<Vec<SetParts>, Error> {
+/// release to be found among them. One that is only suggested to be a disc of a release is
+/// among them when it `stands`.
+fn set_parts(
+    connection: &Connection,
+    resident: &ResidentCatalog,
+    stands: impl Fn(&StoredDecision) -> bool,
+) -> Result<Vec<SetParts>, Error> {
     let library = &resident.library;
+    let mut held = held_parts(connection)?;
+    held.retain(|_, (_, decision)| stands(decision));
+    let held_ids: Vec<_> = held
+        .iter()
+        .map(|(row, (ids, _))| (*row, matched_at(ids.clone())))
+        .collect();
+    let matched = library.matched.iter().map(|(row, of)| (row.raw(), of));
+    let matched = matched.chain(held_ids.iter().map(|(row, of)| (*row, of)));
     let mut albums: BTreeMap<&str, Vec<(i64, Option<&String>)>> = BTreeMap::new();
-    for (release, of) in &library.matched {
+    for (release, of) in matched {
         if let Some(album) = &of.album {
             let releases = albums.entry(album).or_default();
-            releases.push((release.raw(), of.release.as_ref()));
+            releases.push((release, of.release.as_ref()));
         }
     }
     albums.retain(|_, releases| releases.len() > 1);
@@ -288,6 +306,7 @@ fn set_parts(connection: &Connection, resident: &ResidentCatalog) -> Result<Vec<
                 release,
                 edition: edition.cloned(),
                 matched: decision.and_then(|(decision, _)| decision.matched),
+                is_held: held.contains_key(row),
                 source: audio_source(connection, &every, is_rip)?,
                 folders: on
                     .get(row)
@@ -352,10 +371,14 @@ impl ResidentCatalog {
 }
 
 impl Catalog {
-    /// The releases that may be discs of one another, in groups of one album.
-    pub fn set_parts(&self) -> Result<Vec<SetParts>, Error> {
+    /// The releases that may be discs of one another, in groups of one album. `stands` says
+    /// whether a match that is only held as a part of a set would be attached otherwise.
+    pub fn set_parts(
+        &self,
+        stands: impl Fn(&StoredDecision) -> bool,
+    ) -> Result<Vec<SetParts>, Error> {
         self.resolver.with_resident(|resident| {
-            self.read_snapshot(|connection| set_parts(connection, resident))
+            self.read_snapshot(|connection| set_parts(connection, resident, stands))
         })
     }
 

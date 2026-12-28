@@ -57,6 +57,7 @@ fn on_discs(edition: &str, album: &str, media: &[&[Song]], place: usize) -> Disc
 
 /// Attaches the release of this title to the one that its disc is said to be of.
 async fn attach(rig: &Rig, title: &str, songs: &[Song], release: DiscRelease) {
+    let release_media = release.media.len();
     let fake = Fake {
         discs: BTreeMap::from([(disc_id(songs), vec![release])]),
         ..Fake::default()
@@ -65,7 +66,10 @@ async fn attach(rig: &Rig, title: &str, songs: &[Song], release: DiscRelease) {
     let mut releases = read.releases.into_iter();
     let (id, evidence) = releases.find(|(_, of)| of.album.names[0] == title).unwrap();
     let decision = decided(&evidence, &fake).await;
-    assert_eq!(decision.outcome, DecisionOutcome::Attached, "{title}");
+    // With another disc of audio it is left to the listener, or to its other discs.
+    let is_part = release_media > 1;
+    assert_eq!(decision.is_held_as_part(), is_part, "{title}");
+    assert_eq!(decision.outcome == DecisionOutcome::Attached, !is_part);
     let stored = rig
         .library
         .store_decisions(read.mark, BTreeMap::from([(id, decision)]).into());
@@ -379,7 +383,7 @@ mod disc_sets {
             write(&mut rig, &format!("{BONUS}/{number}.mp3"), &mp3(4, &tags));
         }
         rig.scan();
-        let both = |rig: &Rig| rig.library.set_parts().unwrap();
+        let both = |rig: &Rig| rig.library.set_parts(|_| true).unwrap();
         attach(&rig, "Tin Weather", &FIRST, on_discs("set", "g", &BOTH, 0)).await;
         let night = super::super::by_hand::open(&rig)["Night Side"];
         by_hand::choose(&rig.library, 1, night, "set").unwrap();
@@ -803,6 +807,201 @@ mod disc_sets {
         assert!(join(&rig));
         assert_eq!(titles(&rig), ["Tin Weather"]);
         assert_eq!(rig.library.unreconciled().unwrap(), None);
+    }
+
+    /// The decision about the release of this title, changed so and stored again.
+    fn amend(rig: &Rig, title: &str, change: impl FnOnce(&mut StoredDecision)) {
+        let mut read = rig.library.identifiable().unwrap().unwrap();
+        let mut all = read.releases.iter();
+        let id = all.find(|(_, of)| of.album.names[0] == title).unwrap().0;
+        let mut decision = read.decisions.remove(&id).unwrap();
+        change(&mut decision);
+        let all = BTreeMap::from([(id, decision)]).into();
+        assert!(rig.library.store_decisions(read.mark, all).unwrap());
+    }
+
+    fn outcomes(rig: &Rig) -> Vec<DecisionOutcome> {
+        let read = rig.library.identifiable().unwrap().unwrap();
+        read.decisions.values().map(|of| of.outcome).collect()
+    }
+
+    /// What credits are wanted of: matches, and what discs are only suggested to be of.
+    fn wanted(rig: &Rig) -> (usize, Vec<String>) {
+        let read = rig.library.credited().unwrap();
+        let set = Identifier {
+            scheme: MUSICBRAINZ.to_owned(),
+            value: "set".to_owned(),
+        };
+        // An answer about it is waited for as long.
+        let is_wanted = rig.library.is_matched_to(&set).unwrap();
+        assert_eq!(is_wanted, read.parts.iter().any(|of| of.to == set));
+        let parts = read.parts.into_iter().map(|of| of.to.value);
+        (read.albums.len(), parts.collect())
+    }
+
+    #[tokio::test]
+    async fn disc_alone_stays_suggested_until_its_sibling_is_there() {
+        let mut rig = Rig::new();
+        rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+        rig.scan();
+        attach(&rig, "Tin Weather", &FIRST, on_discs("set", "g", &BOTH, 0)).await;
+        // What it is a disc of is asked about, and it is credited by nothing.
+        assert_eq!(wanted(&rig), (0, vec!["set".to_owned()]));
+        describe(&rig, "set", moss_arcade(), &BOTH, true);
+        assert!(!join(&rig));
+        settle(&rig, &attaching(""));
+        assert_eq!(outcomes(&rig), [DecisionOutcome::Suggested]);
+        assert_eq!(sets_stored(&rig), "0");
+        rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
+        rig.scan();
+        let mut bonus = on_discs("set", "g", &BOTH, 1);
+        bonus.title = "Night Side".to_owned();
+        attach(&rig, "Night Side", &SECOND, bonus).await;
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+        assert_eq!(albums(&rig)["Tin Weather"].discs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disc_that_anything_else_holds_is_in_no_set() {
+        for reason in [
+            None,
+            Some("album"),
+            Some("album_type"),
+            Some("artist"),
+            Some("disc_conflict"),
+            Some("download_only"),
+            Some("incomplete_answer"),
+            Some("lengths"),
+            Some("missing_gaps"),
+            Some("performer"),
+            Some("rival"),
+            Some("search_details"),
+            Some("short_release"),
+            Some("sibling_set"),
+            Some("titles"),
+            Some("track_count"),
+            Some("unknown_length"),
+            Some("va_tracks"),
+            Some("version"),
+        ] {
+            let rig = folders([MAIN, BONUS], "Night Side").await;
+            amend(&rig, "Night Side", |of| {
+                of.reason = reason.map(str::to_owned)
+            });
+            assert!(!join(&rig), "{reason:?}");
+            assert_eq!(sets_stored(&rig), "0", "{reason:?}");
+        }
+        // The same word is said of what only looks like some media of a release.
+        for step in ["toc", "search", "file_identifier"] {
+            let rig = folders([MAIN, BONUS], "Night Side").await;
+            amend(&rig, "Night Side", |of| of.step = Some(step.to_owned()));
+            assert!(!join(&rig), "{step}");
+        }
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        amend(&rig, "Night Side", |of| {
+            of.matched.as_mut().unwrap().edition_track_count = None;
+        });
+        assert!(!join(&rig));
+        // Neither is it asked what such a release has on its discs.
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert_eq!(wanted(&rig), (0, vec!["set".to_owned()]));
+        for title in ["Tin Weather", "Night Side"] {
+            amend(&rig, title, |of| of.reason = Some("rival".to_owned()));
+        }
+        assert_eq!(wanted(&rig), (0, Vec::new()));
+    }
+
+    /// Its files may be another disc, which goes before that others are missing.
+    #[tokio::test]
+    async fn disc_without_its_gaps_is_held_for_them() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        let read = rig.library.identifiable().unwrap().unwrap();
+        let mut evidence = read.releases.into_iter().map(|(_, of)| of);
+        let is_first = |of: &Evidence| of.album.names[0] == "Tin Weather";
+        let mut evidence = evidence.find(is_first).unwrap();
+        evidence.discs[0].gapless = true;
+        let release = on_discs("set", "g", &BOTH, 0);
+        let fake = Fake {
+            discs: BTreeMap::from([(disc_id(&FIRST), vec![release])]),
+            ..Fake::default()
+        };
+        let found = decided(&evidence, &fake).await;
+        assert_eq!(found.reason.as_deref(), Some("missing_gaps"));
+        assert!(!found.is_held_as_part());
+    }
+
+    /// The listener's own policy leaves every match to them, and this one with it.
+    #[tokio::test]
+    async fn policy_that_only_asks_makes_no_set_of_suggestions() {
+        let ask = attaching("disc_id.outcome = \"ask\"");
+        for made_by in [attaching("").recorded_version(), ask.recorded_version()] {
+            let rig = folders([MAIN, BONUS], "Night Side").await;
+            for title in ["Tin Weather", "Night Side"] {
+                amend(&rig, title, |of| of.versions.policy = made_by.clone());
+            }
+            assert!(!reconcile(&rig.library, &ask).unwrap());
+            assert_eq!(sets_stored(&rig), "0");
+        }
+        // Nor do suggestions of that policy count for one that attaches.
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        amend(&rig, "Night Side", |of| {
+            of.versions.policy = ask.recorded_version();
+        });
+        assert!(!join(&rig));
+    }
+
+    #[tokio::test]
+    async fn set_that_lacks_a_disc_of_audio_is_not_made() {
+        let three: [&[Song]; 3] = [&FIRST, &SECOND, &super::super::tiers::THIRD];
+        // Unless the other medium has no audio, as that of a film.
+        for (format, is_one) in [("CD", false), ("DVD-Video", true)] {
+            let mut rig = Rig::new();
+            rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+            rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
+            rig.scan();
+            for (at, title) in ["Tin Weather", "Night Side"].into_iter().enumerate() {
+                let mut release = on_discs("set", "g", &three, at);
+                release.title = title.to_owned();
+                release.media[2].format = Some(format.to_owned());
+                attach(&rig, title, three[at], release).await;
+            }
+            describe(&rig, "set", moss_arcade(), &three, false);
+            assert_eq!(join(&rig), is_one, "{format}");
+        }
+    }
+
+    /// Matches of before such were held are suggestions now. They say why, so that they
+    /// make a set also where nothing can be looked up.
+    #[tokio::test]
+    async fn discs_that_were_attached_before_are_a_set_once_demoted() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        for title in ["Tin Weather", "Night Side"] {
+            amend(&rig, title, |of| {
+                (of.outcome, of.reason) = (DecisionOutcome::Attached, None);
+            });
+        }
+        settle(&rig, &attaching(""));
+        assert_eq!(outcomes(&rig), [DecisionOutcome::Suggested; 2]);
+        assert_eq!(wanted(&rig).1, ["set"]);
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+
+        // One whose files say something else by now is demoted for more than that.
+        let mut rig = Rig::new();
+        rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+        rig.scan();
+        attach(&rig, "Tin Weather", &FIRST, on_discs("set", "g", &BOTH, 0)).await;
+        amend(&rig, "Tin Weather", |of| {
+            (of.outcome, of.reason) = (DecisionOutcome::Attached, None);
+        });
+        rip(&mut rig, MAIN, "Tin Weather!", &FIRST, 10);
+        rig.scan();
+        let left = settle(&rig, &attaching("")).unwrap();
+        assert_eq!(
+            (left.outcome, left.reason),
+            (DecisionOutcome::Suggested, None)
+        );
     }
 
     /// The bonus disc has a title of its own, and is among the artist's other albums.

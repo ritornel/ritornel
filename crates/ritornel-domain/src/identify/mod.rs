@@ -840,7 +840,7 @@ impl Candidate {
 
     /// The release with the tracks of these of its media alone, each still in
     /// its place among them.
-    fn part(&self, media: &[usize]) -> Self {
+    pub fn part(&self, media: &[usize]) -> Self {
         let tracks = media.iter().flat_map(|medium| self.places(*medium));
         let tracks = tracks.filter_map(|track| self.tracks.get(track));
         let kept = self.media.iter().enumerate();

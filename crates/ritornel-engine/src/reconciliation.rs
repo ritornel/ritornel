@@ -6,9 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ritornel_catalog::identification_store::StoredDecision;
 use ritornel_catalog::reconciliation::{SetDisc, SetPart, SetParts, StoredSet};
 use ritornel_domain::disc_in_title;
-use ritornel_domain::identify::{Album, Candidate, Identifier, Policy, joint_media};
+use ritornel_domain::identify::{Album, Candidate, Identifier, Outcome, Policy, Step, joint_media};
 use ritornel_domain::normalize::core;
 
 use crate::credit_sources::{RELEASE, credits_in};
@@ -27,12 +28,21 @@ pub fn reconcile(library: &LibraryStore, policy: &Policy) -> Result<bool, Error>
 /// The folders that are together the discs of one release, as far as the matches say.
 pub(crate) fn disc_sets(library: &LibraryStore, policy: &Policy) -> Result<Vec<StoredSet>, Error> {
     let mut sets = Vec::new();
-    for album in library.set_parts()? {
+    for album in library.set_parts(|decision| would_attach(policy, decision))? {
         for parts in packages(&album) {
             sets.extend(set_of(library, policy, &album.album, &parts)?);
         }
     }
     Ok(sets)
+}
+
+/// Whether this policy attaches what is found by a disc's ID, and is the one that this
+/// was decided by, or keeps the matches of that. So nothing but its other discs held it.
+fn would_attach(policy: &Policy, decision: &StoredDecision) -> bool {
+    let made_by = &decision.versions.policy;
+    let is_in_force = *made_by == policy.recorded_version() || policy.keeps_matches_of(made_by);
+    let mut steps = policy.steps();
+    is_in_force && steps.any(|of| matches!(of, Step::DiscId(_)) && of.outcome() == Outcome::Attach)
 }
 
 /// The releases of an album that were kept as one here, by where their files are or
@@ -172,6 +182,10 @@ fn set_of(
         let Some(media) = joint_media(&albums, &release, policy.limits()) else {
             continue;
         };
+        // What held any of them has to be settled by the others.
+        if parts.iter().any(|part| part.is_held) && release.part(&media).missing_audio() {
+            continue;
+        }
         let mut set: Vec<(usize, &DiscOf<'_>)> = media.into_iter().zip(&discs).collect();
         set.sort_by_key(|(medium, _)| *medium);
         let first = set.first().and_then(|(_, disc)| title_stem(disc.part));
@@ -209,6 +223,13 @@ fn program(
         return Ok(None);
     };
     let mut release = candidate(&credits, None);
+    // Which media are no audio is said where the disc was looked up.
+    let on = parts.iter().filter_map(|part| part.matched.as_ref());
+    let is_it = |of: &&Candidate| of.edition.as_ref().is_some_and(|id| id.value == edition);
+    release.non_audio = on
+        .filter(is_it)
+        .flat_map(|of| of.non_audio.clone())
+        .collect();
     if release.media.is_empty() {
         // One stored before its media were. A match that is a part of it has the tracks
         // of that part, and of two media the other has the rest.

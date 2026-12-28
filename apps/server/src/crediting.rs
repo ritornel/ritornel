@@ -608,7 +608,7 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             there.asked.insert(of, asked);
         }
     }
-    let glance = Glance::new(core, &there, &read.albums);
+    let glance = Glance::new(core, &there, read.albums.iter().chain(&read.parts));
     let is_in_view = |album: &Matched| in_view.contains(&album.to);
     let mut asked_first = BTreeSet::new();
     let now = glance.now;
@@ -618,7 +618,9 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             continue;
         };
         let mut ready = Vec::new();
-        for album in &read.albums {
+        // Of what others are a disc of only its own service is asked.
+        let parts = read.parts.iter().filter(|_| !gives_editions(&**source));
+        for album in read.albums.iter().chain(parts) {
             let Some(need) = glance.need(album, key) else {
                 continue;
             };

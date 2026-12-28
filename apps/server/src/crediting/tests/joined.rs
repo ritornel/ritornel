@@ -1,7 +1,8 @@
 //! Artists and albums that are joined by what the lookups found, on a running server.
 
 use super::*;
-use crate::identifying::tests::write_tagged_by;
+use crate::dispatch::corrections::tests::{DISC, write_disc_of};
+use crate::identifying::tests::{rescan, write_tagged_by};
 
 /// Two albums, each by a spelling of one artist, who has one ID at MusicBrainz.
 fn two_spellings() -> Rig {
@@ -92,6 +93,83 @@ async fn artists_are_joined_at_the_next_start_with_nothing_left_to_look_up() {
     assert_eq!(artists(&rig).len(), 2);
     rig.start();
     until("joined them again", || artists(&rig).len() == 1).await;
+    rig.stop().await;
+}
+
+/// A rip of a disc, whose release has another. It is left to the listener, but what the
+/// release has on each is asked for, and once the other disc is there the two are one.
+#[tokio::test]
+async fn discs_that_are_only_suggested_are_put_together_once_both_are_there() {
+    let (musicbrainz, discogs) = (FakeMusicBrainz::start(), FakeDiscogs::start());
+    let lengths = [[75, 120, 90], [900, 1200, 1050]];
+    let mut release = described(1, &["release/1".to_owned()]);
+    release["title"] = json!("Tin Weather");
+    release["release-group"]["title"] = json!("Tin Weather");
+    let track = |number: usize, sectors: u32| {
+        json!({"position": number, "number": number.to_string(), "title": "A Song",
+            "length": sectors * 1000 / 75,
+            "recording": {"id": release_id(10 + sectors), "title": "A Song", "relations": []}})
+    };
+    let by = json!([{"name": "Moss Arcade", "joinphrase": "",
+        "artist": {"id": release_id(9), "name": "Moss Arcade"}}]);
+    release["artist-credit"] = by.clone();
+    release["release-group"]["artist-credit"] = by;
+    // The IDs of discs with tracks of these lengths.
+    let ids = [DISC, "8KwI3xNg7ORQqKz3Gyhxs4jCEJA-"];
+    let media = (1..).zip(lengths.iter().zip(&ids)).map(|(at, (of, id))| {
+        let tracks = (1..)
+            .zip(of)
+            .map(|(number, sectors)| track(number, *sectors));
+        json!({"position": at, "format": "CD", "track-count": 3, "discs": [{"id": id}],
+            "tracks": tracks.collect::<Vec<_>>()})
+    });
+    release["media"] = media.collect();
+    musicbrainz.release(&release_id(1), &release);
+    for id in ids {
+        let reply = json!({"id": id, "releases": [release]});
+        musicbrainz.reply(id, 200, &reply.to_string());
+    }
+    let scratch = Scratch::new();
+    let folder = scratch.path().join("music/Tin Weather");
+    write_disc_of(&folder.join("One"), "Tin Weather", "", lengths[0]);
+    let mut rig = Rig::over(musicbrainz, discogs, scratch, With::Token);
+    rig.start();
+    let fetched = |rig: &Rig| {
+        let parts = rig.read().parts;
+        let of = subject_of("musicbrainz:release", release_id(1));
+        let said = rig
+            .core
+            .with_library(|_, library| library.credit_document(&of));
+        !parts.is_empty() && said.unwrap().unwrap().is_some()
+    };
+    until("asked what the release has", || fetched(&rig)).await;
+    idle(&rig.core).await;
+    // It is no match for all that, so nothing is credited by it or looked for from it.
+    assert_eq!(rig.read().albums.len(), 0);
+    assert_eq!(rig.asked_discogs(), Vec::<String>::new());
+    let pages = |rig: &Rig| {
+        let list = rig.call("albums.list", json!({}));
+        let tiles = list["items"].as_array().unwrap().clone().into_iter();
+        let page = |tile: Value| rig.call("albums.get", json!({ "ref": tile["ref"] }));
+        tiles.map(page).collect::<Vec<_>>()
+    };
+    assert_eq!(pages(&rig).len(), 1);
+
+    write_disc_of(
+        &folder.join("Two"),
+        "Tin Weather (Bonus Disc)",
+        "",
+        lengths[1],
+    );
+    rescan(&rig.core, |method, params| rig.call(method, params)).await;
+    until("one album of two discs", || {
+        let pages = pages(&rig);
+        pages.len() == 1 && pages[0]["discs"].as_array().is_some_and(|of| of.len() == 2)
+    })
+    .await;
+    // The two are the whole release, which is a match like any other.
+    rig.settled(1).await;
+    assert!(rig.read().parts.is_empty());
     rig.stop().await;
 }
 

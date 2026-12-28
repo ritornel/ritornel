@@ -88,7 +88,20 @@ pub struct StoredDecision {
     pub versions: Versions,
 }
 
+/// Why a match by a disc's ID is held whose release has other discs of audio.
+pub const PART_OF_SET: &str = "part_of_set";
+
 impl StoredDecision {
+    /// Whether it would be attached, but that its release has discs of audio, or that may
+    /// be, which the files are not. No other check held it then. A release that only looks
+    /// like more discs than the files are is suggested by the same word, and is no part.
+    pub fn is_held_as_part(&self) -> bool {
+        self.outcome == DecisionOutcome::Suggested
+            && self.step.as_deref() == Some("disc_id")
+            && self.reason.as_deref() == Some(PART_OF_SET)
+            && self.matched.as_ref().is_some_and(Candidate::missing_audio)
+    }
+
     /// What it names: the match, or those of a tie.
     pub(crate) fn named(&self) -> impl Iterator<Item = Summary> {
         let matched = self.matched.iter().map(Candidate::summary);
@@ -571,7 +584,7 @@ impl Catalog {
     }
 
     /// Withdraws the decisions about the releases `withdrawn`, and makes the
-    /// matches of those `demoted` suggestions. The hash of zeros is of no
+    /// matches of those `demoted` suggestions, each for its reason. The hash of zeros is of no
     /// evidence, so such a release is looked up again also when its files or
     /// the policy are changed back. Changes nothing, and says so with `false`,
     /// when the library is no longer as it was at `at`. A cover that only such a match
@@ -579,7 +592,7 @@ impl Catalog {
     pub fn settle_decisions(
         &self,
         at: Mark,
-        demoted: Vec<Id>,
+        demoted: BTreeMap<Id, Option<&'static str>>,
         withdrawn: Vec<Id>,
     ) -> Result<bool, Error> {
         let rules = self.artwork;
@@ -587,11 +600,11 @@ impl Catalog {
             let (connection, rev) = (write.connection(), write.rev());
             let mut demote = connection.prepare(
                 "UPDATE release_identification
-                 SET outcome = 'suggested', describing_hash = zeroblob(32), rev = ?2
+                 SET outcome = 'suggested', reason = ?3, describing_hash = zeroblob(32), rev = ?2
                  WHERE release_id = (SELECT id FROM entity WHERE public_uuid = ?1)",
             )?;
-            for release in &demoted {
-                demote.execute((release.as_bytes(), rev))?;
+            for (release, reason) in &demoted {
+                demote.execute((release.as_bytes(), rev, reason))?;
             }
             let mut withdraw = connection.prepare(
                 "DELETE FROM release_identification
@@ -600,7 +613,7 @@ impl Catalog {
             for release in &withdrawn {
                 withdraw.execute([release.as_bytes()])?;
             }
-            settle_artwork(write, demoted.iter().chain(&withdrawn), rules)
+            settle_artwork(write, demoted.keys().chain(&withdrawn), rules)
         })
     }
 

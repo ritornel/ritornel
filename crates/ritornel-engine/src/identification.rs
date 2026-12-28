@@ -6,14 +6,14 @@
 
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
-use ritornel_catalog::identification_store::Rejected;
 pub use ritornel_catalog::identification_store::{
     DecisionOutcome, Identifiable, Mark, PendingEvidence, StoredDecision, Versions, matched,
 };
+use ritornel_catalog::identification_store::{PART_OF_SET, Rejected};
 pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{
     self, CandidateTrack, DiscSearch, Discs, FileIdentifier, Outcome, SearchHit, SearchTerms, Step,
@@ -168,7 +168,7 @@ impl Identified {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Checked {
     /// The matches that are suggestions from now on.
-    pub demoted: Vec<Id>,
+    pub demoted: BTreeMap<Id, Option<&'static str>>,
     /// The decisions that say nothing any more, or whose release is no more.
     pub withdrawn: Vec<Id>,
     /// The releases to identify, in the order they were read in: those without
@@ -228,7 +228,11 @@ pub fn check(
             } else if !stands && is_attached(&decision) {
                 facts.is_named = is_named(policy, &decision, &evidence);
                 if !facts.is_named {
-                    checked.demoted.push(release);
+                    let mut whole = facts.clone();
+                    whole.missing_audio = false;
+                    let is_part = facts.is_of_evidence && whole.is_in_force(policy);
+                    let reason = is_part.then_some(PART_OF_SET);
+                    checked.demoted.insert(release, reason);
                 }
             }
             answer = Some(facts);
@@ -256,7 +260,7 @@ pub fn check(
         if is_changed && is_tie || !might_find(policy, &decision, None) {
             checked.withdrawn.push(release);
         } else if is_changed && is_attached(&decision) {
-            checked.demoted.push(release);
+            checked.demoted.insert(release, None);
         }
     }
     Ok(checked)
@@ -767,10 +771,11 @@ async fn by_disc_id(
     }
     pool.discs(search);
     Ok(refusals.answer(found.map(|(fit, found)| Match {
-        reason: if found.missing_audio() {
-            Some("part_of_set")
-        } else if !has_exact_discs(evidence) {
+        // What may be another disc is no part of a set, either.
+        reason: if !has_exact_discs(evidence) {
             Some("missing_gaps")
+        } else if found.missing_audio() {
+            Some(PART_OF_SET)
         } else {
             (!safe).then_some("rival")
         },
