@@ -83,7 +83,7 @@ mod platform;
 #[cfg(test)]
 mod proposal_tests;
 pub mod reconciliation;
-#[cfg(test)]
+#[cfg(all(test, feature = "transcode"))]
 mod replay_gain_tests;
 #[cfg(test)]
 mod resolver_task_tests;

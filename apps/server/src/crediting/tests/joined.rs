@@ -87,6 +87,7 @@ async fn artists_are_joined_at_the_next_start_with_nothing_left_to_look_up() {
     rig.crash(With::NoLookups).await;
     rig.tamper(
         "DELETE FROM entity_successor WHERE kind = 'artist';
+         DELETE FROM library_setting WHERE key = 'identity.reconciled';
          UPDATE artist SET listed = 1, filed_name = lower(display_name);",
     );
     rig.crash(With::NoLookups).await;

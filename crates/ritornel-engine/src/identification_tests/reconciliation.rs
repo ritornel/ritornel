@@ -162,21 +162,6 @@ fn choose(rig: &Rig, number: u8, title: &str, edition: &str) {
     super::by_hand::choose(&rig.library, number, release, edition).unwrap();
 }
 
-/// Goes on with a copy of the library as it is stored, as the next start does.
-fn restart(rig: &mut Rig) {
-    let path = rig.scratch.path().join(format!("{}.db", rig.revision()));
-    let copied = rig.library.read(|connection| {
-        // It writes the copy alone, which a reader may not either.
-        connection.pragma_update(None, "query_only", false)?;
-        connection.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
-        Ok(connection.pragma_update(None, "query_only", true)?)
-    });
-    copied.unwrap();
-    let (hub, clock) = (Id::from_bytes([0x11; 16]), rig.clock.clone());
-    let entropy = std::sync::Arc::new(crate::OsEntropy);
-    rig.library = crate::LibraryStore::open(&path, hub, clock, entropy).unwrap();
-}
-
 /// The revision that a join leaves alone when it changes nothing.
 fn catalog(rig: &Rig) -> String {
     rig.one("SELECT catalog_revision FROM library_meta")
@@ -220,7 +205,10 @@ mod disc_sets {
 
     /// Two folders of one release, each matched to it by its own disc.
     async fn folders(paths: [&str; 2], bonus: &str) -> Rig {
-        let mut rig = Rig::new();
+        folders_of(Rig::new(), paths, bonus).await
+    }
+
+    async fn folders_of(mut rig: Rig, paths: [&str; 2], bonus: &str) -> Rig {
         rip(&mut rig, paths[0], "Tin Weather", &FIRST, 10);
         rip(&mut rig, paths[1], bonus, &SECOND, 20);
         rig.scan();
@@ -293,11 +281,29 @@ mod disc_sets {
         assert!(before.contains(&releases(&rig)[0]));
     }
 
+    /// A start goes by the catalog's marks, which say nothing of the matches. What was
+    /// left of these is found by the first look after it, and a set that was stored and
+    /// not shown by the start itself.
+    #[tokio::test]
+    async fn reconciliation_cut_off_anywhere_is_finished() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(rig.library.catalog_is_current().unwrap());
+        assert!(rig.library.unreconciled(&attaching("")).unwrap().is_some());
+
+        rig.library.fail_next_catalog_projections(1);
+        assert!(reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!((sets_stored(&rig), titles(&rig).len()), ("1".to_owned(), 2));
+        assert!(!rig.library.catalog_is_current().unwrap());
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert!(rig.library.catalog_is_current().unwrap());
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
     #[tokio::test]
     async fn start_looks_at_nothing_that_was_looked_at() {
-        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
         assert!(join(&rig));
-        restart(&mut rig);
+        rig.restart();
         let revision = rig.revision();
         assert_eq!(rig.library.unreconciled(&attaching("")).unwrap(), None);
         assert!(!join(&rig));
@@ -306,13 +312,13 @@ mod disc_sets {
 
     #[tokio::test]
     async fn start_finds_matches_stored_before_the_stop() {
-        let mut rig = Rig::new();
+        let mut rig = Rig::on_disk();
         rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
         rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
         rig.scan();
         assert!(!join(&rig));
         match_both(&rig, "Night Side").await;
-        restart(&mut rig);
+        rig.restart();
         assert!(join(&rig));
         assert_eq!(titles(&rig), ["Tin Weather"]);
     }
@@ -320,11 +326,11 @@ mod disc_sets {
     /// A set is stored first and shown then, and a kill may come in between.
     #[tokio::test]
     async fn start_looks_again_where_a_look_was_cut_off() {
-        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
         rig.library.fail_next_catalog_projections(1);
         assert!(reconcile(&rig.library, &attaching("")).unwrap());
         assert_eq!(titles(&rig).len(), 2);
-        restart(&mut rig);
+        rig.restart();
         let policy = attaching("");
         assert!(rig.library.unreconciled(&policy).unwrap().is_some());
         assert!(!join(&rig));
@@ -333,7 +339,7 @@ mod disc_sets {
 
     #[tokio::test]
     async fn stop_leaves_a_look_to_the_next_start() {
-        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
         let (policy, revision) = (attaching(""), rig.revision());
         rig.library.stop_resolving();
         assert!(matches!(
@@ -341,14 +347,14 @@ mod disc_sets {
             Err(crate::Error::WriterStopped)
         ));
         assert_eq!(rig.revision(), revision);
-        restart(&mut rig);
+        rig.restart();
         assert!(join(&rig));
         assert_eq!(titles(&rig), ["Tin Weather"]);
     }
 
     #[tokio::test]
     async fn other_rules_have_a_start_look_again() {
-        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        let mut rig = folders_of(Rig::on_disk(), [MAIN, BONUS], "Night Side").await;
         assert!(join(&rig));
         let other = attaching("disc_id.outcome = \"ask\"");
         assert!(rig.library.unreconciled(&other).unwrap().is_some());
@@ -364,7 +370,7 @@ mod disc_sets {
             move |write| Ok(write.connection().execute(of_other, [])?.to_string()),
         );
         assert_eq!(written.unwrap().result_json, "1");
-        restart(&mut rig);
+        rig.restart();
         let policy = attaching("");
         assert!(rig.library.unreconciled(&policy).unwrap().is_some());
     }

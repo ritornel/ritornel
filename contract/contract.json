@@ -3449,7 +3449,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "The library's ReplayGain tags are still being read; needs nothing from the user (`level: \"none\"`).",
+                  "description": "Some of the library's ReplayGain tags have not been read (`level: \"none\"`).",
                   "type": "string"
                 },
                 {
@@ -6566,7 +6566,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "The library's volume levels are still being read.",
+                  "description": "Some of the library's volume levels have not been read.",
                   "type": "string"
                 },
                 {
@@ -18119,7 +18119,7 @@
                 },
                 {
                   "const": "replay_gain_unread",
-                  "description": "Volume levels are still being scanned for tracks in the plan.",
+                  "description": "Some of the library's volume levels have not been read.",
                   "type": "string"
                 },
                 {

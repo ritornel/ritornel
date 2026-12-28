@@ -215,12 +215,11 @@ async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
             Ok(!server.running("scan")? && reconciliation::reconcile(library, &policy)?)
         })
     });
-    match done.await.flatten() {
-        // The server is stopping, and the next start looks again.
-        None | Some(Ok(_) | Err(Error::WriterStopped)) => {}
-        Some(Err(error)) => {
-            warn!(%error, "artists and albums could not be joined by their matches");
-        }
+    // One that a stop ended is left to the next start.
+    if let Some(Some(Err(error))) = done.await
+        && !matches!(error, Error::WriterStopped)
+    {
+        warn!(%error, "artists and albums could not be joined by their matches");
     }
 }
 

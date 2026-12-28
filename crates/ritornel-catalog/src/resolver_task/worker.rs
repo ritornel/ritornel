@@ -220,6 +220,14 @@ impl ResolverHandle {
         }
     }
 
+    /// Has the catalog read whole from SQLite when it is next needed, for a
+    /// change that no write of this process made.
+    pub(crate) fn unload(&self) {
+        if let Ok(mut resident) = self.shared.resident() {
+            *resident = None;
+        }
+    }
+
     /// Fails once [`Catalog::stop_resolving`](crate::Catalog::stop_resolving) was called.
     pub(crate) fn check(&self) -> Result<(), Error> {
         self.shared.check()

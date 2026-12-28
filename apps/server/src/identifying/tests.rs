@@ -1026,11 +1026,10 @@ async fn only_the_decisions_are_written() {
         .filter(|(before, after)| before != after)
         .map(|(_, after)| after.0.as_str())
         .collect();
-    // The library's own count of its writes, and the log of them.
-    assert_eq!(
-        changed,
-        ["library_meta", "library_revision", "release_identification"]
-    );
+    // The library's own count of its writes, the log of them, and how far artists and
+    // albums were joined.
+    let own = ["library_meta", "library_revision", "library_setting"];
+    assert_eq!(changed, [&own[..], &["release_identification"]].concat());
     assert_eq!(shown(&rig), albums);
     rig.stop().await;
 }
