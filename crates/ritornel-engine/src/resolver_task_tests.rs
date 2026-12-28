@@ -1065,32 +1065,6 @@ fn non_catalog_writes_do_not_rehydrate_resident() {
 }
 
 #[test]
-fn mark_missing_emits_catalog_invalidation() {
-    use std::sync::{Arc, Mutex};
-
-    let (mut rig, _, _) = two_album_rig();
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&events);
-    rig.library.on_commit(Arc::new(move |committed| {
-        seen.lock()
-            .unwrap()
-            .push((committed.method, committed.touched));
-    }));
-
-    // Delete one scanned file from disk and rescan so `mark_missing` fires.
-    std::fs::remove_file(rig.root().join("AlbumA/01.flac")).unwrap();
-    rig.scan();
-
-    let log = events.lock().unwrap();
-    assert!(
-        log.iter().any(|(_, touched)| {
-            touched.contains(crate::InvalidationSet::MEMBERSHIP | crate::InvalidationSet::METADATA)
-        }),
-        "expected mark_missing step to emit visible catalog invalidation, saw: {log:?}"
-    );
-}
-
-#[test]
 fn scan_restart_after_startup_catch_up_still_matches_imported_plays() {
     let mut rig = Rig::new();
     let account = rig

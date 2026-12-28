@@ -11,31 +11,6 @@ use std::hash::Hash;
 
 /// The version of how claims become releases, discs and credits, beside
 /// the policy's. A library last resolved by another is resolved again.
-///
-/// 1: a name with no ID written as one artist's sort name is that artist.
-/// 2: a disc marker before an album title's bracketed notes is a disc.
-/// 3: an album none of whose files names an artist is shown as Unknown
-///    Artist's, not Various Artists', and is formed and grouped as before.
-/// 4: a track appearance several files share shows what they claim in
-///    first-seen order, whichever of them held it before.
-/// 5: the tag values answers put on files are read above the files' own,
-///    and a join they give passes the guard on releases that carry input.
-/// 6: release display ties follow first-seen order after grouping, and
-///    retired files supply no evidence for disc inference.
-/// 7: an album credit names each of its IDs' artists by its `ALBUMARTISTS`
-///    tag, as a track credit does by `ARTISTS`; a list of several names
-///    without IDs names each, and a slash-joined list tag with IDs is
-///    split; an album with no album artist keeps its tracks' shared
-///    credit, artists, IDs and sort name, not one artist of its text, and
-///    tracks that name different IDs share none.
-/// 8: `search_text.artist` includes each credited artist's current display
-///    name (following artist merge successors) beside the credit's display
-///    text so track text search finds renamed artists.
-///
-/// 9: skip empty or unrecognised images when selecting a release cover.
-///
-/// 10: a file missing the album artist, or a pregap file with an unknown
-///     album artist, can inherit the credit from the rest of the album.
 pub const CATALOG_VERSION: i64 = 10;
 
 use crate::extract::{Facts, parse_date};

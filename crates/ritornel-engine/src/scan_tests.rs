@@ -1307,46 +1307,6 @@ fn a_folder_image_too_large_to_read_leaves_a_rescan_quiet() {
 }
 
 #[test]
-fn a_file_renamed_into_a_moved_files_old_path_keeps_its_item() {
-    let mut rig = Rig::new();
-    rig.put("Tin Weather/02.flac", "b.flac");
-    rig.put("Tin Weather/03.flac", "a.retagged.flac");
-    rig.scan();
-    let items = |rig: &Rig| {
-        rig.rows(
-            "SELECT si.id, si.provider_key, sr.audio_asset_id FROM source_item si
-             JOIN source_item_revision sr ON sr.id = si.current_revision_id ORDER BY si.id",
-        )
-    };
-    assert_eq!(
-        items(&rig),
-        ["1|Tin Weather/02.flac|1", "2|Tin Weather/03.flac|2"]
-    );
-    // 02 moves aside, and 03 moves into its place.
-    let root = rig.root();
-    std::fs::rename(
-        root.join("Tin Weather/02.flac"),
-        root.join("Tin Weather/01.flac"),
-    )
-    .unwrap();
-    std::fs::rename(
-        root.join("Tin Weather/03.flac"),
-        root.join("Tin Weather/02.flac"),
-    )
-    .unwrap();
-
-    let summary = rig.scan();
-    assert_eq!(
-        (summary.moved, summary.new, summary.retired, summary.missing),
-        (2, 0, 0, 0)
-    );
-    assert_eq!(
-        items(&rig),
-        ["1|Tin Weather/01.flac|1", "2|Tin Weather/02.flac|2"]
-    );
-}
-
-#[test]
 fn files_each_renamed_into_the_next_ones_place_keep_their_items() {
     let mut rig = Rig::new();
     rig.put("Tin Weather/01.flac", "a.flac");

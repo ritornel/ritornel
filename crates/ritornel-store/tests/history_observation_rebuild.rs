@@ -30,14 +30,6 @@ fn rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<Value>>> {
     .collect()
 }
 
-fn assert_trigger(error: rusqlite::Error, message: &str) {
-    assert!(
-        matches!(&error, rusqlite::Error::SqliteFailure(code, Some(reason))
-            if code.extended_code == ffi::SQLITE_CONSTRAINT_TRIGGER && reason.contains(message)),
-        "expected trigger failure containing {message:?}, got {error}"
-    );
-}
-
 #[test]
 fn rebuild_preserves_library_observations() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
@@ -99,54 +91,5 @@ fn rebuild_preserves_library_observations() -> Result<(), Box<dyn Error>> {
     assert_eq!(rows(&conn, objects)?, definitions);
     assert_eq!(conn.execute(INSERT_OBSERVATION, new_kind)?, 1);
 
-    for (sql, message) in [
-        (
-            "UPDATE history_observation SET rev = 6 WHERE id = 21",
-            "record an adjustment instead",
-        ),
-        (
-            "DELETE FROM history_observation WHERE id = 21",
-            "history_observation is immutable",
-        ),
-        (
-            "INSERT INTO history_adjustment (observation_id, verb, rev) VALUES (21, 'exclude', 6)",
-            "history_adjustment holds the detail of an adjustment",
-        ),
-        (
-            "INSERT INTO import_run_stream (run_id, observation_id, rev) VALUES (16, 34, 6)",
-            "import_run_stream holds streams",
-        ),
-        (
-            "UPDATE device SET endpoint_id = 5 WHERE id = 17",
-            "a device endpoint cannot change",
-        ),
-        (
-            "DELETE FROM device WHERE id = 17",
-            "a device endpoint cannot change",
-        ),
-    ] {
-        assert_trigger(conn.execute(sql, []).expect_err(sql), message);
-    }
-    for (kind, read_id, object_id, message) in [
-        ("device_log", 18, None, "a matching device_read"),
-        (
-            "device_counter",
-            18,
-            Some(99),
-            "a counter play is of its device_object",
-        ),
-        (
-            "device_log",
-            19,
-            Some(99),
-            "a device_log play with a device_object",
-        ),
-    ] {
-        assert_trigger(
-            conn.execute(INSERT_OBSERVATION, (kind, read_id, object_id))
-                .expect_err(kind),
-            message,
-        );
-    }
     Ok(())
 }

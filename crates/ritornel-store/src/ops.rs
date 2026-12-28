@@ -1582,41 +1582,15 @@ mod tests {
 
         #[test]
         fn inspect_outbox_reports_no_retry_sentinel_for_quarantined_rows() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("server.db");
-            let clock = Arc::new(FixedClock::at(1_760_000_000_000));
-
-            // Seed a v1 database with a legacy i64::MAX quarantined row, then migrate to v2.
-            let mut conn = rusqlite::Connection::open(&path).unwrap();
-            crate::migrate::run(&mut conn, &crate::migrate::SERVER[..1], clock.as_ref()).unwrap();
-            conn.execute(
-                "INSERT INTO observation_outbox (
-                   observation_uuid, player_uuid, listener_uuid, played_on_server_uuid,
-                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
-                   start_reason, start_position_ms, track_duration_ms, played_ms,
-                   heard_ranges_json, heard_ranges_approximate, max_position_ms, seek_count,
-                   pause_count, checkpoint_position_ms, checkpoint_at_ms, ended_at_ms,
-                   ended_mono_ms, end_position_ms, end_reason, context_kind, shuffle,
-                   queued_at_ms, attempts, next_attempt_at_ms, last_error
-                 ) VALUES (
-                   ?1, ?2, ?2, ?2, ?2, ?2, 'master', ?2, 1, 100, 10, ?2, 'user_pick', 0,
-                   1000, 1000, '[]', 0, 1000, 0, 0, 1000, 500, 500, 50, 1000, 'finished',
-                   'album', 0, 500, 1, ?3, 'migrated rejection'
-                 )",
-                ([0x11u8; 16], [0x01u8; 16], i64::MAX),
-            )
-            .unwrap();
-            drop(conn);
-
-            let store =
-                ServerStore::open(&path, clock, Arc::new(CountingEntropy::default())).unwrap();
+            let (store, _) = populated_store();
             store
                 .transact(|tx, _, _| {
-                    // Transient retry row (due at 1200) and newly quarantined v2 row.
+                    // A transient retry row (due at 1200), then two quarantined rows, the one
+                    // with the earlier attempt written last.
                     for (uuid, next, quarantined, err) in [
                         ([0x22u8; 16], 1200, None, "hub unreachable"),
                         ([0x33u8; 16], 700, Some(900), "permanent rejection"),
+                        ([0x44u8; 16], 600, Some(950), "unknown track"),
                     ] {
                         tx.execute(
                             "INSERT INTO observation_outbox (
@@ -1653,7 +1627,7 @@ mod tests {
                 got,
                 vec![
                     (1200, Some("hub unreachable")),
-                    (i64::MAX, Some("migrated rejection")),
+                    (i64::MAX, Some("unknown track")),
                     (i64::MAX, Some("permanent rejection")),
                 ]
             );

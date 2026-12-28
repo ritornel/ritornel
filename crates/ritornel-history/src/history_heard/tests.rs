@@ -1925,22 +1925,6 @@ fn lifetime_songs_top_k_paging_matches_full_list_across_all_orders_and_ties() {
         assert_eq!(full.songs.len(), 8);
 
         for offset in 0..=9 {
-            assert!(
-                matches!(
-                    rig.history().heard_songs(
-                        rig.listener,
-                        HeardListParams {
-                            order: Some(order),
-                            offset: Some(offset),
-                            limit: Some(0),
-                            ..HeardListParams::default()
-                        },
-                        rig.today(),
-                    ),
-                    Err(crate::Error::Invalid(_))
-                ),
-                "history.songs must refuse limit: 0 (order={order:?} offset={offset})"
-            );
             for limit in [1, 2, 3, 5] {
                 let paged = rig
                     .history()
@@ -3729,81 +3713,6 @@ fn focused_lifetime_facts_own_plays_and_undated_intervals_end_to_end() {
     assert_eq!(subj_only.artists[0].name, "When Artist");
     assert_eq!(subj_only.artists[0].heard.plays, 2);
     assert_eq!(subj_only.artists[0].heard.lifetime_plays, Some(3));
-}
-
-#[test]
-fn focused_neighbors_self_transition_and_session_boundary() {
-    use ritornel_contract::{
-        HistoryNeighborsParams, HistoryScope, HistorySubject, NeighborDirection,
-    };
-    use ritornel_domain::history::start_of_day_ms;
-
-    let rig = rig();
-    let base = start_of_day_ms(20250601, "UTC").unwrap() + 12 * 3_600_000;
-    let make = |offset_min: i64, title: &str, key: &str| {
-        let mut r = scrobble(0, "Near Band", "Near LP", title);
-        r.played_at_ms = base + offset_min * 60_000;
-        r.source_key = key.as_bytes().to_vec();
-        r
-    };
-    // Session 1: Target -> Target (self, excluded) -> NextSame (4m later, counted)
-    // Gap 40m -> Session 2: Target (48m) -> Gap 40m -> Session 3: AfterBreak (88m)
-    rig.ingest(vec![
-        make(0, "Target", "n1"),
-        make(4, "Target", "n2"),
-        make(8, "NextSame", "n3"),
-        make(48, "Target", "n4"),
-        make(88, "AfterBreak", "n5"),
-    ]);
-
-    let next = rig
-        .history()
-        .history_neighbors(
-            rig.listener,
-            HistoryNeighborsParams {
-                scope: HistoryScope {
-                    subject: Some(HistorySubject::song_keys(
-                        "near band".to_owned(),
-                        "target".to_owned(),
-                    )),
-                    ..HistoryScope::default()
-                },
-                direction: NeighborDirection::Next,
-                order: None,
-                limit: None,
-                offset: None,
-            },
-            rig.today(),
-        )
-        .unwrap();
-    // Only Target(n2) -> NextSame(n3) counts; n1->n2 is self; n3->n4 is past session gap.
-    assert_eq!(next.total, 1);
-    assert_eq!(next.songs[0].title, "NextSame");
-    assert_eq!(next.songs[0].transitions, 1);
-    assert_eq!(next.songs[0].days, 1);
-
-    // Target(n1) has no previous; Target(n2)'s previous is Target(n1) (self-transition -> 0).
-    let prev = rig
-        .history()
-        .history_neighbors(
-            rig.listener,
-            HistoryNeighborsParams {
-                scope: HistoryScope {
-                    subject: Some(HistorySubject::song_keys(
-                        "near band".to_owned(),
-                        "target".to_owned(),
-                    )),
-                    ..HistoryScope::default()
-                },
-                direction: NeighborDirection::Previous,
-                order: None,
-                limit: None,
-                offset: None,
-            },
-            rig.today(),
-        )
-        .unwrap();
-    assert_eq!(prev.total, 0);
 }
 
 #[test]

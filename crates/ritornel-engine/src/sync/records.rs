@@ -127,9 +127,7 @@ pub struct StoredProbe {
 /// A run, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRunRecord {
-    /// The run.
     pub id: Id,
-    /// Its job.
     pub job: Id,
     /// How it ended. `None` while it is open.
     pub outcome: Option<DeviceOutcome>,
@@ -137,7 +135,6 @@ pub struct SyncRunRecord {
     pub error: Option<SyncRunError>,
     /// Whether it began a new epoch.
     pub begin_again: bool,
-    /// The last step the run reached.
     pub last_step: Option<SyncStepName>,
     /// How many actions it has.
     pub actions_total: u64,
@@ -158,21 +155,17 @@ pub struct SyncRunRecord {
 /// One target, whole.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncTarget {
-    /// The target.
     pub id: Id,
     /// What sort it is.
     pub kind: DeviceKind,
-    /// Its family.
     pub family: String,
     /// Whether its storage can be taken away.
     pub removable: bool,
-    /// Its name.
     pub name: String,
     /// Its picture, where one was chosen.
     pub icon_key: Option<String>,
     /// Whether it is Ritornel's yet.
     pub setup: DeviceSetup,
-    /// Its settings.
     pub settings: DeviceSettings,
     /// How its files are laid out.
     pub layout: String,
@@ -209,13 +202,10 @@ pub struct SyncTarget {
 pub struct NewTarget {
     /// What sort it is.
     pub kind: DeviceKind,
-    /// Its family.
     pub family: String,
     /// Whether its storage can be taken away.
     pub removable: bool,
-    /// Its name.
     pub name: String,
-    /// Its format.
     pub format: DeviceFormat,
     /// What a folder is for.
     pub purpose: Option<DevicePurpose>,
@@ -233,7 +223,6 @@ pub struct NewTarget {
 /// What of a target changes. `None` keeps each as it is.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TargetChanges {
-    /// Its name.
     pub name: Option<String>,
     /// Its picture.
     pub icon_key: Option<Option<String>>,
@@ -244,7 +233,6 @@ pub struct TargetChanges {
     /// When given, `rules` is only replaced if the target's `rules_revision`
     /// matches; otherwise [`Error::StaleSyncRules`] is returned.
     pub expected_rules_revision: Option<u64>,
-    /// Its format.
     pub format: Option<DeviceFormat>,
     /// What a folder is for. Only a purpose other than the one kept brings
     /// its format and picture size, where those are not given too.
@@ -290,13 +278,10 @@ pub struct ReadRecord {
 /// A run to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenRun {
-    /// The run.
     pub run: Id,
     /// Its command, made from its job's ID.
     pub command: Id,
-    /// Its job.
     pub job: Id,
-    /// The target.
     pub target: Id,
     /// The server the device is on.
     pub host: Id,
@@ -319,7 +304,6 @@ pub struct FrozenRun {
     pub inventory: Token,
     /// When that was taken.
     pub inventory_at_ms: i64,
-    /// The library's revision.
     pub library_revision: i64,
     /// What the device said of itself.
     pub probe: StoredProbe,
@@ -382,15 +366,10 @@ pub struct WindowResult {
 /// What a track is shown by in a row of a plan or a run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncLabel {
-    /// Its title.
     pub title: Option<String>,
-    /// Its artist.
     pub artist: Option<String>,
-    /// Its album's title.
     pub album: Option<String>,
-    /// Its album's artist.
     pub album_artist: Option<String>,
-    /// Its cover.
     pub art: Option<Id>,
     /// How many tracks its album has.
     pub album_tracks: Option<u64>,
@@ -405,19 +384,12 @@ pub struct SyncMusicItem {
     pub appearance_id: Id,
     /// The canonical release's public ID, if on an album.
     pub album_id: Option<Id>,
-    /// The track's title.
     pub title: Option<String>,
-    /// The track's artist.
     pub artist: Option<String>,
-    /// The album's title.
     pub album: Option<String>,
-    /// The album's artist.
     pub album_artist: Option<String>,
-    /// The cover.
     pub art_id: Option<Id>,
-    /// The disc number.
     pub disc_number: Option<u32>,
-    /// The track number.
     pub track_number: Option<u32>,
     /// How many tracks the album has in the library.
     pub album_tracks: Option<u64>,

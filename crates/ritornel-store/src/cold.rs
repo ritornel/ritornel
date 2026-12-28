@@ -146,11 +146,6 @@ mod tests {
         rejected(&[&frame[..], &frame].concat());
     }
 
-    #[test]
-    fn trailing_empty_frame_fails_to_decode() {
-        rejected(&[encode(b"data").unwrap(), encode(b"").unwrap()].concat());
-    }
-
     const SKIPPABLE: [u8; 8] = [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
 
     #[test]

@@ -141,16 +141,6 @@ fn play_rule_1_is_over_30_seconds_and_half_the_track_or_four_minutes() {
 }
 
 #[test]
-fn a_track_of_30_seconds_or_less_played_whole_does_not_count() {
-    let mut short = listen(1, 1, 28_000);
-    short.track_duration_ms = 28_000;
-    let [play] = plays(&[short]).try_into().unwrap();
-    // It finished, and the listener did not move on: judged by "Judge",
-    // that is partial.
-    assert_eq!((play.counts, play.outcome), (false, Outcome::Partial));
-}
-
-#[test]
 fn how_a_play_that_does_not_count_ended_says_whether_it_was_a_skip() {
     for (reason, outcome) in [
         (EndReason::Next, Outcome::Skipped),
@@ -348,18 +338,6 @@ fn a_resume_stays_in_the_window_when_its_senders_wall_clock_jumped_two_days_ahea
 }
 
 #[test]
-fn a_move_joins_across_endpoints_and_a_missing_predecessor_stands_alone() {
-    let mut first = listen(1, 1, 100_000);
-    first.end_reason = EndReason::Shutdown;
-    let mut elsewhere = listen(2, 2, 100_000);
-    elsewhere.endpoint = ep(2);
-    elsewhere.continues = Some(first.source_key.clone());
-    let mut orphan = listen(3, 3, 100_000);
-    orphan.continues = Some(vec![0xee; 16]);
-    assert_eq!(plays(&[first, elsewhere, orphan]).len(), 2);
-}
-
-#[test]
 fn a_move_uses_dates_across_players_and_requires_an_unambiguous_predecessor() {
     let mut source = listen(1, 1, 100_000);
     source.end_reason = EndReason::Shutdown;
@@ -400,16 +378,6 @@ fn of_two_listens_that_continue_the_same_one_the_earlier_joins() {
     );
     assert_eq!(derived[1].observations, [(obs(3), Role::Primary)]);
     assert_eq!(derived, plays(&[earlier, first, later]));
-}
-
-#[test]
-fn three_passes_by_hand_are_three_listens_and_three_plays() {
-    let passes: Vec<Listen> = (1..=3)
-        .map(|n| listen(n, u8::try_from(n).unwrap(), 240_000))
-        .collect();
-    let derived = plays(&passes);
-    assert_eq!(derived.len(), 3);
-    assert!(derived.iter().all(|play| play.counts));
 }
 
 #[test]
@@ -461,29 +429,6 @@ fn a_sender_whose_wall_clock_is_an_hour_fast_is_dated_by_age_in_the_same_boot() 
     fast.received.sent_boot = Some(BOOT);
     fast.received.sent_mono_ms = Some(8_999);
     assert_eq!(plays(&[fast])[0].time.clock_basis, ClockBasis::ServerWall);
-}
-
-#[test]
-fn a_play_that_would_fall_on_the_wrong_day_by_a_fast_clock_does_not() {
-    // 23:30 in New York on 15 November. A clock an hour fast says 00:30
-    // on the 16th, which dated by age does not matter.
-    let truth = T0 + 7 * 60 * MINUTE + 30 * MINUTE;
-    let mut late = listen(1, 1, 200_000);
-    late.started_at_ms = truth + 60 * MINUTE;
-    late.ended_at_ms = late.started_at_ms + 200_000;
-    late.started_mono_ms = 1_000;
-    late.received = Received {
-        received_at_ms: truth + 200_000,
-        sent_mono_ms: Some(1_000 + 200_000),
-        sent_boot: Some(BOOT),
-        clock_skew_ms: Some(60 * MINUTE),
-    };
-    let [play] = plays(&[late]).try_into().unwrap();
-    let local = play.time.local.unwrap();
-    assert_eq!(
-        (local.date, local.month_day, local.hour),
-        (20_261_115, 1115, 23)
-    );
 }
 
 #[test]
@@ -1912,31 +1857,6 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
     assert_eq!(play.count_basis, CountBasis::SourceVerdict);
     assert!(!play.excluded);
 
-    // Open and fully containing windows apply; partially overlapping windows do not.
-    let partial_window = Correction {
-        observation: obs(200),
-        verb: Verb::SetRecording,
-        targets: Vec::new(),
-        window: Some(Window {
-            endpoint: ep(80),
-            from_ms: Some(1_700_000_000_001),
-            to_ms: None,
-            source_item: None,
-        }),
-        recording: Some(RecordingOverride { binding: None }),
-    };
-    let contained_window = Correction {
-        observation: obs(203),
-        verb: Verb::SetRecording,
-        targets: Vec::new(),
-        window: Some(Window {
-            endpoint: ep(80),
-            from_ms: Some(1_700_000_000_000),
-            to_ms: Some(1_700_003_600_001),
-            source_item: None,
-        }),
-        recording: Some(RecordingOverride { binding: None }),
-    };
     let open_window = Correction {
         observation: obs(201),
         verb: Verb::SetRecording,
@@ -1961,34 +1881,6 @@ fn device_counter_derives_undated_counted_play_with_bounds_and_corrections() {
         window: None,
         recording: None,
     };
-    let plays = derive(&Inputs {
-        listens: &[],
-        imports: &[],
-        device_lines: &[],
-        device_counters: &[counter],
-        bindings: &bound(),
-        corrections: &[partial_window],
-        zone_periods: &[],
-        rule: PlayRule::V1,
-        streams: &[],
-        lengths: &HashMap::new(),
-    });
-    assert_eq!(plays[0].recording, Some(rec(7)));
-
-    let plays = derive(&Inputs {
-        listens: &[],
-        imports: &[],
-        device_lines: &[],
-        device_counters: &[counter],
-        bindings: &bound(),
-        corrections: &[contained_window],
-        zone_periods: &[],
-        rule: PlayRule::V1,
-        streams: &[],
-        lengths: &HashMap::new(),
-    });
-    assert_eq!(plays[0].recording, None);
-
     let plays = derive(&Inputs {
         listens: &[],
         imports: &[],

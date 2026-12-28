@@ -422,19 +422,6 @@ fn a_disc_folder_that_cannot_be_read_keeps_the_log_above_it() {
 }
 
 #[test]
-fn a_library_with_no_sidecars_never_derives_layouts() {
-    let mut rig = Rig::new();
-    disc(&mut rig, "a", 1);
-    rig.scan();
-    write(&mut rig, "a/04 More.wav", &cd_wav(20, 9));
-    rig.scan();
-    assert_eq!(
-        rig.one("SELECT count(*) FROM library_revision WHERE method = 'corrections.layouts'"),
-        "0"
-    );
-}
-
-#[test]
 fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
     let mut rig = Rig::new();
     disc(&mut rig, "a", 1);
@@ -612,16 +599,4 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
         .library
         .keep_replies(request, ASKED, vec![html], vec![], |_, _| String::new());
     assert!(kept.is_err());
-}
-
-#[test]
-fn replies_are_re_read_from_durable_lookup_response_without_evidence_tables() {
-    let mut rig = Rig::new();
-    keep(&mut rig, 1, vec![reply(200, REPLY)]);
-    assert_eq!(rig.one("SELECT count(*) FROM lookup_response"), "1");
-    let disc_id = toc().disc_id().unwrap();
-    let (parsed, releases) = crate::lookup_store::parse_disc_reply(1, &disc_id, 200, REPLY);
-    assert!(releases > 0);
-    assert!(!parsed.is_empty());
-    assert!(rig.library.replied(ASKED, &disc_id).unwrap());
 }

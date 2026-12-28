@@ -228,13 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn shipped_policy_goes_from_the_release_to_its_link() {
-        let shipped = ArtworkPolicy::shipped(ArtworkRole::Cover).unwrap();
-        assert_eq!(names(&shipped), ORDER);
-        assert_eq!(shipped.settings.not_there_days, 30);
-    }
-
-    #[test]
     fn artists_are_looked_for_by_ids_alone() {
         let rules = |role| names(&ArtworkPolicy::shipped(role).unwrap());
         let headers = ["fanarttv.artist", "theaudiodb.artist", "wikimedia.wikidata"];

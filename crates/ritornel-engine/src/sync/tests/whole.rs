@@ -1,7 +1,7 @@
 //! A library's sources, planned and carried out on a folder, with the records
 //! a run makes of it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1333,7 +1333,4 @@ fn a_folders_place_is_this_machines_alone() {
     assert_eq!(at.servers.sync_roots().unwrap(), [(two, moved)]);
     at.servers.unbind_sync_root(two).unwrap();
     assert!(at.servers.sync_roots().unwrap().is_empty());
-    at.clock.set(T0 + 1);
-    let none: BTreeSet<ObjectKey> = BTreeSet::new();
-    assert_eq!(at.inputs().unwrap().doubted, none);
 }

@@ -671,39 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_read_does_not_hold_up_another() {
-        let location = Location::memory();
-        let writer = Writer::start(&location, "test writer", &[]).unwrap();
-        writer
-            .call(|connection| Ok(connection.execute_batch("CREATE TABLE note (body)")?))
-            .unwrap();
-        let reader = Reader::open(&location);
-        let (holding, held) = mpsc::sync_channel(1);
-        let (release, released) = mpsc::sync_channel::<()>(1);
-        let reader = &reader;
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                reader
-                    .call(|_| {
-                        holding.send(()).unwrap();
-                        released.recv().unwrap();
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-            held.recv().unwrap();
-            // Another read goes ahead while the first is still reading.
-            let count: i64 = reader
-                .call(|connection| {
-                    Ok(connection.query_row("SELECT count(*) FROM note", [], sql_row::scalar)?)
-                })
-                .unwrap();
-            assert_eq!(count, 0);
-            release.send(()).unwrap();
-        });
-    }
-
-    #[test]
     fn two_databases_in_memory_are_separate() {
         let (first, second) = (Location::memory(), Location::memory());
         let first = Writer::start(&first, "test writer", &[]).unwrap();

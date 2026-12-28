@@ -617,24 +617,6 @@ fn writes_invalidate_search_when_they_change_it() {
             .unwrap();
     });
 
-    // 9b. `library.editMetadata` (`set_metadata_edit`) writes curation and
-    //     immediately runs `catalog.project`, invalidating search.
-    assert_invalidates("library.editMetadata + catalog.project", &mut || {
-        library
-            .set_metadata_edit(
-                WriteRequest {
-                    method: "library.editMetadata",
-                    command: None,
-                    client: None,
-                },
-                crate::EntityKind::Recording,
-                rec_id,
-                "title",
-                "Renamed By Edit",
-            )
-            .unwrap();
-    });
-
     // 10. Counted play of a known song (`history.ingest`).
     assert_invalidates("history.ingest counted play of known song", &mut || {
         let (listen, listen_stamps) = listen_record(

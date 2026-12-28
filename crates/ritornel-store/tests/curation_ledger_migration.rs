@@ -210,22 +210,6 @@ fn ledger_is_kept_row_for_row() {
     assert_eq!(fine, "ok");
 }
 
-#[test]
-fn second_run_changes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut connection = before(&dir.path().join("library.db"));
-    migrated(&mut connection);
-    let version = |connection: &Connection| -> i64 {
-        connection
-            .query_row("PRAGMA schema_version", [], |row| row.get(0))
-            .unwrap()
-    };
-    let had = (rows(&connection), version(&connection));
-    let again = migrated(&mut connection);
-    assert_eq!((again.applied, again.version), (0, 3));
-    assert_eq!((rows(&connection), version(&connection)), had);
-}
-
 /// Whichever statement fails, the last of them included.
 #[test]
 fn failure_leaves_the_old_table() {

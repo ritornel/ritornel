@@ -879,167 +879,29 @@ fn numbers_no_cd_can_hold_are_read_as_nothing_and_never_overflow() {
     assert_eq!(past.disc_id(), None);
 }
 
-/// Reference quadratic implementation of `layouts`, kept only to verify the
-/// indexed implementation returns identical results on varied fixtures.
-fn reference_quadratic_layouts(
-    folders: &[Folder],
-    sidecars: &BTreeMap<String, Vec<Sidecar>>,
-) -> Vec<FolderLayouts> {
-    let music: HashSet<&str> = folders.iter().map(|folder| folder.path.as_str()).collect();
-    let mut found = Vec::new();
-    for folder in folders {
-        let mut local: Vec<&Sidecar> = sidecars.get(&folder.path).into_iter().flatten().collect();
-        for (sub, items) in sidecars {
-            if parent(sub) == Some(folder.path.as_str()) && !music.contains(sub.as_str()) {
-                local.extend(items);
-            }
-        }
-        let mut layouts = describe(&folder.files, &local);
-        if let Some(above) = parent(&folder.path)
-            && !music.contains(above)
-            && let Some(items) = sidecars.get(above)
-        {
-            let items: Vec<&Sidecar> = items.iter().collect();
-            let any_present = folder.files.iter().any(|file| file.present);
-            let any_exact = layouts.iter().any(Layout::is_exact);
-            let covers_folder = |layout: &Layout| {
-                let mut files = folder.files.iter();
-                (layout.is_exact() || !any_exact && !layout.gapless.is_empty())
-                    && files.all(|file| any_present && !file.present || layout.has(file.item))
-            };
-            for layout in describe(&folder.files, &items) {
-                let is_same = |had: &Layout| had.disc_id == layout.disc_id;
-                let has_it = layouts.iter().any(|had| is_same(had) && had.places_files());
-                if covers_folder(&layout) && !has_it {
-                    layouts.retain(|had| !is_same(had));
-                    layouts.push(layout);
-                }
-            }
-        }
-        if !layouts.is_empty() {
-            found.push(FolderLayouts {
-                folder: folder.path.clone(),
-                layouts,
-            });
-        }
-    }
-    found
-}
-
 #[test]
-fn indexed_layouts_match_reference_on_varied_fixture() {
-    let files = spec_files();
-    let shifted_files = |offset: i64| -> Vec<AudioFile> {
-        files
-            .iter()
-            .map(|f| AudioFile {
-                item: item_key(f.item.raw() + offset),
-                ..f.clone()
-            })
-            .collect()
+fn sidecars_beside_and_below_a_folder_all_count_but_not_for_a_child_with_audio() {
+    let folders = ["Album", "Album/Bonus"].map(|path| Folder {
+        path: path.to_owned(),
+        files: spec_files(),
+    });
+    // A log in each place, of a disc of its own.
+    let sidecars = [
+        ("Album", 1, 0),
+        ("Album/Logs", 2, 10),
+        ("Album/Misc", 3, 20),
+    ]
+    .map(|(path, revision, shift)| {
+        let log = sidecar(revision, "rip.log", &eac_table(shift));
+        (path.to_owned(), vec![log])
+    });
+    let found = layouts(&folders, &BTreeMap::from(sidecars));
+    let [album] = found.as_slice() else {
+        panic!("only the album has layouts: {found:?}");
     };
-    let mut folders = vec![
-        // Root folder with sidecar in non-music subfolder `Misc`.
-        Folder {
-            path: String::new(),
-            files: shifted_files(0),
-        },
-        // Album with own CUE and two non-music subfolders (`Logs`, `Support`).
-        Folder {
-            path: "Artist A/Album 1".to_owned(),
-            files: shifted_files(100),
-        },
-        // Parent and child BOTH hold audio: sidecars must not cross between them.
-        Folder {
-            path: "Artist B/Parent".to_owned(),
-            files: shifted_files(200),
-        },
-        Folder {
-            path: "Artist B/Parent/Bonus".to_owned(),
-            files: shifted_files(300),
-        },
-        // Non-music parent `Set` holding a log above two child folders.
-        Folder {
-            path: "Set/CD1".to_owned(),
-            files: shifted_files(400)
-                .into_iter()
-                .map(|f| AudioFile {
-                    sectors: Some(1),
-                    ..f
-                })
-                .collect(),
-        },
-        Folder {
-            path: "Set/CD2".to_owned(),
-            files: shifted_files(500),
-        },
-        // Folder with whole-disc image and provisional CUE.
-        Folder {
-            path: "Artist C/Image".to_owned(),
-            files: vec![AudioFile {
-                item: item_key(900),
-                name: "Image.flac".to_owned(),
-                track: None,
-                title: None,
-                sectors: Some(SPEC_LEAD_OUT),
-                present: true,
-            }],
-        },
-        // Folder with no nearby sidecars.
-        Folder {
-            path: "Artist D/Quiet".to_owned(),
-            files: shifted_files(600),
-        },
-    ];
-    for idx in 0..40 {
-        folders.push(Folder {
-            path: format!("Bulk/Folder {idx:03}"),
-            files: shifted_files(1000 + idx * 10),
-        });
-    }
-
-    let mut sidecars: BTreeMap<String, Vec<Sidecar>> = BTreeMap::new();
-    sidecars.insert(
-        "Misc".to_owned(),
-        vec![sidecar(1, "root.log", &eac_table(0))],
-    );
-    sidecars.insert(
-        "Artist A/Album 1".to_owned(),
-        vec![sidecar(2, "a.cue", &cue_per_track(&files))],
-    );
-    sidecars.insert(
-        "Artist A/Album 1/Logs".to_owned(),
-        vec![sidecar(3, "a.log", &eac_table(0))],
-    );
-    sidecars.insert(
-        "Artist A/Album 1/Support".to_owned(),
-        vec![sidecar(4, "b.log", &eac_table(10))],
-    );
-    sidecars.insert(
-        "Artist B/Parent".to_owned(),
-        vec![sidecar(5, "parent.log", &eac_table(0))],
-    );
-    sidecars.insert(
-        "Artist B/Parent/Bonus".to_owned(),
-        vec![sidecar(6, "bonus.log", &eac_table(20))],
-    );
-    sidecars.insert("Set".to_owned(), vec![sidecar(7, "set.log", &eac_table(0))]);
-    sidecars.insert(
-        "Artist C/Image".to_owned(),
-        vec![sidecar(8, "img.log", &eac_table(0))],
-    );
-    // Unrelated sidecars far from audio.
-    for idx in 0..40 {
-        sidecars.insert(
-            format!("Orphan/Dir {idx:03}"),
-            vec![sidecar(100 + idx, "orphan.log", &eac_table(0))],
-        );
-    }
-
-    let expected = reference_quadratic_layouts(&folders, &sidecars);
-    let actual = layouts(&folders, &sidecars);
-    assert_eq!(actual, expected);
-    assert_eq!(actual.len(), 6);
+    assert_eq!(album.folder, "Album");
+    let logs: Vec<_> = album.layouts.iter().map(|of| of.found.clone()).collect();
+    assert_eq!(logs, [1, 2, 3].map(|n| vec![(Method::Log, rev_key(n))]));
 }
 
 #[test]

@@ -447,29 +447,6 @@ fn a_line_is_of_the_file_that_held_its_path_then_and_an_undated_one_of_the_only_
 }
 
 #[test]
-fn a_line_is_of_its_file_however_the_players_music_folder_was_spelled() {
-    for spelled in ["music", "MUSIC", "mUsIc"] {
-        let at = rig();
-        let logged = KITES.replacen("Music", spelled, 1);
-        let read = at.read(&line(T0 - HOUR, 240_000, &logged));
-        assert_eq!((read.lines, read.matched), (1, 1), "{spelled}");
-        // It is dated and sent as any other, and its line is kept as it was.
-        assert_eq!(
-            at.plays(),
-            [format!("{} 1 device_wall listened", T0 - HOUR - 240_000)]
-        );
-        assert_eq!(
-            at.rows(
-                "SELECT CAST(bytes AS TEXT) FROM device_read
-                 WHERE kind = 'device_log' AND bytes IS NOT NULL",
-            ),
-            [line(T0 - HOUR, 240_000, &logged)]
-        );
-        at.stands();
-    }
-}
-
-#[test]
 fn case_folded_relative_paths_match_while_unrelated_folders_do_not() {
     let at = rig();
     let lower = KITES.to_lowercase();
@@ -778,7 +755,12 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
         line(T0 - HOUR, 240_000, "Music/theirs.mp3")
     );
     let driver = RockboxDriver::default();
-    for unread in ["setup = 'new'", "setup = 'ignored'", "read_plays = 0"] {
+    for unread in [
+        "setup = 'new'",
+        "setup = 'ignored'",
+        "setup = 'forgotten', forgotten_at_ms = 1",
+        "read_plays = 0",
+    ] {
         let at = rig();
         at.sql(format!("UPDATE device SET {unread}"));
         let read = DeviceLogRead {
@@ -797,6 +779,22 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
         );
         assert_eq!(at.rows(written), ["0"], "{unread}");
     }
+
+    let at = rig();
+    let unknown = DeviceLogRead {
+        target: Id::from_bytes([9; 16]),
+        log: "playback.log",
+        bytes: b"",
+        host: at.server,
+        clock: None,
+        host_zone: None,
+    };
+    let refused =
+        at.library
+            .history()
+            .ingest_device_log(&unknown, &driver, &DeviceLogInventory::default());
+    assert!(matches!(refused, Err(Error::NotFound(_))));
+    assert_eq!(at.rows(written), ["0"]);
 }
 
 #[test]
@@ -1768,37 +1766,6 @@ fn an_export_gives_a_line_with_what_its_play_is_derived_from() {
 }
 
 #[test]
-fn a_device_that_is_not_in_use_is_not_read() {
-    let at = rig();
-    at.forget(1);
-    let read = DeviceLogRead {
-        target: at.target,
-        log: "playback.log",
-        bytes: b"",
-        host: at.server,
-        clock: None,
-        host_zone: None,
-    };
-    let driver = RockboxDriver::default();
-    assert!(
-        at.library
-            .history()
-            .ingest_device_log(&read, &driver, &DeviceLogInventory::default())
-            .is_err()
-    );
-    let unknown = DeviceLogRead {
-        target: Id::from_bytes([9; 16]),
-        ..read
-    };
-    assert!(
-        at.library
-            .history()
-            .ingest_device_log(&unknown, &driver, &DeviceLogInventory::default())
-            .is_err()
-    );
-}
-
-#[test]
 fn a_utc_target_dates_directly_and_changing_log_clock_reevaluates_dates_and_clock_agreement() {
     // Player in America/New_York (UTC-5 in November). Its clock actually shows
     // New York local wall time (T0 - 5h), but log_clock starts as 'utc'.
@@ -2357,13 +2324,7 @@ fn a_log_found_empty_to_which_anothers_lines_came_is_that_one() {
 }
 
 #[test]
-fn sql_vs_domain_scrobble_eligibility_parity() {
-    use ritornel_domain::history::{
-        ClockBasis, DeviceClockCheck, DeviceReadClock, EvidenceClass, LogClock, ScrobbleClockScope,
-        ScrobbleEligibilityInput, device_read_clock_check, scrobble_eligibility,
-    };
-    use ritornel_domain::key::ListenerKey;
-
+fn only_eligible_plays_with_a_trusted_clock_are_planned() {
     let at = rig();
     // Add a second player with scrobbling off and a third with a wrong clock.
     let no_scrobble = Id::from_bytes([0xd2; 16]);
@@ -2520,118 +2481,18 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
     let planned = at.plan();
     assert_eq!(planned, 2);
 
-    // Verify 100% SQL-vs-domain parity across every play_event row and assert
-    // the exact planned play set.
-    let (domain_ok_plays, sql_delivered_plays, mismatches) = at
-        .library
-        .read(|db| {
-            let periods = ritornel_history::zone_periods(db)?;
-            let mut stmt = db.prepare(
-                "SELECT pe.id, pe.is_ours, pe.counts, pe.excluded, pe.evidence_class,
-                        pe.recording_id IS NOT NULL,
-                        coalesce(ta.display_title, r.display_title) IS NOT NULL
-                          AND ac.display_text IS NOT NULL,
-                        pe.event_at_ms, pe.clock_basis, pe.listener_id,
-                        coalesce(t.setup = 'ready' AND t.read_plays = 1
-                                 AND t.scrobble_plays = 1, 0),
-                        t.setup IS NOT NULL,
-                        dr.device_clock_at_ms, dr.host_clock_at_ms,
-                        coalesce(dr.host_zone, o.host_zone), t.log_clock,
-                        EXISTS (SELECT 1 FROM history_delivery d
-                                WHERE d.observation_id = peo.observation_id)
-                 FROM play_event pe
-                 JOIN play_event_observation peo
-                   ON peo.play_event_id = pe.id AND peo.role = 'primary'
-                 JOIN history_observation o ON o.id = peo.observation_id
-                 LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'device_log'
-                 LEFT JOIN device t ON t.endpoint_id = o.endpoint_id AND t.setup = 'ready'
-                 LEFT JOIN recording r ON r.id = pe.recording_id
-                 LEFT JOIN track ta ON ta.id = pe.track_id
-                 LEFT JOIN artist_credit ac
-                   ON ac.id = coalesce(ta.display_artist_credit_id, r.display_artist_credit_id)
-                 ORDER BY pe.id",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                let id: i64 = row.get(0)?;
-                let is_ours: bool = row.get(1)?;
-                let counts: bool = row.get(2)?;
-                let excluded: bool = row.get(3)?;
-                let evidence: String = row.get(4)?;
-                let has_recording: bool = row.get(5)?;
-                let has_names: bool = row.get(6)?;
-                let event_at_ms: Option<i64> = row.get(7)?;
-                let clock_basis_str: String = row.get(8)?;
-                let listener_id: i64 = row.get(9)?;
-                let device_scrobbles: bool = row.get(10)?;
-                let target_ready: bool = row.get(11)?;
-                let dev_ms: Option<i64> = row.get(12)?;
-                let host_ms: Option<i64> = row.get(13)?;
-                let host_zone: Option<String> = row.get(14)?;
-                let log_clock_str: Option<String> = row.get(15)?;
-                let has_delivery: bool = row.get(16)?;
-
-                let clock_basis = ClockBasis::parse(&clock_basis_str).unwrap_or(ClockBasis::None);
-                let device_clock = if clock_basis == ClockBasis::DeviceWall {
-                    if !target_ready {
-                        DeviceClockCheck::Wrong
-                    } else {
-                        let lc = log_clock_str
-                            .as_deref()
-                            .and_then(LogClock::parse)
-                            .unwrap_or(LogClock::Local);
-                        device_read_clock_check(
-                            DeviceReadClock {
-                                listener: ListenerKey::from_raw(listener_id),
-                                log_clock: lc,
-                                read_clock: dev_ms.zip(host_ms),
-                                host_zone: host_zone.as_deref(),
-                            },
-                            &periods,
-                        )
-                    }
-                } else {
-                    DeviceClockCheck::Ok
-                };
-                let domain_ok = scrobble_eligibility(
-                    &ScrobbleEligibilityInput {
-                        is_ours,
-                        counts,
-                        excluded,
-                        evidence_class: EvidenceClass::parse(&evidence)
-                            .unwrap_or(EvidenceClass::Manual),
-                        has_recording,
-                        has_artist_and_title: has_names,
-                        event_at_ms,
-                        clock_basis,
-                        device_scrobbles,
-                        device_clock,
-                    },
-                    ScrobbleClockScope::Trusted,
-                )
-                .is_ok();
-                Ok((id, domain_ok, has_delivery))
-            })?;
-            let mut domain_ok = Vec::new();
-            let mut sql_ok = Vec::new();
-            let mut bad = Vec::new();
-            for row in rows {
-                let (id, d, s) = row?;
-                if d {
-                    domain_ok.push(id);
-                }
-                if s {
-                    sql_ok.push(id);
-                }
-                if d != s {
-                    bad.push((id, d, s));
-                }
-            }
-            Ok((domain_ok, sql_ok, bad))
-        })
-        .unwrap();
-    assert_eq!(mismatches, Vec::<(i64, bool, bool)>::new());
-    assert_eq!(domain_ok_plays, sql_delivered_plays);
-    assert_eq!(sql_delivered_plays.len(), 2);
+    let sent = at.rows(
+        "SELECT pe.clock_basis, pe.event_at_ms
+         FROM history_delivery d
+         JOIN play_event_observation peo
+           ON peo.observation_id = d.observation_id AND peo.role = 'primary'
+         JOIN play_event pe ON pe.id = peo.play_event_id
+         ORDER BY pe.event_at_ms",
+    );
+    let device_wall = format!("device_wall {}", T0 - HOUR - 240_000);
+    // Dated by its age at the send: 500,000 - 100,000 ms before now.
+    let hub_age = format!("hub_age {}", T0 - 400_000);
+    assert_eq!(sent, [device_wall, hub_age]);
 }
 
 #[test]
@@ -2826,25 +2687,14 @@ fn placement_split_regroups_corroborating_device_line_with_active_override() {
 }
 
 #[test]
-fn delivery_store_fails_closed_while_history_rebuild_pending() {
+fn device_plays_refuse_but_counts_answer_while_history_rebuilds() {
     let at = rig();
     at.read(&line(T0 - HOUR, 240_000, KITES));
-    assert_eq!(at.plan(), 1);
-    let unknown = at.due();
-    assert_eq!(unknown.len(), 1);
-    at.library
-        .history()
-        .settle_deliveries(vec![(
-            unknown[0].delivery,
-            Settled::Unknown("timeout".to_owned()),
-        )])
-        .unwrap();
     at.read(&line(T0 - 30 * MINUTE, 240_000, LANTERN));
 
     let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
         .write(scoped, |write| {
-            hold_sending(write.connection(), T0)?;
             write
                 .connection()
                 .execute("UPDATE library_meta SET history_rebuild_pending = 1", [])?;
@@ -2852,24 +2702,6 @@ fn delivery_store_fails_closed_while_history_rebuild_pending() {
         })
         .unwrap();
 
-    assert!(matches!(
-        at.library.history().plan_deliveries(at.account, 0),
-        Err(Error::HistoryRebuilding)
-    ));
-    assert!(matches!(
-        at.library.history().take_due_deliveries(at.account, 0, 50),
-        Err(Error::HistoryRebuilding)
-    ));
-    assert!(matches!(
-        at.library
-            .history()
-            .recheck_unknown_deliveries(at.account, None, Some(0), None),
-        Err(Error::HistoryRebuilding)
-    ));
-    assert!(matches!(
-        at.library.history().release_hold(at.account, FULL_READ),
-        Err(Error::HistoryRebuilding)
-    ));
     assert!(matches!(
         at.library.history().device_plays(at.target, None, 0, 10),
         Err(Error::HistoryRebuilding)

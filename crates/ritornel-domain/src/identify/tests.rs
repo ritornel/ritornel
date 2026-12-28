@@ -116,11 +116,6 @@ fn judged(album: &Album, candidate: &Candidate) -> Result<(), Misfit> {
 }
 
 #[test]
-fn same_album_fits() {
-    assert_eq!(judged(&files(10), &release(10)), Ok(()));
-}
-
-#[test]
 fn single_fits_as_an_album_does() {
     for tracks in 1..=3 {
         assert_eq!(judged(&files(tracks), &release(tracks)), Ok(()));

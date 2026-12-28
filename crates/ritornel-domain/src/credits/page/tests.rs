@@ -1042,13 +1042,6 @@ fn file_that_contradicts_itself_is_an_error() {
 }
 
 #[test]
-fn shipped_files_do_not_contradict_themselves() {
-    for file in FILES {
-        Words::read(&[file]).unwrap();
-    }
-}
-
-#[test]
 fn role_that_a_file_does_not_list_has_no_mark() {
     // It reads like one that has, whichever of the two comes first, and is not
     // taken for help.

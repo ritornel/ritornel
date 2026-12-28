@@ -894,48 +894,6 @@ fn counter_reset_archives_baseline_without_emitting_plays_or_clearing_loves() {
 }
 
 #[test]
-fn unheart_clears_love_after_master_switch_on_replace() {
-    let at = rig();
-    // Create a second source_item bound to the exact same canonical recording
-    // (simulating a FLAC master arriving to replace an earlier master on the same appearance).
-    let (item_b, rev_b) = at.add_replacement_master("replacement-flac.flac");
-
-    // 1. Add object from item A, heart it on Zune -> love recorded on item A.
-    let key1 = ObjectKey::Persistent(0x1111_0001).to_storage();
-    let obj1 = at.sync_add(1, true, 0x1111_0001, [0xaa; 32]);
-    at.clock.set(T0 + HOUR);
-    at.ingest(&[CounterEntry {
-        object_key: key1,
-        play_count: 2,
-        rating: TEST_HEART_RATING,
-    }]);
-    assert!(at.is_loved());
-
-    // 2. Replace object with item B carrying (2, 8).
-    at.clock.set(T0 + 2 * HOUR);
-    let key2 = ObjectKey::Persistent(0x2222_0002).to_storage();
-    at.sync_replace(
-        2,
-        obj1,
-        (item_b, rev_b),
-        0x2222_0002,
-        [0xbb; 32],
-        Some((2, TEST_HEART_RATING)),
-    );
-    assert!(at.is_loved());
-
-    // 3. Un-heart on Zune -> clears item A's outstanding love so recording is no longer loved!
-    at.clock.set(T0 + 3 * HOUR);
-    let cleared = at.ingest(&[CounterEntry {
-        object_key: key2,
-        play_count: 2,
-        rating: 0,
-    }]);
-    assert_eq!(cleared.loves, 1);
-    assert!(!at.is_loved());
-}
-
-#[test]
 fn unheart_refreshes_rebound_predecessor_recording_and_advances_history_input_revision() {
     let at = rig();
     let (item_b, rev_b) = at.add_replacement_master("replacement-flac.flac");

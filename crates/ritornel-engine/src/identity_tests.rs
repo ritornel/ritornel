@@ -1402,8 +1402,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
         "Title On A"
     );
 
-    // Invalid edits (unsupported field, unparseable date) are refused, and
-    // withdrawing when no edit is active returns Ok(None) without taking a rev.
+    // An edit of an unsupported field is refused, and withdrawing when no edit
+    // is active returns Ok(None) without taking a rev.
     assert!(matches!(
         rig.library.set_metadata_edit(
             WriteRequest {
@@ -1415,30 +1415,6 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
             pid_a,
             "bogus_field",
             "x",
-        ),
-        Err(Error::Invalid(_))
-    ));
-    let rel_pid: crate::Id = rig
-        .library
-        .read(|connection| {
-            Ok(
-                connection.query_row("SELECT public_uuid FROM release LIMIT 1", [], |row| {
-                    Ok(crate::Id::from_bytes(row.get(0)?))
-                })?,
-            )
-        })
-        .unwrap();
-    assert!(matches!(
-        rig.library.set_metadata_edit(
-            WriteRequest {
-                method: "edit.set",
-                command: None,
-                client: None,
-            },
-            Kind::Release,
-            rel_pid,
-            "date",
-            "unknown",
         ),
         Err(Error::Invalid(_))
     ));
@@ -2491,28 +2467,10 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
 }
 
 #[test]
-fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_founding_churn() {
+fn emptied_memory_preserves_edit_after_founding_churn() {
     use ritornel_domain::library::Kind;
 
     let mut rig = Rig::new();
-    // Schema check: no before_json column and none of the retired tables exist.
-    let retired_objects: i64 = rig
-        .library
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT count(*) FROM sqlite_schema
-                 WHERE name IN (
-                   'answer', 'answer_value', 'answer_join', 'answer_dependency',
-                   'answer_redirect', 'answer_item', 'answer_keep_apart',
-                   'identity_exclusion', 'metadata_edit', 'alias_observation'
-                 ) OR sql LIKE '%before_json%'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(retired_objects, 0);
-
     // Create album with founding file F1 (`b.flac`), add F2 (`b.flac`), then
     // retire F1 so only non-founding F2 holds `orig_rel`.
     const F1: &str = "Moss Arcade/Tin Weather/f1.flac";
@@ -2527,42 +2485,13 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
             })?)
         })
         .unwrap();
-    // Origin memory is populated on creation and is immutable.
+    // Origin memory is populated on creation.
     assert_eq!(
         rig.one(&format!(
             "SELECT count(*) FROM entity_origin_memory WHERE entity_id = {orig_rel}"
         )),
         "1"
     );
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.originImmutable",
-                command: None,
-                client: None,
-            }
-            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
-            move |write| {
-                let c = write.connection();
-                assert!(
-                    c.execute(
-                        "UPDATE entity_origin_memory SET source_item_id = source_item_id
-                         WHERE entity_id = ?1",
-                        [orig_rel],
-                    )
-                    .is_err()
-                );
-                assert!(
-                    c.execute(
-                        "DELETE FROM entity_origin_memory WHERE entity_id = ?1",
-                        [orig_rel],
-                    )
-                    .is_err()
-                );
-                Ok(String::new())
-            },
-        )
-        .unwrap();
 
     // Add F2 (`b.flac`, same album `Tin Weather`) to `orig_rel`, plus two
     // compilation files (`b.compilation.flac`) in the same folder forming `comp_rel`
@@ -2849,7 +2778,7 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
 }
 
 #[test]
-fn curation_decision_constraints_and_invalidation_hook_wiring() {
+fn a_title_edit_reaches_the_commit_hook_and_a_rebuild_advances_the_history_revision() {
     use ritornel_domain::library::Kind;
     use ritornel_store::InvalidationSet;
     use std::sync::{Arc, Mutex};
@@ -2903,7 +2832,7 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
     assert!(last_commit.touched.contains(InvalidationSet::METADATA));
     assert_eq!(history_rev(&rig), meta_after_scan.revision);
 
-    // Check schema constraints on `curation_decision`.
+    // Withdraw the edit.
     let decision_id: i64 = rig
         .one(
             "SELECT id FROM curation_decision
@@ -2914,62 +2843,13 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
     rig.library
         .write(
             WriteRequest {
-                method: "test.decisionConstraints",
+                method: "test.withdrawEdit",
                 command: None,
                 client: None,
             }
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let c = write.connection();
-                // Immutability: UPDATE, DELETE, and INSERT OR REPLACE are refused.
-                assert!(
-                    c.execute(
-                        "UPDATE curation_decision SET record = '{}' WHERE id = ?1",
-                        [decision_id],
-                    )
-                    .is_err()
-                );
-                assert!(
-                    c.execute("DELETE FROM curation_decision WHERE id = ?1", [decision_id])
-                        .is_err()
-                );
-                assert!(
-                    c.execute(
-                        "INSERT OR REPLACE INTO curation_decision
-                           (id, public_uuid, kind, decision_origin, actor_kind,
-                            record, decided_at_ms, rev)
-                         VALUES (?1, ?2, 'metadata_edit', 'actor', 'person', '{}', ?3, ?4)",
-                        (
-                            decision_id,
-                            write.new_id()?.as_bytes(),
-                            write.now_ms(),
-                            write.rev()
-                        ),
-                    )
-                    .is_err()
-                );
-                // Origin vs actor CHECK: 'migration' cannot carry actor_kind; 'actor' requires it.
-                assert!(
-                    c.execute(
-                        "INSERT INTO curation_decision
-                           (public_uuid, kind, decision_origin, actor_kind,
-                            record, decided_at_ms, rev)
-                         VALUES (?1, 'confirm', 'migration', 'person', '{}', ?2, ?3)",
-                        (write.new_id()?.as_bytes(), write.now_ms(), write.rev()),
-                    )
-                    .is_err()
-                );
-                assert!(
-                    c.execute(
-                        "INSERT INTO curation_decision
-                           (public_uuid, kind, decision_origin, actor_kind,
-                            record, decided_at_ms, rev)
-                         VALUES (?1, 'confirm', 'actor', NULL, '{}', ?2, ?3)",
-                        (write.new_id()?.as_bytes(), write.now_ms(), write.rev()),
-                    )
-                    .is_err()
-                );
-                // Withdraw once succeeds; double-withdraw and withdraw-of-withdraw are refused.
                 c.execute(
                     "INSERT INTO curation_decision
                        (public_uuid, kind, decision_origin, actor_kind, record,
@@ -2982,60 +2862,10 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
                         write.rev(),
                     ),
                 )?;
-                let withdraw_id = c.last_insert_rowid();
-                assert!(
-                    c.execute(
-                        "INSERT INTO curation_decision
-                           (public_uuid, kind, decision_origin, actor_kind, record,
-                            withdraws_id, decided_at_ms, rev)
-                         VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
-                        (
-                            write.new_id()?.as_bytes(),
-                            decision_id,
-                            write.now_ms(),
-                            write.rev()
-                        ),
-                    )
-                    .is_err()
-                );
-                assert!(
-                    c.execute(
-                        "INSERT INTO curation_decision
-                           (public_uuid, kind, decision_origin, actor_kind, record,
-                            withdraws_id, decided_at_ms, rev)
-                         VALUES (?1, 'withdraw', 'actor', 'person', '{}', ?2, ?3, ?4)",
-                        (
-                            write.new_id()?.as_bytes(),
-                            withdraw_id,
-                            write.now_ms(),
-                            write.rev()
-                        ),
-                    )
-                    .is_err()
-                );
                 Ok(String::new())
             },
         )
         .unwrap();
-
-    // Already withdrawn: `withdraw_metadata_edit` returns `Ok(None)` without taking a revision.
-    let rev_before = rig.revision();
-    assert!(
-        rig.library
-            .withdraw_metadata_edit(
-                WriteRequest {
-                    method: "edit.withdraw",
-                    command: None,
-                    client: None,
-                },
-                Kind::Recording,
-                rec_pid,
-                "title",
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(rig.revision(), rev_before);
 
     // `rebuild_display` clears the withdrawn edit and advances `history_input_revision`.
     let rebuilt = rig

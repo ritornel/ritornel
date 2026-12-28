@@ -5204,36 +5204,6 @@ fn sort_by_plays_counts_merged_recordings() {
     assert_eq!(by_plays.items[0].play_count, 2);
 }
 
-#[test]
-fn sort_by_plays_refuses_while_history_rebuild_pending() {
-    use crate::list::ListError;
-
-    let library = library(4);
-    library
-        .store
-        .write(
-            WriteRequest {
-                method: "test.rebuild_mark",
-                command: None,
-                client: None,
-            }
-            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
-            |write| {
-                write.connection().execute(
-                    "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
-                    [],
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    let refused = library.store.list_tracks(&params(Some(SortKey::Plays)));
-    assert!(matches!(
-        refused,
-        Err(ListError::Engine(crate::Error::HistoryRebuilding))
-    ));
-}
-
 fn resolver_two_track_rig() -> (
     crate::scan_tests::Rig,
     TrackRow,

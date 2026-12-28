@@ -1,6 +1,4 @@
-//! Pure logic: the extractor, the resolver and the projector, and later
-//! history derivation, the play rule and the planner. No I/O, no clock and
-//! no SQLite.
+//! Pure logic: no I/O, no clock and no SQLite.
 //!
 //! - [`payload`] is what reading one file gives, stored verbatim.
 //! - [`extract`](mod@extract) turns a payload into claims.

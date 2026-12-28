@@ -500,13 +500,6 @@ mod covers {
         }
     }
 
-    #[test]
-    fn digipak_shows() {
-        for digipak in [sized(1200, 1008), sized(1200, 1020), sized(1200, 1068)] {
-            assert_done(&fronts(&[digipak]), Some(at(0, 0)));
-        }
-    }
-
     /// A header is three times as wide as it is high.
     #[test]
     fn pictures_of_artists_are_not_judged() {

@@ -46,7 +46,6 @@ pub struct PlanRow {
     pub album: Option<Id>,
     /// Where its file is, or goes, on the device.
     pub path: Option<String>,
-    /// Its bytes.
     pub bytes: u64,
     /// Whether those are known.
     pub exact: bool,
@@ -66,17 +65,12 @@ pub struct PlanRow {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RowDetail {
-    /// The title.
     pub title: Option<String>,
-    /// The artist.
     pub artist: Option<String>,
-    /// The album.
     pub album: Option<String>,
-    /// The album's artist.
     pub album_artist: Option<String>,
     /// How many tracks the album has.
     pub album_tracks: Option<u64>,
-    /// The cover.
     pub art: Option<Id>,
     /// The master's format.
     pub from: Option<Format>,
@@ -105,7 +99,6 @@ pub struct RowConflict {
     pub device_ms: Option<i64>,
     /// What the device's is told by. Empty where it was not read.
     pub signature: String,
-    /// The choice made.
     pub choice: Option<DeviceChoice>,
     /// The record of the file on the device: a choice is of it alone.
     #[serde(default)]

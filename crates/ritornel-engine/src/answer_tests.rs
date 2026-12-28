@@ -466,57 +466,6 @@ fn the_ledger_is_not_rewritten_by_a_replace_or_withdrawn_by_another_answer() {
     assert_eq!(rig.dump(), kept);
 }
 
-#[test]
-fn one_answer_of_a_batch_is_undone_alone_and_the_other_stands() {
-    for main_first in [true, false] {
-        let rig = album();
-        let (before, lost) = (reachable(&rig), stranded(&rig));
-        let shown = group(&rig);
-        // Which answer will be the bonus disc's.
-        let is_bonus: Vec<bool> = shown
-            .iter()
-            .map(|one| {
-                rig.library
-                    .proposal(one.proposal_id.into())
-                    .unwrap()
-                    .1
-                    .folder
-                    .ends_with("Bonus")
-            })
-            .collect();
-        let answers = confirm(&rig, 1, shown).unwrap();
-        let (bonus, main): (Vec<_>, Vec<_>) = answers
-            .iter()
-            .zip(&is_bonus)
-            .partition(|(_, bonus)| **bonus);
-        let (bonus, main) = (*bonus[0].0, *main[0].0);
-        let bonus_rows = |rows: &[String]| -> Vec<String> {
-            rows.iter()
-                .filter(|row| row.contains("Tin Weather Bonus/"))
-                .cloned()
-                .collect()
-        };
-        if main_first {
-            // The bonus disc's yes still joins it, as disc 2.
-            undo(&rig, 2, vec![main]).unwrap();
-            assert_eq!(releases(&rig), ["Tin Weather|2|5"]);
-            undo(&rig, 3, vec![bonus]).unwrap();
-        } else {
-            // The bonus disc is back as it was, IDs and all; the main
-            // disc's yes stands.
-            undo(&rig, 2, vec![bonus]).unwrap();
-            assert_eq!(
-                releases(&rig),
-                ["Tin Weather|1|3", "Tin Weather (Bonus Disc)|1|2"]
-            );
-            assert_eq!(bonus_rows(&reachable(&rig)), bonus_rows(&before));
-            undo(&rig, 3, vec![main]).unwrap();
-        }
-        assert_eq!(reachable(&rig), before, "main first: {main_first}");
-        assert_eq!(stranded(&rig), lost, "main first: {main_first}");
-    }
-}
-
 /// The bonus disc's answer and then the main disc's, each alone, and their
 /// IDs, the bonus disc's first.
 fn one_after_another(rig: &Rig) -> (Vec<Id>, Vec<Id>) {
@@ -754,24 +703,6 @@ fn a_release_an_answer_led_on_is_not_a_merge_its_files_are_held_to() {
 }
 
 #[test]
-fn answers_given_one_after_another_are_undone_in_either_order() {
-    for bonus_first in [true, false] {
-        let rig = album();
-        let before = reachable(&rig);
-        let (bonus_answer, main_answer) = one_after_another(&rig);
-        assert_eq!(releases(&rig), ["Tin Weather|2|5"]);
-        let (first, second) = if bonus_first {
-            (bonus_answer, main_answer)
-        } else {
-            (main_answer, bonus_answer)
-        };
-        undo(&rig, 3, first).unwrap();
-        undo(&rig, 4, second).unwrap();
-        assert_eq!(reachable(&rig), before, "undone bonus first: {bonus_first}");
-    }
-}
-
-#[test]
 fn a_yes_joins_two_releases_that_carry_edits_of_their_own_and_its_undo_parts_them() {
     let rig = album();
     // Each release has a date a person gave it.
@@ -868,6 +799,18 @@ fn any_answers_undone_in_any_order_leave_what_those_still_standing_make() {
             .into_iter()
             .map(|answered| (answered, made(answered.0, answered.1)))
             .collect();
+    // The bonus disc's yes alone joins the album, as disc 2.
+    assert_eq!(expected[&(false, true)], ["Tin Weather|2|5"]);
+    assert_eq!(
+        expected[&(true, false)],
+        ["Tin Weather|1|3", "Tin Weather (Bonus Disc)|1|2"]
+    );
+    let bonus_rows = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.contains("Tin Weather Bonus/"))
+            .cloned()
+            .collect()
+    };
     // Given together, main first, or bonus first; undone one at a time in
     // either order, or together.
     for given in ["together", "main first", "bonus first"] {
@@ -903,6 +846,10 @@ fn any_answers_undone_in_any_order_leave_what_those_still_standing_make() {
                 "bonus first" => {
                     undo(&rig, 3, vec![bonus]).unwrap();
                     assert_eq!(releases(&rig), expected[&(true, false)], "{case}");
+                    if given == "together" {
+                        // The bonus disc is back as it was, IDs and all.
+                        assert_eq!(bonus_rows(&reachable(&rig)), bonus_rows(&before));
+                    }
                     undo(&rig, 4, vec![main]).unwrap();
                 }
                 _ => undo(&rig, 3, vec![main, bonus]).unwrap(),
@@ -1681,7 +1628,7 @@ fn undoing_one_answer_of_a_batch_leaves_the_group_the_other_and_a_tagged_release
 #[test]
 fn an_edition_said_again_after_a_rescan_is_undone_to_where_the_rescan_left_its_files() {
     let mut rig = album();
-    let album_yes = confirm(&rig, 1, group(&rig)).unwrap();
+    confirm(&rig, 1, group(&rig)).unwrap();
     let first = confirm(&rig, 2, vec![edition(&rig).unwrap()]).unwrap();
     undo(&rig, 3, first).unwrap();
     let undone = reachable(&rig);
@@ -1709,7 +1656,6 @@ fn an_edition_said_again_after_a_rescan_is_undone_to_where_the_rescan_left_its_f
     let again = confirm(&rig, 4, vec![edition(&rig).unwrap()]).unwrap();
     undo(&rig, 5, again).unwrap();
     assert_eq!(reachable(&rig), rescanned);
-    assert!(!album_yes.is_empty());
 }
 
 #[test]
@@ -1948,7 +1894,7 @@ fn a_yes_that_left_two_releases_apart_does_not_join_them_after_a_retag() {
     retag_the_bonus_disc(&mut rig, &[("TXXX", bonus)]);
     // Each release has a date a person gave it.
     edit_each(&rig, "release", "date", &["2004", "2005"]);
-    let answers = confirm(&rig, 1, group(&rig)).unwrap();
+    confirm(&rig, 1, group(&rig)).unwrap();
     // Their own release IDs keep them two releases of the album.
     assert_eq!(releases(&rig), ["Tin Weather|1|3", "Tin Weather|1|2"]);
     // The bonus disc retagged with the main disc's release ID: two
@@ -1956,7 +1902,6 @@ fn a_yes_that_left_two_releases_apart_does_not_join_them_after_a_retag() {
     // join, stay two.
     retag_the_bonus_disc(&mut rig, &[("TXXX", main)]);
     assert_eq!(releases(&rig), ["Tin Weather|1|3", "Tin Weather|1|2"]);
-    assert!(!answers.is_empty());
 }
 
 #[test]

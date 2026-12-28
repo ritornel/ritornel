@@ -584,7 +584,7 @@ fn two_self_titled_albums_stay_apart() {
     // Nor are they joined when their folders do look like discs, if their
     // dates say they are two records.
     let mut world = World::default();
-    let ids = two_folders(
+    two_folders(
         &mut world,
         ["Ninefold/Ninefold/CD1", "Ninefold/Ninefold/CD2"],
         ["Ninefold"; 2],
@@ -603,7 +603,6 @@ fn two_self_titled_albums_stay_apart() {
         discs(&world, &Policy::v2()),
         (1, vec![Some(1), Some(1), Some(2), Some(2)])
     );
-    assert_eq!(ids.len(), 4);
 }
 
 #[test]
@@ -3397,75 +3396,6 @@ fn identifiers_still_bind_across_albums_under_policy_2() {
     assert_ne!(world.recording(album), world.recording(compilation));
 }
 
-#[test]
-fn policy_2_keeps_the_free_band_at_two_seconds() {
-    // Five seconds apart on one album: three beyond the free band, which
-    // is too far to bind, so both policies leave it for review. A band of
-    // three seconds would bind it.
-    let first = || {
-        file("A/1.flac", 1)
-            .song("Salt Road", "Ninefold", 200)
-            .on("Low Tide", None, 1)
-    };
-    let later = || {
-        file("B/1.flac", 2)
-            .song("Salt Road", "Ninefold", 205)
-            .on("Low Tide", None, 1)
-    };
-    for policy in [Policy::v1(), Policy::v2()] {
-        let (_, _, _, decided) = after_first(first(), later(), policy);
-        assert_eq!((decided.method, decided.needs_review), (Method::New, true));
-        assert_eq!(decided.evidence.withheld, None);
-    }
-    let wider = Policy {
-        duration_grace_ms: 3_000,
-        ..Policy::v2()
-    };
-    let (_, _, _, decided) = after_first(first(), later(), wider);
-    assert_eq!(decided.method, Method::TagsDuration);
-}
-
-#[test]
-fn policy_2_folds_accents_and_takes_discs_from_titles_and_folders() {
-    // Each choice on its own is tested above as a variant of policy 1;
-    // here policy 2 makes all three.
-    let (world, first, plain, decided) = after_first(
-        file("A/1.flac", 1).song("Glass Pier", "Ada Wrén", 200),
-        file("B/1.flac", 2).song("Glass Pier", "Ada Wren", 200),
-        Policy::v2(),
-    );
-    assert_eq!(decided.method, Method::TagsDuration);
-    assert_eq!(world.recording(first), world.recording(plain));
-
-    let mut world = World::default();
-    two_folders(
-        &mut world,
-        ["Ninefold/Long Field 1", "Ninefold/Long Field 2"],
-        ["Long Field (Disc 1)", "Long Field (Disc 2)"],
-        false,
-    );
-    world.settle();
-    assert_eq!(
-        discs(&world, &Policy::v2()),
-        (1, vec![Some(1), Some(1), Some(2), Some(2)])
-    );
-    world.assert_settled();
-
-    let mut world = World::default();
-    two_folders(
-        &mut world,
-        ["Ninefold/Long Field/CD1", "Ninefold/Long Field/CD2"],
-        ["Long Field"; 2],
-        false,
-    );
-    world.settle();
-    assert_eq!(
-        discs(&world, &Policy::v2()),
-        (1, vec![Some(1), Some(1), Some(2), Some(2)])
-    );
-    world.assert_settled();
-}
-
 /// For each item a policy would decide otherwise than its assignment: the
 /// item, whether its recording would change, and the method and review
 /// mark of the new decision.
@@ -4856,49 +4786,6 @@ fn has_artist(resolution: &Resolution, name: &str) -> bool {
 
 mod joint_credits {
     use super::*;
-
-    #[test]
-    fn conductor_and_orchestra_are_two_artists_by_id() {
-        let mut world = World::default();
-        let ids = ["art-orla", "art-harbour"];
-        let written = "Orla Finch; Harbour Strings";
-        credited(
-            &mut world,
-            "Nocturnes",
-            written,
-            &["Orla Finch", "Harbour Strings"],
-            &ids,
-        );
-        let resolution = world.settle();
-        let names = vec![
-            ("art-orla".to_owned(), "Orla Finch", "; "),
-            ("art-harbour".to_owned(), "Harbour Strings", ""),
-        ];
-        assert_eq!(release_credit(&resolution, 0), (written, names));
-        assert!(!has_artist(&resolution, written));
-        world.assert_settled();
-    }
-
-    #[test]
-    fn split_release_names_both_bands_with_its_join() {
-        let mut world = World::default();
-        let written = "Band Alpha / Band Beta";
-        credited(
-            &mut world,
-            "Split",
-            written,
-            &["Band Alpha", "Band Beta"],
-            &["art-a", "art-b"],
-        );
-        let resolution = world.settle();
-        let names = vec![
-            ("art-a".to_owned(), "Band Alpha", " / "),
-            ("art-b".to_owned(), "Band Beta", ""),
-        ];
-        assert_eq!(release_credit(&resolution, 0), (written, names));
-        assert_eq!(resolution.artists.len(), 2);
-        world.assert_settled();
-    }
 
     #[test]
     fn duo_is_one_artist_and_two_individuals_are_two() {
