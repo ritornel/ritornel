@@ -95,8 +95,7 @@ class BuildIconsTests(unittest.TestCase):
             payload = ico[offset : offset + size]
             if dim >= 256:
                 self.assertTrue(payload.startswith(PNG_SIG))
-                pw, ph, rgba = BUILD_MOD.decode_rgba_png(payload, f"ico@{dim}")
-                self.assertEqual((pw, ph), (dim, dim))
+                rgba = BUILD_MOD.decode_rgba_png(payload, dim, f"ico@{dim}")
             else:
                 self.assertEqual(struct.unpack_from("<I", payload, 0)[0], 40)
                 xor = payload[40 : 40 + dim * dim * 4]
@@ -129,8 +128,7 @@ class BuildIconsTests(unittest.TestCase):
 
         # 8 px margin on a 128 px canvas gives a 112x112 tile at (+8, +8).
         png128 = snap["hicolor/128x128/apps/dev.ritornel.desktop.png"]
-        w, h, rgba = BUILD_MOD.decode_rgba_png(png128, "linux@128")
-        self.assertEqual((w, h), (128, 128))
+        rgba = BUILD_MOD.decode_rgba_png(png128, 128, "linux@128")
         self.assertEqual(_opaque_bbox(128, rgba), (8, 8, 112, 112))
 
     def test_check_detects_modified_generated_file(self) -> None:
