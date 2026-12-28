@@ -461,8 +461,8 @@ fn is_one_album(a: &Summary, b: &Summary) -> bool {
 /// better. Names alone are searched for only while nothing fits. A
 /// step that has nothing to look up is passed over. A service that fails is an
 /// error, and never an answer: a later step might otherwise find what an earlier
-/// one would have ruled out. Nor is it an answer that nothing fits what a service
-/// listed, where that was not all it has.
+/// one would have ruled out. A search budget limits attachment but a
+/// consistent search at that limit can still settle a miss.
 ///
 /// What was said of any release goes into `said`, whatever comes of it: it says who
 /// made it too.
@@ -485,7 +485,7 @@ pub async fn identify(
     let search_enabled = policy
         .steps()
         .any(|step| matches!(step, Step::Search { .. }));
-    // The last step whose service did not give all it has.
+    // The last step whose reply could not settle a miss.
     let mut cut_short = None;
     for step in policy.steps() {
         let mut is_whole = true;
@@ -676,16 +676,19 @@ async fn by_disc_id(
     if let Err(misfit) = identify::tells_enough(&evidence.album, step.min_files()) {
         return Ok(Some(Err(misfit.into())));
     }
+    // One-track IDs collide across albums, but they can confirm a
+    // companion disc when another ID distinguishes the set.
+    let mut tocs = evidence.discs.iter().flat_map(|disc| &disc.tocs);
+    if !tocs.any(|toc| toc.starts.len() >= 2 && toc.disc_id().is_some()) {
+        return Ok(None);
+    }
     let contradicts = |_| unusable(services.discs.description());
-    let refusals = Refusals::of(evidence);
+    let mut refusals = Refusals::of(evidence);
     let mut search = disc_search(evidence, step);
     let mut found = Err(Misfit::NoCandidate.into());
     for disc in &evidence.discs {
         let mut releases = Vec::new();
-        // A hidden track in a second file does not make a one-track
-        // disc ID any less likely to occur on an unrelated release.
-        let tocs = disc.tocs.iter().filter(|toc| toc.starts.len() >= 2);
-        for id in tocs.filter_map(layout::Toc::disc_id) {
+        for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
             let known = services.discs.disc_releases(&id, (services.priority)());
             let known = known.await?;
             let mut known: Vec<_> = known.iter().map(|of| on_disc(of, services.discs)).collect();
@@ -722,16 +725,22 @@ async fn by_disc_id(
     if matches!(found, Err(Unmatched::Misfit(_))) && complete && search_enabled {
         match search.relaxed() {
             Ok((fit, candidate)) => {
-                let rival = candidate.album.as_ref();
-                let listing = listed_by_name(evidence, step, services, 3, rival).await;
-                let (all, clear) = listing.map_or((false, false), |list| {
-                    let fits = |of: &Candidate| {
+                safe = !search.has_rival(&candidate);
+                if safe {
+                    let (others, coverage) = listed_by_name(
+                        evidence,
+                        step,
+                        services,
+                        3,
+                        candidate.album.as_ref(),
+                        &mut refusals,
+                    )
+                    .await?;
+                    complete = coverage == search::Coverage::Complete;
+                    safe = !others.iter().any(|of| {
                         identify::fit(&evidence.album, of, step.limits().strict()).is_ok()
-                    };
-                    (list.complete, !list.releases.iter().any(fits))
-                });
-                complete = all;
-                safe = clear && !search.has_rival(&candidate);
+                    });
+                }
                 found = Ok((fit, candidate));
             }
             Err(tie @ Unmatched::Tie(..)) => found = Err(tie),
@@ -756,12 +765,7 @@ fn disc_search<'a>(evidence: &'a Evidence, step: Discs<'a>) -> DiscSearch<'a> {
 }
 
 fn safe_by_text(evidence: &Evidence, candidate: &Candidate, step: Discs<'_>) -> bool {
-    let download = !candidate.formats.is_empty()
-        && candidate
-            .formats
-            .iter()
-            .all(|format| format == "Digital Media");
-    (!download || evidence.discs.is_empty())
+    (!candidate.download_only() || evidence.discs.is_empty())
         && candidate.safe_by_text(
             &evidence.album,
             &evidence.performers,
@@ -811,7 +815,7 @@ async fn by_toc(
             let added = search.add(&disc.files, named);
             added.map_err(|_| unusable(services.discs.description()))?;
         }
-        found = search.found();
+        found = search.found_preferring(|of| safe_by_text(evidence, of, step));
         if matches!(found, Ok(_) | Err(Unmatched::Tie(..))) {
             break;
         }
@@ -873,7 +877,7 @@ pub async fn named(
 pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
     let mut left = release.tracks.as_slice();
     let discs = release.disc_tracks.iter();
-    let discs = discs.map(|tracks| Some(music(left.split_off(..*tracks)?).len()));
+    let discs = discs.map(|tracks| Some(music(left.split_off(..*tracks)?, &[]).len()));
     let media: Option<Vec<usize>> = discs.collect();
     Candidate {
         edition: Some(identifier(&release.edition)),
@@ -888,7 +892,7 @@ pub fn candidate(release: &ReleaseCredits, link: Option<String>) -> Candidate {
         version_notes: release.version_notes.clone(),
         disambiguation: release.disambiguation.clone(),
         artists: all_names(&release.artists, &release.album_artists),
-        tracks: music(&release.tracks),
+        tracks: music(&release.tracks, &[]),
         media: media.unwrap_or_default(),
         edition_track_count: None,
         composers: Vec::new(),
@@ -911,7 +915,7 @@ pub(crate) fn disc_candidate(on: &DiscRelease, link: Option<String>) -> Candidat
     let media: Vec<_> = on
         .media
         .iter()
-        .map(|of| music_with_artists(&of.tracks, &of.track_artists))
+        .map(|of| music(&of.tracks, &of.track_artists))
         .collect();
     let non_audio = on
         .media
@@ -953,11 +957,7 @@ pub(crate) fn disc_candidate(on: &DiscRelease, link: Option<String>) -> Candidat
 }
 
 /// The tracks that files of the music may hold.
-fn music(tracks: &[Track]) -> Vec<CandidateTrack> {
-    music_with_artists(tracks, &[])
-}
-
-fn music_with_artists(tracks: &[Track], artists: &[Vec<Contributor>]) -> Vec<CandidateTrack> {
+fn music(tracks: &[Track], artists: &[Vec<Contributor>]) -> Vec<CandidateTrack> {
     let tracks = tracks.iter().enumerate().filter_map(|(i, track)| {
         let hidden = match track.kind {
             TrackKind::Ordinary => false,

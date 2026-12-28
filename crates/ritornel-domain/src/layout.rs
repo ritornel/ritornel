@@ -617,6 +617,7 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
                         .is_some_and(|key| key.eq_ignore_ascii_case("CATALOG"))
                         && let Some(code) = words.next()
                         && matches!(code.len(), 12 | 13)
+                        && !code.trim_start_matches('0').is_empty()
                         && code.bytes().all(|c| c.is_ascii_digit())
                     {
                         layout.barcodes.push(code.to_owned());

@@ -48,6 +48,7 @@ struct Close {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Release {
+    #[serde(default, deserialize_with = "crate::release::text")]
     pub barcode: Option<String>,
     pub id: String,
     pub title: String,
@@ -155,7 +156,12 @@ impl Release {
             composer_count: self
                 .artist_credit
                 .iter()
-                .position(|credit| credit.joinphrase.contains(';'))
+                .position(|credit| {
+                    credit
+                        .joinphrase
+                        .as_ref()
+                        .is_some_and(|join| join.contains(';'))
+                })
                 .map(|i| i + 1),
             album_artists: contributors(&group.artist_credit),
             pressing: Pressing::new(
@@ -378,6 +384,11 @@ mod tests {
         ]);
         assert_eq!(read(&disc)[0].composer_count, Some(2));
         assert_eq!(read(&boxed())[0].composer_count, None);
+        disc["releases"][0]["barcode"] = json!([]);
+        disc["releases"][0]["artist-credit"][1]["joinphrase"] = Value::Null;
+        let read = read(&disc);
+        assert_eq!(read[0].composer_count, None);
+        assert_eq!(read[0].barcode, None);
     }
 
     #[test]

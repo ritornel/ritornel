@@ -85,6 +85,7 @@ struct Album {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Edition {
+    #[serde(default, deserialize_with = "crate::release::text")]
     barcode: Option<String>,
     id: String,
     title: String,
@@ -135,11 +136,7 @@ impl From<Edition> for Release {
 
 /// Reads the reply to a search. A release without a release group is left out,
 /// as nothing could be asked about its album.
-pub fn read_search(reply: &Reply) -> Result<Vec<FoundRelease>, Error> {
-    Ok(search_page(reply)?.hits)
-}
-
-fn search_page(reply: &Reply) -> Result<SearchPage, Error> {
+pub fn read_search(reply: &Reply) -> Result<SearchPage, Error> {
     let search: Search = parsed(reply)?;
     let returned = u32::try_from(search.releases.len()).unwrap_or(u32::MAX);
     let read = search.releases.into_iter().filter_map(Found::read);
@@ -257,7 +254,7 @@ impl AlbumSource for MusicBrainz {
             if offset != 0 {
                 path.push_str(&format!("&offset={offset}"));
             }
-            read_with(self.client.join_search(priority), path, search_page).await
+            read_with(self.client.join_search(priority), path, read_search).await
         })
     }
 
@@ -336,7 +333,7 @@ mod tests {
 
     #[test]
     fn search_tells_each_release_and_its_album() {
-        let [of] = &read_search(&reply(&found())).unwrap()[..] else {
+        let [of] = &read_search(&reply(&found())).unwrap().hits[..] else {
             panic!("not one release");
         };
         assert_eq!(of.edition, ExternalId::new(RELEASE, EDITION));
@@ -357,15 +354,14 @@ mod tests {
             release.as_object_mut().unwrap().remove(field).unwrap();
         }
         release["release-group"] = json!({"id": ALBUM, "secondary-types": ["Live"]});
-        let read = read_search(&reply(&bare)).unwrap();
+        let read = read_search(&reply(&bare)).unwrap().hits;
         assert_eq!((read[0].year, read[0].track_count), (None, None));
         assert_eq!((read[0].artists.len(), &read[0].album_title), (0, &None));
         assert_eq!(read[0].kinds, ["Live"]);
         // Without an album there is nothing to ask about.
         let release = bare["releases"][0].as_object_mut().unwrap();
         release.remove("release-group").unwrap();
-        assert_eq!(read_search(&reply(&bare)), Ok(Vec::new()));
-        let page = search_page(&reply(&bare)).unwrap();
+        let page = read_search(&reply(&bare)).unwrap();
         assert_eq!(
             (page.offset, page.count, page.returned),
             (Some(0), Some(1), 1)
@@ -382,7 +378,7 @@ mod tests {
         }}]);
         let artists = |releases: &[&Value]| -> Vec<_> {
             let read = read_search(&reply(&json!({ "releases": releases }))).unwrap();
-            let artists = read.into_iter().flat_map(|of| of.artists);
+            let artists = read.hits.into_iter().flat_map(|of| of.artists);
             artists.map(|of| (of.name, of.own_name)).collect()
         };
         let own = ("The Moss Arcade".to_owned(), None);
@@ -427,6 +423,17 @@ mod tests {
                 ],
             }],
         })
+    }
+
+    #[test]
+    fn odd_barcode_and_null_joinphrase_leave_the_album_readable() {
+        let mut body = listed();
+        let release = &mut body["releases"][0];
+        release["barcode"] = json!(17);
+        release["artist-credit"][0]["joinphrase"] = Value::Null;
+        let page = read_album(&reply(&body), 0).unwrap().unwrap();
+        assert_eq!(page.releases[0].barcode, None);
+        assert_eq!(page.releases[0].composer_count, None);
     }
 
     #[test]

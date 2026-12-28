@@ -490,11 +490,12 @@ async fn logged_rip_prefers_cd_with_cue_barcode() {
     write(
         &mut rig,
         &path,
-        format!("CATALOG 0000000000017\n{sheet}").as_bytes(),
+        format!("CATALOG 0000000000000\nCATALOG 0000000000017\n{sheet}").as_bytes(),
     );
     rig.scan();
     let evidence = only(&rig);
     assert!(evidence.discs[0].barcodes.contains("0000000000017"));
+    assert!(!evidence.discs[0].barcodes.contains("0000000000000"));
     let mut pressings = [
         ("1", "Digital Media", 1980),
         ("2", "CD", 1987),
@@ -527,4 +528,19 @@ async fn waived_lengths_need_each_disc_in_place() {
     incomplete.discs.pop();
     let result = by(&policy, &incomplete, &fake).await.unwrap();
     assert!(!matches!(result.decision, Decision::Attach(_)));
+}
+
+#[tokio::test]
+async fn one_track_disc_can_confirm_a_larger_set() {
+    let mut evidence = only(&set());
+    evidence.album.files.truncate(4);
+    evidence.identifiers.truncate(4);
+    let last = &SECOND[..1];
+    evidence.discs[1] = disc(last, 3);
+    let both = pressing("1", "g", 1987, &[&FIRST, last]);
+    let mut fake = known(&[on_medium(&both, 0)]);
+    fake.discs.insert(disc_id(last), vec![on_medium(&both, 1)]);
+    let result = found(&evidence, &fake).await;
+    assert_eq!(attached(result).0, "disc_id");
+    assert_eq!(asked(&fake), [disc_id(&FIRST), disc_id(last)]);
 }

@@ -122,7 +122,7 @@ mod names {
         "TXXX:CONDUCTOR",
         "com.apple.iTunes:CONDUCTOR",
     ];
-    pub(super) const COMPOSER: &[&str] = &["COMPOSER", "TCOM", "TCM", "©wrt"];
+    pub(super) const COMPOSER: &[&str] = &["COMPOSER", "TCOM", "TCM", "\u{a9}wrt"];
     pub(super) const ARTISTS: &[&str] = &["ARTISTS", "TXXX:ARTISTS", "com.apple.iTunes:ARTISTS"];
     pub(super) const ARTIST_SORT: &[&str] = &["ARTISTSORT", "TSOP", "TSP", "soar"];
     pub(super) const ALBUM: &[&str] = &["ALBUM", "TALB", "TAL", "\u{a9}alb"];

@@ -15,12 +15,16 @@ fn kinds(name: &str) -> Kinds {
         .to_lowercase()
         .replace("re-record", "rerecord")
         .replace("re record", "rerecord");
-    let mut kinds = versions(&name);
+    let mut kinds = Kinds::new();
     let mut words = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .peekable();
     while let Some(word) = words.next() {
+        if let Some(kind) = names::version(word) {
+            kinds.insert(kind);
+            continue;
+        }
         let kind = match word {
             "clean" | "censored" => "clean",
             "explicit" => "explicit",
@@ -54,15 +58,28 @@ fn kinds(name: &str) -> Kinds {
     kinds
 }
 
-fn differences(ours: &Kinds, theirs: &Kinds, album: &Kinds) -> bool {
-    ours.difference(theirs).any(|kind| !album.contains(kind))
-}
-
 fn agrees(name: &str, credit: &str) -> bool {
     let (name, credit) = (plain(name), plain(credit));
     !is_placeholder(&credit)
         && (likeness_of(&name, &credit) >= 0.8
             || credit.chars().count() > 4 && name.contains(&credit))
+}
+
+// Tags may give the surname alone, initials, or a name in filing order.
+// Compare whole words so a short surname cannot match part of a longer one.
+fn same_writer(name: &str, writer: &str) -> bool {
+    let words = |s: &str| {
+        s.split(|c: char| !c.is_alphanumeric())
+            .map(plain)
+            .filter(|word| word.chars().count() > 1)
+            .collect::<BTreeSet<_>>()
+    };
+    let (a, b) = (words(name), words(writer));
+    a == b
+        || (a.is_subset(&b) || b.is_subset(&a))
+            && a.intersection(&b).any(|word| word.chars().count() >= 4)
+        || agrees(name, writer)
+        || agrees(writer, name)
 }
 
 fn classical(title: &str) -> bool {
@@ -117,8 +134,16 @@ impl Candidate {
                 a.extend(&ours);
                 b.extend(&theirs);
             }
-            !conflict(differences(&a, &b, &theirs), differences(&b, &a, &ours))
+            !conflict(
+                a.difference(&b).any(|kind| !theirs.contains(kind)),
+                b.difference(&a).any(|kind| !ours.contains(kind)),
+            )
         })
+    }
+
+    /// A physical rip cannot be a download-only edition.
+    pub fn download_only(&self) -> bool {
+        !self.formats.is_empty() && self.formats.iter().all(|format| format == "Digital Media")
     }
 
     /// Extra checks for strict matches by name or table of contents.
@@ -134,12 +159,13 @@ impl Candidate {
         }
         let various = matches!(Said::new(album, limits.fit).artist, search::Artist::Various)
             || self.artists.iter().any(|name| is_various(&plain(name)));
-        let files = album.files.iter().filter(|file| !file.hidden);
-        let count = files.clone().count();
         if various {
+            let all = self.tracks.len() == album.files.len();
+            let tracks = self.tracks.iter().filter(|track| all || !track.hidden);
+            let files = album.files.iter().filter(|file| all || !file.hidden);
+            let count = files.clone().count();
             let matching = files
-                .clone()
-                .zip(self.ordinary())
+                .zip(tracks)
                 .filter(|(file, track)| {
                     track
                         .artists
@@ -151,6 +177,8 @@ impl Candidate {
                 return false;
             }
         }
+        let files = album.files.iter().filter(|file| !file.hidden);
+        let count = files.clone().count();
         if files.filter(|file| classical(&file.title)).count() * 2 < count {
             return true;
         }
@@ -172,7 +200,7 @@ impl Candidate {
         credited
             .filter(|name| !is_placeholder_artist(name))
             .any(|name| {
-                let writer = writers.clone().any(|of| agrees(name, of));
+                let writer = writers.clone().any(|of| same_writer(name, of));
                 if writer || !local.clone().any(|of| agrees(of, name)) {
                     return false;
                 }
@@ -190,9 +218,8 @@ impl Candidate {
                 .any(|word| lower.contains(word));
                 // The first name also recurs in joint credits. Neither that
                 // repetition nor a second spelling proves a performance.
-                let later = self.artists.first().is_some_and(|lead| !agrees(name, lead))
-                    && self.artist.contains(name);
-                known || ensemble || explicit || later
+                let later = self.artists.first().is_some_and(|lead| !agrees(name, lead));
+                ensemble || explicit || self.artists.contains(name) && (known || later)
             })
     }
 

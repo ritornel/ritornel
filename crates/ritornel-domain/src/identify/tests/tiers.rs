@@ -795,3 +795,67 @@ fn length_waiver_needs_two_votes_including_a_package_credit() {
     c.tracks[0].title = "Another Track".to_owned();
     assert!(!c.relaxed_names(&a, policy.limits()));
 }
+
+#[test]
+fn composer_spellings_never_supply_the_missing_performer() {
+    let policy = policy("");
+    for (credit, tag) in [
+        ("Ludo van Bergholt", "Bergholt, Ludo van"),
+        ("Orla Finch", "Finch"),
+        ("Finch", "Orla Finch"),
+        ("Ida Lute", "I. Lute"),
+        ("I. Lute", "Ida Lute"),
+    ] {
+        let mut album = files(4);
+        let mut of = release(4);
+        let writers = texts(&[tag]);
+        album.artists = texts(&[credit]);
+        of.artists = texts(&[credit, "Harbour Strings"]);
+        of.artist = of.artists.join(" & ");
+        for (file, track) in album.files.iter_mut().zip(&mut of.tracks) {
+            file.title = format!("Op. 12: {}", file.title);
+            file.artist = credit.to_owned();
+            track.title.clone_from(&file.title);
+            track.artists.clone_from(&of.artists);
+        }
+        let safe = |album: &Album| of.safe_by_text(album, &[], &writers, policy.limits());
+        assert!(!safe(&album), "{credit}, {tag}");
+        album.artists.push("Harbour Strings".to_owned());
+        assert!(safe(&album), "{credit}, {tag}");
+    }
+}
+
+#[test]
+fn second_composer_on_one_track_is_not_a_performer() {
+    let policy = policy("");
+    let mut album = files(4);
+    let mut of = release(4);
+    album.files[0].title = "I. Allegro".to_owned();
+    album.files[1].title = "II. Largo".to_owned();
+    album.files[3].artist = "Orla Finch".to_owned();
+    of.tracks[3].artists = texts(&["Orla Finch"]);
+    assert!(!of.safe_by_text(&album, &[], &texts(&[MOSS]), policy.limits()));
+    // A shared first name alone does not make a credited player the writer.
+    of.artists.push("Orla Gale".to_owned());
+    album.artists.push("Orla Gale".to_owned());
+    assert!(of.safe_by_text(&album, &[], &texts(&[MOSS, "Orla Finch"]), policy.limits()));
+}
+
+#[test]
+fn various_credits_follow_paired_hidden_tracks() {
+    let policy = policy("");
+    let mut album = files(4);
+    album.artists = texts(&["Various Artists"]);
+    let mut of = release(4);
+    of.artists.clone_from(&album.artists);
+    for (track, file) in of.tracks.iter_mut().zip(&album.files) {
+        track.artists = vec![file.artist.clone()];
+    }
+    of.tracks[0].hidden = true;
+    album.files[0].hidden = true;
+    assert!(of.safe_by_text(&album, &[], &[], policy.limits()));
+    of.tracks[0].artists.clear();
+    assert!(!of.safe_by_text(&album, &[], &[], policy.limits()));
+    album.files.remove(0);
+    assert!(of.safe_by_text(&album, &[], &[], policy.limits()));
+}

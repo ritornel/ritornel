@@ -92,7 +92,7 @@ struct Release {
 
 /// Text, or nothing where there is anything else. It is for what the credits do
 /// not need, so that a reply is not refused for it.
-fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
     let said = Value::deserialize(from)?;
     Ok(said.as_str().map(str::to_owned))
 }
@@ -110,8 +110,7 @@ struct ReleaseGroup {
 
 #[derive(Deserialize)]
 pub(crate) struct ArtistCredit {
-    #[serde(default)]
-    pub(crate) joinphrase: String,
+    pub(crate) joinphrase: Option<String>,
     name: String,
     artist: Artist,
 }

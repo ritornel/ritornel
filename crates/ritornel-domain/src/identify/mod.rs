@@ -644,7 +644,16 @@ impl<'a> DiscSearch<'a> {
     /// of more are a tie. More discs leave fewer editions that fit as a whole,
     /// but one may be [open](Self::is_open) still, and a tie may yet be settled.
     pub fn found(&self) -> Result<(Fit, Candidate), Unmatched> {
-        self.best(|edition| self.fitting(edition))
+        self.found_preferring(|_| true)
+    }
+
+    /// Prefer a pressing that passes the automatic checks within each
+    /// album. These checks must never break a tie between albums.
+    pub fn found_preferring(
+        &self,
+        safe: impl Fn(&Candidate) -> bool,
+    ) -> Result<(Fit, Candidate), Unmatched> {
+        self.best(|edition| self.fitting(edition), safe)
     }
 
     /// A disc reply can itself name a strict rival even if a medium
@@ -659,28 +668,32 @@ impl<'a> DiscSearch<'a> {
     /// Only after the usual comparison has failed. No omitted media, and
     /// every ordinary file belongs to the medium its own disc ID named.
     pub fn relaxed(&self) -> Result<(Fit, Candidate), Unmatched> {
-        self.best(|edition| {
-            let candidate = &edition.told;
-            if self.discs.is_empty()
-                || edition.exact_ids.len() != self.discs.len()
-                || candidate.media.len() != self.discs.len()
-                || !candidate.relaxed_names(self.album, self.step.limits())
-            {
-                return Err(Misfit::Discs);
-            }
-            Ok((
-                Fit::Near,
-                Candidate {
-                    relaxed: true,
-                    ..candidate.clone()
-                },
-            ))
-        })
+        self.best(
+            |edition| {
+                let candidate = &edition.told;
+                if self.discs.is_empty()
+                    || edition.exact_ids.len() != self.discs.len()
+                    || candidate.media.len() != self.discs.len()
+                    || !candidate.relaxed_names(self.album, self.step.limits())
+                {
+                    return Err(Misfit::Discs);
+                }
+                Ok((
+                    Fit::Near,
+                    Candidate {
+                        relaxed: true,
+                        ..candidate.clone()
+                    },
+                ))
+            },
+            |_| true,
+        )
     }
 
     fn best(
         &self,
         test: impl Fn(&Edition) -> Result<(Fit, Candidate), Misfit>,
+        safe: impl Fn(&Candidate) -> bool,
     ) -> Result<(Fit, Candidate), Unmatched> {
         let mut nearest = Misfit::NoCandidate;
         let mut fitting: BTreeMap<Fit, BTreeMap<Option<Identifier>, Vec<Candidate>>> =
@@ -697,9 +710,7 @@ impl<'a> DiscSearch<'a> {
         }
         let (fit, albums) = fitting.pop_first().ok_or(nearest)?;
         let stands = self.step.representative;
-        let standing = albums
-            .values()
-            .filter_map(|of| stands.of(of, self.logged, &self.barcodes));
+        let standing = albums.values().filter_map(|of| stands.of(of, self, &safe));
         let standing: Vec<_> = standing.collect();
         match standing[..] {
             [only] => Ok((fit, only.clone())),
@@ -755,26 +766,32 @@ impl Representative {
     fn of<'a>(
         self,
         pressings: &'a [Candidate],
-        logged: bool,
-        barcodes: &BTreeSet<&str>,
+        search: &DiscSearch<'_>,
+        safe: &impl Fn(&Candidate) -> bool,
     ) -> Option<&'a Candidate> {
         let alike = Ok(Fit::Exact);
         let preference = |of: &Candidate| {
             let cd = of.formats.iter().any(|format| format.contains("CD"));
             let barcode = of.barcode.as_deref().is_some_and(|code| {
-                barcodes
-                    .iter()
-                    .any(|other| other.trim_start_matches('0') == code.trim_start_matches('0'))
+                let trimmed = code.trim_start_matches('0');
+                !trimmed.is_empty()
+                    && search
+                        .barcodes
+                        .iter()
+                        .any(|other| other.trim_start_matches('0') == trimmed)
             });
-            (of.missing_audio(), logged && !cd, logged && !barcode)
+            (
+                of.missing_audio(),
+                !safe(of),
+                !search.discs.is_empty() && of.download_only(),
+                search.logged && !cd,
+                search.logged && !barcode,
+            )
         };
-        let pressings = pressings.iter();
         match self {
-            Self::Earliest => pressings.min_by(|a, b| {
-                preference(a)
-                    .cmp(&preference(b))
-                    .then_with(|| rank(alike, a).cmp(&rank(alike, b)))
-            }),
+            Self::Earliest => pressings
+                .iter()
+                .min_by_key(|&of| (preference(of), rank(alike, of))),
         }
     }
 }

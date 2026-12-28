@@ -309,6 +309,7 @@ struct Fake {
     ends_after: Option<u32>,
     /// Whether the first edition of an album is gone once its first page was given.
     loses_first: bool,
+    search_held: bool,
     broken: Option<String>,
     /// Whether it answers with its releases in turn, whatever is asked for, as
     /// a service does that has made one release of several.
@@ -398,6 +399,9 @@ impl AlbumSource for Fake {
     ) -> BoxFuture<'a, Result<ritornel_source::SearchPage, Error>> {
         Box::pin(async move {
             self.ask(&format!("search {title} by {artist}"), priority)?;
+            if self.search_held {
+                return Err(Error::held(Some(Duration::from_secs(60))));
+            }
             if let Some(page) = self.pages.get(&offset) {
                 return Ok(page.clone());
             }
