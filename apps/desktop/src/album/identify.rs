@@ -179,6 +179,7 @@ impl Album {
         let group = row.matched.as_ref().and_then(|of| of.album.clone());
         let view = match row.state {
             Some(MatchState::Review) => View::Review,
+            Some(MatchState::Unmatched) if row.near.is_some() => View::Review,
             _ if !self.can_pick(release) => return,
             Some(MatchState::Matched) => group.map_or(View::Albums, View::Current),
             Some(MatchState::Unmatched) => View::Albums,

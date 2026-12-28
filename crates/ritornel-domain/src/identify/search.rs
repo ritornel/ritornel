@@ -19,14 +19,6 @@ pub struct SearchTerms {
 }
 
 impl SearchTerms {
-    /// Whether a larger set by this artist could contain this disc, even
-    /// when its title would keep it out of the ordinary search.
-    pub fn possible_set(album: &Album, hit: &SearchHit, limits: Limits<'_>) -> bool {
-        let count = album.files.iter().filter(|file| !file.hidden).count();
-        hit.track_count.is_none_or(|tracks| tracks > count)
-            && Said::new(album, limits.fit).artist_likeness(&hit.artists) >= limits.fit.artist
-    }
-
     /// What the files say of their album: its title without what taggers add to
     /// it and without a note at its end, which a service often has elsewhere, and
     /// its artist, or what services credit an album of many to.
@@ -151,6 +143,8 @@ pub struct AlbumFound {
     /// Whether its artist and its title are alike enough for one of its editions
     /// to fit.
     pub is_alike: bool,
+    /// One matching name leaves a possible two-out-of-three suggestion.
+    pub shares_name: bool,
 }
 
 /// The albums that these editions are of, the likeliest to be this one first:
@@ -178,6 +172,7 @@ pub fn albums_found(album: &Album, hits: &[SearchHit], limits: Limits<'_>) -> Ve
                 track_counts: Vec::new(),
                 editions: 0,
                 is_alike: false,
+                shares_name: false,
             };
             found.push((of, 0.0, 0.0));
             found.len() - 1
@@ -188,6 +183,7 @@ pub fn albums_found(album: &Album, hits: &[SearchHit], limits: Limits<'_>) -> Ve
         of.editions += 1;
         of.year = of.year.into_iter().chain(hit.year).min();
         of.track_counts.extend(hit.track_count);
+        of.shares_name |= artist >= fit.artist || name >= fit.album;
         of.is_alike |= artist >= fit.artist && name >= fit.album;
         *by_artist = by_artist.max(artist);
         *by_name = by_name.max(name);

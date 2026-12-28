@@ -6811,6 +6811,11 @@ export type Identification = {
    */
   tied: Array<MatchedRelease>,
   /**
+   * On a miss with a candidate. Track lists for this and ties are served
+   * separately by `identification.compare`.
+   */
+  near?: RejectedRelease,
+  /**
    * When it was decided, as Unix milliseconds: 0 when nothing was.
    */
   decidedAtMs: number,
@@ -9639,6 +9644,10 @@ export type MatchComparisons = {
    */
   localArtist?: string,
   /**
+   * The difference shown for the closest rejected edition, where one was kept.
+   */
+  nearDelta?: string,
+  /**
    * Whether a rip log or CUE sheet shows that files of the release are the
    * tracks of a CD, to show beside the `formats` of a candidate.
    */
@@ -12404,6 +12413,21 @@ export type RecordingHistoryParams = {
    * its record.
    */
   trackId: `track_${string}`,
+};
+
+/**
+ * The closest rejected edition. It can be compared, but cannot be accepted
+ * as a listed match.
+ */
+export type RejectedRelease = {
+  /**
+   * The edition or album the hub compared.
+   */
+  candidate: MatchedRelease,
+  /**
+   * A short difference, such as “Track 2 · +51 s”. Positive means a longer file.
+   */
+  delta: string,
 };
 
 /**

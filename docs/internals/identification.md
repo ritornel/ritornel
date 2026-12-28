@@ -49,7 +49,7 @@ A match is complete when every release that a provider might have named was look
 
 A disc ID is computed from the layout that a rip log or CUE sheet gives a folder's files. A release's discs are the layouts whose every track is one of that release's files, so two albums in one folder do not share them. A provisional layout, one that no file matches, and one file that holds a whole disc give none. Two layouts are of one disc only when they are of exactly the same files, or of copies of them, in the same order. The logs and sheets beside those files may differ about where the first track starts, and then the disc has more than one ID: each is asked about, and a release named for any of them has the disc. Two layouts that share files in any other way contradict each other, and the step then has no disc to go by for that release. A layout that has the files in another order than the release plays them is no disc of it either.
 
-**A disc whose files lack their gaps is only ever suggested** (`Disc::gapless`). A log may have the whole disc and its files not, and lengths that are only about right may be another disc's. Such a disc is known only where no other layout has any of its files exactly. Its ID and its lengths are looked up as any other's, but a match by it is not complete, so it is left to the listener, with the reason `incomplete_answer`, whatever the policy says of the step. An album with one such disc of several is treated so as a whole.
+**A disc whose files lack their gaps is only ever suggested** (`Disc::gapless`). A log may have the whole disc and its files not, and lengths that are only about right may be another disc's. Such a disc is known only where no other layout has any of its files exactly. Its ID and its lengths are looked up as any other's, but a match by it is not complete, so it is left to the listener, with the reason `missing_gaps`, whatever the policy says of the step. An album with one such disc of several is treated so as a whole.
 
 `DiscSearch` takes one disc after another, in playing order, with the releases named for it:
 
@@ -74,8 +74,8 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 
 - **It runs only when no step before it found a release to test** (`only_without_candidate`). A release that was found and did not fit keeps it from running, and so does a set of which one disc is known. An `Exact` match or tie ends the search before it, and a looser one keeps it out too, as a release was found.
 - **The rules are those of `disc_id`, but only an `Exact` fit counts,** and no part of a release. The answer does not say which medium is close, so any may be. The numbered tracks of one of them must be that disc's files, for each known disc. Pressings are grouped by album, and two albums are a tie.
-- **An answer that may be incomplete suggests, and never attaches.** An album that was left out may fit as well as the one that was found, and nobody would see the tie. So a single album that fits is then left to the listener (`ask`), whatever the policy says of the step. Two albums are still a tie, and none is still nothing. The source says whether its answer is complete (`CloseReleases`). MusicBrainz can count up to 25 releases ahead of the requested offset. The count may grow on later pages. A lookup follows the count by the number of releases actually returned, even on short pages. When all 25 releases ahead of the offset arrive, the lookup asks for another page. The answer is complete when a page reaches the reported count with fewer than 25 releases, including an empty page at that count. If the page or byte limit stops the lookup sooner, the answer is incomplete. A decreasing count, a wrong offset, a repeated release or a page that cannot advance towards the count is a failure. For a set, every reply up to and including the one that found the release must be complete.
-- **One answer is often enough.** Every release found is tested against all the discs, whichever disc it was found by. The next disc is asked about only while none fits.
+- **An answer that may be incomplete suggests, and never attaches.** An album that was left out may fit as well as the one that was found, and nobody would see the tie. So a single album that fits is then left to the listener (`ask`), whatever the policy says of the step. Two albums are still a tie, and none is still nothing. The source says whether its answer is complete (`CloseReleases`). MusicBrainz can count up to 25 releases ahead of the requested offset. The count may grow on later pages. A lookup follows the count by the number of releases actually returned, even on short pages. When all 25 releases ahead of the offset arrive, the lookup asks for another page. The answer is complete when a page reaches the reported count with fewer than 25 releases, including an empty page at that count. If the page or byte limit stops the lookup sooner, the answer is incomplete. A decreasing count, a wrong offset, a repeated release or a page that cannot advance towards the count is a failure. For a set, every disc reply must be complete.
+- **Every disc can name a rival.** The hub collects replies for all the discs before choosing. It tests each release against every known disc.
 
 ### By name
 
@@ -85,23 +85,41 @@ An explicit `ALBUMARTIST` of `Various Artists` takes precedence. Otherwise the s
 
 Without a usable album artist, the search uses the credit shared by every track. If credits differ, it tries again without featured guests (`feat.`, `ft.` or `featuring`). Album and track artist names use `key` to compare spellings, ignoring differences such as accents, capitals and spacing. The search uses the most common spelling. If no artist is shared, it falls back to `Various Artists` only above both thresholds.
 
-The engine reads up to **two search pages, six albums and twelve edition pages in total**. `albums_found` ranks groups by matching names, track count and likeness. The engine opens alike groups first. Only when one album fits does it check larger sets by the same artist under different titles. `search.max_albums` can lower the album limit.
+The engine reads up to **two search pages, six albums and twelve edition pages in total**. `albums_found` ranks groups by matching names, track count and likeness. The engine opens groups matching both names first, then groups sharing the album title or artist. These can supply a second matching name through track titles or show that a disc belongs to a larger set. `search.max_albums` can lower the album limit.
 
 `SearchPage` counts raw hits before grouping and refusals. Search and edition pages advance from offset zero by the number returned. An automatic attachment requires a stable advertised total and every hit accounted for. Reaching a fixed budget or dropping a hit without a release group leaves a fit as a suggestion and settles a miss as `Nothing`. Repeating the same requests cannot extend the budget. A wrong offset, moving total, repeated hit or missing edition also prevents attachment, but a miss on inconsistent pages stays pending for a retry.
 
-**A search needs four files to attach.** Three can still produce a suggestion. The edition must fit exactly, agree with the albums named by each disc ID and put each known disc on one medium. The files’ disc numbers must agree with the division into media (`Policy::limits_by_numbers`). A second fitting album makes a tie. If the same search also finds a multi-disc set by the artist containing this disc, the listener decides which album it is.
+**A search needs four files to attach.** Three can still produce a suggestion. An automatic match must fit exactly, agree with the albums named by each disc ID and put each known disc on one medium. The files’ disc numbers must agree with the division into media (`Policy::limits_by_numbers`). A second fitting album makes a tie. If the same search also finds a multi-disc set by the artist containing this disc, the listener decides which album it is.
 
 ### Automatic checks for names and tables of contents
 
-Both steps require an exact fit. A table of contents also needs the gaps intact. A download-only edition of a CD rip stays a suggestion. `Candidate::safe_by_text` applies three further checks to both steps.
+Automatic attachment by either step requires an exact fit. A table of contents also needs the gaps intact. A download-only edition of a CD rip stays a suggestion. `Candidate::text_conflict` applies three further checks to both steps.
 
 - **Versions.** Check every track, including those outside the required share of matching titles. A version named on one side alone needs support from the other album’s name or notes. Conflicting versions also prevent attachment. The checks include language markers such as `-JP ver.-`, clean edits and re-recordings.
 - **Various Artists.** At least 90% of paired files must agree with their tracks’ artist credits. When file and track counts agree this includes hidden tracks. Missing credits count against that share.
 - **Classical performances.** When at least half the numbered titles have movement or catalogue markers, the files must name a credited performer. The check uses the album title, `ALBUMARTIST`, `ARTIST`, `PERFORMER` and `CONDUCTOR`. Composer tags and the semicolon separating composers from players in a classical release credit help distinguish their roles. Without either, the check treats the leading credit as a possible composer unless a performance tag or ensemble name identifies a player. The check recognises composer names in filing order, initials and surnames. A player can appear on both album and track credits. A track-only credit needs evidence of a performer or ensemble. Naming only the composer leaves the performance for review.
 
+### Review after a miss
+
+When no step finds a match or tie, `Pool::review` compares eligible candidates across steps. A broken page sequence still leaves the lookup pending. A refusal removes a candidate before this pass. An exact disc lookup must account for the discs in order. A suggestion always waits for the listener.
+
+| Difference | Evidence required |
+|---|---|
+| `artist`, `album` or `titles` | Two of the three name checks pass and every length agrees. The reason names the failed check. |
+| `unknown_length` | MusicBrainz lacks lengths. All known lengths and the three names agree. |
+| `lengths` | At least 75% of lengths agree within 3 seconds, none differ by more than 30 seconds and at least 95% of titles agree. The artist and album match. |
+| `album_type` | Only the release group’s classification adds a version. The release’s own title and notes agree. |
+| `short_release` | One or two files need the entire numbered program, all titles, lengths and both names. A strict three-file search match also asks because attachment needs four. |
+| `part_of_set` | At least three files fit complete consecutive media of a set. |
+| `track_count` | One to three tracks occur on one side only. All tracks on the shorter side, at least four, agree in order by title and length. |
+
+A version marker on one side or conflicting markers on both, differing compilation track artists or an unconfirmed classical performer block relaxed names and lengths. Extra tracks cannot excuse a version conflict. Equal counts take precedence over a partial set or track count difference. At the best level each album contributes one pressing, by earliest year and then identifier. Equal-level albums tie even when different checks failed.
+
+If no candidate qualifies, `Candidate::distance` ranks rejections by the number of name, pairing, title and length discrepancies, then by unmatched tracks and largest absolute time difference. The saved difference uses the same sign as the comparison. For example, “Track 2 · +51 s” means the file runs 51 seconds longer than the candidate’s track. A lookup without a candidate has no such detail.
+
 ## The policy
 
-The built-in `policy.toml` lists four steps in order. Each has an `on` switch and an `outcome` of `attach` (the default) or `ask`. The automatic checks apply even with `attach`. The `file_identifier` step lists identifier schemes in order. The other steps set a minimum file count for lookup (2 for `disc_id`, 3 for `toc` and `search`) and a representative rule. The `toc` step can wait for earlier steps to find no candidate. The `search` step limits how many albums it opens.
+The built-in `policy.toml` lists four steps in order. Each has an `on` switch and an `outcome` of `attach` (the default) or `ask`. The automatic checks apply even with `attach`. The `file_identifier` step lists identifier schemes in order. The other steps set a minimum file count for lookup (2 for `disc_id`, 3 for `toc` and ordinary `search`, with the short-release exception for name searches) and a representative rule. The `toc` step can wait for earlier steps to find no candidate. The `search` step limits how many albums it opens.
 
 **Every step has the same numbers, and an ID is given some room.** `Step::limits` lets a release that `file_identifier` or `disc_id` found fit less than exactly, by the numbers in `[fit.named]`. `toc`, `search` and the candidate picker use the strict test. A direct credit link between editions uses only the length allowances from `[fit.named]` (`Policy::link_limits`).
 
@@ -169,7 +187,7 @@ All of these must hold for an `Exact` fit, with the shipped thresholds:
 
 **`rank` puts releases in order** for whoever has to choose among them: by the tier, then those that do not fit by what came nearest, then by the earliest known year and the lowest identifier. A step picks among its best tier by it, and a tie lists its releases so.
 
-The steps add `NoEvidence`, when there is nothing to look a release up by, `TooFewFiles`, when there are fewer files than the step requires, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, or is divided among other discs than the files' numbers say, and `Refused`, when the listener refused a release that was named. When nothing fits, the reason is that of what came nearest. If none of the media named for a disc fit, a more specific failure on one of them takes precedence over the whole edition's `TrackCount`. A failed name search replaces an earlier reason only if that reason was `NoEvidence` or `NoCandidate` and the search gives a more specific one. Releases that fit and cannot be told apart are no misfit but a tie (`Unmatched::Tie`), which carries up to ten of them (`MOST_TIED`): each that fits by identifier, or one for each album by disc.
+The steps add `NoEvidence`, when there is nothing to look a release up by, `TooFewFiles`, when there are fewer files than the step requires, `NoCandidate`, when none is found to test, `Discs`, when a release that fits does not have each known disc on the medium where its files' tracks are, or is divided among other discs than the files' numbers say, and `Refused`, when the listener refused a release that was named. A miss with a candidate records the failed check and the closest release. Releases that fit and cannot be told apart are no misfit but a tie (`Unmatched::Tie`), which carries up to ten of them (`MOST_TIED`): each that fits by identifier, or one for each album by disc.
 
 - **Likeness** is twice the longest common subsequence of two names, over the length of both. Names are compared by their letters and digits: without case, accents, spaces, a leading "the", or a number in brackets at the end, and with `&` as "and" and `$` as "s". A title of a track or an album that has no letter or digit, such as `!`, is compared by its symbols, and is like nothing but the same ones.
 - **Titles** match when they are 0.8 alike, or when one of more than 4 letters is part of the other. A placeholder such as "Untitled" or "Track 01" matches nothing, on either side, in the strict test.
@@ -200,8 +218,9 @@ A fit rests on the `Candidate`, which is what the service said. It is stored, an
 | What the row shows | What is compared |
 |---|---|
 | A match | The stored `Candidate`, by the limits of the step that found it. |
-| A choice, or a tie | Each release, by what its service said of it when it was asked who made it (`credit_document`). Without such a document the release is given without rows. |
-| Nothing, or no decision | The releases that the files' own IDs name, where such a document is there, the one that came nearest first. Each is told by the ID that its service gives it now, so one that the files name by an old ID and by the current one is there once. One that was refused is left out, by the ID in the files, its own or its album's. |
+| A new tie or a saved rejection | The tracks stored with each candidate. |
+| A choice, or a tie from an older hub | Each release, by what its service said of it when it was asked who made it (`credit_document`). Without such a document the release is given without rows. |
+| No saved candidate | The releases that the files' own IDs name, where such a document is there, the one that came nearest first. Each is told by the ID that its service gives it now, so one that the files name by an old ID and by the current one is there once. One that was refused is left out, by the ID in the files, its own or its album's. |
 
 With them it gives what a client explains the row by (`MatchComparisons`): the `step` and the `reason` of the decision, as on the row, the artist that the files name (`localArtist`, by `SearchTerms`), and whether a rip log or CUE sheet shows that files of the release are the tracks of a CD (`localHasDiscLayout`). So a suggestion in which nothing differs can say that it is only one for an `incomplete_answer`, and files of a CD can be told from an edition on vinyl.
 
@@ -239,7 +258,8 @@ A listener who looks for another album goes in two steps, each with one request 
 | `album_scheme`, `album_value` | `identification.list`, and the check of a match against a refusal: the album. They are `NULL` when the service does not tell it. |
 | `edition_scheme`, `edition_value` | The same, and the check: the release that stands for the album. They are `NULL` when the service knows the album by no release. A match has an album, an edition, or both. |
 | `basis_json` | The check: the `Candidate`, without the identifiers that the columns have. `identification.list` shows a match by it (`Candidate::summary`), and `identification.compare` its tracks. Only Rust reads into it. |
-| `tied_json` | `identification.list`, for a tie: the few words that tell each that fits from the others (`Summary`). |
+| `tied_json` | Each candidate’s `Summary` with its comparison basis. Older entries have the summary alone. |
+| `near_json` | A `nothing` row can keep one rejected release, its basis and a concrete difference. Earlier rows start with `NULL`. SQLite checks the outcome and JSON object. Rust reads the typed fields and checks for an identifier, basis and nonempty difference. |
 | `identifying_hash` | The check: a hash of what the release was looked up by, which is the identifiers its files carry and its discs with their tables of contents, and of the releases and albums that were refused for its files. |
 | `describing_hash` | The check: a hash of what was compared, which is the names, titles, artists and lengths, the disc of each file, performance and composer tags, rip log presence and CUE barcodes. Policies before version 10 lack the last three kinds of evidence. Policies before version 8 also had no discs in it, so what one of them decided is checked by the hash without them (`Evidence::hashes_for`). It is all zeros in a match that was demoted, so that nothing equals it. |
 | `policy_version`, `reader_version` | The check, to look the release up again under another policy or another reader of a service's replies. |
@@ -251,7 +271,7 @@ The table is apart from what the listener decides ("Decisions by hand" below) an
 
 **Every write that changes a decision is told to clients** as a `library` event of the one word `identification`: each batch of what the hub decided, what the check withdraws or demotes, and each decision by hand. Nothing else the library shows changes with it, so no page needs to be read again, no list but one that is filtered by the match state, and no device's sync is planned again.
 
-`identification.list` gives the decisions to clients, and `ritornelctl identification list` prints them ([`docs/internals/contract.md`](contract.md), "Identification calls").
+`identification.list` gives the decisions to clients, and `ritornelctl identification list` prints them. `ritornelctl identification compare <release>` shows saved track lists beside the files ([`docs/internals/contract.md`](contract.md), "Identification calls").
 
 ### Match state
 
@@ -338,7 +358,7 @@ While the catalog has yet to show the last change to the library, no write takes
 - **A missing file stops the hub, and not the listener.** A row says how many of the release's tracks are missing, and `seen` covers which files those are. So a listener can choose, refuse and undo as ever, and a named release is compared with the files that are there. The hub makes no match from a part of a release, so there is none that would be accepted for the whole.
 - **What is chosen cannot be chosen again.** That is a `conflict` with the reason `already_chosen`. So each success has a receipt, and a command that wrote nothing is an error.
 
-- **Accepting asks nobody.** `identification.choose` with the mode `accept` takes the match that the row shows, or one release of a tie, with lookups off too. It is named by its `edition`, or by its `album` where the service knows it by no release. One that the row does not show is `invalid`, and never looked up.
+- **Accepting asks nobody.** `identification.choose` with the mode `accept` takes the match that the row shows, or one release of a tie, with lookups off too. A rejected release is never offered for acceptance or refusal. It is named by its `edition`, or by its `album` where the service knows it by no release. One that the row does not show is `invalid`, and never looked up.
 - **A named release need not fit.** With the mode `look_up`, a `musicbrainz:release` is looked up once, over the shared client and before a waiting background lookup, and must exist. The answer says why it does not fit, by the same test as `identification.editions`.
 - **A command that was carried out is answered from its receipt** before anything else is looked at. So it writes nothing, not even what the catalog has yet to show.
 - **The catalog is not made again.** The writes have the scope `CurationOnly` and do not advance `catalog_revision`.

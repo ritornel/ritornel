@@ -7893,6 +7893,7 @@ public struct Identification: Codable, Hashable, Sendable {
     public var matched: MatchedRelease?
     public var moreDormantChoices: Int64
     public var moreRefusals: Int64
+    public var near: RejectedRelease?
     public var outcome: IdentificationOutcome
     public var reason: String?
     public var refusals: [MatchDecision]
@@ -7902,13 +7903,14 @@ public struct Identification: Codable, Hashable, Sendable {
     public var state: MatchState?
     public var step: String?
     public var tied: [MatchedRelease]
-    public init(choiceDecisionId: RitornelID<IDKinds.decision>? = nil, decidedAtMs: Int64, dormantChoices: [MatchDecision], matched: MatchedRelease? = nil, moreDormantChoices: Int64, moreRefusals: Int64, outcome: IdentificationOutcome, reason: String? = nil, refusals: [MatchDecision], release: LibraryRelease? = nil, releaseId: RitornelID<IDKinds.release>, seen: String, state: MatchState? = nil, step: String? = nil, tied: [MatchedRelease]) {
+    public init(choiceDecisionId: RitornelID<IDKinds.decision>? = nil, decidedAtMs: Int64, dormantChoices: [MatchDecision], matched: MatchedRelease? = nil, moreDormantChoices: Int64, moreRefusals: Int64, near: RejectedRelease? = nil, outcome: IdentificationOutcome, reason: String? = nil, refusals: [MatchDecision], release: LibraryRelease? = nil, releaseId: RitornelID<IDKinds.release>, seen: String, state: MatchState? = nil, step: String? = nil, tied: [MatchedRelease]) {
         self.choiceDecisionId = choiceDecisionId
         self.decidedAtMs = decidedAtMs
         self.dormantChoices = dormantChoices
         self.matched = matched
         self.moreDormantChoices = moreDormantChoices
         self.moreRefusals = moreRefusals
+        self.near = near
         self.outcome = outcome
         self.reason = reason
         self.refusals = refusals
@@ -8840,15 +8842,17 @@ public struct MatchComparisons: Codable, Hashable, Sendable {
     public var localArtist: String?
     public var localHasDiscLayout: Bool?
     public var more: Int64
+    public var nearDelta: String?
     public var nextOffset: Int64?
     public var reason: String?
     public var step: String?
-    public init(comparisons: [Comparison], libraryRevision: Int64, localArtist: String? = nil, localHasDiscLayout: Bool? = nil, more: Int64, nextOffset: Int64? = nil, reason: String? = nil, step: String? = nil) {
+    public init(comparisons: [Comparison], libraryRevision: Int64, localArtist: String? = nil, localHasDiscLayout: Bool? = nil, more: Int64, nearDelta: String? = nil, nextOffset: Int64? = nil, reason: String? = nil, step: String? = nil) {
         self.comparisons = comparisons
         self.libraryRevision = libraryRevision
         self.localArtist = localArtist
         self.localHasDiscLayout = localHasDiscLayout
         self.more = more
+        self.nearDelta = nearDelta
         self.nextOffset = nextOffset
         self.reason = reason
         self.step = step
@@ -9745,6 +9749,15 @@ public struct RecordingHistory: Codable, Hashable, Sendable {
     public init(facts: [Fact], libraryRevision: Int64) {
         self.facts = facts
         self.libraryRevision = libraryRevision
+    }
+}
+
+public struct RejectedRelease: Codable, Hashable, Sendable {
+    public var candidate: MatchedRelease
+    public var delta: String
+    public init(candidate: MatchedRelease, delta: String) {
+        self.candidate = candidate
+        self.delta = delta
     }
 }
 

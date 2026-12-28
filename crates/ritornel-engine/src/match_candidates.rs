@@ -156,7 +156,10 @@ pub fn held(
     let refusals = Refusals::of(&of.evidence);
     for held in of.found {
         match held {
-            HeldRelease::Match(release) => {
+            HeldRelease::Match(mut release) => {
+                if release.link.is_none() {
+                    release.link = release.id().and_then(&page);
+                }
                 all.push(Beside::one(
                     release.summary(),
                     Some(beside(release, limits)),
@@ -198,6 +201,7 @@ pub fn held(
         library_revision: of.library_revision,
         step: of.step,
         reason: of.reason,
+        near_delta: of.near_delta,
         local_artist: Some(shortened(artist)).filter(|artist| !artist.is_empty()),
         local_has_disc_layout: Some(!of.evidence.discs.is_empty()),
         ..Default::default()

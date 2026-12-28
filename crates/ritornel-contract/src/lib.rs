@@ -149,7 +149,7 @@ pub use identification::{
     IdentificationListParams, IdentificationOutcome, IdentificationRefuseParams,
     IdentificationSearchParams, IdentificationUndoParams, LibraryRelease, MAX_IDENTIFICATIONS,
     MatchChosen, MatchComparisons, MatchDecision, MatchRefused, MatchState, MatchUndone,
-    MatchedRelease, NamedId,
+    MatchedRelease, NamedId, RejectedRelease, identification_reason,
 };
 pub use identity::{FileFacts, Nearest, Penalties, Review, ReviewCause, ReviewList};
 pub use imports::{

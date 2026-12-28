@@ -8696,6 +8696,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "near": {
+              "$ref": "#/$defs/fromServer/$defs/RejectedRelease",
+              "description": "On a miss with a candidate. Track lists for this and ties are served separately by `identification.compare`."
+            },
             "outcome": {
               "$ref": "#/$defs/fromServer/$defs/IdentificationOutcome",
               "description": "What came of it."
@@ -12129,6 +12133,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "nearDelta": {
+              "description": "The difference shown for the closest rejected edition, where one was kept.",
+              "type": "string"
+            },
             "nextOffset": {
               "description": "The `offset` that reads the next of an album's editions, while there are any.",
               "format": "uint32",
@@ -15535,6 +15543,24 @@
           "required": [
             "facts",
             "libraryRevision"
+          ],
+          "type": "object"
+        },
+        "RejectedRelease": {
+          "description": "The closest rejected edition. It can be compared, but cannot be accepted as a listed match.",
+          "properties": {
+            "candidate": {
+              "$ref": "#/$defs/fromServer/$defs/MatchedRelease",
+              "description": "The edition or album the hub compared."
+            },
+            "delta": {
+              "description": "A short difference, such as “Track 2 · +51 s”. Positive means a longer file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "candidate",
+            "delta"
           ],
           "type": "object"
         },

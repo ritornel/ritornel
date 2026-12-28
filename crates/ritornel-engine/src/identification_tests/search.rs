@@ -155,10 +155,10 @@ async fn editions_after_the_first_page_are_looked_at() {
 }
 
 #[tokio::test]
-async fn edition_budget_settles_a_miss_without_hourly_retries() {
+async fn edition_budget_still_allows_title_review() {
     let fake = many_editions(301);
     let result = shipped("", &bare(), &fake).await;
-    assert!(matches!(result.decision, Decision::Nothing(_)));
+    asks(result, "search", "titles");
     assert_eq!(asked(&fake).len(), 13);
 }
 
@@ -224,9 +224,9 @@ async fn two_albums_found_by_name_are_a_tie() {
     assert_eq!(found, ("search", vec!["g".to_owned(), "h".to_owned()]));
 }
 
-/// Names say little, so an ID's excuses are none here.
+/// One difference may be reviewed even though no edition fits strictly.
 #[tokio::test]
-async fn only_an_exact_fit_is_suggested() {
+async fn search_names_one_difference() {
     let release = || pressing("1", "g", 1987, &[&FIRST]);
     let mut drifted = release();
     let track = &mut drifted.media[0].tracks[0];
@@ -243,7 +243,12 @@ async fn only_an_exact_fit_is_suggested() {
         (longer, Misfit::TrackCount),
     ] {
         let found = shipped("", &bare(), &finds(&[release])).await;
-        assert_eq!(found, nothing(Some("search"), misfit));
+        match misfit {
+            Misfit::UnknownLength => asks(found, "search", "unknown_length"),
+            Misfit::Version => asks(found, "search", "album_type"),
+            Misfit::TrackCount => asks(found, "search", "part_of_set"),
+            _ => rejected(found, "search", misfit),
+        }
     }
     let none = shipped("", &bare(), &Fake::default()).await;
     assert_eq!(none, nothing(Some("search"), Misfit::NoCandidate));
@@ -260,7 +265,7 @@ async fn found_album_has_the_discs_that_are_known() {
     let mut flat = pressing("1", "g", 1987, &[&FIRST]);
     flat.media[0].tracks.extend(tracks(&SECOND));
     let found = shipped("", &evidence, &finds(&[flat])).await;
-    assert_eq!(found, nothing(Some("search"), Misfit::Discs));
+    rejected(found, "search", Misfit::Discs);
 }
 
 /// A custom album limit can reduce the search budget.
@@ -272,7 +277,7 @@ async fn requests_for_an_album_are_few() {
         .collect();
     let fake = finds(&all);
     let result = shipped("search.max_albums = 3", &bare(), &fake).await;
-    assert_eq!(result, nothing(Some("search"), Misfit::TrackCount));
+    assert_eq!(tied(result).1, ["a", "b", "c"]);
     let editions = ["a", "b", "c"].map(|album| format!("editions of {album}"));
     assert_eq!(asked(&fake)[0], SEARCH);
     assert_eq!(asked(&fake)[1..], editions);
@@ -287,7 +292,7 @@ async fn requests_for_an_album_are_few() {
 }
 
 #[tokio::test]
-async fn nothing_is_searched_without_names_or_files_enough() {
+async fn name_search_needs_names_but_can_check_two_files() {
     let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
     let mut nameless = bare();
     nameless.album.names = vec!["Unknown Album".to_owned()];
@@ -296,8 +301,8 @@ async fn nothing_is_searched_without_names_or_files_enough() {
     let mut short = bare();
     short.album.files.pop();
     let found = shipped("", &short, &fake).await;
-    assert_eq!(found, nothing(Some("search"), Misfit::TooFewFiles));
-    assert!(asked(&fake).is_empty());
+    rejected(found, "search", Misfit::TrackCount);
+    assert_eq!(asked(&fake), [SEARCH, "editions of g"]);
 }
 
 #[tokio::test]
@@ -368,7 +373,7 @@ async fn search_checks_rivals_before_waiving_disc_lengths() {
         assert!(asked(&fake).iter().any(|request| request == SEARCH));
     }
     let found = shipped("", &evidence, &finds(&[drifted])).await;
-    assert_eq!(found, nothing(Some("search"), Misfit::Lengths));
+    rejected(found, "search", Misfit::Lengths);
     let found = shipped("", &evidence, &Fake::default()).await;
     assert_eq!(found, nothing(Some("toc"), Misfit::NoCandidate));
 }
@@ -507,7 +512,7 @@ async fn short_album_suggestion_with_complete_pages_has_no_failure() {
     let decision = decided_by(&policy, &only(&rig), &fake).await;
     assert_eq!(decision.outcome, DecisionOutcome::Suggested);
     let why = (decision.step.as_deref(), decision.reason.as_deref());
-    assert_eq!(why, (Some("search"), None));
+    assert_eq!(why, (Some("search"), Some("short_release")));
     assert_eq!(decision.matched.as_ref().unwrap().media, [3]);
     store(&rig, decision);
     assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
@@ -557,7 +562,7 @@ async fn suggestion_is_withdrawn_once_the_files_are_on_other_discs() {
     assert_eq!(held_misfit(&rig, &policy).as_deref(), Some("discs"));
     assert_eq!(fate_by(&rig, &policy, READER), WITHDRAWN);
     let again = by(&policy, &only(&rig), &fake).await.unwrap();
-    assert_eq!(again, nothing(Some("search"), Misfit::Discs));
+    rejected(again, "search", Misfit::Discs);
 }
 
 #[tokio::test]
@@ -883,14 +888,14 @@ async fn search_cutoffs_settle_a_miss_but_broken_pages_retry() {
     fake.pages.insert(0, page(0, 3, &fake.found[..1]));
     fake.pages.insert(1, page(1, 3, &fake.found[1..2]));
     let result = shipped("", &evidence, &fake).await;
-    assert!(matches!(result.decision, Decision::Nothing(_)));
+    rejected(result, "search", Misfit::TrackCount);
     assert_eq!(asked(&fake), [SEARCH, SEARCH, "editions of g"]);
     fake.pages.insert(0, page(0, 2, &fake.found[..1]));
     let mut dropped = page(1, 2, &fake.found[1..2]);
     dropped.hits.clear();
     fake.pages.insert(1, dropped);
     let result = shipped("", &evidence, &fake).await;
-    assert!(matches!(result.decision, Decision::Nothing(_)));
+    rejected(result, "search", Misfit::TrackCount);
     for bad in [
         page(0, 2, &fake.found[1..2]),
         page(1, 3, &fake.found[1..2]),
@@ -906,13 +911,13 @@ async fn search_cutoffs_settle_a_miss_but_broken_pages_retry() {
 }
 
 #[tokio::test]
-async fn box_sets_are_skipped_when_no_alike_album_fits() {
+async fn other_groups_sharing_one_name_are_compared() {
     let mut boxed = pressing("box", "h", 1987, &[&SECOND, &FOUR]);
     boxed.title = "Collected Lanterns".to_owned();
     let fake = finds(&[boxed, pressing("short", "g", 1987, &[&SECOND])]);
     let result = shipped("", &four(), &fake).await;
-    assert!(matches!(result.decision, Decision::Nothing(_)));
-    assert_eq!(asked(&fake), [SEARCH, "editions of g"]);
+    rejected(result, "search", Misfit::TrackCount);
+    assert_eq!(asked(&fake), [SEARCH, "editions of g", "editions of h"]);
 }
 
 #[tokio::test]
@@ -967,4 +972,39 @@ async fn safe_pressing_stands_for_a_cue_only_rip() {
     fake.discs
         .insert(disc_id(&FOUR), vec![all[0].clone(), all[2].clone()]);
     assert_eq!(attached(shipped("", &evidence, &fake).await).2, "3");
+}
+
+#[tokio::test]
+async fn equal_differences_tie_across_groups_in_either_order() {
+    let mut a = pressing("1", "a", 1987, &[&FOUR]);
+    a.title = "Velvet Shoals".into();
+    let mut b = pressing("2", "b", 1989, &[&FOUR]);
+    b.media[0].tracks[0].length = None;
+    let mut later = a.clone();
+    later.edition.value = "3".into();
+    later.pressing.year = Some(1998);
+    for candidates in [[later.clone(), a.clone(), b.clone()], [b, a, later]] {
+        let result = shipped("", &four(), &finds(&candidates)).await;
+        assert_eq!(tied(result).1, ["1", "2"]);
+    }
+}
+
+#[tokio::test]
+async fn whole_program_outranks_a_partial_set() {
+    let set = pressing("1", "a", 1987, &[&FOUR, &SECOND]);
+    let mut closer = pressing("2", "b", 2000, &[&FOUR]);
+    closer.media[0].tracks[3].length = Some(Duration::from_secs(12));
+    let result = shipped("", &four(), &finds(&[set, closer])).await;
+    asks(result, "search", "lengths");
+}
+
+#[tokio::test]
+async fn strict_short_programs_only_ask() {
+    for n in 1..=2 {
+        let mut short = bare();
+        short.album.files.truncate(n);
+        let release = pressing("1", "g", 1987, &[&FIRST[..n]]);
+        let result = shipped("", &short, &finds(&[release])).await;
+        asks(result, "search", "short_release");
+    }
 }

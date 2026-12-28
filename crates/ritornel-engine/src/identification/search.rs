@@ -8,13 +8,19 @@ pub(super) async fn by_search(
     services: Services<'_>,
     is_whole: &mut bool,
     disc_albums: &[BTreeSet<Identifier>],
+    pool: &mut Pool,
 ) -> Result<Tried, Error> {
     let album = &evidence.album;
     let terms = SearchTerms::of(album, step.limits());
     if terms.artist.is_empty() || terms.title.is_empty() {
         return Ok(None);
     }
-    if let Err(misfit) = identify::tells_enough(album, step.min_files()) {
+    let minimum = if step.min_files() == 3 && !album.files.iter().any(|f| f.hidden) {
+        1
+    } else {
+        step.min_files()
+    };
+    if let Err(misfit) = identify::tells_enough(album, minimum) {
         return Ok(Some(Err(misfit.into())));
     }
     let mut refusals = Refusals::of(evidence);
@@ -23,9 +29,13 @@ pub(super) async fn by_search(
     // A fixed cutoff will recur on every retry. Only a broken sequence
     // of pages makes a miss unreliable enough to ask again.
     *is_whole = coverage != Coverage::Invalid;
+    if album.files.len() <= 2 {
+        pool.add("search", releases);
+        return Ok(refusals.answer(Err(Misfit::TooFewFiles.into())));
+    }
     let search =
         compared(evidence, step, &releases).map_err(|_| unusable(services.albums.description()))?;
-    let safe = |of: &Candidate| safe_by_text(evidence, of, step);
+    let safe = |of: &Candidate| text_hold(evidence, of, step).is_none();
     let matched = search.found_preferring(safe).map(|(fit, found)| {
         let agrees = disc_albums
             .iter()
@@ -34,16 +44,22 @@ pub(super) async fn by_search(
             .iter()
             .any(|other| other.contains_disc(album, &found, step.limits()));
         Match {
-            safe: album.files.len() >= 4 && agrees && !sibling && safe(&found),
+            reason: text_hold(evidence, &found, step)
+                .or((!agrees).then_some("disc_conflict"))
+                .or(sibling.then_some("sibling_set"))
+                .or((album.files.len() < 4).then_some("short_release")),
             found,
             fit,
             complete: coverage == Coverage::Complete,
         }
     });
+    if matches!(matched, Err(Unmatched::Misfit(_))) {
+        pool.add("search", releases);
+    }
     Ok(refusals.answer(matched))
 }
 
-fn compared<'a>(
+pub(super) fn compared<'a>(
     evidence: &'a Evidence,
     step: Discs<'a>,
     releases: &[Candidate],
@@ -88,7 +104,6 @@ pub(super) async fn listed_by_name(
     let mut coverage = Coverage::Complete;
     let rivals = exclude.is_some();
     let mut hits = Vec::new();
-    let mut sets = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut pages = Pages::default();
     for _ in 0..if rivals { 1 } else { 2 } {
@@ -115,9 +130,6 @@ pub(super) async fn listed_by_name(
             {
                 continue;
             }
-            if !rivals && hit.media > 1 && SearchTerms::possible_set(album, &found, step.limits()) {
-                sets.insert(found.album.clone());
-            }
             hits.push(found);
         }
         if !pages.advance(page.offset, page.count, page.returned) {
@@ -128,21 +140,10 @@ pub(super) async fn listed_by_name(
     let groups = identify::albums_found(album, &hits, step.limits());
     let groups = groups
         .into_iter()
-        .filter(|of| of.is_alike || sets.contains(&of.album));
+        .filter(|of| of.is_alike || !rivals && of.shares_name);
     let mut left = if rivals { 3 } else { 12 };
-    let mut checking_sets = false;
     let mut editions = BTreeSet::new();
     for (index, group) in groups.enumerate() {
-        // Alike groups sort first. A box set with another title is
-        // useful only to challenge an otherwise fitting album.
-        if !group.is_alike && !checking_sets {
-            let search =
-                compared(evidence, step, &releases).map_err(|_| unusable(source.description()))?;
-            if search.found().is_err() {
-                break;
-            }
-            checking_sets = true;
-        }
         if index >= max_albums || left == 0 {
             coverage = coverage.max(Coverage::Limited);
             break;

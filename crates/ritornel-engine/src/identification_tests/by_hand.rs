@@ -1538,9 +1538,9 @@ async fn what_is_stored_is_this_json() {
     ];
     // The first has all that there is to tell of one.
     let mut tie = decided(&only(&rig), &known(&two)).await;
-    tie.tied[0].country = Some("JP".to_owned());
-    tie.tied[0].formats = vec!["CD".to_owned(), "DVD".to_owned()];
-    tie.tied[0].link = Some("https://tin.example/1".to_owned());
+    tie.tied[0].summary.country = Some("JP".to_owned());
+    tie.tied[0].summary.formats = vec!["CD".to_owned(), "DVD".to_owned()];
+    tie.tied[0].summary.link = Some("https://tin.example/1".to_owned());
     store(&rig, tie);
     let told = |edition: &str, album: &str, year: u16| {
         [
@@ -1553,6 +1553,22 @@ async fn what_is_stored_is_this_json() {
     let shown = r#""trackCount":3"#;
     let pressed = r#""country":"JP","formats":["CD","DVD"],"link":"https://tin.example/1""#;
     let [first, second] = [told("1", "g", 1987), told("2", "h", 1991)];
+    let json = rig.one("SELECT tied_json FROM release_identification");
+    let mut stored: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    for of in &mut stored {
+        let basis = of.as_object_mut().unwrap().remove("basis").unwrap();
+        assert_eq!(basis["tracks"].as_array().unwrap().len(), 3);
+    }
+    let legacy = format!("[{{{first},{pressed},{shown}}},{{{second},{shown}}}]");
+    assert_eq!(
+        stored,
+        serde_json::from_str::<Vec<serde_json::Value>>(&legacy).unwrap()
+    );
+    crate::invent::testing::tamper(
+        &rig.library,
+        &format!("UPDATE release_identification SET tied_json = '{legacy}'"),
+    );
+    assert_eq!(row(&rig, release).tied.len(), 2);
     assert_eq!(
         rig.one("SELECT tied_json FROM release_identification"),
         format!("[{{{first},{pressed},{shown}}},{{{second},{shown}}}]")
@@ -1619,8 +1635,8 @@ async fn page_of_heavy_rows_is_cut_short() {
     let many: Vec<_> = (0..12).map(many).collect();
     let mut tie = decided(&only_first(), &known(&many)).await;
     for tied in &mut tie.tied {
-        tied.title = "\u{1}".repeat(200);
-        tied.artist.clone_from(&tied.title);
+        tied.summary.title = "\u{1}".repeat(200);
+        tied.summary.artist.clone_from(&tied.summary.title);
     }
     let all = read.releases.iter().map(|(id, _)| (*id, tie.clone()));
     let all: BTreeMap<_, _> = all.collect();

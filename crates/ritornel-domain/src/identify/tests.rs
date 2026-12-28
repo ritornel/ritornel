@@ -1,6 +1,7 @@
 use super::*;
 
 mod compare;
+mod review;
 mod search;
 mod tiers;
 

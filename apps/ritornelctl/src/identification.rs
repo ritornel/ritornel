@@ -5,13 +5,15 @@
 use std::io::Write;
 
 use ritornel_client::contract::methods::{
-    IdentificationChoose, IdentificationListCall, IdentificationRefuse, IdentificationUndo,
+    IdentificationChoose, IdentificationCompare, IdentificationListCall, IdentificationRefuse,
+    IdentificationUndo,
 };
 use ritornel_client::contract::{
-    ChooseMode, DecisionId, ExternalId, Identification, IdentificationChooseParams,
-    IdentificationList, IdentificationListParams, IdentificationOutcome,
-    IdentificationRefuseParams, IdentificationUndoParams, MatchChosen, MatchRefused, MatchUndone,
-    MatchedRelease, NamedId, ReleaseId,
+    ChooseMode, ComparedTrack, DecisionId, ExternalId, Identification, IdentificationChooseParams,
+    IdentificationCompareParams, IdentificationList, IdentificationListParams,
+    IdentificationOutcome, IdentificationRefuseParams, IdentificationUndoParams, MatchChosen,
+    MatchComparisons, MatchRefused, MatchUndone, MatchedRelease, NamedId, ReleaseId,
+    identification_reason,
 };
 use ritornel_client::{self as client, Client, local};
 use serde::Serialize;
@@ -29,6 +31,15 @@ pub(crate) fn identification(
 ) -> Result<(), Error> {
     match command {
         IdentificationCommand::List(args) => list(args, env, out),
+        IdentificationCommand::Compare { release, server } => {
+            let params = IdentificationCompareParams {
+                release_id: release_id(release)?,
+            };
+            let result = server::ask(server, env, async |client| {
+                client.call::<IdentificationCompare>(&params).await
+            })?;
+            server::print(server, out, &result, comparisons)
+        }
         IdentificationCommand::Accept(args) => accept(args, env, out),
         IdentificationCommand::Refuse(args) => refuse(args, env, out),
         IdentificationCommand::Replace(args) => replace(args, env, out),
@@ -294,6 +305,42 @@ fn render_lookups(of: &Lookups) -> String {
     format!("Identification lookups: {state}\n{what}\n{others}\n")
 }
 
+fn comparisons(of: &MatchComparisons) -> String {
+    let track = |side: Option<&ComparedTrack>| {
+        let Some(track) = side else {
+            return "—".to_owned();
+        };
+        let length = track.length_ms.map_or_else(
+            || "—".to_owned(),
+            |ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60),
+        );
+        format!(
+            "{}.{} {} ({length})",
+            track.disc,
+            track.number,
+            safe_text(&track.title)
+        )
+    };
+    let mut text = String::new();
+    if let Some(delta) = &of.near_delta {
+        text.push_str(&format!("Closest release · {}\n", safe_text(delta)));
+    } else if let Some(why) = of.reason.as_deref().and_then(identification_reason) {
+        text.push_str(&format!("{why}\n"));
+    }
+    for comparison in &of.comparisons {
+        text.push_str(&format!("{}\n", in_full(&comparison.candidate)));
+        for row in &comparison.rows {
+            let local = track(row.local.as_ref());
+            let candidate = track(row.candidate.as_ref());
+            text.push_str(&format!("    {local}  |  {candidate}\n"));
+        }
+    }
+    if text.is_empty() {
+        text.push_str("No saved candidates\n");
+    }
+    text
+}
+
 fn render(list: &IdentificationList) -> String {
     if list.identifications.is_empty() {
         return "Nothing is decided about any of these.\n".to_owned();
@@ -332,6 +379,18 @@ fn line(of: &Identification) -> String {
         text.push_str(&format!("  ({})", why.join(", ")));
     }
     text.push('\n');
+    if let Some(near) = &of.near {
+        text.push_str(&format!(
+            "    closest: {} · {}\n",
+            in_full(&near.candidate),
+            safe_text(&near.delta)
+        ));
+    }
+    if of.outcome == IdentificationOutcome::Suggested
+        && let Some(why) = of.reason.as_deref().and_then(identification_reason)
+    {
+        text.push_str(&format!("    {why}\n"));
+    }
     if let Some(matched) = &of.matched {
         text.push_str(&format!("    match: {}\n", in_full(matched)));
     }
@@ -445,6 +504,7 @@ mod tests {
             step: None,
             reason: None,
             matched: None,
+            near: None,
             tied: Vec::new(),
             decided_at_ms: 0,
             choice_decision_id: None,
@@ -649,6 +709,32 @@ mod tests {
             in_full(&album),
             "\"Tin Weather\" by Moss Arcade (discogs:master 70020002), 3 tracks"
         );
+    }
+
+    #[test]
+    fn miss_and_tie_show_the_saved_differences() {
+        let mut miss = decided(IdentificationOutcome::Nothing);
+        miss.near = Some(ritornel_client::contract::RejectedRelease {
+            candidate: there("a"),
+            delta: "Track 2 · +51 s".into(),
+        });
+        assert!(line(&miss).contains("Track 2 · +51 s"));
+        let mut result = MatchComparisons::default();
+        for id in ["a", "b"] {
+            let of = serde_json::json!({
+                "candidate":there(id), "pressings":1, "rows":[{
+                    "local":{"disc":1,"number":2,"title":"Rain"},
+                    "candidate":{"disc":1,"number":2,"title":"Reed"},
+                    "titleDiffers":true, "lengthDiffers":false
+                }]
+            });
+            result.comparisons.push(serde_json::from_value(of).unwrap());
+        }
+        let text = comparisons(&result);
+        assert_eq!(text.matches("1.2 Rain (—)  |  1.2 Reed (—)").count(), 2);
+        let mut review = decided(IdentificationOutcome::Suggested);
+        review.reason = Some("performer".to_owned());
+        assert!(line(&review).contains("The files don’t confirm the performer"));
     }
 
     #[test]

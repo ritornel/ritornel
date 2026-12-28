@@ -368,13 +368,13 @@ fn comparison_notes_follow_the_selected_pressing() -> Result<(), serde_json::Err
     result.step = Some("toc".into());
     assert_eq!(
         words::lookup(&result).as_deref(),
-        Some("Compared CD track lengths")
+        Some("Several CDs can share these track lengths")
     );
     result.step = Some("disc_id".into());
     result.reason = Some("incomplete_answer".into());
     assert_eq!(
         words::lookup(&result).as_deref(),
-        Some("Looked up the CD · MusicBrainz results may be incomplete")
+        Some("Some possible matches couldn’t be checked")
     );
     result.step = Some("unknown_step".into());
     result.reason = Some("artist".into());
@@ -944,4 +944,40 @@ fn unmodified_prefills_keep_hub_cleanup_and_single_field_edits_override_only_tha
         json!({"releaseId": release(), "artist": "", "title": "Tin Weather"})
     );
     open.check_no_writes();
+}
+
+#[gpui::test]
+fn rejected_candidate_opens_read_only_comparison(cx: &mut TestAppContext) {
+    let mut answer = album("unmatched", "nothing");
+    let mut result = comparisons();
+    let closest = result["comparisons"][0]["candidate"].clone();
+    let delta = "Track 1 · -51 s";
+    answer["identification"]["near"] = json!({"candidate": closest, "delta":delta});
+    result["nearDelta"] = json!(delta);
+    let mut open = Open::new(answer, cx);
+    open.read_only();
+    open.plan("identification.compare", Ok(result));
+    open.click("identify-album");
+    open.wait_for("lookup-note");
+    assert!(open.drawn("track-comparison"));
+    assert!(!open.drawn("confirm-match"));
+    assert!(open.asked.of("identification.search").is_empty());
+    open.check_no_writes();
+}
+
+#[test]
+fn review_names_the_difference() -> Result<(), serde_json::Error> {
+    let mut result: ritornel_contract::MatchComparisons = serde_json::from_value(comparisons())?;
+    result.step = Some("search".into());
+    result.reason = Some("part_of_set".into());
+    assert_eq!(
+        words::lookup(&result).as_deref(),
+        Some("The files cover only part of a multi-disc set")
+    );
+    result.near_delta = Some("Track 2 · +51 s".into());
+    assert_eq!(
+        words::lookup(&result).as_deref(),
+        Some("Closest release · Track 2 · +51 s")
+    );
+    Ok(())
 }

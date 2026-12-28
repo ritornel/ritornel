@@ -6,6 +6,7 @@ mod compare;
 mod guards;
 pub(crate) mod names;
 mod policy;
+mod review;
 mod search;
 
 use std::cmp::Reverse;
@@ -22,6 +23,7 @@ use self::names::{
 };
 pub use self::policy::{Discs, FileIdentifier, Limits, Outcome, Policy, PolicyError, Step};
 use self::policy::{Representative, Thresholds};
+pub use self::review::{Difference, Distance};
 pub use self::search::{AlbumFound, SearchHit, SearchTerms, albums_found};
 
 /// Whether an artist's name stands for nobody in particular.
@@ -366,7 +368,7 @@ pub enum Unmatched {
     /// Releases that cannot be told apart fit, all of them this well: several
     /// of one scheme, or those of several albums that have the discs, one for
     /// each album. They are [`MOST_TIED`] at most, by their [`rank`].
-    Tie(Fit, Vec<Summary>),
+    Tie(Fit, Vec<Candidate>),
     /// None fits, and why the nearest did not.
     Misfit(Misfit),
 }
@@ -384,7 +386,7 @@ impl Unmatched {
     fn tie(fit: Fit, mut all: Vec<&Candidate>) -> Self {
         all.sort_by(|a, b| rank(Ok(fit), a).cmp(&rank(Ok(fit), b)));
         let tied = all.into_iter().take(MOST_TIED);
-        Self::Tie(fit, tied.map(Candidate::summary).collect())
+        Self::Tie(fit, tied.cloned().collect())
     }
 }
 
@@ -623,6 +625,15 @@ impl<'a> DiscSearch<'a> {
                 exact_ids: BTreeSet::new(),
             })),
         }
+    }
+
+    /// Each edition and whether the disc IDs cover the program in order.
+    pub fn into_candidates(self) -> impl Iterator<Item = (Candidate, bool)> {
+        let discs = self.discs.len();
+        self.editions.into_values().map(move |of| {
+            let covered = of.exact_ids.len() == discs;
+            (of.told, covered)
+        })
     }
 
     /// Whether another disc may yet show that the album is some of the media of
@@ -1031,18 +1042,8 @@ impl Said {
             return Err(Misfit::Lengths);
         }
 
-        let ours = compared
-            .iter()
-            .map(|(of, _)| (of.title.as_str(), of.length_ms));
-        let ours: Vec<Title> = ours.enumerate().map(Title::new).collect();
-        let theirs = compared
-            .iter()
-            .map(|(_, of)| (of.title.as_str(), known(of.length_ms)));
-        let theirs: Vec<Title> = theirs.enumerate().map(Title::new).collect();
         let titles = Titles::new(self, candidate, limits);
-        let matching = in_order(&ours, &theirs, |a, b| {
-            titles.are_same(a, b) || limits.named && a.is_same_placeholder(b)
-        });
+        let matching = titles.matching(compared);
         if (matching as f64) / (compared.len() as f64) < fit.titles {
             return Err(Misfit::Titles);
         }
@@ -1092,6 +1093,20 @@ impl<'a> Titles<'a> {
             said: notes.chain(own.iter().copied()).collect(),
             own,
         }
+    }
+
+    fn matching(&self, compared: &[(&File, &CandidateTrack)]) -> usize {
+        let ours = compared
+            .iter()
+            .map(|(of, _)| (of.title.as_str(), of.length_ms));
+        let ours: Vec<Title> = ours.enumerate().map(Title::new).collect();
+        let theirs = compared
+            .iter()
+            .map(|(_, of)| (of.title.as_str(), known(of.length_ms)));
+        let theirs: Vec<Title> = theirs.enumerate().map(Title::new).collect();
+        in_order(&ours, &theirs, |a, b| {
+            self.are_same(a, b) || self.limits.named && a.is_same_placeholder(b)
+        })
     }
 
     /// Whether the title of a file and that of a track are the same.
