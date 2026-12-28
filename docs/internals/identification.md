@@ -73,7 +73,11 @@ A disc whose ID the source does not know may be a pressing that nobody has enter
 
 ### By name
 
-`search` is the fallback when no earlier step finds a match or a tie. It also runs when an ID names a release that fails the fit test. `SearchTerms` makes what is searched for from the files: the album's title, without what taggers add and without a note in brackets at its end, and its artist, which is the album artist, or the one artist of all its tracks, or `Various Artists`. Tracks whose artists differ in capitals or spaces alone have one artist, by the spelling that most of them have. An album without either is not searched for.
+`search` is the fallback when no earlier step finds a match or a tie. It also runs when an ID names a release that fails the fit test. `SearchTerms` uses the album title without what taggers add or a final note in brackets. The search needs both a title and an artist.
+
+An explicit `ALBUMARTIST` of `Various Artists` takes precedence. Otherwise the search uses the tagged album artist. When the files name more than 2 different track artists and more than one for every 3 files, the album artist tags must agree and more than half the files must credit that artist first. A credit such as `Moss Arcade feat. Fern Depot` or `Moss Arcade & Fern Depot` counts for `Moss Arcade`. This keeps a label, DJ or stray tag from directing a compilation search to the wrong artist.
+
+Without a usable album artist, the search uses the credit shared by every track. If credits differ, it tries again without featured guests (`feat.`, `ft.` or `featuring`). Album and track artist names use `key` to compare spellings, ignoring differences such as accents, capitals and spacing. The search uses the most common spelling. If no artist is shared, it falls back to `Various Artists` only above both thresholds.
 
 1. One request searches MusicBrainz for releases with both names (`AlbumSource::search_releases`). The reply has no tracks, so nothing is decided by it.
 2. `albums_found` groups the releases by album and orders the albums: those whose artist and title are alike enough to pass the fit test, then those with an edition of as many tracks as there are files, then the most alike, and then in the order of the service.
@@ -164,7 +168,7 @@ The steps add `NoEvidence`, when there is nothing to look a release up by, `TooF
 - **Hidden tracks** before a disc's first are compared when there are as many files as tracks with them, and left out otherwise.
 - **Hidden files** are those numbered 0, by `file_numbers`: by their tags, or by the start of their names when the tags have no number ([`docs/internals/identity.md`](identity.md), "Tag extraction"). So is the file that a rip log or CUE sheet shows, by a layout that is not provisional and has the tracks' files exactly, to be the audio before the first track ([`docs/internals/corrections.md`](corrections.md), "Reading a layout"), also when it is tagged as track 1 beside the real one: it counts as track 0 of that disc and goes right before its first file, whether or not it names a disc. A disc whose files lack their gaps tells no such file, as hiding one could make the files fit a release that their own ID names, and attach it. A file that is on another release than the disc's first track is left as it is. A track number that a correction gave a file stands. Being hidden is in `describing_hash` only for an album that has one, so the hashes of every other are what they were.
 - **An artist** is compared by the name that the release credits and by their own name at the service, where that is another.
-- **Various artists** on the release fit files whose album artist says so, or that name more than 2 track artists and more than one for every 3 files.
+- **Various artists** on a release fit when the search uses `Various Artists`, whether tagged or inferred (see "By name"). When the search uses a shared lead artist, the fit test compares that name alongside the original credits.
 
 A fit rests on the `Candidate`, which is what the service said. It is stored, and `fit` makes the same test again, by the limits of the step that found it, when tags or the policy change, without the service. That shows whether the release may still be found, and not that it is the only one that fits.
 
