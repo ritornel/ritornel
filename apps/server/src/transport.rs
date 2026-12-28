@@ -249,7 +249,8 @@ async fn exchange_async<W, F, Fut>(
         if heard_all && serial.is_none() && control.is_none() && waiting.is_empty() {
             break false;
         }
-        let passable = serial.is_none() || running == Turn::Passable;
+        // Whether a control may pass the call that runs, and so is looked for.
+        let passable = serial.is_some() && running == Turn::Passable;
         // Which waiting call may start. With none waiting, the next frame is heard.
         let ready = match (&serial, &control) {
             (None, None) => Some(0),
@@ -259,7 +260,7 @@ async fn exchange_async<W, F, Fut>(
                 .filter(|&at| waiting[at].0 == Turn::Control),
             _ => None,
         };
-        let hears = !heard_all && passable && waiting.len() < MAX_WAITING_CALLS;
+        let hears = passable && !heard_all && waiting.len() < MAX_WAITING_CALLS;
         tokio::select! {
             () = &mut closed => break true,
             _ = async {
