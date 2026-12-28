@@ -509,7 +509,10 @@ fn cancelled_scan_keeps_what_it_showed() {
 
 #[test]
 fn files_changed_while_it_reads_are_left_to_the_next_scan() {
-    let (gone, retagged) = ("Moss Arcade/Album 1/1.wav", "Moss Arcade/Album 1/2.wav");
+    let (gone, retagged) = (
+        "Moss Arcade/Album 1/CD2/1.wav",
+        "Moss Arcade/Album 1/CD1/2.wav",
+    );
     let changed = |settings: ScanSettings| {
         let mut rig = rig_of(&five_albums());
         let (mut run, row) = rig.start(settings);
