@@ -229,7 +229,7 @@ async fn order_holds_when_the_hub_is_lost() {
 }
 
 #[tokio::test]
-async fn waiting_calls_are_carried_out_after_the_client_has_said_its_last() {
+async fn waiting_calls_are_carried_out_for_a_client_that_has_gone() {
     let mut desk = Desk::new();
     desk.send(&[
         ("history.songs", json!({})),
@@ -238,12 +238,11 @@ async fn waiting_calls_are_carried_out_after_the_client_has_said_its_last() {
     ])
     .await;
     desk.to_server = None;
-    assert_eq!(desk.started().await, [1]);
+    desk.from_server.close();
     for id in 1..=3 {
-        assert!(!desk.pump.is_finished());
-        desk.answer(id, ok()).await;
+        assert_eq!(desk.started().await, [id]);
+        desk.answers.remove(&id).unwrap().send(ok()).unwrap();
     }
-    assert_eq!(desk.started().await, [2, 3]);
     desk.pump.await.unwrap();
 }
 

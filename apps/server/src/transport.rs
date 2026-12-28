@@ -223,6 +223,8 @@ async fn exchange_async<W, F, Fut>(
     let mut running = Turn::Ordered;
     let mut control: Option<JoinHandle<()>> = None;
     let mut waiting: VecDeque<(Turn, Request)> = VecDeque::new();
+    // Whether the client has said its last. What it asked is still carried out,
+    // though it may no longer be there to be answered.
     let mut heard_all = false;
     let mut concurrent = DetachedSet(JoinSet::new());
     // Whether the client can still be told that the server is closing.
@@ -265,7 +267,7 @@ async fn exchange_async<W, F, Fut>(
                     Some((_, interval)) => interval.tick().await,
                     None => std::future::pending().await,
                 }
-            }, if ping.is_some() => {
+            }, if ping.is_some() && !heard_all => {
                 tokio::select! {
                     () = &mut closed => break false,
                     sent = wire.ping() => if !sent { break false; },
@@ -369,7 +371,7 @@ async fn exchange_async<W, F, Fut>(
                     // anything.
                     () = &mut closed => break false,
                     sent = wire.send(frame.encode()) => {
-                        if !sent {
+                        if !sent && !heard_all {
                             break false;
                         }
                     }
