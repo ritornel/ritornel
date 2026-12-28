@@ -141,7 +141,7 @@ fn derived(data: &Path) -> Vec<String> {
     let library = Connection::open(data.join("library.db")).unwrap();
     [
         "SELECT value_json FROM library_setting WHERE key = 'identity.versions'",
-        "SELECT projected_catalog_revision >= catalog_revision || ':' || history_rebuild_pending
+        "SELECT (projected_catalog_revision >= catalog_revision) || ':' || history_rebuild_pending
          FROM library_meta",
         "SELECT group_concat(line) FROM (SELECT revision_id || ':' || extractor_version || ':'
            || gain_read || ':' || claims_json AS line FROM source_item_facts ORDER BY revision_id)",
