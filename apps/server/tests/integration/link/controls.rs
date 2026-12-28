@@ -190,10 +190,10 @@ fn calls_of(seed: u64, desk: &Desk, entries: &[String]) -> Vec<(&'static str, Va
                 "playback.set",
                 json!({ "volume": at as f64 / 8.0, "muted": other < 2 }),
             ),
-            8 => (
-                "playback.set",
-                json!({ "repeat": ["off", "all", "one"][at % 3] }),
-            ),
+            8 => {
+                let repeat = ["off", "all", "one"][at % 3];
+                ("playback.set", json!({ "repeat": repeat }))
+            }
             9..=11 => {
                 let from = &entries[on];
                 on = (on + 1).min(ENTRIES - 1);
