@@ -76,6 +76,11 @@ enum DeviceMethod {
 }
 pub(crate) mod album_credits;
 mod artwork;
+#[cfg(feature = "discs")]
+mod discs;
+#[cfg(not(feature = "discs"))]
+#[path = "dispatch/no_discs.rs"]
+mod discs;
 mod export;
 mod external;
 mod handoff;
@@ -195,6 +200,9 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
     matches!(
         method,
         DevicesEject::NAME
+            | methods::DiscsEject::NAME
+            | methods::DiscsCover::NAME
+            | methods::DiscsLog::NAME
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
@@ -283,6 +291,8 @@ pub(crate) struct CoreServices {
     /// Whether covers are looked for by suggested matches. The library is told as it is
     /// opened, and goes by it also with lookups off.
     pub(crate) suggested_covers: bool,
+    #[cfg(feature = "discs")]
+    pub(crate) boot_id: Option<Id>,
     /// What albums are identified by, and what tells whether a linked release is
     /// the same one, also with lookups off.
     pub(crate) policy: Option<Arc<ritornel_engine::identification::Policy>>,
@@ -300,6 +310,8 @@ pub(crate) struct CoreServices {
     pub(crate) keep_awake: bool,
     #[cfg(feature = "portable-sync")]
     pub(crate) devices: crate::devices::DevicesRun,
+    #[cfg(feature = "discs")]
+    pub(crate) discs: crate::discs::DiscsRun,
 }
 
 /// Releases one in-flight detached RPC or hub-call slot when dropped.
@@ -428,6 +440,9 @@ pub(crate) struct Core {
     /// The players and folders the library is synced to.
     #[cfg(feature = "portable-sync")]
     synced: crate::devices::Devices,
+    /// The CD drives of this machine.
+    #[cfg(feature = "discs")]
+    discs: crate::discs::Discs,
     #[cfg(feature = "upnp")]
     discovery: Mutex<Option<crate::external::discovery::ExternalDiscovery>>,
     #[cfg(feature = "upnp")]
@@ -595,6 +610,14 @@ impl Core {
         let started_at_ms = clock.now_ms();
         let mut services = services;
         let registry = crate::providers::Registry::taking(&mut services.providers);
+        #[cfg(feature = "discs")]
+        let discs = {
+            let boot = services
+                .boot_id
+                .or_else(|| ritornel_engine::new_id(started_at_ms, &*entropy).ok())
+                .unwrap_or_else(|| Id::from_bytes([0; 16]));
+            crate::discs::Discs::new(std::mem::take(&mut services.discs), dir.root(), boot)?
+        };
         #[cfg(feature = "portable-sync")]
         let synced = crate::devices::Devices::new(
             std::mem::take(&mut services.devices),
@@ -682,6 +705,8 @@ impl Core {
             registry,
             #[cfg(feature = "portable-sync")]
             synced,
+            #[cfg(feature = "discs")]
+            discs,
             #[cfg(feature = "upnp")]
             devices: tokio_watch::channel(Default::default()).0,
             #[cfg(feature = "upnp")]
@@ -816,6 +841,7 @@ impl Core {
 
     #[cfg(any(
         feature = "portable-sync",
+        feature = "discs",
         all(
             test,
             feature = "artist-pictures",
@@ -1023,7 +1049,8 @@ impl Core {
         Ok(ritornel_sync::device::Token(*self.new_id()?.as_bytes()))
     }
 
-    #[cfg(any(feature = "portable-sync", feature = "lastfm"))]
+    /// The runtime the server runs on.
+    #[cfg(any(feature = "portable-sync", feature = "lastfm", feature = "discs"))]
     pub(crate) fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.runtime.clone()
     }
@@ -1388,6 +1415,9 @@ impl Core {
         }
         if cfg!(feature = "lastfm") && matches!(role, ServerRole::Hub) {
             capabilities.push(capability::LASTFM.to_owned());
+        }
+        if self.offers_discs() && matches!(role, ServerRole::Hub) {
+            capabilities.push(capability::DISCS.to_owned());
         }
         capabilities
     }
@@ -2330,6 +2360,65 @@ impl Core {
             MethodId::DevicesForget => {
                 self.run_with_handles::<methods::DevicesForget>(external, params, |handles, p| {
                     self.devices_forget(handles, session, p)
+                })
+            }
+            MethodId::DiscsList => {
+                run::<methods::DiscsList>(params, |params| self.discs_list(&params, show_paths))
+            }
+            MethodId::DiscsGet => {
+                self.run_stored::<methods::DiscsGet>(external, params, |stores, params| {
+                    self.discs_get(stores, &params, show_paths)
+                })
+            }
+            MethodId::DiscsCover => {
+                run::<methods::DiscsCover>(params, |params| self.discs_cover(&params))
+            }
+            #[cfg(feature = "discs")]
+            MethodId::DiscsLog => {
+                run::<methods::DiscsLog>(params, |params| self.discs_log(&params, show_paths))
+            }
+            #[cfg(not(feature = "discs"))]
+            MethodId::DiscsLog => {
+                run::<methods::DiscsLog>(params, |params| self.discs_log(&params))
+            }
+            MethodId::DiscsLookup => {
+                self.run_stored::<methods::DiscsLookup>(external, params, |stores, params| {
+                    self.discs_lookup(stores, session, &params)
+                })
+            }
+            MethodId::DiscsRip => {
+                self.run_stored::<methods::DiscsRip>(external, params, |stores, params| {
+                    self.discs_rip(stores, session, &params)
+                })
+            }
+            MethodId::DiscsKeep => {
+                self.run_stored::<methods::DiscsKeep>(external, params, |stores, params| {
+                    self.discs_keep(stores, session, &params)
+                })
+            }
+            MethodId::DiscsDiscard => {
+                self.run_stored::<methods::DiscsDiscard>(external, params, |stores, params| {
+                    self.discs_discard(stores, &params)
+                })
+            }
+            MethodId::DiscsEject => {
+                self.run_stored::<methods::DiscsEject>(external, params, |stores, params| {
+                    self.discs_eject(stores, &params)
+                })
+            }
+            MethodId::DiscsCalibrate => {
+                self.run_stored::<methods::DiscsCalibrate>(external, params, |stores, params| {
+                    self.discs_calibrate(stores, session, &params)
+                })
+            }
+            MethodId::DiscsSetProfile => {
+                self.run_stored::<methods::DiscsSetProfile>(external, params, |stores, params| {
+                    self.discs_set_profile(stores, &params)
+                })
+            }
+            MethodId::DiscsVerify => {
+                self.run_stored::<methods::DiscsVerify>(external, params, |stores, params| {
+                    self.discs_verify(stores, session, &params)
                 })
             }
             MethodId::LibraryScan => {
@@ -7140,6 +7229,28 @@ mod tests {
                 .unwrap_err();
             assert_eq!(refused.kind(), ErrorCode::Unsupported);
             assert_eq!(refused.data.details["reason"], "hub_only");
+
+            // Satellite omits `ripping` from `server.settings` and refuses
+            // `server.setSettings({ ripping: ... })` with `hub_only`.
+            let settings = ask(&session, "server.settings", Some(json!({})))
+                .await
+                .unwrap();
+            assert!(
+                settings.get("ripping").is_none(),
+                "satellite server.settings must omit ripping: {settings}"
+            );
+            let set_ripping = ask(
+                &session,
+                "server.setSettings",
+                Some(json!({
+                    "commandId": CommandId::from(Id::from_bytes([0xe2; 16])),
+                    "ripping": { "ripMode": "burst" }
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(set_ripping.kind(), ErrorCode::Unsupported);
+            assert_eq!(set_ripping.data.details["reason"], "hub_only");
 
             // Targeting another server on ops.runtime from a satellite returns HubOnly.
             let other = Id::from_bytes([0xee; 16]);

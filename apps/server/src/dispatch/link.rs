@@ -102,6 +102,7 @@ pub(super) fn on_the_hub(what: HubOnly) -> &'static str {
         HubOnly::Folders => "the library's folders are on its hub's machine: do this on the hub",
         HubOnly::Transcodes => "manage the transcode cache on the library hub",
         HubOnly::DeviceFolders => "add a folder to sync to on the library hub",
+        HubOnly::DiscProfiles => "manage CD drive profiles on the library hub",
         HubOnly::Lastfm => "connect or configure Last.fm on the library hub",
     }
 }

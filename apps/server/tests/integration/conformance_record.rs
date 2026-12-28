@@ -424,6 +424,7 @@ fn project_capabilities_for_build(value: &mut Value) {
                 let optional = [
                     ("lastfm", cfg!(feature = "lastfm")),
                     ("devices", cfg!(feature = "portable-sync")),
+                    ("discs", cfg!(feature = "discs")),
                     ("curation.lookup", cfg!(feature = "musicbrainz")),
                 ];
                 caps.retain(|cap| {
@@ -455,16 +456,26 @@ fn check_or_bless(mut recorded: RecordedFixture) {
 
     let path = fixture_path(&recorded.name);
     if std::env::var_os("RITORNEL_BLESS").is_some() {
-        #[cfg(all(feature = "portable-sync", feature = "musicbrainz", feature = "lastfm"))]
+        #[cfg(all(
+            feature = "portable-sync",
+            feature = "musicbrainz",
+            feature = "lastfm",
+            feature = "discs"
+        ))]
         {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let json = format!("{}\n", serde_json::to_string_pretty(&recorded).unwrap());
             std::fs::write(&path, json).unwrap();
             return;
         }
-        #[cfg(not(all(feature = "portable-sync", feature = "musicbrainz", feature = "lastfm")))]
+        #[cfg(not(all(
+            feature = "portable-sync",
+            feature = "musicbrainz",
+            feature = "lastfm",
+            feature = "discs"
+        )))]
         panic!(
-            "RITORNEL_BLESS=1 requires portable-sync, musicbrainz, and lastfm features \
+            "RITORNEL_BLESS=1 requires portable-sync, musicbrainz, lastfm and discs features \
              (default or --all-features)"
         );
     }

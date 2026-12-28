@@ -38,7 +38,9 @@ const STORE_AT: usize = 200;
 #[derive(Debug, Clone)]
 pub(crate) struct Online {
     pub(crate) releases: Arc<dyn CreditSource>,
-    discs: Arc<dyn DiscSource>,
+    pub(crate) discs: Arc<dyn DiscSource>,
+    #[cfg(feature = "discs")]
+    pub(crate) details: Arc<dyn ritornel_source::ReleaseDetailsSource>,
     albums: Arc<dyn AlbumSource>,
     pub(crate) subjects: Arc<dyn SubjectSource>,
     pub(crate) policy: Arc<Policy>,
@@ -50,7 +52,12 @@ impl Online {
     #[cfg(feature = "musicbrainz")]
     pub(crate) fn new<T>(source: Arc<T>, policy: Arc<Policy>) -> Self
     where
-        T: CreditSource + DiscSource + AlbumSource + SubjectSource + 'static,
+        T: CreditSource
+            + DiscSource
+            + AlbumSource
+            + SubjectSource
+            + ritornel_source::ReleaseDetailsSource
+            + 'static,
     {
         let services = Services {
             releases: &[&*source],
@@ -62,6 +69,8 @@ impl Online {
         Self {
             releases: Arc::new(SharedReads::of(source.clone())),
             discs: source.clone(),
+            #[cfg(feature = "discs")]
+            details: source.clone(),
             albums: source.clone(),
             subjects: source,
             policy,

@@ -169,6 +169,19 @@ impl Core {
         .unwrap_or_else(|| Rescan::Failed("the server is stopping".to_owned()))
     }
 
+    /// Whether no scan of a root was ever asked for and it has no audio in it
+    /// yet, as the folder for a first rip has none. A scan would call it
+    /// offline.
+    pub(crate) fn awaits_music(&self, folder: &Folder) -> bool {
+        let new = self.with_stores(|stores| {
+            let (server, root) = (stores.server(), &folder.name);
+            let active = server.active_job("scan", root);
+            let ended = server.last_ended_job("scan", root);
+            matches!((active, ended), (Ok(None), Ok(None)))
+        });
+        new == Some(true) && ritornel_engine::holds_no_audio(&folder.path)
+    }
+
     /// Queues a rescan of a root whose last scan ended `after_ms` or more
     /// ago, was never scanned, or finished ahead of the current wall clock.
     /// A failed scan counts toward the interval too.

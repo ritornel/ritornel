@@ -9,7 +9,7 @@ use ritornel_source::fake::Fake;
 pub use ritornel_source::fake::Seen;
 use serde_json::{Value, json};
 
-use crate::RELEASE_INCLUDES;
+use crate::{RELEASE_INCLUDES, RIP_RELEASE_INCLUDES};
 
 /// A fake MusicBrainz. Its thread serves until the test process ends.
 #[derive(Debug)]
@@ -34,8 +34,13 @@ fn album_key(id: &str) -> String {
     format!("{id} editions")
 }
 
+/// The key of a rip release-details lookup.
+fn details_key(id: &str) -> String {
+    format!("{id} details")
+}
+
 /// The keys of a request's path: for a lookup, that of a release asked for
-/// whole, its ID and offset, then its ID alone.
+/// whole or rip details, its ID and offset, then its ID alone.
 fn keys(path: &str) -> Vec<String> {
     if let Some(query) = path.strip_prefix("release?") {
         let pairs = query.split('&').filter_map(|pair| pair.split_once('='));
@@ -63,7 +68,12 @@ fn keys(path: &str) -> Vec<String> {
     let included: Vec<_> = value("inc").unwrap_or_default().split('+').collect();
     let mut needed = RELEASE_INCLUDES.split('+');
     let whole = needed.all(|inclusion| included.contains(&inclusion));
+    let mut rip_needed = RIP_RELEASE_INCLUDES.split('+');
+    let details = rip_needed.all(|inclusion| included.contains(&inclusion));
     let mut keys = vec![page_key(id, offset.unwrap_or(0)), id.to_owned()];
+    if details {
+        keys.insert(0, details_key(id));
+    }
     if whole {
         keys.insert(0, whole_key(id));
     }
@@ -117,6 +127,13 @@ impl FakeMusicBrainz {
         let bare = json!({"id": id, "title": release["title"], "disambiguation": ""});
         self.0.reply(whole_key(id), 200, &JSON, release.to_string());
         self.reply(id, 200, &bare.to_string());
+    }
+
+    /// Answers a rip release-details lookup of `id` with this release from now
+    /// on.
+    pub fn release_details(&self, id: &str, release: &Value) {
+        self.0
+            .reply(details_key(id), 200, &JSON, release.to_string());
     }
 
     /// Refuses every lookup of a release with this status from now on. With 404

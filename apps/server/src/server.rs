@@ -229,6 +229,43 @@ impl Server {
         )?;
         #[cfg(not(feature = "transcode"))]
         settle_disabled_transcode_jobs(&store)?;
+        // Fail any disc jobs left by an earlier run and reconcile disc
+        // workspaces + drive profiles BEFORE generic job requeueing.
+        {
+            #[cfg(feature = "discs")]
+            let disc_reason = "the server stopped before the disc job had ended";
+            #[cfg(not(feature = "discs"))]
+            let disc_reason = "this server was built without CD ripping";
+            for kind in [
+                "discs.rip",
+                "discs.keep",
+                "discs.lookup",
+                "discs.calibrate",
+                "discs.verify",
+            ] {
+                store.fail_jobs_left(kind, disc_reason)?;
+            }
+        }
+        #[cfg(feature = "discs")]
+        {
+            crate::discs::reconcile_on_startup(
+                dir.root(),
+                identity.library_id,
+                &crate::logs::utc(clock.now_ms()),
+            )
+            .map_err(|source| Error::Io {
+                doing: "reconcile",
+                path: dir.root().join("discs"),
+                source,
+            })?;
+            if store
+                .read_server_setting(crate::discs::PROFILE_PENDING_SETTING)?
+                .is_some()
+            {
+                let profiles = crate::discs_store::DiscsStore::open_lazy(dir.root()).profiles();
+                crate::discs::flush_pending_profiles(&profiles, &store)?;
+            }
+        }
         let requeued = store.requeue_jobs_of_other_runs(boot_id)?;
         if requeued > 0 {
             info!(requeued, "jobs that an earlier run left are queued again");
@@ -397,6 +434,8 @@ impl Server {
                 providers,
                 artwork_policies: Some(policies),
                 suggested_covers: run.artwork.changes.suggested_covers,
+                #[cfg(feature = "discs")]
+                boot_id: Some(boot_id),
                 policy: Some(Arc::clone(&policy)),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
@@ -407,6 +446,8 @@ impl Server {
                     listen,
                     log_level: run.log_level.unwrap_or(tracing::Level::INFO),
                     origins: run.origins,
+                    #[cfg(feature = "discs")]
+                    ripping: run.ripping,
                 },
                 #[cfg(any(feature = "upnp", feature = "portable-sync"))]
                 external_start: Some((endpoint, boot_id)),
@@ -414,6 +455,8 @@ impl Server {
                 keep_awake: run.keep_awake,
                 #[cfg(feature = "portable-sync")]
                 devices: run.devices,
+                #[cfg(feature = "discs")]
+                discs: run.discs,
             },
         )?;
         core.tidy_audio_cache(player.as_ref());
@@ -764,6 +807,13 @@ impl Server {
         }
         let core = Arc::clone(&self.core);
         run_blocking(move || playback::deliver_final(&core, run_id)).await?;
+        // Before the watcher and the worker, which a rip being written ends with.
+        #[cfg(feature = "discs")]
+        {
+            let core = Arc::clone(&self.core);
+            let wait = phase2_remaining();
+            run_blocking(move || core.discs().close(wait)).await?;
+        }
         // The watcher first, so that it queues no scan the worker would
         // leave behind.
         self.watcher.stop().await;

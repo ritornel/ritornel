@@ -52,6 +52,8 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
     "Awake",
     "DeviceFormat",
     "DeviceLossyTarget",
+    "DiscManualMetadata",
+    "DiscManualTrack",
     "Filter",
     "HandoffEntry",
     "HandoffSnapshot",
@@ -705,4 +707,24 @@ fn stored_types_read_unknown_fields_and_params_refuse_numbered_tags() {
     assert!(!reads::<SetServerSettingsParams>(&numbered));
     assert!(reads::<crate::PlayCursor>(&unknown(&cursor, "")));
     assert!(reads::<crate::TimeZonePeriod>(&unknown(&period, "")));
+}
+
+#[test]
+fn to_server_strict_defs_reject_additional_properties_while_from_server_stays_tolerant() {
+    let doc = document(false);
+    for name in ["DiscManualMetadata", "DiscManualTrack"] {
+        let def = definition(&doc, TO_SERVER, name);
+        let obj = def.as_object().unwrap();
+        assert_eq!(
+            obj.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "toServer/$defs/{name} missing additionalProperties: false: {def}"
+        );
+        let from_def = definition(&doc, FROM_SERVER, name);
+        assert_ne!(
+            from_def.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "fromServer/$defs/{name} must remain tolerant: {from_def}"
+        );
+    }
 }

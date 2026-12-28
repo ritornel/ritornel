@@ -77,7 +77,7 @@ use windows as system;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 use other_unix as system;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "discs"))]
 pub(crate) use system::open_root_subdir;
 #[cfg(feature = "media-session")]
 pub(crate) use system::{HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER};

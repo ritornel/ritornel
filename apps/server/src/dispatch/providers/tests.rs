@@ -143,6 +143,39 @@ async fn switch_and_option_hold_at_once_and_are_kept() {
     assert!(hub.core.providers().catalogue.is_some());
 }
 
+#[cfg(feature = "discs")]
+#[tokio::test]
+async fn disc_lookups_follow_live_provider_changes() {
+    let fake = FakeMusicBrainz::start();
+    let discogs = FakeDiscogs::start();
+    let mut run = run(&fake);
+    run.discogs.base_url = Some(discogs.base_url());
+    let hub = Hub::new(&run, Scratch::new());
+    let policy = || hub.core.disc_lookup_policy(false);
+    let details = || hub.core.providers().discogs_details.clone();
+    assert!(policy().musicbrainz && policy().cover_art);
+    assert!(!policy().discogs);
+    assert!(!hub.core.disc_lookup_policy(true).online);
+    hub.set_one(json!({"key": "coverartarchive", "on": false}))
+        .unwrap();
+    assert!(policy().musicbrainz && !policy().cover_art);
+    hub.set_one(json!({"key": "musicbrainz", "on": false}))
+        .unwrap();
+    assert!(!policy().musicbrainz);
+    hub.set_one(json!({"key": "discogs", "credential": "FIRST"}))
+        .unwrap();
+    let first = details().unwrap();
+    assert!(policy().discogs);
+    hub.set(json!({"enabled": false})).unwrap();
+    assert!(!policy().online);
+    assert!(details().is_none());
+    hub.set(json!({"enabled": true})).unwrap();
+    assert!(Arc::ptr_eq(&first, &details().unwrap()));
+    hub.set_one(json!({"key": "discogs", "credential": "SECOND"}))
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &details().unwrap()));
+}
+
 /// A provider that is switched off and on again has the allowance that it had.
 #[tokio::test]
 async fn client_is_kept_unless_its_credential_is_another() {

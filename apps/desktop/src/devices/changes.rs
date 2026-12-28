@@ -678,7 +678,10 @@ pub(super) fn notes(detail: &DeviceDetail) -> Vec<String> {
         .is_some_and(|plan| plan.figures.to_copy_bytes >= LARGE);
     if large && detail.device.connection.mode == Some(DeviceMode::RockboxUsb) {
         lines.push(
-            "This is a lot to copy over Rockbox’s own USB. Apple’s Disk Mode is safer for it. Stop playback on the player first, since starting in Disk Mode loses plays Rockbox hasn’t written yet.".to_owned(),
+            "This is a lot to copy over Rockbox’s own USB. Apple’s Disk Mode is safer for \
+                it. Stop playback on the player first, since starting in Disk Mode loses \
+                plays Rockbox hasn’t written yet."
+                .to_owned(),
         );
     }
     lines

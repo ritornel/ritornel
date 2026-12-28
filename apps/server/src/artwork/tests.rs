@@ -564,6 +564,42 @@ fn is_near(found: Option<[u8; 3]>, colour: [u8; 3]) -> bool {
     found.is_some_and(|found| found.into_iter().zip(colour).all(near))
 }
 
+#[cfg(feature = "discs")]
+#[tokio::test]
+async fn rip_uses_the_archive_allowance_for_its_exact_edition() {
+    let fakes = Fakes::start();
+    fakes.has_fronts(&format!("release/{}", release_id(1)), &[("7", RED)]);
+    fakes.has_fronts(&format!("release/{}", release_id(2)), &[]);
+    fakes.has_fronts(&format!("release-group/{}", group_id(2)), &[("8", BLUE)]);
+    let rig = Rig::new(1, fakes);
+    let cover = |n| {
+        let core = Arc::clone(&rig.core);
+        tokio::task::spawn_blocking(move || {
+            let album = ritornel_rip::album::Album {
+                release_id: release_id(n),
+                group_id: Some(group_id(n)),
+                has_cover: true,
+                ..Default::default()
+            };
+            crate::discs::worker::edition_cover(&core, &album, core.disc_lookup_policy(false))
+        })
+    };
+    rig.sets(json!({"key": "coverartarchive", "pause": true}));
+    assert!(cover(1).await.unwrap().is_none());
+    assert!(rig.fakes.asked_archive().is_empty());
+    rig.sets(json!({"key": "coverartarchive", "pause": false}));
+    assert_eq!(cover(1).await.unwrap().unwrap().bytes, png(RED));
+    assert!(cover(2).await.unwrap().is_none());
+    assert_eq!(
+        rig.fakes.asked_archive(),
+        [
+            format!("/release/{}", release_id(1)),
+            "/7-1200.jpg".to_owned(),
+            format!("/release/{}", release_id(2)),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn archive_is_asked_by_release_and_then_by_its_group() {
     let fakes = Fakes::start();

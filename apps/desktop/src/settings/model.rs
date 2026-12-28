@@ -42,7 +42,8 @@ const SYNC_JOB: &str = "lastfm.sync";
 
 /// How long between two asks whether a sign-in is approved, as `ritornelctl` waits.
 const ASK_EVERY: Duration = Duration::from_millis(3000);
-/// How long a sign-in is waited for: a person who has not approved in ten minutes is not at the browser.
+/// How long a sign-in is waited for: a person who has not approved in ten minutes is not at the
+/// browser.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Where a sign-in to Last.fm stands.
@@ -378,6 +379,7 @@ impl Model {
                 model.read_lookups(cx);
             }
             LinkEvent::Server(Event::Jobs(event)) => model.heard_job(event.job.clone(), cx),
+            LinkEvent::Server(Event::Discs(_)) => {}
             LinkEvent::Server(_) => cx.notify(),
         });
         let date = cx.new(|cx| {
@@ -843,12 +845,18 @@ impl Model {
             )
             .await;
             let _ = model.update(cx, |model, cx| match path {
-                Ok(Some(path)) => { model.add_folder(path, cx).detach(); }
+                Ok(Some(path)) => {
+                    model.add_folder(path, cx).detach();
+                }
                 Ok(None) => {}
                 Err(error) => {
-                    model.problems.insert(Group::Library, format!(
-                        "The folder chooser failed ({error}). Try again or run ritornelctl scan with the folder path."
-                    ));
+                    model.problems.insert(
+                        Group::Library,
+                        format!(
+                            "The folder chooser failed ({error}). Try again or run ritornelctl \
+                            scan with the folder path."
+                        ),
+                    );
                     cx.notify();
                 }
             });
@@ -1096,7 +1104,8 @@ impl Model {
                     }
                     if Instant::now() > until {
                         return Err(Trouble(
-                            "Last.fm did not hear from you in ten minutes. Sign in again when you are ready."
+                            "Last.fm did not hear from you in ten minutes. Sign in again \
+                                when you are ready."
                                 .to_owned(),
                         ));
                     }
