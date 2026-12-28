@@ -78,6 +78,16 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
     );
 
     let mut jobs = configured(&settings);
+    #[cfg(all(feature = "invent", feature = "portable-sync"))]
+    if let Some(folder) = &args.invent_volume {
+        let host = crate::devices::invented::Invented::new(folder, jobs.devices.host.take())
+            .map_err(|source| Error::Io {
+                doing: "open",
+                path: folder.clone(),
+                source,
+            })?;
+        jobs.devices.host = Some(Arc::new(host));
+    }
     jobs.boot_id = Some(boot_id);
     jobs.playback.output = match args.output.as_deref() {
         Some("default") => Some(Output::Default),

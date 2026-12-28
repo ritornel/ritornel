@@ -1348,7 +1348,18 @@ impl DevicesPage {
             if one.reason == DeviceAttentionCode::RootUnbound && problem.is_some() {
                 continue;
             }
-            let (what, then) = words::attention(&one.reason);
+            let (what, then) = if one.reason == DeviceAttentionCode::ReadFailed
+                && detail.device.family.as_str().starts_with("ipod_")
+            {
+                (
+                    "The iPod library couldn’t be opened.",
+                    "This preview needs a player with no music database or a library it created. \
+                     Even an empty Apple library has a database. Existing Apple libraries and \
+                     incomplete databases are left alone.",
+                )
+            } else {
+                words::attention(&one.reason)
+            };
             let then = match one.since_at_ms {
                 Some(since) if one.reason != DeviceAttentionCode::Connect => {
                     words::since(then, &crate::settings::words::when(since, clock))

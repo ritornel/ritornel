@@ -15,6 +15,7 @@ members = [
     "crates/ritornel-client",
     "crates/ritornel-source",
     "crates/ritornel-device",
+    "crates/ritornel-device-ipod",
     "crates/ritornel-device-rockbox",
     "crates/ritornel-device-zune",
     "crates/ritornel-sync",
@@ -70,6 +71,7 @@ ritornel-playback = { path = "crates/ritornel-playback" }
 ritornel-client = { path = "crates/ritornel-client" }
 ritornel-source = { path = "crates/ritornel-source" }
 ritornel-device = { path = "crates/ritornel-device" }
+ritornel-device-ipod = { path = "crates/ritornel-device-ipod" }
 ritornel-device-rockbox = { path = "crates/ritornel-device-rockbox" }
 ritornel-device-zune = { path = "crates/ritornel-device-zune" }
 ritornel-sync = { path = "crates/ritornel-sync" }

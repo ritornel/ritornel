@@ -128,9 +128,9 @@ forbid("ritornel-catalog", "tokio", "cpal", "alsa", "alsa-sys", "coreaudio", "co
 only("ritornel-history", "ritornel-store", "ritornel-domain", "ritornel-contract", "ritornel-source", "ritornel-device", "ritornel-windows")
 forbid("ritornel-history", "ritornel-engine", "ritornel-audio", "tokio", "symphonia", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-transcode", "ritornel-store", "ritornel-audio", "ritornel-domain", "ritornel-contract")
-forbid("ritornel-transcode", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
+forbid("ritornel-transcode", "ritornel-engine", "ritornel-playback", "ritornel-catalog", "ritornel-history", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-device-zune", "cpal", "alsa", "alsa-sys", "coreaudio", "coreaudio-rs", "coreaudio-sys", "objc2-core-audio", "souvlaki", "zbus", "windows", "reqwest", "scrobl")
 only("ritornel-playback", "ritornel-audio", "ritornel-contract", "ritornel-domain", "ritornel-store", "ritornel-windows")
-forbid("ritornel-playback", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-source", "ritornel-transcode", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-sync", "hyper", "axum", "reqwest", "scrobl", "souvlaki", "zbus", "mdns-sd")
+forbid("ritornel-playback", "ritornel-engine", "ritornel-catalog", "ritornel-history", "ritornel-source", "ritornel-transcode", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-sync", "hyper", "axum", "reqwest", "scrobl", "souvlaki", "zbus", "mdns-sd")
 # The helper also builds in headless tests without platform audio libraries.
 only("workspace-hack")
 forbid("workspace-hack", "alsa", "alsa-sys", "cpal", "souvlaki")
@@ -178,6 +178,9 @@ forbid("ritornel-desktop-gpui", *PICTURE_SOURCES, manifest="apps/desktop/Cargo.t
 # A device family builds on these traits and on nothing of the core's, and
 # the core builds on no family but the folder, which it holds itself.
 only("ritornel-device", "ritornel-windows")
+only("ritornel-device-ipod", "ritornel-device", "ritornel-windows")
+forbid("ritornel-device-ipod", "rusqlite")
+forbid("ritornel-engine", "ritornel-device-ipod")
 only("ritornel-device-rockbox", "ritornel-device", "ritornel-windows")
 forbid("ritornel-device-rockbox", "rusqlite")
 forbid("ritornel-engine", "ritornel-device-rockbox")
@@ -186,9 +189,9 @@ forbid("ritornel-device-zune", "rusqlite")
 forbid("ritornel-engine", "ritornel-device-zune")
 
 # Sync registers the families, and the server reaches them through it alone.
-only("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-windows")
+only("ritornel-sync", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-windows")
 forbid("ritornel-engine", "ritornel-sync")
-forbid("ritornel-server", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", direct=True)
+forbid("ritornel-server", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-device-zune", direct=True)
 
 # Nor does it declare a family, or the traits, in any of its tables, even for
 # tests or builds, which the trees above do not count.
@@ -244,7 +247,7 @@ for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "so
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True
 
-for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", *PICTURE_SOURCES, "gif", "image-webp"):
+for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", *PICTURE_SOURCES, "gif", "image-webp"):
     if crate not in hub:
         print(f"error: the headless hub is missing {crate}", file=sys.stderr)
         failed = True
@@ -252,7 +255,7 @@ for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ri
 # Built without any feature, it has no plugin, and no reqwest, which only the
 # plugins that ask a web service bring.
 bare = server_built_with()
-for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "gif", "image-webp"):
+for crate in ("ritornel-lastfm", "ritornel-musicbrainz", "ritornel-discogs", *PICTURE_SOURCES, "ritornel-sync", "ritornel-device-zune", "mtp-rs", "reqwest", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-transcode", "ritornel-crop", "gif", "image-webp"):
     if crate in bare:
         print(f"error: ritornel-server without any feature is built with {crate}", file=sys.stderr)
         failed = True
@@ -265,7 +268,7 @@ ios = names(
         "--edges", "normal", "--prefix", "none", "--format", "{p}",
     )
 )
-for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-crop", "mdns-sd", *PICTURE_SOURCES):
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-ipod", "ritornel-device-rockbox", "ritornel-device-zune", "ritornel-crop", "mdns-sd", *PICTURE_SOURCES):
     if crate in ios:
         print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True

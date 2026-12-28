@@ -13,6 +13,7 @@ mtp = ["dep:ritornel-device-zune"]
 
 [dependencies]
 ritornel-device.workspace = true
+ritornel-device-ipod.workspace = true
 ritornel-device-rockbox.workspace = true
 ritornel-device-zune = { workspace = true, optional = true }
 

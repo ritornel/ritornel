@@ -12,6 +12,13 @@ pub(crate) struct Sandbox(String);
 
 impl Global for Sandbox {}
 
+/// A preview may open on a device without changing activation or input handling.
+#[cfg(feature = "dev-tools")]
+pub(crate) struct StartDevice(pub(crate) String);
+
+#[cfg(feature = "dev-tools")]
+impl Global for StartDevice {}
+
 impl Sandbox {
     pub(crate) fn new(label: &str) -> Self {
         Self(if label.starts_with("Sandbox") {

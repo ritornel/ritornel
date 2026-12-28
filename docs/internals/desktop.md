@@ -247,6 +247,10 @@ The desktop plays on this computer's server or on another place the library can 
 
 ## Devices
 
+The stock iPod preview uses the same Devices page, music rules, plan, sync and history controls as other portable players. The detail card identifies the iPod music database. When the player has pending play counts or an on-the-go playlist, its state reads **Read only** and explains why sync is unavailable. See [Stock iPods](plugins.md#stock-ipods).
+
+On macOS, `scripts/ipod-preview/build.sh` builds a separate local app with the development server and desktop, an isolated library, sample tones and a private FAT32 sparse image mounted as `Demo iPod`. The image detaches after the server stops. The preview keeps the disk, hub and a private home directory for desktop preferences in its own Application Support folder. With `--sandbox`, `--open-device <name>` opens Devices on the named player when the list arrives. It leaves activation and Settings interactive. The preview needs LAME for MP3 encoding. Its sample player has an initial rule for all tracks. A sync starts only on request. Physical players are separate targets.
+
 The Devices tab (`devices/`) lists the portable players and folders the library is synced to and shows one page for the device chosen. It stays in place in the title bar, dimmed and inert until the server's descriptor lists the `devices` capability and the session holds `library:read`; see [Devices](contract.md#devices) for the wire.
 
 ### Reads and events

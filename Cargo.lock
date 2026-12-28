@@ -2541,6 +2541,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ritornel-device-ipod"
+version = "0.4.0"
+dependencies = [
+ "blake3",
+ "image",
+ "ritornel-device",
+ "tempfile",
+ "workspace-hack",
+]
+
+[[package]]
 name = "ritornel-device-rockbox"
 version = "0.4.0"
 dependencies = [
@@ -2846,6 +2857,7 @@ name = "ritornel-sync"
 version = "0.4.0"
 dependencies = [
  "ritornel-device",
+ "ritornel-device-ipod",
  "ritornel-device-rockbox",
  "ritornel-device-zune",
  "workspace-hack",

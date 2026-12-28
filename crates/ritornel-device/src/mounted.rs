@@ -34,7 +34,7 @@ const MARKER_BYTES: u64 = 64 * 1024;
 /// How much is read and written at a time.
 const BLOCK: usize = 64 * 1024;
 /// What an AppleDouble file opens with.
-const APPLE_DOUBLE: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+pub const APPLE_DOUBLE: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
 
 /// Ejects a volume, and returns once it is safe to unplug. Each host's
 /// system does it its own way, so the host hands one to a family.

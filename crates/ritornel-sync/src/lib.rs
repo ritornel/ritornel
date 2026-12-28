@@ -17,11 +17,13 @@ pub use ritornel_device_zune::{list_mtp_endpoints, watch_mtp_endpoints};
 /// The families of players this build drives, on a host that ejects a volume
 /// with `eject`.
 pub fn families(eject: Option<Arc<dyn Eject>>) -> Vec<Arc<dyn DeviceDriver>> {
-    vec![
-        Arc::new(RockboxDriver::new(eject)),
+    let mut players: Vec<Arc<dyn DeviceDriver>> = vec![
+        Arc::new(RockboxDriver::new(eject.clone())),
         #[cfg(feature = "mtp")]
         Arc::new(ritornel_device_zune::ZuneDriver),
-    ]
+    ];
+    players.extend(ritornel_device_ipod::families(eject));
+    players
 }
 
 /// What a Zune can do, for a build without the `mtp` feature (such as a
@@ -67,6 +69,19 @@ mod tests {
         } else {
             &["rockbox"]
         };
-        assert_eq!(names, expected);
+        assert!(names.starts_with(expected));
+        let ipods: Vec<_> = names.into_iter().skip(expected.len()).collect();
+        assert_eq!(
+            ipods,
+            [
+                "ipod_mini",
+                "ipod_mini_2",
+                "ipod_4",
+                "ipod_photo",
+                "ipod_video",
+                "ipod_nano",
+                "ipod_nano_2"
+            ]
+        );
     }
 }

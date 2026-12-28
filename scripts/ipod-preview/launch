@@ -1,0 +1,92 @@
+#!/bin/bash
+# Run GPUI and the bundled hub together, keeping the preview's library across launches.
+set -euo pipefail
+umask 077
+bin=$(cd "$(dirname "$0")" && pwd)
+res=$bin/../Resources
+folder="$HOME/Library/Application Support/Ritornel iPod Preview"
+data="$folder/Hub"
+demo="$folder/Demo iPod"
+mkdir -p "$folder" "$data" "$folder/Home"
+log="$folder/launch.log"
+# Give the previous hub its own log while it finishes detaching.
+if [[ -f $log ]]; then mv -f "$log" "$folder/previous-launch.log"; fi
+exec >"$log" 2>&1
+source "$res/wait-for-server.sh"
+runlog="$folder/hub.log"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Desktop preferences live under HOME even with an explicit hub data folder.
+clean=(env -i "HOME=$folder/Home" "PATH=$PATH" "TMPDIR=${TMPDIR:-/tmp}" "LANG=${LANG:-en_US.UTF-8}")
+if [[ -n ${RITORNEL_TEST_DISPLAY:-} ]]; then
+    clean+=("RITORNEL_TEST_DISPLAY=$RITORNEL_TEST_DISPLAY" RITORNEL_NO_VOLUMES=1
+        RITORNEL_GPUI_DEBUG=1)
+fi
+failed() {
+    if [[ -z ${RITORNEL_TEST_DISPLAY:-} ]]; then
+        osascript -e 'display alert "Unable to open iPod Preview" message "Quit any other preview, close files on Demo iPod, then try again. See launch.log in the Application Support folder for iPod Preview for details."'
+    fi
+    exit 1
+}
+trap failed ERR
+
+# Back the demo with its own filesystem and keep it across launches.
+image="$folder/Demo.sparseimage"
+if [[ ! -f $image ]]; then
+    hdiutil create -type SPARSE -size 30g -layout MBRSPUD -fs "MS-DOS FAT32" \
+        -volname "DEMO IPOD" "$image"
+fi
+mkdir -p "$demo"
+# A fast relaunch can overlap the previous hub's shutdown. Never take
+# over an existing mount or force another process to release it.
+for ((attempt=0; attempt<32; attempt++)); do
+    if [[ $(stat -f %d "$demo") == "$(stat -f %d "$folder")" ]] &&
+        hdiutil attach -nobrowse -mountpoint "$demo" "$image"; then
+        break
+    fi
+    sleep 0.25
+done
+((attempt < 32)) || failed
+trap 'hdiutil detach "$demo"' EXIT
+if [[ ! -d "$demo/iPod_Control" ]]; then
+    mkdir -p "$demo/iPod_Control/Device"
+    printf 'ModelNumStr: MA444\n' > "$demo/iPod_Control/Device/SysInfo"
+fi
+if [[ ! -d "$folder/Samples" ]]; then
+    cp -R "$res/Samples" "$folder/Samples"
+fi
+
+# When the GUI exits the pipe closes, including after a forced quit.
+exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
+(
+    # Detach only this launch's disk, after the hub has released its files.
+    trap 'hdiutil detach "$demo"' EXIT
+    "${clean[@]}" "$bin/ritornel-server" serve --data-dir "$data" --name "iPod Preview" --owned \
+        --listen 127.0.0.1:0 --no-lookups --no-media-session --invent-volume "$demo" \
+        <&3 >"$runlog" 2>&1
+) &
+server=$!
+trap - EXIT
+wait_for_server "$server" "$runlog" 300
+control() {
+    "${clean[@]}" "$bin/ritornelctl" "$@" --data-dir "$data"
+}
+if [[ ! -e "$data/.seeded" ]]; then
+    if ! control library stats >/dev/null 2>&1; then
+        control library create
+    fi
+    control scan "$folder/Samples"
+    # A rule on the sample disk is the only default. Never start a sync.
+    for ((attempt=0; attempt<100; attempt++)); do
+        if control devices get "Demo iPod" >/dev/null 2>&1; then break; fi
+        sleep 0.1
+    done
+    control devices set "Demo iPod" --read-plays on --rules - <<'RULES'
+[{"syncRuleId":"syncrule_0dfbccfd291044fe9b41aff574808a1e","role":"in_order","list":"tracks","query":{"sort":[{"key":"album"}]},"unit":"tracks"}]
+RULES
+    touch "$data/.seeded"
+fi
+args=(--data-dir "$data" --sandbox "iPod Preview" --open-device "Demo iPod")
+if [[ -n ${RITORNEL_TEST_DISPLAY:-} && -n ${RITORNEL_PREVIEW_SCRIPT:-} ]]; then
+    args+=(--script "$RITORNEL_PREVIEW_SCRIPT")
+fi
+exec "${clean[@]}" "$bin/ritornel-desktop" "${args[@]}" 3<&-
