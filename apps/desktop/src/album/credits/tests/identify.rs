@@ -946,5 +946,15 @@ fn unmodified_prefills_keep_hub_cleanup_and_single_field_edits_override_only_tha
         open.asked.of("identification.search")[2],
         json!({"releaseId": release(), "title": "Tin Weather"})
     );
+
+    // Clearing Artist sends an explicit empty string while keeping the edited title.
+    artist.update(open.cx, |field, cx| field.fill("", cx));
+    open.plan("identification.search", Ok(results()));
+    open.click("search-albums");
+    open.wait_for("album-result-0");
+    assert_eq!(
+        open.asked.of("identification.search")[3],
+        json!({"releaseId": release(), "artist": "", "title": "Tin Weather"})
+    );
     open.check_no_writes();
 }

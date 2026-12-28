@@ -3329,6 +3329,8 @@ mod tests {
             let mut restricted = Net::test_session(Arc::clone(&base_net.client), ServerRole::Hub);
             restricted.changes_library = false;
             restricted.manages_folders = false;
+            restricted.manages_server = false;
+            restricted.connects_services = false;
             let link = cx.update(crate::link::unlinked);
             link.update(cx, |link, cx| {
                 link.connect(Arc::new(restricted), events, cx)

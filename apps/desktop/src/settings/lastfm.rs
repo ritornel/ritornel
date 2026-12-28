@@ -15,8 +15,8 @@ use super::controls::{
 };
 use super::model::{BAD_DAY, Busy, Group, Model, NO_LIBRARY_YET, SigningIn, Zones};
 use super::words::{
-    Clock, all_zones, capital, last_import, managed_on_hub, next_import, satellite_lastfm_setup,
-    when, zone_name, zone_span,
+    Clock, all_zones, last_import, managed_on_hub, next_import, satellite_lastfm_setup,
+    satellite_lastfm_unavailable, when, zone_name, zone_span,
 };
 use crate::theme::{self, Status};
 use crate::words::thousands;
@@ -98,7 +98,7 @@ pub(super) fn render(
     };
     if !status.available {
         let unavailable = if is_satellite {
-            format!("{} was built without Last.fm.", capital(hub_name))
+            satellite_lastfm_unavailable(hub_name)
         } else {
             "This server was built without Last.fm.".to_owned()
         };

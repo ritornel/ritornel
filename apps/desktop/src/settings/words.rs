@@ -554,6 +554,15 @@ pub(crate) fn satellite_lastfm_setup(hub: &str) -> String {
     )
 }
 
+/// Wording when a satellite's hub was built without Last.fm, preserving the hub's casing.
+pub(crate) fn satellite_lastfm_unavailable(hub: &str) -> String {
+    if hub == "the hub" {
+        "The hub was built without Last.fm.".to_owned()
+    } else {
+        format!("{hub} was built without Last.fm.")
+    }
+}
+
 /// Whether a job has ended.
 pub(crate) fn is_ended(job: &Job) -> bool {
     ended(job.state)
@@ -903,5 +912,14 @@ mod tests {
         let fallback = satellite_lastfm_setup("the hub");
         assert!(fallback.contains("the hub’s data folder"));
         assert!(fallback.contains("lastfm.env"));
+
+        assert_eq!(
+            satellite_lastfm_unavailable("the hub"),
+            "The hub was built without Last.fm."
+        );
+        assert_eq!(
+            satellite_lastfm_unavailable("nas"),
+            "nas was built without Last.fm."
+        );
     }
 }
