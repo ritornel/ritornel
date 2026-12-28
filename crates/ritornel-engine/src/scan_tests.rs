@@ -18,7 +18,7 @@ use crate::media_fixtures::fixtures;
 use crate::platform::{mode_of, seal};
 use crate::testing::{CountingEntropy, FixedClock, Scratch};
 use crate::{
-    Command, Error, Fingerprint, Id, JobState, LibraryStore, NewJob, Role, ScanSettings,
+    Command, Entropy, Error, Fingerprint, Id, JobState, LibraryStore, NewJob, Role, ScanSettings,
     ServerIdentity, ServerStore, Source, WriteRequest, run_scan,
 };
 
@@ -41,9 +41,14 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new() -> Self {
+        Self::with_entropy(Arc::new(CountingEntropy::default()))
+    }
+
+    /// As [`Rig::new`], whose entropy repeats after a hundred IDs or so of one
+    /// moment.
+    pub(crate) fn with_entropy(entropy: Arc<dyn Entropy>) -> Self {
         let scratch = Scratch::new();
         let clock = Arc::new(FixedClock::at(T0));
-        let entropy = Arc::new(CountingEntropy::default());
         let server = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
         let hub = ServerIdentity {
             server_id: id(0x11),

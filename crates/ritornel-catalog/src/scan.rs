@@ -67,8 +67,8 @@ pub struct ScanSettings {
     pub batch_files: usize,
     /// Threads that read and hash files.
     pub threads: usize,
-    /// The fewest files, about, for whose albums a scan that only adds
-    /// files shows what it has read so far ([`Adding`]).
+    /// The fewest files a scan that only adds files records before it shows
+    /// their albums ([`Adding`]).
     pub show_files: usize,
     /// The most that is held of what was read of files that may have moved,
     /// in bytes, about. One read past it is held by its path and audio hash
@@ -298,10 +298,9 @@ impl Linked {
 /// before it ends, as nothing it reads later takes any of it back.
 ///
 /// It is shown when the scan has recorded as many files as the catalog
-/// showed, so the times it is grow with the logarithm of the library, and
-/// adding little to much never shows any of it early. It is shown between
-/// albums, as half of one would be another album: fewer tracks, and maybe
-/// another artist.
+/// showed, so each time at least doubles them, and adding little to much
+/// never shows any of it early. It is shown between albums, as half of one
+/// would be another album: fewer tracks, and maybe another artist.
 #[derive(Debug)]
 struct Adding {
     /// The newest entity before the scan. The files of this scan that join a
@@ -792,7 +791,7 @@ impl ScanRun {
                 self.walked = Some(walk(&self.root, stop)?);
             }
             Phase::Read => {
-                let end = self.batch_end();
+                let (end, _) = self.batch_end();
                 let folders = unseen_folders(
                     self.queue.get(self.cursor..end).unwrap_or(&[]),
                     &self.images,
@@ -1017,21 +1016,17 @@ impl ScanRun {
         Ok(())
     }
 
-    /// Where the batch to read now ends in the queue. A scan that only adds
-    /// files ends it between two albums where it can, and no further than
-    /// where what it has read is next shown.
-    fn batch_end(&self) -> usize {
-        let most = self.settings.batch_files.max(1);
-        let Some(adding) = &self.adding else {
-            return (self.cursor + most).min(self.queue.len());
-        };
-        let due = adding.shown.saturating_sub(adding.waiting);
-        let most = most.min(due.max(self.settings.show_files).max(1));
-        let end = (self.cursor + most).min(self.queue.len());
-        (self.cursor + 1..=end)
-            .rev()
-            .find(|at| self.is_between_albums(*at))
-            .unwrap_or(end)
+    /// Where the batch to read now ends in the queue, and whether what has
+    /// been read is shown after it: once enough of it waits, the batch ends
+    /// at the next place between two albums, if one is near.
+    fn batch_end(&self) -> (usize, bool) {
+        let end = (self.cursor + self.settings.batch_files.max(1)).min(self.queue.len());
+        let shown_at = self.adding.as_ref().and_then(|adding| {
+            let enough = adding.shown.max(self.settings.show_files);
+            let due = enough.saturating_sub(adding.waiting).max(1);
+            (self.cursor.saturating_add(due)..=end).find(|at| self.is_between_albums(*at))
+        });
+        (shown_at.unwrap_or(end), shown_at.is_some())
     }
 
     /// Whether the files of the queue before `at` and from it on are of
@@ -1329,7 +1324,7 @@ impl ScanRun {
 
     /// Records the batch that was read, in one library transaction.
     fn record(&mut self, library: &Catalog) -> Result<(), Error> {
-        let end = self.batch_end();
+        let (end, is_shown_next) = self.batch_end();
         let batch = std::mem::take(&mut self.batch);
         let mut ops = Vec::with_capacity(batch.len());
         let mut counted = self.summary;
@@ -1417,10 +1412,7 @@ impl ScanRun {
             } else {
                 Phase::Moves
             };
-        } else if self.is_between_albums(end)
-            && let Some(adding) = &self.adding
-            && adding.waiting + ops.len() >= adding.shown.max(1)
-        {
+        } else if is_shown_next {
             self.phase = Phase::Show;
         }
         // A batch with nothing to write still counts the files it found

@@ -8,10 +8,13 @@ use std::sync::atomic::AtomicBool;
 
 use crate::proposal_tests::id3;
 use crate::scan_tests::Rig;
-use crate::{CATALOG_PROJECT_METHOD, Error, JobState, JobStop, ScanSettings};
+use crate::{CATALOG_PROJECT_METHOD, Error, JobState, JobStop, OsEntropy, ScanSettings};
 
-/// Everything in one batch, so that it is shown once, at the end.
-const AT_ONCE: ScanSettings = settings(10_000);
+/// Shown once, at the end.
+const AT_ONCE: ScanSettings = ScanSettings {
+    show_files: usize::MAX,
+    ..settings(10_000)
+};
 
 const fn settings(batch_files: usize) -> ScanSettings {
     ScanSettings {
@@ -140,7 +143,7 @@ fn tree(dice: &mut Dice) -> Tree {
 }
 
 fn rig_of(tree: &Tree) -> Rig {
-    let mut rig = Rig::new();
+    let mut rig = Rig::with_entropy(Arc::new(OsEntropy));
     write(&mut rig, tree);
     rig
 }
