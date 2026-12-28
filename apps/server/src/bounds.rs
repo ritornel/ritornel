@@ -35,8 +35,9 @@ pub(crate) const MAX_SERVER_SLOW_CALLS: usize = 32;
 /// its ordered calls. The rest wait their turn.
 pub(crate) const MAX_SESSION_HEAVY_READS: usize = 2;
 
-/// How many heavy reads may run at once across the server. One fewer than the
-/// connections a database has for reading, so that an ordered call finds one.
+/// How many heavy reads may use this server's databases at once. One fewer than
+/// the connections a database has for reading, so that they never hold them
+/// all: ordered calls, playback, covers and jobs share what is left.
 pub(crate) const MAX_SERVER_HEAVY_READS: usize = 3;
 
 /// How many heavy reads of one session may wait. The transport reads no more

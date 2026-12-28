@@ -215,8 +215,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
 /// Whether a call is a library or history read that can take tens of
 /// milliseconds on a large library, and so runs beside a session's ordered
 /// calls (docs/internals/contract.md, "Transport-neutral dispatcher"). A read
-/// of what an ordered call changes, such as the player or the queue, is never
-/// one of these.
+/// of a player's state, such as its queue, is never one of these.
 pub(crate) fn is_heavy_read(method: &str) -> bool {
     matches!(
         method,
@@ -235,8 +234,7 @@ pub(crate) fn is_heavy_read(method: &str) -> bool {
 }
 
 /// Whether a call waits for the heavy reads sent before it: every command but
-/// those for a player. So once a change is answered, no answer from before it
-/// is still to come.
+/// those for a player. So no read sent before a change is answered after it.
 pub(crate) fn waits_for_reads(method: &str) -> bool {
     MethodId::from_name(method).is_some_and(|id| {
         let row = id.info();

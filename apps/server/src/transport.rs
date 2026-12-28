@@ -260,16 +260,23 @@ async fn exchange_async<W, F, Fut>(
         {
             let method = request.method.clone();
             reading.push(method.clone());
-            let permits = Arc::clone(core.heavy_reads());
+            // A satellite's hub does the reading, and has a bound of its own.
+            let permits = core
+                .uplink()
+                .is_none()
+                .then(|| Arc::clone(core.heavy_reads()));
             let guard = core.enter_in_flight();
             let (core, session, answer) = (Arc::clone(core), Arc::clone(session), answer.clone());
             concurrent.0.spawn(async move {
                 let _guard = guard;
                 let (session, answer) = (session, answer);
-                let permit = tokio::select! {
-                    biased;
-                    () = session.closed() => return None,
-                    permit = permits.acquire_owned() => permit,
+                let permit = match permits {
+                    Some(permits) => tokio::select! {
+                        biased;
+                        () = session.closed() => return None,
+                        permit = permits.acquire_owned() => permit.ok(),
+                    },
+                    None => None,
                 };
                 let reply = answer(core, Arc::clone(&session), request).await;
                 drop(permit);
