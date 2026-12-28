@@ -101,7 +101,7 @@ pub(super) async fn listed_by_name(
             )
             .await?;
         if page.returned as usize != page.hits.len() {
-            coverage = Coverage::Limited;
+            coverage = coverage.max(Coverage::Limited);
         }
         for hit in page.hits {
             if !seen.insert(hit.edition.clone()) {

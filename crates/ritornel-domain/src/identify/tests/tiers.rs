@@ -826,6 +826,22 @@ fn composer_spellings_never_supply_the_missing_performer() {
 }
 
 #[test]
+fn ensemble_can_share_a_composer_surname() {
+    let policy = policy("");
+    let mut album = files(4);
+    let mut of = release(4);
+    album.files[0].title = "I. Allegro".to_owned();
+    album.files[1].title = "II. Largo".to_owned();
+    of.artists = texts(&["Lute", "Lute Harbour Orchestra"]);
+    of.artist = of.artists.join(" & ");
+    let writers = texts(&["Lute"]);
+    album.artists = writers.clone();
+    assert!(!of.safe_by_text(&album, &[], &writers, policy.limits()));
+    album.artists.push("Lute Harbour Orchestra".to_owned());
+    assert!(of.safe_by_text(&album, &[], &writers, policy.limits()));
+}
+
+#[test]
 fn second_composer_on_one_track_is_not_a_performer() {
     let policy = policy("");
     let mut album = files(4);

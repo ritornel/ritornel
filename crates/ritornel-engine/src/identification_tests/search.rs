@@ -796,6 +796,36 @@ async fn track_credits_guard_both_text_steps() {
 }
 
 #[tokio::test]
+async fn composer_alias_without_a_role_needs_confirmation() {
+    let mut evidence = four();
+    let mut release = pressing("1", "g", 1987, &[&FOUR]);
+    let full = "Ida Mary Lute";
+    evidence.album.artists = vec![full.to_owned()];
+    for (file, track) in evidence
+        .album
+        .files
+        .iter_mut()
+        .zip(&mut release.media[0].tracks)
+    {
+        file.artist = full.to_owned();
+        file.title = format!("Op. 12: {}", file.title);
+        track.title.clone_from(&file.title);
+    }
+    for credit in ["I. M. Lute", "Lute"] {
+        release.artists[0].name = credit.to_owned();
+        release.artists[0].own_name = Some(full.to_owned());
+        release.album_artists.clone_from(&release.artists);
+        let fake = finds(std::slice::from_ref(&release));
+        assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "search");
+        let mut rip = evidence.clone();
+        rip.discs.push(disc(&FOUR, 0));
+        let mut fake = Fake::default();
+        fake.close.insert(disc_id(&FOUR), vec![release.clone()]);
+        assert_eq!(suggested(shipped("", &rip, &fake).await).0, "toc");
+    }
+}
+
+#[tokio::test]
 async fn conductor_tag_can_identify_the_performance() {
     let mut evidence = four();
     let mut release = pressing("1", "g", 1987, &[&FOUR]);

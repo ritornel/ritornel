@@ -75,7 +75,7 @@ fn same_writer(name: &str, writer: &str) -> bool {
             .collect::<BTreeSet<_>>()
     };
     let (a, b) = (words(name), words(writer));
-    a == b
+    !a.is_empty() && a == b
         || (a.is_subset(&b) || b.is_subset(&a))
             && a.intersection(&b).any(|word| word.chars().count() >= 4)
         || agrees(name, writer)
@@ -200,11 +200,9 @@ impl Candidate {
         credited
             .filter(|name| !is_placeholder_artist(name))
             .any(|name| {
-                let writer = writers.clone().any(|of| same_writer(name, of));
-                if writer || !local.clone().any(|of| agrees(of, name)) {
+                if !local.clone().any(|of| agrees(of, name)) {
                     return false;
                 }
-                let explicit = performers.iter().any(|of| agrees(of, name));
                 let lower = name.to_lowercase();
                 let ensemble = [
                     "orchestra",
@@ -216,10 +214,21 @@ impl Candidate {
                 ]
                 .iter()
                 .any(|word| lower.contains(word));
+                if ensemble {
+                    return true;
+                }
+                if writers.clone().any(|of| same_writer(name, of)) {
+                    return false;
+                }
+                let explicit = performers.iter().any(|of| agrees(of, name));
                 // The first name also recurs in joint credits. Neither that
                 // repetition nor a second spelling proves a performance.
-                let later = self.artists.first().is_some_and(|lead| !agrees(name, lead));
-                ensemble || explicit || self.artists.contains(name) && (known || later)
+                let later = self.artist.contains(name)
+                    && self
+                        .artists
+                        .first()
+                        .is_some_and(|lead| !same_writer(name, lead));
+                explicit || self.artists.contains(name) && (known || later)
             })
     }
 
