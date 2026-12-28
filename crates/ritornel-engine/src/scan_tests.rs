@@ -2743,7 +2743,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
                     [path],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                crate::replay_gain::of_revision(db, item, revision)
+                ritornel_catalog::replay_gain::of_revision(db, item, revision)
             })
             .unwrap()
             .unwrap()
