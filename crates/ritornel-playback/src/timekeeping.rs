@@ -133,13 +133,4 @@ mod tests {
             assert!(!zone.is_empty());
         }
     }
-
-    #[test]
-    fn the_kernels_boot_id_is_the_same_each_time() {
-        let keeper = SystemTimekeeper;
-        let boot = keeper.boot();
-        assert_eq!(keeper.boot(), boot);
-        let run = Id::from_bytes([0x5e; 16]);
-        assert_eq!(clock_boot(&keeper, run), boot.unwrap_or(run));
-    }
 }

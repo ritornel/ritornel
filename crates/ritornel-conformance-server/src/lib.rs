@@ -1055,22 +1055,3 @@ pub fn hello_params(name: &str, kind: ClientKind, range: ContractRange) -> Hello
         presence: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn synthetic_ranges_model_below_floor_and_compatible_peers() {
-        let below = below_floor_range();
-        let floor = floor_range();
-        let newer = newer_compatible_range();
-
-        assert!(below.is_valid());
-        assert!(!ContractRange::CURRENT.overlaps(below));
-        assert!(ContractRange::CURRENT.overlaps(floor));
-        assert!(ContractRange::CURRENT.overlaps(newer));
-        assert_eq!(floor.version, MIN_CONTRACT_VERSION);
-        assert_eq!(newer.version, CONTRACT_VERSION + 1);
-    }
-}

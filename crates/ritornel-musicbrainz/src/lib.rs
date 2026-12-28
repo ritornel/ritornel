@@ -519,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn pace_in_force_is_the_one_declared() {
+    fn pace_in_force_and_backoff_are_the_ones_declared() {
         let fake = FakeMusicBrainz::start();
         for (pace_ms, pace) in [(None, 1_100), (Some(7), 7), (Some(0), 0)] {
             let musicbrainz = mirror(&fake, pace_ms);
@@ -529,6 +529,7 @@ mod tests {
                 ritornel_source::DiscSource::description(&musicbrainz),
             ] {
                 assert_eq!(declared.pace, Duration::from_millis(pace));
+                assert_eq!(declared.backoff, [2, 4, 8, 16, 30].map(Duration::from_secs));
             }
         }
     }

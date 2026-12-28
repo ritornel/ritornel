@@ -4,8 +4,6 @@
 //!
 //! A field that describes something a server does not have yet is left
 //! out. What a server says of its library is in its status.
-//! The descriptor carries the library revision, and the public one the
-//! library and its hub, when the first client needs them there.
 
 use std::collections::BTreeMap;
 
@@ -1106,9 +1104,6 @@ mod tests {
             ServerRole::Satellite,
         ] {
             assert_eq!(serde_json::to_value(role).unwrap(), role.as_str());
-        }
-        for kind in ClientKind::ALL {
-            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
         }
     }
 

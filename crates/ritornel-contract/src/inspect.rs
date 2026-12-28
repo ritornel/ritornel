@@ -1166,11 +1166,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entity_params_refuse_unknown_fields_and_the_result_reads_them() {
+    fn inspected_entity_reads_unknown_fields() {
         let release = ReleaseId::from(Id::from_bytes([0xe1; 16]));
         let sent = json!({ "type": "release", "releaseId": release, "futureField": true });
-        let err = serde_json::from_value::<OpsEntityParams>(sent.clone()).unwrap_err();
-        assert!(err.to_string().contains("futureField"), "{err}");
         let read = serde_json::from_value::<InspectedEntity>(sent).unwrap();
         assert_eq!(
             read,

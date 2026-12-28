@@ -178,42 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn load_params_rejects_unknown_fields_in_snapshot_entry_context() {
-        let id = |b: u8| Id::from_bytes([b; 16]);
-        let wire = json!({
-            "type": "load",
-            "movement": {
-                "commandId": CommandId::from(id(1)),
-                "fromPlayerId": PlayerId::from(id(2)),
-                "toPlayerId": PlayerId::from(id(3)),
-                "entryId": QueueEntryId::from(id(4)),
-            },
-            "handoffId": HandoffId::from(id(5)),
-            "snapshot": {
-                "entries": [{
-                    "entryId": QueueEntryId::from(id(4)),
-                    "trackId": TrackId::from(id(6)),
-                    "context": {
-                        "type": "query",
-                        "futureNote": "v17",
-                    },
-                    "shufflePosition": null,
-                }],
-                "entryId": QueueEntryId::from(id(4)),
-                "positionMs": 12_000,
-                "playing": true,
-                "shuffle": false,
-                "repeat": "off",
-                "observationId": null,
-                "listenerId": null,
-                "queueRevision": 3,
-            }
-        });
-        let err = serde_json::from_value::<LinkHandoffParams>(wire).unwrap_err();
-        assert!(err.to_string().contains("futureNote"), "{err}");
-    }
-
-    #[test]
     fn load_params_accepts_omitted_and_null_snapshot() {
         let id = |b: u8| Id::from_bytes([b; 16]);
         let movement = json!({

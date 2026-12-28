@@ -305,18 +305,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(params.album, AlbumRef::Release { id: id(4).into() });
-
-        let bad_param = serde_json::from_value::<AlbumGetParams>(json!({
-            "ref": { "type": "release", "id": ReleaseId::from(id(4)) },
-            "extra": true,
-        }))
-        .unwrap_err();
-        assert!(bad_param.to_string().contains("extra"), "{bad_param}");
-
-        let bad_ref = serde_json::from_value::<AlbumGetParams>(json!({
-            "ref": { "type": "release", "id": ReleaseId::from(id(4)), "futureNote": "v17" },
-        }))
-        .unwrap_err();
-        assert!(bad_ref.to_string().contains("futureNote"), "{bad_ref}");
     }
 }

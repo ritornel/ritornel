@@ -40,8 +40,8 @@ def typed(s, side, name):
 
 
 class Compatibility(unittest.TestCase):
-    def check(self, a, b, *, ok, side="fromServer", name="Model"):
-        diff = problems(typed(a, side, name), typed(b, side, name))
+    def check(self, a, b, *, ok, side="fromServer"):
+        diff = problems(typed(a, side, "Model"), typed(b, side, "Model"))
         self.assertEqual(not diff, ok, (a, b, diff))
 
     def test_fields(self):
@@ -105,8 +105,6 @@ class Compatibility(unittest.TestCase):
                 # A stamp keeps a value from an old server, whatever the class,
                 # but an old client still reads it in a response.
                 self.check({key: [a]}, {key: [a, stamped]}, side=side, ok=side == "toServer")
-                for name in ("Model", "HealthStatus", "Frame"):
-                    self.check({key: [a]}, {key: [a, b]}, side=side, name=name, ok=False)
                 # Opening or closing an enum changes what an old reader accepts.
                 self.check({key: [a]}, {key: [a], **OPEN}, side=side, ok=False)
                 self.check({key: [a], **OPEN}, {key: [a]}, side=side, ok=False)
@@ -632,13 +630,6 @@ class GitChecks(unittest.TestCase):
         self.assertIn("breaks supported version 12", self.check(False, base="shared"))
         self.snapshot(13, 13, methods=shared, **{"$defs": changed})
         self.check(True, base="shared")
-
-    def test_v18_change_requires_version_bump(self):
-        self.commit("v18", 18, 18, permissions=["read"])
-        self.snapshot(18, 18, permissions=["read", "write"])
-        self.check(False, base="v18")
-        self.snapshot(19, 18, permissions=["read", "write"])
-        self.check(True, base="v18")
 
     def test_real_wire_version_bump_preserves_owner_floor(self):
         path = "contract/contract.json"

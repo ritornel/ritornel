@@ -457,7 +457,6 @@ struct Ends {
     stream_errors: Option<Box<dyn StreamErrors>>,
 }
 
-/// The queues between the control side and a callback.
 fn queues(spec: OutputSpec, shared: &Arc<Shared>) -> (Ends, Callback) {
     let (control, inbox) = RingBuffer::new(64);
     let (retire, retired) = RingBuffer::new(64);

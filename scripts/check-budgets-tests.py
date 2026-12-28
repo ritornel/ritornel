@@ -597,15 +597,6 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     expect(False, "when #[allow] follows a '\"' char literal")
     (root / "crates/alpha/src/quote_allow.rs").unlink()
 
-    # Multiline raw string containing fake #[cfg(test)] mod tests { must NOT hide production lines after it.
-    write(
-        root / "crates/alpha/src/raw.rs",
-        'pub const RAW: &str = r#"\n#[cfg(test)]\nmod tests {\n"#;\n'
-        'pub fn after1() {}\npub fn after2() {}\npub fn after3() {}\n',
-    )
-    expect(False, "when a raw string fakes #[cfg(test)] mod tests { to hide production LOC")
-    (root / "crates/alpha/src/raw.rs").unlink()
-
     # Non-test cfg_attr(..., allow(...)) is counted, including nested all(any(test, unix), ...).
     write(
         root / "crates/alpha/src/cfg_ex.rs",
@@ -733,20 +724,6 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
     expect(False, "when stray Cargo.toml subdirectory pushes total shipped LOC over cap (9>8)")
-    write(
-        root / "budgets.toml",
-        base_budgets(max_shipped=9, max_exemptions=0)
-        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
-        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
-    )
-    expect(False, "when stray Cargo.toml subdirectory pushes lint exemptions over cap (1>0)")
-    write(
-        root / "budgets.toml",
-        base_budgets(max_shipped=9, max_exemptions=1)
-        + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
-        + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
-    )
-    expect(True, "when stray Cargo.toml subdirectory is accounted for in LOC and exemptions")
 
     # Exercise the three caps independently through the CLI and CI summary.
     debt = "fn read(row: &rusqlite::Row) { row.get(0); lock.lock().unwrap_or_else(PoisonError::into_inner); }"

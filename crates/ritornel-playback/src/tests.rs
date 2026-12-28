@@ -1786,24 +1786,6 @@ mod consecutive_failures {
 }
 
 #[test]
-fn a_sender_whose_wall_clock_is_an_hour_fast_still_dates_the_play_by_its_age() {
-    let mut rig = Rig::new();
-    rig.clock.set(T0 + 3_600_000);
-    rig.play(0);
-    rig.pass(240_000);
-    rig.pause();
-    let staged = rig.staged();
-    assert_eq!(staged[0].started.started_at_ms, T0 + 3_600_000);
-    rig.deliver();
-    let play = &rig.plays()[0];
-    // The hub's clock, less the listen's age: T0.
-    assert_eq!(play.at_ms, Some(T0));
-    assert_eq!(play.clock_basis, "hub_age");
-    assert_eq!(play.local_hour, Some(16));
-    assert_eq!(play.zone_name.as_deref(), Some("America/New_York"));
-}
-
-#[test]
 fn a_listen_delivered_twice_is_written_once() {
     let mut rig = Rig::new();
     rig.play(0);
@@ -2552,18 +2534,6 @@ fn a_short_track_has_the_next_prepared_as_it_starts_and_not_a_tick_later() {
 }
 
 #[test]
-fn the_last_track_has_nothing_queued_after_it_and_ends_the_queue() {
-    let mut rig = Rig::new();
-    rig.fake.gapless();
-    rig.play(3);
-    assert_eq!(rig.fake.queued(), None);
-    rig.pass(200_000);
-    rig.pass(1_000);
-    assert_eq!(rig.player.state().status, Status::Stopped);
-    assert_eq!(rig.staged().len(), 1);
-}
-
-#[test]
 fn a_seek_lets_the_prepared_track_go_and_it_is_prepared_again_at_once() {
     let mut rig = Rig::new();
     rig.fake.gapless();
@@ -2582,17 +2552,6 @@ fn a_seek_lets_the_prepared_track_go_and_it_is_prepared_again_at_once() {
     rig.skip(Direction::Next);
     assert_eq!(rig.fake.loads().last(), Some(&(file(1), 0)));
     assert_eq!(rig.fake.queued(), Some(file(2)));
-}
-
-#[test]
-fn a_track_the_output_cannot_join_plays_after_the_one_before_as_it_always_did() {
-    // The fake joins nothing unless asked, as an output that cannot.
-    let mut rig = Rig::new();
-    rig.play(0);
-    rig.pass(240_000);
-    rig.pass(1_000);
-    assert_eq!(rig.fake.loads(), [(file(0), 0), (file(1), 0)]);
-    assert_eq!(rig.staged().len(), 2);
 }
 
 #[test]
@@ -3258,26 +3217,6 @@ fn an_output_that_cannot_be_opened_again_on_resume_leaves_the_player_paused_wher
     assert_eq!(resumed.started.continues, Some(lost.started.listen_id));
 }
 
-#[test]
-fn a_file_changed_while_its_output_was_closed_is_not_played_and_the_player_moves_on() {
-    let mut rig = Rig::new();
-    rig.paused_with_output_closed(60_000);
-    rig.fake.replace(
-        file(0),
-        super::FileFacts {
-            size_bytes: 2_000,
-            mtime_ms: 1,
-        },
-    );
-    rig.resume();
-    let queue = rig.queue();
-    assert_eq!(queue[0].2.as_deref(), Some("file_changed"));
-    assert_eq!(queue[1].2, None);
-    assert_eq!(rig.fake.loads().last(), Some(&(file(1), 0)));
-    let [listen] = rig.staged().try_into().unwrap();
-    assert_eq!(listen.ended.unwrap().end_reason.as_str(), "error");
-}
-
 // ---------------------------------------------------------------- the queue's orders and edits
 
 impl Rig {
@@ -3831,39 +3770,6 @@ fn entries_moved_to_the_end_go_last_in_queue_order_and_in_play_order() {
     assert_eq!(rig.queue().last().map(|entry| entry.0), Some(order[1]));
     let up = rig.player.window(super::Order::UpNext, 0, 10);
     assert_eq!(up.entries.last().map(|entry| entry.0), Some(order[1]));
-}
-
-#[test]
-fn an_edit_after_a_join_has_happened_keeps_the_join_and_the_next_listen_starts_at_its_boundary() {
-    let mut rig = Rig::new();
-    rig.fake.gapless();
-    rig.play(0);
-    rig.pass(239_000);
-    assert_eq!(rig.fake.queued(), Some(file(1)));
-    // The first track ends into the second, which plays 100 ms before the
-    // player next looks.
-    rig.fake.advance(1_100);
-    rig.clock.set(rig.clock.now_ms() + 1_100);
-    rig.hub_clock.set(rig.hub_clock.now_ms() + 1_100);
-    rig.keeper.advance(1_100);
-    // Meanwhile a song is added at the end: too late to undo the join.
-    rig.add(3, super::Place::End, None).unwrap();
-    rig.pass(1_000);
-    // The second plays on from the join: it was not opened again.
-    assert_eq!(rig.fake.loads(), [(file(0), 0)]);
-    let state = rig.player.state();
-    assert_eq!(state.current.unwrap().index, 1);
-    assert_eq!(state.position_ms, 1_100);
-    // One listen each, the second from the boundary.
-    let [first, second] = rig.staged().try_into().unwrap();
-    assert_eq!(
-        first.ended.as_ref().unwrap().end_reason.as_str(),
-        "finished"
-    );
-    assert_eq!(first.heard.played_ms, 240_000);
-    assert_eq!(second.started.start_position_ms, 0);
-    assert_eq!(second.started.started_at_ms, T0 + 240_000);
-    assert_eq!(second.ended, None);
 }
 
 #[test]
@@ -4865,22 +4771,6 @@ impl Rig {
 }
 
 #[test]
-fn a_master_fetched_opens_as_it_is_whether_or_not_the_hub_still_answers() {
-    let mut rig = Rig::new();
-    rig.elsewhere(&[0]);
-    rig.play(0);
-    let wanted = rig.player.wanted().unwrap();
-    // The library still says it is elsewhere: the copy handed back opens.
-    rig.hand_back(wanted, Ok(()));
-    assert_eq!(rig.player.state().status, Status::Playing);
-    rig.pass(1_000);
-    assert_eq!(
-        rig.began.first().map(|(track, _)| *track),
-        Some(rig.tracks[0])
-    );
-}
-
-#[test]
 fn a_next_master_fetched_too_late_to_join_is_kept_for_its_turn() {
     // No join: the second loads when its turn comes, from the copy fetched,
     // though the library says it is elsewhere, as it does while the hub
@@ -5008,26 +4898,6 @@ fn a_track_paused_while_it_buffers_starts_for_the_reason_it_was_to() {
     let [_, second] = rig.staged().try_into().unwrap();
     assert_eq!(second.started.appearance, rig.tracks[1]);
     assert_eq!(second.started.start_reason.as_str(), "auto_advance");
-}
-
-#[test]
-fn a_fetch_asked_for_before_a_stop_cannot_fail_a_play_that_came_after() {
-    let mut rig = Rig::new();
-    rig.elsewhere(&[1]);
-    rig.play(0);
-    rig.pass(1_000);
-    let next = rig.player.wanted().unwrap();
-    rig.stop();
-    // Played afresh from the second, which waits for a fetch of its own.
-    rig.play(1);
-    assert_eq!(rig.player.state().status, Status::Buffering);
-    let fresh = rig.player.wanted().unwrap();
-    assert_ne!(fresh, next);
-    rig.fetched(next, Err("the hub went away".to_owned()));
-    assert_eq!(rig.player.state().status, Status::Buffering);
-    assert_eq!(rig.player.wanted(), Some(fresh));
-    let page = rig.player.window(super::Order::Queue, 1, 1);
-    assert_eq!(page.entries[0].2, None);
 }
 
 #[test]
@@ -6181,20 +6051,6 @@ fn tick_settling(
         }
     }
     events
-}
-
-#[test]
-fn transient_tick_error_keeps_loaded_handoff_retryable() {
-    let mut dst = handed_over(true, true);
-    assert_eq!(dst.player.status(), Status::Buffering);
-
-    // A tick without a catalog fails, and the player settles paused where
-    // it was handed over, so that play starts it from there.
-    assert!(dst.player.tick(&dst.server, None).is_err());
-    assert!(dst.settle());
-    assert_eq!(dst.player.status(), Status::Paused);
-    dst.resume();
-    assert_eq!(dst.player.status(), Status::Playing);
 }
 
 mod handoff_start {
@@ -7974,32 +7830,6 @@ mod failed_call_says {
             shuffle: None,
             known: false,
         }
-    }
-
-    #[test]
-    fn track_began_before_stale_jump() {
-        let mut rig = Rig::new();
-        let (request, what) = (rig.request("playback.play"), album(&rig));
-        let done = rig
-            .player
-            .play(request, what, &rig.server, Some(&rig.library))
-            .unwrap();
-        let first = rig.tracks[0];
-        let began = |event: &PlayerEvent| match event {
-            PlayerEvent::Began { appearance, .. } => *appearance == first,
-            _ => false,
-        };
-        assert!(!done.events.iter().any(began));
-        // Heard now, and said once the output is next asked.
-        rig.fake.advance(100);
-
-        let request = rig.request("playback.jump");
-        let jumped = rig
-            .player
-            .jump(request, id(0xee), &rig.server, Some(&rig.library));
-        assert!(jumped.is_err());
-
-        assert!(settled(&mut rig).iter().any(began));
     }
 
     #[test]

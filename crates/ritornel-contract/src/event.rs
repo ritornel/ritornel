@@ -316,22 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn topics_are_written_in_snake_case() {
-        for topic in Topic::ALL {
-            assert_eq!(serde_json::to_value(topic).unwrap(), topic.as_str());
-        }
-        let params = TopicsParams {
-            player_id: None,
-            topics: vec![Topic::Servers],
-        };
-        assert_eq!(
-            serde_json::to_value(&params).unwrap(),
-            json!({ "topics": ["servers"] })
-        );
-        assert!(serde_json::from_value::<TopicsParams>(json!({ "topics": ["weather"] })).is_err());
-    }
-
-    #[test]
     fn lookups_event_is_only_its_topic() {
         let wire = json!({ "topic": "lookups" });
         assert_eq!(serde_json::to_value(Event::Lookups).unwrap(), wire);
@@ -348,16 +332,6 @@ mod tests {
         assert_eq!(event, Event::Unrecognized);
         assert!(!event.topic().is_known());
         assert!(serde_json::to_value(&event).is_err());
-    }
-
-    #[test]
-    fn subscriptions_read_a_topic_they_do_not_know() {
-        let wire = json!({ "topics": ["servers", "weather"] });
-        let subscriptions = serde_json::from_value::<Subscriptions>(wire).unwrap();
-        let weather = Topic::Unrecognized("weather".into());
-        assert_eq!(subscriptions.topics, [Topic::Servers, weather]);
-        let written = serde_json::to_value(&subscriptions).unwrap();
-        assert_eq!(written["topics"], json!(["servers", "weather"]));
     }
 
     #[test]

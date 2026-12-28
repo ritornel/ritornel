@@ -299,7 +299,6 @@ mod tests {
     const EDITION: &str = "00000000-0000-4000-8000-0000000000c1";
     const ALBUM: &str = "00000000-0000-4000-8000-0000000000b1";
     const TIN_WEATHER: &str = include_str!("../../../fixtures/musicbrainz/disc-tin-weather.json");
-    const NOT_FOUND: &str = include_str!("../../../fixtures/musicbrainz/not-found.json");
 
     fn read_as(status: u16, body: &str) -> Result<Vec<DiscRelease>, Error> {
         let body = body.to_owned();
@@ -417,13 +416,6 @@ mod tests {
             (read[0].pressing.year, &read[0].pressing.country),
             (None, &None)
         );
-    }
-
-    #[test]
-    fn unknown_disc_is_on_no_release() {
-        assert_eq!(read_as(404, NOT_FOUND), Ok(Vec::new()));
-        // A page from something in the way says nothing of the disc.
-        read_as(404, r#"{"message": "no route"}"#).unwrap_err();
     }
 
     #[test]

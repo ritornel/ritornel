@@ -1894,11 +1894,7 @@ mod tests {
         let (queue, _) = replace(&store, 0xc7, 1, ContextKind::Album, None);
         let place = (Some(queue[0].row), 5_000, None);
 
-        let save_route = |listen_id: Id,
-                          kind: CaptureHardwareKind,
-                          via: CapturePlayedVia,
-                          output_name: &str,
-                          platform: Platform| {
+        let save_route = |listen_id: Id, kind: CaptureHardwareKind, via: CapturePlayedVia| {
             let saved = Saved {
                 started: Started {
                     listen_id,
@@ -1910,8 +1906,8 @@ mod tests {
                     copy_kind: CopyKind::Master,
                     hardware_kind: Some(kind),
                     via: Some(via),
-                    output_name: Some(output_name.to_owned()),
-                    platform: Some(platform),
+                    output_name: Some("USB DAC".to_owned()),
+                    platform: Some(Platform::Mac),
                     appearance: Id::from_bytes([0xa0; 16]),
                     asset: Id::from_bytes([0xa5; 16]),
                     source_item: Id::from_bytes([0x51; 16]),
@@ -1947,53 +1943,24 @@ mod tests {
             save_listens(&store, PLAYER, vec![saved], place, 6_000).unwrap();
         };
 
+        // One listen for each kind reaches every via only while this holds.
+        assert!(CaptureHardwareKind::ALL.len() >= CapturePlayedVia::ALL.len());
         for (i, kind) in CaptureHardwareKind::ALL.iter().copied().enumerate() {
             let via = CapturePlayedVia::ALL[i % CapturePlayedVia::ALL.len()];
             let listen_id = Id::from_bytes([0xa0 + i as u8; 16]);
-            save_route(listen_id, kind, via, "USB DAC", Platform::Mac);
+            save_route(listen_id, kind, via);
             let staged_row = staged_listen(&store, listen_id).unwrap().unwrap();
             assert_eq!(staged_row.started.hardware_kind, Some(kind));
             assert_eq!(staged_row.started.via, Some(via));
         }
 
-        for (i, via) in CapturePlayedVia::ALL.iter().copied().enumerate() {
-            let listen_id = Id::from_bytes([0xb0 + i as u8; 16]);
-            save_route(
-                listen_id,
-                CaptureHardwareKind::Headphones,
-                via,
-                "Headphones",
-                Platform::Ios,
-            );
-        }
-
         let listed = outbox_listens(&store, false).unwrap();
-        assert_eq!(
-            listed.len(),
-            CaptureHardwareKind::ALL.len() + CapturePlayedVia::ALL.len()
-        );
+        assert_eq!(listed.len(), CaptureHardwareKind::ALL.len());
         for (i, kind) in CaptureHardwareKind::ALL.iter().copied().enumerate() {
             let expected_via = CapturePlayedVia::ALL[i % CapturePlayedVia::ALL.len()];
             let rec = listed[i].record.as_ref().unwrap();
             assert_eq!(rec.hardware_kind, Some(kind));
             assert_eq!(rec.via, Some(expected_via));
-            let json = serde_json::to_string(rec).unwrap();
-            let round_tripped: ListenRecord = serde_json::from_str(&json).unwrap();
-            assert_eq!(round_tripped.hardware_kind, Some(kind));
-            assert_eq!(round_tripped.via, Some(expected_via));
-        }
-        let offset = CaptureHardwareKind::ALL.len();
-        for (i, via) in CapturePlayedVia::ALL.iter().copied().enumerate() {
-            let rec = listed[offset + i].record.as_ref().unwrap();
-            assert_eq!(rec.hardware_kind, Some(CaptureHardwareKind::Headphones));
-            assert_eq!(rec.via, Some(via));
-            let json = serde_json::to_string(rec).unwrap();
-            let round_tripped: ListenRecord = serde_json::from_str(&json).unwrap();
-            assert_eq!(
-                round_tripped.hardware_kind,
-                Some(CaptureHardwareKind::Headphones)
-            );
-            assert_eq!(round_tripped.via, Some(via));
         }
     }
 

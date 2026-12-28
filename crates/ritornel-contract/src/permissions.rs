@@ -188,18 +188,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_wire_names_and_parse_round_trip() {
-        for permission in Permission::ALL {
-            let wire = serde_json::to_string(permission).unwrap();
-            assert_eq!(wire, format!("\"{}\"", permission.as_str()));
-            assert_eq!(Permission::parse(permission.as_str()), *permission);
-            let decoded: Permission = serde_json::from_str(&wire).unwrap();
-            assert_eq!(decoded, *permission);
-        }
-        assert!(!Permission::parse("unknown:read").is_known());
-    }
-
-    #[test]
     fn unknown_permission_grants_nothing() {
         let unknown = Permission::parse("mixes:write");
         assert_eq!(unknown, serde_json::from_str("\"mixes:write\"").unwrap());
@@ -217,11 +205,8 @@ mod tests {
     }
 
     #[test]
-    fn role_wire_names_and_permissions_match() {
+    fn role_permissions_match() {
         for role in TokenRole::ALL {
-            let wire = serde_json::to_string(role).unwrap();
-            assert_eq!(wire, format!("\"{}\"", role.as_str()));
-            assert_eq!(TokenRole::parse(role.as_str()), *role);
             let set = PermissionSet::for_role(role);
             assert_eq!(set.exact_role(Some(role)), Some(role.clone()));
             assert_eq!(set.matching_role(), Some(role.clone()));

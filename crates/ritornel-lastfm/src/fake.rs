@@ -30,16 +30,13 @@ pub const TOKEN: &str = "FAKE_TOKEN_000000000000000000000000";
 pub struct FakeScrobble {
     /// When, in seconds.
     pub at_s: u64,
-    /// The artist.
     pub artist: String,
     /// The album, or empty for none.
     pub album: String,
-    /// The title.
     pub title: String,
 }
 
 impl FakeScrobble {
-    /// A scrobble of `title` by `artist` on `album`.
     pub fn new(at_s: u64, artist: &str, album: &str, title: &str) -> Self {
         Self {
             at_s,
@@ -53,7 +50,6 @@ impl FakeScrobble {
 /// One request the fake answered: its method and its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
-    /// The Last.fm method.
     pub method: String,
     /// Every parameter, query and form together.
     pub params: HashMap<String, String>,

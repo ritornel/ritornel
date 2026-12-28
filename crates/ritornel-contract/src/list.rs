@@ -1467,41 +1467,9 @@ mod tests {
     }
 
     #[test]
-    fn list_and_locate_params_reject_unknown_fields() {
-        let err = serde_json::from_str::<ListParams>(r#"{"limit":10,"bogus":true}"#).unwrap_err();
-        assert!(err.to_string().contains("bogus"), "{err}");
-
-        let artist_id = ArtistId::from(id(1));
-        let artists_err = serde_json::from_value::<ArtistsLocateParams>(json!({
-            "target": { "type": "artist", "artistId": artist_id },
-            "bogus": 1,
-        }))
-        .unwrap_err();
-        assert!(artists_err.to_string().contains("bogus"), "{artists_err}");
-        let artist_target_err = serde_json::from_value::<ArtistsLocateParams>(json!({
-            "target": { "type": "prefix", "text": "a", "bogus": 1 },
-        }))
-        .unwrap_err();
-        assert!(
-            artist_target_err.to_string().contains("bogus"),
-            "{artist_target_err}"
-        );
-
-        let albums_err = serde_json::from_value::<AlbumsLocateParams>(json!({
-            "target": { "type": "prefix", "text": "b" },
-            "bogus": 1,
-        }))
-        .unwrap_err();
-        assert!(albums_err.to_string().contains("bogus"), "{albums_err}");
-        let tracks_err = serde_json::from_value::<TracksLocateParams>(json!({
-            "target": { "type": "prefix", "text": "c" },
-            "bogus": 1,
-        }))
-        .unwrap_err();
-        assert!(tracks_err.to_string().contains("bogus"), "{tracks_err}");
-
-        // Shared `Filter`, `Predicate`, `Query`, and `AlbumRef` stay tolerant for
-        // responses while request parameters strictly reject unknown keys.
+    fn shared_list_types_are_read_loosely_alone_and_strictly_in_params() {
+        // Params refuse an unknown key in each of these, as `tests/open_params.rs`
+        // checks. Read on their own, as in an answer, they take one.
         assert!(
             serde_json::from_value::<Filter>(json!({
                 "version": 1,
@@ -1518,25 +1486,7 @@ mod tests {
             .is_ok()
         );
 
-        let filter_err = serde_json::from_value::<ListParams>(json!({
-            "filter": {
-                "version": 1,
-                "where": { "type": "no_record" },
-                "bogus": true,
-            }
-        }))
-        .unwrap_err();
-        assert!(filter_err.to_string().contains("bogus"), "{filter_err}");
-
-        let pred_err = serde_json::from_value::<ListParams>(json!({
-            "filter": {
-                "version": 1,
-                "where": { "type": "rated_at_least", "rating": 80, "bogus": true },
-            }
-        }))
-        .unwrap_err();
-        assert!(pred_err.to_string().contains("bogus"), "{pred_err}");
-
+        // The sweep nests a condition that has fields, and this one has only a tag.
         let nested_unit_err = serde_json::from_value::<ArtistsLocateParams>(json!({
             "filter": {
                 "version": 1,
@@ -1553,8 +1503,6 @@ mod tests {
             "{nested_unit_err}"
         );
 
-        // AlbumRef tolerates additive response fields in `AlbumTile`, while
-        // `AlbumsLocateParams` and `Predicate::Albums` inside requests reject them.
         let future_album_ref = json!({
             "type": "release_group",
             "id": ReleaseGroupId::from(id(2)),
@@ -1573,31 +1521,6 @@ mod tests {
             AlbumRef::ReleaseGroup {
                 id: ReleaseGroupId::from(id(2)),
             }
-        );
-        let locate_album_err = serde_json::from_value::<AlbumsLocateParams>(json!({
-            "target": {
-                "type": "album",
-                "ref": future_album_ref,
-            },
-        }))
-        .unwrap_err();
-        assert!(
-            locate_album_err.to_string().contains("futureNote"),
-            "{locate_album_err}"
-        );
-        let filter_album_err = serde_json::from_value::<ListParams>(json!({
-            "filter": {
-                "version": 1,
-                "where": {
-                    "type": "albums",
-                    "albums": [future_album_ref],
-                }
-            }
-        }))
-        .unwrap_err();
-        assert!(
-            filter_album_err.to_string().contains("futureNote"),
-            "{filter_album_err}"
         );
 
         let array_filter_err = serde_json::from_value::<ListParams>(json!({

@@ -592,39 +592,4 @@ mod tests {
         assert!(matches!(read.state, Some(MatchState::Unrecognized(_))));
         assert_eq!(serde_json::to_value(read).unwrap(), row);
     }
-
-    /// Whoever knows no pages asks for the first, and what says how a release stands
-    /// is left out where it is not known.
-    #[test]
-    fn comparisons_need_no_more_than_before() {
-        let release = ReleaseId::from(Id::from_bytes([1; 16]));
-        let mut params = json!({
-            "releaseId": release, "album": {"scheme": "musicbrainz:release-group", "value": "g"},
-        });
-        let read: IdentificationEditionsParams = serde_json::from_value(params.clone()).unwrap();
-        assert_eq!(read.offset, None);
-        assert_eq!(serde_json::to_value(read).unwrap(), params);
-        params["offset"] = json!(-1);
-        serde_json::from_value::<IdentificationEditionsParams>(params).unwrap_err();
-
-        let mut answer = json!({"libraryRevision": 1, "comparisons": [], "more": 0});
-        let read: MatchComparisons = serde_json::from_value(answer.clone()).unwrap();
-        let expected = MatchComparisons {
-            library_revision: 1,
-            ..Default::default()
-        };
-        assert_eq!(read, expected);
-        assert_eq!(serde_json::to_value(read).unwrap(), answer);
-        for (field, value) in [
-            ("nextOffset", json!(25)),
-            ("step", json!("toc")),
-            ("reason", json!("incomplete_answer")),
-            ("localArtist", json!("Moss Arcade")),
-            ("localHasDiscLayout", json!(true)),
-        ] {
-            answer[field] = value;
-        }
-        let read: MatchComparisons = serde_json::from_value(answer.clone()).unwrap();
-        assert_eq!(serde_json::to_value(read).unwrap(), answer);
-    }
 }

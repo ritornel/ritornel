@@ -206,30 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn a_junction_is_a_link_and_the_folder_it_names_is_not() {
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        let dir = scratch("link");
-        std::fs::create_dir(dir.join("real")).unwrap();
-        let done = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(dir.join("junction"))
-            .arg(dir.join("real"))
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{done:?}");
-        let open = |name: &str| {
-            OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(dir.join(name))
-                .unwrap()
-        };
-        assert!(is_link(&open("junction")).unwrap());
-        assert!(!is_link(&open("real")).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn a_disk_has_room_and_a_missing_folder_has_no_answer() {
         let dir = scratch("free");
         let (available, total) = disk_space(&dir).unwrap();

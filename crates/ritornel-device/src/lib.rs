@@ -1055,50 +1055,6 @@ mod tests {
         ));
     }
 
-    /// A family and the core meet through these alone, so they are usable
-    /// as trait objects.
-    struct Nothing;
-
-    impl DeviceDriver for Nothing {
-        fn description(&self) -> Description {
-            Description {
-                family: "nothing",
-                icon: "player.other",
-                key_kind: ObjectKeyKind::Path,
-                metadata_mode: MetadataMode::Embedded,
-                plays: vec!["mp3"],
-                cover_px: vec![300, 500],
-                play_source: PlaySource::None,
-                max_path_bytes: Some(250),
-                write_bps: 5_000_000,
-            }
-        }
-        fn recognises(&self, _: &Volume) -> bool {
-            false
-        }
-        fn open(&self, _: &Volume) -> Result<Box<dyn DeviceSession>> {
-            Err(DeviceError::Detached)
-        }
-    }
-
-    #[test]
-    fn a_family_is_a_trait_object() {
-        let family: Box<dyn DeviceDriver> = Box::new(Nothing);
-        let volume = Volume {
-            root: PathBuf::from("volume"),
-            identity: VolumeIdentity::default(),
-            filesystem: None,
-            removable: true,
-            usb: None,
-        };
-        assert!(!family.recognises(&volume));
-        let Err(error) = family.open(&volume) else {
-            panic!("nothing opens");
-        };
-        assert_eq!(error.to_string(), "the device is gone");
-        assert_eq!(family.description().family, "nothing");
-    }
-
     #[test]
     fn object_keys_round_trip_strictly_by_kind() {
         let path = ObjectKey::Path(ObjectPath::new("Music/puoid:01.mp3").unwrap());

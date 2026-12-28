@@ -17,8 +17,6 @@ use crate::{Format, Job, ListKind, OpenValue, Patch, Query, Receipt, SortKey};
 /// `devices.unmanaged` answers.
 pub const MAX_SYNC_DEVICE_ROWS: u64 = 500;
 
-// ------------------------------------------------------------- what it is
-
 /// What sort of thing the library is synced to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -346,8 +344,6 @@ pub struct DeviceParams {
     /// The device.
     pub device_id: DeviceId,
 }
-
-// ------------------------------------------------------------ devices.get
 
 /// What is known of a device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1144,8 +1140,6 @@ impl DeviceDetail {
     }
 }
 
-// -------------------------------------------------------- devices.formats
-
 /// The encoder a format is made with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1188,8 +1182,6 @@ pub struct DeviceFormats {
     /// Each format the hub can make and the device plays.
     pub formats: Vec<DeviceFormatOffer>,
 }
-
-// -------------------------------------------------------- devices.actions
 
 /// What an action does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1558,8 +1550,6 @@ pub struct SyncActions {
     pub rows: Vec<DeviceRow>,
 }
 
-// ---------------------------------------------------------- devices.music
-
 /// What is still to be done to a row of `devices.music` by the run under way,
 /// or by the current plan when no run is under way (never an ended run).
 ///
@@ -1712,8 +1702,6 @@ pub struct DeviceMusic {
     pub rows: Vec<DeviceMusicRow>,
 }
 
-// -------------------------------------- devices.unmanaged, devices.plays
-
 /// The params of `devices.unmanaged` and `devices.plays`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -1801,8 +1789,6 @@ pub struct DevicePlays {
     /// The plays, newest first.
     pub plays: Vec<DevicePlay>,
 }
-
-// --------------------------------------------------------------- commands
 
 /// The params of `devices.set`: what to change, each left out to keep it as
 /// it is. At least one is given.
@@ -2008,8 +1994,6 @@ pub struct DeviceCommandParams {
     /// The device.
     pub device_id: DeviceId,
 }
-
-// ------------------------------------------------------------------ event
 
 open_enum! {
     /// What of a device changed.

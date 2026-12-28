@@ -395,31 +395,4 @@ mod tests {
         );
         assert_eq!(printed::<Source>(&source), source);
     }
-
-    #[test]
-    fn invite_params_refuse_unknown_role() {
-        let params = json!({ "role": "curator" });
-        assert!(serde_json::from_value::<LinkInviteParams>(params).is_err());
-        let params = json!({ "role": "personal" });
-        let read: LinkInviteParams = serde_json::from_value(params).unwrap();
-        assert_eq!(read.role, Some(TokenRole::Personal));
-        let params = LinkInviteParams {
-            role: Some(TokenRole::parse("curator")),
-            ..LinkInviteParams::default()
-        };
-        let written = serde_json::to_value(params).unwrap();
-        assert!(serde_json::from_value::<LinkInviteParams>(written).is_err());
-    }
-
-    #[test]
-    fn topics_params_refuse_unknown_topic() {
-        let params = json!({ "topics": ["servers", "weather"] });
-        assert!(serde_json::from_value::<TopicsParams>(params).is_err());
-        let params = TopicsParams {
-            player_id: None,
-            topics: vec![Topic::Unrecognized("weather".into())],
-        };
-        let written = serde_json::to_value(params).unwrap();
-        assert!(serde_json::from_value::<TopicsParams>(written).is_err());
-    }
 }

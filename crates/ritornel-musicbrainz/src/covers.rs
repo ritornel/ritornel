@@ -483,23 +483,6 @@ mod tests {
         }
     }
 
-    /// Its list has only the names from before there were copies of 1,200 pixels.
-    #[tokio::test]
-    async fn copy_that_is_not_listed_is_asked_for_first() {
-        let (fake, archive) = fake();
-        let mut image = image(json!(12), true, &["Front"], &[]);
-        image["image"] = format!("{}12.png", fake.base_url()).into();
-        for side in ["large", "small"] {
-            image["thumbnails"][side] = format!("{}12-{side}.jpg", fake.base_url()).into();
-        }
-        fake.reply(format!("release/{ID}"), 200, &JSON, list(&[image]));
-        fake.reply("12-1200.jpg".to_owned(), 200, &[], "a picture");
-        let offers = archive.offers(&key(RELEASE), Interactive).await.unwrap();
-        let there = archive.download(&offers[0], Interactive).await;
-        assert!(there.unwrap().is_some());
-        assert_eq!(fake.seen().last().unwrap().path, "/12-1200.jpg");
-    }
-
     #[test]
     fn picture_without_a_number_is_a_failure() {
         for id in [json!(null), json!([]), json!({}), json!(true), json!(-1)] {

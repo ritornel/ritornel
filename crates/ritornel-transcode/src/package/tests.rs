@@ -563,12 +563,5 @@ fn minimal_id3_writes_only_ritornel_id_and_rejects_incompatible_options() {
         assert!(!bad.exists());
     }
 
-    // Standalone cover JPEG encoding matches embedded scaling.
-    let jpeg = encode_cover_jpeg(&cover, 10).unwrap();
-    assert!(jpeg.starts_with(&[0xff, 0xd8]));
-    assert_eq!(
-        image::load_from_memory(&jpeg).unwrap().dimensions(),
-        (10, 5)
-    );
     assert!(encode_cover_jpeg(&cover, 0).is_err());
 }

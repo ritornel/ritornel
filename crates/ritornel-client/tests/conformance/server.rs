@@ -14,7 +14,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use ritornel_client::contract::methods::Method;
 use ritornel_client::contract::{Event, Frame, Id, Request, RequestId, Response, RpcError};
 use ritornel_client::{Client, Credential, Stream};
 use serde::Serialize;
@@ -183,14 +182,6 @@ impl Server {
             id: request.id,
             params: request.params.unwrap(),
         }
-    }
-
-    /// Reads the next call, which must be to `M`, with the params the
-    /// contract gives it.
-    pub(crate) async fn asked_for<M: Method>(&mut self) -> (Asked, M::Params) {
-        let asked = self.asked(M::NAME).await;
-        let params = serde_json::from_value(asked.params.clone()).unwrap();
-        (asked, params)
     }
 
     /// Reads the client's answer to a call this server made.

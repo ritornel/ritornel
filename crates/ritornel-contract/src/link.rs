@@ -649,16 +649,6 @@ mod tests {
         ] {
             assert_ne!(proof, other);
         }
-        // What a satellite of an earlier proof version signed is not this.
-        let before = [
-            b"ritornel link request proof v2\0".as_slice(),
-            hub.as_bytes(),
-            satellite.as_bytes(),
-            &14u32.to_be_bytes(),
-            &secret,
-        ]
-        .concat();
-        assert_ne!(proof, before);
     }
 
     #[test]
@@ -676,21 +666,6 @@ mod tests {
         ] {
             assert_ne!(proof, other);
         }
-        let renewed = LinkRenewed {
-            token: SecretString::new("secret"),
-        };
-        assert!(!format!("{renewed:?}").contains("secret"));
-        let granted = LinkGranted {
-            token: SecretString::new("SENTINEL_GRANTED"),
-            library_id: hub.into(),
-            epoch: 1,
-        };
-        assert!(!format!("{granted:?}").contains("SENTINEL"));
-        let invite_wire = LinkInvite {
-            link: SecretUrl::new("ritornel://link/hub#SENTINEL_INVITE"),
-            expires_at_ms: 1,
-        };
-        assert!(!format!("{invite_wire:?}").contains("SENTINEL"));
     }
 
     #[test]

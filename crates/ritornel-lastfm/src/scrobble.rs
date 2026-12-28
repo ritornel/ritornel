@@ -16,11 +16,8 @@ pub const MAX_BATCH: usize = scrobl::client::MAX_BATCH;
 /// One play to send, as it is recorded before it is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToScrobble {
-    /// The artist.
     pub artist: String,
-    /// The title.
     pub title: String,
-    /// The album.
     pub album: Option<String>,
     /// The album's artist, where it is not the track's.
     pub album_artist: Option<String>,
@@ -52,7 +49,6 @@ pub enum Outcome {
     /// It is not recorded, for this reason. Last.fm's codes are kept as
     /// sent and are not to be relied on.
     Ignored {
-        /// The code.
         code: u32,
         /// What Last.fm said.
         message: String,
@@ -83,11 +79,8 @@ pub enum Unsent {
 /// those its scrobble would carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Playing {
-    /// The artist.
     pub artist: String,
-    /// The title.
     pub title: String,
-    /// The album.
     pub album: Option<String>,
     /// The album's artist, where it is not the track's.
     pub album_artist: Option<String>,
