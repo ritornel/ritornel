@@ -16,9 +16,9 @@
 //! again, or at the next check while it answers, so that the session hears
 //! the hub's events again without having to call.
 //!
-//! Anything that fails, such as a call, a dial or a name that no longer
-//! resolves, closes no connection but its own. It has each of the others
-//! check itself (`Uplink::lost`).
+//! Each time the hub is found not to answer (`Uplink::lost`), those of these
+//! connections that have no call waiting ping it, and one that hears nothing
+//! within three seconds ends. The presence connection is not asked to.
 //!
 //! A connection is made at the best address the routes give now, this
 //! network before a tailnet (`link::candidates`): at each, the satellite
@@ -178,7 +178,7 @@ pub(crate) struct Uplink {
     recovered: std::sync::atomic::AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
-    /// Asks each socket open to the hub, whoever holds it, to check itself.
+    /// What has each socket open to the hub check itself, but presence's.
     checks: Mutex<Vec<Weak<tokio::sync::Notify>>>,
     /// The connections kept open for media, beside the sockets.
     media: media::Pool,
@@ -521,9 +521,10 @@ impl Uplink {
         true
     }
 
-    /// Records that the hub does not answer, as something that failed suggests.
-    /// That is only a reason to look at the connections there are, and closes
-    /// none: each checks itself, and one that died with the network ends.
+    /// Records that the hub does not answer, and has the connections to it check
+    /// themselves ([`Client::check_signal`]), as one that died with the network
+    /// may never close. Presence is left to its own pings: it may be slow, and
+    /// ending it could leave nothing that can reach the hub.
     fn lost(&self, why: &str) {
         for check in lock(&self.checks).iter().filter_map(Weak::upgrade) {
             check.notify_one();
@@ -555,9 +556,11 @@ impl Uplink {
             Client::connect_over(stream, address, &credential).await
         }
         .map(|client| {
-            let mut checks = lock(&self.checks);
-            checks.retain(|check| check.strong_count() > 0);
-            checks.push(client.check());
+            if !presence {
+                let mut checks = lock(&self.checks);
+                checks.retain(|check| check.strong_count() > 0);
+                checks.push(client.check_signal());
+            }
             client.with_call_timeout(None)
         })
         .map_err(|error| match error {
@@ -1847,7 +1850,7 @@ pub(crate) mod wait_tests {
     }
 }
 
-/// What the hub being doubted does to the connections there are.
+/// What the hub being lost does to the connections there are.
 #[cfg(test)]
 mod check_tests {
     use std::sync::Arc;
@@ -1856,11 +1859,12 @@ mod check_tests {
 
     use futures_util::{SinkExt, StreamExt};
     use ritornel_client::{Client, Credential};
-    use ritornel_contract::{Frame, Id, LibrarySubject, Response, Topic};
+    use ritornel_contract::{Frame, Id, LibrarySubject, Response};
+    use ritornel_engine::Signer;
     use serde_json::json;
     use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
-    use tokio::time::{advance, resume, sleep, timeout};
+    use tokio::time::{advance, pause, resume, sleep, timeout};
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1887,7 +1891,7 @@ mod check_tests {
             tokio_tungstenite::accept_async(far),
         );
         let client = client.unwrap().with_call_timeout(None);
-        lock(&uplink.checks).push(client.check());
+        lock(&uplink.checks).push(client.check_signal());
         (client, hub.unwrap())
     }
 
@@ -1933,7 +1937,7 @@ mod check_tests {
     }
 
     fn is_open(client: &Client) -> bool {
-        client.check().upgrade().is_some()
+        client.check_signal().upgrade().is_some()
     }
 
     /// The hub's name no longer resolves, first as it is asked for and then as
@@ -1969,7 +1973,7 @@ mod check_tests {
         assert!(is_open(&other));
     }
 
-    /// A hub at a call answers no ping, so its silence then says nothing.
+    /// Here the hub reads no ping until its call is done.
     #[tokio::test(start_paused = true)]
     async fn slow_call_is_answered_though_the_hub_is_doubted() {
         let (uplink, own, hub) = linked(NOWHERE).await;
@@ -2059,10 +2063,39 @@ mod check_tests {
         answering(hub, Duration::ZERO);
         advance(Duration::from_secs(8 * 60 * 60)).await;
         uplink.lost("the first call was not answered");
-        // sleep: until the keep-alive ping of a waking connection is overdue.
-        sleep(Duration::from_secs(20)).await;
+        // sleep: until a connection that failed its check has ended.
+        sleep(CHECKED).await;
         assert!(is_open(&alive));
         assert!(!is_open(&dead));
+    }
+
+    /// A failed dial has the connections that were opened for calls check
+    /// themselves. Presence may be slow to answer, and stays.
+    #[tokio::test]
+    async fn opened_connection_checks_itself_and_presence_does_not() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = hub.local_addr().unwrap();
+        let signer = Arc::new(Signer::from_seed([7; 32]));
+        let mut uplink = uplink();
+        uplink.link.hub_public_key = signer.public_key();
+        uplink.link.routes.push(NOWHERE.to_owned());
+        let acceptor = crate::tls::acceptor(signer).unwrap();
+        // Its end of a connection, held and not read.
+        let silent = async || {
+            let (tcp, _) = hub.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            tokio_tungstenite::accept_async(tls).await.unwrap()
+        };
+        let (presence, _silent) = tokio::join!(uplink.open(address, true), silent());
+        let (calls, _silent_too) = tokio::join!(uplink.open(address, false), silent());
+        let (presence, calls) = (presence.unwrap(), calls.unwrap());
+
+        pause();
+        uplink.connect(None, true).await.unwrap_err();
+        // sleep: until a connection that failed its check has ended.
+        sleep(CHECKED).await;
+        assert!(is_open(&presence));
+        assert!(!is_open(&calls));
     }
 
     /// However many things fail at once, a healthy connection is pinged for all

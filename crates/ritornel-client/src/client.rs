@@ -61,8 +61,8 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// sending a Ping before closing the connection.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long an idle connection waits for a Pong or other inbound traffic once
-/// [`Client::check`] has asked for it.
+/// How long a connection with no call waiting waits for a Pong or other inbound
+/// traffic once [`Client::check_signal`] has asked for it.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a connection that ends is given to say so, or to hand over what
@@ -316,11 +316,11 @@ impl Client {
         self
     }
 
-    /// What to notify when this connection may have died without closing: it
-    /// pings the server, and ends unless it hears something within seconds.
-    /// One with a call waiting ignores it, since a server reads nothing, and so
-    /// answers no ping, while it carries out a call. Gone once this has ended.
-    pub fn check(&self) -> Weak<Notify> {
+    /// What to notify to have this connection check itself: with no call
+    /// waiting, it pings the server, and ends unless it hears something within
+    /// three seconds. While a call waits it ignores this, as a server may read
+    /// no ping until that call is done. Gone once the connection has ended.
+    pub fn check_signal(&self) -> Weak<Notify> {
         let waiting = self.waiting.upgrade();
         waiting.map_or_else(Weak::new, |waiting| Arc::downgrade(&lock(&waiting).check))
     }
@@ -891,20 +891,27 @@ async fn run(
                 }
                 last_seen_rx.mark_unchanged();
                 ping.notify_one();
-                let quiet = if asked {
+                let within = |quiet| tokio::time::Instant::now() + quiet;
+                let mut until = within(if asked {
                     CHECK_TIMEOUT
                 } else {
                     HEARTBEAT_TIMEOUT
-                };
-                tokio::select! {
-                    biased;
-                    changed = last_seen_rx.changed() => {
-                        if changed.is_err() {
-                            return std::future::pending().await;
+                });
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = last_seen_rx.changed() => {
+                            if changed.is_err() {
+                                return std::future::pending().await;
+                            }
+                            break;
                         }
-                    }
-                    () = tokio::time::sleep(quiet) => {
-                        return Lost::Transport("the server did not answer ping".to_owned());
+                        () = check.notified() => if lock(&waiting).answers.is_empty() {
+                            until = until.min(within(CHECK_TIMEOUT));
+                        },
+                        () = tokio::time::sleep_until(until) => {
+                            return Lost::Transport("the server did not answer ping".to_owned());
+                        }
                     }
                 }
             }
@@ -1889,14 +1896,44 @@ mod tests {
             assert_eq!(client.next_event().await, None);
         }
 
+        fn check(client: &Client) {
+            client.check_signal().upgrade().unwrap().notify_one();
+        }
+
+        /// Whether nothing was sent yet or the keep-alive's own ping is out.
         #[tokio::test(start_paused = true)]
         async fn silent_idle_socket_ends_once_checked() {
-            let (mut client, _silent_server) = ws_pair().await;
+            for quiet in [Duration::ZERO, HEARTBEAT_INTERVAL + Duration::from_secs(1)] {
+                let (mut client, _silent_server) = ws_pair().await;
+                // sleep: until the keep-alive is where it should be, on paused time.
+                tokio::time::sleep(quiet).await;
+                let begun = tokio::time::Instant::now();
+                check(&client);
+                assert_eq!(client.next_event().await, None);
+                assert_eq!(begun.elapsed(), CHECK_TIMEOUT, "after {quiet:?}");
+                assert!(client.check_signal().upgrade().is_none());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn silent_socket_with_a_call_waiting_ignores_checks() {
+            let (client, _silent_server) = ws_pair().await;
+            let client = client.with_call_timeout(None);
             let begun = tokio::time::Instant::now();
-            client.check().upgrade().unwrap().notify_one();
-            assert_eq!(client.next_event().await, None);
-            assert_eq!(begun.elapsed(), CHECK_TIMEOUT);
-            assert!(client.check().upgrade().is_none());
+            let checks = async {
+                loop {
+                    // sleep: between checks, on paused time.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if let Some(signal) = client.check_signal().upgrade() {
+                        signal.notify_one();
+                    }
+                }
+            };
+            tokio::select! {
+                call = client.call_raw("slow", json!({})) => { call.unwrap_err(); }
+                () = checks => {}
+            }
+            assert_eq!(begun.elapsed(), HEARTBEAT_INTERVAL + HEARTBEAT_TIMEOUT);
         }
 
         #[tokio::test(start_paused = true)]
