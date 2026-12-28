@@ -101,6 +101,10 @@ fn decide(data_dir: &Path, shows: Cover) {
             version_notes: Vec::new(),
             disambiguation: None,
             edition_track_count: None,
+            composers: Vec::new(),
+            non_audio: Vec::new(),
+            barcode: None,
+            relaxed: false,
             media: Vec::new(),
             artists: Vec::new(),
             tracks: Vec::new(),
@@ -109,6 +113,7 @@ fn decide(data_dir: &Path, shows: Cover) {
             found,
             fit: Fit::Exact,
             complete: true,
+            safe: true,
         })
     };
     let store = |decision: Decision| {
@@ -229,6 +234,7 @@ fn matched_release(library: &LibraryStore) -> Decision {
         found,
         fit: Fit::Exact,
         complete: true,
+        safe: true,
     })
 }
 

@@ -37,10 +37,14 @@ pub struct DiscRelease {
     pub disambiguation: Option<String>,
     /// The artists this release is credited to.
     pub artists: Vec<Contributor>,
+    /// Where the release credit separates composers from players.
+    pub composer_count: Option<usize>,
     /// The artists the album is credited to, whichever its edition.
     pub album_artists: Vec<Contributor>,
     /// How it was put out.
     pub pressing: Pressing,
+    /// Barcode printed on this edition.
+    pub barcode: Option<String>,
     /// All its discs, in order.
     pub media: Vec<Medium>,
 }
@@ -51,6 +55,10 @@ pub struct Medium {
     /// Whether it is the disc that was asked about, in the answer about a disc
     /// ID. Which medium is close to a table of contents is not said.
     pub is_disc: bool,
+    /// The medium’s own format, where known.
+    pub format: Option<String>,
+    /// Track credits in order, including pregaps and data tracks.
+    pub track_artists: Vec<Vec<Contributor>>,
     /// Its tracks, in order.
     pub tracks: Vec<Track>,
 }

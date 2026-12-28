@@ -39,6 +39,7 @@ fn with_pregap(length_ms: Option<u64>) -> Album {
 
 fn hidden_track(title: &str, length_ms: Option<u64>) -> CandidateTrack {
     CandidateTrack {
+        artists: Vec::new(),
         hidden: true,
         title: title.to_owned(),
         length_ms,
@@ -606,6 +607,7 @@ fn discs_that_take_turns_are_no_part() {
         let tracks = first.iter().chain(&second).map(|place| {
             let (title, length_ms) = numbered(*place);
             CandidateTrack {
+                artists: Vec::new(),
                 hidden: false,
                 title,
                 length_ms: Some(length_ms),
@@ -701,4 +703,95 @@ fn whole_release_goes_before_a_part_of_another() {
     // Parts of two albums are a tie as any others are.
     let two = [all[0].clone(), set(("4", "d"), &[1, 4], 1, &[1])];
     assert_eq!(tied(part_by(&[(ALL, &two)])), ["1", "4"]);
+}
+
+#[test]
+fn text_guards_check_each_position_even_above_the_title_threshold() {
+    let policy = policy("");
+    let mut album = files(10);
+    let safe = |album: &Album, of: &Candidate| of.safe_by_text(album, &[], &[], policy.limits());
+    for marker in ["-JP ver.-", "(Clean)", "(Re-recorded)", "(Live)", "(Remix)"] {
+        let mut of = release(10);
+        of.tracks[2].title.push_str(marker);
+        assert_eq!(fit(&album, &of, policy.limits()), Ok(Fit::Exact));
+        assert!(!safe(&album, &of), "{marker}");
+        album.files[2].title.clone_from(&of.tracks[2].title);
+        assert!(safe(&album, &of), "{marker}");
+        album.files[2].title = "Harbour (Instrumental)".to_owned();
+        assert!(!safe(&album, &of));
+        assert!(!of.relaxed_names(&album, policy.limits()));
+        album.files[2].title = "Harbour".to_owned();
+    }
+}
+
+#[test]
+fn various_artists_need_nine_of_ten_matching_credits() {
+    let mut album = files(10);
+    album.artists = texts(&["Various Artists"]);
+    let mut of = release(10);
+    of.artists.clone_from(&album.artists);
+    for (i, (file, track)) in album.files.iter_mut().zip(&mut of.tracks).enumerate() {
+        file.artist = format!("Lantern Choir {i}");
+        track.artists = vec![file.artist.clone()];
+    }
+    let policy = policy("");
+    of.tracks[0].artists.clear();
+    assert!(of.safe_by_text(&album, &[], &[], policy.limits()));
+    of.tracks[1].artists = texts(&["Vane"]);
+    assert!(!of.safe_by_text(&album, &[], &[], policy.limits()));
+}
+
+#[test]
+fn classical_guard_keeps_players_who_also_have_track_credits() {
+    let mut album = files(4);
+    let mut of = release(4);
+    let policy = policy("");
+    let safe = |a: &Album, c: &Candidate, people: &[String]| {
+        c.safe_by_text(a, people, &[], policy.limits())
+    };
+    album.files[0].title = "Op. 14: I. Allegro".to_owned();
+    assert!(safe(&album, &of, &[]));
+    album.files[1].title = "II. Andante".to_owned();
+    of.artist = format!("{MOSS} & Ida Lute & Harbour Strings");
+    of.artists = texts(&[MOSS, "Ida Lute", "Harbour Strings"]);
+    for track in &mut of.tracks {
+        track.artists.clone_from(&of.artists);
+    }
+    assert!(!safe(&album, &of, &[]));
+    assert!(safe(&album, &of, &texts(&["Ida Lute"])));
+    assert!(!safe(&album, &of, &texts(&["Other Player"])));
+    for field in 0..3 {
+        let mut named = album.clone();
+        match field {
+            0 => named.artists.push("Harbour Strings".to_owned()),
+            1 => named.files[1].artist = "Ida Lute".to_owned(),
+            _ => named.names.push("Tin Weather (Harbour Strings)".to_owned()),
+        }
+        assert!(safe(&named, &of, &[]));
+    }
+    // A second composer is not a soloist just because the first is named too.
+    of.composers = texts(&[MOSS, "Ida Lute"]);
+    album.files[0].artist = "Ida Lute".to_owned();
+    assert!(!safe(&album, &of, &[]));
+    album.artists = texts(&["Harbour Strings"]);
+    assert!(safe(&album, &of, &[]));
+}
+
+#[test]
+fn length_waiver_needs_two_votes_including_a_package_credit() {
+    let policy = policy("");
+    let mut a = files(4);
+    let mut c = release(4);
+    c.title = "Other Light".to_owned();
+    assert!(c.relaxed_names(&a, policy.limits()));
+    a.artists.clear();
+    assert!(!c.relaxed_names(&a, policy.limits()));
+    a.artists = texts(&["Various Artists"]);
+    c.artists.clone_from(&a.artists);
+    assert!(!c.relaxed_names(&a, policy.limits()));
+    c.title = WEATHER.to_owned();
+    assert!(c.relaxed_names(&a, policy.limits()));
+    c.artists = texts(&["Other Choir"]);
+    c.tracks[0].title = "Another Track".to_owned();
+    assert!(!c.relaxed_names(&a, policy.limits()));
 }

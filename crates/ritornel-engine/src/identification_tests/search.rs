@@ -15,6 +15,7 @@ fn hit(of: &DiscRelease) -> FoundRelease {
         artists: of.artists.clone(),
         year: of.pressing.year,
         kinds: Vec::new(),
+        media: of.media.len(),
         track_count: Some(of.media.iter().map(|of| of.tracks.len()).sum()),
     }
 }
@@ -74,8 +75,8 @@ async fn album_without_an_id_or_a_log_is_suggested() {
     let Decision::Ask(of) = &found.decision else {
         panic!("{found:?}");
     };
-    // Another may fit as well, so it never attaches.
-    assert!(!of.complete);
+    // Three tracks suffice for a suggestion even with every page in hand.
+    assert!(of.complete);
     assert_eq!(suggested(found), suggests("search", "g", "2"));
 }
 
@@ -156,10 +157,10 @@ async fn editions_after_the_first_page_are_looked_at() {
 /// Nobody has looked at the rest, so it is no answer that nothing fits.
 #[tokio::test]
 async fn album_with_more_editions_than_are_looked_at_is_no_miss() {
-    let fake = many_editions(101);
+    let fake = many_editions(301);
     let failed = by(&Policy::shipped().unwrap(), &bare(), &fake).await;
     assert_eq!(failed.unwrap_err().step, "search");
-    assert_eq!(asked(&fake).len(), 5);
+    assert_eq!(asked(&fake).len(), 13);
 }
 
 /// Of 50 editions it gave 25, none of which fits.
@@ -203,7 +204,7 @@ async fn album_that_loses_an_edition_between_pages_is_no_miss() {
 }
 
 #[tokio::test]
-async fn search_alone_never_attaches() {
+async fn three_files_never_attach_by_name() {
     let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
     let all = "file_identifier.outcome = \"attach\"\ntoc.outcome = \"attach\"";
     for overrides in [
@@ -255,7 +256,7 @@ async fn found_album_has_the_discs_that_are_known() {
     let evidence = only(&set());
     let whole = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
     let found = shipped("", &evidence, &finds(&[whole])).await;
-    assert_eq!(suggested(found), suggests("search", "g", "1"));
+    assert_eq!(attached(found).0, "search");
     // The same six tracks on one disc.
     let mut flat = pressing("1", "g", 1987, &[&FIRST]);
     flat.media[0].tracks.extend(tracks(&SECOND));
@@ -263,7 +264,7 @@ async fn found_album_has_the_discs_that_are_known() {
     assert_eq!(found, nothing(Some("search"), Misfit::Discs));
 }
 
-/// One search, and the editions of three albums at most.
+/// A custom album limit can reduce the search budget.
 #[tokio::test]
 async fn requests_for_an_album_are_few() {
     let mut all: Vec<_> = ["a", "b", "c", "d", "e"]
@@ -271,13 +272,20 @@ async fn requests_for_an_album_are_few() {
         .map(|album| pressing(album, album, 1987, &[&FIRST, &SECOND]))
         .collect();
     let fake = finds(&all);
-    shipped("", &bare(), &fake).await;
+    let result = by(
+        &Policy::effective(&"search.max_albums = 3".parse().unwrap()).unwrap(),
+        &bare(),
+        &fake,
+    )
+    .await;
+    assert_eq!(result.unwrap_err().step, "search");
     let editions = ["a", "b", "c"].map(|album| format!("editions of {album}"));
     assert_eq!(asked(&fake)[0], SEARCH);
     assert_eq!(asked(&fake)[1..], editions);
     // An album of another name could not fit, so it is not asked about.
     for other in &mut all[..4] {
         other.title = "Copper Hours".to_owned();
+        other.artists[0].name = "Wind Terrace".to_owned();
     }
     let fake = finds(&all);
     shipped("", &bare(), &fake).await;
@@ -342,14 +350,14 @@ async fn toc_suggestion_skips_search_even_when_incomplete() {
         if cut_off {
             fake.cut_off = vec![disc_id(&FIRST)];
         }
-        let found = shipped("", &evidence, &fake).await;
+        let found = shipped("toc.outcome = \"ask\"", &evidence, &fake).await;
         assert_eq!(suggested(found), suggests("toc", "g", "g"));
         assert!(!asked(&fake).iter().any(|request| request == SEARCH));
     }
 }
 
 #[tokio::test]
-async fn search_preserves_a_disc_rejection() {
+async fn search_checks_rivals_before_waiving_disc_lengths() {
     let evidence = only(&ripped());
     let mut drifted = pressing("1", "g", 1987, &[&FIRST]);
     drifted.media[0].tracks[0].length = Some(Duration::from_secs(999));
@@ -362,7 +370,7 @@ async fn search_preserves_a_disc_rejection() {
     ] {
         fake.discs = known(std::slice::from_ref(&drifted)).discs;
         let found = shipped("", &evidence, &fake).await;
-        assert_eq!(found, nothing(Some("disc_id"), Misfit::Lengths));
+        assert_eq!(attached(found).0, "disc_id");
         assert!(asked(&fake).iter().any(|request| request == SEARCH));
     }
     let found = shipped("", &evidence, &finds(&[drifted])).await;
@@ -407,7 +415,7 @@ async fn later_attachment_takes_the_place_of_a_suggestion_of_its_album() {
         "order = [\"toc\", \"search\", \"disc_id\", \"file_identifier\"]",
         "order = [\"search\", \"disc_id\", \"toc\", \"file_identifier\"]",
     ] {
-        let found = shipped(order, &evidence, &fake).await;
+        let found = shipped(&format!("{order}\ntoc.outcome = \"ask\""), &evidence, &fake).await;
         assert_eq!(attached(found).0, "disc_id", "{order}");
     }
     // An ID that may only suggest still keeps the name search out.
@@ -498,14 +506,14 @@ async fn order_without_the_search_has_it_last() {
 
 /// Its stored form says how it was found, and stands as any other.
 #[tokio::test]
-async fn suggestion_by_name_is_stored_as_incomplete() {
+async fn short_album_suggestion_with_complete_pages_has_no_failure() {
     let rig = ripped();
     let policy = Policy::shipped().unwrap();
     let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
     let decision = decided_by(&policy, &only(&rig), &fake).await;
     assert_eq!(decision.outcome, DecisionOutcome::Suggested);
     let why = (decision.step.as_deref(), decision.reason.as_deref());
-    assert_eq!(why, (Some("search"), Some("incomplete_answer")));
+    assert_eq!(why, (Some("search"), None));
     assert_eq!(decision.matched.as_ref().unwrap().media, [3]);
     store(&rig, decision);
     assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
@@ -573,4 +581,271 @@ async fn album_that_fitted_nothing_is_due_once_its_discs_are_put_right() {
     assert_eq!(fate_by(&rig, &policy, READER), WITHDRAWN);
     let again = by(&policy, &only(&rig), &fake).await.unwrap();
     assert_eq!(suggested(again), suggests("search", "g", "1"));
+}
+
+const FOUR: [Song; 4] = [FIRST[0], FIRST[1], FIRST[2], SECOND[0]];
+
+fn four() -> Evidence {
+    let mut evidence = bare();
+    let mut last = evidence.album.files[0].clone();
+    last.title = FOUR[3].0.to_owned();
+    last.length_ms = Some(1_400);
+    last.number = Some(4);
+    evidence.album.files.push(last);
+    evidence.identifiers.push(Vec::new());
+    evidence
+}
+
+fn page(offset: u32, count: u32, hits: &[FoundRelease]) -> ritornel_source::SearchPage {
+    ritornel_source::SearchPage {
+        offset: Some(offset),
+        count: Some(count),
+        returned: hits.len() as u32,
+        hits: hits.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn contiguous_search_pages_are_required() {
+    let evidence = four();
+    let first = pressing("1", "g", 1987, &[&FOUR]);
+    let second = pressing("2", "h", 1987, &[&SECOND]);
+    let mut fake = finds(&[first, second]);
+    let hits = fake.found.clone();
+    fake.pages.insert(0, page(0, 2, &hits[..1]));
+    let last = page(1, 2, &hits[1..]);
+    fake.pages.insert(1, last.clone());
+    assert_eq!(attached(shipped("", &evidence, &fake).await).0, "search");
+    assert_eq!(
+        asked(&fake),
+        [SEARCH, SEARCH, "editions of g", "editions of h"]
+    );
+    let asks = shipped("search.outcome = \"ask\"", &evidence, &fake).await;
+    assert_eq!(suggested(asks).0, "search");
+
+    for bad in [
+        page(0, 2, &hits[1..]),
+        page(1, 2, &hits[..1]),
+        page(1, 3, &hits[1..]),
+        page(1, 2, &[]),
+        ritornel_source::SearchPage {
+            hits: Vec::new(),
+            ..last.clone()
+        },
+        ritornel_source::SearchPage {
+            count: None,
+            ..last
+        },
+    ] {
+        fake.pages.insert(1, bad);
+        let found = shipped("", &evidence, &fake).await;
+        assert!(
+            matches!(found.decision, Decision::Ask(ref of) if !of.complete),
+            "{found:?}"
+        );
+    }
+    fake.pages.insert(0, page(0, 3, &hits[..1]));
+    fake.pages.insert(1, page(1, 3, &hits[1..]));
+    fake.asked.lock().unwrap().clear();
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "search");
+    assert_eq!(asked(&fake).iter().filter(|q| *q == SEARCH).count(), 2);
+}
+
+#[tokio::test]
+async fn search_opens_six_groups_and_twelve_pages_in_total() {
+    let evidence = four();
+    for (groups, pages, attaches) in [(6, 12, true), (6, 13, false), (7, 7, false)] {
+        let mut all = vec![pressing("best", "g", 1987, &[&FOUR])];
+        for group in 1..groups {
+            let count = if group == 1 {
+                (pages - groups) * 25 + 1
+            } else {
+                1
+            };
+            for i in 0..count {
+                all.push(pressing(
+                    &format!("{group}-{i}"),
+                    &group.to_string(),
+                    1987,
+                    &[&SECOND],
+                ));
+            }
+        }
+        let fake = finds(&all);
+        let decision = shipped("", &evidence, &fake).await.decision;
+        assert_eq!(matches!(decision, Decision::Attach(_)), attaches);
+        assert_eq!(matches!(decision, Decision::Ask(_)), !attaches);
+        assert_eq!(asked(&fake).len(), 1 + if groups == 7 { 6 } else { 12 });
+    }
+}
+
+#[tokio::test]
+async fn another_title_by_the_same_artist_can_be_a_set() {
+    let evidence = four();
+    let one = pressing("1", "g", 1987, &[&FOUR]);
+    let mut set = pressing("2", "h", 1987, &[&SECOND, &FOUR]);
+    set.title = "Harbour Lights / Tin Weather".to_owned();
+    let fake = finds(&[one.clone(), set.clone()]);
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "search");
+    assert!(asked(&fake).iter().any(|q| q == "editions of h"));
+    set.media[1].tracks[0].title = "Other Light".to_owned();
+    let fake = finds(&[one.clone(), set.clone()]);
+    assert_eq!(attached(shipped("", &evidence, &fake).await).0, "search");
+    set.media[1].tracks = tracks(&FOUR);
+    set.artists[0].name = "Wind Terrace".to_owned();
+    set.album_artists.clone_from(&set.artists);
+    let fake = finds(&[one, set]);
+    assert_eq!(attached(shipped("", &evidence, &fake).await).0, "search");
+}
+
+#[tokio::test]
+async fn disc_evidence_can_hold_an_exact_search_match() {
+    let mut evidence = four();
+    evidence.discs.push(disc(&FOUR, 0));
+    let mut one = pressing("1", "g", 1987, &[&FOUR]);
+    let other = pressing("2", "h", 1987, &[&SECOND]);
+    let mut fake = finds(std::slice::from_ref(&one));
+    fake.discs.insert(disc_id(&FOUR), vec![other]);
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "search");
+    one.pressing.formats = vec!["Digital Media".to_owned()];
+    let fake = finds(std::slice::from_ref(&one));
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "search");
+    let fake = Fake {
+        close: BTreeMap::from([(disc_id(&FOUR), vec![one])]),
+        ..Fake::default()
+    };
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "toc");
+}
+
+#[tokio::test]
+async fn waived_lengths_require_a_complete_rival_check() {
+    let evidence = only(&ripped());
+    let mut disc = pressing("1", "g", 1987, &[&FIRST]);
+    disc.media[0].tracks[0].length = Some(Duration::from_secs(120));
+    let rival = pressing("2", "h", 1987, &[&FIRST]);
+    let mut fake = finds(&[disc.clone(), rival]);
+    fake.discs = known(std::slice::from_ref(&disc)).discs;
+    let result = shipped("", &evidence, &fake).await;
+    assert_eq!(suggested(result).0, "disc_id");
+    assert_eq!(
+        asked(&fake),
+        [
+            disc_id(&FIRST),
+            SEARCH.to_owned(),
+            "editions of h".to_owned()
+        ]
+    );
+    fake.pages.insert(0, page(0, 2, &fake.found[..1]));
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "disc_id");
+    for (groups, editions, attaches) in [(3, 1, true), (4, 1, false), (1, 26, false)] {
+        let mut others = Vec::new();
+        for group in 0..groups {
+            for i in 0..editions {
+                others.push(pressing(
+                    &format!("alt-{group}-{i}"),
+                    &group.to_string(),
+                    1987,
+                    &[&SECOND],
+                ));
+            }
+        }
+        let mut fake = finds(&others);
+        fake.discs = known(std::slice::from_ref(&disc)).discs;
+        let result = shipped("", &evidence, &fake).await;
+        assert_eq!(matches!(result.decision, Decision::Attach(_)), attaches);
+        assert_eq!(matches!(result.decision, Decision::Ask(_)), !attaches);
+        assert_eq!(asked(&fake).len(), 2 + groups.min(3));
+    }
+}
+
+#[tokio::test]
+async fn offline_retag_keeps_a_valid_length_waiver() {
+    let mut rig = ripped();
+    let mut disc = pressing("1", "g", 1987, &[&FIRST]);
+    disc.media[0].tracks[0].length = Some(Duration::from_secs(120));
+    let fake = known(&[disc]);
+    let policy = Policy::shipped().unwrap();
+    let matched = decided_by(&policy, &only(&rig), &fake).await;
+    assert_eq!(matched.outcome, DecisionOutcome::Attached);
+    assert!(matched.matched.as_ref().unwrap().relaxed);
+    store(&rig, matched);
+    retag(&mut rig, "Tin Weather!");
+    assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
+    retag(&mut rig, "Other Light");
+    assert_eq!(fate_by(&rig, &policy, READER), WITHDRAWN);
+}
+
+#[tokio::test]
+async fn track_credits_guard_both_text_steps() {
+    let mut evidence = four();
+    evidence.album.artists = vec!["Various Artists".to_owned()];
+    let mut release = pressing("1", "g", 1987, &[&FOUR]);
+    release.artists[0].name = "Various Artists".to_owned();
+    release.album_artists.clone_from(&release.artists);
+    release.media[0].track_artists = vec![moss_arcade(); 4];
+    for matching in [true, false] {
+        if !matching {
+            release.media[0].track_artists[2].clear();
+        }
+        let result = shipped("", &evidence, &finds(std::slice::from_ref(&release))).await;
+        assert_eq!(matches!(result.decision, Decision::Attach(_)), matching);
+        let mut rip = evidence.clone();
+        rip.discs.push(disc(&FOUR, 0));
+        let fake = Fake {
+            close: BTreeMap::from([(disc_id(&FOUR), vec![release.clone()])]),
+            ..Fake::default()
+        };
+        let result = shipped("", &rip, &fake).await;
+        assert_eq!(result.step, Some("toc"));
+        assert_eq!(matches!(result.decision, Decision::Ask(_)), !matching);
+    }
+}
+
+#[tokio::test]
+async fn conductor_tag_can_identify_the_performance() {
+    let mut evidence = four();
+    let mut release = pressing("1", "g", 1987, &[&FOUR]);
+    let mut conductor = moss_arcade().remove(0);
+    conductor.name = "Ida Lute".to_owned();
+    release.artists.push(conductor);
+    release.media[0].track_artists = vec![release.artists.clone(); 4];
+    for (i, title) in ["Op. 12: I. Largo", "II. Presto"].iter().enumerate() {
+        evidence.album.files[i].title = title.to_string();
+        release.media[0].tracks[i].title = title.to_string();
+    }
+    let fake = finds(&[release]);
+    assert_eq!(suggested(shipped("", &evidence, &fake).await).0, "search");
+    let tagged = only(&single(
+        &[("TPE3", "Ida Lute"), ("TCOM", "Moss Arcade")],
+        "rip.log",
+        &log(&FIRST, 0),
+    ));
+    assert_eq!(tagged.performers, ["Ida Lute"]);
+    assert_eq!(tagged.composers, ["Moss Arcade"]);
+    evidence.performers = tagged.performers;
+    evidence.composers = tagged.composers;
+    assert_eq!(attached(shipped("", &evidence, &fake).await).0, "search");
+}
+
+#[tokio::test]
+async fn hidden_file_does_not_make_a_one_track_id_safe() {
+    let mut evidence = bare();
+    evidence.album.files.truncate(2);
+    evidence.album.files[0].hidden = true;
+    evidence.discs = vec![disc(&FIRST[1..2], 1)];
+    let fake = Fake::default();
+    let result = shipped("", &evidence, &fake).await;
+    assert!(matches!(
+        result.decision,
+        Decision::Nothing(Misfit::TooFewFiles)
+    ));
+    assert!(asked(&fake).is_empty());
+}
+
+#[tokio::test]
+async fn missing_edition_behind_a_stable_count_holds_the_match() {
+    let mut fake = finds(&[pressing("1", "g", 1987, &[&FOUR])]);
+    fake.found[0].edition.value = "gone".to_owned();
+    let result = shipped("", &four(), &fake).await;
+    assert!(matches!(result.decision, Decision::Ask(of) if !of.complete));
 }

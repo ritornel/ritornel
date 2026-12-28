@@ -110,6 +110,8 @@ struct ReleaseGroup {
 
 #[derive(Deserialize)]
 pub(crate) struct ArtistCredit {
+    #[serde(default)]
+    pub(crate) joinphrase: String,
     name: String,
     artist: Artist,
 }
@@ -139,6 +141,8 @@ pub(crate) struct Medium {
 
 #[derive(Deserialize)]
 struct ReleaseTrack {
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<ArtistCredit>,
     title: String,
     /// In milliseconds.
     length: Option<u64>,
@@ -147,6 +151,8 @@ struct ReleaseTrack {
 
 #[derive(Deserialize)]
 struct Recording {
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<ArtistCredit>,
     id: String,
     /// Left out of a release of more than [`MOST_RECORDINGS`].
     relations: Option<Vec<Relation>>,
@@ -407,6 +413,19 @@ impl Medium {
     pub(crate) fn read(&self) -> Vec<Track> {
         self.tracks()
             .map(|(kind, track)| track.read(kind))
+            .collect()
+    }
+
+    pub(crate) fn track_artists(&self) -> Vec<Vec<Contributor>> {
+        self.tracks()
+            .map(|(_, track)| {
+                let credit = if track.artist_credit.is_empty() {
+                    &track.recording.artist_credit
+                } else {
+                    &track.artist_credit
+                };
+                contributors(credit)
+            })
             .collect()
     }
 

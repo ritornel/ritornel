@@ -1,8 +1,9 @@
 //! Whether a release that an online service describes is the album that some
-//! files hold. Every number it decides by is in a [`Policy`]. See
+//! files hold. A [`Policy`] sets the comparison thresholds. See
 //! docs/internals/identification.md.
 
 mod compare;
+mod guards;
 pub(crate) mod names;
 mod policy;
 mod search;
@@ -150,6 +151,8 @@ pub struct Candidate {
     pub disambiguation: Option<String>,
     /// The names that its artists go under: each, and all together.
     pub artists: Vec<String>,
+    /// Composer credits preceding a separator in a classical release credit.
+    pub composers: Vec<String>,
     /// Its tracks in order, without what is no track to compare.
     pub tracks: Vec<CandidateTrack>,
     /// How many of those tracks are on each of its media, in order. A medium
@@ -159,6 +162,12 @@ pub struct Candidate {
     /// How many tracks all of the release has, without the hidden ones, when
     /// those above are of some of its media alone.
     pub edition_track_count: Option<usize>,
+    /// Positions of known non-audio media. Unknown formats count as audio.
+    pub non_audio: Vec<usize>,
+    /// Barcode of this pressing, where known.
+    pub barcode: Option<String>,
+    /// Only an exact disc lookup with a separate name check can set this.
+    pub relaxed: bool,
 }
 
 impl Candidate {
@@ -206,7 +215,18 @@ impl Candidate {
         let ids = (&self.edition, &self.album);
         let names = (&self.title, &self.artist, &self.artists, &self.album_title);
         let notes = (&self.version_notes, &self.disambiguation);
-        (ids, names, self.year, notes, &self.tracks, &self.media)
+        (
+            ids,
+            names,
+            self.year,
+            notes,
+            &self.tracks,
+            &self.media,
+            &self.formats,
+            &self.composers,
+            &self.non_audio,
+            &self.barcode,
+        )
     }
 }
 
@@ -275,6 +295,8 @@ impl Summary {
 /// One track of a [`Candidate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CandidateTrack {
+    /// Artist credits, individually and together.
+    pub artists: Vec<String>,
     /// Whether it is hidden before its disc's first track. Files may leave
     /// such tracks out.
     pub hidden: bool,
@@ -461,6 +483,8 @@ pub struct DiscSearch<'a> {
     album: &'a Album,
     step: Discs<'a>,
     editions: BTreeMap<Identifier, Edition>,
+    logged: bool,
+    barcodes: BTreeSet<&'a str>,
     /// The places of each disc's files.
     discs: Vec<Vec<usize>>,
 }
@@ -475,6 +499,8 @@ struct Edition {
     medium_misfits: BTreeMap<usize, Misfit>,
     /// The discs it has, by their order.
     discs: BTreeSet<usize>,
+    /// Every disc ID names the corresponding medium, ignoring lengths.
+    exact_ids: BTreeSet<usize>,
     /// The discs whose files fit a medium of it alone, each with that medium.
     /// The disc's ID names it.
     alone: BTreeSet<(usize, usize)>,
@@ -501,8 +527,16 @@ impl<'a> DiscSearch<'a> {
             album,
             step,
             editions: BTreeMap::new(),
+            logged: false,
+            barcodes: BTreeSet::new(),
             discs: Vec::new(),
         }
+    }
+
+    /// Prefer a pressing consistent with a logged rip.
+    pub fn prefer_cd(&mut self, barcodes: impl Iterator<Item = &'a str>) {
+        self.logged = true;
+        self.barcodes.extend(barcodes);
     }
 
     /// Adds a disc: the places of its files in the album, from 0, and the
@@ -527,6 +561,17 @@ impl<'a> DiscSearch<'a> {
             // Only an ID says which medium a disc is.
             let named = is_disc.iter().flatten().filter(|_| limits.named);
             for &medium in named {
+                if medium == place && !files.is_empty() {
+                    let ordinary = album.files.iter().enumerate().filter(|(_, f)| !f.hidden);
+                    let tracks = told.tracks.iter().enumerate().filter(|(_, t)| !t.hidden);
+                    let positions = told.places(medium);
+                    let on = ordinary
+                        .zip(tracks)
+                        .filter(|(_, (i, _))| positions.contains(i));
+                    if on.map(|((i, _), _)| i).eq(files.iter().copied()) {
+                        edition.exact_ids.insert(place);
+                    }
+                }
                 match fit(&disc, &told.part(&[medium]), limits) {
                     Ok(_) => {
                         edition.alone.insert((place, medium));
@@ -575,6 +620,7 @@ impl<'a> DiscSearch<'a> {
                 told,
                 discs: BTreeSet::new(),
                 alone: BTreeSet::new(),
+                exact_ids: BTreeSet::new(),
             })),
         }
     }
@@ -598,11 +644,49 @@ impl<'a> DiscSearch<'a> {
     /// of more are a tie. More discs leave fewer editions that fit as a whole,
     /// but one may be [open](Self::is_open) still, and a tie may yet be settled.
     pub fn found(&self) -> Result<(Fit, Candidate), Unmatched> {
+        self.best(|edition| self.fitting(edition))
+    }
+
+    /// A disc reply can itself name a strict rival even if a medium
+    /// mismatch has kept it out of the ordinary result.
+    pub fn has_rival(&self, candidate: &Candidate) -> bool {
+        self.editions.values().any(|edition| {
+            edition.told.album != candidate.album
+                && fit(self.album, &edition.told, self.step.limits().strict()).is_ok()
+        })
+    }
+
+    /// Only after the usual comparison has failed. No omitted media, and
+    /// every ordinary file belongs to the medium its own disc ID named.
+    pub fn relaxed(&self) -> Result<(Fit, Candidate), Unmatched> {
+        self.best(|edition| {
+            let candidate = &edition.told;
+            if self.discs.is_empty()
+                || edition.exact_ids.len() != self.discs.len()
+                || candidate.media.len() != self.discs.len()
+                || !candidate.relaxed_names(self.album, self.step.limits())
+            {
+                return Err(Misfit::Discs);
+            }
+            Ok((
+                Fit::Near,
+                Candidate {
+                    relaxed: true,
+                    ..candidate.clone()
+                },
+            ))
+        })
+    }
+
+    fn best(
+        &self,
+        test: impl Fn(&Edition) -> Result<(Fit, Candidate), Misfit>,
+    ) -> Result<(Fit, Candidate), Unmatched> {
         let mut nearest = Misfit::NoCandidate;
         let mut fitting: BTreeMap<Fit, BTreeMap<Option<Identifier>, Vec<Candidate>>> =
             BTreeMap::new();
         for edition in self.editions.values() {
-            match self.fitting(edition) {
+            match test(edition) {
                 Ok((fit, release)) => {
                     let albums = fitting.entry(fit).or_default();
                     let pressings = albums.entry(release.album.clone()).or_default();
@@ -613,7 +697,9 @@ impl<'a> DiscSearch<'a> {
         }
         let (fit, albums) = fitting.pop_first().ok_or(nearest)?;
         let stands = self.step.representative;
-        let standing = albums.values().filter_map(|of| stands.of(of));
+        let standing = albums
+            .values()
+            .filter_map(|of| stands.of(of, self.logged, &self.barcodes));
         let standing: Vec<_> = standing.collect();
         match standing[..] {
             [only] => Ok((fit, only.clone())),
@@ -666,11 +752,29 @@ impl<'a> DiscSearch<'a> {
 
 impl Representative {
     /// The one of these pressings, which fit alike, that stands for their album.
-    fn of(self, pressings: &[Candidate]) -> Option<&Candidate> {
+    fn of<'a>(
+        self,
+        pressings: &'a [Candidate],
+        logged: bool,
+        barcodes: &BTreeSet<&str>,
+    ) -> Option<&'a Candidate> {
         let alike = Ok(Fit::Exact);
+        let preference = |of: &Candidate| {
+            let cd = of.formats.iter().any(|format| format.contains("CD"));
+            let barcode = of.barcode.as_deref().is_some_and(|code| {
+                barcodes
+                    .iter()
+                    .any(|other| other.trim_start_matches('0') == code.trim_start_matches('0'))
+            });
+            (of.missing_audio(), logged && !cd, logged && !barcode)
+        };
         let pressings = pressings.iter();
         match self {
-            Self::Earliest => pressings.min_by(|a, b| rank(alike, a).cmp(&rank(alike, b))),
+            Self::Earliest => pressings.min_by(|a, b| {
+                preference(a)
+                    .cmp(&preference(b))
+                    .then_with(|| rank(alike, a).cmp(&rank(alike, b)))
+            }),
         }
     }
 }

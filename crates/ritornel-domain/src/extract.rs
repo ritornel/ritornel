@@ -1,4 +1,4 @@
-//! Extractor 5: turns one stored payload into claims. See "Extraction and
+//! Extractor 7: turns one stored payload into claims. See "Extraction and
 //! normalization" in docs/internals/identity.md.
 //!
 //! The tag names are the ones MusicBrainz Picard and beets write, taken
@@ -21,7 +21,7 @@ use crate::identify::as_written;
 use crate::payload::{Payload, Tag};
 
 /// The version of this extractor. Claims are rebuilt when it changes.
-pub const EXTRACTOR_VERSION: i64 = 6;
+pub const EXTRACTOR_VERSION: i64 = 7;
 
 /// The kind of entity a claim describes. It is never a pointer to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +113,16 @@ pub struct Claim {
 mod names {
     pub(super) const TITLE: &[&str] = &["TITLE", "TIT2", "TT2", "\u{a9}nam"];
     pub(super) const ARTIST: &[&str] = &["ARTIST", "TPE1", "TP1", "\u{a9}ART"];
+    pub(super) const PERFORMER: &[&str] =
+        &["PERFORMER", "TXXX:PERFORMER", "com.apple.iTunes:PERFORMER"];
+    pub(super) const CONDUCTOR: &[&str] = &[
+        "CONDUCTOR",
+        "TPE3",
+        "TP3",
+        "TXXX:CONDUCTOR",
+        "com.apple.iTunes:CONDUCTOR",
+    ];
+    pub(super) const COMPOSER: &[&str] = &["COMPOSER", "TCOM", "TCM", "©wrt"];
     pub(super) const ARTISTS: &[&str] = &["ARTISTS", "TXXX:ARTISTS", "com.apple.iTunes:ARTISTS"];
     pub(super) const ARTIST_SORT: &[&str] = &["ARTISTSORT", "TSOP", "TSP", "soar"];
     pub(super) const ALBUM: &[&str] = &["ALBUM", "TALB", "TAL", "\u{a9}alb"];
@@ -567,6 +577,14 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
         tags,
     );
 
+    for (field, names) in [
+        ("performer", names::PERFORMER),
+        ("conductor", names::CONDUCTOR),
+        ("composer", names::COMPOSER),
+    ] {
+        metadata(TrackAppearance, field, owned(values(payload, names)), tags);
+    }
+
     // An MP4 `trkn` or `disk` atom is read as two tags, the number and
     // then the total. The others hold `3` or `3/12`.
     let track = values(payload, names::TRACK);
@@ -754,6 +772,10 @@ pub struct Facts {
     pub title_inferred: Option<String>,
     /// The artist tag's values: one string, or one per value.
     pub artist: Vec<String>,
+    /// Performers and conductors named in the tags.
+    pub performers: Vec<String>,
+    /// Composers named in the tags.
+    pub composers: Vec<String>,
     /// The values of a multi-valued `ARTISTS` tag.
     pub artists: Vec<String>,
     /// The artist's sort name.
@@ -824,6 +846,11 @@ impl Facts {
             title: one("title"),
             title_inferred: all(false, "title", Source::Inferred).into_iter().next(),
             artist: tag("artist"),
+            performers: tag("performer")
+                .into_iter()
+                .chain(tag("conductor"))
+                .collect(),
+            composers: tag("composer"),
             artists: tag("artists"),
             artist_sort: one("artist_sort"),
             artist_mbids: id("mb_artist"),
