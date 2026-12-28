@@ -235,6 +235,12 @@ impl Catalog {
             .run_explicit(request, cancel, ExplicitMode::Resolve)
     }
 
+    /// Has a resolution that is under way end soon, and none begin that no job asked for.
+    /// What it was for is found again at the next start.
+    pub fn stop_resolving(&self) {
+        self.resolver.stop_resolving();
+    }
+
     pub fn rebuild_display(&self, request: WriteRequest) -> Result<(Written, Resolved), Error> {
         self.resolver
             .run_explicit(request, None, ExplicitMode::RebuildDisplay)?

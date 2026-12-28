@@ -7,6 +7,7 @@
 //! run over an unchanged library asks for no change.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::hash::Hash;
 
 /// The version of how claims become releases, discs and credits, beside
@@ -26,7 +27,7 @@ use crate::library::{
 };
 use crate::normalize::{NORMALIZER_VERSION, core, normalize, normalize_by};
 use crate::reconcile::{self, ArtistRef, ArtistRows, CopiedTrack, NameIds};
-use crate::resolve::{Policy, RecKey, fold};
+use crate::resolve::{Folded, Policy, RecKey, fold};
 
 /// The name of the album artist of an album whose tracks have different
 /// artists and no album artist tag.
@@ -1112,10 +1113,24 @@ fn dated(value: Option<String>) -> (Option<String>, Option<i64>) {
 /// to preserve identity across changes. Run on a library it has just
 /// resolved, it reports no change.
 pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
+    let Ok(resolution) = resolve_unless::<Infallible>(library, policy, &|| Ok(()));
+    resolution
+}
+
+/// As [`resolve`], unless `check` fails, which is asked before each file. A large
+/// library takes many seconds, and nearly all of them go into comparing files.
+pub fn resolve_unless<E>(
+    library: &Library,
+    policy: &Policy,
+    check: &dyn Fn() -> Result<(), E>,
+) -> Result<Resolution, E> {
     let implied = crate::discs::apply(library, policy);
     let library = implied.as_ref().unwrap_or(library);
-    let folded = fold(library, policy);
+    Ok(form(library, fold(library, policy, check)?))
+}
 
+/// Forms the catalog of a library whose files are bound to these recordings.
+fn form(library: &Library, folded: Folded) -> Resolution {
     let rec_canon = |row: RecordingKey| follow_merge(&library.recording_merges, row);
     let track_canon = |row: TrackKey| follow_merge(&library.track_merges, row);
     let release_canon = |row: ReleaseKey| follow_merge(&library.release_merges, row);

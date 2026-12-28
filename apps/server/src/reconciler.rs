@@ -215,9 +215,12 @@ async fn join(core: &Arc<Core>, policy: &Arc<Policy>) {
             Ok(!server.running("scan")? && reconciliation::reconcile(library, &policy)?)
         })
     });
-    let joined = async { done.await.flatten().transpose() };
-    if let Err(error) = joined.await {
-        warn!(%error, "artists and albums could not be joined by their matches");
+    match done.await.flatten() {
+        // The server is stopping, and the next start looks again.
+        None | Some(Ok(_) | Err(Error::WriterStopped)) => {}
+        Some(Err(error)) => {
+            warn!(%error, "artists and albums could not be joined by their matches");
+        }
     }
 }
 
@@ -324,5 +327,25 @@ pub(crate) async fn run(core: Arc<Core>, policy: Arc<Policy>) {
     while running.join_next().await.is_some() {}
     if let Err(error) = identifying::store_decided(&core).await {
         warn!(%error, "what albums were identified as could not be stored");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_ends_a_look_that_is_left_to_the_next_start() {
+        let policy = Arc::new(Policy::shipped().unwrap());
+        for stops in [false, true] {
+            let (core, _scratch) = crate::testing::core();
+            crate::testing::create_library(&core);
+            if stops {
+                core.begin_shutdown();
+            }
+            join(&core, &policy).await;
+            let left = core.with_library(|_, library| library.unreconciled(&policy));
+            assert_eq!(left.unwrap().unwrap().is_some(), stops);
+        }
     }
 }

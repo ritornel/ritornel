@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::Duration;
 
@@ -108,6 +109,8 @@ impl Drop for WorkerAliveGuard {
 
 struct ResolverShared {
     store: Arc<ritornel_store::LibraryStore>,
+    /// Whether what takes long is to end, as the server is stopping.
+    stopping: AtomicBool,
     resident: Mutex<Option<ResidentCatalog>>,
     control: Mutex<Control>,
     wake_worker: Condvar,
@@ -117,6 +120,13 @@ struct ResolverShared {
 }
 
 impl ResolverShared {
+    fn check(&self) -> Result<(), Error> {
+        match self.stopping.load(Ordering::Relaxed) {
+            true => Err(Error::WriterStopped),
+            false => Ok(()),
+        }
+    }
+
     fn ctrl(&self) -> Result<MutexGuard<'_, Control>, Error> {
         self.control.lock().map_err(|_| Error::WriterPanicked)
     }
@@ -152,6 +162,7 @@ impl ResolverHandle {
         let wm = store.read(watermarks).unwrap_or_default();
         let shared = Arc::new(ResolverShared {
             store,
+            stopping: AtomicBool::new(false),
             resident: Mutex::new(None),
             control: Mutex::new(Control {
                 worker_alive: true,
@@ -201,6 +212,15 @@ impl ResolverHandle {
         {
             let _ = handle.join();
         }
+    }
+
+    /// Fails once [`Catalog::stop_resolving`](crate::Catalog::stop_resolving) was called.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.shared.check()
+    }
+
+    pub(super) fn stop_resolving(&self) {
+        self.shared.stopping.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn store(&self) -> &Arc<ritornel_store::LibraryStore> {
@@ -442,7 +462,10 @@ fn sync_resident<'a>(
     guard: &'a mut Option<ResidentCatalog>,
 ) -> Result<&'a mut ResidentCatalog, Error> {
     match guard {
-        None => Ok(guard.insert(ResidentCatalog::hydrate(&shared.store, shared.artists)?)),
+        None => {
+            shared.check()?;
+            Ok(guard.insert(ResidentCatalog::hydrate(&shared.store, shared.artists)?))
+        }
         Some(state) => {
             let (_, _, rehydrated) = state.sync_durable(&shared.store)?;
             #[cfg(feature = "test-helpers")]
@@ -603,7 +626,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     ctrl.last_resolved = outcome.as_ref().map_or(Resolved::default(), |(_, r)| *r);
                 }
                 Err(err) => {
-                    if reply.is_none() {
+                    if reply.is_none() && !matches!(err, Error::WriterStopped) {
                         tracing::error!(%err, "background catalog projection failed");
                     }
                     ctrl.last_failed_cycle = ctrl.cycle;
@@ -670,7 +693,12 @@ fn run_projection_cycle(
             return Ok(None);
         }
 
-        let resolution = ritornel_domain::resolve(&state.library, policy);
+        // A job has its own word for a stop, and may be cancelled too.
+        let check = || match &job.cancel {
+            Some(cancel) => cancel.check(),
+            None => shared.check(),
+        };
+        let resolution = ritornel_domain::resolve_unless(&state.library, policy, &check)?;
         let plan = Plan::build(
             resolution,
             &state.library,

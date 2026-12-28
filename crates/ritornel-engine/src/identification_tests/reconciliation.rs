@@ -332,6 +332,21 @@ mod disc_sets {
     }
 
     #[tokio::test]
+    async fn stop_leaves_a_look_to_the_next_start() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        let (policy, revision) = (attaching(""), rig.revision());
+        rig.library.stop_resolving();
+        assert!(matches!(
+            reconcile(&rig.library, &policy),
+            Err(crate::Error::WriterStopped)
+        ));
+        assert_eq!(rig.revision(), revision);
+        restart(&mut rig);
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    #[tokio::test]
     async fn other_rules_have_a_start_look_again() {
         let mut rig = folders([MAIN, BONUS], "Night Side").await;
         assert!(join(&rig));

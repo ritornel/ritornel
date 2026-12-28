@@ -353,6 +353,7 @@ impl ResidentCatalog {
         &self,
         mut sets: Vec<StoredSet>,
         policy: &Policy,
+        check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<Vec<StoredSet>, Error> {
         sets.retain(|set| set.in_force(&self.library).is_some());
         if sets.is_empty() {
@@ -367,7 +368,7 @@ impl ResidentCatalog {
         }
         let mut library = self.library.clone();
         reset_answers_for_undo(&mut library, &self.base_facts, &decisions, &HashSet::new())?;
-        let resolved = ritornel_domain::resolve(&library, policy);
+        let resolved = ritornel_domain::resolve_unless(&library, policy, check)?;
         let on = resolved_releases_by_item(&resolved, &library);
         sets.retain(|set| {
             let set = set.in_force(&library);
@@ -437,21 +438,23 @@ impl Catalog {
     /// shown is not what the files say, which is for the next change of those.
     ///
     /// `looked_at` is what [`Catalog::unreconciled`] said before the sets were looked for.
-    /// What was stored since then is left for the next time.
+    /// What was stored since then is left for the next time. So is all of it once
+    /// [`Catalog::stop_resolving`] was called, with [`Error::WriterStopped`].
     pub fn reconcile(&self, found: Vec<StoredSet>, looked_at: Looked) -> Result<bool, Error> {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
         let (found, parted, regroups) = self.resolver.with_resident(|resident| {
             let library = &resident.library;
-            let resolved = ritornel_domain::resolve(library, &policy);
+            let check = || self.resolver.check();
+            let resolved = ritornel_domain::resolve_unless(library, &policy, &check)?;
             let on = resolved_releases_by_item(&resolved, library);
             let parted = library
                 .disc_sets
                 .iter()
                 .filter(|set| !is_one_release(set, &on));
             let parted: Vec<DiscSet> = parted.cloned().collect();
-            let found = resident.effective_sets(found, &policy)?;
+            let found = resident.effective_sets(found, &policy, &check)?;
             let plan = Plan::new(resolved, library, &resident.shown, policy.version);
             Ok((found, parted, plan.regroups()))
         })?;
@@ -484,6 +487,7 @@ impl Catalog {
             let gone: BTreeSet<i64> = gone.iter().copied().chain(replaced).collect();
             Ok((new, gone))
         })?;
+        self.resolver.check()?;
         let request = WriteRequest {
             method: "library.reconcile",
             command: None,
