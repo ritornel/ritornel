@@ -471,6 +471,9 @@ const SAME_PICTURE: &str = "status = 'pending'
       FROM artwork_offer WHERE rowid = ?1)";
 
 /// The release of this row, with its match.
+///
+/// This and [`record_with_links`] run for each of thousands. Their joins are by `+?`, as
+/// SQLite would compile one by a plain `?` again each time it comes from the cache.
 fn album(
     connection: &Connection,
     release: i64,
@@ -482,7 +485,7 @@ fn album(
             "SELECT r.public_uuid, coalesce(c.display_text, '') AS artist,
                     coalesce(r.display_title, '') AS title
              FROM release r LEFT JOIN artist_credit c ON c.id = r.display_artist_credit_id
-             WHERE r.id = ?1",
+             WHERE r.id = +?1",
         )?
         .query_row([release], |row| {
             Ok(SubjectState {
@@ -586,7 +589,7 @@ fn record_with_links(
          FROM artwork_lookup l
          LEFT JOIN artwork_offer o USING (subject_kind, subject_key, source, key_kind, lookup_key)
          LEFT JOIN image p ON p.id = o.image_id
-         WHERE l.subject_kind = ?1 AND l.subject_key = ?2
+         WHERE l.subject_kind = +?1 AND l.subject_key = +?2
          ORDER BY l.source, l.key_kind, l.lookup_key, o.source_order",
     )?;
     let mut stored = stored.query((stored_by.0, &stored_by.1))?;
@@ -640,7 +643,7 @@ fn record_with_links(
         .prepare_cached(
             "SELECT d.override_own, d.source, d.reference, d.edition_unsure, p.public_uuid
              FROM artwork_display d LEFT JOIN image p ON p.id = d.image_id AND d.source <> ?3
-             WHERE d.subject_kind = ?1 AND d.subject_key = ?2",
+             WHERE d.subject_kind = +?1 AND d.subject_key = +?2",
         )?
         .query_row((stored_by.0, stored_by.1, OWN), |row| {
             let shown = match row.get::<_, Option<_>>("public_uuid")? {
@@ -1585,5 +1588,110 @@ impl Catalog {
                 .filter_map(Result::transpose)
                 .collect::<Result<_, _>>()?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use ritornel_store::{SystemClock, migrate};
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    use super::*;
+
+    /// Twenty releases and twenty artists, each with a stored answer and a picture.
+    fn pictured() -> Connection {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate::run(&mut connection, migrate::LIBRARY, &SystemClock).unwrap();
+        let rows = "
+            CREATE TEMP TABLE subject AS
+              WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 40)
+              SELECT id, iif(id <= 20, 'release', 'artist') AS kind,
+                     iif(id <= 20, 'album_cover', 'artist_portrait') AS role,
+                     unhex(printf('%032x', id)) AS uuid
+              FROM n;
+            INSERT INTO entity (id, kind, public_uuid, rev) SELECT id, kind, uuid, 1 FROM subject;
+            INSERT INTO release (id, public_uuid, release_group_id, rev)
+              SELECT id, uuid, 1, 1 FROM subject WHERE kind = 'release';
+            INSERT INTO artist (id, public_uuid, rev)
+              SELECT id, uuid, 1 FROM subject WHERE kind = 'artist';
+            INSERT INTO artist_key (key_kind, key_value, artist_id, rev)
+              SELECT 'mbid', printf('00000000-0000-4000-8000-%012x', id), id, 1
+              FROM subject WHERE kind = 'artist';";
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        connection.execute_batch(rows).unwrap();
+        let subjects = (1..=40).map(|id| {
+            let role = if id <= 20 {
+                ArtworkRole::Cover
+            } else {
+                ArtworkRole::Portrait
+            };
+            let subject = SubjectRow { role, id };
+            (id, role.name(), subject.of(&connection).unwrap().key())
+        });
+        for (id, role, key) in subjects {
+            let stored = [
+                "INSERT INTO artwork_lookup (subject_kind, subject_key, entity_id, source, key_kind,
+                   lookup_key, outcome, asked_at_ms, rev)
+                 VALUES (?2, ?3, ?1, 'fake', 'barcode', '1', 'there', 1, 1)",
+                "INSERT INTO artwork_offer (subject_kind, subject_key, entity_id, source, key_kind,
+                   lookup_key, reference, source_order, edition_unsure, cassette_only, status,
+                   updated_at_ms, rev)
+                 VALUES (?2, ?3, ?1, 'fake', 'barcode', '1', 'one', 0, 0, 0, 'pending', 1, 1)",
+                "INSERT INTO artwork_display (subject_kind, subject_key, entity_id, image_id,
+                   source, reference, edition_unsure, shown_at_ms, rev)
+                 VALUES (?2, ?3, ?1, 1, 'fake', 'one', 0, 1, 1)",
+            ];
+            for sql in stored {
+                connection.execute(sql, (id, role, &key)).unwrap();
+            }
+        }
+        connection
+    }
+
+    #[test]
+    fn subjects_are_found_by_key_with_statements_compiled_once() {
+        let mut connection = pictured();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&ran);
+        let tell = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(statement, _) = event {
+                let of = |status| statement.get_status(status);
+                let costs = (
+                    of(StatementStatus::RePrepare),
+                    of(StatementStatus::FullscanStep),
+                );
+                told.lock()
+                    .unwrap()
+                    .push((statement.sql().into_owned(), costs));
+            }
+        };
+        connection
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(tell))
+            .unwrap();
+        for id in 1..=40 {
+            let state = if id <= 20 {
+                album(&connection, id, CoverMatch::default()).unwrap()
+            } else {
+                let role = ArtworkRole::Portrait;
+                SubjectState {
+                    of: SubjectRow { role, id }.of(&connection).unwrap(),
+                    known_by: KnownBy::Artist(None),
+                    own_art: OwnArt::None,
+                }
+            };
+            let record = record_with_links(&connection, state, None).unwrap();
+            assert_eq!(record.answers.len(), 1);
+            assert_eq!(record.ids.len(), usize::from(id > 20));
+        }
+        let ran = ran.lock().unwrap();
+        assert!(ran.len() >= 40 * 2, "{ran:#?}");
+        for (sql, costs) in &*ran {
+            assert_eq!(*costs, (0, 0), "compiled again or scanned: {sql}");
+        }
     }
 }
