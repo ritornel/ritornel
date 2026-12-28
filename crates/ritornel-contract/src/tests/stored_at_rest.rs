@@ -24,10 +24,10 @@ use crate::{
     Answered, AnsweredCandidate, ArtworkChosen, AutoTrigger, Awake, BackupReason, CommandId,
     DeviceChoice, DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget,
     Format, HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
-    LibrarySettingsSet, ListKind, LookupDone, MatchChosen, MatchRefused, MatchUndone, Permission,
-    PlaybackChanged, PlaybackMoveParams, Predicate, Query, RatingSet, Receipt, ScanSummary,
-    SourceAdded, SpotifyStream, SyncActionErrorCode, SyncActionReason, SyncRunErrorCode,
-    SyncStepName, SyncSummary, TokenRole, TranscodeOutcome,
+    ListKind, LookupDone, MatchChosen, MatchRefused, MatchUndone, Permission, PlaybackChanged,
+    PlaybackMoveParams, Predicate, Query, RatingSet, Receipt, ScanSummary, SourceAdded,
+    SpotifyStream, SyncActionErrorCode, SyncActionReason, SyncRunErrorCode, SyncStepName,
+    SyncSummary, TokenRole, TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`]. Opening the word
@@ -51,7 +51,8 @@ use crate::{
 /// The answers of the contract-21 decisions about a match are new, and so is
 /// that of contract 23 about a cover, so none was kept before in another shape.
 /// The contract-24 `match` predicate is list-only. No stored device rule can use it.
-const EXPECTED_DIGEST: &str = "29424b0c4ee3d1d67e6feedf4a421dfa66f5eea8c3e6ab5f932495e7c295c141";
+/// Contract 25 has no `library.setSettings`, so its stored results are never read.
+const EXPECTED_DIGEST: &str = "3f8fe06e8e36eda1f75570d57f6b680a1742e0d47cdaa0563e6253f69c75146c";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -87,7 +88,6 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     ImportReport => "`report.json` and `applied.json` of an import run in the data directory",
     JobState => "`job.state` in server.db, as `JobState::as_str` spells it",
     LibraryCreated => "a stored command result",
-    LibrarySettingsSet => "a stored command result",
     ListKind => "`sync_rule.query_json` in library.db, as a saved query's list",
     LookupDone => "a stored command result",
     MatchChosen => "a stored command result",

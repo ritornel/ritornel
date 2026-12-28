@@ -15,7 +15,7 @@ use crate::session::Session;
 impl Core {
     /// Last.fm, if wired for this run.
     pub(crate) fn lastfm(&self) -> Option<&Lastfm> {
-        self.services.providers.lastfm.as_ref()
+        self.registry().lastfm.as_ref()
     }
 
     /// Wakes the scrobbler: a play that counts may be due.
@@ -572,6 +572,7 @@ mod enabled {
             // Signed in again to the same account, the plays waiting go.
             if account.is_some() {
                 self.wake_scrobbler();
+                self.provider_hints().changed();
             }
             Ok(SignInFinished {
                 receipt: receipt(
@@ -622,6 +623,9 @@ mod enabled {
                 lastfm.clear_refused();
             }
             drop(change);
+            if changed.now {
+                self.provider_hints().changed();
+            }
             Ok(SignedOut {
                 receipt: receipt(params.command_id, ReceiptStatus::Done),
                 was_signed_in: changed.found,
@@ -714,6 +718,7 @@ mod enabled {
             drop(change);
             if changed_now {
                 self.wake_scrobbler();
+                self.provider_hints().changed();
             }
             Ok(ScrobblingSet {
                 receipt: receipt(params.command_id, ReceiptStatus::Done),
@@ -1690,9 +1695,12 @@ mod tests {
         sign_in_as("another", "k2");
         let mut on_b = key(0x62);
         on_b["on"] = json!(true);
+        core.provider_hints().take_owed();
         call_async(&core, &cli, "lastfm.setScrobbling", on_b)
             .await
             .unwrap();
+        // `providers.list` says whether it scrobbles.
+        assert!(core.provider_hints().take_owed());
         let status_b = call(&core, &cli, "lastfm.status", json!({})).unwrap();
         assert_eq!(status_b["waitingForImportSinceAtMs"], json!(restored_at));
         assert_eq!(status_b["import"]["nextAtMs"], json!(restored_at));

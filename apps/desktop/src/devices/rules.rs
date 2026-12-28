@@ -43,7 +43,10 @@ pub(super) struct Found {
     failed: Option<String>,
     /// What the hits are for.
     text: String,
-    asking: Option<Task<()>>,
+    /// Whether the first is added once what is typed is answered.
+    adds_first: bool,
+    /// The search for what is typed, until it is answered.
+    pub(super) asking: Option<Task<()>>,
 }
 
 #[derive(Clone)]
@@ -614,14 +617,13 @@ impl DevicesPage {
             return;
         }
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        let net = self.devices.read(cx).net().cloned();
+        let Some(net) = net.filter(|_| !text.is_empty()) else {
             self.found = Found::default();
             cx.notify();
             return;
-        }
-        let Some(net) = self.devices.read(cx).net().cloned() else {
-            return;
         };
+        self.found.adds_first = false;
         self.found.asking = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             let client = std::sync::Arc::clone(&net.client);
@@ -634,14 +636,19 @@ impl DevicesPage {
                 .spawn(async move { client.call::<LibrarySearch>(&params).await })
                 .await;
             this.update(cx, |page, cx| {
+                page.found.asking = None;
                 page.found.text = text;
+                page.found.hits.clear();
+                page.found.failed = None;
                 match answer {
-                    Ok(Ok(results)) => {
-                        page.found.hits = hits(results);
-                        page.found.failed = None;
-                    }
+                    Ok(Ok(results)) => page.found.hits = hits(results),
                     Ok(Err(error)) => page.found.failed = Some(words::refusal(&error)),
                     Err(error) => page.found.failed = Some(error.to_string()),
+                }
+                // Not while more is being composed, which says nothing until it is committed.
+                let is_all = page.field.read(cx).text().trim() == page.found.text;
+                if std::mem::take(&mut page.found.adds_first) && is_all {
+                    page.add_first_found(cx);
                 }
                 cx.notify();
             })
@@ -649,7 +656,20 @@ impl DevicesPage {
         }));
     }
 
+    /// Looks again in a session that has just begun, and forgets what the last one found.
+    pub(super) fn find_again(&mut self, cx: &mut Context<Self>) {
+        let text = self.field.read(cx).committed_text().to_string();
+        self.find(text, cx);
+    }
+
+    /// Adds the first of what is found for the text as it is now, once that is known.
     pub(super) fn add_first_found(&mut self, cx: &mut Context<Self>) {
+        self.found.adds_first = self.found.asking.is_some();
+        if self.found.adds_first {
+            self.found.hits.clear();
+            cx.notify();
+            return;
+        }
         let (Some(hit), Some((_, Typing::Find(role)))) =
             (self.found.hits.first().cloned(), self.typing)
         else {
@@ -689,7 +709,8 @@ impl DevicesPage {
             let kept = hit.clone();
             ritornel_ui::reveal_focus(
                 div()
-                    .id(("found", at))
+                    // By what it is, so that a press is not taken over by what replaces it.
+                    .id(SharedString::from(format!("found-{:?}", hit.is)))
                     .debug_selector(move || format!("found-{at}"))
                     .flex()
                     .items_center()
@@ -721,6 +742,7 @@ impl DevicesPage {
             )
         });
         let note = match (&found.failed, none) {
+            _ if found.adds_first => Some(("Searching…".to_owned(), theme::dim())),
             (Some(why), _) => Some((why.clone(), theme::fail_text())),
             (None, true) => Some((format!("Nothing is called “{}”.", found.text), theme::dim())),
             (None, false) => None,

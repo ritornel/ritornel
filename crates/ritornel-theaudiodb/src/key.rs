@@ -13,6 +13,10 @@ pub const KEY_VARIABLE: &str = "RITORNEL_THEAUDIODB_KEY";
 /// else.
 pub const KEY_FILE: &str = "theaudiodb.key";
 
+/// The file in the data directory that the server keeps the key in when a call sets
+/// it.
+pub const TOKEN_FILE: &str = "theaudiodb.token";
+
 /// The key that this build was given, or empty.
 const BUILT_IN: &str = match option_env!("RITORNEL_THEAUDIODB_KEY") {
     Some(key) => key,
@@ -27,8 +31,13 @@ const FREE: &str = "123";
 pub struct Key(Option<Secret>);
 
 impl Key {
-    /// Finds the key: in the environment, else in [`KEY_FILE`] in `data_dir`, else
-    /// the one that this build was given, else the free one. So a listener's own
+    /// This key, if it can be one.
+    pub fn new(text: &str) -> Result<Self, Error> {
+        Self(Secret::new(text)).checked()
+    }
+
+    /// Finds the key: in the environment, else in [`KEY_FILE`] or [`TOKEN_FILE`] in
+    /// `data_dir`, else the one that this build was given, else the free one. So a listener's own
     /// goes before what is built in. An error is about a file or a key that cannot
     /// be used, and never says what the key is.
     pub fn find(env: impl Fn(&str) -> Option<String>, data_dir: &Path) -> Result<Self, Error> {
@@ -40,7 +49,10 @@ impl Key {
         env: impl Fn(&str) -> Option<String>,
         data_dir: &Path,
     ) -> Result<Self, Error> {
-        let given = Secret::find(KEY_VARIABLE, KEY_FILE, env, data_dir)?;
+        let given = match Secret::find(KEY_VARIABLE, KEY_FILE, &env, data_dir)? {
+            Some(given) => Some(given),
+            None => Secret::find(KEY_VARIABLE, TOKEN_FILE, &env, data_dir)?,
+        };
         Self(given.or_else(|| Secret::new(built_in))).checked()
     }
 
@@ -77,10 +89,12 @@ mod tests {
         assert_eq!(found("", false), "123");
         assert_eq!(found("built-in", false), "built-in");
         use std::io::Write;
-        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        file.write_all(b"file\n").unwrap();
-        file.persist(dir.path().join(KEY_FILE)).unwrap();
-        assert_eq!(found("built-in", false), "file");
+        for (name, text) in [(TOKEN_FILE, "call"), (KEY_FILE, "file")] {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            file.persist(dir.path().join(name)).unwrap();
+            assert_eq!(found("built-in", false), text);
+        }
         assert_eq!(found("built-in", true), "env");
     }
 

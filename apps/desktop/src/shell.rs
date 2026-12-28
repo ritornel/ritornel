@@ -42,7 +42,7 @@ use crate::upnext::{self, UpNextCard};
 use crate::wall::{
     Choice, OpenAlbum, PLAYER_BAR, Subject, TITLE_BAR, TileRow, Visit, Wall, WallKind,
 };
-use ritornel_contract::{Id, SkipDirection};
+use ritornel_contract::{Id, LibrarySubject, SkipDirection};
 
 /// Where a cover is going, known once the page it goes to is ready.
 enum Target {
@@ -138,6 +138,17 @@ impl Page {
             Self::Album { album, .. } => album.read(cx).is_gone(),
             Self::Artist { artist, .. } => artist.read(cx).is_gone(),
             _ => false,
+        }
+    }
+
+    /// The album or artist it is about.
+    fn subject(&self, cx: &gpui::App) -> Option<LibrarySubject> {
+        match self {
+            Self::Album { album, .. } => Some(album.read(cx).subject()),
+            Self::Artist { artist, .. } => Some(LibrarySubject::Artist {
+                id: artist.read(cx).artist_id.into(),
+            }),
+            _ => None,
         }
     }
 
@@ -708,6 +719,8 @@ impl Shell {
         cx.set_global(crate::menu::Here(here));
         cx.set_global(crate::menu::AppLink(link.clone()));
         crate::platform::main_window(window);
+        let subject = pages.current().subject(cx);
+        link.update(cx, |link, cx| link.focus(subject, cx));
         Self {
             link,
             wall,
@@ -1095,6 +1108,12 @@ impl Shell {
             .update(cx, |player, cx| player.toggle_card(open, cx));
     }
 
+    /// Tells the hub whose page is on screen.
+    fn focus_page(&self, cx: &mut gpui::App) {
+        let subject = self.pages.current().subject(cx);
+        self.link.update(cx, |link, cx| link.focus(subject, cx));
+    }
+
     /// The page open now, as drawn.
     fn shown(&self) -> Shown {
         Shown::of(self.pages.current(), &self.history)
@@ -1118,6 +1137,7 @@ impl Shell {
         let now = self.shown();
         left.seen(false, cx);
         now.seen(true, cx);
+        self.focus_page(cx);
         if let Shown::Devices(devices) = &left {
             self.left_devices = Some(devices.clone());
         }
@@ -1234,6 +1254,7 @@ impl Shell {
             page.detach_events();
         }
         let pages = std::mem::replace(&mut self.pages, History::new(Page::NotBuilt(Tab::Today)));
+        self.focus_page(cx);
         let library = self.library.clone();
         let collections = std::mem::take(&mut self.collections);
         let history_visit = self.history_visit.clone();
@@ -1273,6 +1294,7 @@ impl Shell {
             detour: false,
         });
         self.arrival = Arrival::settled();
+        self.focus_page(cx);
         cx.notify();
     }
 
@@ -1300,6 +1322,7 @@ impl Shell {
         self.restore_wall(cx);
         let now = self.shown();
         now.seen(true, cx);
+        self.focus_page(cx);
         if !now.bannered() && !self.tints.is_empty() && self.ebbing.is_none() {
             self.ebbing = Some(Instant::now());
         }
@@ -5533,6 +5556,8 @@ pub(crate) mod reopen_tests {
         pub(crate) wall_albums: Option<(Id, usize)>,
         /// Index returned by `albums.locate`.
         pub(crate) locate_index: Option<u64>,
+        /// Whether `focus` fails.
+        refuses_focus: bool,
     }
 
     impl Default for LibraryState {
@@ -5543,6 +5568,7 @@ pub(crate) mod reopen_tests {
                 albums: HashMap::new(),
                 wall_albums: None,
                 locate_index: None,
+                refuses_focus: false,
             }
         }
     }
@@ -5639,6 +5665,15 @@ pub(crate) mod reopen_tests {
                     }))
                 }
                 "tracks.list" => Ok(empty_tracks_list_json(state.revision)),
+                "server.hello" => Ok(json!(crate::history::tests::descriptor_with_contract(
+                    ServerRole::Hub,
+                    ritornel_contract::CONTRACT_VERSION,
+                    None,
+                ))),
+                "focus" if state.refuses_focus => {
+                    Err(RpcError::new(ErrorCode::Unavailable, "the hub is away"))
+                }
+                "focus" => Ok(json!({})),
                 "events.unsubscribe" => Ok(json!({
                     "playerId": params.get("playerId"),
                     "topics": params.get("topics"),
@@ -5749,6 +5784,72 @@ pub(crate) mod reopen_tests {
         let state = cx.update(|cx| AppState::new(link.clone(), cx));
         connect_link(&link, net, cx);
         (state, fake)
+    }
+
+    #[gpui::test]
+    fn page_on_screen_is_what_the_hub_is_told(cx: &mut gpui::TestAppContext) {
+        let (state, fake) = setup_hub(LibraryId::from(Id::from_bytes([1; 16])), cx);
+        let net = state.link.read_with(cx, |link, _| link.net());
+        let net = net.unwrap_or_else(|| unreachable!("a hub is connected"));
+        let hello = crate::net::rt().block_on(net.client.hello(&ritornel_contract::HelloParams {
+            presence: None,
+            name: "Test".to_owned(),
+            kind: ritornel_contract::ClientKind::Desktop,
+            version: "0.1.0".to_owned(),
+            contract_version: ritornel_contract::CONTRACT_VERSION,
+            min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
+        }));
+        assert!(hello.is_ok());
+        let (artist, album) = (Id::from_bytes([2; 16]), Id::from_bytes([3; 16]));
+        fake.edit(|s| {
+            s.artists.insert(artist, "Invented Artist".into());
+            s.albums.insert(album, (artist, "Invented Album".into()));
+        });
+        let told = |fake: &FakeLibrary| -> Vec<Value> {
+            let asked = fake.asked.0.lock();
+            let asked = asked.unwrap_or_else(std::sync::PoisonError::into_inner);
+            let focus = asked.iter().filter(|(method, _)| method == "focus");
+            focus.map(|(_, params)| params["subject"].clone()).collect()
+        };
+        let album = json!({"type": "album", "id": ritornel_contract::ReleaseGroupId::from(album)});
+        let artist_said =
+            json!({"type": "artist", "id": ritornel_contract::ArtistId::from(artist)});
+
+        let (win, shell) = open_window(&state, cx);
+        let row = album_row(Id::from_bytes([3; 16]), artist, "Invented Album");
+        let _ = cx.update_window(win.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| s.open_album(row, None, None, window, cx));
+        });
+        until(cx, "the album in view", |_| told(&fake) == [album.clone()]);
+        // Pages passed faster than the hub answers may go unsaid, but not the last.
+        let _ = cx.update_window(win.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| {
+                s.back(window, cx);
+                s.open_artist(artist, "Invented Artist".into(), window, cx);
+            });
+        });
+        until(cx, "the artist in view", |_| {
+            told(&fake).last() == Some(&artist_said)
+        });
+        // One that failed counts as unsaid, and is said again with the next.
+        fake.edit(|s| s.refuses_focus = true);
+        let count = told(&fake).len();
+        let (link, subject) = (
+            state.link.clone(),
+            ritornel_contract::LibrarySubject::Release {
+                id: Id::from_bytes([4; 16]).into(),
+            },
+        );
+        for asked in 1..=2 {
+            link.update(cx, |link, cx| link.focus(Some(subject), cx));
+            until(cx, "told again", |_| told(&fake).len() == count + asked);
+            flush_client(&net.client, cx);
+        }
+        fake.edit(|s| s.refuses_focus = false);
+        close_window(win, cx);
+        until(cx, "nothing in view", |_| {
+            told(&fake).last() == Some(&Value::Null)
+        });
     }
 
     #[gpui::test]

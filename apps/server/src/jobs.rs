@@ -74,6 +74,8 @@ pub struct Run {
     pub artwork: crate::ArtworkRun,
     /// What it asks for pictures of artists with.
     pub artist_keys: crate::ArtistKeys,
+    /// The credentials of providers that its environment has.
+    pub credential_variables: crate::CredentialVariables,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held
     /// open.
@@ -542,6 +544,30 @@ mod tests {
         );
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
         (session, job_id)
+    }
+
+    /// `library.coverage` is provisional until then, and nothing else tells.
+    #[test]
+    fn scan_that_changes_nothing_has_coverage_read_again() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let (session, _) = start_scan(&core, &root);
+        let is_provisional =
+            || call(&core, &session, "library.coverage", json!({}))["provisional"] == true;
+        let claimed = core.with_stores(|stores| stores.server().claim_job(id(5)).unwrap());
+        core.provider_hints().take_owed();
+        assert!(is_provisional());
+        let stop = Arc::new(AtomicBool::new(false));
+        scan_with(
+            &core,
+            claimed.flatten().unwrap(),
+            ScanSettings::default(),
+            &stop,
+            |_| {},
+        );
+        assert!(!is_provisional());
+        assert!(core.provider_hints().take_owed());
     }
 
     #[test]

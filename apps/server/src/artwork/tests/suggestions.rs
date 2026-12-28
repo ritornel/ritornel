@@ -70,8 +70,7 @@ async fn cover_of_the_suggested_release_may_be_of_another_edition() {
     assert_eq!(rig.shows(), archive(true));
     assert!(is_near(rig.colour(1).await, RED));
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
-    let fetched = json!([{"state": "fetched", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], fetched);
+    assert_eq!(crate::testing::states(&rig.covers()), "fetched 1");
     rig.stop().await;
 }
 
@@ -156,8 +155,7 @@ async fn cover_goes_once_the_setting_is_off() {
     rig.reopen(OFF, "").await;
     assert_eq!(rig.page(1).tile.image_id, None);
     assert_eq!(rig.keys(), ["names"]);
-    let off = json!([{"state": "lookups_off", "count": 1}]);
-    assert_eq!(rig.status()["kinds"][0]["states"], off);
+    assert_eq!(crate::testing::states(&rig.covers()), "off 1");
 }
 
 #[tokio::test]

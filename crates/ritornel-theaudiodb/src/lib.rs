@@ -30,7 +30,7 @@ use ritornel_source::{
 };
 use serde::Deserialize;
 
-pub use crate::key::{KEY_FILE, KEY_VARIABLE, Key};
+pub use crate::key::{KEY_FILE, KEY_VARIABLE, Key, TOKEN_FILE};
 
 /// Where the web service is, without the key that follows.
 const BASE_URL: &str = "https://www.theaudiodb.com/api/v1/json/";
