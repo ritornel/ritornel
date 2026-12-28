@@ -43,6 +43,8 @@ pub(super) struct Found {
     failed: Option<String>,
     /// What the hits are for.
     text: String,
+    /// Whether the first is added once what is typed is answered.
+    adds_first: bool,
     asking: Option<Task<()>>,
 }
 
@@ -619,6 +621,7 @@ impl DevicesPage {
             cx.notify();
             return;
         }
+        self.found.adds_first = false;
         let Some(net) = self.devices.read(cx).net().cloned() else {
             return;
         };
@@ -635,13 +638,15 @@ impl DevicesPage {
                 .await;
             this.update(cx, |page, cx| {
                 page.found.text = text;
+                page.found.hits.clear();
+                page.found.failed = None;
                 match answer {
-                    Ok(Ok(results)) => {
-                        page.found.hits = hits(results);
-                        page.found.failed = None;
-                    }
+                    Ok(Ok(results)) => page.found.hits = hits(results),
                     Ok(Err(error)) => page.found.failed = Some(words::refusal(&error)),
                     Err(error) => page.found.failed = Some(error.to_string()),
+                }
+                if page.found.adds_first {
+                    page.add_first_found(cx);
                 }
                 cx.notify();
             })
@@ -649,7 +654,12 @@ impl DevicesPage {
         }));
     }
 
+    /// Adds the first of what is found for the text as it is now, once that is known.
     pub(super) fn add_first_found(&mut self, cx: &mut Context<Self>) {
+        self.found.adds_first = self.found.text != self.field.read(cx).text().trim();
+        if self.found.adds_first {
+            return;
+        }
         let (Some(hit), Some((_, Typing::Find(role)))) =
             (self.found.hits.first().cloned(), self.typing)
         else {

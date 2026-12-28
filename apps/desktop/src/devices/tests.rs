@@ -8,7 +8,7 @@
 )]
 
 use ritornel_contract::{
-    CommandId, DeviceId, JobId, PlayId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
+    ArtistId, CommandId, DeviceId, JobId, PlayId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
 };
 
 use std::cell::RefCell;
@@ -41,7 +41,7 @@ use tokio::sync::mpsc;
 
 use super::model::{Doing, MainButton, Primary, Shown, View, Whose, badge, in_order, may_eject};
 use super::tiles::{self, Tile};
-use super::{Devices, DevicesPage, words};
+use super::{Devices, DevicesPage, Typing, words};
 use crate::link::Link;
 use crate::marks::Mark;
 use crate::net::Net;
@@ -591,6 +591,14 @@ impl Fake {
             "events.subscribe" | "events.unsubscribe" => json!({
                 "playerId": params.get("playerId"),
                 "topics": params.get("topics"),
+            }),
+            "library.search" => json!({
+                "artists": [{
+                    "artistId": ArtistId::from(id(params["text"].as_str().map_or(0, str::len) as u8)),
+                    "name": params["text"], "albumCount": 1, "trackCount": 1, "portrait": false,
+                }],
+                "albums": [], "tracks": [], "top": "artists",
+                "libraryRevision": 1, "catalogRevision": 1,
             }),
             "albums.list" | "artists.list" | "tracks.list" => json!({
                 "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1, "items": [],
@@ -7546,4 +7554,78 @@ fn read_only_skip_retags_chip_is_inert_while_filters_stay_active(cx: &mut TestAp
         stops_with_skip,
         "writable Skip retags must occupy one tab stop"
     );
+}
+
+/// Types `text` into the field that finds a rule to add, as a person would.
+fn type_to_find(open: &mut Open, text: &str) {
+    open.page.update_in(open.cx, |page, window, cx| {
+        if page.typing.is_none() {
+            page.type_into(Typing::Find(DeviceRole::InOrder), "", window, cx);
+        }
+        page.field
+            .update(cx, |field, cx| field.fill(text.to_owned(), cx));
+        page.find(text.to_owned(), cx);
+    });
+}
+
+fn press_enter(open: &mut Open) {
+    open.page.update(open.cx, |page, cx| page.entered(cx));
+}
+
+/// Settles until `done`: an answer is on its way for a moment after it was sent.
+fn settle_until(open: &mut Open, done: impl Fn(&mut Open) -> bool) {
+    let began = Instant::now();
+    while !done(open) {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the answer was never taken in"
+        );
+        open.settle();
+    }
+}
+
+#[gpui::test]
+fn enter_waits_for_the_answer_to_the_text_as_it_is(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Pocket")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    type_to_find(&mut open, "Moss");
+    settle_until(&mut open, |open| open.drawn("found-0"));
+
+    open.fake.hold("library.search", true);
+    type_to_find(&mut open, "Moss Arcade");
+    press_enter(&mut open);
+    open.settle();
+    assert!(open.fake.asked("devices.set").is_empty());
+
+    open.fake.hold("library.search", false);
+    settle_until(&mut open, |open| !open.fake.asked("devices.set").is_empty());
+    let added = open.fake.last("devices.set")["rules"].to_string();
+    let found = ArtistId::from(id("Moss Arcade".len() as u8)).to_string();
+    assert!(added.contains(&found), "{added}");
+    assert!(!open.drawn("found-0"));
+}
+
+#[gpui::test]
+fn enter_adds_nothing_once_a_search_failed_or_more_was_typed(cx: &mut TestAppContext) {
+    let fake = Fake::with(vec![player(1, "Pocket")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    type_to_find(&mut open, "Moss");
+    settle_until(&mut open, |open| open.drawn("found-0"));
+
+    let refused = refusal(ErrorCode::Unavailable, "");
+    open.fake.refuse("library.search", Some(refused));
+    type_to_find(&mut open, "Moss Arcade");
+    settle_until(&mut open, |open| !open.drawn("found-0"));
+    press_enter(&mut open);
+
+    open.fake.refuse("library.search", None);
+    type_to_find(&mut open, "Salt");
+    press_enter(&mut open);
+    type_to_find(&mut open, "Salt Road");
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
 }
