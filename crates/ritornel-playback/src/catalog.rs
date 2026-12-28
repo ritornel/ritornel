@@ -526,9 +526,9 @@ fn copies_of(library: &LibraryStore, appearance: Id, server: Id) -> Result<Vec<C
     Ok(ranked.into_iter().map(|(_, copy)| copy).collect())
 }
 
-/// The copies of the track `?1` on the server `?2`. `wanted` and what it
-/// succeeded bound the bindings read, by index: following every binding's
-/// redirect reads the whole library.
+/// The copies of the track `?1` on the server `?2`: the files bound to it or
+/// to a track merged into it, each found by index. Following every binding's
+/// redirect instead would read the whole library.
 pub(crate) const COPIES_SQL: &str = "WITH wanted(id) AS (
         SELECT coalesce(sx.successor_id, x.id) FROM track x
         LEFT JOIN entity_successor sx ON sx.entity_id = x.id
@@ -538,7 +538,6 @@ pub(crate) const COPIES_SQL: &str = "WITH wanted(id) AS (
            si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
            si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
     FROM placement a
-    LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
     JOIN source_item si ON si.id = a.source_item_id
     JOIN source_item_revision sr ON sr.id = si.current_revision_id
     JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -552,8 +551,7 @@ pub(crate) const COPIES_SQL: &str = "WITH wanted(id) AS (
       AND a.track_id IN (
         SELECT id FROM wanted UNION ALL
         SELECT o.entity_id FROM wanted w
-        JOIN entity_successor o ON o.successor_id = w.id)
-      AND coalesce(sta.successor_id, a.track_id) = (SELECT id FROM wanted)";
+        JOIN entity_successor o ON o.successor_id = w.id)";
 
 /// The copies of an appearance on `server`, best first, each with the
 /// [`Candidate`] metrics it was ranked by.
@@ -625,17 +623,15 @@ pub fn ranked_copies(
         .collect())
 }
 
-/// The tracks of the release `?1` that a file reaches, as the album's page
-/// lists. The release and those it succeeded bound the tracks read, by index.
+/// The tracks that a file reaches, as the album's page lists, of the release
+/// `?1` and those merged into it, each found by index.
 pub(crate) fn release_sql() -> String {
     format!(
         "SELECT {DISPLAY_COLUMNS} {DISPLAY_JOINS}
-         LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
          WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
            AND ta.release_id IN (
              SELECT ?1 UNION ALL
              SELECT entity_id FROM entity_successor WHERE successor_id = ?1)
-           AND coalesce(srel.successor_id, ta.release_id) = ?1
            AND {REACHED_TA_SQL}
          ORDER BY ta.id"
     )
@@ -672,16 +668,17 @@ pub fn release_tracks(
 }
 
 /// The files of the root `?1` of the server `?2` at the path `?3`, or from
-/// `?4` up to `?5`, by path. One range of the live-path index holds them all,
-/// and `CROSS JOIN` keeps SQLite from reading every file first when it has no
-/// statistics.
+/// `?4` up to `?5`, by path. One range of the live-path index holds them all
+/// in that order, as only one source can match. `CROSS JOIN` has SQLite find
+/// that source first: with no statistics, or with some that `ANALYZE` wrote,
+/// it may choose to read every file instead.
 pub(crate) const FOLDER_SQL: &str = concat!(
     "SELECT ta.public_uuid, r.public_uuid, rel.public_uuid, ta.display_title,
                 ac.display_text, rel.display_title, ta.display_disc_number,
                 ta.display_track_number, ta.display_duration_ms, pic.public_uuid, r.id,
                 si.provider_key
          FROM server s
-         JOIN source lr ON lr.server_id = s.id AND lr.name = ?1
+         JOIN source lr ON lr.role = 'root' AND lr.server_id = s.id AND lr.name = ?1
          JOIN source src ON src.root_id = lr.id
          CROSS JOIN source_item si ON si.source_id = src.id
                                   AND si.item_kind = 'file'
@@ -731,16 +728,14 @@ pub fn folder_tracks(
             })?
             .collect::<Result<_, _>>()?;
         with_said(connection, rows.iter_mut().map(|(track, _)| track))?;
-        // Each release is placed where its first file is.
+        // Each release is placed where its first file is, and each track
+        // where its own is: the rows come by path.
         let mut first_path: std::collections::HashMap<Option<Id>, String> =
             std::collections::HashMap::new();
         for (track, path) in &rows {
-            let slot = first_path
+            first_path
                 .entry(track.release)
                 .or_insert_with(|| path.clone());
-            if path < slot {
-                slot.clone_from(path);
-            }
         }
         let mut seen = std::collections::HashSet::new();
         let mut tracks: Vec<(TrackDisplay, String)> = rows

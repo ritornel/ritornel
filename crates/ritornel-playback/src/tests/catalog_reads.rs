@@ -168,10 +168,9 @@ fn release_plays_its_own_and_merged_tracks_in_album_order() {
         for release in 1..=5 {
             shelf.release(release);
         }
-        // 2 and 3 were merged into 1, and 4 into 3 before that.
         shelf.merged(2, 1);
         shelf.merged(3, 1);
-        shelf.merged(4, 3);
+        shelf.merged(4, 1);
         // Row order and album order disagree, and so do the releases' rows.
         shelf.track(20, "1", "2", "1");
         shelf.track(21, "3", "1", "2");
@@ -196,12 +195,10 @@ fn release_plays_its_own_and_merged_tracks_in_album_order() {
              UPDATE source_item SET missing_since_ms = 1 WHERE id = 29",
         );
     });
-    let whole = vec![26, 21, 22, 23, 29, 20, 25, 24];
-    assert_eq!(album(&library, 1), Some(whole.clone()));
-    assert_eq!(album(&library, 2), Some(whole));
-    // A redirect is followed once, so a chain leads to 3, which only 4 is
-    // read as: 3 itself is read as 1.
-    assert_eq!(album(&library, 4), Some(vec![30]));
+    for release in 1..=4 {
+        let whole = vec![26, 30, 21, 22, 23, 29, 20, 25, 24];
+        assert_eq!(album(&library, release), Some(whole), "{release}");
+    }
     assert_eq!(album(&library, 5), Some(vec![31]));
     assert_eq!(album(&library, 6), None);
 }
@@ -223,10 +220,9 @@ fn copies_of_merged_tracks_rank_together() {
         for track in 20..=24 {
             shelf.track(track, "NULL", "NULL", "NULL");
         }
-        // 21 and 22 were merged into 20, and 23 into 22 before that.
         shelf.merged(21, 20);
         shelf.merged(22, 20);
-        shelf.merged(23, 22);
+        shelf.merged(23, 20);
         for (row, track) in [
             (50, 22),
             (51, 20),
@@ -249,12 +245,9 @@ fn copies_of_merged_tracks_rank_together() {
         );
     });
     let server = identity.server_id;
-    for track in [20, 21, 22] {
-        assert_eq!(copies(&library, track, server), [52, 51, 53, 50]);
+    for track in 20..=23 {
+        assert_eq!(copies(&library, track, server), [52, 51, 53, 56, 50]);
     }
-    // A redirect is followed once, so a chain leads to 22, which only 23 is
-    // read as: 22 itself is read as 20.
-    assert_eq!(copies(&library, 23, server), [56]);
     assert_eq!(copies(&library, 24, server), [57]);
     assert_eq!(copies(&library, 25, server), [0_i64; 0]);
     assert_eq!(copies(&library, 20, id(0x99)), [58]);
@@ -322,6 +315,25 @@ fn folder_plays_only_the_files_under_its_exact_name() {
             31, 30, 20, 22, 21, 23, 26, 27, 25, 24, 28, 29, 32, 33, 38, 34, 35, 36
         ]
     );
+}
+
+#[test]
+fn folder_places_track_at_its_first_file_by_path() {
+    let (library, identity) = library(|shelf| {
+        for (track, path) in [(20, "F/m.flac"), (21, "F/z.flac")] {
+            shelf.track(track, "NULL", "NULL", "NULL");
+            shelf.file(track, track, path);
+        }
+        shelf.file(60, 21, "F/a.flac");
+    });
+    for analyzed in [false, true] {
+        if analyzed {
+            write(&library, |shelf| shelf.sql("ANALYZE"));
+        }
+        let tracks = folder_tracks(&library, "music", "F", identity.server_id).unwrap();
+        let order = rows(tracks.into_iter().map(|track| track.appearance));
+        assert_eq!(order, [21, 20], "analyzed {analyzed}");
+    }
 }
 
 /// The steps SQLite takes to answer `sql` in full.
