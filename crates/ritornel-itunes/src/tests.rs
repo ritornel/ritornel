@@ -176,7 +176,9 @@ async fn no_name_is_sent_without_the_search() {
     let itunes = ITunes::on_loopback(&fake.base_url(), false).unwrap();
     let by_names = names("Moss Arcade", "Low Tide");
     assert!(!itunes.takes(&by_names));
-    assert!(itunes.offers(&by_names, Interactive).await.is_err());
+    // As where they are switched off between the question and its request.
+    let refused = itunes.offers(&by_names, Interactive).await;
+    assert!(refused.unwrap_err().is_held());
     let by_barcode = barcode("700000000012");
     let offers = itunes.offers(&by_barcode, Interactive).await.unwrap();
     assert_eq!(offers.len(), 1);
@@ -261,7 +263,7 @@ async fn search_under_way_ends_once_names_are_not_to_be_sent() {
     let search = ask(names("Moss Arcade", "Low Tide"));
     tokio::task::yield_now().await;
     itunes.search_by_names(false);
-    assert!(search.await.unwrap().is_err());
+    assert!(search.await.unwrap().unwrap_err().is_held());
     drop(held);
     assert_eq!(lookup.await.unwrap().unwrap().len(), 1);
     assert_eq!(fake.seen().len(), 1);

@@ -56,7 +56,7 @@ impl Online {
             releases: &[&*source],
             discs: &*source,
             albums: &*source,
-            priority: Priority::Background,
+            priority: &|| Priority::Background,
         };
         let versions = services.versions(&policy);
         Self {
@@ -71,12 +71,12 @@ impl Online {
 
     /// Decides about one release. `ritornel-server identify` does it by this
     /// too, so what it prints is what a hub stores. What was said of releases
-    /// goes into `said`, to keep.
+    /// goes into `said`, to keep. `priority` is asked before each request.
     pub(crate) async fn identify(
         &self,
         evidence: &Evidence,
         said: &mut Vec<Document>,
-        priority: Priority,
+        priority: &(dyn Fn() -> Priority + Sync),
     ) -> Result<Result<StoredDecision, Failed>, Error> {
         let services = Services {
             releases: &[&*self.releases],
@@ -488,10 +488,12 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
         return Ok(false);
     };
     let is_in_view = || core.reconciler().focuses.view().releases.contains(&id);
-    let priority = if is_in_view() {
-        Priority::InView
-    } else {
-        Priority::Background
+    let priority = || {
+        if is_in_view() {
+            Priority::InView
+        } else {
+            Priority::Background
+        }
     };
     if identifying.if_open(id, hashes, |_| ()).is_none() {
         return Ok(false);
@@ -503,7 +505,7 @@ pub(crate) async fn carry(core: &Arc<Core>, release: Release) -> Result<bool, Er
         // stop.
         biased;
         () = stopped(&mut stop) => None,
-        found = online.identify(&evidence, &mut said, priority) => Some(found?),
+        found = online.identify(&evidence, &mut said, &priority) => Some(found?),
     };
     // Whatever comes of it, it says who made the album too.
     let is_said = !said.is_empty();

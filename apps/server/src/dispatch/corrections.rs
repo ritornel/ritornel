@@ -818,20 +818,31 @@ pub(crate) mod tests {
 
     /// The same, tagged as this album.
     pub(crate) fn write_disc_as(folder: &std::path::Path, album: &str) {
+        write_disc_of(folder, album, "", [75, 120, 90]);
+    }
+
+    /// The same with tracks of these lengths, tagged as this disc of it if any.
+    pub(crate) fn write_disc_of(
+        folder: &std::path::Path,
+        album: &str,
+        disc: &str,
+        lengths: [u32; 3],
+    ) {
         std::fs::create_dir_all(folder).unwrap();
+        let mut start = 0;
         let mut log =
             String::from("Exact Audio Copy\n Track | Start | Length | Start sector | End sector\n");
-        for (n, (start, length)) in [(0u32, 75u32), (75, 120), (195, 90)]
-            .into_iter()
-            .enumerate()
-        {
+        for (n, length) in lengths.into_iter().enumerate() {
             let number = (n + 1).to_string();
-            let tags = [
+            let mut tags = vec![
                 ("TIT2", "A Song"),
                 ("TPE1", "Moss Arcade"),
                 ("TALB", album),
                 ("TRCK", number.as_str()),
             ];
+            if !disc.is_empty() {
+                tags.push(("TPOS", disc));
+            }
             std::fs::write(
                 folder.join(format!("{number:0>2} Track.aiff")),
                 aiff(length, n as u32 + 1, &tags),
@@ -841,6 +852,7 @@ pub(crate) mod tests {
                 "  {number} | 0:00.00 | 0:01.00 | {start} | {}\n",
                 start + length - 1
             ));
+            start += length;
         }
         std::fs::write(folder.join("Tin Weather.log"), log).unwrap();
     }

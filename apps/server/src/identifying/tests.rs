@@ -8,13 +8,15 @@ use ritornel_engine::identification::{DecisionOutcome, Identifiable};
 use ritornel_engine::{Job, JobState, OsEntropy, ScanSettings, SystemClock};
 use ritornel_musicbrainz::MusicBrainz;
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
-use ritornel_source::Priority;
+use ritornel_source::{BoxFuture, CloseReleases, DiscRelease, Priority};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
 use crate::data_dir::DataDir;
-use crate::dispatch::corrections::tests::{DISC, aiff, fitting_reply, scanned_with, write_disc_as};
+use crate::dispatch::corrections::tests::{
+    DISC, aiff, fitting_reply, scanned_with, write_disc_as, write_disc_of,
+};
 use crate::dispatch::{CoreServices, OpenedStores};
 use crate::jobs::Worker;
 use crate::providers::{catalogue, services_over};
@@ -857,14 +859,14 @@ async fn reconciler_and_listener_ask_through_one_client() {
     let evidence = rig.read().releases.remove(0).1;
     let online = rig.core.providers().online.clone().unwrap();
     online
-        .identify(&evidence, &mut Vec::new(), Priority::Background)
+        .identify(&evidence, &mut Vec::new(), &|| Priority::Background)
         .await
         .unwrap()
         .unwrap();
     let catalogue = rig.core.providers().catalogue.clone();
     catalogue.unwrap().stop();
     let ended = online
-        .identify(&evidence, &mut Vec::new(), Priority::Background)
+        .identify(&evidence, &mut Vec::new(), &|| Priority::Background)
         .await
         .unwrap();
     ended.unwrap_err();
@@ -1261,7 +1263,7 @@ async fn listener_and_background_keep_one_pace() {
     let began = Instant::now();
     let (listener, background) = tokio::join!(
         catalogue.ask(&question, Priority::Interactive),
-        online.identify(&evidence, &mut said, Priority::Background),
+        online.identify(&evidence, &mut said, &|| Priority::Background),
     );
     listener.unwrap();
     background.unwrap().unwrap();
@@ -2098,4 +2100,75 @@ async fn list_says_whether_lookups_are_on() {
         let list = rig.call("identification.list", json!({}));
         assert_eq!(list["automaticLookups"], lookups);
     }
+}
+
+/// Discs asked about at MusicBrainz, and for whom each was.
+#[derive(Debug)]
+struct Discs {
+    source: MusicBrainz,
+    asked_for: Mutex<Vec<Priority>>,
+}
+
+impl DiscSource for Discs {
+    fn description(&self) -> &ritornel_source::Description {
+        DiscSource::description(&self.source)
+    }
+
+    fn reader_version(&self) -> u32 {
+        self.source.reader_version()
+    }
+
+    fn disc_releases<'a>(
+        &'a self,
+        disc_id: &'a str,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<DiscRelease>, ritornel_source::Error>> {
+        lock(&self.asked_for).push(priority);
+        self.source.disc_releases(disc_id, priority)
+    }
+
+    fn close_releases<'a>(
+        &'a self,
+        toc: &'a ritornel_source::Toc,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<CloseReleases, ritornel_source::Error>> {
+        self.source.close_releases(toc, priority)
+    }
+}
+
+/// Its client goes while the first disc is asked about, and nobody waits for the second.
+#[tokio::test]
+async fn disc_after_the_focus_is_gone_goes_first_no_more() {
+    let mut rig = Rig::with("", |music| {
+        let album = music.join(ALBUM);
+        write_disc_of(&album.join("CD 1"), ALBUM, "1", [75, 120, 90]);
+        write_disc_of(&album.join("CD 2"), ALBUM, "2", [80, 110, 95]);
+    });
+    rig.fake.reply(DISC, 404, r#"{"error":"Not Found"}"#);
+    let discs = Arc::new(Discs {
+        source: MusicBrainz::on_loopback(&rig.fake.base_url()).unwrap(),
+        asked_for: Mutex::default(),
+    });
+    let mut services = services(&rig.fake, "");
+    services.providers.online.as_mut().unwrap().discs = discs.clone();
+    (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
+    let releases = rig.read().releases.into_iter();
+    let releases: Vec<_> = releases.map(|(id, _)| id).collect();
+    let [release] = releases[..] else {
+        panic!("both discs are of one release: {releases:?}");
+    };
+    let release = ritornel_contract::ReleaseId::from(release);
+    let subject = json!({"type": "release", "id": release});
+    rig.call("focus", json!({ "subject": subject }));
+    let held = rig.fake.hold(DISC);
+    rig.start();
+    rig.asked_times(1).await;
+    rig.core.close_session(&rig.session);
+    drop(held);
+    until("asked about both", || lock(&discs.asked_for).len() == 2).await;
+    assert_eq!(
+        *lock(&discs.asked_for),
+        [Priority::InView, Priority::Background]
+    );
+    rig.stop().await;
 }

@@ -296,29 +296,26 @@ fn why_nobody(core: &Core, role: ArtworkRole) -> Option<CoverageState> {
 }
 
 /// How far a picture is, by the one that is there without asking anybody and by how far the
-/// search is, where there is one. `why` is why nobody can be asked for any, if so: then it
-/// says nothing that nobody had one, or that nothing leads to one.
+/// search is, where there is one. `why` is why nobody can be asked for any, if so: then all
+/// is at rest, whatever would lead to one, and only a picture that is there is said before it.
 fn picture(own: OwnPicture, found: Option<Far>, why: Option<&CoverageState>) -> Far {
-    let is_at_an_end = |far: &Far| {
-        matches!(
-            far.state,
-            CoverageState::Absent | CoverageState::Blocked | CoverageState::Off
-        )
+    let is_fetched = |far: &Far| far.state == CoverageState::Fetched;
+    let found = match why {
+        Some(_) if found.as_ref().is_some_and(is_fetched) => Some(at_rest(CoverageState::Fetched)),
+        Some(why) => Some(at_rest(why.clone())),
+        None => found,
     };
     match (own, found) {
         (OwnPicture::Chosen, _) => at_rest(CoverageState::Chosen),
         // It shows until a better one than a small cover is found.
-        (OwnPicture::Local, Some(far)) if far.state != CoverageState::Fetched => Far {
+        (OwnPicture::Local, Some(far)) if !is_fetched(&far) => Far {
             state: CoverageState::Local,
             ..far
         },
-        (_, Some(far)) => match why {
-            Some(why) if is_at_an_end(&far) => at_rest(why.clone()),
-            _ => far,
-        },
+        (_, Some(far)) => far,
         (OwnPicture::Local, None) => at_rest(CoverageState::Local),
         // An artist without a known ID is not asked about.
-        (OwnPicture::None, None) => at_rest(why.cloned().unwrap_or(CoverageState::Blocked)),
+        (OwnPicture::None, None) => at_rest(CoverageState::Blocked),
     }
 }
 

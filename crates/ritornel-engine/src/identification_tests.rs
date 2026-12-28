@@ -537,7 +537,7 @@ async fn by(policy: &Policy, evidence: &Evidence, fake: &Fake) -> Result<Identif
         releases: &[fake],
         discs: fake,
         albums: fake,
-        priority: Priority::Background,
+        priority: &|| Priority::Background,
     };
     identify(evidence, policy, services, &mut Vec::new()).await
 }
@@ -1605,7 +1605,7 @@ fn decision_is_made_under_the_version_of_every_reader() {
         releases: &[&fake, &fake],
         discs: &fake,
         albums: &fake,
-        priority: Priority::Background,
+        priority: &|| Priority::Background,
     };
     let policy = Policy::shipped().unwrap();
     let key = DiscSource::description(&fake).key;

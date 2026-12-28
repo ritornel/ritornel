@@ -106,8 +106,8 @@ impl ITunes {
         self.by_names.set(by_names);
     }
 
-    /// The request that a key makes, if iTunes is asked by it.
-    fn path(&self, key: &PictureKey) -> Option<String> {
+    /// The request that a key makes, if iTunes can be asked by it.
+    fn path(key: &PictureKey) -> Option<String> {
         let mut query = Serializer::new(String::new());
         let service = match key {
             PictureKey::Barcode { barcode, .. } => {
@@ -116,7 +116,7 @@ impl ITunes {
             }
             PictureKey::Names { artist, title } => {
                 let (artist, title) = (artist.trim(), title.trim());
-                if !self.by_names.is_on() || artist.is_empty() || title.is_empty() {
+                if artist.is_empty() || title.is_empty() {
                     return None;
                 }
                 query.append_pair("term", &format!("{artist} {title}"));
@@ -131,10 +131,11 @@ impl ITunes {
     }
 
     async fn ask(&self, key: &PictureKey, priority: Priority) -> Result<Vec<PictureOffer>, Error> {
-        let path = self.path(key).ok_or_else(|| {
+        let path = Self::path(key).ok_or_else(|| {
             Error::source("iTunes is asked here only by a barcode, or by an artist and a title")
         })?;
         let mut lookup = self.client.join(priority);
+        // Which ends one at once where none are to be sent any more.
         if matches!(key, PictureKey::Names { .. }) {
             lookup = lookup.only_while(&self.by_names);
         }
@@ -254,7 +255,8 @@ impl PictureSource for ITunes {
     }
 
     fn takes(&self, key: &PictureKey) -> bool {
-        self.path(key).is_some()
+        let is_allowed = self.by_names.is_on() || !matches!(key, PictureKey::Names { .. });
+        is_allowed && Self::path(key).is_some()
     }
 
     fn offers<'a>(

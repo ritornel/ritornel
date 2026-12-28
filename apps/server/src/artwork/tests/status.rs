@@ -100,6 +100,24 @@ async fn only_focus_puts_an_album_first() {
     assert!(!shown.has_changed().unwrap());
 }
 
+/// What it is matched to would lead to a cover, which nobody is asked for then.
+#[tokio::test]
+async fn unidentified_album_waits_for_no_cover_that_nobody_is_asked_for() {
+    let rig = Rig::new(1, Fakes::start());
+    let told = || {
+        let covers = rig.covers();
+        (states(&covers), covers["outstanding"].clone())
+    };
+    assert_eq!(told(), ("waiting 1".into(), json!(1)));
+    for key in ["coverartarchive", "itunes", "discogs"] {
+        rig.sets(json!({"key": key, "on": false}));
+    }
+    assert_eq!(told(), ("off 1".into(), json!(0)));
+    rig.sets(json!({"key": "musicbrainz", "pause": true}));
+    assert_eq!(told(), ("off 1".into(), json!(0)));
+    assert_eq!(rig.coverage("identification")["outstanding"], 1);
+}
+
 #[tokio::test]
 async fn providers_are_named_with_their_switches() {
     let lookups = Lookups {

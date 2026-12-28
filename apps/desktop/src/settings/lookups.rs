@@ -512,6 +512,7 @@ fn provider(
             }),
         )
     });
+    let has_actions = token.is_some() || pause.is_some();
     let on = ProviderChange {
         on: Some(!of.on.value),
         ..change
@@ -521,7 +522,7 @@ fn provider(
         grow()
             .child(of.name.clone())
             .child(sub_wraps(words::provider(of, clock))),
-        Some(actions().children(token).children(pause).into_any_element()),
+        has_actions.then(|| actions().children(token).children(pause).into_any_element()),
         of.on.value,
         may_set && of.on.set_by.is_mutable(),
         active,

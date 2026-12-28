@@ -871,7 +871,7 @@ There are five `measures`. `identification`, `credits` and `covers` count releas
 | `unreadable` | The provider's reply cannot be read |
 | `absent` | Everybody who can be asked had nothing |
 
-**Why nobody is asked goes by the measure.** A picture that nobody can be asked for is `credential_refused`, `no_credential` or `off`, by those of the providers that have its kind (`Providers::why_nobody`), and `absent` or `blocked` only while one of them can be. So headers are `off` once Fanart.tv, TheAudioDB and Wikimedia Commons are, whatever is asked for covers. An album that has no match yet says the same of each provider of credits, before that it waits for one.
+**Why nobody is asked goes by the measure.** A picture that nobody can be asked for is `credential_refused`, `no_credential` or `off`, by those of the providers that have its kind (`Providers::why_nobody`). Nothing is outstanding then, whatever is still to be found out about the release or the artist, and a picture that is there still counts as covered. So headers are `off` once Fanart.tv, TheAudioDB and Wikimedia Commons are, whatever is asked for covers. An album that has no match yet says the same of each provider of credits, before that it waits for one.
 
 An album's credits are in the state of the provider that says most, in the order of `MOST_TELLING` in `apps/server/src/dispatch/coverage.rs`.
 

@@ -629,7 +629,9 @@ impl Field {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        // What is drawn of a secret can be pointed at within a character of it.
+        let at = line.closest_index_for_x(position.x - bounds.left());
+        self.content.floor_char_boundary(at)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -728,8 +730,12 @@ impl EntityInputHandler for Field {
         _: &mut Context<Self>,
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
-        actual_range.replace(self.range_to_utf16(&range));
-        self.drawn().get(range).map(str::to_owned)
+        let actual = actual_range.insert(self.range_to_utf16(&range));
+        if self.is_secret {
+            // As long as the system takes it to be.
+            return Some("*".repeat(actual.len()));
+        }
+        self.content.get(range).map(str::to_owned)
     }
 
     fn selected_text_range(
@@ -1315,10 +1321,33 @@ mod tests {
             field.cut(&Cut, window, cx);
             assert_eq!(field.text(), "Tïn");
             let read = field.text_for_range(0..3, &mut None, window, cx);
-            assert_eq!(read.as_deref(), Some("****"));
+            assert_eq!(read.as_deref(), Some("***"));
         });
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("before"));
+    }
+
+    /// "ï" is drawn as two stars, and nothing is typed between them.
+    #[gpui::test]
+    fn pointing_at_a_secret_splits_no_character(cx: &mut gpui::TestAppContext) {
+        let (field, cx) = cx.add_window_view(|_, cx| {
+            let mut field = Field::new("Token", cx).secret();
+            field.fill("Tïn", cx);
+            field
+        });
+        assert!(cx.refresh().is_ok());
+        field.update_in(cx, |field, window, cx| {
+            let (Some(bounds), Some(line)) = (field.last_bounds, field.last_line.as_ref()) else {
+                unreachable!("it was painted");
+            };
+            let within = point(bounds.left() + line.x_for_index(2), bounds.center().y);
+            assert_eq!(line.closest_index_for_x(within.x - bounds.left()), 2);
+            let at = field.index_for(within);
+            assert_eq!(at, 1);
+            field.move_to(at, window, cx);
+            field.replace_text_in_range(None, "i", window, cx);
+            assert_eq!(field.text(), "Tiïn");
+        });
     }
 
     #[gpui::test]

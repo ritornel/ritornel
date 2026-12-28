@@ -102,38 +102,38 @@ fn focus_is_a_sessions_own_and_goes_with_it() {
     assert_eq!(say(&second, serde_json::json!({})), None);
 }
 
-/// Nobody has said that there is none where nobody can be asked.
+/// Nothing is left to do where nobody can be asked, however far the search was, and a
+/// picture that shows still does.
 #[test]
-fn picture_says_why_nobody_is_asked() {
-    let far = |state| Far {
-        state,
-        is_left: false,
-        retry_at: None,
-    };
-    let why = CoverageState::NoCredential;
-    for found in [
-        CoverageState::Absent,
-        CoverageState::Blocked,
-        CoverageState::Off,
-    ] {
-        let picture = |why| picture(OwnPicture::None, Some(far(found.clone())), why).state;
-        assert_eq!(picture(Some(&why)), why);
-        assert_eq!(picture(None), found);
+fn picture_is_at_rest_where_nobody_can_be_asked() {
+    use CoverageState::{Chosen, Fetched, Local, NoCredential};
+    for state in every_state() {
+        let far = Far {
+            state: state.clone(),
+            is_left: true,
+            retry_at: Some(Instant::now()),
+        };
+        let is_fetched = state == Fetched;
+        for (own, told) in [
+            (OwnPicture::Chosen, Chosen),
+            (OwnPicture::Local, if is_fetched { Fetched } else { Local }),
+            (
+                OwnPicture::None,
+                if is_fetched { Fetched } else { NoCredential },
+            ),
+        ] {
+            let of = picture(own, Some(far.clone()), Some(&NoCredential));
+            assert_eq!(of, at_rest(told), "{own:?} {state:?}");
+        }
+        assert_eq!(picture(OwnPicture::None, Some(far.clone()), None), far);
     }
     for (own, state) in [
-        (OwnPicture::Local, CoverageState::Local),
-        (OwnPicture::Chosen, CoverageState::Chosen),
-        (OwnPicture::None, why.clone()),
+        (OwnPicture::Local, Local),
+        (OwnPicture::Chosen, Chosen),
+        (OwnPicture::None, NoCredential),
     ] {
-        assert_eq!(picture(own, None, Some(&why)).state, state);
+        assert_eq!(picture(own, None, Some(&NoCredential)), at_rest(state));
     }
-    // One that shows still does.
-    let shown = picture(
-        OwnPicture::None,
-        Some(far(CoverageState::Fetched)),
-        Some(&why),
-    );
-    assert_eq!(shown.state, CoverageState::Fetched);
     let unknown = picture(OwnPicture::None, None, None);
     assert_eq!(unknown.state, CoverageState::Blocked);
 }

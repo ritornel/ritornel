@@ -940,6 +940,27 @@ mod asking {
         rig.stop().await;
     }
 
+    /// Their links would be asked for first, which are of no use then.
+    #[tokio::test]
+    async fn unlinked_artist_waits_for_nobody_that_cannot_be_asked() {
+        let rig = by_artist(Fakes::start(), Some(ARTIST));
+        let told = |measure| {
+            let of = rig.coverage(measure);
+            (states_of(&of), of["outstanding"].clone())
+        };
+        assert_eq!(told("portraits"), ("waiting 1".into(), json!(1)));
+        assert_eq!(told("headers"), ("waiting 1".into(), json!(1)));
+        for key in ["theaudiodb", "wikimedia", "discogs"] {
+            rig.sets(json!({"key": key, "on": false}));
+        }
+        rig.sets(json!({"key": "fanarttv", "credential": null}));
+        assert_eq!(told("portraits"), ("no_credential 1".into(), json!(0)));
+        assert_eq!(told("headers"), ("no_credential 1".into(), json!(0)));
+        rig.sets(json!({"key": "fanarttv", "on": false}));
+        assert_eq!(told("portraits"), ("off 1".into(), json!(0)));
+        assert_eq!(told("headers"), ("off 1".into(), json!(0)));
+    }
+
     #[tokio::test]
     async fn coverage_has_each_kind_of_picture() {
         let fakes = Fakes::start();

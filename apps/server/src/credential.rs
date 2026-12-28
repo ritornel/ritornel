@@ -199,9 +199,9 @@ pub(crate) fn write_secret(path: &Path, secret: &str) -> io::Result<()> {
 }
 
 /// Forgets the credential of a provider, if there is any, and one that a crash left half
-/// written.
+/// written. That goes first, so that where this fails the one in place is as it was.
 pub(crate) fn remove_secret(path: &Path) -> io::Result<()> {
-    for path in [path, &unfinished(path)] {
+    for path in [&unfinished(path), path] {
         match std::fs::remove_file(path) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -267,6 +267,17 @@ mod tests {
         remove_secret(&path).unwrap();
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
         remove_secret(&path).unwrap();
+    }
+
+    #[test]
+    fn credential_stays_where_its_half_written_one_cannot_be_removed() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("discogs.token");
+        write_secret(&path, "FIRST").unwrap();
+        // No file is removed by the name of a folder.
+        std::fs::create_dir(unfinished(&path)).unwrap();
+        remove_secret(&path).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "FIRST\n");
     }
 
     fn store() -> ServerStore {

@@ -57,13 +57,15 @@ pub(super) fn provider(of: &Provider, clock: &Clock) -> String {
         said.push("Paused".to_owned());
     }
     said.extend(of.credential.as_ref().and_then(|held| {
-        Some(match &held.state {
-            CredentialState::Set => return place(&held.set_by).map(|at| format!("Token {at}")),
-            CredentialState::None => "Token missing".to_owned(),
-            CredentialState::Unusable => "Token unreadable".to_owned(),
-            CredentialState::Refused => "Token refused".to_owned(),
-            state => format!("Token {}", spaced(state.as_str())),
-        })
+        let place = place(&held.set_by);
+        let set = place.map(|at| format!(", set {at}")).unwrap_or_default();
+        match &held.state {
+            CredentialState::Set => place.map(|at| format!("Token {at}")),
+            CredentialState::None => Some("Token missing".to_owned()),
+            CredentialState::Unusable => Some(format!("Token unreadable{set}")),
+            CredentialState::Refused => Some(format!("Token refused{set}")),
+            state => Some(format!("Token {}", spaced(state.as_str()))),
+        }
     }));
     said.extend(of.waits.iter().map(|wait| {
         let at = until(wait.ends_at_ms, clock);
@@ -702,11 +704,11 @@ mod tests {
     /// The button for it is off then.
     #[test]
     fn provider_says_where_its_token_is_that_a_call_may_not_change() {
-        let of = |set_by: &str| -> String {
+        let of = |set_by: &str, state: &str| -> String {
             let of = serde_json::from_value(serde_json::json!({
                 "key": "discogs", "name": "Discogs", "capabilities": ["credits"],
                 "on": {"value": true, "setBy": "default"}, "url": {"setBy": "default"},
-                "credential": {"state": "set", "setBy": set_by}, "paceMs": 1100, "options": {},
+                "credential": {"state": state, "setBy": set_by}, "paceMs": 1100, "options": {},
                 "pause": false, "waits": [], "active": [],
             }));
             provider(
@@ -714,12 +716,24 @@ mod tests {
                 &clock(),
             )
         };
-        assert_eq!(of("call"), "Credits");
+        assert_eq!(of("call", "set"), "Credits");
         assert_eq!(
-            of("environment"),
+            of("environment", "set"),
             "Credits · Token in the server’s environment"
         );
-        assert_eq!(of("file"), "Credits · Token in the server’s data folder");
+        assert_eq!(
+            of("file", "set"),
+            "Credits · Token in the server’s data folder"
+        );
+        assert_eq!(of("call", "refused"), "Credits · Token refused");
+        assert_eq!(
+            of("environment", "refused"),
+            "Credits · Token refused, set in the server’s environment"
+        );
+        assert_eq!(
+            of("file", "unusable"),
+            "Credits · Token unreadable, set in the server’s data folder"
+        );
     }
 
     /// 17 November 2026, 15:00 in London.
