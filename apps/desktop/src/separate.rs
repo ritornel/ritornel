@@ -60,12 +60,18 @@ impl Joined {
     }
 }
 
-/// What was pressed last: it is on its way, or it is done and the page may not show that
-/// yet.
-#[derive(Default)]
-struct Pressed(Option<(Joined, bool)>);
+/// The answer that was given last.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Given {
+    #[default]
+    None,
+    /// It is on its way: of a control, or an undo, which is of none.
+    Sent(Option<Joined>),
+    /// It is done, and the page may not show that yet.
+    Done(Joined),
+}
 
-impl Global for Pressed {}
+impl Global for Given {}
 
 /// The control that takes them apart, for whoever may change the library.
 pub(crate) fn button(
@@ -77,41 +83,41 @@ pub(crate) fn button(
 ) -> Option<gpui::Div> {
     let net = Arc::clone(net);
     let label = joined.label();
-    let pressed = cx.try_global::<Pressed>().and_then(|pressed| pressed.0);
+    let given = cx.try_global::<Given>().copied().unwrap_or_default();
     net.changes_library.then(|| {
         let button = Button::new(id, label, Role::Quiet)
             .name(format!("{label}: {about}"))
             .compact()
-            .busy(pressed == Some((joined, false)))
+            .busy(given == Given::Sent(Some(joined)))
             .on_click(move |_, _, cx| press(&net, joined, cx));
         // Its ground under the pointer keeps clear of the words beside it.
         div().mx(px(theme::space::SM)).child(button)
     })
 }
 
-/// Takes them apart, unless another press is on its way or this one is just done: the hub
-/// would refuse it, and that would be said in place of the undo.
+/// Takes them apart, unless that is just done: the hub would refuse it, and that would be
+/// said in place of the undo.
 fn press(net: &Arc<Net>, joined: Joined, cx: &mut App) {
     let has_undo = crate::menu::notices(cx).is_some_and(|notices| {
         let shown = notices.read(cx).shown();
         shown.is_some_and(|notice| notice.undo.is_some())
     });
-    match cx.default_global::<Pressed>().0 {
-        Some((_, false)) => return,
-        Some((last, true)) if last == joined && has_undo => return,
-        _ => {}
+    if !has_undo || *cx.default_global::<Given>() != Given::Done(joined) {
+        apply(net, |id| joined.params(id), Some(joined), cx);
     }
-    apply(net, |id| joined.params(id), Some(joined), cx);
 }
 
-/// Gives an answer, and says what it did to `joined` with an undo of it. The page reads
-/// itself again when the hub tells that the library changed.
+/// Gives an answer unless another is on its way, and says what it did to `joined` with an
+/// undo of it. The page reads itself again when the hub tells that the library changed.
 fn apply(
     net: &Arc<Net>,
     params: impl FnOnce(CommandId) -> CurationApplyParams,
     joined: Option<Joined>,
     cx: &mut App,
 ) {
+    if matches!(cx.default_global::<Given>(), Given::Sent(_)) {
+        return;
+    }
     let Ok(key) = ritornel_client::idempotency_key() else {
         return;
     };
@@ -119,14 +125,14 @@ fn apply(
     let told = net
         .rt()
         .spawn(async move { client.call::<CurationApply>(&params).await });
-    cx.set_global(Pressed(joined.map(|joined| (joined, false))));
+    cx.set_global(Given::Sent(joined));
     cx.refresh_windows();
     let net = Arc::clone(net);
     cx.spawn(async move |cx| {
         let answer = told.await;
         cx.update(|cx| {
             let done = joined.filter(|_| matches!(answer, Ok(Ok(_))));
-            cx.set_global(Pressed(done.map(|joined| (joined, true))));
+            cx.set_global(done.map_or(Given::None, Given::Done));
             cx.refresh_windows();
             let Some(notices) = crate::menu::notices(cx) else {
                 return;
@@ -277,6 +283,30 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(asked.of("curation.apply").len(), 1);
         assert!(has_undo(until(&notices, cx, |of| of.is_some()).as_ref()));
+    }
+
+    /// Until the undo is answered, neither it nor a control sends anything more.
+    #[gpui::test]
+    fn second_press_of_the_undo_sends_nothing(cx: &mut gpui::TestAppContext) {
+        let answers = vec![Ok(answered()), Ok(answered()), Ok(answered())];
+        let (notices, net, asked, cx) = window(answers, cx);
+        let joined = Joined::Discs(id(7).into());
+        cx.update(|_, cx| press(&net, joined, cx));
+        let has_undo = |notice: Option<&Notice>| notice.is_some_and(|of| of.undo.is_some());
+        let undo = until(&notices, cx, has_undo).and_then(|of| of.undo);
+        cx.update(|_, cx| {
+            for _ in 0..2 {
+                undo.iter().for_each(|undo| undo(cx));
+            }
+            press(&net, Joined::Discs(id(8).into()), cx);
+            press(&net, joined, cx);
+        });
+        until(&notices, cx, |notice| notice.is_none());
+        assert_eq!(asked.of("curation.apply").len(), 2);
+        // Then it can be split again.
+        cx.update(|_, cx| press(&net, joined, cx));
+        until(&notices, cx, has_undo);
+        assert_eq!(asked.of("curation.apply").len(), 3);
     }
 
     #[gpui::test]

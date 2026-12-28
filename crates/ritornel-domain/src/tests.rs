@@ -109,7 +109,13 @@ impl World {
         id
     }
 
-    fn edit(&mut self, kind: Kind, entity: impl Into<EntityKey>, field: &str, value: &str) {
+    pub(crate) fn edit(
+        &mut self,
+        kind: Kind,
+        entity: impl Into<EntityKey>,
+        field: &str,
+        value: &str,
+    ) {
         self.next_decision += 1;
         let entity = entity.into();
         self.library

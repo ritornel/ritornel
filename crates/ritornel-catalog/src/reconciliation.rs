@@ -2,12 +2,12 @@
 //! release is matched to, who the matched releases credit, and the disc sets
 //! put together from them. See "Reconciliation" in docs/internals/identity.md.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::Id;
 use ritornel_domain::identify::{Candidate, Identifier};
 use ritornel_domain::key::{ReleaseKey, SourceItemKey};
-use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched};
+use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched, Ref};
 use ritornel_domain::{Policy, reconcile};
 use ritornel_store::{InvalidationSet, WriteScope, active_curation_rows};
 use rusqlite::Connection;
@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::artist_ids::{ArtistReader, RELEASE};
 use crate::credit_store::{Document, Said, Subject, document, matches, unpacked};
-use crate::curation_store::{DecisionKind, insert_row};
+use crate::curation_store::{DecisionKind, insert_row, resolved_releases_by_item};
 use crate::identification::{Evidence, Releases, public_id};
 use crate::identification_store::decision_about;
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
-use crate::resolver_task::{Plan, ResidentCatalog, load_files};
+use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo};
 use crate::{Catalog, Error, WriteRequest};
 
 /// The scheme of an album at MusicBrainz.
@@ -30,7 +30,7 @@ const RELEASE_GROUP: &str = "musicbrainz:release-group";
 /// any of it is another mark. The files are among it, as where they are, what they are
 /// called and the logs beside them say which are the discs of one release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct EvidenceMark([i64; 7]);
+pub struct EvidenceMark([i64; 7]);
 
 pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
     let mark = connection
@@ -313,6 +313,44 @@ fn set_parts(connection: &Connection, resident: &ResidentCatalog) -> Result<Vec<
     Ok(all)
 }
 
+/// Whether the files of a set are all on one release.
+fn is_one_release(set: &DiscSet, on: &HashMap<i64, Ref<ReleaseKey>>) -> bool {
+    let files = set.discs.iter().flat_map(|(_, files)| files);
+    let releases: HashSet<_> = files.filter_map(|file| on.get(&file.raw())).collect();
+    releases.len() < 2
+}
+
+impl ResidentCatalog {
+    /// Those of these sets that would each be one release here. A person may have said
+    /// otherwise, or edited two of their releases, which then stay two.
+    fn effective_sets(
+        &self,
+        mut sets: Vec<StoredSet>,
+        policy: &Policy,
+    ) -> Result<Vec<StoredSet>, Error> {
+        sets.retain(|set| set.in_force(&self.library).is_some());
+        if sets.is_empty() {
+            return Ok(sets);
+        }
+        // With these alone, as any other set of their files makes room for them.
+        let mut decisions = self.raw_curation.clone();
+        let kind = DecisionKind::DiscSet.as_str();
+        decisions.retain(|(_, of, _)| of != kind);
+        for set in &sets {
+            decisions.push((i64::MAX, kind.to_owned(), serde_json::to_string(set)?));
+        }
+        let mut library = self.library.clone();
+        reset_answers_for_undo(&mut library, &self.base_facts, &decisions, &HashSet::new())?;
+        let resolved = ritornel_domain::resolve(&library, policy);
+        let on = resolved_releases_by_item(&resolved, &library);
+        sets.retain(|set| {
+            let set = set.in_force(&library);
+            set.is_some_and(|set| is_one_release(&set, &on))
+        });
+        Ok(sets)
+    }
+}
+
 impl Catalog {
     /// The releases that may be discs of one another, in groups of one album.
     pub fn set_parts(&self) -> Result<Vec<SetParts>, Error> {
@@ -332,28 +370,52 @@ impl Catalog {
         Ok(found.filter(|document| matches!(document.said, Said::Found(_))))
     }
 
-    /// Whether anything that artists and albums are joined by has changed since
-    /// [`Catalog::reconcile`] last looked.
-    pub fn is_reconciled(&self) -> Result<bool, Error> {
+    /// How far everything that artists and albums are joined by has come, if that is on
+    /// from where [`Catalog::reconcile`] last looked.
+    pub fn unreconciled(&self) -> Result<Option<EvidenceMark>, Error> {
+        let _ = self.catch_up_catalog()?;
         let mark = self.read(evidence_mark)?;
-        Ok(self.resolver.reconciled()? == Some(mark))
+        let last = self.resolver.reconciled()?;
+        Ok((last != Some(mark)).then_some(mark))
     }
 
     /// Keeps these disc sets, takes away those whose release a listener has refused
     /// since, and shows the catalog as all matches have it now. Says whether anything
     /// changed. Nothing is written otherwise.
-    pub fn reconcile(&self, found: Vec<StoredSet>) -> Result<bool, Error> {
+    ///
+    /// `looked_at` is what [`Catalog::unreconciled`] said before the sets were looked for.
+    /// What was stored since then is left for the next time.
+    pub fn reconcile(&self, found: Vec<StoredSet>, looked_at: EvidenceMark) -> Result<bool, Error> {
         let _ = self.catch_up_catalog()?;
-        let mark = self.read(evidence_mark)?;
-        // One that a person's word leaves without effect is not kept.
-        let found: Vec<StoredSet> = self.resolver.with_resident(|resident| {
-            let mut found = found;
-            found.retain(|set| set.in_force(&resident.library).is_some());
-            Ok(found)
+        let policy = Policy::current();
+        // A set that a person's word or edits leave without effect is not kept.
+        let (found, parted, is_shown) = self.resolver.with_resident(|resident| {
+            let library = &resident.library;
+            let resolved = ritornel_domain::resolve(library, &policy);
+            let on = resolved_releases_by_item(&resolved, library);
+            let parted = library
+                .disc_sets
+                .iter()
+                .filter(|set| !is_one_release(set, &on));
+            let parted: Vec<DiscSet> = parted.cloned().collect();
+            let found = resident.effective_sets(found, &policy)?;
+            let plan = Plan::new(resolved, library, &resident.shown, policy.version);
+            Ok((found, parted, !plan.changes_shown()))
         })?;
         let (sets, gone) = self.read_snapshot(move |connection| {
             let stored = stored_sets(connection)?;
-            let gone = sets_refused(connection, &stored)?;
+            let mut gone = sets_refused(connection, &stored)?;
+            let is_parted = |set: &StoredSet| {
+                let files: BTreeSet<i64> = set.files().collect();
+                let mut discs = parted.iter().flat_map(|set| &set.discs);
+                discs.any(|(_, of)| of.iter().any(|file| files.contains(&file.raw())))
+            };
+            gone.extend(
+                stored
+                    .iter()
+                    .filter(|(_, set)| is_parted(set))
+                    .map(|(row, _)| *row),
+            );
             let stands = |set: &StoredSet| {
                 let mut stored = stored.iter().filter(|(row, _)| !gone.contains(row));
                 stored.any(|(_, of)| of == set)
@@ -369,17 +431,8 @@ impl Catalog {
             let gone: BTreeSet<i64> = gone.iter().copied().chain(replaced).collect();
             Ok((new, gone))
         })?;
-        let is_shown = sets.is_empty() && gone.is_empty() && {
-            let policy = Policy::current();
-            self.resolver.with_resident(|resident| {
-                let library = &resident.library;
-                let resolved = ritornel_domain::resolve(library, &policy);
-                let plan = Plan::new(resolved, library, &resident.shown, policy.version);
-                Ok(!plan.changes_shown())
-            })?
-        };
-        if is_shown {
-            self.resolver.set_reconciled(mark)?;
+        if is_shown && sets.is_empty() && gone.is_empty() {
+            self.resolver.set_reconciled(looked_at)?;
             return Ok(false);
         }
         let request = WriteRequest {

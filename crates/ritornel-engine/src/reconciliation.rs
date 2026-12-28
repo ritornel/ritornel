@@ -18,16 +18,21 @@ use crate::{Error, LibraryStore};
 /// Works the disc sets out again where any match has changed, and has the catalog
 /// show what the matches say. Says whether anything changed.
 pub fn reconcile(library: &LibraryStore, policy: &Policy) -> Result<bool, Error> {
-    if library.is_reconciled()? {
+    let Some(looked_at) = library.unreconciled()? else {
         return Ok(false);
-    }
+    };
+    library.reconcile(disc_sets(library, policy)?, looked_at)
+}
+
+/// The folders that are together the discs of one release, as far as the matches say.
+pub(crate) fn disc_sets(library: &LibraryStore, policy: &Policy) -> Result<Vec<StoredSet>, Error> {
     let mut sets = Vec::new();
     for album in library.set_parts()? {
         for parts in packages(&album) {
             sets.extend(set_of(library, policy, &album.album, &parts)?);
         }
     }
-    library.reconcile(sets)
+    Ok(sets)
 }
 
 /// The releases of an album that were kept as one here, by where their files are or

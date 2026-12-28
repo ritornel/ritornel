@@ -1868,6 +1868,22 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             }
         }
     }
+    // The IDs that the tags and the matches give these artists. What is only written
+    // alike never joins two of them.
+    let ids_of = |keys: &[&ArtistKey]| -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for key in keys {
+            match key {
+                ArtistKey::Mbid(id) => ids.extend([id.clone()]),
+                ArtistKey::Name(name) => {
+                    let tagged = tagged_names.get(name).into_iter().flatten();
+                    ids.extend(tagged.map(|id| (*id).to_owned()));
+                    ids.extend(name_ids.all(name).map(str::to_owned));
+                }
+            }
+        }
+        ids
+    };
     let by_sort = |key: &ArtistKey| -> Option<ArtistKey> {
         let ArtistKey::Name(name) = key else {
             return None;
@@ -1876,25 +1892,25 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             return None;
         }
         match sorted_as.get(name)?.iter().collect::<Vec<_>>().as_slice() {
-            [one] => may_stand_for(key, one).then(|| (*one).clone()),
+            [one] => {
+                let agrees = may_stand_for(key, one) && ids_of(&[key, one]).len() < 2;
+                agrees.then(|| (*one).clone())
+            }
             _ => None,
         }
     };
     // `X, The` is `The X` where the library has both, by whichever ID files give the
-    // latter. All that the tags and the matches say of either has to be one ID.
+    // latter. All of them, with whom its sort name leads to, have one ID at most.
     let by_article = |key: &ArtistKey, entry: &Seen| -> Option<ArtistKey> {
-        let ArtistKey::Name(own) = key else {
+        if matches!(key, ArtistKey::Mbid(_)) {
             return None;
+        }
+        let target = ArtistKey::Name(reconcile::article_first(&entry.names)?);
+        let sorted = by_sort(&target);
+        let ids = match &sorted {
+            Some(sorted) => ids_of(&[key, &target, sorted]),
+            None => ids_of(&[key, &target]),
         };
-        let other = reconcile::article_first(&entry.names)?;
-        let ids: HashSet<&str> = [own, &other]
-            .into_iter()
-            .flat_map(|name| {
-                let tagged = tagged_names.get(name).into_iter().flatten();
-                tagged.map(String::as_str).chain(name_ids.all(name))
-            })
-            .collect();
-        let target = ArtistKey::Name(other);
         match ids.len() {
             0 | 1 if seen.contains_key(&target) => Some(target),
             1 => credited_under(&target),
@@ -2308,14 +2324,17 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .iter()
             .filter_map(|index| actives.get(*index))
             .collect();
-        // A disc set is called what its first disc is.
+        // A disc set is called what its first disc is. Edits may keep it from being one
+        // release, and one with none of that disc is called what its own files are.
         let set = members.iter().find_map(|active| sets.get(&active.item.id));
         let first_disc = set.and_then(|set| library.disc_sets.get(*set)?.discs.first());
-        let naming: Vec<&Active<'_>> = members
-            .iter()
-            .filter(|active| first_disc.is_none_or(|(_, files)| files.contains(&active.item.id)))
-            .copied()
-            .collect();
+        let is_first = |active: &&Active<'_>| {
+            first_disc.is_some_and(|(_, files)| files.contains(&active.item.id))
+        };
+        let mut naming: Vec<&Active<'_>> = members.iter().copied().filter(is_first).collect();
+        if naming.is_empty() {
+            naming.clone_from(&members);
+        }
         let spec = pick(
             naming
                 .iter()
@@ -2543,18 +2562,15 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
         safe_union(parents, comp_owner, a, b);
     };
-    // Files may give one album's ID to releases of other titles and with no track in
-    // common, which are albums of their own unless a person said what they are.
+    // Files may give one album's ID to releases with no track in common, which are albums
+    // of their own unless a person said what they are.
     let is_said = |of: &Formed<'_>| {
         let mut items = of.members.iter().map(|active| active.item);
         items.any(|item| item.held.contains(&"mb_release_group"))
     };
     let are_one_album = |a: usize, b: usize| {
         formed.get(a).zip(formed.get(b)).is_some_and(|(a, b)| {
-            a.family == b.family
-                || is_said(a)
-                || is_said(b)
-                || !reconcile::are_disjoint(&a.songs, &b.songs)
+            is_said(a) || is_said(b) || !reconcile::are_disjoint(&a.songs, &b.songs)
         })
     };
     for members in by_mbid.values() {

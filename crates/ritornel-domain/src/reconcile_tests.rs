@@ -2,7 +2,9 @@
 
 use crate::catalog;
 use crate::key::{ArtistIdKey, ReleaseKey, SourceItemKey};
-use crate::library::{ArtistKeyKind, CreditedArtist, ExistingArtistKey, Matched, Ref, Resolution};
+use crate::library::{
+    ArtistKeyKind, CreditedArtist, ExistingArtistKey, Kind, Matched, Ref, Resolution,
+};
 use crate::reconcile;
 use crate::tests::{File, World, file, redirects};
 
@@ -215,6 +217,42 @@ mod names {
 
         let mut world = World::default();
         world.add(tagged(album(1, "Low Field", "The Moss Trio"), TRIO));
+        world.add(album(2, "Tin Weather", "The Moss Trio"));
+        let comma = world.add(album(3, "Salt Road", "Moss Trio, The"));
+        world.settle();
+        matched(&mut world, comma, "r3", ("The Moss Trio", OTHER));
+        let resolution = settled(&mut world);
+        let from = row(&world, "moss trio the");
+        assert!(redirects(&resolution).iter().all(|(led, _)| *led != from));
+    }
+
+    /// Nor does a sort name, which files give the one artist and matches say is another.
+    #[test]
+    fn sort_name_leads_to_nobody_that_the_ids_do_not_agree_on() {
+        let mut world = World::default();
+        world.add(tagged(album(1, "Low Field", "The Moss Trio"), TRIO));
+        world.add(album(2, "Tin Weather", "The Moss Trio"));
+        let comma = world.add(album(3, "Salt Road", "Moss Trio, The"));
+        world.settle();
+        world.library.items[0].facts.artist_sort = Some("Moss Trio, The".to_owned());
+        let from = row(&world, "moss trio the");
+        let leads = |world: &mut World| {
+            let resolution = settled(world);
+            redirects(&resolution).iter().any(|(led, _)| *led == from)
+        };
+        assert!(leads(&mut world));
+        matched(&mut world, comma, "r3", ("The Moss Trio", OTHER));
+        assert!(!leads(&mut world));
+        matched(&mut world, comma, "r3", ("The Moss Trio", TRIO));
+        assert!(leads(&mut world));
+    }
+
+    /// The name that it would lead to goes on to an artist of another ID.
+    #[test]
+    fn article_leads_to_no_other_id_through_a_sort_name() {
+        let mut world = World::default();
+        let trio = tagged(album(1, "Low Field", "Trio The Moss"), TRIO);
+        world.add(trio.with(|facts| facts.artist_sort = Some("The Moss Trio".to_owned())));
         world.add(album(2, "Tin Weather", "The Moss Trio"));
         let comma = world.add(album(3, "Salt Road", "Moss Trio, The"));
         world.settle();
@@ -564,23 +602,27 @@ mod albums {
         assert_eq!(settled(&mut world).groups.len(), 1);
     }
 
-    /// As parts of two editions are.
+    /// Whatever they are called: one may be a bonus disc of the other that nothing says
+    /// is one release with it.
     #[test]
-    fn one_title_and_album_id_are_one_album_with_no_track_in_common() {
-        let mut world = World::default();
-        copy(&mut world, ("A", "Tin Weather"), &[1, 2], 10);
-        copy(
-            &mut world,
-            ("B", "Tin Weather (Deluxe Edition)"),
-            &[4, 5],
-            20,
-        );
-        for (at, item) in world.library.items.iter_mut().enumerate() {
-            item.facts.release_group_mbid = Some("one album".to_owned());
-            item.facts.release_mbid = Some(format!("edition {}", at / 2));
+    fn one_title_and_album_id_are_two_albums_with_no_track_in_common() {
+        for title in [
+            "Tin Weather",
+            "Tin Weather [Bonus Disc]",
+            "Tin Weather (Deluxe Edition)",
+        ] {
+            let mut world = World::default();
+            copy(&mut world, ("A", "Tin Weather"), &[1, 2], 10);
+            copy(&mut world, ("B", title), &[4, 5], 20);
+            for (at, item) in world.library.items.iter_mut().enumerate() {
+                item.facts.release_group_mbid = Some("one album".to_owned());
+                item.facts.release_mbid = Some(format!("edition {}", at / 2));
+                item.facts.disc = Some(at as i64 / 2 + 1);
+            }
+            let resolution = settled(&mut world);
+            assert_eq!(resolution.releases.len(), 2, "{title}");
+            assert_eq!(resolution.groups.len(), 2, "{title}");
         }
-        let resolution = settled(&mut world);
-        assert_eq!((resolution.groups.len(), resolution.releases.len()), (1, 2));
     }
 
     #[test]
@@ -684,6 +726,26 @@ mod albums {
             .map(|disc| release_of(&world, disc[0]))
             .collect();
         assert_eq!(after, before);
+    }
+
+    /// Edits of both keep them two releases, and each is called what its files say.
+    #[test]
+    fn disc_set_that_edits_keep_apart_blanks_neither() {
+        let (mut world, discs) = set();
+        for (disc, date) in discs.iter().zip(["1991", "1992"]) {
+            let release = release_of(&world, disc[0]);
+            world.edit(Kind::Release, release, "date", date);
+        }
+        assert!(assemble(&mut world, &discs));
+        let resolution = settled(&mut world);
+        let mut titles: Vec<_> = resolution
+            .releases
+            .iter()
+            .map(|of| (of.title.as_deref(), of.credit.is_some()))
+            .collect();
+        titles.sort();
+        let both = [(Some("Copper Hours"), true), (Some("Tin Weather"), true)];
+        assert_eq!(titles, both);
     }
 
     #[test]

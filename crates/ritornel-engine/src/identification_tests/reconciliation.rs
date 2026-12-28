@@ -10,7 +10,7 @@ use super::*;
 use crate::artwork::{ARTIST, ArtworkOf};
 use crate::credit_sources::{documents, store as keep};
 use crate::credit_tests::mp3;
-use crate::reconciliation::reconcile;
+use crate::reconciliation::{disc_sets as found_sets, reconcile};
 use crate::{Command, Fingerprint, WriteRequest};
 
 const TRIO: &str = "00000000-0000-4000-8000-0000000000a1";
@@ -691,6 +691,100 @@ mod disc_sets {
             (sets_stored(&rig), rig.revision()),
             ("0".to_owned(), revision)
         );
+    }
+
+    fn date(rig: &Rig, release: Id, date: &str) {
+        let edited = rig
+            .library
+            .set_metadata_edit(request(), Kind::Release, release, "date", date);
+        assert!(edited.unwrap().projected);
+    }
+
+    /// What is shown of two albums that a person edited each of.
+    fn shown_apart(rig: &Rig) -> Vec<(String, Option<i64>, Option<String>, usize)> {
+        let pages = albums(rig).into_iter();
+        pages
+            .map(|(title, page)| {
+                let credit = page.tile.artist_credit.map(|of| of.text);
+                (title, page.tile.year, credit, page.tracks.len())
+            })
+            .collect()
+    }
+
+    fn both_edited() -> Vec<(String, Option<i64>, Option<String>, usize)> {
+        [("Night Side", 1992), ("Tin Weather", 1991)]
+            .map(|(title, year)| {
+                let by = Some("Moss Arcade".to_owned());
+                (title.to_owned(), Some(year), by, 3)
+            })
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn two_albums_that_a_person_edited_are_no_set() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        let ids = ["Tin Weather", "Night Side"].map(|of| albums(&rig)[of].release_id.into());
+        date(&rig, ids[0], "1991");
+        date(&rig, ids[1], "1992");
+        assert_eq!(shown_apart(&rig), both_edited());
+        assert!(!join(&rig));
+        assert_eq!(sets_stored(&rig), "0");
+        assert_eq!(shown_apart(&rig), both_edited());
+        // With one of the edits taken back they are.
+        let back = rig
+            .library
+            .withdraw_metadata_edit(request(), Kind::Release, ids[1], "date");
+        assert!(back.unwrap().unwrap().projected);
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    /// The set was there first, and both were edited while it was split.
+    #[tokio::test]
+    async fn set_that_edits_keep_from_being_one_release_is_withdrawn() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        let release = releases(&rig)[0];
+        let split = rig.library.split_release(request(), release, answered);
+        let ids = ["Tin Weather", "Night Side"].map(|of| albums(&rig)[of].release_id.into());
+        date(&rig, ids[0], "1991");
+        date(&rig, ids[1], "1992");
+        undo(&rig, &split.unwrap().written.result_json);
+        assert_eq!(shown_apart(&rig), both_edited());
+        match_both(&rig, "Night Side").await;
+        assert!(join(&rig));
+        assert_eq!(shown_apart(&rig), both_edited());
+        assert!(!join(&rig));
+        assert_eq!(sets_stored(&rig), "1");
+    }
+
+    #[tokio::test]
+    async fn document_that_comes_while_sets_are_looked_for_is_not_missed() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        let forgotten = "DELETE FROM credit_document";
+        rig.library
+            .write(
+                request().scoped(
+                    ritornel_store::WriteScope::Arbitrary,
+                    ritornel_store::InvalidationSet::NONE,
+                ),
+                move |write| {
+                    write.connection().execute(forgotten, [])?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let policy = attaching("");
+        let looked_at = rig.library.unreconciled().unwrap().unwrap();
+        let found = found_sets(&rig.library, &policy).unwrap();
+        assert!(found.is_empty());
+        describe(&rig, "set", moss_arcade(), &BOTH, true);
+        assert!(!rig.library.reconcile(found, looked_at).unwrap());
+        assert!(rig.library.unreconciled().unwrap().is_some());
+        // The second look of `join` finds nothing, and there is no third.
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+        assert_eq!(rig.library.unreconciled().unwrap(), None);
     }
 
     /// The bonus disc has a title of its own, and is among the artist's other albums.

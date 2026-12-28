@@ -690,7 +690,7 @@ pub(crate) fn undo_preview_items(
     })
 }
 
-fn resolved_releases_by_item(
+pub(crate) fn resolved_releases_by_item(
     resolution: &Resolution,
     library: &Library,
 ) -> HashMap<i64, Ref<ReleaseKey>> {

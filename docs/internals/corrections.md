@@ -151,7 +151,7 @@ A decline and a stop move nothing shown; a keep-apart may. `ritornelctl curation
 
 `type: split` names a joined multi-disc release, which was put together of discs filed apart (["Disc sets" in `docs/internals/identity.md`](identity.md#disc-sets)). It is stored as a `keep_apart` whose `parts` has the files of each disc as the set has them then, each apart from all the others. A release that a person's answer holds together is no such release.
 
-Both are answers in the ledger and are undone as any other. `ritornelctl curation merge <id> <id> [--dry-run]`, `split <release>` and `keep-apart <id> <id>` give them, and `ritornelctl artist show <artist>` lists an artist's other names with their IDs. The desktop app has **Keep separate** and **Split** beside what they part.
+Both are answers in the ledger and are undone as any other. `ritornelctl curation merge <from> <into> [--dry-run]`, `split <release>` and `keep-apart <id> <id>` give them, and `ritornelctl artist show <artist>` lists an artist's other names with their IDs. The desktop app has **Keep separate** and **Split** beside what they part.
 
 ### Values in force, and what survives
 
