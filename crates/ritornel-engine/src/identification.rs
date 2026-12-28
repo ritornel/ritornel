@@ -105,10 +105,8 @@ pub enum Decision {
     /// These releases fit it alike and cannot be told apart, and no step found
     /// one that fits better, so nothing is attached.
     Tie(Vec<Candidate>),
-    /// The nearest release when none fit.
-    Rejected(Misfit, Box<Rejected>),
-    /// No release fits, and why the nearest did not.
-    Nothing(Misfit),
+    /// No release fits. Keep the nearest rejection when there was a candidate.
+    Nothing(Misfit, Option<Box<Rejected>>),
 }
 
 /// The album that a release of the library is.
@@ -148,11 +146,10 @@ impl Identified {
                 tied = releases.into_iter().map(Into::into).collect();
                 (DecisionOutcome::Tie, None, None)
             }
-            Decision::Rejected(misfit, rejected) => {
-                near = Some(*rejected);
+            Decision::Nothing(misfit, rejected) => {
+                near = rejected.map(|of| *of);
                 (DecisionOutcome::Nothing, None, Some(misfit.name()))
             }
-            Decision::Nothing(misfit) => (DecisionOutcome::Nothing, None, Some(misfit.name())),
         };
         Ok(StoredDecision {
             outcome,
@@ -390,7 +387,7 @@ impl Standing {
                 (Some(found.fit), as_decided(found))
             }
             Err(Unmatched::Tie(fit, tied)) => (Some(fit), Decision::Tie(tied)),
-            Err(Unmatched::Misfit(misfit)) => (None, Decision::Nothing(misfit)),
+            Err(Unmatched::Misfit(misfit)) => (None, Decision::Nothing(misfit, None)),
         };
         Self {
             found: Identified {
@@ -419,7 +416,7 @@ impl Standing {
             Ordering::Equal => {}
         }
         let tied = match (&self.found.decision, &later.found.decision) {
-            (Decision::Nothing(had), Decision::Nothing(misfit)) => {
+            (Decision::Nothing(had, _), Decision::Nothing(misfit, _)) => {
                 // A name search can explain an empty lookup, but never replace
                 // the reason a specific release was rejected.
                 let better = if later.found.step == Some("search") {
@@ -485,7 +482,7 @@ pub async fn identify(
     let mut nearest = Standing {
         found: Identified {
             step: None,
-            decision: Decision::Nothing(Misfit::NoEvidence),
+            decision: Decision::Nothing(Misfit::NoEvidence, None),
         },
         fit: None,
     };
@@ -556,7 +553,9 @@ pub async fn identify(
             step,
             error: Error::source("the service did not list every release"),
         }),
-        _ if nearest.fit.is_none() => Ok(pool.review(evidence, policy).unwrap_or(nearest.found)),
+        _ if nearest.fit.is_none() => Ok(pool
+            .review(evidence, policy, &disc_albums)
+            .unwrap_or(nearest.found)),
         _ => Ok(nearest.found),
     }
 }
@@ -746,7 +745,7 @@ async fn by_disc_id(
             Ok((fit, candidate)) => {
                 safe = !search.has_rival(&candidate);
                 if safe {
-                    let (others, coverage) = listed_by_name(
+                    let others = listed_by_name(
                         evidence,
                         step,
                         services,
@@ -755,8 +754,8 @@ async fn by_disc_id(
                         &mut refusals,
                     )
                     .await?;
-                    complete = coverage == search::Coverage::Complete;
-                    safe = !others.iter().any(|of| {
+                    complete = others.coverage == search::Coverage::Complete;
+                    safe = !others.releases.iter().any(|of| {
                         identify::fit(&evidence.album, of, step.limits().strict()).is_ok()
                     });
                 }
@@ -790,16 +789,24 @@ fn disc_search<'a>(evidence: &'a Evidence, step: Discs<'a>) -> DiscSearch<'a> {
     search
 }
 
+fn agrees_with_discs(candidate: &Candidate, disc_albums: &[BTreeSet<Identifier>]) -> bool {
+    disc_albums
+        .iter()
+        .all(|ids| candidate.album.as_ref().is_some_and(|id| ids.contains(id)))
+}
+
 fn text_hold(evidence: &Evidence, candidate: &Candidate, step: Discs<'_>) -> Option<&'static str> {
     if candidate.download_only() && !evidence.discs.is_empty() {
         return Some("download_only");
     }
-    candidate.text_conflict(
-        &evidence.album,
-        &evidence.performers,
-        &evidence.composers,
-        step.limits(),
-    )
+    candidate
+        .text_conflict(
+            &evidence.album,
+            &evidence.performers,
+            &evidence.composers,
+            step.limits(),
+        )
+        .map(Misfit::name)
 }
 
 /// Each disc can turn up another album that fits just as well.
@@ -868,6 +875,7 @@ pub(crate) fn search_hit(found: &FoundRelease) -> SearchHit {
         year: found.year,
         kinds: found.kinds.clone(),
         track_count: found.track_count,
+        media: found.media,
     }
 }
 
@@ -1097,6 +1105,39 @@ mod tests {
             links: Vec::new(),
             details: ritornel_source::Details::default(),
         }
+    }
+
+    #[test]
+    fn unnamed_candidate_cannot_hide_a_suggestion_or_be_saved_as_nearest() {
+        let mut of = candidate(&release(), None);
+        of.tracks.retain(|t| !t.hidden);
+        of.tracks[1].length_ms = Some(140_000);
+        of.version_notes.clear();
+        of.disambiguation = None;
+        let mut evidence = Evidence::default();
+        evidence.album.names.push(of.title.clone());
+        evidence.album.artists.push(of.artist.clone());
+        evidence.album.files = of
+            .tracks
+            .iter()
+            .map(|track| identify::File {
+                title: track.title.clone(),
+                length_ms: track.length_ms,
+                ..Default::default()
+            })
+            .collect();
+        let policy = Policy::shipped().unwrap();
+        let mut unnamed = of.clone();
+        unnamed.edition = None;
+        unnamed.album = None;
+        let mut pool = Pool::default();
+        pool.add("search", [unnamed.clone(), of]);
+        let result = pool.review(&evidence, &policy, &[]).unwrap();
+        assert!(matches!(result.decision, Decision::Ask(_)));
+        let mut pool = Pool::default();
+        unnamed.tracks.clear();
+        pool.add("search", [unnamed]);
+        assert_eq!(pool.review(&evidence, &policy, &[]), None);
     }
 
     #[test]

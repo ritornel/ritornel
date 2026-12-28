@@ -24,11 +24,18 @@ pub(super) async fn by_search(
         return Ok(Some(Err(misfit.into())));
     }
     let mut refusals = Refusals::of(evidence);
-    let (releases, coverage) =
-        listed_by_name(evidence, step, services, max_albums, None, &mut refusals).await?;
+    let Listing {
+        releases,
+        coverage,
+        strict_miss,
+    } = listed_by_name(evidence, step, services, max_albums, None, &mut refusals).await?;
     // A fixed cutoff will recur on every retry. Only a broken sequence
     // of pages makes a miss unreliable enough to ask again.
     *is_whole = coverage != Coverage::Invalid;
+    if let Some(misfit) = strict_miss {
+        pool.add("search", releases);
+        return Ok(refusals.answer(Err(misfit.into())));
+    }
     if album.files.len() <= 2 {
         pool.add("search", releases);
         return Ok(refusals.answer(Err(Misfit::TooFewFiles.into())));
@@ -37,9 +44,7 @@ pub(super) async fn by_search(
         compared(evidence, step, &releases).map_err(|_| unusable(services.albums.description()))?;
     let safe = |of: &Candidate| text_hold(evidence, of, step).is_none();
     let matched = search.found_preferring(safe).map(|(fit, found)| {
-        let agrees = disc_albums
-            .iter()
-            .all(|ids| found.album.as_ref().is_some_and(|id| ids.contains(id)));
+        let agrees = agrees_with_discs(&found, disc_albums);
         let sibling = releases
             .iter()
             .any(|other| other.contains_disc(album, &found, step.limits()));
@@ -84,6 +89,13 @@ pub(super) enum Coverage {
     Invalid,
 }
 
+pub(super) struct Listing {
+    pub(super) releases: Vec<Candidate>,
+    pub(super) coverage: Coverage,
+    /// Editions opened solely for review cannot establish a strict match.
+    strict_miss: Option<Misfit>,
+}
+
 /// Count raw hits before applying refusals or grouping pressings. A missing
 /// release group, repeated hit or moving page boundary leaves a possible rival.
 pub(super) async fn listed_by_name(
@@ -93,13 +105,18 @@ pub(super) async fn listed_by_name(
     max_albums: usize,
     exclude: Option<&Identifier>,
     refusals: &mut Refusals<'_>,
-) -> Result<(Vec<Candidate>, Coverage), Error> {
+) -> Result<Listing, Error> {
     let album = &evidence.album;
     let terms = SearchTerms::of(album, step.limits());
     let source = services.albums;
     let mut releases = Vec::new();
+    let mut strict_miss = None;
     if terms.artist.is_empty() || terms.title.is_empty() {
-        return Ok((releases, Coverage::Limited));
+        return Ok(Listing {
+            releases,
+            coverage: Coverage::Limited,
+            strict_miss,
+        });
     }
     let mut coverage = Coverage::Complete;
     let rivals = exclude.is_some();
@@ -143,11 +160,28 @@ pub(super) async fn listed_by_name(
         .filter(|of| of.is_alike || !rivals && of.shares_name);
     let mut left = if rivals { 3 } else { 12 };
     let mut editions = BTreeSet::new();
-    for (index, group) in groups.enumerate() {
-        if index >= max_albums || left == 0 {
+    let mut checking_sets = false;
+    let mut opened = 0;
+    for group in groups {
+        // Both names first. A single strict match only needs a check for
+        // larger sets. A miss can use the remaining budget for suggestions.
+        if !group.is_alike && !checking_sets && strict_miss.is_none() {
+            let strict =
+                compared(evidence, step, &releases).map_err(|_| unusable(source.description()))?;
+            match strict.found() {
+                Ok(_) => checking_sets = true,
+                Err(Unmatched::Tie(..)) => break,
+                Err(Unmatched::Misfit(why)) => strict_miss = Some(why),
+            }
+        }
+        if checking_sets && !group.possible_set {
+            continue;
+        }
+        if opened >= max_albums || left == 0 {
             coverage = coverage.max(Coverage::Limited);
             break;
         }
+        opened += 1;
         let id = external(&group.album);
         let mut pages = Pages::default();
         while left > 0 {
@@ -184,7 +218,11 @@ pub(super) async fn listed_by_name(
         }
         coverage = coverage.max(group_coverage);
     }
-    Ok((releases, coverage))
+    Ok(Listing {
+        releases,
+        coverage,
+        strict_miss,
+    })
 }
 
 #[derive(Default)]

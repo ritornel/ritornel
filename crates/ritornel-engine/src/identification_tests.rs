@@ -600,7 +600,7 @@ fn tied(found: Identified) -> (&'static str, Vec<String>) {
 
 fn rejected(found: Identified, step: &str, why: Misfit) {
     assert_eq!(found.step, Some(step));
-    let Decision::Rejected(misfit, near) = found.decision else {
+    let Decision::Nothing(misfit, Some(near)) = found.decision else {
         panic!("{found:?}")
     };
     assert_eq!(misfit, why);
@@ -619,7 +619,7 @@ fn asks(found: Identified, step: &str, reason: &str) {
 fn nothing(step: Option<&'static str>, misfit: Misfit) -> Identified {
     Identified {
         step,
-        decision: Decision::Nothing(misfit),
+        decision: Decision::Nothing(misfit, None),
     }
 }
 
@@ -911,7 +911,7 @@ async fn single_is_looked_up_by_its_identifier_alone() {
         let (_, other) = tagged(&SECOND[..songs.len()]);
         let refused = found(&single, &other).await;
         assert_eq!(refused.step, Some("file_identifier"));
-        let Decision::Rejected(misfit, _) = refused.decision else {
+        let Decision::Nothing(misfit, Some(_)) = refused.decision else {
             panic!("{refused:?}");
         };
         assert!(misfit > Misfit::TooFewFiles, "{misfit:?}");
@@ -1259,7 +1259,7 @@ async fn discs_without_numbers_in_one_folder_fit_nothing() {
     let fake = known(&[pressing("1", "g", 1987, &[&FIRST, &SECOND])]);
     let found = found(&evidence, &fake).await;
     assert!(
-        matches!(found.decision, Decision::Rejected(..)),
+        matches!(found.decision, Decision::Nothing(_, Some(_))),
         "{found:?}"
     );
 }

@@ -478,7 +478,7 @@ async fn disc_id_needs_two_ordinary_tracks() {
             assert!(asked(&fake).is_empty());
             assert!(matches!(
                 result.decision,
-                Decision::Nothing(Misfit::TooFewFiles)
+                Decision::Nothing(Misfit::TooFewFiles, None)
             ));
         } else {
             assert_eq!(attached(result).0, "disc_id");

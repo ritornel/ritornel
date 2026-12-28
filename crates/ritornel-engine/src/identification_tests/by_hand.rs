@@ -316,7 +316,7 @@ async fn refused_album_is_found_by_no_step() {
     let other = pressing("3", "h", 1987, &[&FIRST]);
     for step in [known, close] {
         let refused = found(&evidence, &step(&[same.clone(), pressed_again.clone()])).await;
-        let Decision::Nothing(misfit) = refused.decision else {
+        let Decision::Nothing(misfit, None) = refused.decision else {
             panic!("{refused:?}");
         };
         assert_eq!(misfit.name(), "refused");

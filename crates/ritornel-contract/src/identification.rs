@@ -162,7 +162,7 @@ pub fn identification_reason(code: &str) -> Option<&'static str> {
         "no_evidence" => "Not enough information in the files",
         "no_candidate" => "Album not found",
         "too_few_files" => "Too few files to identify the album",
-        "unknown_length" => "Some track lengths are missing",
+        "unknown_length" => "Some MusicBrainz track lengths are missing",
         "track_count" => "Different number of tracks",
         "lengths" => "Track lengths differ",
         "titles" => "Track titles differ",
@@ -521,6 +521,22 @@ pub struct MatchComparisons {
     /// tracks of a CD, to show beside the `formats` of a candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_has_disc_layout: Option<bool>,
+}
+
+impl MatchComparisons {
+    /// The specific reason takes precedence over the lookup method.
+    pub fn explanation(&self) -> Option<&'static str> {
+        if let Some(why) = self.reason.as_deref().and_then(identification_reason) {
+            return Some(why);
+        }
+        Some(match self.step.as_deref()? {
+            "file_identifier" => "Release ID in file tags",
+            "disc_id" => "CD ID match",
+            "toc" => "Several CDs can share these track lengths",
+            "search" => "Several albums can share this artist and title",
+            _ => return None,
+        })
+    }
 }
 
 /// The files of a release beside the track list of one candidate.

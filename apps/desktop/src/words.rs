@@ -444,17 +444,7 @@ pub(crate) mod credits {
         if let Some(delta) = &result.near_delta {
             return Some(format!("Closest release · {delta}"));
         }
-        if let Some(why) = result.reason.as_deref().and_then(reason) {
-            return Some(why.to_owned());
-        }
-        let how = match result.step.as_deref()? {
-            "file_identifier" => "Release ID in file tags",
-            "disc_id" => "CD ID match",
-            "toc" => "Several CDs can share these track lengths",
-            "search" => "Several albums can share this artist and title",
-            _ => return None,
-        };
-        Some(how.to_owned())
+        result.explanation().map(str::to_owned)
     }
 
     fn cd(format: &str) -> bool {
@@ -555,10 +545,7 @@ pub(crate) mod credits {
             }
             Some(MatchState::Unmatched) => {
                 if let Some(near) = &row.near {
-                    return format!(
-                        "Closest release · {} · {}",
-                        near.candidate.title, near.delta
-                    );
+                    return format!("No match · {} · {}", near.candidate.title, near.delta);
                 }
                 row.reason
                     .as_deref()

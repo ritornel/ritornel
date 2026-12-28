@@ -39,13 +39,13 @@ impl Candidate {
                 return None;
             }
             return self
-                .uneven(album, &tracks, limits)
+                .uneven(album, tracks.len(), performers, composers, limits)
                 .map(|why| (Difference::Uneven, why));
         }
         if !self.has_discs_of(album) {
             return None;
         }
-        let guard = |of: &Candidate| of.text_conflict(album, performers, composers, limits);
+        let guard = |of: &Candidate| of.conflict(album, performers, composers, &said);
         let paired: Vec<_> = album.files.iter().zip(tracks).collect();
         let titles = Titles::new(&said, self, limits);
         let matching = titles.matching(&paired);
@@ -118,11 +118,12 @@ impl Candidate {
     fn uneven(
         &self,
         album: &Album,
-        tracks: &[&CandidateTrack],
+        m: usize,
+        performers: &[String],
+        composers: &[String],
         limits: Limits<'_>,
     ) -> Option<&'static str> {
         let n = album.files.len();
-        let m = tracks.len();
         // Keep entire media, including a run of discs in a larger set.
         if n < m && self.media.len() > 1 {
             for first in 0..self.media.len() {
@@ -137,7 +138,9 @@ impl Candidate {
                         if count == n {
                             let part = self.part(&(first..=last).collect::<Vec<_>>());
                             if super::fit(album, &part, limits).is_ok()
-                                && part.versions_agree(album, true)
+                                && part
+                                    .text_conflict(album, performers, composers, limits)
+                                    .is_none()
                             {
                                 return Some("part_of_set");
                             }
@@ -155,11 +158,19 @@ impl Candidate {
         let mut local = album.clone();
         let mut remote = self.clone();
         let mut files = album.files.iter().peekable();
-        let mut tracks = tracks.iter().copied().peekable();
+        let mut tracks = self
+            .tracks
+            .iter()
+            .zip(self.track_places())
+            .filter(|(track, _)| !track.hidden)
+            .peekable();
+        // Compare disc boundaries after removing the unmatched tracks.
+        remote.media.fill(0);
         local.files.clear();
         remote.tracks.clear();
-        while let (Some(file), Some(track)) = (files.peek(), tracks.peek()) {
-            let close = known(file.length_ms)?.abs_diff(known(track.length_ms)?) <= 3_000;
+        while let (Some(file), Some((track, _))) = (files.peek(), tracks.peek()) {
+            let close = known(file.length_ms)?.abs_diff(known(track.length_ms)?)
+                <= limits.fit.length_tolerance_ms;
             if close
                 && same_title(
                     &title_key(&file.title).0,
@@ -168,30 +179,43 @@ impl Candidate {
                 )
             {
                 local.files.push(files.next()?.clone());
-                remote.tracks.push(tracks.next()?.clone());
+                let (track, place) = tracks.next()?;
+                if !remote.media.is_empty() {
+                    *remote.media.get_mut(place.disc as usize - 1)? += 1;
+                }
+                remote.tracks.push(track.clone());
             } else if m > n {
-                if !guards::kinds(&tracks.next()?.title).is_empty() {
+                if !guards::kinds(&tracks.next()?.0.title).is_empty() {
                     return None;
                 }
             } else if !guards::kinds(&files.next()?.title).is_empty() {
                 return None;
             }
         }
-        let rest = files.map(|f| &f.title).chain(tracks.map(|t| &t.title));
+        let rest = files.map(|f| &f.title).chain(tracks.map(|(t, _)| &t.title));
         (local.files.len() == n.min(m)
             && rest
                 .into_iter()
                 .all(|title| guards::kinds(title).is_empty())
-            && remote.versions_agree(&local, true))
+            && remote.has_discs_of(&local)
+            && remote
+                .text_conflict(&local, performers, composers, limits)
+                .is_none())
         .then_some("track_count")
     }
 
     /// Rank actual discrepancies, independently of the order in which
     /// strict fit checks fail. Use the same pairing and sign as the picker.
-    pub fn distance(&self, album: &Album, limits: Limits<'_>) -> Distance {
-        let compared = compare(album, self, limits);
+    pub fn distance(
+        &self,
+        album: &Album,
+        performers: &[String],
+        composers: &[String],
+        limits: Limits<'_>,
+    ) -> Distance {
         let fit = limits.fit;
         let said = Said::new(album, fit);
+        let compared = compare::with_said(album, self, limits, &said);
         let names = usize::from(said.name_likeness(&self.titles(), fit) < fit.album)
             + usize::from(said.artist_likeness(&self.artists) < fit.artist);
         let rows = &compared.rows;
@@ -209,33 +233,46 @@ impl Candidate {
             .count();
         let worst = pairs
             .clone()
-            .filter_map(|r| Some((r.length_delta_ms?, r.file?.1)))
+            .filter_map(|r| Some((r.length_delta_ms?, r.track?.1)))
             .max_by_key(|(delta, _)| delta.unsigned_abs());
-        let misfit = compared.misfit.unwrap_or(Misfit::Discs);
+        // A disc ID can reject an otherwise fitting program. Short releases
+        // can also fail a text guard that the track comparison doesn't apply.
+        let misfit = compared
+            .misfit
+            .or_else(|| self.conflict(album, performers, composers, &said))
+            .unwrap_or(Misfit::Discs);
+        let track = |at: Place| {
+            if self.media.len() > 1 {
+                format!("Disc {} · Track {}", at.disc, at.number)
+            } else {
+                format!("Track {}", at.number)
+            }
+        };
         let delta = match misfit {
-            Misfit::Lengths => worst.map(|(ms, at)| {
-                let disc = if self.media.len() > 1 {
-                    format!("Disc {} · ", at.disc)
-                } else {
-                    String::new()
-                };
-                format!("{disc}Track {} · {:+.0} s", at.number, ms as f64 / 1000.)
-            }),
+            Misfit::Lengths => worst
+                .map(|(ms, at)| format!("{} · {:+.0} s", track(at), ms as f64 / 1000.))
+                .unwrap_or_else(|| "Track lengths differ".into()),
             Misfit::UnknownLength => pairs
                 .find(|r| r.length_delta_ms.is_none())
-                .and_then(|r| Some(format!("Track {} · Length unknown", r.file?.1.number))),
-            Misfit::TrackCount => Some(format!(
+                .and_then(|r| r.track)
+                .map_or_else(
+                    || "Track length unknown".into(),
+                    |(_, at)| format!("{} · Length unknown", track(at)),
+                ),
+            Misfit::TrackCount => format!(
                 "{} files · {} tracks",
                 album.files.len(),
                 self.track_count()
-            )),
-            Misfit::Titles => Some(format!("{titles} of {} titles differ", rows.len())),
-            Misfit::Artist => Some(format!("Artist · {}", shortened(self.artist.clone()))),
-            Misfit::Album => Some(format!("Album · {}", shortened(self.title.clone()))),
-            Misfit::Version => Some("Version differs".into()),
-            _ => None,
-        }
-        .unwrap_or_else(|| "Disc layout differs".into());
+            ),
+            Misfit::Titles => format!("{titles} of {} titles differ", rows.len()),
+            Misfit::Artist => format!("Artist · {}", shortened(self.artist.clone())),
+            Misfit::Album => format!("Album · {}", shortened(self.title.clone())),
+            Misfit::Version => "Version differs".into(),
+            Misfit::TrackArtists => "Track artists differ".into(),
+            Misfit::Performer => "Performer differs".into(),
+            Misfit::Discs => "Disc layout differs".into(),
+            _ => "No matching release".into(),
+        };
         Distance {
             rank: (
                 names + unpaired + titles + far,

@@ -777,3 +777,23 @@ async fn nearest_rejection_survives_a_read_and_is_never_offered() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn attachment_clears_saved_rejection() {
+    let rig = ripped();
+    let policy = Policy::shipped().unwrap();
+    let mut of = pressing("near", "g", 2000, &[&FIRST]);
+    of.media[0].tracks[0].length = Some(Duration::from_secs(52));
+    let evidence = only(&rig);
+    let missed = decided_by(&policy, &evidence, &finds(&[of])).await;
+    store(&rig, missed);
+    let cleared = "SELECT near_json IS NULL FROM release_identification";
+    assert_eq!(rig.one(cleared), "0");
+    let attached = decided_by(&policy, &evidence, &one()).await;
+    assert_eq!(attached.outcome, DecisionOutcome::Attached);
+    store(&rig, attached.clone());
+    assert_eq!(rig.one(cleared), "1");
+    let stored = rig.library.identifiable().unwrap().unwrap().decisions;
+    assert_eq!(stored[&only_id(&rig)], attached);
+    assert!(compared(&rig, &policy).near_delta.is_none());
+}

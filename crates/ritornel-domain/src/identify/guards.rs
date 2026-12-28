@@ -112,7 +112,7 @@ impl Candidate {
         self.tracks.iter().filter(|track| !track.hidden)
     }
 
-    pub(super) fn versions_agree(&self, album: &Album, both_required: bool) -> bool {
+    fn versions_agree(&self, album: &Album, both_required: bool) -> bool {
         let ours: Kinds = album.names.iter().flat_map(|name| kinds(name)).collect();
         let theirs: Kinds = self
             .titles()
@@ -153,11 +153,21 @@ impl Candidate {
         performers: &[String],
         composers: &[String],
         limits: Limits<'_>,
-    ) -> Option<&'static str> {
+    ) -> Option<Misfit> {
+        self.conflict(album, performers, composers, &Said::new(album, limits.fit))
+    }
+
+    pub(super) fn conflict(
+        &self,
+        album: &Album,
+        performers: &[String],
+        composers: &[String],
+        said: &Said,
+    ) -> Option<Misfit> {
         if !self.versions_agree(album, true) {
-            return Some("version");
+            return Some(Misfit::Version);
         }
-        let various = matches!(Said::new(album, limits.fit).artist, search::Artist::Various)
+        let various = matches!(said.artist, search::Artist::Various)
             || self.artists.iter().any(|name| is_various(&plain(name)));
         if various {
             let all = self.tracks.len() == album.files.len();
@@ -174,7 +184,7 @@ impl Candidate {
                 })
                 .count();
             if matching * 10 < count * 9 {
-                return Some("va_tracks");
+                return Some(Misfit::TrackArtists);
             }
         }
         let files = album.files.iter().filter(|file| !file.hidden);
@@ -230,7 +240,7 @@ impl Candidate {
                         .is_some_and(|lead| !same_writer(name, lead));
                 explicit || self.artists.contains(name) && (known || later)
             });
-        (!performer).then_some("performer")
+        (!performer).then_some(Misfit::Performer)
     }
 
     /// A search may also turn up a boxed set under another title.

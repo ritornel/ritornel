@@ -324,7 +324,7 @@ fn comparisons(of: &MatchComparisons) -> String {
     let mut text = String::new();
     if let Some(delta) = &of.near_delta {
         text.push_str(&format!("Closest release · {}\n", safe_text(delta)));
-    } else if let Some(why) = of.reason.as_deref().and_then(identification_reason) {
+    } else if let Some(why) = of.explanation() {
         text.push_str(&format!("{why}\n"));
     }
     for comparison in &of.comparisons {
@@ -735,6 +735,23 @@ mod tests {
         let mut review = decided(IdentificationOutcome::Suggested);
         review.reason = Some("performer".to_owned());
         assert!(line(&review).contains("The files don’t confirm the performer"));
+    }
+
+    #[test]
+    fn comparison_explains_the_lookup_without_a_reason() {
+        let mut result = MatchComparisons {
+            step: Some("toc".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            comparisons(&result),
+            "Several CDs can share these track lengths\n"
+        );
+        result.reason = Some("unknown_length".into());
+        assert_eq!(
+            comparisons(&result),
+            "Some MusicBrainz track lengths are missing\n"
+        );
     }
 
     #[test]

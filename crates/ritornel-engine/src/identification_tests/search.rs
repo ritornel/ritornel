@@ -866,7 +866,7 @@ async fn hidden_file_does_not_make_a_one_track_id_safe() {
     let result = shipped("", &evidence, &fake).await;
     assert!(matches!(
         result.decision,
-        Decision::Nothing(Misfit::TooFewFiles)
+        Decision::Nothing(Misfit::TooFewFiles, None)
     ));
     assert!(asked(&fake).is_empty());
 }
@@ -1007,4 +1007,49 @@ async fn strict_short_programs_only_ask() {
         let result = shipped("", &short, &finds(&[release])).await;
         asks(result, "search", "short_release");
     }
+}
+
+#[tokio::test]
+async fn strict_match_skips_groups_sharing_only_one_name() {
+    let mut releases = vec![pressing("1", "g", 1987, &[&FOUR])];
+    for i in 0..7 {
+        let id = format!("other-{i}");
+        let mut other = pressing(&id, &id, 1994, &[&FOUR]);
+        other.title = format!("Copper Hills {i}");
+        releases.push(other);
+        let id = format!("namesake-{i}");
+        let mut namesake = pressing(&id, &id, 1994, &[&FOUR]);
+        namesake.artists[0].name = format!("Fern Choir {i}");
+        namesake.album_artists.clone_from(&namesake.artists);
+        releases.push(namesake);
+    }
+    let fake = finds(&releases);
+    let result = shipped("", &four(), &fake).await;
+    assert_eq!(asked(&fake), [SEARCH, "editions of g"]);
+    assert_eq!(attached(result).2, "1");
+}
+
+#[tokio::test]
+async fn conflicting_disc_blocks_a_second_difference() {
+    let mut evidence = four();
+    evidence.discs.push(disc(&FOUR, 0));
+    let mut candidate = pressing("1", "g", 1987, &[&FOUR]);
+    candidate.title = "Copper Hills".into();
+    let mut fake = finds(&[candidate]);
+    let conflict = pressing("2", "h", 1987, &[&SECOND]);
+    fake.discs.insert(disc_id(&FOUR), vec![conflict]);
+    let result = shipped("", &evidence, &fake).await;
+    rejected(result, "search", Misfit::Album);
+}
+
+#[tokio::test]
+async fn download_only_blocks_a_second_difference_on_a_rip() {
+    let mut evidence = four();
+    evidence.discs.push(disc(&FOUR, 0));
+    let mut candidate = pressing("1", "g", 1987, &[&FOUR]);
+    candidate.title = "Copper Hills".into();
+    candidate.pressing.formats = vec!["Digital Media".into()];
+    let fake = finds(&[candidate]);
+    let result = shipped("", &evidence, &fake).await;
+    rejected(result, "search", Misfit::Album);
 }

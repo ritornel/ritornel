@@ -653,7 +653,10 @@ fn labels_explain_states_without_internal_codes() -> Result<(), serde_json::Erro
     next["identification"]["reason"] = json!("track_count");
     assert_eq!(line(next.clone())?, "No match · Different number of tracks");
     next["identification"]["reason"] = json!("future_reason");
-    assert_eq!(line(next)?, "No match");
+    assert_eq!(line(next.clone())?, "No match");
+    let candidate = comparisons()["comparisons"][0]["candidate"].take();
+    next["identification"]["near"] = json!({"candidate":candidate, "delta":"Track 2 · +51 s"});
+    assert_eq!(line(next)?, "No match · Tin Weather · Track 2 · +51 s");
     Ok(())
 }
 

@@ -26,12 +26,20 @@ impl Pool {
         );
     }
 
-    pub(super) fn review(self, evidence: &Evidence, policy: &Policy) -> Option<Identified> {
+    pub(super) fn review(
+        self,
+        evidence: &Evidence,
+        policy: &Policy,
+        disc_albums: &[BTreeSet<Identifier>],
+    ) -> Option<Identified> {
         let album = &evidence.album;
         let limits = policy.limits_by_numbers();
         let mut offers = BTreeMap::new();
         for (step, of, eligible) in &self.0 {
-            if !eligible {
+            if !eligible
+                || !agrees_with_discs(of, disc_albums)
+                || !evidence.discs.is_empty() && of.download_only()
+            {
                 continue;
             }
             let Some((level, reason)) =
@@ -39,7 +47,9 @@ impl Pool {
             else {
                 continue;
             };
-            let id = of.album.as_ref().or_else(|| of.id())?;
+            let Some(id) = of.album.as_ref().or_else(|| of.id()) else {
+                continue;
+            };
             let groups = offers.entry(level).or_insert_with(BTreeMap::new);
             let entry = groups.entry(id).or_insert((*step, of, reason));
             if identify::rank(Ok(Fit::Exact), of) < identify::rank(Ok(Fit::Exact), entry.1) {
@@ -72,7 +82,14 @@ impl Pool {
         let rejected = self
             .0
             .iter()
-            .map(|(step, of, _)| (*step, of, of.distance(album, limits)));
+            .filter(|(_, of, _)| of.id().is_some())
+            .map(|(step, of, _)| {
+                (
+                    *step,
+                    of,
+                    of.distance(album, &evidence.performers, &evidence.composers, limits),
+                )
+            });
         let (step, of, why) =
             rejected.min_by_key(|(_, of, why)| (why.rank, identify::rank(Ok(Fit::Exact), of)))?;
         let near = Rejected {
@@ -81,7 +98,7 @@ impl Pool {
         };
         Some(Identified {
             step: Some(step),
-            decision: Decision::Rejected(why.misfit, Box::new(near)),
+            decision: Decision::Nothing(why.misfit, Some(Box::new(near))),
         })
     }
 }

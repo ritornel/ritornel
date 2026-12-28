@@ -108,7 +108,7 @@ async fn copies_that_conflict_attach_nothing() {
         let found = found(&evidence, &fake).await;
         assert!(matches!(
             found.decision,
-            Decision::Rejected(Misfit::TrackCount, _)
+            Decision::Nothing(Misfit::TrackCount, Some(_))
         ));
     }
 }

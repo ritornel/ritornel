@@ -110,7 +110,11 @@ fn answer(
     answer.more = u32::MAX;
     let mut room = MOST_BYTES.saturating_sub(size(&answer));
     for beside in all {
-        let listed = beside.listed();
+        let mut listed = beside.listed();
+        // A saved rejection may come from a guard outside the track fit.
+        if answer.near_delta.is_some() {
+            listed.misfit.clone_from(&answer.reason);
+        }
         // With the comma after it.
         let Some(left) = room.checked_sub(size(&listed) + 1) else {
             break;

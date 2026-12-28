@@ -356,6 +356,10 @@ pub enum Misfit {
     /// One name says it is a live record, a remix or the like, and the other
     /// does not say the same.
     Version,
+    /// Too few of a compilation's track artists agree.
+    TrackArtists,
+    /// The files do not confirm the classical performer.
+    Performer,
     /// A disc is not known to be the medium that its files' tracks are on.
     Discs,
     /// The listener said that the files are not of the release or its album.
@@ -404,6 +408,8 @@ impl Misfit {
             Self::Artist => "artist",
             Self::Album => "album",
             Self::Version => "version",
+            Self::TrackArtists => "va_tracks",
+            Self::Performer => "performer",
             Self::Discs => "discs",
             Self::Refused => "refused",
         }
@@ -878,7 +884,16 @@ struct Fitted {
 }
 
 fn fitted(album: &Album, candidate: &Candidate, limits: Limits<'_>) -> Result<Fitted, Misfit> {
-    let found = fitted_by_tracks(album, candidate, limits)?;
+    fitted_with(album, candidate, limits, &Said::new(album, limits.fit))
+}
+
+fn fitted_with(
+    album: &Album,
+    candidate: &Candidate,
+    limits: Limits<'_>,
+    said: &Said,
+) -> Result<Fitted, Misfit> {
+    let found = fitted_by_tracks(album, candidate, limits, said)?;
     let has_discs = !limits.by_numbers || candidate.has_discs_of(album);
     has_discs.then_some(found).ok_or(Misfit::Discs)
 }
@@ -887,18 +902,18 @@ fn fitted_by_tracks(
     album: &Album,
     candidate: &Candidate,
     limits: Limits<'_>,
+    said: &Said,
 ) -> Result<Fitted, Misfit> {
     let as_fit = |fit| move |pairs| Fitted { fit, pairs };
     let strict = Limits {
         named: false,
         ..limits
     };
-    let said = Said::new(album, limits.fit);
-    let exact = paired(album, &said, candidate, strict, true).map(as_fit(Fit::Exact));
+    let exact = paired(album, said, candidate, strict, true).map(as_fit(Fit::Exact));
     if exact.is_ok() || !limits.named {
         return exact;
     }
-    let near = paired(album, &said, candidate, limits, true).map(as_fit(Fit::Near));
+    let near = paired(album, said, candidate, limits, true).map(as_fit(Fit::Near));
     let Err(misfit) = near else { return near };
     let hidden = album.files.iter().filter(|file| file.hidden).count();
     if hidden == 0 {
@@ -910,7 +925,7 @@ fn fitted_by_tracks(
     } else {
         Fit::Part
     };
-    let numbered = paired(album, &said, candidate, limits, false).map(as_fit(fit));
+    let numbered = paired(album, said, candidate, limits, false).map(as_fit(fit));
     numbered.map_err(|other| misfit.max(other))
 }
 

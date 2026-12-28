@@ -131,6 +131,154 @@ fn largest_delta_keeps_the_files_sign() {
     let mut of = release(10);
     for (length, expected) in [(249_000, "Track 10 · +51 s"), (351_000, "Track 10 · -51 s")] {
         of.tracks[9].length_ms = Some(length);
-        assert_eq!(of.distance(&files(10), policy("").limits()).delta, expected);
+        assert_eq!(
+            of.distance(&files(10), &[], &[], policy("").limits()).delta,
+            expected
+        );
     }
+}
+
+#[test]
+fn count_slack_preserves_disc_boundaries() {
+    let mut album = files(4);
+    for (file, disc) in album.files.iter_mut().zip([1, 1, 2, 2]) {
+        file.disc = Some(disc);
+    }
+    let mut of = release(5);
+    of.media = vec![5];
+    assert_eq!(reason(&album, &of), None);
+    of.media = vec![1, 4];
+    assert_eq!(reason(&album, &of), None);
+    of.media = vec![2, 3];
+    assert_eq!(reason(&album, &of), Some("track_count"));
+    of.tracks.insert(1, extra(8));
+    of.media = vec![3, 3];
+    assert_eq!(reason(&album, &of), Some("track_count"));
+}
+
+fn compilation(n: usize, m: usize) -> (Album, Candidate) {
+    let mut album = files(n);
+    let mut of = release(m);
+    album.artists = texts(&["Various Artists"]);
+    of.artists.clone_from(&album.artists);
+    for track in &mut of.tracks {
+        track.artists = texts(&["Fern Depot"]);
+    }
+    (album, of)
+}
+
+fn classical(n: usize, m: usize) -> (Album, Candidate) {
+    let mut album = files(n);
+    let mut of = release(m);
+    for (file, track) in album.files.iter_mut().zip(&mut of.tracks) {
+        file.title = format!("Sonata {}", file.title);
+        track.title.clone_from(&file.title);
+    }
+    of.composers = texts(&[MOSS]);
+    of.artists.push("Copper Orchestra".into());
+    (album, of)
+}
+
+#[test]
+fn set_requires_compilation_credits() {
+    let (album, mut of) = compilation(4, 8);
+    of.media = vec![4, 4];
+    assert_eq!(reason(&album, &of), None);
+}
+
+#[test]
+fn count_slack_requires_compilation_credits() {
+    let (album, mut of) = compilation(4, 5);
+    assert_eq!(reason(&album, &of), None);
+    for track in &mut of.tracks[..4] {
+        track.artists = texts(&[MOSS]);
+    }
+    assert_eq!(reason(&album, &of), Some("track_count"));
+}
+
+#[test]
+fn set_requires_performer() {
+    let (album, mut of) = classical(4, 8);
+    of.media = vec![4, 4];
+    assert_eq!(reason(&album, &of), None);
+    let artists = texts(&["Copper Orchestra"]);
+    assert_eq!(
+        of.difference(&album, &artists, &[], policy("").limits()),
+        Some((Difference::Uneven, "part_of_set"))
+    );
+}
+
+#[test]
+fn count_slack_requires_performer() {
+    let (album, of) = classical(4, 5);
+    assert_eq!(reason(&album, &of), None);
+    let artists = texts(&["Copper Orchestra"]);
+    assert_eq!(
+        of.difference(&album, &artists, &[], policy("").limits()),
+        Some((Difference::Uneven, "track_count"))
+    );
+}
+
+fn check_short(album: Album, mut of: Candidate, reason_code: &str, delta: &str) {
+    of.media = vec![2];
+    assert_eq!(reason(&album, &of), None);
+    let why = of.distance(&album, &[], &[], policy("").limits_by_numbers());
+    assert_eq!(
+        (why.misfit.name(), why.delta.as_str()),
+        (reason_code, delta)
+    );
+}
+
+#[test]
+fn short_version_rejection_names_the_version() {
+    let mut of = release(2);
+    of.tracks[0].title.push_str(" (Clean)");
+    check_short(files(2), of, "version", "Version differs");
+}
+
+#[test]
+fn short_compilation_rejection_names_the_credits() {
+    let (album, of) = compilation(2, 2);
+    check_short(album, of, "va_tracks", "Track artists differ");
+}
+
+#[test]
+fn short_classical_rejection_names_the_performer() {
+    let (album, of) = classical(2, 2);
+    check_short(album, of, "performer", "Performer differs");
+}
+
+#[test]
+fn unpaired_hidden_track_reports_unknown_length() {
+    let mut of = release(2);
+    of.tracks.insert(
+        0,
+        CandidateTrack {
+            hidden: true,
+            length_ms: None,
+            ..extra(0)
+        },
+    );
+    of.media = vec![3];
+    let why = of.distance(&files(2), &[], &[], policy("").limits());
+    assert_eq!(why.misfit, Misfit::UnknownLength);
+    assert_eq!(why.delta, "Track length unknown");
+}
+
+#[test]
+fn unknown_length_names_the_disc() {
+    let mut of = release(4);
+    of.media = vec![2, 2];
+    of.tracks[2].length_ms = None;
+    let why = of.distance(&files(4), &[], &[], policy("").limits());
+    assert_eq!(why.delta, "Disc 2 · Track 1 · Length unknown");
+}
+
+#[test]
+fn count_slack_respects_the_configured_tolerance() {
+    let mut of = release(5);
+    of.tracks[0].length_ms = Some(121_001);
+    let strict = policy("fit.length_tolerance_ms = 1000");
+    assert_eq!(of.difference(&files(4), &[], &[], strict.limits()), None);
+    assert_eq!(reason(&files(4), &of), Some("track_count"));
 }
