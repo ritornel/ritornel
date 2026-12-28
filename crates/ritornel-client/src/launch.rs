@@ -979,14 +979,8 @@ mod tests {
         // It outlives its pipe until `hold` is gone, so the teardown cannot
         // end before it is seen and cancelled.
         let lingering = scratch.program(
-            &format!(
-                "echo ready pid=$$ server_id=x; while [ -e '{}' ]; do sleep 0.02; done",
-                hold.display()
-            ),
-            &format!(
-                "echo ready pid=1 server_id=x\n:held\nif exist \"{}\" goto held\nexit /b 0",
-                hold.display()
-            ),
+            "echo ready pid=$$ server_id=x; while [ -e \"$3/hold\" ]; do sleep 0.02; done",
+            "echo ready pid=1 server_id=x\n:held\nif exist \"%~dp0hold\" goto held\nexit /b 0",
         );
         let (owned, ready) = Owned::spawn(&lingering, &scratch.0).unwrap();
         ready.said_ready.await.unwrap();
@@ -1018,9 +1012,16 @@ mod tests {
 
         cancelling.abort();
         let _ = cancelling.await;
+
+        let mut finding = std::pin::pin!(launcher.find_or_start());
+        let early = tokio::time::timeout(Duration::ZERO, &mut finding).await;
+        assert!(
+            early.is_err(),
+            "it did not wait for the teardown: {early:?}"
+        );
         std::fs::remove_file(&hold).unwrap();
 
-        let found = tokio::time::timeout(Duration::from_secs(5), launcher.find_or_start())
+        let found = tokio::time::timeout(Duration::from_secs(5), finding)
             .await
             .expect("find_or_start hung while draining teardown")
             .unwrap_err();
