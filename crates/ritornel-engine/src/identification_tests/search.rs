@@ -79,6 +79,26 @@ async fn album_without_an_id_or_a_log_is_suggested() {
     assert_eq!(suggested(found), suggests("search", "g", "2"));
 }
 
+#[tokio::test]
+async fn featured_guests_leave_the_album_searchable_by_artist() {
+    let mut evidence = bare();
+    for (file, guest) in evidence
+        .album
+        .files
+        .iter_mut()
+        .zip(["Fern Depot", "Vane", "Copper"])
+    {
+        file.artist = format!("Moss Arcade feat. {guest}");
+    }
+    for tags in [vec!["Moss Arcade".to_owned()], vec![]] {
+        evidence.album.artists = tags;
+        let fake = finds(&[pressing("1", "g", 1987, &[&FIRST])]);
+        let found = shipped("", &evidence, &fake).await;
+        assert_eq!(asked(&fake), [SEARCH, "editions of g"]);
+        assert_eq!(suggested(found), suggests("search", "g", "1"));
+    }
+}
+
 /// An album of this many editions, of which only the last is what the files are.
 fn many_editions(count: usize) -> Fake {
     let other = |number: usize| {

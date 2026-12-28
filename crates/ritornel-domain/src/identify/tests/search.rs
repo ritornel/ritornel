@@ -45,14 +45,7 @@ fn artist_is_the_albums_or_the_one_of_all_tracks() {
 
 #[test]
 fn artist_of_all_tracks_may_be_written_in_several_ways() {
-    let by = |artists: [&str; 3]| {
-        let mut album = files(3);
-        album.artists.clear();
-        for (file, artist) in album.files.iter_mut().zip(artists) {
-            file.artist = artist.to_owned();
-        }
-        terms(&album).0
-    };
+    let by = |artists: [&str; 3]| terms(&credited_to(&[], &artists)).0;
     assert_eq!(
         by(["the fern depot", "The Fern Depot", "The Fern Depot"]),
         "The Fern Depot"
@@ -63,6 +56,77 @@ fn artist_of_all_tracks_may_be_written_in_several_ways() {
     );
     assert_eq!(by(["Fern Depot", "fern depot", "Moss Arcade"]), "");
     assert_eq!(by(["Fern Depot", "", "Fern Depot"]), "");
+    let duo = "Moss Arcade feat. Fern Depot";
+    assert_eq!(by([duo; 3]), duo);
+}
+
+fn credited_to(album_artists: &[&str], tracks: &[&str]) -> Album {
+    let mut album = files(tracks.len());
+    album.artists = texts(album_artists);
+    for (file, artist) in album.files.iter_mut().zip(tracks) {
+        file.artist = (*artist).to_owned();
+    }
+    album
+}
+
+const GUESTS: [&str; 3] = [
+    "moss  ARCADE (Ft. Glass Vale)",
+    "Moss Arcade [FEAT. Copper Quay]",
+    "Moss Arcade featuring Fern Depot",
+];
+
+#[test]
+fn album_artist_takes_priority_over_track_credits() {
+    for tags in [
+        &["Fern Depot"][..],
+        &["Unknown Artist", "Fern Depot", "FERN DEPOT!"],
+    ] {
+        let album = credited_to(tags, &GUESTS);
+        assert_eq!(terms(&album).0, "Fern Depot");
+        let hits = [
+            hit("mix", "Various Artists", WEATHER, 3),
+            hit("album", "Fern Depot", WEATHER, 3),
+        ];
+        assert_eq!(
+            found(&album, &hits),
+            [("album".to_owned(), true), ("mix".to_owned(), false)]
+        );
+    }
+}
+
+#[test]
+fn shared_artist_fits_without_guests() {
+    for tags in [&[][..], &["Unknown Artist"]] {
+        let album = credited_to(tags, &GUESTS);
+        assert_eq!(terms(&album).0, MOSS);
+        assert_eq!(judged(&album, &release(3)), Ok(()));
+        let mut mix = release(3);
+        mix.artists = texts(&["Various Artists"]);
+        assert_eq!(judged(&album, &mix), Err(Misfit::Artist));
+    }
+}
+
+#[test]
+fn explicit_various_artists_wins_even_with_a_shared_credit() {
+    for tags in [&["Various Artists"][..], &[MOSS, "v.a."]] {
+        let album = credited_to(tags, &GUESTS);
+        assert_eq!(terms(&album).0, "Various Artists");
+        assert!(found(&album, &[hit("mix", "Various", WEATHER, 3)])[0].1);
+    }
+}
+
+#[test]
+fn conflicting_credits_keep_the_compilation_search() {
+    let tracks = [
+        "Fen feat. Glass Vale",
+        "Fen ft. Copper Quay",
+        "Fen Feat of Clay",
+    ];
+    for tags in [&[][..], &["Unknown Artist"], &["Fen", "Copper Quay"]] {
+        let album = credited_to(tags, &tracks);
+        assert_eq!(terms(&album).0, "Various Artists");
+        assert!(found(&album, &[hit("mix", "Various Artists", WEATHER, 3)])[0].1);
+    }
 }
 
 /// An edition of the album `album`, by its artist, title and number of tracks.
