@@ -311,6 +311,8 @@ impl Method {
 /// One layout of the files of a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
+    /// Catalog barcodes printed on CUE sheets that give this layout.
+    pub barcodes: Vec<String>,
     /// The disc ID it gives.
     pub disc_id: String,
     /// The layout.
@@ -594,6 +596,7 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
             continue;
         }
         layouts.push(Layout {
+            barcodes: Vec::new(),
             disc_id,
             toc,
             found: vec![(Method::Cue, revision)],
@@ -605,6 +608,23 @@ fn describe(files: &[AudioFile], sidecars: &[&Sidecar]) -> Vec<Layout> {
         });
     }
     for layout in &mut layouts {
+        for (revision, text) in &cues {
+            if layout.found.iter().any(|(_, from)| from == revision) {
+                for line in text.lines() {
+                    let mut words = line.split_whitespace();
+                    if words
+                        .next()
+                        .is_some_and(|key| key.eq_ignore_ascii_case("CATALOG"))
+                        && let Some(code) = words.next()
+                        && matches!(code.len(), 12 | 13)
+                        && !code.trim_start_matches('0').is_empty()
+                        && code.bytes().all(|c| c.is_ascii_digit())
+                    {
+                        layout.barcodes.push(code.to_owned());
+                    }
+                }
+            }
+        }
         layout.tracks = sector_files(files, &layout.toc);
         // One file the length of a disc of several tracks is an image of
         // it. A disc of one track that file fills is that track.
@@ -653,6 +673,7 @@ impl Found {
             return;
         }
         self.layouts.push(Layout {
+            barcodes: Vec::new(),
             disc_id,
             toc,
             found: vec![(method, revision)],

@@ -82,6 +82,8 @@ fn disc(songs: &[Song], first: usize) -> Disc {
     Disc {
         files: (first..first + songs.len()).collect(),
         tocs: vec![toc(songs, 0)],
+        logged: true,
+        barcodes: Default::default(),
         gapless: false,
     }
 }
@@ -221,7 +223,13 @@ fn layout_that_may_not_be_the_discs_is_left_out() {
         ));
     }
     let found = only(&single(&[], "a.cue", &sheet));
-    assert_eq!(found.discs, [disc(&FIRST, 0)]);
+    assert_eq!(
+        found.discs,
+        [Disc {
+            logged: false,
+            ..disc(&FIRST, 0)
+        }]
+    );
     // It prints the ID of another disc.
     let other = format!("REM DISCID 0100AA03\n{sheet}");
     let found = only(&single(&[], "a.cue", &other));
@@ -292,6 +300,7 @@ struct Fake {
     releases: Vec<ReleaseCredits>,
     /// Those that a search can find.
     found: Vec<FoundRelease>,
+    pages: BTreeMap<u32, ritornel_source::SearchPage>,
     /// Only return hits that credit the requested artist.
     filter_by_artist: bool,
     /// The editions of each album.
@@ -300,6 +309,7 @@ struct Fake {
     ends_after: Option<u32>,
     /// Whether the first edition of an album is gone once its first page was given.
     loses_first: bool,
+    search_held: bool,
     broken: Option<String>,
     /// Whether it answers with its releases in turn, whatever is asked for, as
     /// a service does that has made one release of several.
@@ -384,14 +394,28 @@ impl AlbumSource for Fake {
         &'a self,
         artist: &'a str,
         title: &'a str,
+        offset: u32,
         priority: Priority,
-    ) -> BoxFuture<'a, Result<Vec<FoundRelease>, Error>> {
+    ) -> BoxFuture<'a, Result<ritornel_source::SearchPage, Error>> {
         Box::pin(async move {
             self.ask(&format!("search {title} by {artist}"), priority)?;
+            if self.search_held {
+                return Err(Error::held(Some(Duration::from_secs(60))));
+            }
+            if let Some(page) = self.pages.get(&offset) {
+                return Ok(page.clone());
+            }
             let hits = self.found.iter().filter(|hit| {
                 !self.filter_by_artist || hit.artists.iter().any(|credit| credit.name == artist)
             });
-            Ok(hits.cloned().collect())
+            let hits: Vec<_> = hits.cloned().collect();
+            let count = hits.len() as u32;
+            Ok(ritornel_source::SearchPage {
+                hits,
+                returned: count,
+                offset: Some(offset),
+                count: Some(count),
+            })
         })
     }
 
@@ -487,10 +511,14 @@ fn pressing(edition: &str, album: &str, year: u16, media: &[&[Song]]) -> DiscRel
         artists: moss_arcade(),
         album_artists: moss_arcade(),
         pressing: Pressing::new([], None, Some(year)),
+        barcode: None,
+        composer_count: None,
         media: (0..)
             .zip(media)
             .map(|(place, songs)| Medium {
                 is_disc: place == 0,
+                format: None,
+                track_artists: Vec::new(),
                 tracks: tracks(songs),
             })
             .collect(),
@@ -839,7 +867,7 @@ async fn nothing_is_asked_without_enough_to_go_by() {
     };
     assert_eq!(found(&none, &fake).await, nothing(None, Misfit::NoEvidence));
     let mut few = only(&ripped());
-    few.album.files.pop();
+    few.album.files.truncate(1);
     let short = nothing(Some("toc"), Misfit::TooFewFiles);
     assert_eq!(found(&few, &fake).await, short);
     assert!(fake.asked.lock().unwrap().is_empty());
@@ -1353,7 +1381,7 @@ async fn impossible_disc_is_no_evidence() {
 
 /// By the policy file itself, with nothing laid over it.
 #[tokio::test]
-async fn shipped_policy_attaches_what_an_id_names_and_suggests_the_rest() {
+async fn shipped_policy_attaches_complete_disc_matches() {
     let shipped = Policy::shipped().unwrap();
     let ripped = only(&ripped());
     let one = pressing("1", "g", 1987, &[&FIRST]);
@@ -1368,7 +1396,7 @@ async fn shipped_policy_attaches_what_an_id_names_and_suggests_the_rest() {
     for (evidence, fake, step, attaches, reason) in [
         (&named, &tagged, "file_identifier", true, None),
         (&ripped, &known(one), "disc_id", true, None),
-        (&ripped, &close(one), "toc", false, None),
+        (&ripped, &close(one), "toc", true, None),
         (&ripped, &cut_off, "toc", false, Some("incomplete_answer")),
         (
             &many,
@@ -1393,12 +1421,12 @@ async fn shipped_policy_attaches_what_an_id_names_and_suggests_the_rest() {
 }
 
 #[tokio::test]
-async fn answer_that_the_release_is_in_says_whether_it_is_complete() {
+async fn incomplete_earlier_reply_also_holds_a_toc_match() {
     let evidence = only(&set());
     let both = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
     let (first, second) = (disc_id(&FIRST), disc_id(&SECOND));
     // Only the second disc's answer has it.
-    for (cut_off, attaches) in [(&first, true), (&second, false)] {
+    for (cut_off, attaches) in [(&first, false), (&second, false)] {
         let mut fake = close(std::slice::from_ref(&both));
         fake.close.remove(&first);
         fake.cut_off.push(cut_off.clone());
@@ -1479,7 +1507,14 @@ async fn cue_sheets_title_is_no_name_of_the_album() {
         rig.scan();
         let evidence = only(&rig);
         assert_eq!(evidence.album.names, [tag]);
-        assert_eq!(evidence.discs, [disc(&FIRST, 0)], "{sheets:?}");
+        assert_eq!(
+            evidence.discs,
+            [Disc {
+                logged: false,
+                ..disc(&FIRST, 0)
+            }],
+            "{sheets:?}"
+        );
         let mut release = pressing("1", "g", 1987, &[&FIRST]);
         release.title = title.to_owned();
         let releases = [release];

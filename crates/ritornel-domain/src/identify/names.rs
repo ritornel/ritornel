@@ -154,17 +154,21 @@ pub(super) fn without_note(name: &str) -> &str {
 pub(super) fn versions(name: &str) -> BTreeSet<&'static str> {
     let name = name.to_lowercase();
     name.split(|c: char| !c.is_alphanumeric())
-        .filter_map(|word| match word {
-            "live" | "concert" | "session" | "sessions" => Some("live"),
-            "acoustic" | "acoustics" | "unplugged" => Some("acoustic"),
-            "demo" | "demos" => Some("demo"),
-            "remix" | "remixes" | "remixed" => Some("remix"),
-            "karaoke" | "tribute" => Some("karaoke"),
-            "instrumental" | "instrumentals" => Some("instrumental"),
-            "acapella" | "acappella" | "cappella" => Some("a cappella"),
-            _ => None,
-        })
+        .filter_map(version)
         .collect()
+}
+
+pub(super) fn version(word: &str) -> Option<&'static str> {
+    match word {
+        "live" | "concert" | "session" | "sessions" => Some("live"),
+        "acoustic" | "acoustics" | "unplugged" => Some("acoustic"),
+        "demo" | "demos" => Some("demo"),
+        "remix" | "remixes" | "remixed" => Some("remix"),
+        "karaoke" | "tribute" => Some("karaoke"),
+        "instrumental" | "instrumentals" => Some("instrumental"),
+        "acapella" | "acappella" | "cappella" => Some("a cappella"),
+        _ => None,
+    }
 }
 
 /// How alike two texts are, from 0 to 1: twice what they have in common, in
