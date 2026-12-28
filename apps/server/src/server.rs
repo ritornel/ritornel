@@ -833,12 +833,15 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
 }
 
 /// Looks at every play, as a start does not, and derives them again if any
-/// was judged by another rule. The worker calls it after each scan.
+/// was judged by another rule. The worker calls it after each scan. Nothing
+/// is begun once the server `is_stopping`, as a stop would wait for it, and
+/// for a rebuild that may be minutes.
 pub(crate) fn recheck_plays(
     library: &ritornel_engine::LibraryStore,
+    is_stopping: impl Fn() -> bool,
 ) -> Result<(), ritornel_engine::Error> {
     let history = library.history();
-    if !history.any_play_needs_rebuild()? {
+    if is_stopping() || !history.any_play_needs_rebuild()? || is_stopping() {
         return Ok(());
     }
     warn!("plays that a start would have missed are derived again");

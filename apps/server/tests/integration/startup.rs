@@ -19,11 +19,11 @@ use rusqlite::Connection;
 use super::support::{Scratch, WAIT, album, bounded, invent, key};
 
 /// An invented library, with its catalog and plays as another build left
-/// them.
+/// them. It has more plays than one batch of a rebuild, which is 500.
 fn left_by_another_build(scratch: &Scratch) -> Connection {
     let data = scratch.data_dir();
     let extra = [
-        "--albums", "3", "--plays", "60", "--years", "1", "--zone", "UTC",
+        "--albums", "3", "--plays", "510", "--years", "1", "--zone", "UTC",
     ];
     invent(&data, &scratch.root(), &extra);
     let library = Connection::open(data.join("library.db")).unwrap();
@@ -209,6 +209,10 @@ async fn left_alone(scratch: &Scratch) -> (Vec<String>, i64, i64) {
     let from = revision(&library);
     try_start(&data).await.unwrap().stop().await.unwrap();
     assert_eq!(stale(&library), (0, 0, 0));
+    let plays: i64 = library
+        .query_row("SELECT count(*) FROM play_event", [], |row| row.get(0))
+        .unwrap();
+    assert!(plays > 500, "{plays} plays are one batch");
     (derived(&data), from, revision(&library))
 }
 
