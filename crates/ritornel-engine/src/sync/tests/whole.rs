@@ -77,12 +77,14 @@ fn rig() -> Rig {
         inventories: 0,
     };
     // As a scan leaves it: whole hashes, the container, and ReplayGain read.
-    rig.library.read_replay_gain().unwrap();
     rig.sql(
         "UPDATE audio_asset SET audio_hash = unhex(hex(audio_hash) || hex(audio_hash));
          DROP TRIGGER IF EXISTS source_item_revision_no_update;
          UPDATE source_item_revision SET container = 'flac';
-         UPDATE source_item_facts SET gain_read = 1, track_gain_db = -6.5;",
+         INSERT INTO source_item_facts
+           (revision_id, extractor_version, claims_json, has_mbid, has_original_date_year,
+            rev, gain_read, track_gain_db)
+           SELECT id, 0, '[]', 0, 0, rev, 1, -6.5 FROM source_item_revision;",
     );
     for track in &ALBUM {
         let path = rig.master(track.file);

@@ -410,7 +410,8 @@ shipped = true
 # The Lookups section, with its services, tokens, coverage and what is behind each
 # count, and sending `focus` add 708.
 # Keep separate, Split and undo, other names and disc headings add 205 lines (#1092).
-max_loc = 65538
+# Wrapping the words for volume levels not read yet adds 1.
+max_loc = 65539
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
@@ -466,7 +467,11 @@ shipped = true
 # Setting providers and their credentials while the server runs, `library.coverage`
 # and the focus of each session add 1,250.
 # The calls of these, joining while idle and asking what a set has add 45 lines (#1092).
-max_loc = 50490
+# Running the slow reads of the library and the history beside a session's ordered calls,
+# one at a time and with a bound on how many wait, adds 55.
+# Checking after a scan what a start did not read, to repair it, adds 17 net of the
+# startup pass over unread gain that goes.
+max_loc = 50562
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
@@ -658,7 +663,9 @@ shipped = true
 # Downloaded portraits, and an artist who is to have none, add 10.
 # Seven reads that take the shared SQL for a shown cover add 7.
 # Reading the folder portrait of a redirected artist adds 5 (#1089).
-max_loc = 31474
+# Telling from the first and last play whether a start has to derive the plays again, and
+# looking at every play after a scan, adds 12.
+max_loc = 31486
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891

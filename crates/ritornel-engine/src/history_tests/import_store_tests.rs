@@ -2720,8 +2720,9 @@ fn full_reads_refuse_until_plays_are_whole_as_exports_do() {
     let export = || rig.library.history().export_record(into.path(), T0);
     assert!(matches!(full_read(), Err(Error::HistoryRebuilding)));
     assert!(matches!(export(), Err(Error::HistoryRebuilding)));
-    // The server derives them again when it starts.
+    // The server derives them again when it starts, and not after each scan.
     assert!(rig.library.history().history_needs_rebuild().unwrap());
+    assert!(!rig.library.history().any_play_needs_rebuild().unwrap());
 
     rebuild_by(&rig, ritornel_domain::history::PlayRule::CURRENT).unwrap();
     assert!(!rig.library.history().history_needs_rebuild().unwrap());

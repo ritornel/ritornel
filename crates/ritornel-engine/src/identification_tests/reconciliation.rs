@@ -273,6 +273,24 @@ mod disc_sets {
         assert!(before.contains(&releases(&rig)[0]));
     }
 
+    /// A start goes by the catalog's marks, which say nothing of the matches. What was
+    /// left of these is found by the first look after it, and a set that was stored and
+    /// not shown by the start itself.
+    #[tokio::test]
+    async fn reconciliation_cut_off_anywhere_is_finished() {
+        let rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(rig.library.catalog_is_current().unwrap());
+        assert!(rig.library.unreconciled().unwrap().is_some());
+
+        rig.library.fail_next_catalog_projections(1);
+        assert!(reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!((sets_stored(&rig), titles(&rig).len()), ("1".to_owned(), 2));
+        assert!(!rig.library.catalog_is_current().unwrap());
+        assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
+        assert!(rig.library.catalog_is_current().unwrap());
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
     #[tokio::test]
     async fn split_holds_until_it_is_undone() {
         let rig = folders([MAIN, BONUS], "Night Side").await;
