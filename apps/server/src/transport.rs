@@ -1006,31 +1006,69 @@ mod tests {
         assert_eq!(order.last(), Some(&4));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn heavy_reads_are_queued_and_answered_in_order() {
         let unread = 8;
         let count = 1 + (MAX_WAITING_HEAVY_READS + unread) as i64;
-        let mut reads = Reads::open(0..count);
+        let (core, _scratch) = crate::testing::core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        session.greet();
+        let (to_server, incoming) = mpsc::channel(64);
+        let (outgoing, mut from_server) = mpsc::channel(64);
         let methods = ["history.songs", "library.stats", "library.search"];
         for id in 0..count {
-            reads.send(id, methods[id as usize % 3]).await;
+            let read = req(id, methods[id as usize % 3]);
+            to_server.send(read).await.unwrap();
         }
         // Behind more reads than may wait, so it is not read before room is made.
-        reads.send(count, "playback.get").await;
-        let mut answered = Vec::new();
-        for id in 0..count {
-            // One that does not run yet is let go first, and still waits.
-            reads.let_go(id + 1);
-            reads.let_go(id);
-            answered.push(reads.answered().await);
+        to_server.send(req(count, "playback.get")).await.unwrap();
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let may_end = Arc::new(Semaphore::new(0));
+        let answer = {
+            let (started, may_end) = (Arc::clone(&started), Arc::clone(&may_end));
+            move |_, _, request: Request| {
+                started.lock().unwrap().push(request.id.clone());
+                let may_end = Arc::clone(&may_end);
+                async move {
+                    if is_heavy_read(&request.method) {
+                        may_end.acquire().await.unwrap().forget();
+                    }
+                    ok_frame(request.id, json!({}))
+                }
+            }
+        };
+        let pump = tokio::spawn(async move {
+            let mut wire = ChannelWire { incoming, outgoing };
+            let permits = Arc::clone(core.slow_calls());
+            exchange_async(&core, &session, &mut wire, 1, permits, answer).await;
+        });
+        for ended in 0..=count {
+            // sleep: the paused clock moves on once every task can only wait.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let mut started = started.lock().unwrap().clone();
+            let playback = started
+                .iter()
+                .position(|id| *id == RequestId::Number(count));
+            // The unread ones find places first, and playback needs one more.
+            assert_eq!(playback.is_some(), ended > unread as i64, "{ended} ended");
+            playback.map(|at| started.remove(at));
+            let reads = 0..count.min(ended + 1);
+            assert_eq!(started, reads.map(RequestId::Number).collect::<Vec<_>>());
+            may_end.add_permits(1);
         }
-        answered.push(reads.answered().await);
-        let playback = answered.iter().position(|id| *id == count).unwrap();
-        // All are read once the unread ones have found places, and playback
-        // itself once one more has ended.
-        assert!(playback > unread, "read after {playback} had ended");
-        answered.remove(playback);
-        assert_eq!(answered, (0..count).collect::<Vec<_>>());
+        let mut answered = Vec::new();
+        for _ in 0..=count {
+            let Frame::Response(reply) = next_frame(&mut from_server).await else {
+                panic!("expected a reply");
+            };
+            answered.extend(reply.id.filter(|id| *id != RequestId::Number(count)));
+        }
+        assert_eq!(
+            answered,
+            (0..count).map(RequestId::Number).collect::<Vec<_>>()
+        );
+        drop(to_server);
+        pump.await.unwrap();
     }
 
     /// The read under way closes its session as it ends, so the pump finds both
@@ -1065,6 +1103,8 @@ mod tests {
             let mut wire = ChannelWire { incoming, outgoing };
             let permits = Arc::clone(core.slow_calls());
             exchange_async(&core, &session, &mut wire, 1, permits, answer).await;
+            // Whatever the pump began has run by then.
+            core.wait_in_flight().await;
             assert_eq!(*started.lock().unwrap(), [RequestId::Number(1)], "{waits}");
         }
     }
