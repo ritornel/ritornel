@@ -1709,37 +1709,28 @@ mod tests {
     }
 
     /// How a run ended whose writes of its end, and of its job's, are each refused once: the
-    /// run's outcome and its job's state as stored, and how often each write was tried. It is
-    /// done, or `outcome` says that it is stopped or panics. With `stops`, the server is told to
-    /// stop just before that.
+    /// run's outcome and its job's state as stored, and how often each write was tried. The run
+    /// is cancelled first for `stopped`, and panics for `cut_off`. The server is told to stop
+    /// where the run gets to `stops_at`.
     fn end_refused_once(
         outcome: &'static str,
-        stops: bool,
+        stops_at: Option<RunPoint>,
     ) -> ((Option<String>, u32), (ritornel_contract::JobState, u32)) {
         use ritornel_contract::{CommandId, Frame, Request, RequestId};
         use serde_json::json;
 
         let stopped: Arc<std::sync::OnceLock<std::sync::Weak<Core>>> = Arc::default();
         let told = Arc::clone(&stopped);
-        let panics = outcome == "cut_off";
-        let last = if panics {
-            RunPoint::EpochBegun
-        } else {
-            RunPoint::MarkerWritten
-        };
         let hook: RunHook = Arc::new(move |point| {
-            if point == last {
-                if let Some(core) = told.get().and_then(std::sync::Weak::upgrade) {
-                    core.begin_shutdown();
-                }
-                assert!(!panics, "a test ends the run");
+            if stops_at == Some(point) {
+                told.get().unwrap().upgrade().unwrap().begin_shutdown();
             }
+            let panics = outcome == "cut_off" && point == RunPoint::EpochBegun;
+            assert!(!panics, "a test ends the run");
             true
         });
         let (core, session, _scratch, device_id, device) = read_folder_device(Some(hook));
-        if stops {
-            stopped.set(Arc::downgrade(&core)).unwrap();
-        }
+        stopped.set(Arc::downgrade(&core)).unwrap();
         let dispatch = |method: &str, params: serde_json::Value| {
             let request = Frame::Request(Request {
                 id: RequestId::Number(1),
@@ -1798,8 +1789,9 @@ mod tests {
         }
         let is_idle = device.state().activity() == DeviceActivity::Idle;
         assert_eq!(
-            is_idle, !stops,
-            "the device is let go unless a stop left its run"
+            is_idle,
+            stops_at.is_none(),
+            "the device is let go unless the server stops"
         );
         let stored = core
             .with_library(|_, library| {
@@ -1830,20 +1822,25 @@ mod tests {
             ("stopped", JobState::Canceled),
             ("cut_off", JobState::Failed),
         ] {
-            let ended = end_refused_once(outcome, false);
+            let ended = end_refused_once(outcome, None);
             assert_eq!(ended, ((Some(outcome.to_owned()), 2), (state, 2)));
         }
     }
 
-    /// Where the server stops before the first of the two is saved, neither is written after
-    /// that: a server that has started since may have settled both.
+    /// Where the server stops before one of the two is saved, neither is written after that, and
+    /// the device is not planned for: a server that has started since may have settled them.
     #[tokio::test]
     async fn stop_leaves_a_run_and_its_job_that_were_not_ended_to_the_next_server() {
         use ritornel_contract::JobState;
 
-        for (outcome, run_tries, job_tries) in [("complete", 1, 0), ("cut_off", 0, 1)] {
-            let ended = end_refused_once(outcome, true);
-            assert_eq!(ended, ((None, run_tries), (JobState::Running, job_tries)));
+        let done = Some("complete".to_owned());
+        for (outcome, stops_at, run, job_tries) in [
+            ("complete", RunPoint::MarkerWritten, (None, 1), 0),
+            ("complete", RunPoint::AfterRun, (done, 2), 1),
+            ("cut_off", RunPoint::EpochBegun, (None, 0), 1),
+        ] {
+            let ended = end_refused_once(outcome, Some(stops_at));
+            assert_eq!(ended, (run, (JobState::Running, job_tries)));
         }
     }
 }

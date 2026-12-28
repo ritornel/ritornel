@@ -440,6 +440,10 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
     // The job ends first: a sync that is asked for as soon as the device may
     // be claimed is a job of its own.
     finish(state, failure);
+    // After a stop, the device is the next server's to plan for.
+    if core.is_stopping() {
+        return;
+    }
     core.device_done(&device, None);
     core.look_at_devices();
 }
