@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ritornel_domain::Policy;
 
@@ -18,6 +18,10 @@ use crate::{Error, WriteRequest, Written};
 
 /// Default timeout interactive writers wait for `ResolverTask` to project.
 pub(super) const INTERACTIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the resident catalog is kept after its last use. It takes gigabytes in a large
+/// library, and a listener who corrects one album after another should not wait for it.
+const RESIDENT_KEPT: Duration = Duration::from_secs(5 * 60);
 
 /// Maximum retries to pair a SQLite snapshot with a consistent resident catalog.
 const CONSISTENCY_ATTEMPTS: usize = 4;
@@ -80,6 +84,8 @@ struct Control {
     last_failed_cycle: u64,
     paused_for_failure: bool,
     last_resolved: Resolved,
+    /// When the resident catalog is let go, if there is one.
+    lets_go_at: Option<Instant>,
     progress: Option<ProgressSink>,
     #[cfg(feature = "test-helpers")]
     test_hooks: TestHooks,
@@ -461,6 +467,11 @@ fn sync_resident<'a>(
     shared: &ResolverShared,
     guard: &'a mut Option<ResidentCatalog>,
 ) -> Result<&'a mut ResidentCatalog, Error> {
+    let lets_go_at = Instant::now() + RESIDENT_KEPT;
+    if shared.ctrl()?.lets_go_at.replace(lets_go_at).is_none() {
+        // The worker waits for as long now.
+        shared.wake_worker.notify_one();
+    }
     match guard {
         None => {
             shared.check()?;
@@ -486,6 +497,33 @@ struct CycleJob {
     explicit: bool,
 }
 
+/// Waits until the worker is woken, or until the resident catalog was let go as nothing
+/// used it for a while.
+fn wait_for_work<'a>(
+    shared: &'a ResolverShared,
+    mut ctrl: MutexGuard<'a, Control>,
+) -> Result<MutexGuard<'a, Control>, Error> {
+    let wake = &shared.wake_worker;
+    let Some(at) = ctrl.lets_go_at else {
+        return wake.wait(ctrl).map_err(|_| Error::WriterPanicked);
+    };
+    let left = at.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        let woken = wake.wait_timeout(ctrl, left);
+        return Ok(woken.map_err(|_| Error::WriterPanicked)?.0);
+    }
+    // Whoever uses it has it locked, and may wait for `ctrl`.
+    let Ok(mut resident) = shared.resident.try_lock() else {
+        ctrl.lets_go_at = Some(Instant::now() + RESIDENT_KEPT);
+        return Ok(ctrl);
+    };
+    ctrl.lets_go_at = None;
+    let unused = resident.take();
+    drop((resident, ctrl));
+    drop(unused);
+    shared.ctrl()
+}
+
 fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
     let _alive = WorkerAliveGuard(Arc::clone(&shared));
     let policy = Policy::current();
@@ -508,10 +546,7 @@ fn resolver_worker_loop(shared: Arc<ResolverShared>) -> Result<(), Error> {
                     ctrl.force_pass = false;
                     break (None, ctrl.requested_catalog_rev);
                 }
-                ctrl = shared
-                    .wake_worker
-                    .wait(ctrl)
-                    .map_err(|_| Error::WriterPanicked)?;
+                ctrl = wait_for_work(&shared, ctrl)?;
             }
         };
 
@@ -785,6 +820,26 @@ mod tests {
         }));
         assert!(panic.is_err());
         assert!(shared.resident.is_poisoned());
+    }
+
+    #[test]
+    fn unused_resident_is_let_go() {
+        let resolver = resolver();
+        resolver.with_resident(|_| Ok(())).unwrap();
+        let shared = &resolver.shared;
+        assert!(shared.resident().unwrap().is_some());
+        shared.ctrl().unwrap().lets_go_at = Some(Instant::now());
+        shared.wake_worker.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while shared.resident().unwrap().is_some() {
+            assert!(Instant::now() < deadline, "the catalog was never let go");
+            // sleep: the worker tells nobody.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shared.ctrl().unwrap().lets_go_at, None);
+        // It is read again for the next who asks.
+        resolver.with_resident(|_| Ok(())).unwrap();
+        assert!(shared.ctrl().unwrap().lets_go_at.is_some());
     }
 
     #[test]
