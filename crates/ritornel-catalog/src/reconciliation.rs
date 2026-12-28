@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::Id;
-use ritornel_domain::identify::{Candidate, Identifier};
+use ritornel_domain::identify::{Candidate, Identifier, Policy as MatchPolicy};
 use ritornel_domain::key::{ReleaseKey, SourceItemKey};
 use ritornel_domain::library::{CreditedArtist, DiscSet, Library, Matched, Ref};
-use ritornel_domain::{Policy, reconcile};
+use ritornel_domain::{Policy, RESOLVER_VERSION, reconcile};
 use ritornel_store::{InvalidationSet, WriteScope, active_curation_rows};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -22,17 +22,25 @@ use crate::identification::{Evidence, Releases, public_id};
 use crate::identification_store::{StoredDecision, decision_about};
 use crate::library_store::Write;
 use crate::match_decisions::by_hand;
-use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo};
+use crate::resolver_task::{Plan, ResidentCatalog, load_files, reset_answers_for_undo, versions};
 use crate::{Catalog, Error, WriteRequest};
 
 /// The scheme of an album at MusicBrainz.
 const RELEASE_GROUP: &str = "musicbrainz:release-group";
 
+/// The setting that holds the last [`Looked`], so that a start need not look again.
+const LOOKED_SETTING: &str = "identity.reconciled";
+
 /// How far everything that is read here had come: another count or revision of
 /// any of it is another mark. The files are among it, as where they are, what they are
 /// called and the logs beside them say which are the discs of one release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EvidenceMark([i64; 7]);
+pub(crate) struct EvidenceMark([i64; 7]);
+
+/// The [`EvidenceMark`] that artists and albums were joined at, and the rules they were
+/// joined by, as JSON. Every release of the program counts as other rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Looked(String);
 
 pub(crate) fn evidence_mark(connection: &Connection) -> Result<EvidenceMark, Error> {
     let mark = connection
@@ -392,23 +400,45 @@ impl Catalog {
         Ok(found.filter(|document| matches!(document.said, Said::Found(_))))
     }
 
-    /// How far everything that artists and albums are joined by has come, if that is on
-    /// from where [`Catalog::reconcile`] last looked.
-    pub fn unreconciled(&self) -> Result<Option<EvidenceMark>, Error> {
+    /// How far everything that artists and albums are joined by has come, if that or a rule
+    /// is another than when [`Catalog::reconcile`] last found nothing to do.
+    pub fn unreconciled(&self, policy: &MatchPolicy) -> Result<Option<Looked>, Error> {
+        // To catch up looks at every file, also where there is nothing to catch up with.
+        if self.beyond_last_look(policy)?.is_none() {
+            return Ok(None);
+        }
         let _ = self.catch_up_catalog()?;
-        let mark = self.read(evidence_mark)?;
-        let last = self.resolver.reconciled()?;
-        Ok((last != Some(mark)).then_some(mark))
+        self.beyond_last_look(policy)
+    }
+
+    fn beyond_last_look(&self, policy: &MatchPolicy) -> Result<Option<Looked>, Error> {
+        let (EvidenceMark(evidence), catalog, last) = self.read_snapshot(|connection| {
+            let (catalog, last): (i64, Option<String>) = connection.query_row(
+                "SELECT catalog_revision,
+                        (SELECT value_json FROM library_setting WHERE key = ?1)
+                 FROM library_meta WHERE id = 1",
+                [LOOKED_SETTING],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((evidence_mark(connection)?, catalog, last))
+        })?;
+        let now = format!(
+            r#"{{"program":"{}","policy":"{}","versions":{},"catalog":{catalog},"evidence":{evidence:?}}}"#,
+            env!("CARGO_PKG_VERSION"),
+            policy.recorded_version(),
+            versions(RESOLVER_VERSION),
+        );
+        Ok((last.as_ref() != Some(&now)).then_some(Looked(now)))
     }
 
     /// Keeps these disc sets, takes away those whose release a listener has refused
     /// since, and shows the catalog as all matches have it now. Says whether these put
-    /// anything together or apart. Nothing is written otherwise, also where what is shown
-    /// is not what the files say, which is for the next change of those.
+    /// anything together or apart. Otherwise only `looked_at` is kept, also where what is
+    /// shown is not what the files say, which is for the next change of those.
     ///
     /// `looked_at` is what [`Catalog::unreconciled`] said before the sets were looked for.
     /// What was stored since then is left for the next time.
-    pub fn reconcile(&self, found: Vec<StoredSet>, looked_at: EvidenceMark) -> Result<bool, Error> {
+    pub fn reconcile(&self, found: Vec<StoredSet>, looked_at: Looked) -> Result<bool, Error> {
         let _ = self.catch_up_catalog()?;
         let policy = Policy::current();
         // A set that a person's word or edits leave without effect is not kept.
@@ -454,15 +484,26 @@ impl Catalog {
             let gone: BTreeSet<i64> = gone.iter().copied().chain(replaced).collect();
             Ok((new, gone))
         })?;
-        if !regroups && sets.is_empty() && gone.is_empty() {
-            self.resolver.set_reconciled(looked_at)?;
-            return Ok(false);
-        }
         let request = WriteRequest {
             method: "library.reconcile",
             command: None,
             client: None,
         };
+        if !regroups && sets.is_empty() && gone.is_empty() {
+            let scoped = request
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+                .search_when_marked();
+            self.write(scoped, move |write: &Write<'_>| {
+                write.connection().execute(
+                    "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json,
+                                                     rev = excluded.rev",
+                    (LOOKED_SETTING, looked_at.0, write.rev()),
+                )?;
+                Ok(String::new())
+            })?;
+            return Ok(false);
+        }
         let scoped = request
             .scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
             .search_when_marked();

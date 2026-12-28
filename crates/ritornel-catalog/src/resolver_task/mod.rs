@@ -159,7 +159,7 @@ pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
     Ok(unsigned(watermarks(connection)?.rev))
 }
 
-fn versions(resolver: i64) -> String {
+pub(crate) fn versions(resolver: i64) -> String {
     format!(
         "{{\"extractor\":{EXTRACTOR_VERSION},\
          \"resolver\":{resolver},\"catalog\":{CATALOG_VERSION}}}"

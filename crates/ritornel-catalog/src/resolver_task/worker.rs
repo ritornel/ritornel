@@ -13,7 +13,6 @@ use super::plan::Plan;
 use super::resident::ResidentCatalog;
 use super::{CATALOG_PROJECT_METHOD, ProjectionWait, Resolved, unsigned, versions, watermarks};
 use crate::artist_ids::ArtistReader;
-use crate::reconciliation::EvidenceMark;
 use crate::{Error, WriteRequest, Written};
 
 /// Default timeout interactive writers wait for `ResolverTask` to project.
@@ -115,8 +114,6 @@ struct ResolverShared {
     wake_waiters: Condvar,
     evidence_cache: RwLock<Option<Arc<EvidenceCache>>>,
     artists: ArtistReader,
-    /// What [`Catalog::reconcile`](crate::Catalog::reconcile) last looked at.
-    reconciled: Mutex<Option<EvidenceMark>>,
 }
 
 impl ResolverShared {
@@ -169,7 +166,6 @@ impl ResolverHandle {
             wake_waiters: Condvar::new(),
             evidence_cache: RwLock::new(None),
             artists,
-            reconciled: Mutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = match std::thread::Builder::new()
@@ -205,18 +201,6 @@ impl ResolverHandle {
         {
             let _ = handle.join();
         }
-    }
-
-    /// The evidence that the catalog was last seen to show.
-    pub(crate) fn reconciled(&self) -> Result<Option<EvidenceMark>, Error> {
-        let reconciled = self.shared.reconciled.lock();
-        Ok(*reconciled.map_err(|_| Error::WriterPanicked)?)
-    }
-
-    pub(crate) fn set_reconciled(&self, mark: EvidenceMark) -> Result<(), Error> {
-        let reconciled = self.shared.reconciled.lock();
-        *reconciled.map_err(|_| Error::WriterPanicked)? = Some(mark);
-        Ok(())
     }
 
     pub(super) fn store(&self) -> &Arc<ritornel_store::LibraryStore> {

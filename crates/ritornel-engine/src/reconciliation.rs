@@ -19,7 +19,7 @@ use crate::{Error, LibraryStore};
 /// Works the disc sets out again where any match has changed, and has the catalog
 /// show what the matches say. Says whether anything changed.
 pub fn reconcile(library: &LibraryStore, policy: &Policy) -> Result<bool, Error> {
-    let Some(looked_at) = library.unreconciled()? else {
+    let Some(looked_at) = library.unreconciled(policy)? else {
         return Ok(false);
     };
     library.reconcile(disc_sets(library, policy)?, looked_at)

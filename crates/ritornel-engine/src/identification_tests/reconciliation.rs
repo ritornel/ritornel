@@ -162,6 +162,26 @@ fn choose(rig: &Rig, number: u8, title: &str, edition: &str) {
     super::by_hand::choose(&rig.library, number, release, edition).unwrap();
 }
 
+/// Goes on with a copy of the library as it is stored, as the next start does.
+fn restart(rig: &mut Rig) {
+    let path = rig.scratch.path().join(format!("{}.db", rig.revision()));
+    let copied = rig.library.read(|connection| {
+        // It writes the copy alone, which a reader may not either.
+        connection.pragma_update(None, "query_only", false)?;
+        connection.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+        Ok(connection.pragma_update(None, "query_only", true)?)
+    });
+    copied.unwrap();
+    let (hub, clock) = (Id::from_bytes([0x11; 16]), rig.clock.clone());
+    let entropy = std::sync::Arc::new(crate::OsEntropy);
+    rig.library = crate::LibraryStore::open(&path, hub, clock, entropy).unwrap();
+}
+
+/// The revision that a join leaves alone when it changes nothing.
+fn catalog(rig: &Rig) -> String {
+    rig.one("SELECT catalog_revision FROM library_meta")
+}
+
 /// How many disc sets were ever stored.
 fn sets_stored(rig: &Rig) -> String {
     rig.one("SELECT count(*) FROM curation_decision WHERE kind = 'disc_set'")
@@ -181,13 +201,13 @@ fn library_with_no_matches_is_left_as_it_is() {
             cover_sides: (16, 16),
         };
         crate::invent::seed(&rig.library, &rig.server, &plan, |_, _| {}).unwrap();
-        let revision = rig.revision();
+        let before = catalog(&rig);
         assert!(
             !reconcile(&rig.library, &attaching("")).unwrap(),
             "{albums}"
         );
-        assert_eq!(rig.revision(), revision);
-        assert_eq!(rig.library.unreconciled().unwrap(), None);
+        assert_eq!(catalog(&rig), before);
+        assert_eq!(rig.library.unreconciled(&attaching("")).unwrap(), None);
     }
 }
 
@@ -271,6 +291,67 @@ mod disc_sets {
         assert_eq!(titles(&rig), ["Tin Weather"]);
         assert_eq!(releases(&rig).len(), 1);
         assert!(before.contains(&releases(&rig)[0]));
+    }
+
+    #[tokio::test]
+    async fn start_looks_at_nothing_that_was_looked_at() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        restart(&mut rig);
+        let revision = rig.revision();
+        assert_eq!(rig.library.unreconciled(&attaching("")).unwrap(), None);
+        assert!(!join(&rig));
+        assert_eq!(rig.revision(), revision);
+    }
+
+    #[tokio::test]
+    async fn start_finds_matches_stored_before_the_stop() {
+        let mut rig = Rig::new();
+        rip(&mut rig, MAIN, "Tin Weather", &FIRST, 10);
+        rip(&mut rig, BONUS, "Night Side", &SECOND, 20);
+        rig.scan();
+        assert!(!join(&rig));
+        match_both(&rig, "Night Side").await;
+        restart(&mut rig);
+        assert!(join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    /// A set is stored first and shown then, and a kill may come in between.
+    #[tokio::test]
+    async fn start_looks_again_where_a_look_was_cut_off() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        rig.library.fail_next_catalog_projections(1);
+        assert!(reconcile(&rig.library, &attaching("")).unwrap());
+        assert_eq!(titles(&rig).len(), 2);
+        restart(&mut rig);
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
+        assert!(!join(&rig));
+        assert_eq!(titles(&rig), ["Tin Weather"]);
+    }
+
+    #[tokio::test]
+    async fn other_rules_have_a_start_look_again() {
+        let mut rig = folders([MAIN, BONUS], "Night Side").await;
+        assert!(join(&rig));
+        let other = attaching("disc_id.outcome = \"ask\"");
+        assert!(rig.library.unreconciled(&other).unwrap().is_some());
+        // What an earlier or a later release of the program looked at.
+        let of_other = "UPDATE library_setting
+             SET value_json = json_set(value_json, '$.program', '0.0.1')
+             WHERE key = 'identity.reconciled'";
+        let written = rig.library.write(
+            request().scoped(
+                ritornel_store::WriteScope::NonCatalog,
+                ritornel_store::InvalidationSet::NONE,
+            ),
+            move |write| Ok(write.connection().execute(of_other, [])?.to_string()),
+        );
+        assert_eq!(written.unwrap().result_json, "1");
+        restart(&mut rig);
+        let policy = attaching("");
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -702,10 +783,10 @@ mod disc_sets {
     fn set_with_no_effect_is_not_stored() {
         let (rig, answers) = proposed();
         confirm(&rig, answers[..1].to_vec());
-        let revision = rig.revision();
+        let revision = catalog(&rig);
         assert!(!join(&rig));
         assert_eq!(
-            (sets_stored(&rig), rig.revision()),
+            (sets_stored(&rig), catalog(&rig)),
             ("0".to_owned(), revision)
         );
 
@@ -713,10 +794,10 @@ mod disc_sets {
         let apart = albums(&rig).into_values();
         let apart = apart.map(|page| page.release_id.into()).collect();
         rig.library.keep_apart(request(), apart, answered).unwrap();
-        let revision = rig.revision();
+        let revision = catalog(&rig);
         assert!(!join(&rig));
         assert_eq!(
-            (sets_stored(&rig), rig.revision()),
+            (sets_stored(&rig), catalog(&rig)),
             ("0".to_owned(), revision)
         );
     }
@@ -803,16 +884,16 @@ mod disc_sets {
             )
             .unwrap();
         let policy = attaching("");
-        let looked_at = rig.library.unreconciled().unwrap().unwrap();
+        let looked_at = rig.library.unreconciled(&policy).unwrap().unwrap();
         let found = found_sets(&rig.library, &policy).unwrap();
         assert!(found.is_empty());
         describe(&rig, "set", moss_arcade(), &BOTH, true);
         assert!(!rig.library.reconcile(found, looked_at).unwrap());
-        assert!(rig.library.unreconciled().unwrap().is_some());
+        assert!(rig.library.unreconciled(&policy).unwrap().is_some());
         // The second look of `join` finds nothing, and there is no third.
         assert!(join(&rig));
         assert_eq!(titles(&rig), ["Tin Weather"]);
-        assert_eq!(rig.library.unreconciled().unwrap(), None);
+        assert_eq!(rig.library.unreconciled(&policy).unwrap(), None);
     }
 
     /// The decision about the release of this title, changed so and stored again.
