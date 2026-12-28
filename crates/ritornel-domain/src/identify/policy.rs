@@ -16,7 +16,11 @@ const VERSION_7: &str = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
 /// The recorded versions of the policies shipped before whose matches the shipped
 /// one [keeps](Policy::keeps_matches_of). Whoever raises `version` decides
 /// whether that still holds.
-const SHIPPED_BEFORE: [&str; 2] = ["6-539dd2bb2d3c9af63699866a28a262b1c55825e6", VERSION_7];
+const SHIPPED_BEFORE: [&str; 3] = [
+    "6-539dd2bb2d3c9af63699866a28a262b1c55825e6",
+    VERSION_7,
+    "8-dbab30e9658f42c2d3643cfdd666cef6749bf4e5",
+];
 
 /// The policy as shipped, read once. `None` only if it cannot be used, which the
 /// tests would show.
@@ -43,7 +47,7 @@ pub enum Step<'a> {
         /// test.
         only_without_candidate: bool,
     },
-    /// Searches for the names of an album and its artist. It never attaches.
+    /// Searches for the names of an album and its artist.
     Search {
         /// How what it finds is tested.
         discs: Discs<'a>,
@@ -84,6 +88,15 @@ pub struct Limits<'a> {
 }
 
 impl Limits<'_> {
+    /// Strict comparison for rival albums that a disc ID did not name.
+    pub fn strict(self) -> Self {
+        Self {
+            named: false,
+            linked: false,
+            ..self
+        }
+    }
+
     /// How far a file's length may be from its track's.
     pub(super) fn length_tolerance_ms(self) -> u64 {
         let strict = self.fit.length_tolerance_ms;
@@ -231,11 +244,11 @@ struct TocSettings {
     representative: Representative,
 }
 
-/// There is no `outcome`: what is found by names alone is always asked about.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchSettings {
     on: bool,
+    outcome: Outcome,
     /// The fewest files an album is looked up by.
     min_files: usize,
     max_albums: usize,
@@ -410,7 +423,7 @@ impl Policy {
             StepSettings::Search(step) => step.on.then_some(Step::Search {
                 discs: Discs {
                     min_files: step.min_files,
-                    outcome: Outcome::Ask,
+                    outcome: step.outcome,
                     representative: step.representative,
                     limits: self.limits_by_numbers(),
                 },
@@ -461,17 +474,8 @@ impl Policy {
         format!("{}-{}", self.0.version, digits.collect::<String>())
     }
 
-    /// Version 8 adds only a name search, which skips existing suggestions.
-    pub fn keeps_toc_suggestion_of(&self, recorded: &str) -> bool {
-        recorded == VERSION_7 && self.keeps_matches_of(recorded)
-    }
-
-    /// Whether a match that was attached or a tie that was found under the policy
-    /// of this recorded version stands as if this one had decided it. That is so
-    /// of the policy as shipped and the two before it: what fitted then fits
-    /// exactly now, but for kinds of version that version 6 did not read or that
-    /// two titles differ by, and nothing is searched for once there is either.
-    /// Only what is yet to be settled may fare better.
+    /// Only known stock policies can keep settled matches across upgrades.
+    /// The caller also checks the evidence and any omitted media.
     pub fn keeps_matches_of(&self, recorded: &str) -> bool {
         SHIPPED_BEFORE.contains(&recorded) && SHIPPED_POLICY.as_ref() == Some(self)
     }
@@ -551,8 +555,8 @@ impl Thresholds {
 }
 
 /// The most albums that a search may look at the editions of, each by a request
-/// after the one that searches. So no album costs more than four.
-const MOST_ALBUMS: usize = 3;
+/// after the one that searches.
+const MOST_ALBUMS: usize = 6;
 
 /// Refuses a number that is not from 1 to `most`.
 fn counts(setting: &str, value: usize, most: usize) -> Result<(), PolicyError> {
@@ -662,10 +666,9 @@ mod tests {
         assert_eq!(names(""), ["file_identifier", "disc_id", "toc", "search"]);
         let shipped = shipped();
         let outcomes: Vec<_> = shipped.steps().map(Step::outcome).collect();
-        let (attach, ask) = (Outcome::Attach, Outcome::Ask);
-        assert_eq!(outcomes, [attach, attach, ask, ask]);
+        assert_eq!(outcomes, [Outcome::Attach; 4]);
         let least: Vec<_> = shipped.steps().map(Step::min_files).collect();
-        assert_eq!(least, [1, 3, 3, 3]);
+        assert_eq!(least, [1, 2, 3, 3]);
         let toc = shipped.steps().nth(2);
         let waits = |step| {
             matches!(
@@ -678,7 +681,7 @@ mod tests {
         };
         assert!(toc.is_some_and(waits));
         let last = shipped.steps().last();
-        assert!(matches!(last, Some(Step::Search { max_albums: 3, .. })));
+        assert!(matches!(last, Some(Step::Search { max_albums: 6, .. })));
     }
 
     #[test]
@@ -720,7 +723,7 @@ mod tests {
         let turned = effective(turned).unwrap();
         let outcomes: Vec<_> = turned.steps().map(Step::outcome).collect();
         let (attach, ask) = (Outcome::Attach, Outcome::Ask);
-        assert_eq!(outcomes, [attach, ask, attach, ask]);
+        assert_eq!(outcomes, [attach, ask, attach, attach]);
         for wrong in [
             "\"toc\"",
             "[]",
@@ -820,11 +823,9 @@ mod tests {
                 "[disc_id]\nonly_without_candidate = true",
                 "unknown field `only_without_candidate`",
             ),
-            // What is found by names alone is never attached.
-            ("[search]\noutcome = \"attach\"", "unknown field `outcome`"),
-            ("[search]\noutcome = \"ask\"", "unknown field `outcome`"),
+            ("[search]\noutcome = \"take\"", "unknown variant `take`"),
             ("[search]\nmin_files = 0", "`min_files` is from 1 to 1000"),
-            ("[search]\nmax_albums = 4", "`max_albums` is from 1 to 3"),
+            ("[search]\nmax_albums = 7", "`max_albums` is from 1 to 6"),
             ("[file_identifier]\nschemes = []", "one word"),
             ("[file_identifier]\nschemes = [\"\"]", "one word"),
             ("[file_identifier]\nschemes = [\"  \"]", "one word"),
@@ -864,11 +865,11 @@ mod tests {
     fn policy_file_is_read_strictly() {
         let read = |policy: &str| Policy::read(policy, &Table::new());
         for (from, to, why) in [
-            ("version = 8", "version = 0", "counts from 1"),
-            ("version = 8", "", "missing field `version`"),
+            ("version = 10", "version = 0", "counts from 1"),
+            ("version = 10", "", "missing field `version`"),
             (
-                "version = 8",
-                "version = 8\nname = \"x\"",
+                "version = 10",
+                "version = 10\nname = \"x\"",
                 "unknown field `name`",
             ),
             (
@@ -913,7 +914,7 @@ mod tests {
         let recorded = |overrides: &str| effective(overrides).unwrap().recorded_version();
         let shipped = shipped().recorded_version();
         let (version, digest) = shipped.split_once('-').unwrap();
-        assert_eq!((version, digest.len()), ("8", 40));
+        assert_eq!((version, digest.len()), ("10", 40));
         // The same settings, however they are written.
         for same in [
             "[file_identifier]",
@@ -951,7 +952,7 @@ mod tests {
             let changed = recorded(&format!("{of}{setting} = {value}"));
             assert!(seen.insert(changed), "{setting} = {value}");
         }
-        for (step, outcome) in [("disc_id", "ask"), ("toc", "attach")] {
+        for (step, outcome) in [("disc_id", "ask"), ("toc", "ask"), ("search", "ask")] {
             let outcome = format!("outcome = \"{outcome}\"");
             for change in ["on = false", &outcome, "min_files = 4"] {
                 let changed = recorded(&format!("[{step}]\n{change}"));
@@ -961,9 +962,9 @@ mod tests {
         let turned = recorded("order = [\"disc_id\", \"file_identifier\", \"toc\", \"search\"]");
         assert!(seen.insert(turned));
         // And with the shipped version, whatever it changed.
-        let next = SHIPPED.replacen("version = 8", "version = 9", 1);
+        let next = SHIPPED.replacen("version = 10", "version = 11", 1);
         let next = Policy::read(&next, &Table::new()).unwrap();
-        assert!(next.recorded_version().starts_with("9-"));
+        assert!(next.recorded_version().starts_with("11-"));
         assert!(seen.insert(next.recorded_version()));
     }
 
@@ -973,7 +974,7 @@ mod tests {
     fn recorded_version_of_the_shipped_policy_is_known() {
         assert_eq!(
             shipped().recorded_version(),
-            "8-dbab30e9658f42c2d3643cfdd666cef6749bf4e5"
+            "10-c3a50bb7091ce58175143276956db26a4bf01a6d"
         );
     }
 

@@ -2247,7 +2247,7 @@ mod tests {
             let switch = gpui::point(button.right() + gpui::px(30.), button.center().y);
             cx.simulate_click(switch, gpui::Modifiers::none());
             wait_until(cx, "the switch turned", |_| {
-                fake.asked("providers.set") == 1
+                !fake.lock().set_providers.is_empty()
             });
             let sent = fake.lock().set_providers.clone();
             assert_eq!(sent, [json!([{"key": "discogs", "on": false}])]);

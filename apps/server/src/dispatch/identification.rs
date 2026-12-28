@@ -164,8 +164,8 @@ impl Core {
         online.ok_or_else(|| musicbrainz_off(&providers))
     }
 
-    /// `identification.compare`: a release beside what was found for it. It asks
-    /// nobody, so it answers with lookups off too.
+    /// `identification.compare` reads matches, tie track lists and the closest
+    /// rejected release locally, including when online lookups are disabled.
     pub(super) fn identification_compare(
         &self,
         stores: &Stores,

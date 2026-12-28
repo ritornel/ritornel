@@ -121,6 +121,8 @@ pub struct SearchHit {
     pub kinds: Vec<String>,
     /// How many tracks it has, where that is told.
     pub track_count: Option<usize>,
+    /// How many media the search lists.
+    pub media: usize,
 }
 
 /// An album that a search found, by those of its editions that it did.
@@ -143,6 +145,10 @@ pub struct AlbumFound {
     /// Whether its artist and its title are alike enough for one of its editions
     /// to fit.
     pub is_alike: bool,
+    /// One matching name leaves a possible two-out-of-three suggestion.
+    pub shares_name: bool,
+    /// A larger set by the same artist could contain this disc.
+    pub possible_set: bool,
 }
 
 /// The albums that these editions are of, the likeliest to be this one first:
@@ -170,6 +176,8 @@ pub fn albums_found(album: &Album, hits: &[SearchHit], limits: Limits<'_>) -> Ve
                 track_counts: Vec::new(),
                 editions: 0,
                 is_alike: false,
+                shares_name: false,
+                possible_set: false,
             };
             found.push((of, 0.0, 0.0));
             found.len() - 1
@@ -180,6 +188,10 @@ pub fn albums_found(album: &Album, hits: &[SearchHit], limits: Limits<'_>) -> Ve
         of.editions += 1;
         of.year = of.year.into_iter().chain(hit.year).min();
         of.track_counts.extend(hit.track_count);
+        of.possible_set |= hit.media > 1
+            && artist >= fit.artist
+            && hit.track_count.is_none_or(|tracks| tracks > numbered);
+        of.shares_name |= artist >= fit.artist || name >= fit.album;
         of.is_alike |= artist >= fit.artist && name >= fit.album;
         *by_artist = by_artist.max(artist);
         *by_name = by_name.max(name);

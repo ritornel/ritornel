@@ -3,7 +3,7 @@
 
 use super::*;
 
-const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
+pub(super) const THIRD: [Song; 3] = [("Copper", 200), ("Static", 80), ("Northbound", 95)];
 
 /// The policies as shipped before this one, the oldest first.
 const BEFORE: &str = "6-539dd2bb2d3c9af63699866a28a262b1c55825e6";
@@ -90,7 +90,7 @@ async fn ties_go_by_how_well_they_fit() {
 
 /// Two discs of a set of three media, of which the last was not ripped.
 #[tokio::test]
-async fn discs_of_a_larger_set_attach_it() {
+async fn missing_audio_disc_holds_the_set_for_review() {
     let mut rig = set();
     let evidence = only(&rig);
     let all = pressing("1", "g", 1987, &[&FIRST, &SECOND, &THIRD]);
@@ -100,7 +100,7 @@ async fn discs_of_a_larger_set_attach_it() {
     fake.discs.insert(second.clone(), vec![on_medium(&all, 1)]);
     let found = decided(&evidence, &fake).await;
     assert_eq!(asked(&fake), [disc_id(&FIRST), second.clone()]);
-    assert_eq!(found.outcome, DecisionOutcome::Attached);
+    assert_eq!(found.outcome, DecisionOutcome::Suggested);
     // With the media that the files are, and no others.
     let matched = found.matched.clone().unwrap();
     assert_eq!(matched.tracks.len(), 6);
@@ -116,12 +116,12 @@ async fn discs_of_a_larger_set_attach_it() {
         files(&mut rig, &format!("{FOLDER}/CD{disc}"), &songs, seed, &tags);
     }
     rig.scan();
-    assert_eq!(fate(&rig, ""), DEMOTED);
+    assert_eq!(fate(&rig, ""), DUE);
 
     // When the second ID names the last medium, its titles disagree.
     fake.discs.insert(second, vec![on_medium(&all, 2)]);
     let found = super::found(&evidence, &fake).await;
-    assert_eq!(found, nothing(Some("disc_id"), Misfit::Titles));
+    rejected(found, "disc_id", Misfit::TrackCount);
 }
 
 /// Files numbered from 0, the first being before the disc's first track, with
@@ -192,7 +192,7 @@ fn hidden_is_written_of_hidden_files_alone() {
 
 /// What an ID excuses, a release that was found by its lengths has to have.
 #[tokio::test]
-async fn contents_find_only_what_fits_exactly() {
+async fn contents_ask_about_one_difference() {
     let ripped = only(&ripped());
     let pregap = only(&with_pregap());
     let release = || pressing("1", "g", 1987, &[&FIRST]);
@@ -214,9 +214,18 @@ async fn contents_find_only_what_fits_exactly() {
         (&pregap, release(), Misfit::TrackCount),
     ] {
         let by_id = found(evidence, &known(std::slice::from_ref(&release))).await;
-        assert_eq!(attached(by_id).0, "disc_id", "{misfit:?}");
+        if release.media.len() > 1 {
+            assert!(matches!(by_id.decision, Decision::Ask(_)));
+        } else {
+            assert_eq!(attached(by_id).0, "disc_id", "{misfit:?}");
+        }
         let close = found(evidence, &close(&[release])).await;
-        assert_eq!(close, nothing(Some("toc"), misfit));
+        match misfit {
+            Misfit::UnknownLength => asks(close, "toc", "unknown_length"),
+            Misfit::Version => asks(close, "toc", "album_type"),
+            Misfit::TrackCount if evidence == &ripped => asks(close, "toc", "part_of_set"),
+            _ => rejected(close, "toc", misfit),
+        }
     }
 }
 
@@ -258,6 +267,10 @@ async fn decided_under(version: &str) -> Vec<(DecisionOutcome, Rig, StoredDecisi
         (DecisionOutcome::Nothing, ripped(), Fake::default()),
     ] {
         let mut decision = decided_by(&shipped, &only(&rig), &fake).await;
+        if outcome == DecisionOutcome::Suggested {
+            assert_eq!(decision.outcome, DecisionOutcome::Attached);
+            decision.outcome = outcome;
+        }
         assert_eq!(decision.outcome, outcome);
         made_by(version, &mut decision, &only(&rig));
         store(&rig, decision.clone());
@@ -272,10 +285,10 @@ async fn upgraded_policy_looks_up_only_what_is_not_settled() {
     let shipped = Policy::shipped().unwrap();
     let mut all = decided_under(BEFORE).await;
     all.extend(decided_under(LAST).await);
+    all.extend(decided_under("8-dbab30e9658f42c2d3643cfdd666cef6749bf4e5").await);
     for (outcome, rig, decision) in all {
         let expected = match outcome {
             DecisionOutcome::Attached | DecisionOutcome::Tie => SETTLED,
-            DecisionOutcome::Suggested if decision.versions.policy == LAST => SETTLED,
             DecisionOutcome::Suggested | DecisionOutcome::Nothing => DUE,
         };
         assert_eq!(fate_by(&rig, &shipped, READER), expected, "{outcome:?}");
@@ -341,7 +354,7 @@ async fn retag_does_not_leave_a_match_whose_note_may_be_the_releases_own() {
         assert_eq!(left, suggested, "{policy:?}");
         // The lookup then finds that the release is another version.
         let found = by(&shipped, &only(&rig), &fake).await.unwrap();
-        assert_eq!(found, nothing(Some("file_identifier"), Misfit::Version));
+        rejected(found, "file_identifier", Misfit::Version);
     }
 }
 
@@ -411,4 +424,128 @@ async fn upgraded_policy_looks_up_a_part_of_a_set() {
     made_by(LAST, &mut decision, &only(&rig));
     store(&rig, decision);
     assert_eq!(fate_by(&rig, &shipped, READER), DUE);
+}
+
+#[tokio::test]
+async fn policy_eight_cannot_keep_an_audio_subset() {
+    let policy = Policy::shipped().unwrap();
+    let rig = ripped();
+    let evidence = only(&rig);
+    let mut set = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    for format in ["CD", "DVD-Audio", "DVD"] {
+        set.media[1].format = Some(format.to_owned());
+        let fake = known(std::slice::from_ref(&set));
+        let mut decision = decided_by(&policy, &evidence, &fake).await;
+        let video = format == "DVD";
+        assert_eq!(decision.outcome == DecisionOutcome::Attached, video);
+        store(&rig, decision.clone());
+        assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
+        // Older rows lack the per-medium formats, even when the list
+        // of all formats includes a DVD.
+        let matched = decision.matched.as_mut().unwrap();
+        matched.non_audio.clear();
+        matched.formats = vec!["CD".to_owned(), "DVD".to_owned()];
+        decision.outcome = DecisionOutcome::Attached;
+        made_by(
+            "8-dbab30e9658f42c2d3643cfdd666cef6749bf4e5",
+            &mut decision,
+            &evidence,
+        );
+        store(&rig, decision);
+        assert_eq!(fate_by(&rig, &policy, READER), DEMOTED);
+        assert_eq!(
+            settle(&rig, &policy).unwrap().outcome,
+            DecisionOutcome::Suggested
+        );
+        store(&rig, decided_by(&policy, &evidence, &fake).await);
+        assert_eq!(fate_by(&rig, &policy, READER), SETTLED);
+    }
+}
+
+#[tokio::test]
+async fn disc_id_needs_two_ordinary_tracks() {
+    for n in [1, 2] {
+        let songs = &FIRST[..n];
+        let mut evidence = only(&ripped());
+        evidence.album.files.truncate(n);
+        evidence.identifiers.truncate(n);
+        evidence.discs = vec![disc(songs, 0)];
+        let mut fake = Fake::default();
+        fake.discs
+            .insert(disc_id(songs), vec![pressing("1", "g", 1987, &[songs])]);
+        let result = found(&evidence, &fake).await;
+        if n == 1 {
+            assert!(asked(&fake).is_empty());
+            assert!(matches!(
+                result.decision,
+                Decision::Nothing(Misfit::TooFewFiles, None)
+            ));
+        } else {
+            assert_eq!(attached(result).0, "disc_id");
+        }
+    }
+}
+
+#[tokio::test]
+async fn logged_rip_prefers_cd_with_cue_barcode() {
+    let mut rig = ripped();
+    put_sheet(&mut rig, "disc.cue", "", "Tin Weather");
+    let path = format!("{FOLDER}/disc.cue");
+    let sheet = std::fs::read_to_string(rig.root().join(&path)).unwrap();
+    write(
+        &mut rig,
+        &path,
+        format!("CATALOG 0000000000000\nCATALOG 0000000000017\n{sheet}").as_bytes(),
+    );
+    rig.scan();
+    let evidence = only(&rig);
+    assert!(evidence.discs[0].barcodes.contains("0000000000017"));
+    assert!(!evidence.discs[0].barcodes.contains("0000000000000"));
+    let mut pressings = [
+        ("1", "Digital Media", 1980),
+        ("2", "CD", 1987),
+        ("3", "CD", 1990),
+    ]
+    .map(|(id, format, year)| {
+        let mut edition = pressing(id, "g", year, &[&FIRST]);
+        edition.pressing.formats = vec![format.to_owned()];
+        edition
+    });
+    assert_eq!(attached(found(&evidence, &known(&pressings)).await).2, "2");
+    pressings[2].barcode = Some("000000000017".to_owned());
+    assert_eq!(attached(found(&evidence, &known(&pressings)).await).2, "3");
+}
+
+#[tokio::test]
+async fn waived_lengths_need_each_disc_in_place() {
+    let evidence = only(&set());
+    let mut set = pressing("1", "g", 1987, &[&FIRST, &SECOND]);
+    set.media[0].tracks[0].length = Some(Duration::from_secs(120));
+    let mut fake = known(&[on_medium(&set, 0)]);
+    let policy = Policy::shipped().unwrap();
+    for medium in [0, 1] {
+        fake.discs
+            .insert(disc_id(&SECOND), vec![on_medium(&set, medium)]);
+        let result = by(&policy, &evidence, &fake).await.unwrap();
+        assert_eq!(matches!(result.decision, Decision::Attach(_)), medium == 1);
+    }
+    let mut incomplete = evidence;
+    incomplete.discs.pop();
+    let result = by(&policy, &incomplete, &fake).await.unwrap();
+    assert!(!matches!(result.decision, Decision::Attach(_)));
+}
+
+#[tokio::test]
+async fn one_track_disc_can_confirm_a_larger_set() {
+    let mut evidence = only(&set());
+    evidence.album.files.truncate(4);
+    evidence.identifiers.truncate(4);
+    let last = &SECOND[..1];
+    evidence.discs[1] = disc(last, 3);
+    let both = pressing("1", "g", 1987, &[&FIRST, last]);
+    let mut fake = known(&[on_medium(&both, 0)]);
+    fake.discs.insert(disc_id(last), vec![on_medium(&both, 1)]);
+    let result = found(&evidence, &fake).await;
+    assert_eq!(attached(result).0, "disc_id");
+    assert_eq!(asked(&fake), [disc_id(&FIRST), disc_id(last)]);
 }

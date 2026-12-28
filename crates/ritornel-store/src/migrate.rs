@@ -79,6 +79,11 @@ pub const LIBRARY: &[Migration] = &[
         name: "0004_artwork",
         sql: include_str!("../migrations/library/0004_artwork.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_nearest_release",
+        sql: include_str!("../migrations/library/0005_nearest_release.sql"),
+    },
 ];
 
 /// What a run did.
@@ -1072,6 +1077,43 @@ mod tests {
     }
 
     #[test]
+    fn library_v5_keeps_old_misses_and_checks_new_ones() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let clock = FixedClock::at(1);
+        run(&mut db, &LIBRARY[..4], &clock).unwrap();
+        db.execute_batch(
+            "INSERT INTO entity (id, kind, public_uuid, rev)
+             VALUES (1, 'release', randomblob(16), 1);
+             INSERT INTO release_identification
+               (release_id, outcome, reason, identifying_hash, describing_hash, policy_version,
+                reader_version, decided_at_ms, rev)
+             VALUES (1, 'nothing', 'lengths', zeroblob(32), zeroblob(32), '8', '1', 1, 1);",
+        )
+        .unwrap();
+        let migrated = run(&mut db, LIBRARY, &clock).unwrap();
+        assert_eq!((migrated.applied, migrated.version), (1, 5));
+        let read = "SELECT near_json FROM release_identification WHERE reason = 'lengths'";
+        let old: Option<String> = db.query_row(read, [], sql_row::scalar).unwrap();
+        assert_eq!(old, None);
+        let update = "UPDATE release_identification SET near_json = ?1";
+        for bad in ["", "{", "null", "1", "[]"] {
+            assert!(db.execute(update, [bad]).is_err());
+        }
+        let json = r#"{"delta":"Track 2 · +51 s"}"#;
+        db.execute(update, [json]).unwrap();
+        assert!(
+            db.execute(
+                "UPDATE release_identification SET outcome='tie', step='toc', tied_json='[]'",
+                []
+            )
+            .is_err()
+        );
+        assert_eq!(run(&mut db, LIBRARY, &clock).unwrap().applied, 0);
+        let kept: String = db.query_row(read, [], sql_row::scalar).unwrap();
+        assert_eq!(kept, json);
+    }
+
+    #[test]
     fn library_v3_to_v4_keeps_its_rows_and_takes_artwork() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
@@ -1088,7 +1130,7 @@ mod tests {
              VALUES (1, 'nothing', zeroblob(32), zeroblob(32), '1', '1', 1, 1);",
         )
         .unwrap();
-        let migrated = run(&mut conn, LIBRARY, &clock).unwrap();
+        let migrated = run(&mut conn, &LIBRARY[..4], &clock).unwrap();
         assert_eq!((migrated.applied, migrated.version), (1, 4));
         for table in ["image", "release_identification"] {
             let kept: i64 = conn

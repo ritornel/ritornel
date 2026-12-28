@@ -21,6 +21,8 @@ use rusqlite::{Connection, OptionalExtension};
 use super::plan::CommittedPatch;
 use super::{Text, Which, rows, watermarks};
 use crate::Error;
+use crate::artist_ids::ArtistReader;
+use crate::reconciliation::{self, CreditCache, EvidenceMark, evidence_mark};
 use crate::scan_store::VERSIONS_SETTING;
 use crate::walk::folder_of;
 
@@ -809,6 +811,9 @@ pub(crate) struct ResidentCatalog {
     item_pos: HashMap<SourceItemKey, usize>,
     pub(super) hydrated_rev: i64,
     pub(super) projected_catalog_rev: i64,
+    artists: ArtistReader,
+    credits: CreditCache,
+    evidence: EvidenceMark,
 }
 
 enum SyncDelta {
@@ -837,11 +842,44 @@ fn clear_answer_ledger(library: &mut Library, base_facts: &HashMap<SourceItemKey
         }
     }
     library.answer_joins.clear();
+    library.answered.clear();
+    library.disc_sets.clear();
     library.noes = Default::default();
+    library.artist_merges.clear();
+    library.recording_merges.clear();
+    library.release_merges.clear();
+    library.track_merges.clear();
+}
+
+/// Takes away the disc sets that have any of these files, with what they say of theirs,
+/// as an answer about the files does.
+pub(crate) fn without_sets_of(
+    library: &mut Library,
+    base_facts: &HashMap<SourceItemKey, Facts>,
+    answered: &HashSet<SourceItemKey>,
+) {
+    let mut gone = HashSet::new();
+    library.disc_sets.retain(|set| {
+        let files = || set.discs.iter().flat_map(|(_, files)| files);
+        let is_answered = files().any(|file| answered.contains(file));
+        if is_answered {
+            gone.extend(files().copied());
+        }
+        !is_answered
+    });
+    for item in &mut library.items {
+        if gone.contains(&item.id) {
+            if let Some(base) = base_facts.get(&item.id) {
+                item.facts = base.clone();
+            }
+            item.held.clear();
+        }
+    }
 }
 
 /// Resets answer-ledger curation (`confirm`, `decline`, `stop_asking`,
-/// `keep_apart`) on a `Library`, omitting decision IDs in `undone`.
+/// `keep_apart`, `entity_merge`) and the disc sets that go by it on a `Library`,
+/// omitting decision IDs in `undone`.
 pub(crate) fn reset_answers_for_undo(
     library: &mut Library,
     base_facts: &HashMap<SourceItemKey, Facts>,
@@ -854,7 +892,7 @@ pub(crate) fn reset_answers_for_undo(
         .filter(|(_, k, _)| {
             matches!(
                 k.as_str(),
-                "confirm" | "decline" | "stop_asking" | "keep_apart"
+                "confirm" | "decline" | "stop_asking" | "keep_apart" | "entity_merge" | "disc_set"
             )
         })
         .cloned()
@@ -863,8 +901,16 @@ pub(crate) fn reset_answers_for_undo(
 }
 
 impl ResidentCatalog {
-    pub(super) fn hydrate(store: &ritornel_store::LibraryStore) -> Result<Self, Error> {
-        let loaded = store.read_snapshot(load_snapshot)?;
+    pub(super) fn hydrate(
+        store: &ritornel_store::LibraryStore,
+        artists: ArtistReader,
+    ) -> Result<Self, Error> {
+        let mut credits = CreditCache::default();
+        let (loaded, evidence) = store.read_snapshot(|connection| {
+            let mut loaded = load_snapshot(connection)?;
+            reconciliation::load(connection, artists, &mut credits, &mut loaded.library)?;
+            Ok((loaded, evidence_mark(connection)?))
+        })?;
         let item_pos = loaded
             .library
             .items
@@ -883,7 +929,25 @@ impl ResidentCatalog {
             item_pos,
             hydrated_rev,
             projected_catalog_rev,
+            artists,
+            credits,
+            evidence,
         })
+    }
+
+    /// Reads again what the releases are matched to, where any of that changed. The
+    /// catalog's own revision says nothing of it.
+    fn sync_evidence(&mut self, store: &ritornel_store::LibraryStore) -> Result<(), Error> {
+        let mark = store.read(evidence_mark)?;
+        if mark == self.evidence {
+            return Ok(());
+        }
+        let (artists, credits, library) = (self.artists, &mut self.credits, &mut self.library);
+        self.evidence = store.read_snapshot(|connection| {
+            reconciliation::load(connection, artists, credits, library)?;
+            evidence_mark(connection)
+        })?;
+        Ok(())
     }
 
     /// Current canonical release row ID for a live item, directly from resident state.
@@ -909,10 +973,6 @@ impl ResidentCatalog {
         self.library.edits.clear();
         self.library.exclusions.clear();
         self.library.aliases.clear();
-        self.library.artist_merges.clear();
-        self.library.recording_merges.clear();
-        self.library.release_merges.clear();
-        self.library.track_merges.clear();
         for rel in self.library.releases.values_mut() {
             rel.chosen_group = None;
         }
@@ -932,6 +992,15 @@ impl ResidentCatalog {
     ///
     /// Returns `(catalog_rev, projected_catalog_rev, rehydrated)`.
     pub(super) fn sync_durable(
+        &mut self,
+        store: &Arc<ritornel_store::LibraryStore>,
+    ) -> Result<(i64, i64, bool), Error> {
+        let synced = self.sync_library(store)?;
+        self.sync_evidence(store)?;
+        Ok(synced)
+    }
+
+    fn sync_library(
         &mut self,
         store: &Arc<ritornel_store::LibraryStore>,
     ) -> Result<(i64, i64, bool), Error> {
@@ -1033,7 +1102,7 @@ impl ResidentCatalog {
 
         match synced {
             SyncDelta::Rehydrate => {
-                *self = Self::hydrate(store)?;
+                *self = Self::hydrate(store, self.artists)?;
                 Ok((
                     self.shown.catalog_revision,
                     self.shown.projected_catalog_revision,
@@ -1123,8 +1192,8 @@ impl ResidentCatalog {
         self.shown.live_artists = patch
             .artist_rows
             .iter()
-            .copied()
-            .map(ArtistIdKey::from_raw)
+            .filter(|row| !patch.resolved_successors.contains_key(row))
+            .map(|&row| ArtistIdKey::from_raw(row))
             .collect();
         for (row, key) in &patch.rekeyed {
             if let Some(entry) = self.shown.artists.get_mut(row) {
