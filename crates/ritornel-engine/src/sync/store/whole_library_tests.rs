@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ritornel_contract::{
     AlbumRef, DeviceBasis, DeviceChoice, DeviceHiRes, DeviceLossyTarget, Filter, ListParams,
-    Predicate, Sort, SortKey, SyncActionKind as Kind,
+    Predicate, QueryCollection, Sort, SortKey, SyncActionKind as Kind,
 };
 use ritornel_device::{DeviceDriver, Storage};
 use ritornel_store::migrate;
@@ -210,13 +210,17 @@ impl Rig {
             // Its file goes, or is written over with no scan since.
             10 => {
                 let path = self.root().join(format!("{file}.flac"));
-                if self.dice.one_in(2) {
+                let goes = self.dice.one_in(2);
+                if goes {
                     let _ = std::fs::remove_file(path);
                 } else {
                     std::fs::write(path, vec![b'b'; 300]).unwrap();
                 }
             }
-            11 => self.write_file(file, 10 + usize::try_from(self.dice.below(200)).unwrap()),
+            11 => {
+                let bytes = 10 + self.dice.below(200);
+                self.write_file(file, usize::try_from(bytes).unwrap());
+            }
             // A group shows its other edition, or one that has none goes.
             12 => {
                 let group = 200 + self.dice.below(12);
@@ -243,11 +247,13 @@ impl Rig {
                     self.objects
                 ));
             }
-            _ => self.sql(&format!(
-                "UPDATE device_object SET ended_at_ms = 9, end_reason = 'removed'
-                 WHERE ended_at_ms IS NULL AND track_id % 7 = {}",
-                self.dice.below(7)
-            )),
+            _ => {
+                let nth = self.dice.below(7);
+                self.sql(&format!(
+                    "UPDATE device_object SET ended_at_ms = 9, end_reason = 'removed'
+                     WHERE ended_at_ms IS NULL AND track_id % 7 = {nth}"
+                ));
+            }
         }
     }
 
@@ -288,6 +294,7 @@ impl Rig {
                 version: 1,
                 predicate,
             }),
+            ..Query::default()
         }
     }
 
@@ -314,7 +321,9 @@ impl Rig {
         }
         let format = match self.dice.below(3) {
             0 => DeviceFormat::Encode {
-                target: DeviceLossyTarget::Mp3 { mode: Mp3::V0 },
+                target: DeviceLossyTarget::Mp3 {
+                    mode: ritornel_contract::transcode::Mp3::V0,
+                },
             },
             1 => DeviceFormat::Lossless {
                 hi_res: DeviceHiRes::Cd,
@@ -323,17 +332,18 @@ impl Rig {
                 hi_res: DeviceHiRes::AsIs,
             },
         };
+        let format = serde_json::to_string(&format).unwrap();
+        let full = ["ask", "fill"][self.dice.below(2) as usize];
+        let most = self.dice.below(3) * 9_000;
         self.sql(&format!(
-            "UPDATE device SET format_json = '{}', when_full = '{}', limit_bytes = nullif({}, 0)",
-            serde_json::to_string(&format).unwrap(),
-            ["ask", "fill"][self.dice.below(2) as usize],
-            self.dice.below(3) * 9_000,
+            "UPDATE device SET format_json = '{format}', when_full = '{full}',
+               limit_bytes = nullif({most}, 0)"
         ));
     }
 
     /// The device's rules, worked out from the public lists and every song.
     fn whole_rules(&self) -> Vec<Rule> {
-        type Stored = (Id, String, String, String, Option<u64>);
+        type Stored = (Id, String, String, String, Option<u32>);
         let (stored, songs, rows): (Vec<Stored>, RowsOf, HashMap<Id, i64>) = self
             .library
             .read_snapshot(|connection| {
@@ -372,25 +382,29 @@ impl Rig {
         let worked_out = stored.into_iter().map(|(id, role, unit, saved, limit)| {
             let SavedQuery { list, query } = serde_json::from_str(&saved).unwrap();
             let albums = list == ListKind::Albums;
-            let params = ListParams {
-                filter: query.filter,
-                sort: query.sort.map(|sort| sort[0].key.clone()),
-                limit: Some(limit.unwrap_or(500)),
-                ..ListParams::default()
-            };
+            let sort = query.sort.map(|sort| sort[0].key.clone());
             let named: Vec<Id> = if albums {
+                let params = ListParams {
+                    filter: query.filter,
+                    sort,
+                    limit: Some(limit.unwrap_or(500).into()),
+                    ..ListParams::default()
+                };
                 let page = self.library.list_albums(&params, false).unwrap();
-                let shown = |tile: ritornel_contract::AlbumTile| tile.shown_release_id;
                 page.items
                     .into_iter()
-                    .map(|tile| shown(tile).unwrap().into())
+                    .map(|tile| tile.shown_release_id.unwrap().into())
                     .collect()
             } else {
-                let page = self.library.list_tracks(&params).unwrap();
-                page.items
-                    .into_iter()
-                    .map(|song| song.track_id.into())
-                    .collect()
+                // The list of songs leaves out one that was merged and is
+                // filed still, which a rule names.
+                let filter = query.filter.as_ref();
+                let (named, _) = self
+                    .library
+                    .resolve_playback_query(QueryCollection::Tracks, sort, filter, None, None)
+                    .unwrap();
+                let most = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap());
+                named.into_iter().take(most).collect()
             };
             Rule {
                 id,
@@ -470,16 +484,22 @@ impl Rig {
     /// the next stands on files as they would be written.
     fn carry_out(&self, plan: &Plan) {
         let (mut ended, mut written) = (String::new(), String::new());
+        let mut end = |object: i64, reason: &str| {
+            ended += &format!(
+                "UPDATE device_object SET ended_at_ms = 9, end_reason = '{reason}'
+                 WHERE id = {object};"
+            );
+        };
+        for closing in &plan.close {
+            end(closing.object, closing.reason.as_str());
+        }
         for action in plan
             .actions
             .iter()
             .filter(|action| matches!(action.kind, Kind::Add | Kind::Replace | Kind::Remove))
         {
             if let Some((object, _)) = &action.old {
-                ended += &format!(
-                    "UPDATE device_object SET ended_at_ms = 9, end_reason = 'replaced'
-                     WHERE id = {object};"
-                );
+                end(*object, "replaced");
             }
             let key = action.destination.as_ref().and_then(Destination::key);
             let (Some(file), Some(key), Some(song)) = (&action.file, key, action.appearance) else {
@@ -535,7 +555,9 @@ type RowsOf = Vec<(i64, Option<i64>)>;
 /// What is known of an encode: of some, their length.
 fn known(_: Profile, asset: AudioAsset, _: GainTags) -> Result<KnownEncode, Error> {
     let first = asset.hash.as_bytes()[0];
-    Ok((first % 3 == 0).then_some((u64::from(first), first % 2 == 0)))
+    Ok(first
+        .is_multiple_of(3)
+        .then_some((u64::from(first), first.is_multiple_of(2))))
 }
 
 fn plan(inputs: &SyncInputs, seen: &Seen, choices: &[Choice], free_bytes: u64) -> Plan {
@@ -571,7 +593,7 @@ fn plan(inputs: &SyncInputs, seen: &Seen, choices: &[Choice], free_bytes: u64) -
 #[test]
 fn plans_are_those_made_from_the_whole_library() {
     let mut told: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut plans, mut cut) = (0, 0);
+    let mut cut = 0;
     for seed in 1..=6 {
         let mut rig = Rig::new(seed);
         let device = FolderDriver::new(PLAYS.to_vec(), None).description();
@@ -654,12 +676,10 @@ fn plans_are_those_made_from_the_whole_library() {
             if rig.dice.one_in(2) {
                 rig.carry_out(&chosen);
             }
-            plans += 2;
             cut += usize::from(!chosen.fits);
         }
     }
     // It is of use only while it comes to every way a file is kept or goes.
-    println!("{plans} plans, {cut} of them cut: {told:?}");
     for way in [
         "Add Rule",
         "Replace Audio",
@@ -671,6 +691,7 @@ fn plans_are_those_made_from_the_whole_library() {
     ] {
         assert!(told.get(way).is_some_and(|n| *n >= 10), "{way}: {told:?}");
     }
+    assert!(cut >= 10, "a device was full {cut} times");
 }
 
 #[test]
