@@ -185,8 +185,9 @@ pub enum Error {
     /// Derived history is being rebuilt, so what depends on it is not
     /// decided now. It is asked again once the rebuild finishes.
     HistoryRebuilding,
-    /// A file that is to be sent has ReplayGain that has not been read. A
-    /// figure that came later would change the file's tags, so it waits.
+    /// The file chosen for a song a device wants has ReplayGain that has not
+    /// been read. A figure that came later would change its tags, so the plan
+    /// waits, whether or not the song is on the device already.
     ReplayGainUnread,
 }
 
@@ -314,9 +315,9 @@ impl fmt::Display for Error {
             Self::HistoryRebuilding => {
                 f.write_str("history is being derived again: ask again once it has finished")
             }
-            Self::ReplayGainUnread => {
-                f.write_str("the ReplayGain of a file that is to be sent has not been read yet")
-            }
+            Self::ReplayGainUnread => f.write_str(
+                "the ReplayGain of the file chosen for a wanted song has not been read yet",
+            ),
         }
     }
 }

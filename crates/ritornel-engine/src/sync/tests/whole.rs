@@ -1411,6 +1411,40 @@ fn a_plan_waits_for_replay_gain_and_refuses_a_format_the_device_does_not_play() 
 }
 
 #[test]
+fn plan_waits_only_for_the_gain_of_the_copy_it_picks() {
+    let at = rig();
+    let a0 = at.appearance_id(0);
+    at.want_everything();
+    at.sql("UPDATE sync_rule SET row_limit = 1");
+    // The first song has a lossy copy as well, which is not picked.
+    let (picked, other) = (ALBUM[0].file, ALBUM[3].file);
+    at.sql(&format!(
+        "UPDATE placement
+         SET (track_id, recording_id) = (SELECT id, recording_id FROM track WHERE id = {a0})
+         WHERE source_item_id = (SELECT id FROM source_item WHERE provider_key = '{other}');
+         UPDATE audio_asset SET lossless = 0, codec = 'mp3'
+         WHERE id = (SELECT sr.audio_asset_id FROM source_item si
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     WHERE si.provider_key = '{other}');"
+    ));
+    let copies = format!("SELECT count(*) FROM placement WHERE track_id = {a0}");
+    assert_eq!(at.count(&copies), 2);
+    let unread = |file: &str| {
+        at.sql(&format!(
+            "UPDATE source_item_facts SET gain_read = revision_id <> (
+               SELECT current_revision_id FROM source_item WHERE provider_key = '{file}')"
+        ));
+        at.inputs()
+    };
+    let (master, ..) = unread(other).unwrap().recipe(a0).unwrap();
+    assert_eq!(master.path, at.master(picked));
+    assert!(matches!(
+        unread(picked),
+        Err(ListError::Engine(crate::Error::ReplayGainUnread))
+    ));
+}
+
+#[test]
 fn a_folders_place_is_this_machines_alone() {
     let at = rig();
     let (one, two) = (Token([1; 16]), Token([2; 16]));
