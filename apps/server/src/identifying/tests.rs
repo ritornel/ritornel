@@ -8,17 +8,19 @@ use ritornel_engine::identification::{DecisionOutcome, Identifiable};
 use ritornel_engine::{Job, JobState, OsEntropy, ScanSettings, SystemClock};
 use ritornel_musicbrainz::MusicBrainz;
 use ritornel_musicbrainz::fake::FakeMusicBrainz;
-use ritornel_source::Priority;
+use ritornel_source::{BoxFuture, CloseReleases, DiscRelease, Priority};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
 use crate::data_dir::DataDir;
-use crate::dispatch::corrections::tests::{DISC, aiff, fitting_reply, scanned_with, write_disc_as};
+use crate::dispatch::corrections::tests::{
+    DISC, aiff, fitting_reply, scanned_with, write_disc_as, write_disc_of,
+};
 use crate::dispatch::{CoreServices, OpenedStores};
 use crate::jobs::Worker;
 use crate::providers::{catalogue, services_over};
-use crate::reconciler::{Doing, RETRY_AFTER, run};
+use crate::reconciler::{RETRY_AFTER, run};
 use crate::session::{Session, SessionGrant};
 use crate::testing::Scratch;
 
@@ -161,7 +163,10 @@ impl Rig {
     async fn crash_to(&mut self, overrides: &str, lookups: bool) {
         self.overrides = overrides.to_owned();
         let mut services = services(&self.fake, overrides);
-        services.providers.online = services.providers.online.filter(|_| lookups);
+        if !lookups {
+            services.providers.enabled.value = false;
+            services.providers.online = None;
+        }
         if let Some((worker, task)) = self.running.take() {
             task.abort();
             let _ = task.await;
@@ -226,16 +231,23 @@ impl Rig {
 
     /// Waits until all is identified that can be now.
     async fn settled(&self) {
-        idle(&self.core, Stage::Identification).await;
+        idle(&self.core).await;
         assert_eq!(self.lookup_jobs(), []);
     }
 
     /// When something is asked again by itself.
     fn waits_until(&self) -> Option<Instant> {
-        match self.core.reconciler().doing(Stage::Identification) {
-            Doing::WaitingUntil(at) => Some(at),
-            Doing::Nothing | Doing::Asking => None,
-        }
+        let held = self.core.identifying().held_until();
+        held.or_else(|| {
+            self.coverage("identification")["earliestRetryAtMs"]
+                .as_i64()
+                .map(at_ms)
+        })
+    }
+
+    /// What `library.coverage` says of one measure.
+    fn coverage(&self, measure: &str) -> Value {
+        crate::testing::measure(&self.call("library.coverage", json!({})), measure)
     }
 
     /// The paths that were asked about, in order.
@@ -340,8 +352,14 @@ pub(crate) fn reopened(
 }
 
 /// Waits until nothing is asked for a stage, nor about to be.
-pub(crate) async fn idle(core: &Arc<Core>, stage: Stage) {
-    let is_quiet = || core.reconciler().doing(stage) != Doing::Asking;
+pub(crate) async fn idle(core: &Arc<Core>) {
+    let is_quiet = || {
+        let looked = *core.in_flight_rx().borrow();
+        let is_stored = core.identifying().stores_at(true).is_none()
+            || lock(&core.identifying().decided).retry_at.is_some()
+            || core.is_scanning();
+        looked == 0 && is_stored && core.providers().gates().values().all(|gate| gate.is_idle())
+    };
     let mut looks = 0;
     // The first look has it take up what it was woken for.
     while looks < 2 {
@@ -349,6 +367,12 @@ pub(crate) async fn idle(core: &Arc<Core>, stage: Stage) {
         pass_time(core, Duration::ZERO).await;
         looks = if is_quiet() { looks + 1 } else { 0 };
     }
+}
+
+/// When it is this time by the clock of the machine, by that of the timers.
+fn at_ms(at_ms: i64) -> Instant {
+    let ahead = at_ms - ritornel_engine::Clock::now_ms(&SystemClock);
+    Instant::now() + Duration::from_millis(ahead.max(0).unsigned_abs())
 }
 
 /// Lets `time` pass while the reconciler waits and nothing is under way.
@@ -785,8 +809,6 @@ async fn confirmed_correction_is_looked_at_without_a_scan() {
     // Gone, so that the next look finds something to do.
     rig.tamper("DELETE FROM release_identification");
     let command = |number: u8| CommandId::from(Id::from_bytes([number; 16]));
-    let on = json!({"commandId": command(0xe1), "lookups": true});
-    rig.call("library.setSettings", on);
     let lookup = Request {
         id: RequestId::Number(1),
         method: "curation.lookup".to_owned(),
@@ -835,20 +857,18 @@ async fn album_that_gains_a_log_is_identified_by_it() {
 async fn reconciler_and_listener_ask_through_one_client() {
     let rig = Rig::new("");
     let evidence = rig.read().releases.remove(0).1;
-    let online = rig.core.services.providers.online.clone().unwrap();
+    let online = rig.core.providers().online.clone().unwrap();
     online
-        .identify(&evidence, &mut Vec::new())
+        .identify(&evidence, &mut Vec::new(), &|| Priority::Background)
         .await
         .unwrap()
         .unwrap();
-    rig.core
-        .services
-        .providers
-        .catalogue
-        .as_ref()
-        .unwrap()
-        .stop();
-    let ended = online.identify(&evidence, &mut Vec::new()).await.unwrap();
+    let catalogue = rig.core.providers().catalogue.clone();
+    catalogue.unwrap().stop();
+    let ended = online
+        .identify(&evidence, &mut Vec::new(), &|| Priority::Background)
+        .await
+        .unwrap();
     ended.unwrap_err();
     assert_eq!(rig.asked().len(), 1);
 }
@@ -1106,14 +1126,10 @@ async fn server_identifies_unless_its_file_or_its_run_says_not_to() {
     ] {
         std::fs::write(data.join("config.toml"), file).unwrap();
         let server = served(&data, no_lookups).await;
-        let services = &server.core().services;
-        assert!(services.providers.online.is_none(), "{file}");
-        // Only without MusicBrainz does a listener's lookup ask nobody either.
-        assert_eq!(
-            services.providers.catalogue.is_none(),
-            *file == without,
-            "{file}"
-        );
+        let providers = server.core().providers();
+        // Nor is anybody asked for a listener.
+        assert!(providers.online.is_none(), "{file}");
+        assert!(providers.catalogue.is_none(), "{file}");
         server.stop().await.unwrap();
     }
     assert!(outcomes(&data).is_empty());
@@ -1159,9 +1175,13 @@ async fn build_with_the_test_hooks_asks_a_fake_or_nobody() {
         let scratch = Scratch::new();
         std::fs::write(scratch.path().join("config.toml"), file).unwrap();
         let server = served(scratch.path(), false).await;
-        let services = &server.core().services;
-        assert_eq!(services.providers.online.is_some(), identifies, "{file}");
-        let catalogue = services.providers.catalogue.as_ref().unwrap();
+        let providers = server.core().providers();
+        assert_eq!(providers.online.is_some(), identifies, "{file}");
+        let Some(catalogue) = &providers.catalogue else {
+            assert!(!identifies);
+            server.stop().await.unwrap();
+            continue;
+        };
         let question = catalogue.disc(DISC);
         let asked = catalogue.ask(&question, Priority::Interactive);
         assert_eq!(
@@ -1243,7 +1263,7 @@ async fn listener_and_background_keep_one_pace() {
     let began = Instant::now();
     let (listener, background) = tokio::join!(
         catalogue.ask(&question, Priority::Interactive),
-        online.identify(&evidence, &mut said),
+        online.identify(&evidence, &mut said, &|| Priority::Background),
     );
     listener.unwrap();
     background.unwrap().unwrap();
@@ -1599,7 +1619,7 @@ async fn album_whose_decision_was_just_stored_is_read_again() {
     let (rig, held, _) = two_decided().await;
     let release = rig.read().releases[0].0;
     let is_new = || {
-        let open = |library: &LibraryStore| open(&rig.core, library, release).unwrap();
+        let open = |library: &LibraryStore| settle(&rig.core, library, release).unwrap();
         rig.core.with_library(|_, library| open(library)).unwrap()
     };
     store_decided(&rig.core).await.unwrap();
@@ -1654,7 +1674,7 @@ async fn decisions_that_cannot_be_stored_are_tried_again_when_it_is_time() {
     until("put off", || rig.waits_until().is_some()).await;
     let (retry_at, waits_until) = (rig.retry_at(), rig.waits_until());
     assert!(retry_at.is_some());
-    rig.session.subscribe(&[Topic::Lookups]);
+    rig.session.subscribe(&[Topic::Providers]);
     rig.session.drain();
     let others = [Stage::Credits, Stage::Artwork, Stage::Identification];
     rig.wakes(&others).await;
@@ -1867,7 +1887,7 @@ async fn library_that_changes_is_checked_during_a_lookup() {
 #[tokio::test]
 async fn library_is_not_read_for_no_decision_with_lookups_off() {
     let mut rig = Rig::new("");
-    let versions = rig.core.services.providers.online.clone().unwrap().versions;
+    let versions = rig.core.providers().online.clone().unwrap().versions;
     rig.crash_to("", false).await;
     let is_read = || {
         let plan = plan(&rig.core, &policy("")).unwrap();
@@ -2080,4 +2100,75 @@ async fn list_says_whether_lookups_are_on() {
         let list = rig.call("identification.list", json!({}));
         assert_eq!(list["automaticLookups"], lookups);
     }
+}
+
+/// Discs asked about at MusicBrainz, and for whom each was.
+#[derive(Debug)]
+struct Discs {
+    source: MusicBrainz,
+    asked_for: Mutex<Vec<Priority>>,
+}
+
+impl DiscSource for Discs {
+    fn description(&self) -> &ritornel_source::Description {
+        DiscSource::description(&self.source)
+    }
+
+    fn reader_version(&self) -> u32 {
+        self.source.reader_version()
+    }
+
+    fn disc_releases<'a>(
+        &'a self,
+        disc_id: &'a str,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<Vec<DiscRelease>, ritornel_source::Error>> {
+        lock(&self.asked_for).push(priority);
+        self.source.disc_releases(disc_id, priority)
+    }
+
+    fn close_releases<'a>(
+        &'a self,
+        toc: &'a ritornel_source::Toc,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<CloseReleases, ritornel_source::Error>> {
+        self.source.close_releases(toc, priority)
+    }
+}
+
+/// Its client goes while the first disc is asked about, and nobody waits for the second.
+#[tokio::test]
+async fn disc_after_the_focus_is_gone_goes_first_no_more() {
+    let mut rig = Rig::with("", |music| {
+        let album = music.join(ALBUM);
+        write_disc_of(&album.join("CD 1"), ALBUM, "1", [75, 120, 90]);
+        write_disc_of(&album.join("CD 2"), ALBUM, "2", [80, 110, 95]);
+    });
+    rig.fake.reply(DISC, 404, r#"{"error":"Not Found"}"#);
+    let discs = Arc::new(Discs {
+        source: MusicBrainz::on_loopback(&rig.fake.base_url()).unwrap(),
+        asked_for: Mutex::default(),
+    });
+    let mut services = services(&rig.fake, "");
+    services.providers.online.as_mut().unwrap().discs = discs.clone();
+    (rig.core, rig.session) = reopened(&rig.core, &rig.scratch, services);
+    let releases = rig.read().releases.into_iter();
+    let releases: Vec<_> = releases.map(|(id, _)| id).collect();
+    let [release] = releases[..] else {
+        panic!("both discs are of one release: {releases:?}");
+    };
+    let release = ritornel_contract::ReleaseId::from(release);
+    let subject = json!({"type": "release", "id": release});
+    rig.call("focus", json!({ "subject": subject }));
+    let held = rig.fake.hold(DISC);
+    rig.start();
+    rig.asked_times(1).await;
+    rig.core.close_session(&rig.session);
+    drop(held);
+    until("asked about both", || lock(&discs.asked_for).len() == 2).await;
+    assert_eq!(
+        *lock(&discs.asked_for),
+        [Priority::InView, Priority::Background]
+    );
+    rig.stop().await;
 }

@@ -283,6 +283,10 @@ impl Core {
     }
 
     pub(crate) fn publish_stored_job(&self, stores: &Stores, changed: &ritornel_engine::Job) {
+        // `library.coverage` says whether any scan is due, which is neither while one runs.
+        if changed.kind == "scan" && changed.state != ritornel_engine::JobState::Running {
+            self.provider_hints().changed();
+        }
         let _sending = lock(&self.job_events);
         // Finished jobs cannot change again. For an earlier snapshot the
         // durable row tells us whether another publisher has overtaken it.

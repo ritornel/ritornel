@@ -11,22 +11,22 @@ use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, ArtistsGet, ArtistsList, ArtworkChoose, ArtworkLook, ArtworkOffersCall,
-    ArtworkUndo, LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite,
-    LinkManage, LinkObservation, LinkPing, LinkStatusCall, LookupsStatusCall, PlaybackGet,
-    PlaybackPause, PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus,
-    ServersList, SourcesAdd, TracksList,
+    ArtworkUndo, LibraryCoverage, LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats,
+    LinkInvite, LinkManage, LinkObservation, LinkPing, LinkStatusCall, PlaybackGet, PlaybackPause,
+    PlaybackPlay, ProvidersListCall, ProvidersSetCall, QueueWindow, ServerSetSettings,
+    ServerSettingsCall, ServerStatus, ServersList, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
     ArtistGetParams, ArtworkChoice, ArtworkChooseParams, ArtworkInForce, ArtworkLookParams,
     ArtworkOffersParams, ArtworkSubject, ArtworkUndoParams, Awake, CONTRACT_VERSION, ClientKind,
-    ErrorCode, Event, HelloParams, Id, ImageId, InviteLink, LibraryChange, LibraryCreateParams,
-    LinkInviteParams, LinkManageParams, LinkObservationParams, LinkPingParams, LinkRequest,
-    LinkStatus, ListParams, MIN_CONTRACT_VERSION, NoParams, ObservationTaken, Permission,
-    PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams,
-    PlaybackStatus, PlayerKind, QueryCollection, QueueOrder, QueueWindowParams, RatingSetParams,
-    ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy, SetServerSettingsParams,
-    SourcesAddParams, TokenRole, Topic, TrackId, TrackRow, capability, hex, link_request_proof,
-    route,
+    CoverageParams, ErrorCode, Event, HelloParams, Id, ImageId, InviteLink, LibraryChange,
+    LibraryCreateParams, LinkInviteParams, LinkManageParams, LinkObservationParams, LinkPingParams,
+    LinkRequest, LinkStatus, ListParams, MIN_CONTRACT_VERSION, NoParams, ObservationTaken,
+    Permission, PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams,
+    PlaybackPlayParams, PlaybackStatus, PlayerKind, QueryCollection, QueueOrder, QueueWindowParams,
+    RatingSetParams, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
+    SetProvidersParams, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, TrackId,
+    TrackRow, capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -937,7 +937,8 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
             ("history.recent", json!({})),
             ("history.timeZones", json!({})),
             ("imports.list", json!({})),
-            ("library.settings", json!({})),
+            ("providers.list", json!({})),
+            ("library.coverage", json!({})),
             ("curation.list", json!({})),
             ("ops.conflicts", json!({})),
             ("ops.revisions", json!({})),
@@ -958,29 +959,37 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
 
 /// A satellite's link never holds `folders:manage`, whoever its client is.
 #[tokio::test(flavor = "multi_thread")]
-async fn lookups_are_read_through_a_satellite_without_the_addresses() {
+async fn providers_and_coverage_are_read_through_a_satellite_without_the_addresses() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, mut hub_client, _desk, mut desk_client) = linked(&scratch).await;
         let no_params = NoParams {};
-        let at_hub = hub_client
-            .call::<LookupsStatusCall>(&no_params)
-            .await
-            .unwrap();
-        let mut at_desk = desk_client
-            .call::<LookupsStatusCall>(&no_params)
-            .await
-            .unwrap();
-        assert!(at_hub.identification.releases > 0);
-        for (here, there) in at_desk.services.iter_mut().zip(&at_hub.services) {
+        let at_hub = hub_client.call::<ProvidersListCall>(&no_params).await;
+        let at_hub = at_hub.unwrap();
+        let at_desk = desk_client.call::<ProvidersListCall>(&no_params).await;
+        let mut at_desk = at_desk.unwrap();
+        for (here, there) in at_desk.providers.iter_mut().zip(&at_hub.providers) {
             assert_eq!(here.url.value, None);
             assert_eq!(here.url.set_by, there.url.set_by);
             assert!(there.url.value.is_some());
             here.url.clone_from(&there.url);
         }
         assert_eq!(at_desk, at_hub);
+        let coverage = desk_client
+            .call::<LibraryCoverage>(&CoverageParams::default())
+            .await
+            .unwrap();
+        assert!(coverage.measures.iter().all(|of| of.total > 0));
+        // The link may read, and no more.
+        let off = SetProvidersParams {
+            command_id: key().into(),
+            enabled: Some(false),
+            global_pause: None,
+            providers: Vec::new(),
+        };
+        assert!(desk_client.call::<ProvidersSetCall>(&off).await.is_err());
 
-        desk_client.subscribe(&[Topic::Lookups]).await.unwrap();
+        desk_client.subscribe(&[Topic::Providers]).await.unwrap();
         let more = scratch.0.0.join("more");
         std::fs::create_dir(&more).unwrap();
         std::fs::copy(
@@ -989,7 +998,7 @@ async fn lookups_are_read_through_a_satellite_without_the_addresses() {
         )
         .unwrap();
         scan_named(&mut hub_client, "more", &more).await;
-        while desk_client.next_event().await.unwrap().unwrap() != Event::Lookups {}
+        while desk_client.next_event().await.unwrap().unwrap() != Event::Providers {}
     })
     .await;
 }

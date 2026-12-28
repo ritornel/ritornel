@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ritornel_contract::{
-    EVENT_METHOD, Event, Frame, Id, Notification, Permission, PermissionSet, TokenRole, Topic,
+    EVENT_METHOD, Event, Frame, Id, LibrarySubject, Notification, Permission, PermissionSet,
+    TokenRole, Topic,
 };
 use ritornel_engine::Client;
 use tokio::sync::{Notify, watch};
@@ -92,6 +93,9 @@ struct State {
     /// The unsent event behind each [`Queued::Event`].
     events: HashMap<(Option<Id>, Topic, String), Event>,
     closed: bool,
+    /// On a satellite, the subject of the last `focus` that this client made, for a new
+    /// connection to the hub, which knows nothing of the one before.
+    focus: Option<LibrarySubject>,
     next_request: i64,
     pending: HashMap<i64, tokio::sync::oneshot::Sender<PlayerAnswer>>,
 }
@@ -147,7 +151,7 @@ fn key(event: &Event) -> String {
         Event::Jobs(event) => event.job.job_id.to_string(),
         // The library, the player and the queue are one resource each.
         Event::Players
-        | Event::Lookups
+        | Event::Providers
         | Event::Library(_)
         | Event::Playback(_)
         | Event::Progress(_)
@@ -352,6 +356,15 @@ impl Session {
             .flatten()
             .cloned()
             .collect())
+    }
+
+    /// Notes what this client last said that it has on screen.
+    pub(crate) fn note_focus(&self, subject: Option<LibrarySubject>) {
+        self.state().focus = subject;
+    }
+
+    pub(crate) fn focus(&self) -> Option<LibrarySubject> {
+        self.state().focus
     }
 
     pub(crate) fn subscriptions(&self) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {

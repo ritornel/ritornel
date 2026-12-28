@@ -5,8 +5,8 @@ use gpui::{
     point, px, size,
 };
 use ritornel_contract::{
-    ArtworkKeyProgress, ArtworkTarget, ArtworkTileSource, CommandId, Event, Id, LibraryChange,
-    LibraryEvent, Permission, Receipt, ServerRole,
+    ArtworkKeyProgress, ArtworkTarget, ArtworkTileSource, CONTRACT_VERSION, CommandId, Event, Id,
+    LibraryChange, LibraryEvent, Permission, Receipt, ServerRole,
 };
 use serde_json::json;
 
@@ -33,7 +33,6 @@ pub(super) fn tile(id: &str, name: &str) -> ArtworkTile {
         image_id: None,
         width: None,
         height: None,
-        cassette_only: false,
         is_automatic: false,
         is_chosen: false,
     }
@@ -97,11 +96,11 @@ fn arrivals_update_in_place_until_reopened() {
 fn menu_needs_contract_and_write_on_both_hops(cx: &mut TestAppContext) {
     for (local, hub, write, allowed) in [
         (22, None, true, false),
-        (23, None, false, false),
-        (23, None, true, true),
-        (23, Some(22), true, false),
-        (23, Some(23), false, false),
-        (23, Some(23), true, true),
+        (CONTRACT_VERSION, None, false, false),
+        (CONTRACT_VERSION, None, true, true),
+        (CONTRACT_VERSION, Some(22), true, false),
+        (CONTRACT_VERSION, Some(CONTRACT_VERSION), false, false),
+        (CONTRACT_VERSION, Some(CONTRACT_VERSION), true, true),
     ] {
         let role = if hub.is_some() {
             ServerRole::Satellite
@@ -295,7 +294,7 @@ fn host(
 }
 
 fn descriptor() -> ritornel_contract::Descriptor {
-    let mut desc = descriptor_with_contract(ServerRole::Hub, 23, None);
+    let mut desc = descriptor_with_contract(ServerRole::Hub, CONTRACT_VERSION, None);
     desc.permissions.push(Permission::LibraryWrite);
     desc
 }
@@ -674,7 +673,11 @@ fn remove_cover(art: &Entity<Artwork>, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn undo_survives_hub_permission_gaps_and_reconnects_until_library_switch(cx: &mut TestAppContext) {
     let library = Id::from_bytes([1; 16]).into();
-    let mut satellite = descriptor_with_contract(ServerRole::Satellite, 23, Some(23));
+    let mut satellite = descriptor_with_contract(
+        ServerRole::Satellite,
+        CONTRACT_VERSION,
+        Some(CONTRACT_VERSION),
+    );
     satellite.permissions.push(Permission::LibraryWrite);
     satellite.hub_permissions = Some(satellite.permissions.clone());
     let (net, _) = gated_hub(

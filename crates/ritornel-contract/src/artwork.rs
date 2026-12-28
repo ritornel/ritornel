@@ -70,7 +70,7 @@ open_enum! {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct ArtworkTileSource {
-    /// What it goes by: the `key` of its [`LookupService`](crate::LookupService).
+    /// What it goes by: the `key` of its [`Provider`](crate::Provider).
     pub key: String,
     /// Its name, to show.
     pub name: String,
@@ -108,8 +108,6 @@ pub struct ArtworkTile {
     /// And how high.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    /// Whether it was found by a release that is all cassettes.
-    pub cassette_only: bool,
     /// Whether it is what shows without a choice. A small cover of the files never is, though
     /// it shows until a better one is found: picking it is a choice.
     pub is_automatic: bool,
@@ -122,7 +120,7 @@ pub struct ArtworkTile {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ArtworkKeyProgress {
-    /// The service, by the `key` of its [`LookupService`](crate::LookupService).
+    /// The service, by the `key` of its [`Provider`](crate::Provider).
     pub source: String,
     /// Its name, to show.
     pub name: String,

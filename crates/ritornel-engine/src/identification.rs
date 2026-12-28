@@ -7,11 +7,11 @@
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub use ritornel_catalog::identification::{Evidence, EvidenceHashes, Releases};
 pub use ritornel_catalog::identification_store::{
-    DecisionOutcome, Identifiable, IdentificationCounts, Mark, PendingEvidence, StoredDecision,
-    Versions, matched,
+    DecisionOutcome, Identifiable, Mark, PendingEvidence, StoredDecision, Versions, matched,
 };
 pub use ritornel_catalog::match_decisions::{Decided, Undone};
 use ritornel_domain::identify::{
@@ -33,7 +33,7 @@ use crate::album_credits::identifier;
 use crate::credit_sources::{Document, documents, external};
 
 /// The services to ask.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Services<'a> {
     /// Those that know a release by its identifier.
     pub releases: &'a [&'a dyn CreditSource],
@@ -41,6 +41,14 @@ pub struct Services<'a> {
     pub discs: &'a dyn DiscSource,
     /// The one that finds a release by its names.
     pub albums: &'a dyn AlbumSource,
+    /// Who waits for the answers, asked before each request, as that may be another by then.
+    pub priority: &'a (dyn Fn() -> Priority + Sync),
+}
+
+impl fmt::Debug for Services<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reader_version())
+    }
 }
 
 impl Services<'_> {
@@ -546,7 +554,7 @@ async fn by_file_identifier(
     for asked in &to_try {
         let id = id_of(asked);
         let Some(service) = taker(&id) else { continue };
-        let release = service.release_credits(&id, Priority::Background).await?;
+        let release = service.release_credits(&id, (services.priority)()).await?;
         said.extend(documents(
             service.description().key,
             service.credit_description(),
@@ -615,7 +623,7 @@ async fn by_disc_id(
     for disc in &evidence.discs {
         let mut releases = Vec::new();
         for id in disc.tocs.iter().filter_map(layout::Toc::disc_id) {
-            let known = services.discs.disc_releases(&id, Priority::Background);
+            let known = services.discs.disc_releases(&id, (services.priority)());
             let known = known.await?;
             let mut known: Vec<_> = known.iter().map(|of| on_disc(of, services.discs)).collect();
             known.retain(|(of, _)| refusals.allow_release(of));
@@ -675,7 +683,7 @@ async fn by_toc(
             starts: toc.starts.clone(),
             lead_out: toc.lead_out,
         };
-        let close = services.discs.close_releases(&toc, Priority::Background);
+        let close = services.discs.close_releases(&toc, (services.priority)());
         let close = close.await?;
         complete = close.complete;
         *is_whole &= complete;
@@ -720,7 +728,7 @@ async fn by_search(
     }
     let source = services.albums;
     let refusals = Refusals::of(evidence);
-    let hits = source.search_releases(&terms.artist, &terms.title, Priority::Background);
+    let hits = source.search_releases(&terms.artist, &terms.title, (services.priority)());
     let hits = hits.await?;
     let hits = hits.iter().map(search_hit);
     let hits: Vec<_> = hits
@@ -731,7 +739,7 @@ async fn by_search(
     let mut releases: Vec<Candidate> = Vec::new();
     for found in likely {
         let album = external(&found.album);
-        let (listed, is_all) = editions_of(source, &album).await?;
+        let (listed, is_all) = editions_of(services, &album).await?;
         *is_whole &= is_all;
         let listed = listed
             .iter()
@@ -762,13 +770,14 @@ const MOST_LISTED: u32 = 100;
 /// that is gone has none. A list that ends early, that skips or repeats an edition, or whose
 /// length changes from page to page, is not all.
 async fn editions_of(
-    source: &dyn AlbumSource,
+    services: Services<'_>,
     album: &ExternalId,
 ) -> Result<(Vec<DiscRelease>, bool), Error> {
     let (mut listed, mut seen) = (Vec::new(), BTreeSet::new());
     let (mut offset, mut is_all, mut total) = (0, true, None);
     loop {
-        let page = source.album_releases(album, offset, Priority::Background);
+        let source = services.albums;
+        let page = source.album_releases(album, offset, (services.priority)());
         let Some(page) = page.await? else {
             return Ok((listed, offset == 0));
         };

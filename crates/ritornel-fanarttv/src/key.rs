@@ -13,6 +13,10 @@ pub const KEY_VARIABLE: &str = "RITORNEL_FANARTTV_KEY";
 /// else.
 pub const KEY_FILE: &str = "fanarttv.key";
 
+/// The file in the data directory that the server keeps that key in when a call sets
+/// it.
+pub const TOKEN_FILE: &str = "fanarttv.token";
+
 /// The variable that a listener's personal key is read from.
 pub const CLIENT_KEY_VARIABLE: &str = "RITORNEL_FANARTTV_CLIENT_KEY";
 
@@ -36,11 +40,11 @@ pub struct Key {
 }
 
 impl Key {
-    /// Finds the program's key: in the environment, else in [`KEY_FILE`] in
-    /// `data_dir`, else the one that this build was given. So a listener's own goes
-    /// before what is built in. The personal one is looked for in the environment
-    /// and in [`CLIENT_KEY_FILE`]. `None` if there is no key to ask with. An error
-    /// is about a file that cannot be used, and never says what is in it.
+    /// Finds the program's key: in the environment, else in [`KEY_FILE`] or
+    /// [`TOKEN_FILE`] in `data_dir`, else the one that this build was given. So a
+    /// listener's own goes before what is built in. The personal one is looked for in
+    /// the environment and in [`CLIENT_KEY_FILE`]. `None` if there is no key to ask
+    /// with. An error is about a file that cannot be used, and never says what is in it.
     pub fn find(
         env: impl Fn(&str) -> Option<String>,
         data_dir: &Path,
@@ -53,7 +57,10 @@ impl Key {
         env: impl Fn(&str) -> Option<String>,
         data_dir: &Path,
     ) -> Result<Option<Self>, Error> {
-        let given = Secret::find(KEY_VARIABLE, KEY_FILE, &env, data_dir)?;
+        let given = match Secret::find(KEY_VARIABLE, KEY_FILE, &env, data_dir)? {
+            Some(given) => Some(given),
+            None => Secret::find(KEY_VARIABLE, TOKEN_FILE, &env, data_dir)?,
+        };
         let Some(project) = given.or_else(|| Secret::new(built_in)) else {
             return Ok(None);
         };
@@ -91,6 +98,8 @@ mod tests {
             exposed(&found.unwrap().unwrap()).0.to_owned()
         };
         assert_eq!(project("built in", false), "built in");
+        write_key(dir.path(), TOKEN_FILE, "call\n");
+        assert_eq!(project("built in", false), "call");
         write_key(dir.path(), KEY_FILE, "file\n");
         assert_eq!(project("built in", false), "file");
         assert_eq!(project("built in", true), "env");

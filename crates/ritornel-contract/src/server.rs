@@ -1227,7 +1227,7 @@ mod tests {
     fn list_predicates_follow_the_linked_hub() {
         let mut descriptor = Descriptor {
             server: PublicDescriptor {
-                contract_version: 19,
+                contract_version: crate::CONTRACT_VERSION,
                 min_contract_version: 18,
                 lists: ListSupport::all(),
                 ..public()
@@ -1257,7 +1257,7 @@ mod tests {
             });
             assert_eq!(
                 descriptor.server.lists,
-                ListSupport::for_version(version.unwrap_or(18))
+                ListSupport::for_version(version.unwrap_or(crate::MIN_CONTRACT_VERSION))
             );
         }
     }

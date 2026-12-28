@@ -24,7 +24,7 @@ use super::album_credits::address;
 use super::corrections::{musicbrainz_off, stored};
 use super::playback::refused;
 use super::{Core, Stores, command_write, revision};
-use crate::identifying::{Online, open};
+use crate::identifying::{Online, settle};
 use crate::reconciler::Stage;
 use crate::session::Session;
 
@@ -92,10 +92,10 @@ impl Core {
         stores: &Stores,
         params: &IdentificationListParams,
     ) -> Result<IdentificationList, RpcError> {
-        let lookups = self.services.providers.online.is_some();
+        let lookups = self.providers().online.is_some();
         self.library(stores, |library| {
             if let Some(release) = params.release_id {
-                open(self, library, release.into()).map_err(refused)?;
+                settle(self, library, release.into()).map_err(refused)?;
             }
             library.identifications(params, lookups).map_err(refused)
         })
@@ -122,7 +122,7 @@ impl Core {
         if let Some(done) = self.choice_made(&request).await? {
             return Ok(done);
         }
-        let online = self.lookups_on("only a release that is listed can be chosen")?;
+        let online = self.lookups_on()?;
         if !online.takes(&external(&edition)) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
@@ -157,19 +157,11 @@ impl Core {
             .await
     }
 
-    /// What asks MusicBrainz, unless this run or this build does not. `so` says
-    /// what a listener is left with while lookups are off.
-    fn lookups_on(&self, so: &str) -> Result<Online, RpcError> {
-        if self.services.providers.musicbrainz_off {
-            return Err(musicbrainz_off());
-        }
-        if self.services.providers.catalogue.is_none() {
-            return Err(RpcError::not_built("MusicBrainz"));
-        }
-        self.services.providers.online.clone().ok_or_else(|| {
-            let why = format!("online lookups are off on this server, so {so}");
-            RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::LookupsOff)
-        })
+    /// What asks MusicBrainz, unless the settings or this build do not.
+    fn lookups_on(&self) -> Result<Online, RpcError> {
+        let providers = self.providers();
+        let online = providers.online.clone();
+        online.ok_or_else(|| musicbrainz_off(&providers))
     }
 
     /// `identification.compare`: a release beside what was found for it. It asks
@@ -207,7 +199,7 @@ impl Core {
             let why = format!("a name to search for has {MOST_SEARCHED} characters at most");
             return Err(RpcError::new(ErrorCode::Invalid, why));
         }
-        let online = self.lookups_on("no album can be searched for")?;
+        let online = self.lookups_on()?;
         let files = self.files_of(params.release_id.into()).await?;
         let found = online.search(&files.evidence, names).await;
         found.map_err(unanswered)?.ok_or_else(|| {
@@ -222,7 +214,7 @@ impl Core {
         self: &Arc<Self>,
         params: IdentificationEditionsParams,
     ) -> Result<MatchComparisons, RpcError> {
-        let online = self.lookups_on("no editions can be listed")?;
+        let online = self.lookups_on()?;
         let album = identifier(&params.album);
         if !online.takes_album(&external(&album)) {
             return Err(RpcError::new(

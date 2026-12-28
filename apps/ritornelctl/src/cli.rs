@@ -74,6 +74,8 @@ pub(crate) enum Error {
     Target(&'static str),
     /// The file a link is in could not be read.
     LinkFile(std::io::Error),
+    /// The file a provider's credential is in could not be read.
+    CredentialFile(std::io::Error),
     /// The server was asked to stop and had not when the wait ended.
     StillStopping,
 }
@@ -136,6 +138,7 @@ impl fmt::Display for Error {
             Self::Nothing(what) => f.write_str(what),
             Self::Target(why) => write!(f, "target player: {why}"),
             Self::LinkFile(error) => write!(f, "cannot read the link: {error}"),
+            Self::CredentialFile(error) => write!(f, "cannot read the credential: {error}"),
             Self::StillStopping => f.write_str("the server was asked to stop and has not yet"),
         }
     }
@@ -237,9 +240,11 @@ enum Command {
     /// Show which online album each release was found to be.
     #[command(subcommand)]
     Identification(IdentificationCommand),
-    /// Show how far the hub's online lookups are.
+    /// Show and set the online services that the hub asks.
     #[command(subcommand)]
-    Lookups(LookupsCommand),
+    Providers(ProvidersCommand),
+    /// Show how much of the library has a match, credits and pictures.
+    Coverage(CoverageArgs),
     /// Replace the queue and play tracks, a folder or an album.
     #[command(arg = on_arg(PLAYER_TARGET))]
     Play(PlayArgs),
@@ -944,11 +949,11 @@ pub(crate) struct WatchArgs {
 enum CurationCommand {
     /// List disc layouts found beside the music files.
     Discs(DiscsArgs),
-    /// Allow or disable disc lookups on MusicBrainz.
-    ///
-    /// These lookups send only disc IDs, and run only when you request one. File paths stay on the server. What the hub looks up by itself is apart: see `identification lookups`.
-    Musicbrainz(SwitchArgs),
     /// Look up the discs of a folder or release.
+    ///
+    /// This sends only disc IDs to MusicBrainz, and only when you request it.
+    /// File paths stay on the server. What the hub looks up by itself is apart:
+    /// see `identification lookups`.
     Lookup(LookupArgs),
     /// List proposed disc matches.
     List(ServerArgs),
@@ -1113,16 +1118,86 @@ pub(crate) enum IdentificationCommand {
     ///
     /// Lookups send release IDs from your files' tags, disc IDs, the track
     /// lengths of discs, and the titles and artists of albums that those do not
-    /// settle. File names and paths stay on the server. `enabled = false` under
-    /// `[lookups]` in the hub's config.toml stops them.
+    /// settle. File names and paths stay on the server. `providers set` turns
+    /// them off.
     Lookups(ServerArgs),
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
-pub(crate) enum LookupsCommand {
-    /// Show how many releases are identified and how many albums have credits,
-    /// what is left to look up, and what keeps a service from being asked.
-    Status(ServerArgs),
+pub(crate) enum ProvidersCommand {
+    /// List the services, what each is asked for, and what keeps one from
+    /// being asked.
+    List(ServerArgs),
+    /// Turn a service on or off, pause it, or give it a credential.
+    ///
+    /// Without a service, `--enabled` and `--pause` are for all of them.
+    ///
+    /// What the server's flags, its environment or a file in the data directory
+    /// sets is changed there. Last.fm is set with `lastfm scrobbling`.
+    Set(SetProvidersArgs),
+}
+
+/// `on` or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct SetProvidersArgs {
+    /// The service, by its key, as `providers list` shows it.
+    #[arg(value_name = "provider")]
+    pub(crate) provider: Option<String>,
+    /// Whether it is asked at all.
+    #[arg(long, value_enum, value_name = "on|off")]
+    pub(crate) enabled: Option<Switch>,
+    /// Whether to hold off for now. A service that is paused is asked nothing,
+    /// for you or by the hub itself.
+    #[arg(long, value_enum, value_name = "on|off")]
+    pub(crate) pause: Option<Switch>,
+    /// Whether iTunes is searched by artist and title.
+    #[arg(long, value_enum, value_name = "on|off")]
+    pub(crate) search_by_names: Option<Switch>,
+    /// The file its token or key is in, or `-` for the standard input.
+    #[arg(long, value_name = "path")]
+    pub(crate) credential_file: Option<PathBuf>,
+    /// Remove the token or key that was set by a call.
+    #[arg(long, conflicts_with = "credential_file")]
+    pub(crate) clear_credential: bool,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+pub(crate) struct CoverageArgs {
+    /// Only this album, by its ID.
+    #[arg(long, value_name = "album", conflicts_with_all = ["artist", "release"])]
+    pub(crate) album: Option<String>,
+    /// Only this artist and their albums, by the artist's ID.
+    #[arg(long, value_name = "artist", conflicts_with = "release")]
+    pub(crate) artist: Option<String>,
+    /// Only this release, by its ID.
+    #[arg(long, value_name = "release")]
+    pub(crate) release: Option<String>,
+    /// List what is counted under this measure and `--state`:
+    /// `identification`, `credits`, `covers`, `portraits` or `headers`.
+    #[arg(long, value_name = "measure", requires = "state")]
+    pub(crate) measure: Option<String>,
+    /// The state to list, such as `failed`, as the counts show it.
+    #[arg(long, value_name = "state", requires = "measure")]
+    pub(crate) state: Option<String>,
+    /// For credits: the state at this service.
+    #[arg(long, value_name = "provider", requires = "measure")]
+    pub(crate) provider: Option<String>,
+    /// Where the next page starts, as the last one said.
+    #[arg(long, value_name = "cursor", requires = "measure")]
+    pub(crate) cursor: Option<String>,
+    /// How many at most, up to 500.
+    #[arg(long, value_name = "n", requires = "measure")]
+    pub(crate) limit: Option<u32>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
@@ -1277,15 +1352,6 @@ pub(crate) struct ConfirmArgs {
     /// answer is refused if the proposal changed since.
     #[arg(long, value_name = "fingerprint")]
     pub(crate) fingerprint: Option<String>,
-    #[command(flatten)]
-    pub(crate) server: ServerArgs,
-}
-
-#[derive(Debug, Default, PartialEq, Eq, Args)]
-pub(crate) struct SwitchArgs {
-    /// `on` or `off`.
-    #[arg(value_name = "state")]
-    pub(crate) state: String,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
 }
@@ -1498,7 +1564,8 @@ fn try_run(
         Command::Identification(command) => {
             crate::identification::identification(&command, env, out)
         }
-        Command::Lookups(command) => crate::lookups::lookups(&command, env, out),
+        Command::Providers(command) => crate::providers::providers(&command, env, out),
+        Command::Coverage(args) => crate::coverage::coverage(&args, env, out),
         Command::History(args) => history::history(&args, env, out),
         Command::Show(args) => lastfm::show(&args, env, out),
         Command::Lastfm(command) => lastfm::lastfm(&command, env, out, err),
@@ -1515,7 +1582,6 @@ fn try_run(
 fn curation(command: CurationCommand, env: Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     match command {
         CurationCommand::Discs(args) => corrections::discs(&args, env, out),
-        CurationCommand::Musicbrainz(args) => corrections::musicbrainz(&args, env, out),
         CurationCommand::Lookup(args) => corrections::lookup(&args, env, out),
         CurationCommand::List(args) => corrections::list(&args, env, out),
         CurationCommand::Show(args) => corrections::show(&args, env, out),
@@ -2176,8 +2242,12 @@ mod tests {
                 ][..],
             ),
             (
-                "curation musicbrainz",
+                "curation lookup",
                 &["only disc IDs", "File paths stay", "only when you request"],
+            ),
+            (
+                "providers set",
+                &["for all of them", "lastfm scrobbling", "standard input"],
             ),
             ("link invite", &["--listen private:<port>"]),
             (

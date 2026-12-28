@@ -23,8 +23,9 @@ use crate::identifying::tests::{
 };
 use crate::jobs::Worker;
 use crate::providers::{Providers, services_over};
+use crate::reconciler::Stage;
 use crate::session::Session;
-use crate::testing::Scratch;
+use crate::testing::{Scratch, states};
 use crate::{ArtistKeys, ArtworkRun, Lookups, Run};
 
 mod artists;
@@ -243,7 +244,7 @@ impl Fakes {
         };
         let policies = run.artwork.policies().unwrap();
         CoreServices {
-            providers: Providers::lookups(&run, run.lookups.enabled, Some(source), &policies),
+            providers: Providers::of(&run, run.lookups.enabled, Some(source), &policies),
             artwork_policies: Some(policies),
             suggested_covers: self.suggested_covers,
             policy: Some(policy),
@@ -296,7 +297,9 @@ impl Rig {
     fn over(fakes: Fakes, lookups: Lookups, policy: &str, write: impl FnOnce(&Path)) -> Self {
         let scratch = Scratch::new();
         write(&scratch.path().join("music"));
-        let services = fakes.services(lookups, policy);
+        let mut services = fakes.services(lookups, policy);
+        let providers = std::mem::take(&mut services.providers);
+        services.providers = providers.keeping_credentials_in(scratch.path().to_owned());
         let (core, scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
         Self {
             core,
@@ -321,7 +324,7 @@ impl Rig {
         tasks.extend([
             tokio::spawn(reconciler),
             tokio::spawn(looks(Arc::clone(&self.core))),
-            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
+            tokio::spawn(crate::provider_hints::run(Arc::clone(&self.core))),
         ]);
     }
 
@@ -332,7 +335,7 @@ impl Rig {
         self.core
             .with_stores(|stores| stores.server().requeue_jobs_of_other_runs(boot).unwrap());
         let worker = Worker::start(Arc::clone(&self.core), boot, ScanSettings::default());
-        self.session.subscribe(&[Topic::Library, Topic::Lookups]);
+        self.session.subscribe(&[Topic::Library, Topic::Providers]);
         self.running = Some((worker.unwrap(), Vec::new()));
     }
 
@@ -389,6 +392,13 @@ impl Rig {
         response.outcome
     }
 
+    /// Sets one of the providers otherwise, as a client does.
+    fn sets(&self, provider: Value) {
+        let id = CommandId::from(self.core.new_id().unwrap());
+        let params = json!({"commandId": id, "providers": [provider]});
+        self.call("providers.set", params);
+    }
+
     /// The album number `n` on the wall.
     fn tile(&self, n: u32) -> Value {
         let page = self.call("albums.list", json!({}));
@@ -420,8 +430,26 @@ impl Rig {
         Some(picture.get_pixel(width / 2, height / 2).0)
     }
 
-    fn status(&self) -> Value {
-        self.call("lookups.status", json!({}))["artwork"].clone()
+    /// What `library.coverage` says of one measure.
+    fn coverage(&self, measure: &str) -> Value {
+        crate::testing::measure(&self.call("library.coverage", json!({})), measure)
+    }
+
+    fn covers(&self) -> Value {
+        self.coverage("covers")
+    }
+
+    /// Has a client open the page of the album number `n`, and leaves it open.
+    fn focus(&self, n: u32) {
+        let id = self.tile(n)["ref"]["id"].clone();
+        self.call("focus", json!({"subject": {"type": "album", "id": id}}));
+    }
+
+    /// What `providers.list` says of one of them.
+    fn provider(&self, key: &str) -> Value {
+        let list = self.call("providers.list", json!({}));
+        let mut providers = list["providers"].as_array().unwrap().iter();
+        providers.find(|of| of["key"] == key).unwrap().clone()
     }
 
     /// Waits until every album is identified and has its credits, and nothing can
@@ -436,29 +464,17 @@ impl Rig {
             };
             let before = mark();
             let seen = self.core.identifying().pending().map(|(mark, _)| mark);
-            if self.core.services.providers.online.is_some() && (seen.is_none() || seen != before) {
+            if self.core.providers().online.is_some() && (seen.is_none() || seen != before) {
                 return false;
             }
-            let status = self.call("lookups.status", json!({}));
-            let is_done = |stage: &Value| {
-                let state = stage["activity"]["state"].as_str().unwrap();
-                ["idle", "waiting", "off"].contains(&state)
-            };
-            let credits = status["credits"]["services"].as_array().unwrap();
-            let is_owed = |of: &Value| of["outstanding"] != 0;
             let is_left = !self.plan().ready.is_empty();
-            status["identification"]["outstanding"] == 0
-                && !credits.iter().any(is_owed)
-                && ["identification", "credits", "artwork"]
-                    .iter()
-                    .all(|stage| is_done(&status[*stage]))
+            self.coverage("identification")["outstanding"] == 0
+                && self.coverage("credits")["outstanding"] == 0
                 && !is_left
                 && mark() == before
         })
         .await;
-        for stage in [Stage::Identification, Stage::Credits, Stage::Artwork] {
-            idle(&self.core, stage).await;
-        }
+        idle(&self.core).await;
     }
 
     /// What there is to do, as it is worked out now.
@@ -665,13 +681,9 @@ async fn failure_never_falls_through() {
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
     // Each of five albums has its two attempts, and the sixth none.
     assert_eq!(rig.fakes.asked_archive().len(), 10);
+    assert_eq!(states(&rig.covers()), "failed 6");
     assert_eq!(
-        rig.status()["kinds"][0]["states"],
-        json!([{"state": "failed", "count": 6}])
-    );
-    assert_eq!(rig.status()["activity"]["state"], "waiting");
-    assert_eq!(
-        rig.status()["activity"]["nextAtMs"].as_u64().unwrap() / 60_000,
+        rig.covers()["earliestRetryAtMs"].as_u64().unwrap() / 60_000,
         rig.resting("coverartarchive").unwrap() / 60_000
     );
     for n in 1..=6 {
@@ -697,14 +709,17 @@ async fn failed_download_is_waited_for() {
     fakes.archive.reply("1-1200.jpg".to_owned(), 503, &[], "");
     let mut rig = matched(1, fakes).await;
     rig.start();
-    until("tried", || rig.status()["activity"]["state"] == "waiting").await;
+    until("tried", || {
+        states(&rig.covers()).contains("failed") || rig.failures() > 0
+    })
+    .await;
     assert!(
         !rig.fakes
             .asked_archive()
             .contains(&"/2-1200.jpg".to_owned())
     );
     assert_eq!(rig.fakes.asked_itunes(), [""; 0]);
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 1);
+    assert_eq!(rig.covers()["outstanding"], 1);
     assert_eq!(rig.failures(), 1);
     rig.fakes
         .archive
@@ -956,7 +971,10 @@ async fn cover_that_cannot_be_replaced_yet_stays() {
         rig.fakes.archive.reply(list(n), 500, &JSON, "{}");
     }
     rig.start();
-    until("tried", || rig.status()["activity"]["state"] == "waiting").await;
+    until("tried", || {
+        states(&rig.covers()).contains("failed") || rig.failures() > 0
+    })
+    .await;
     rig.settled().await;
     // Each has its two attempts.
     let asked = rig.fakes.asked_archive().len();
@@ -1016,11 +1034,13 @@ async fn names_wait_until_the_album_is_identified() {
         !rig.fakes.musicbrainz.seen().is_empty()
     })
     .await;
-    let waiting = json!({"kind": "cover", "subjects": 1, "outstanding": 1,
-        "states": [{"state": "waiting", "count": 1}]});
-    assert_eq!(rig.status()["kinds"][0], waiting);
-    // Nor is it for one that somebody looks at.
-    rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
+    let covers = rig.covers();
+    assert_eq!(
+        (states(&covers), &covers["outstanding"]),
+        ("waiting 1".into(), &json!(1))
+    );
+    // Nor is it for one that a client has open.
+    rig.focus(1);
     let looked = rig.core.in_flight_rx();
     until("looked", || *looked.borrow() == 0).await;
     assert_eq!(rig.fakes.itunes.seen().len(), 0);
@@ -1135,7 +1155,7 @@ async fn own_art_comes_before(status: u16, file: Vec<u8>) {
     assert_eq!(rig.page(1).cover_source, None);
     assert!(is_near(rig.colour(1).await, BLUE));
     assert_eq!(rig.rows("SELECT status FROM artwork_offer"), ["pending"]);
-    assert_eq!(rig.status()["kinds"][0]["subjects"], 0);
+    assert_eq!(states(&rig.covers()), "local 1");
     rig.stop().await;
 }
 
@@ -1161,9 +1181,9 @@ async fn retagged_album_does_not_keep_the_cover_of_its_old_names() {
     rig.stop().await;
 }
 
-/// The one that somebody looks at goes before those that were played most.
+/// The one that a client has open goes before those that were played most.
 #[tokio::test]
-async fn album_that_is_looked_at_comes_first() {
+async fn album_in_focus_comes_first() {
     let fakes = Fakes::start();
     for n in 1..=4 {
         fakes.describes(n, "CD");
@@ -1179,7 +1199,17 @@ async fn album_that_is_looked_at_comes_first() {
     assert_eq!(order[0], "Album 4", "{order:?}");
     rig.start();
     until("asked", || !rig.fakes.asked_archive().is_empty()).await;
-    rig.call("albums.get", json!({"ref": rig.tile(1)["ref"]}));
+    rig.focus(1);
+    let release = rig.page(1).release_id.into();
+    let is_in_view = || {
+        rig.core
+            .reconciler()
+            .focuses
+            .view()
+            .releases
+            .contains(&release)
+    };
+    until("put first", is_in_view).await;
     drop(held);
     until("covered", || (1..=4).all(|n| rig.source(n).is_some())).await;
     let asked = rig.fakes.asked_archive();
@@ -1283,24 +1313,19 @@ async fn refused_token_ends_the_pictures_too() {
     );
     rig.start();
     until("refused", || {
-        let status = rig.call("lookups.status", json!({}));
-        let services = status["services"].as_array().unwrap().clone();
-        services.iter().any(|of| of["token"] == "refused")
+        rig.provider("discogs")["credential"]["state"] == "refused"
     })
     .await;
-    until("idle", || rig.status()["activity"]["state"] == "idle").await;
-    assert_eq!(rig.status()["kinds"][0]["outstanding"], 0);
+    idle(&rig.core).await;
+    assert_eq!(rig.covers()["outstanding"], 0);
     assert_eq!(rig.fakes.discogs.seen().len(), 1);
     rig.stop().await;
 }
 
 impl Rig {
-    /// Until when a service is left alone.
+    /// Until when a provider is left alone, if it is.
     fn resting(&self, key: &str) -> Option<u64> {
-        let status = self.call("lookups.status", json!({}));
-        let services = status["services"].as_array().unwrap().clone();
-        let service = services.into_iter().find(|of| of["key"] == key).unwrap();
-        service["resting"]["endsAtMs"].as_u64()
+        self.provider(key)["waits"].get(0)?["endsAtMs"].as_u64()
     }
 
     fn rescan(&self) {

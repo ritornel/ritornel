@@ -32,8 +32,8 @@ pub(crate) struct Availability {
     /// A provider cooldown applies independently of the hub circuit.
     pub(crate) provider: BTreeMap<Key, Instant>,
     pub(crate) pauses: ritornel_engine::provider_state::Pauses,
-    /// Those that refused the listener's credential. It is read when the server
-    /// starts, so nothing is asked with it again before that.
+    /// Those that refused the listener's credential. Nothing is asked with it again before
+    /// the server restarts or there is another.
     pub(crate) denied: BTreeSet<Key>,
 }
 
@@ -55,15 +55,10 @@ impl Availability {
         Some(hub.max(provider.unwrap_or(now)))
     }
 
-    /// Until when each service is left alone that is, whoever says so.
-    pub(crate) fn resting(&self, now: Instant) -> BTreeMap<Key, Instant> {
-        let mut resting = self.rests.clone();
-        for (&service, &until) in &self.provider {
-            let at = resting.entry(service).or_insert(until);
-            *at = (*at).max(until);
-        }
-        resting.retain(|_, until| *until > now);
-        resting
+    /// Lets a service be asked again that refused the listener's credential, as there is
+    /// another.
+    pub(crate) fn forget_refusal(&mut self, service: &str) {
+        self.denied.remove(service);
     }
 
     /// Counts what came of a request, which may be that the service refuses the
@@ -84,7 +79,7 @@ impl Availability {
         if is_refusal {
             self.denied.insert(service);
             return Some(format!(
-                "{error}: its token is not used again until the server restarts"
+                "{error}: its token is not used again until the server restarts or is given another"
             ));
         }
         *unanswered += 1;
@@ -114,9 +109,9 @@ pub(crate) fn note_answer(
         (outage, rest.filter(|until| *until > Instant::now()))
     };
     if outage.is_some() {
-        core.lookups_changed();
+        core.provider_hints().changed();
         if let Some(until) = rests_until {
-            core.lookup_hints().rests_until(until);
+            core.provider_hints().rests_until(until);
         }
         // What each stage has ready may wait by now.
         core.reconciler().wake_all();

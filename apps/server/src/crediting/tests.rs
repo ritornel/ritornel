@@ -123,12 +123,11 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         ..Default::default()
     };
     let policies = run.artwork.policies().unwrap();
+    let mut providers = Providers::of(&run, run.lookups.enabled, Some(source), &policies);
+    // Nobody is asked for pictures here.
+    providers.artwork = None;
     CoreServices {
-        providers: Providers {
-            // Nobody is asked for pictures here.
-            artwork: None,
-            ..Providers::lookups(&run, run.lookups.enabled, Some(source), &policies)
-        },
+        providers,
         policy: Some(policy("")),
         ..CoreServices::default()
     }
@@ -177,7 +176,7 @@ impl Rig {
         let reconciler = crate::reconciler::run(Arc::clone(&self.core), policy(""));
         let tasks = vec![
             tokio::spawn(reconciler),
-            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
+            tokio::spawn(crate::provider_hints::run(Arc::clone(&self.core))),
         ];
         self.running = Some((worker.unwrap(), tasks));
     }
@@ -241,8 +240,7 @@ impl Rig {
     async fn settled(&self, albums: usize) {
         until("matched every album", || self.read().albums.len() == albums).await;
         // Its end wakes the other.
-        idle(&self.core, Stage::Identification).await;
-        idle(&self.core, Stage::Credits).await;
+        idle(&self.core).await;
         assert_eq!(self.read().albums.len(), albums);
     }
 
@@ -332,6 +330,17 @@ impl Rig {
             panic!("a request gets a response");
         };
         response.outcome.unwrap()
+    }
+
+    /// What `library.coverage` says of the credits.
+    fn coverage(&self) -> Value {
+        crate::testing::measure(&self.call("library.coverage", json!({})), "credits")
+    }
+
+    /// Has a client open the page of this release, and leaves it open.
+    fn focus(&self, release: &str) {
+        let subject = json!({"type": "release", "id": release});
+        self.call("focus", json!({ "subject": subject }));
     }
 
     async fn pass_time(&self, time: Duration) {
@@ -1039,7 +1048,7 @@ async fn service_that_gives_nothing_readable_is_left_alone() {
 /// Stores a fresh reply as one that was fetched, without sending a credits event.
 #[cfg(all(feature = "artist-pictures", feature = "itunes"))]
 pub(crate) async fn store_release(core: &Arc<Core>, reply: Value) {
-    let services = core.services.providers.credits.clone().unwrap();
+    let services = core.providers().credits.clone().unwrap();
     let release = ritornel_musicbrainz::read_release(&reply.to_string()).unwrap();
     let id = identifier(&release.edition);
     let source = services

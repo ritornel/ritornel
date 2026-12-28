@@ -166,6 +166,14 @@ def _match_char_literal(s: str, j: int) -> int | None:
     return None
 
 
+# Without one of these, a line outside a literal and a comment is all code.
+_LITERAL_OR_COMMENT_RE = re.compile(r"""["'/]""")
+# Text inside a string that neither ends it nor escapes anything.
+_STRING_RUN_RE = re.compile(r'[^\\"]+')
+# Text inside an item that neither nests, ends it, nor may begin an attribute or `mod`.
+_ITEM_RUN_RE = re.compile(r"[^#()\[\]{};m]+")
+
+
 def lex_rust_lines(lines: list[str]) -> list[tuple[str, list[tuple[int, int, str]]]]:
     """Lex Rust lines once, returning per line `(code, finished_string_literals)`.
 
@@ -183,6 +191,9 @@ def lex_rust_lines(lines: list[str]) -> list[tuple[str, list[tuple[int, int, str
     str_buf: list[str] = []
 
     for idx, line in enumerate(lines):
+        if not (block_comment or in_string or raw_hashes is not None or _LITERAL_OR_COMMENT_RE.search(line)):
+            result.append((line, []))
+            continue
         lineno = idx + 1
         code_chars: list[str] = []
         finished_lits: list[tuple[int, int, str]] = []
@@ -234,6 +245,12 @@ def lex_rust_lines(lines: list[str]) -> list[tuple[str, list[tuple[int, int, str
                 continue
 
             if in_string:
+                if run := _STRING_RUN_RE.match(line, j):
+                    if not run.group().isspace():
+                        mark()
+                    str_buf.append(run.group())
+                    j = run.end()
+                    continue
                 ch = line[j]
                 if not ch.isspace():
                     mark()
@@ -248,13 +265,10 @@ def lex_rust_lines(lines: list[str]) -> list[tuple[str, list[tuple[int, int, str
                 elif ch == "\\":
                     # Line continuation backslash at end of line
                     j += 1
-                elif ch == '"':
+                else:
                     finished_lits.append((*str_start, "".join(str_buf)))
                     str_buf = []
                     in_string = False
-                    j += 1
-                else:
-                    str_buf.append(ch)
                     j += 1
                 continue
 
@@ -545,6 +559,9 @@ def scan_rust(lines: list[str]) -> RustScan:
         item_start: int | None = None
         i = lo
         while i < hi:
+            if item_start is not None and (skipped := _ITEM_RUN_RE.match(text, i, hi)):
+                i = skipped.end()
+                continue
             c = text[i]
             if c == "#":
                 run = _attr_run(text, i)
@@ -623,7 +640,9 @@ def scan_rust(lines: list[str]) -> RustScan:
     kept_lines: list[str] = []
     for idx, code in enumerate(code_lines):
         base = line_offsets[idx]
-        kept = "".join(ch for k, ch in enumerate(code) if not skip[base + k])
+        kept = code
+        if 1 in skip[base : base + len(code)]:
+            kept = "".join(ch for k, ch in enumerate(code) if not skip[base + k])
         kept_lines.append(kept)
         if kept.strip():
             loc += 1
