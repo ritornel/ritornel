@@ -2734,20 +2734,17 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
     rig.scan();
     assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
     let gains = |rig: &Rig, path: &'static str| {
-        let (item, revision): ([u8; 16], i64) = rig
-            .library
+        rig.library
             .read(move |db| {
-                Ok(db.query_row(
-                    "SELECT si.public_uuid, sr.revision_number FROM source_item si
+                let (item, revision) = db.query_row(
+                    "SELECT si.id, sr.revision_number FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      WHERE si.provider_key = ?1",
                     [path],
                     |row| Ok((row.get(0)?, row.get(1)?)),
-                )?)
+                )?;
+                crate::replay_gain::of_revision(db, item, revision)
             })
-            .unwrap();
-        rig.library
-            .replay_gain(Id::from_bytes(item), revision)
             .unwrap()
             .unwrap()
     };

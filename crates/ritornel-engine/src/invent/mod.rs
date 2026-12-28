@@ -1206,7 +1206,7 @@ impl<'a> Statements<'a> {
                     payload_zstd, audio_asset_id, observed_at_ms, rev, container)
                  VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8)")?,
             source_item_facts: connection.prepare(
-                // Its tags hold no ReplayGain, which is then read, and none.
+                // Its tags hold no ReplayGain, so it counts as read.
                 "INSERT INTO source_item_facts
                    (revision_id, extractor_version, claims_json, has_mbid,
                     has_original_date_year, rev, gain_read)

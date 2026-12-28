@@ -5,15 +5,8 @@
 use ritornel_domain::payload::Payload;
 use rusqlite::{Connection, OptionalExtension, Row};
 
-use crate::{Catalog, Error, Id};
+use crate::{Catalog, Error};
 use ritornel_audio::gain::{GainTag, GainTags, of_tags};
-
-/// What tells the files whose ReplayGain has not been read.
-const NOT_READ: &str = "FROM source_item si
-     JOIN source_item_revision sr ON sr.id = si.current_revision_id
-     WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL AND sr.audio_asset_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM source_item_facts rg WHERE rg.revision_id = sr.id
-                       AND rg.gain_read)";
 
 pub(crate) fn from_payload(payload: &Payload) -> GainTags {
     let opus = payload
@@ -91,28 +84,17 @@ impl Catalog {
     /// filled, and no device is set up unless it is.
     pub fn replay_gain_unread(&self) -> Result<u64, Error> {
         self.read(|connection| {
-            let count: i64 =
-                connection
-                    .query_row(&format!("SELECT count(*) {NOT_READ}"), [], |row| row.get(0))?;
+            let count: i64 = connection.query_row(
+                "SELECT count(*) FROM source_item si
+                 JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                 WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
+                   AND sr.audio_asset_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM source_item_facts rg
+                                   WHERE rg.revision_id = sr.id AND rg.gain_read)",
+                [],
+                |row| row.get(0),
+            )?;
             Ok(u64::try_from(count).unwrap_or(0))
-        })
-    }
-
-    /// The ReplayGain of one revision of a file, by the item's public ID.
-    /// `None` when it has not been read.
-    pub fn replay_gain(&self, item: Id, revision_number: i64) -> Result<Option<GainTags>, Error> {
-        self.read(|connection| {
-            let row: Option<i64> = connection
-                .query_row(
-                    "SELECT id FROM source_item WHERE public_uuid = ?1",
-                    [item.as_bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match row {
-                Some(row) => of_revision(connection, row, revision_number),
-                None => Ok(None),
-            }
         })
     }
 }

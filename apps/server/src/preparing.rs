@@ -477,7 +477,7 @@ mod tests {
 
     #[cfg(feature = "invent")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn real_slow_start_reports_catalog_history_and_gain_progress() {
+    async fn real_slow_start_reports_catalog_and_history_progress() {
         use std::sync::atomic::AtomicBool;
 
         use ritornel_engine::invent::{self, Plan, PlaysPlan};
@@ -529,8 +529,8 @@ mod tests {
         };
         invent::invent_plays(&library, &plays_plan, |_, _| {}).unwrap();
 
-        // Mark catalog, history, and ReplayGain as needing a startup rebuild
-        // just as an older derived version would leave them.
+        // Mark catalog and history as needing a startup rebuild, just as an
+        // older derived version would leave them.
         library.close().unwrap();
         server_store.close().unwrap();
         let conn = rusqlite::Connection::open(&library_db).unwrap();
