@@ -358,17 +358,12 @@ pub const WITH_MERGED: &str = "(SELECT value FROM json_each(?1)
 /// The first `limit` rows of a query on a list of albums or songs, each as its
 /// tracks: a song, or the tracks of the release an album's tile shows, in
 /// disc and track order. `connection` is already in a read transaction.
-///
-/// The songs `held` are read by their own rows as well as by their albums', so
-/// that whether a row names one never hangs on the search for its album's songs:
-/// a device's copy of a song that no row names is removed.
 pub fn row_tracks(
     connection: &Connection,
     kind: ListKind,
     query: &Query,
     limit: Option<usize>,
     now_ms: i64,
-    held: &[i64],
 ) -> Result<Vec<RowTracks>, ListError> {
     if kind == ListKind::Artists {
         return Err(ListError::Invalid(
@@ -409,20 +404,17 @@ pub fn row_tracks(
         "SELECT ta.id, coalesce(srel.successor_id, ta.release_id)
          FROM track ta
          LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
-         WHERE (ta.release_id IN {WITH_MERGED} OR ta.id IN (SELECT value FROM json_each(?2)))
-           AND ta.filed_title IS NOT NULL
+         WHERE ta.release_id IN {WITH_MERGED} AND ta.filed_title IS NOT NULL
          ORDER BY ta.display_disc_number IS NULL, ta.display_disc_number,
                   ta.display_track_number IS NULL, ta.display_track_number, ta.id"
     ))?;
-    let json = |ids: &[i64]| serde_json::to_string(ids).map_err(Error::from);
-    let mut rows = statement.query([json(&releases)?, json(held)?])?;
+    let mut rows = statement.query([serde_json::to_string(&releases).map_err(Error::from)?])?;
     let mut on: HashMap<i64, RowTracks> = HashMap::new();
     while let Some(row) = rows.next()? {
-        if let Some(release) = row.get(1)? {
-            on.entry(release)
-                .or_default()
-                .push((row.get(0)?, Some(release)));
-        }
+        let release = row.get(1)?;
+        on.entry(release)
+            .or_default()
+            .push((row.get(0)?, Some(release)));
     }
     Ok(ids
         .into_iter()
@@ -634,49 +626,6 @@ mod tests {
             album_titles,
             [Some("Album A".to_owned()), Some("Album B".to_owned())]
         );
-    }
-
-    /// A song that a device holds is found on its album by its own row, even
-    /// where the search for the album's songs misses it: here its index has
-    /// lost its entries.
-    #[test]
-    fn held_song_is_on_its_album_whatever_the_search_by_album_finds() {
-        let library = Connection::open_in_memory().unwrap();
-        library.execute_batch(REPLICA_SCHEMA).unwrap();
-        library
-            .execute_batch(
-                "PRAGMA foreign_keys = OFF;
-                 INSERT INTO listener (id, public_uuid, name) VALUES (1, randomblob(16), 'first');
-                 INSERT INTO library_meta
-                   (id, library_uuid, hub_server_id, hub_epoch, rev, derived_schema_version,
-                    normalizer_version, created_at_ms, history_input_revision, catalog_revision,
-                    projected_catalog_revision, history_rebuild_pending)
-                 VALUES (1, randomblob(16), 1, 1, 10, 1, 3, 100, 10, 1, 1, 0);
-                 INSERT INTO release
-                   (id, public_uuid, release_group_id, tile_key, plain_title, filed_title,
-                    filed_artist, listed, rev)
-                 VALUES (21, randomblob(16), 20, 20, 'a', 'a', 'a', 1, 1);
-                 INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, listed, rev)
-                 VALUES (30, randomblob(16), 10, 21, 'a', 1, 1),
-                        (31, randomblob(16), 11, 21, 'b', 1, 1),
-                        (32, randomblob(16), 12, 22, 'c', 1, 1);
-                 DROP INDEX track_release;
-                 CREATE INDEX track_release ON track (release_id) WHERE release_id < 0;
-                 PRAGMA writable_schema = ON;
-                 UPDATE sqlite_schema SET sql = 'CREATE INDEX track_release ON track (release_id)'
-                 WHERE name = 'track_release';
-                 PRAGMA writable_schema = RESET;",
-            )
-            .unwrap();
-        let named = |held: &[i64]| {
-            super::row_tracks(&library, ListKind::Albums, &Query::default(), None, 0, held).unwrap()
-        };
-        assert_eq!(
-            named(&[]),
-            vec![Vec::new()],
-            "the index is whole: this shows nothing"
-        );
-        assert_eq!(named(&[31, 32]), [[(31, Some(21))]]);
     }
 
     #[test]

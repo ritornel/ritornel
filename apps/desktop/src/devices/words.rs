@@ -382,7 +382,7 @@ fn attention_state(reason: &DeviceAttentionCode) -> &'static str {
         Code::Connect => "Time to connect it",
         Code::RootUnbound => "Folder not found",
         Code::UnsupportedDriver => "Needs a USB driver",
-        Code::ReplayGainUnread => "Waiting for the library",
+        Code::ReplayGainUnread => "Volume levels not read",
         Code::LogTooLong => "Play log is too long",
         Code::SyncFailed => "Last sync failed",
         Code::SyncFailedInPart => "Some files failed",
@@ -448,7 +448,8 @@ pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static
         ),
         Code::ReplayGainUnread => (
             "Some of its songs’ volume levels haven’t been read.",
-            "They’re part of each file’s tags, so it won’t sync until they are. A scan reads them only for files that have changed.",
+            "They’re part of each file’s tags, so it won’t sync until they are. A scan reads them \
+             only for files that have changed.",
         ),
         Code::SyncFailed => (
             "The last sync failed.",

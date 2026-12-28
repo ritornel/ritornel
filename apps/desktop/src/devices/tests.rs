@@ -4299,7 +4299,7 @@ fn a_devices_state_says_what_it_does_then_what_is_wrong_then_where_it_is() {
     );
     assert_eq!(
         column(&say(&waiting_rg)),
-        (Mark::here(Status::Quiet), "Waiting for the library")
+        (Mark::here(Status::Quiet), "Volume levels not read")
     );
     // Defensive fallback when a server omits `counts` while sending zero bytes.
     let mut without_counts = device.clone();

@@ -197,8 +197,8 @@ open_enum! {
         RootUnbound = "root_unbound",
         /// The device's USB interface is bound to a system driver Ritornel cannot speak to.
         UnsupportedDriver = "unsupported_driver",
-        /// Some of the library's ReplayGain tags have not been read
-        /// (`level: "none"`).
+        /// Some of the device's songs have ReplayGain tags that have not been
+        /// read (`level: "none"`).
         ReplayGainUnread = "replay_gain_unread",
         /// The device's play log is too large to read safely.
         LogTooLong = "log_too_long",
@@ -947,7 +947,7 @@ open_enum! {
         DoesNotFit = "does_not_fit",
         /// A sync rule query is invalid.
         BadRule = "bad_rule",
-        /// Some of the library's volume levels have not been read.
+        /// Some of the device's songs have volume levels that have not been read.
         ReplayGainUnread = "replay_gain_unread",
         /// The device has no inventory yet.
         NeverRead = "never_read",

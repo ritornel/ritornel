@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use ritornel_contract::{
     AlbumRef, DeviceBasis, DeviceChoice, DeviceHiRes, DeviceLossyTarget, Filter, ListParams,
-    Predicate, QueryCollection, Sort, SortKey, SyncActionKind as Kind,
+    Predicate, QueryCollection, Sort, SortKey, SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::{DeviceDriver, Storage};
-use ritornel_store::migrate;
 
 use super::*;
 use crate::sync::{
@@ -679,7 +678,7 @@ fn plans_are_those_made_from_the_whole_library() {
             cut += usize::from(!chosen.fits);
         }
     }
-    // It is of use only while it comes to every way a file is kept or goes.
+    // It is of use only while these come up.
     for way in [
         "Add Rule",
         "Replace Audio",
@@ -694,72 +693,80 @@ fn plans_are_those_made_from_the_whole_library() {
     assert!(cut >= 10, "a device was full {cut} times");
 }
 
+/// A song that was not asked for is never taken for one that is not wanted, or
+/// that is gone, either of which may remove the device's copy.
 #[test]
-fn song_that_was_not_read_stops_the_plan() {
+fn song_that_was_not_asked_for_is_not_removed() {
     let rig = Rig::new(1);
-    rig.sql(
+    let saved = r#"{"list":"tracks","query":{}}"#;
+    rig.sql(&format!(
         "INSERT INTO sync_rule (public_uuid, device_id, role, position, query_json, unit, rev)
-         VALUES (randomblob(16), 1, 'in_order', 0, '{\"list\":\"tracks\",\"query\":{}}', 'tracks', 1);
+         VALUES (randomblob(16), 1, 'in_order', 0, '{saved}', 'tracks', 1);
          INSERT INTO device_object
            (device_id, epoch_id, track_id, source_item_id, source_revision_id, object_key,
             projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
          VALUES (1, 1, 1001, 4001, 5001, 'a.flac', randomblob(32), 1, randomblob(32),
-                 randomblob(32), 1, 1);",
-    );
+                 randomblob(32), 1, 1);"
+    ));
     let made = |spoil: fn(&mut Read)| {
         let mut read = rig.whole();
         let format = read.settings.format;
         spoil(&mut read);
         rig.snapshot(read).inputs_for(&PLAYS, format, known)
     };
-    let inputs = made(|_| {}).unwrap();
-    assert_eq!(inputs.master(1_001), Master::Here);
-    // Nothing is known of a song that does not exist.
-    assert_eq!(inputs.master(9_999), Master::Unreachable);
-    let not_read = |made| matches!(made, Err(ListError::Engine(Error::Corrupt(_))));
-    // Copies of a song that is wanted, then of one that is only recorded, and
-    // what a wanted one shows.
-    assert!(not_read(made(|read| drop(read.copies.remove(&1_002)))));
-    assert!(not_read(made(|read| {
+    // One that is wanted stops the plan, by its copies or by what it shows.
+    let stopped = |made| matches!(made, Err(ListError::Engine(Error::Corrupt(_))));
+    assert!(stopped(made(|read| drop(read.copies.remove(&1_001)))));
+    assert!(stopped(made(|read| drop(read.shown.remove(&1_001)))));
+    // One that is only on the device stays there.
+    let told = |inputs: SyncInputs| {
+        let seen = Seen::as_recorded(&inputs.baselines, Vec::new());
+        let plan = plan(&inputs, &seen, &[], 9_000);
+        let told = plan
+            .actions
+            .iter()
+            .map(|one| (one.kind, one.reason.clone()));
+        told.collect::<Vec<_>>()
+    };
+    let unwanted = made(|read| read.units.clear()).unwrap();
+    assert_eq!(told(unwanted), [(Kind::Remove, Reason::NotWanted)]);
+    let not_asked_for = made(|read| {
         read.units.clear();
         read.copies.remove(&1_001);
-    })));
-    assert!(not_read(made(|read| drop(read.shown.remove(&1_001)))));
+    });
+    assert_eq!(
+        told(not_asked_for.unwrap()),
+        [(Kind::Blocked, Reason::MasterUnavailable)]
+    );
 }
 
-/// The file a recorded song was written from is found by its own row, even
-/// where the search by song misses it: here its index has lost its entries.
+/// A song that is asked for and of which there is nothing is passed over, and
+/// holds up no plan.
 #[test]
-fn recorded_file_is_a_copy_whatever_the_search_by_song_finds() {
-    let mut connection = Connection::open_in_memory().unwrap();
-    migrate::run(&mut connection, migrate::LIBRARY, &crate::SystemClock).unwrap();
-    connection
-        .execute_batch(&format!(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO server (id, public_uuid, name, created_at_ms, rev)
-             VALUES (1, randomblob(16), 'desk', 0, 1);
-             {CATALOG}
-             INSERT INTO device_object
-               (device_id, epoch_id, track_id, source_item_id, source_revision_id, object_key,
-                projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-             VALUES (1, 1, 1001, 4001, 5001, 'a.flac', randomblob(32), 1, randomblob(32),
-                     randomblob(32), 1, 1);
-             DROP INDEX placement_track;
-             CREATE INDEX placement_track ON placement (track_id) WHERE track_id < 0;
-             PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema
-             SET sql = 'CREATE INDEX placement_track ON placement (track_id) WHERE track_id IS NOT NULL'
-             WHERE name = 'placement_track';
-             PRAGMA writable_schema = RESET;"
+fn song_with_nothing_to_show_is_passed_over() {
+    let rig = Rig::new(1);
+    let server = rig.server;
+    let read = rig.library.read(move |connection| {
+        Ok((
+            shown(connection, &[9_999])?,
+            copies(connection, server, &[9_999])?,
         ))
+    });
+    let (shown, copies) = read.unwrap();
+    assert!(matches!(shown.get(&9_999), Some(None)));
+    assert!(copies[&9_999].is_empty());
+    let mut read = rig.whole();
+    let format = read.settings.format;
+    read.units = vec![Unit {
+        rule: id(1),
+        tracks: vec![1_001, 1_002],
+    }];
+    read.shown.insert(1_001, None);
+    let inputs = rig
+        .snapshot(read)
+        .inputs_for(&PLAYS, format, known)
         .unwrap();
-    let found = copies(&connection, id(1), 1, &[1_001, 1_002]).unwrap();
-    assert_eq!(
-        found[&1_002].len(),
-        0,
-        "the index is whole: this shows nothing"
-    );
-    assert_eq!(found[&1_001].len(), 1);
+    assert_eq!(inputs.tracks.keys().collect::<Vec<_>>(), [&1_002]);
 }
 
 /// Four artists, twelve albums of which four have another edition and two show
@@ -786,7 +793,8 @@ SELECT id, public_uuid, 200 + (id - 300) % 12, 'Album ' || id, 100 + id % 4, 197
   id < 312 OR (id - 300) % 12 IN (2, 3), 'artist ' || id % 4, 'album ' || id, 'album ' || id,
   1970 + id % 9, 1 FROM entity WHERE kind = 'release';
 INSERT INTO artist_tile_shelf (artist_id, shelf, filed_title, tile_key, rev)
-SELECT display_artist_credit_id, 0, filed_title, tile_key, 1 FROM release WHERE tile_key IS NOT NULL;
+SELECT display_artist_credit_id, 0, filed_title, tile_key, 1
+FROM release WHERE tile_key IS NOT NULL;
 INSERT INTO recording (id, public_uuid, display_title, display_artist_credit_id, rev)
 SELECT id, public_uuid, 'Song ' || id, 100 + id % 4, 1 FROM entity WHERE kind = 'recording';
 INSERT INTO track (id, public_uuid, recording_id, release_id, display_title,
@@ -831,8 +839,10 @@ INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
 VALUES (1, 1, 1, randomblob(16), 1, 1);
 ";
 
-// What follows is how every plan read the library before it read only the songs
-// it needs, kept as it was.
+// What follows is how a plan read the library before it read only the songs it
+// needs, kept as it was for the comparison above. Both may go once a release
+// that plans from the songs it needs has been out and the planner next changes
+// on purpose.
 
 fn whole_copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
     let mut statement = connection.prepare(

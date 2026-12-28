@@ -270,16 +270,11 @@ fn facts(size: Option<i64>, mtime_ms: Option<i64>) -> FileFacts {
 }
 
 /// Every copy of these appearances: those in this server's roots with where
-/// they are, and another server's as away. One with no copy has an empty list,
-/// so that one with no list was not read.
-///
-/// The files that `target`'s were written from are looked up by themselves as
-/// well, so that no song is taken to be gone while the file it was written from
-/// is still a copy of it.
+/// they are, and another server's as away. Each has a list, if an empty one,
+/// so that one with none was not asked for.
 fn copies(
     connection: &Connection,
     server: Id,
-    target: i64,
     appearances: &[i64],
 ) -> Result<HashMap<i64, Vec<CopyRow>>, Error> {
     // `CROSS JOIN` keeps the sources inside, so that the appearances are
@@ -301,16 +296,12 @@ fn copies(
          CROSS JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
          LEFT JOIN source_item_facts rg ON rg.revision_id = sr.id
-         WHERE a.source_item_id IN (
-                 SELECT source_item_id FROM placement WHERE track_id IN {WITH_MERGED}
-                 UNION ALL SELECT source_item_id FROM device_object
-                 WHERE device_id = ?3 AND ended_at_ms IS NULL)
-           AND a.track_id IS NOT NULL
+         WHERE a.track_id IN {WITH_MERGED}
            AND si.retired_at_ms IS NULL
            AND si.item_kind = 'file'"
     ))?;
     let asked = serde_json::to_string(appearances)?;
-    let rows = statement.query_map((asked, server.as_bytes(), target), |row| {
+    let rows = statement.query_map((asked, server.as_bytes()), |row| {
         let ours: bool = row.get(10)?;
         let codec: String = row.get(8)?;
         let facts = facts(row.get(15)?, row.get(16)?);
@@ -380,8 +371,9 @@ pub(super) struct Shown {
     pub(super) art: Option<(Id, blake3::Hash)>,
 }
 
-/// What each of these appearances shows: nothing, for one merged into another.
-/// One that is left out was not read.
+/// What each of these appearances shows. One that was merged into another, or
+/// whose recording has no row, shows nothing, and one with no entry was not
+/// asked for.
 pub(super) fn shown(
     connection: &Connection,
     appearances: &[i64],
@@ -391,8 +383,7 @@ pub(super) fn shown(
                 coalesce(ta.display_title, rec.display_title),
                 ac.display_text, rel.display_title, rac.display_text, ta.display_disc_number,
                 ta.display_track_number, rel.display_year, pic.public_uuid, pic.content_hash,
-                coalesce(discs.several, 0), rel.id,
-                EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)
+                coalesce(discs.several, 0), rel.id
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          JOIN recording rec ON rec.id = coalesce(sr.successor_id, ta.recording_id)
@@ -408,7 +399,8 @@ pub(super) fn shown(
                                          WHERE id IN (SELECT value FROM json_each(?1)))
                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = other.id)
                     GROUP BY release_id) discs ON discs.release_id = ta.release_id
-         WHERE ta.id IN (SELECT value FROM json_each(?1))",
+         WHERE ta.id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id)",
     )?;
     let number = |row: &Row<'_>, at: usize| -> rusqlite::Result<Option<u32>> {
         Ok(row
@@ -418,10 +410,9 @@ pub(super) fn shown(
     let rows = statement.query_map([serde_json::to_string(appearances)?], |row| {
         let art: Option<[u8; 16]> = row.get(10)?;
         let hash: Option<Vec<u8>> = row.get(11)?;
-        let merged: bool = row.get(14)?;
         Ok((
             row.get::<_, i64>(0)?,
-            (!merged).then_some(Shown {
+            Shown {
                 id: Id::from_bytes(row.get(1)?),
                 album: row.get::<_, Option<[u8; 16]>>(2)?.map(Id::from_bytes),
                 title: row.get(3)?,
@@ -438,10 +429,16 @@ pub(super) fn shown(
                 }),
                 several_discs: row.get(12)?,
                 release: row.get(13)?,
-            }),
+            },
         ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut found: HashMap<i64, Option<Shown>> =
+        appearances.iter().map(|one| (*one, None)).collect();
+    for row in rows {
+        let (appearance, shown) = row?;
+        found.insert(appearance, Some(shown));
+    }
+    Ok(found)
 }
 
 fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error> {
@@ -495,13 +492,7 @@ fn settings(connection: &Connection, target: i64) -> Result<SyncSettings, Error>
     })
 }
 
-/// A target's rules, worked out. `held` is as in [`row_tracks`].
-fn rules(
-    connection: &Connection,
-    target: i64,
-    now_ms: i64,
-    held: &[i64],
-) -> Result<Vec<Rule>, ListError> {
+fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>, ListError> {
     type Stored = (Id, String, String, String, Option<i64>);
     let mut statement = connection.prepare(
         "SELECT public_uuid, role, unit, query_json, row_limit FROM sync_rule
@@ -535,7 +526,7 @@ fn rules(
                 } else {
                     DeviceUnit::Tracks
                 },
-                rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms, held)?,
+                rows: row_tracks(connection, saved.list, &saved.query, limit, now_ms)?,
             })
         })
         .collect()
@@ -801,10 +792,10 @@ fn names(shown: &Shown) -> Names {
     }
 }
 
-/// Why there is no plan where it would stand on a song that was not read. The
-/// device's copy of a song taken for gone, or for not wanted, may be removed.
+/// Why there is no plan where a song it wants was not asked for. Passed over, the
+/// song would count as not wanted, and the device's copy of it be removed.
 fn not_read() -> ListError {
-    ListError::Engine(Error::Corrupt("a song a plan stands on was not read"))
+    ListError::Engine(Error::Corrupt("a song a plan wants was not read"))
 }
 
 struct BuiltTracks {
@@ -832,9 +823,6 @@ fn build_tracks(
         metadata_mode,
     };
     for baseline in &read.baselines {
-        if !read.copies.contains_key(&baseline.appearance) {
-            return Err(not_read());
-        }
         estimates
             .written
             .entry(baseline.appearance)
@@ -1070,7 +1058,7 @@ impl LibraryStore {
         let now_ms = self.clock_now_ms();
         let found = self.read_snapshot(move |connection| {
             let row = target_row(connection, target)?;
-            Ok(rules(connection, row, now_ms, &[]))
+            Ok(rules(connection, row, now_ms))
         })?;
         let found = match found {
             Ok(rules) => rules,
@@ -2024,9 +2012,8 @@ fn read_inputs(
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
         })?;
+    let units = claim(&rules(connection, row, now_ms)?);
     let baselines = baselines(connection, row, key_kind)?;
-    let held: Vec<i64> = baselines.iter().map(|one| one.appearance).collect();
-    let units = claim(&rules(connection, row, now_ms, &held)?);
     let wanted: Vec<i64> = units
         .iter()
         .flat_map(|unit| &unit.tracks)
@@ -2034,13 +2021,14 @@ fn read_inputs(
         .collect();
     // What is on the device and wanted no more is removed only while its
     // master is there, so its copies are read as well.
+    let held = baselines.iter().map(|baseline| baseline.appearance);
     let placed: Vec<i64> = wanted.iter().copied().chain(held).collect();
     Ok(Read {
         revision,
         settings: settings(connection, row)?,
         epoch: epoch(connection, row)?.map(|(_, number, root)| (number, root)),
         doubted: doubted(connection, row, key_kind)?,
-        copies: copies(connection, server, row, &placed)?,
+        copies: copies(connection, server, &placed)?,
         shown: shown(connection, &wanted)?,
         units,
         baselines,
