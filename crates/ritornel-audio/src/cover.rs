@@ -39,38 +39,24 @@ pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
     Ok(image)
 }
 
-/// Scales `decoded` to fit `max_side` on its longer side without upscaling.
-pub fn scale_image<'a>(
-    decoded: Cow<'a, image::DynamicImage>,
+/// Scales `decoded` to fit `max_side` on its longer side without upscaling,
+/// encoding the result as an RGB JPEG, without copying what is already RGB8.
+pub fn scale_jpeg(
+    decoded: Cow<'_, image::DynamicImage>,
     max_side: u32,
-) -> Cow<'a, image::DynamicImage> {
-    let longer = decoded.width().max(decoded.height());
-    if longer > max_side {
+) -> Result<Vec<u8>, image::ImageError> {
+    let scaled = if decoded.width().max(decoded.height()) > max_side {
         // Triangle is a bilinear filter: plenty for scaling down a cover,
         // and several times quicker than Lanczos.
         Cow::Owned(decoded.resize(max_side, max_side, FilterType::Triangle))
     } else {
         decoded
-    }
-}
-
-/// Encodes `image` as an RGB JPEG without copying when it is already RGB8.
-pub fn encode_jpeg(image: &image::DynamicImage) -> Result<Vec<u8>, image::ImageError> {
+    };
     let mut jpeg = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, COVER_QUALITY);
-    match image.as_rgb8() {
+    match scaled.as_rgb8() {
         Some(rgb) => encoder.encode_image(rgb)?,
-        None => encoder.encode_image(&image.to_rgb8())?,
+        None => encoder.encode_image(&scaled.to_rgb8())?,
     }
     Ok(jpeg)
-}
-
-/// Scales `decoded` to fit `max_side` on its longer side without upscaling,
-/// encoding the result as an RGB JPEG.
-pub fn scale_jpeg(
-    decoded: Cow<'_, image::DynamicImage>,
-    max_side: u32,
-) -> Result<Vec<u8>, image::ImageError> {
-    let scaled = scale_image(decoded, max_side);
-    encode_jpeg(&scaled)
 }
