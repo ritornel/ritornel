@@ -1198,7 +1198,8 @@ mod tests {
 
         let shown = scroll.bounds();
         let row = |cx: &gpui::VisualTestContext, index: usize| {
-            card.read_with(cx, |card, _| card.drawn.rows.borrow()[index])
+            card.read_with(cx, |card, _| card.drawn.rows.borrow().get(index).copied())
+                .unwrap_or_default()
         };
         let (from, over) = (row(cx, 33).center(), row(cx, 39));
         assert!(shown.contains(&from) && shown.contains(&over.center()));
