@@ -6,8 +6,6 @@
 //! a recording or an appearance that every file has left is still a row,
 //! and is not counted.
 
-use std::collections::HashMap;
-
 use ritornel_contract::{Count, LibraryStats};
 use ritornel_store::shown_cover;
 use rusqlite::Connection;
@@ -31,6 +29,7 @@ GROUP BY is_retired, aa.codec ORDER BY files DESC, aa.codec";
 /// What is counted of the files that are not retired and are bound, as rows of a
 /// field of [`LibraryStats`], a name within it, and a count. It is one statement
 /// because working out those files and what they are bound to is most of the cost.
+/// `CROSS JOIN` reads the few groups or files at hand first, not a whole table.
 const BOUND: &str = concat!(
     "WITH live AS MATERIALIZED (
   SELECT a.recording_id AS recording, a.track_id AS appearance, a.method, a.needs_review,
@@ -65,8 +64,6 @@ UNION ALL SELECT 'loose_tracks', NULL, count(*) FROM apps JOIN track ta ON ta.id
   WHERE ta.release_id IS NULL
 UNION ALL SELECT 'decisions', method, count(*) FROM live GROUP BY method
 UNION ALL SELECT 'needs_review', NULL, sum(needs_review) FROM live
-UNION ALL SELECT 'groups_with_kind', NULL, count(g.display_primary_type)
-  FROM grps CROSS JOIN release_group g ON g.id = grps.id
 UNION ALL SELECT 'kinds', g.display_primary_type, count(*)
   FROM grps CROSS JOIN release_group g ON g.id = grps.id
   WHERE g.display_primary_type IS NOT NULL GROUP BY g.display_primary_type
@@ -80,7 +77,8 @@ UNION ALL SELECT 'groups_with_first_year_from_tag', NULL, count(DISTINCT rel.rel
   CROSS JOIN release rel ON rel.id = ta.release_id
   CROSS JOIN release_group g ON g.id = rel.release_group_id
   WHERE f.has_original_date_year = 1 AND g.display_first_year IS NOT NULL
-UNION ALL SELECT 'releases_with_cover', NULL, count(*) FROM rels JOIN release rel ON rel.id = rels.id
+UNION ALL SELECT 'releases_with_cover', NULL, count(*)
+  FROM rels JOIN release rel ON rel.id = rels.id
   LEFT JOIN artwork_display ad ON ad.subject_kind = 'album_cover' AND ad.entity_id = rel.id
   WHERE ",
     shown_cover!("rel", "ad"),
@@ -143,33 +141,37 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
         stats.unreadable_reasons = reasons.collect::<Result<_, _>>()?;
     }
 
-    let mut bound: HashMap<String, Vec<Count>> = HashMap::new();
     let mut statement = connection.prepare(BOUND)?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        bound.entry(row.get("field")?).or_default().push(Count {
-            name: row.get::<_, Option<_>>("name")?.unwrap_or_default(),
-            count: count(row.get::<_, Option<_>>("count")?.unwrap_or(0)),
-        });
+        let field: String = row.get("field")?;
+        let found = count(row.get::<_, Option<_>>("count")?.unwrap_or(0));
+        match field.as_str() {
+            "artists" => stats.artists = found,
+            "release_groups" => stats.release_groups = found,
+            "releases" => stats.releases = found,
+            "recordings" => stats.recordings = found,
+            "tracks" => stats.tracks = found,
+            "loose_tracks" => stats.loose_tracks = found,
+            "needs_review" => stats.needs_review = found,
+            "groups_with_first_year" => stats.groups_with_first_year = found,
+            "groups_with_first_year_from_tag" => stats.groups_with_first_year_from_tag = found,
+            "releases_with_cover" => stats.releases_with_cover = found,
+            "decisions" => stats.decisions.push(Count {
+                name: row.get("name")?,
+                count: found,
+            }),
+            "kinds" => {
+                stats.groups_with_kind += found;
+                stats.kinds.push(Count {
+                    name: row.get("name")?,
+                    count: found,
+                });
+            }
+            _ => return Err(rusqlite::Error::InvalidColumnName(field).into()),
+        }
     }
-    let listed = |field: &str| bound.get(field).cloned().unwrap_or_default();
-    let total = |field: &str| listed(field).iter().map(|row| row.count).sum();
-    Ok(LibraryStats {
-        decisions: listed("decisions"),
-        kinds: listed("kinds"),
-        artists: total("artists"),
-        release_groups: total("release_groups"),
-        releases: total("releases"),
-        recordings: total("recordings"),
-        tracks: total("tracks"),
-        loose_tracks: total("loose_tracks"),
-        needs_review: total("needs_review"),
-        groups_with_kind: total("groups_with_kind"),
-        groups_with_first_year: total("groups_with_first_year"),
-        groups_with_first_year_from_tag: total("groups_with_first_year_from_tag"),
-        releases_with_cover: total("releases_with_cover"),
-        ..stats
-    })
+    Ok(stats)
 }
 
 impl Catalog {
@@ -205,6 +207,7 @@ mod tests {
                 "{steps:#?}"
             );
         }
+        // `a` is `placement`.
         let reads = |step: &&String| step.split(' ').nth(1) == Some("a");
         assert_eq!(steps.iter().filter(reads).count(), 1, "{steps:#?}");
     }
