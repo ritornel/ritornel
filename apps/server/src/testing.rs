@@ -179,6 +179,36 @@ impl Drop for Scratch {
     }
 }
 
+/// Refuses the next `update`, such as `UPDATE OF state ON job`, once, as a full disk would,
+/// and counts how often it is tried.
+pub(crate) fn refuse_once(
+    connection: &rusqlite::Connection,
+    update: &str,
+) -> rusqlite::Result<Arc<std::sync::atomic::AtomicU32>> {
+    let tries = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = Arc::clone(&tries);
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
+    connection.create_scalar_function("is_first_try", 0, flags, move |_| {
+        Ok(count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+    })?;
+    connection.execute_batch(&format!(
+        "CREATE TEMP TRIGGER refuse_once BEFORE {update} WHEN is_first_try()
+         BEGIN SELECT RAISE(ABORT, 'refused once'); END"
+    ))?;
+    Ok(tries)
+}
+
+/// Refuses the next end of a job once.
+pub(crate) fn refuse_job_end(core: &Core) -> Arc<std::sync::atomic::AtomicU32> {
+    core.with_stores(|stores| {
+        stores.server().transact(|transaction, _, _| {
+            Ok(refuse_once(transaction, "UPDATE OF finished_at_ms ON job")?)
+        })
+    })
+    .unwrap()
+    .unwrap()
+}
+
 /// An environment that holds exactly `variables`.
 pub(crate) fn env(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
     let variables: Vec<(String, OsString)> = variables

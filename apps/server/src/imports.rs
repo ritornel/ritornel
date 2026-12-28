@@ -27,7 +27,7 @@ use ritornel_contract::{
 };
 use ritornel_engine::{JobCancel, JobState, JobStop, StoredStream};
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::Error;
 use crate::dispatch::{Core, lock};
@@ -567,14 +567,7 @@ fn dry_run_job(
 
 /// Ends a run's job, and says so to its subscribers.
 fn finish(core: &Core, job: &ritornel_engine::Job, state: JobState, failure: Option<String>) {
-    let (row, job_id) = (job.id, job.public_id);
-    match core.with_stores(|stores| stores.server().finish_job(row, state, failure)) {
-        Some(Ok(job)) => core.publish_job(&job),
-        Some(Err(failed)) => {
-            error!(job_id = %job_id, error = %failed, "a job's end could not be saved");
-        }
-        None => {}
-    }
+    crate::jobs::finish(core, (job.id, job.public_id), state, failure);
 }
 
 /// The library write of a run's job: its one step, whose command a crash

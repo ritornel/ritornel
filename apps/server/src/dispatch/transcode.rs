@@ -291,9 +291,7 @@ impl Core {
                 e => (JobState::Failed, Some(e.to_string())),
             },
         };
-        if let Some(Ok(job)) = self.with_stores(|s| s.server().finish_job(job.id, state, error)) {
-            self.publish_job(&job);
-        }
+        crate::jobs::finish(self, (job.id, job.public_id), state, error);
     }
 }
 

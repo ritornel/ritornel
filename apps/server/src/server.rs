@@ -60,7 +60,7 @@ async fn probe_encoders() -> Vec<EncoderId> {
 /// do that with.
 pub(crate) const DEFAULT_NAME: &str = "Ritornel server";
 
-/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`].
+/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`], or fails to start.
 /// After a clean stop the shutdown steps are idempotent no-ops.
 #[derive(Debug)]
 struct Transports(Arc<Core>);
@@ -421,6 +421,8 @@ impl Server {
                  tokens, and renderer streams"
             );
         }
+        // From here on a start that fails tells what it started to end.
+        let transports = Transports(Arc::clone(&core));
         // Before any job is claimed: a run of a device that an earlier run of
         // the server left open is closed first.
         #[cfg(feature = "portable-sync")]
@@ -452,7 +454,7 @@ impl Server {
         Ok(Self {
             #[cfg(feature = "transcode")]
             transcodes,
-            transports: Transports(Arc::clone(&core)),
+            transports,
             worker,
             playback,
             scrobbler,

@@ -79,6 +79,58 @@ async fn album_without_an_id_or_a_log_is_suggested() {
     assert_eq!(suggested(found), suggests("search", "g", "2"));
 }
 
+/// Two releases of the same title and tracks. The query decides which is seen.
+fn by_artist() -> Fake {
+    let album = pressing("1", "g", 1987, &[&FIRST]);
+    let mut mix = pressing("2", "h", 1987, &[&FIRST]);
+    mix.artists[0].name = "Various Artists".to_owned();
+    mix.album_artists.clone_from(&mix.artists);
+    Fake {
+        filter_by_artist: true,
+        ..finds(&[album, mix])
+    }
+}
+
+#[tokio::test]
+async fn compilation_search_uses_various_artists_despite_an_unrelated_tag() {
+    let mut evidence = bare();
+    let tracks = ["Fern Depot", "Vane", "Copper"];
+    for (file, artist) in evidence.album.files.iter_mut().zip(tracks) {
+        file.artist = artist.to_owned();
+    }
+    for tag in ["Soundtrack", "Harbour Records", "DJ Kestrel", "Fern Depot"] {
+        evidence.album.artists = vec![tag.to_owned()];
+        let fake = by_artist();
+        let found = shipped("", &evidence, &fake).await;
+        assert_eq!(
+            asked(&fake),
+            ["search Tin Weather by Various Artists", "editions of h"],
+            "{tag}"
+        );
+        assert_eq!(suggested(found), suggests("search", "h", "2"));
+    }
+}
+
+#[tokio::test]
+async fn featured_guests_leave_the_album_searchable_by_artist() {
+    let mut evidence = bare();
+    for (file, guest) in evidence
+        .album
+        .files
+        .iter_mut()
+        .zip(["Fern Depot", "Vane", "Copper"])
+    {
+        file.artist = format!("Moss Arcade feat. {guest}");
+    }
+    for tags in [vec!["Moss Arcade".to_owned()], vec![]] {
+        evidence.album.artists = tags;
+        let fake = by_artist();
+        let found = shipped("", &evidence, &fake).await;
+        assert_eq!(asked(&fake), [SEARCH, "editions of g"]);
+        assert_eq!(suggested(found), suggests("search", "g", "1"));
+    }
+}
+
 /// An album of this many editions, of which only the last is what the files are.
 fn many_editions(count: usize) -> Fake {
     let other = |number: usize| {
