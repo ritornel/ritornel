@@ -485,7 +485,7 @@ async fn nothing_is_asked_with_lookups_off() {
 }
 
 #[tokio::test]
-async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
+async fn upgrade_rechecks_toc_suggestions_before_searching_by_name() {
     let previous = "7-83fce0362eeaa80b60f69e3da07c54c1770d99bf";
     for count in [1, 0] {
         let mut rig = Rig::new("search.on = true");
@@ -511,6 +511,10 @@ async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
         rig.crash().await;
         let read = rig.read();
         let (id, evidence) = &read.releases[0];
+        if count == 1 {
+            assert_eq!(decision.outcome, DecisionOutcome::Attached);
+            decision.outcome = DecisionOutcome::Suggested;
+        }
         decision.versions.policy = previous.to_owned();
         decision.evidence = evidence.hashes_for(previous).unwrap();
         let stored = Arc::new(BTreeMap::from([(*id, decision)]));
@@ -519,12 +523,10 @@ async fn name_search_skips_toc_suggestions_on_scan_and_upgrade() {
             .with_library(|_, db| db.store_decisions(read.mark, stored));
         assert!(wrote.unwrap().unwrap());
         rig.start();
-        if count == 0 {
-            rig.settled().await;
-            assert_eq!(rig.asked(), [requests.clone(), requests].concat());
-        } else {
-            rig.look_again().await;
-            assert_eq!(rig.asked(), requests);
+        rig.settled().await;
+        assert_eq!(rig.asked(), [requests.clone(), requests].concat());
+        if count == 1 {
+            assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
         }
         rig.stop().await;
     }
@@ -1975,7 +1977,7 @@ async fn list_says_what_was_decided_a_page_at_a_time() {
                 "edition": {"scheme": "musicbrainz:release",
                             "value": "00000000-0000-4000-8000-0000000000c1"},
                 "title": "Tin Weather", "artist": "Moss Arcade", "year": 2004,
-                "country": "XW", "formats": ["CD"], "trackCount": 3,
+                "formats": [], "trackCount": 3,
                 "link": "https://musicbrainz.org/release/00000000-0000-4000-8000-0000000000c1",
             },
             "tied": [], "dormantChoices": [], "moreDormantChoices": 0,

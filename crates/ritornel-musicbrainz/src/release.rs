@@ -92,7 +92,7 @@ struct Release {
 
 /// Text, or nothing where there is anything else. It is for what the credits do
 /// not need, so that a reply is not refused for it.
-fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
     let said = Value::deserialize(from)?;
     Ok(said.as_str().map(str::to_owned))
 }
@@ -110,6 +110,7 @@ struct ReleaseGroup {
 
 #[derive(Deserialize)]
 pub(crate) struct ArtistCredit {
+    pub(crate) joinphrase: Option<String>,
     name: String,
     artist: Artist,
 }
@@ -139,6 +140,8 @@ pub(crate) struct Medium {
 
 #[derive(Deserialize)]
 struct ReleaseTrack {
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<ArtistCredit>,
     title: String,
     /// In milliseconds.
     length: Option<u64>,
@@ -147,6 +150,8 @@ struct ReleaseTrack {
 
 #[derive(Deserialize)]
 struct Recording {
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<ArtistCredit>,
     id: String,
     /// Left out of a release of more than [`MOST_RECORDINGS`].
     relations: Option<Vec<Relation>>,
@@ -407,6 +412,19 @@ impl Medium {
     pub(crate) fn read(&self) -> Vec<Track> {
         self.tracks()
             .map(|(kind, track)| track.read(kind))
+            .collect()
+    }
+
+    pub(crate) fn track_artists(&self) -> Vec<Vec<Contributor>> {
+        self.tracks()
+            .map(|(_, track)| {
+                let credit = if track.artist_credit.is_empty() {
+                    &track.recording.artist_credit
+                } else {
+                    &track.artist_credit
+                };
+                contributors(credit)
+            })
             .collect()
     }
 

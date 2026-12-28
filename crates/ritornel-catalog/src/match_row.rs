@@ -200,7 +200,14 @@ impl MatchRow {
         } else if let Some((found, at_ms)) = &self.found {
             row.step.clone_from(&found.step);
             row.reason.clone_from(&found.reason);
-            row.matched = found.matched.as_ref().map(|of| matched(of.summary()));
+            row.matched = found.matched.as_ref().map(|of| {
+                let mut summary = of.summary();
+                if found.outcome == DecisionOutcome::Attached {
+                    summary.country = None;
+                    summary.formats.clear();
+                }
+                matched(summary)
+            });
             row.tied = found.tied.iter().cloned().map(matched).collect();
             row.decided_at_ms = unsigned(*at_ms);
         }

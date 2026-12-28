@@ -243,9 +243,10 @@
 # server, 708 in the desktop app, 170 in the contract, 159 in ritornelctl, 115
 # in the catalog, 103 in the store and 97 in smaller crates.
 # Choosing the album artist for search and matching adds 43 domain lines.
+# Automatic disc and name matching adds 823 lines, using 15 below the cap (#1090).
 # Reading the library once for its overview, not for each count, adds 20 in the
-# catalog, 5 more than was left.
-max_shipped_loc = 262701
+# catalog.
+max_shipped_loc = 263524
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -557,7 +558,8 @@ shipped = true
 # back to Various Artists adds 43.
 # Counting each file's own tags for the MBID of a name, and redirecting a name's
 # row to its artist, adds 7 (#1089).
-max_loc = 15571
+# Disc coverage, version and performer checks and pressing selection add 437 (#1090).
+max_loc = 16008
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -598,9 +600,10 @@ shipped = true
 # 115 net of the counts it replaces.
 # Listing redirected artists as their survivor, and importing the portraits of
 # their rows, adds 3 (#1089).
+# Keeping track credits, disc evidence and length waivers adds 61 (#1090).
 # Counting the library in one read of its files and one of what they are bound to, and
 # looking for a file to review before reading the library for it, adds 20.
-max_loc = 20877
+max_loc = 20938
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -625,7 +628,8 @@ shipped = true
 # Telling whether every page of an album's editions was read, and giving the
 # reconciler what identification needs, add 58.
 # Asking who waits before each request of an identification adds 3.
-max_loc = 13466
+# Bounded name searches, rival checks and match retention add 264 (#1090).
+max_loc = 13730
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
@@ -676,7 +680,8 @@ shipped = true
 # Searching by name, reading editions and checking disc replies add 225.
 # Following rising counts and queuing name searches separately add 6.
 # Reading a page of editions from an offset adds 8.
-max_loc = 1529
+# Reading search pages, track credits and disc metadata adds 48 (#1090).
+max_loc = 1577
 
 [crates."crates/ritornel-discogs"]
 baseline_loc = 0
@@ -774,7 +779,8 @@ shipped = true
 # Tracking the offset and remaining editions of an album adds 9.
 # Telling which requests are under way, and breaking off those that may not be sent
 # any more, add 65.
-max_loc = 1686
+# Search page totals and per-medium identification evidence add 13 (#1090).
+max_loc = 1699
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
