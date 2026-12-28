@@ -243,7 +243,9 @@
 # server, 708 in the desktop app, 170 in the contract, 159 in ritornelctl, 115
 # in the catalog, 103 in the store and 97 in smaller crates.
 # Choosing the album artist for search and matching adds 43 domain lines.
-max_shipped_loc = 262696
+# Reading the library once for its overview, not for each count, adds 20 in the
+# catalog, 5 more than was left.
+max_shipped_loc = 262701
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -553,7 +555,9 @@ shipped = true
 # credits and pictures alike, adds 451.
 # Preferring a supported ALBUMARTIST or a shared lead artist before falling
 # back to Various Artists adds 43.
-max_loc = 15564
+# Counting each file's own tags for the MBID of a name, and redirecting a name's
+# row to its artist, adds 7 (#1089).
+max_loc = 15571
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
@@ -592,9 +596,11 @@ shipped = true
 # storing the decision of one album by its own files add 97.
 # Reading which match and pictures each release and artist has, for coverage, adds
 # 115 net of the counts it replaces.
+# Listing redirected artists as their survivor, and importing the portraits of
+# their rows, adds 3 (#1089).
 # Counting the library in one read of its files and one of what they are bound to, and
 # looking for a file to review before reading the library for it, adds 20.
-max_loc = 20874
+max_loc = 20877
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
@@ -628,7 +634,8 @@ shipped = true
 # Showing downloaded covers in seven reads adds 23.
 # Downloaded portraits, and an artist who is to have none, add 10.
 # Seven reads that take the shared SQL for a shown cover add 7.
-max_loc = 31469
+# Reading the folder portrait of a redirected artist adds 5 (#1089).
+max_loc = 31474
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
@@ -778,7 +785,9 @@ shipped = true
 # Paging a job's failed items by row, and reading and recording failed lookups,
 # add 28.
 # Storing how providers are set and paused, and reading their last failures, add 103.
-max_loc = 7621
+# The SQL for an artist's folder portrait, for every crate that reads one, adds 15
+# (#1089).
+max_loc = 7636
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0
