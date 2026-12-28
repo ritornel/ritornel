@@ -1181,14 +1181,16 @@ impl Plan {
             }
         }
 
-        let mut dirty_artists: HashSet<i64> = res
-            .artists
+        let changed_artists: HashSet<i64> = artist_rows
             .iter()
-            .zip(&artist_rows)
             .zip(&self.artists)
-            .filter_map(|((_, &aid), &d)| d.then_some(aid))
-            .chain(self.recredited_artists.iter().copied())
-            .chain(self.returning_artists.iter().copied())
+            .filter_map(|(&row, &dirty)| dirty.then_some(row))
+            .collect();
+        let mut dirty_artists: HashSet<i64> = changed_artists
+            .iter()
+            .chain(&self.recredited_artists)
+            .chain(&self.returning_artists)
+            .copied()
             .collect();
         let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
         let mut dt = (HashSet::new(), HashSet::new());
@@ -1207,11 +1209,6 @@ impl Plan {
             }
         }
         // A credit is filed by the artist it is of now.
-        let changed_artists: HashSet<i64> = artist_rows
-            .iter()
-            .zip(&self.artists)
-            .filter_map(|(&row, &dirty)| dirty.then_some(row))
-            .collect();
         let is_changed = |at: usize| {
             artist_rows.get(at).is_some_and(|row| {
                 let now = resolved_successors.get(row).map_or(row, |(_, to)| to);

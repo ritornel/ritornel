@@ -74,6 +74,7 @@ pub(super) fn project(
         .artists
         .iter()
         .zip(rows.artists)
+        .filter(|&(_, &id)| survivor(id) == id)
         .map(|(a, &id)| (id, fold::filed_text(&a.name, Some(&a.sort_name))))
         .collect();
 
@@ -92,11 +93,9 @@ pub(super) fn project(
         let filed = match ids.as_slice() {
             [one] if c.names.len() == 1 => artist_filed.get(one).cloned(),
             _ => None,
-        };
-        credit_filed.insert(
-            cid,
-            filed.unwrap_or_else(|| fold::filed_text(&c.text, None)),
-        );
+        }
+        .unwrap_or_else(|| fold::filed_text(&c.text, None));
+        credit_filed.insert(cid, filed);
         credit_artists.insert(cid, ids);
     }
 
@@ -324,9 +323,6 @@ pub(super) fn project(
          WHERE id = ?1 AND (listed IS NOT ?2 OR filed_name IS NOT ?3)",
     )?;
     for (&aid, filed_name) in &artist_filed {
-        if survivor(aid) != aid {
-            continue;
-        }
         live_artist_ids.insert(aid);
         if !rows.full_sync && !dirty_artists.contains(&aid) {
             continue;

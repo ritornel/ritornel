@@ -1981,7 +1981,7 @@ fn retagging_an_artists_name_and_mbid_never_steals_another_artists_row() {
 }
 
 #[test]
-fn undoing_an_artist_merge_keeps_the_restored_artists_credits_even_if_target_shares_its_name() {
+fn undone_artist_merge_leaves_credits_to_what_the_files_say() {
     let mut world = World::default();
     world.add(
         file("A/1.flac", 1)
@@ -2015,22 +2015,29 @@ fn undoing_an_artist_merge_keeps_the_restored_artists_credits_even_if_target_sha
     );
     world.settle();
 
-    // Undo the merge: Source's durable name key still owns row_source, so its
-    // credits stay on row_source on subsequent resolves.
+    let two_is_by = |resolution: &Resolution| {
+        let mut songs = resolution.appearances.iter();
+        let two = songs.find(|song| song.title.as_deref() == Some("Two"));
+        let credit = &resolution.credits[two.unwrap().credit.unwrap()];
+        assert_eq!(credit.names.len(), 1);
+        resolution.artists[credit.names[0].0].r
+    };
+
+    // Undo the merge: a file with the ID says that "Source" is Target, so the
+    // name's row still leads there and keeps its key.
     world.library.artist_merges.remove(&row_source);
     let after = world.settle();
-    assert!(
-        after
-            .artists
-            .iter()
-            .any(|out| out.r == Ref::Row(row_target))
-    );
-    assert!(
-        after
-            .artists
-            .iter()
-            .any(|out| out.r == Ref::Row(row_source))
-    );
+    assert_eq!(two_is_by(&after), Ref::Row(row_target));
+    assert_eq!(redirects(&after), [(row_source, Ref::Row(row_target))]);
+    let key = name_key(row_source, "source", NORMALIZER_VERSION);
+    assert!(world.library.artist_keys.contains(&key));
+    world.assert_settled();
+
+    // Without that file nothing does, and Source has its credits again.
+    world.library.items[2].retired = true;
+    let after = world.settle();
+    assert_eq!(two_is_by(&after), Ref::Row(row_source));
+    assert_eq!(redirects(&after), []);
     world.assert_settled();
 }
 
@@ -5467,6 +5474,46 @@ mod artist_redirects {
     }
 
     #[test]
+    fn files_by_other_names_give_an_id_no_votes() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.settle();
+        // One file by this name, and nine by another.
+        world.add(by(2, "Iris Vane", Some(IRIS), None));
+        for number in 3..12 {
+            world.add(by(number, "Iris Vale", Some(IRIS), None));
+        }
+        for number in 12..15 {
+            world.add(by(number, "Iris Vane", Some("art-other"), None));
+        }
+        world.settle();
+        let to = Ref::Row(row(&world, "art-other"));
+        assert_eq!(redirects(&world.settle()), [(row(&world, "iris vane"), to)]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn file_votes_once_for_the_id_of_its_name() {
+        let mut world = World::default();
+        // Two files whose track artist alone has the ID, and one that has another as
+        // its album artist too.
+        for number in [1, 2] {
+            world.add(by(number, "Iris Vane", Some("art-other"), None).by("Moss Trio"));
+        }
+        let twice = by(3, "Iris Vane", Some(IRIS), None).by("Iris Vane");
+        world.add(twice.with(|facts| facts.album_artist_mbids = vec![IRIS.to_owned()]));
+        world.add(by(4, "Iris Vane", None, None));
+        let resolution = world.settle();
+        let song = resolution
+            .appearances
+            .iter()
+            .find(|song| song.title.as_deref() == Some("Song 4"));
+        let credit = &resolution.credits[song.unwrap().credit.unwrap()];
+        let artist = &resolution.artists[credit.names[0].0];
+        assert_eq!(artist.mbid.as_deref(), Some("art-other"));
+    }
+
+    #[test]
     fn row_with_an_id_is_not_moved_by_its_name() {
         let mut world = World::default();
         world.add(by(1, "Iris Vane", None, None));
@@ -5544,6 +5591,45 @@ mod artist_redirects {
         assert_eq!(redirects(&world.settle()), [(rows[2], Ref::Row(rows[0]))]);
         assert_eq!(names(&world), ["Moss Trio", "The Moss Trio"]);
         world.assert_settled();
+    }
+
+    #[test]
+    fn name_on_a_cycle_of_merges_is_not_redirected() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "Moss Trio", Some("art-trio"), None));
+        world.settle();
+        let (iris, trio) = (row(&world, "iris vane"), row(&world, "art-trio"));
+        world
+            .library
+            .artist_merges
+            .extend([(iris, trio), (trio, iris)]);
+        // An ID says who the first is. Following it would take the trio there too.
+        world.add(by(3, "Iris Vane", Some(IRIS), None));
+        assert_eq!(redirects(&world.settle()), []);
+        assert_eq!(names(&world), ["Iris Vane", "Iris Vane", "Moss Trio"]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn redirect_goes_once_every_file_has_the_id() {
+        let mut world = World::default();
+        world.add(by(1, "Iris Vane", None, None));
+        world.add(by(2, "Iris Vane", None, None));
+        world.settle();
+        let first = row(&world, "iris vane");
+        for (at, left) in [(0, 1), (1, 0)] {
+            world.library.items[at].facts.artist_mbids = vec![IRIS.to_owned()];
+            world.settle();
+            assert_eq!(redirects(&world.settle()).len(), left);
+            assert_eq!(names(&world), ["Iris Vane"]);
+            world.assert_settled();
+        }
+        // The row keeps its key, for a file that gives the name alone again.
+        assert_eq!(row(&world, "iris vane"), first);
+        world.add(by(3, "Iris Vane", None, None));
+        let to = Ref::Row(row(&world, IRIS));
+        assert_eq!(redirects(&world.settle()), [(first, to)]);
     }
 
     #[test]

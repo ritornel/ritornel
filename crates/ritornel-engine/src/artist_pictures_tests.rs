@@ -19,7 +19,7 @@ use crate::{Command, Error, Fingerprint, WriteRequest};
 const MOSS_ARCADE: &str = "12121212-3434-4565-8787-909090909090";
 
 /// A JPEG of one colour.
-fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+pub(crate) fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let image = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut bytes)
@@ -29,7 +29,7 @@ fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
 }
 
 /// Writes an artist's folder: a portrait and a manifest that chooses it.
-fn portrait(folder: &Path, dir: &str, file: &str, bytes: &[u8]) {
+pub(crate) fn portrait(folder: &Path, dir: &str, file: &str, bytes: &[u8]) {
     let dir = folder.join(dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(file), bytes).unwrap();
@@ -65,7 +65,7 @@ fn rig() -> (Rig, Scratch) {
     (rig, folder)
 }
 
-fn import(rig: &Rig, folder: &Path, key: u8) -> Result<ImagesImported, Error> {
+pub(crate) fn import(rig: &Rig, folder: &Path, key: u8) -> Result<ImagesImported, Error> {
     import_checked(
         rig,
         &crate::artist_pictures::check_picture_folder(folder)?,

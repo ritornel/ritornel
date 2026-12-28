@@ -315,6 +315,9 @@ fn portrait(folder: &Path, dir: &str) -> Result<LookedUp, Unread> {
 /// An artist with a record, as the Artists list has them.
 struct Artist {
     id: i64,
+    /// Themselves, or the artist whom this row is a redirect to and who shows its
+    /// portrait where they have none.
+    now: i64,
     name: Option<String>,
     /// The MusicBrainz ID they are known by, in lower case.
     mbid: Option<String>,
@@ -329,7 +332,7 @@ pub fn artist_names(connection: &Connection) -> Result<Vec<Option<String>>, Erro
         .collect())
 }
 
-/// Each artist with a record, with their name and ID.
+/// Each artist with a record, with their name and ID, and each redirect to one.
 fn artists(connection: &Connection) -> Result<Vec<Artist>, Error> {
     let mbids = artist_mbids(connection)?;
     // An ID claimed for a row merged into another is the other's.
@@ -352,17 +355,26 @@ fn artists(connection: &Connection) -> Result<Vec<Artist>, Error> {
     // As the Artists list has them: by a record a file reaches.
     let found = rows(
         connection,
-        "SELECT a.id, a.display_name FROM artist a
-         WHERE a.listed = 1
+        "SELECT a.id, now.id, a.display_name FROM artist a
+         LEFT JOIN entity_successor sa ON sa.entity_id = a.id
+         JOIN artist now ON now.id = coalesce(sa.successor_id, a.id)
+         WHERE now.listed = 1
          ORDER BY a.id",
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     Ok(found
         .into_iter()
-        .map(|(id, name)| Artist {
-            id,
-            name,
-            mbid: by_canonical.get(&id).map(|mbid| mbid.to_lowercase()),
+        .filter_map(|(id, now, name)| {
+            let known_by = by_canonical.get(&now);
+            let mbid = if id == now { known_by } else { mbids.get(&id) };
+            // The other is looked for by that ID already.
+            let is_asked = id != now && mbid.is_some() && mbid == known_by;
+            (!is_asked).then(|| Artist {
+                id,
+                now,
+                name,
+                mbid: mbid.map(|mbid| mbid.to_lowercase()),
+            })
         })
         .collect())
 }
@@ -517,22 +529,20 @@ impl Catalog {
             }
         }
         let mut counts = ImagesImported {
-            artists: artists.len() as u64,
+            artists: artists.iter().filter(|of| of.id == of.now).count() as u64,
             ..ImagesImported::default()
         };
         let mut found = Vec::new();
+        let mut drawn = HashSet::new();
         // Artists whose portrait could not be reached or whose colliding
         // folder did not verify ownership: what the library already has of
         // them is kept rather than deleted.
         let mut held = HashSet::new();
-        for artist in artists {
+        for artist in &artists {
             let (dir, by_name) = match (&artist.mbid, &artist.name) {
                 (Some(mbid), _) if is_mbid(mbid) => (mbid.clone(), None),
                 (None, Some(name)) => (safe_name(name), Some(name.as_str())),
-                _ => {
-                    counts.without += 1;
-                    continue;
-                }
+                _ => continue,
             };
             let by_mbid = by_name.is_none();
             let shared = by_name.and_then(|artist_name| {
@@ -558,13 +568,11 @@ impl Catalog {
                 Ok(LookedUp::Found(read)) if !owns_manifest(read.named.as_deref()) => {
                     held.insert(artist.id);
                     counts.ambiguous += 1;
-                    counts.without += 1;
                 }
                 Ok(LookedUp::Found(read)) => {
                     let mime = mime_of(&read.bytes);
                     if !matches!(mime, "image/jpeg" | "image/png") {
                         counts.unreadable += 1;
-                        counts.without += 1;
                         continue;
                     }
                     if by_mbid {
@@ -572,6 +580,7 @@ impl Catalog {
                     } else {
                         counts.by_name += 1;
                     }
+                    drawn.insert(artist.now);
                     found.push(Found {
                         artist: artist.id,
                         by_mbid,
@@ -586,18 +595,17 @@ impl Catalog {
                 }
                 Ok(LookedUp::Unchosen(named)) if !owns_manifest(named.as_deref()) => {
                     held.insert(artist.id);
-                    counts.without += 1;
                 }
-                Ok(LookedUp::Unchosen(_) | LookedUp::Absent) => counts.without += 1,
+                Ok(LookedUp::Unchosen(_) | LookedUp::Absent) => {}
                 Err(why) => {
                     if why == Unread::Unreachable {
                         held.insert(artist.id);
                     }
                     counts.unreadable += 1;
-                    counts.without += 1;
                 }
             }
         }
+        counts.without = counts.artists - drawn.len() as u64;
         // The folder went away while it was read: what it seemed to say is
         // not written, and nothing is dropped.
         if walked.is_none() || crate::walk::folder_id(folder) != walked {
@@ -644,18 +652,6 @@ impl Catalog {
             };
             let mut kept = held;
             for portrait in &found {
-                // An artist merged away since the read is left for next time.
-                let live: bool = connection.query_row(
-                    "SELECT EXISTS (
-                       SELECT 1 FROM artist a WHERE a.id = ?1
-                         AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
-                     )",
-                    [portrait.artist],
-                    |row| row.get(0),
-                )?;
-                if !live {
-                    continue;
-                }
                 kept.insert(portrait.artist);
                 let picture = picture_row(write, portrait)?;
                 let matched_by = if portrait.by_mbid { "mbid" } else { "name" };
@@ -715,14 +711,14 @@ impl Catalog {
     /// callers fall back to album art instead of showing the wrong face.
     pub fn artist_portraits_by_name(&self) -> Result<HashMap<String, Id>, Error> {
         self.read_snapshot(|connection| {
-            let mut statement = connection.prepare_cached(
+            let mut statement = connection.prepare_cached(concat!(
                 "SELECT a.display_name, p.public_uuid
                  FROM artist a
-                 LEFT JOIN artist_image ap ON ap.artist_id = a.id AND ap.kind = 'portrait'
-                 LEFT JOIN image p ON p.id = ap.image_id
-                 WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
-                   AND a.display_name IS NOT NULL",
-            )?;
+                 LEFT JOIN image p ON p.id = ",
+                ritornel_store::folder_portrait!("a.id"),
+                " WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
+                   AND a.display_name IS NOT NULL"
+            ))?;
             let mut seen: HashMap<String, Option<Id>> = HashMap::new();
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {

@@ -2,10 +2,14 @@
 //! are their survivor's. See "Catalog projection and displayed metadata" in
 //! docs/internals/identity.md.
 
+use ritornel_catalog::artwork_store::ArtworkOf;
+use ritornel_catalog::coverage::OwnPicture;
 use ritornel_contract::{FILTER_VERSION, Filter, Id, ListParams, Predicate, SortKey};
+use ritornel_domain::artwork::{ArtworkRole, OwnArt};
 use ritornel_domain::library::Kind;
 use ritornel_store::{InvalidationSet, WriteScope};
 
+use crate::artist_pictures_tests::{import, jpeg, portrait};
 use crate::credit_tests::mp3;
 use crate::resolver_task_tests::projected_catalog_dump;
 use crate::scan_tests::Rig;
@@ -278,6 +282,74 @@ fn id_on_one_of_two_files_keeps_one_artist_and_their_page() {
         assert_eq!(rig.one("SELECT count(*) FROM entity_successor"), redirects);
         assert_as_rebuilt(&rig);
     }
+}
+
+/// The folder's portrait of the only artist, the same however it is read. None is
+/// looked for online.
+fn folder_portrait(rig: &Rig) -> Id {
+    let library = &rig.library;
+    let page = library.list_artists(&ListParams::default()).unwrap();
+    let [row] = page.items.try_into().unwrap();
+    assert!(row.portrait);
+    let shown = row.image_id.unwrap().into();
+    let by_name = library.artist_portraits_by_name().unwrap();
+    assert_eq!(by_name.get("Iris Vane"), Some(&shown));
+    let artists = library.covered(None).unwrap().unwrap().artists;
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].portrait, OwnPicture::Local);
+    let of = ArtworkOf::Portrait(row.artist_id.into());
+    let record = library.artwork_record(of).unwrap().unwrap();
+    assert_eq!(record.of.own_art, OwnArt::Usable);
+    assert_eq!(library.artwork_wanted(ArtworkRole::Portrait).unwrap(), []);
+    shown
+}
+
+#[test]
+fn portrait_of_a_redirected_row_is_the_survivors() {
+    let mut rig = Rig::new();
+    write(&mut rig, "Low Field", "Iris Vane", "Iris Vane", None);
+    write(&mut rig, "Tin Weather", "Iris Vane", "Iris Vane", None);
+    rig.scan();
+    let folder = crate::testing::Scratch::new();
+    std::fs::write(
+        folder.path().join("index.json"),
+        r#"{"format": 1, "artists": []}"#,
+    )
+    .unwrap();
+    let path = folder.path().to_str().unwrap();
+    rig.server.add_root("artists", path).unwrap();
+    portrait(
+        folder.path(),
+        "by-name/Iris Vane",
+        "me.jpg",
+        &jpeg(20, 20, [40, 40, 200]),
+    );
+    import(&rig, folder.path(), 0xc1).unwrap();
+    let by_name = folder_portrait(&rig);
+
+    write(&mut rig, "Low Field", "Iris Vane", "Iris Vane", Some(IRIS));
+    rig.scan();
+    assert_eq!(rig.one("SELECT count(*) FROM entity_successor"), "1");
+    assert_eq!(folder_portrait(&rig), by_name);
+    // The folder is read again as files change, and drops it no more than before.
+    let counts = import(&rig, folder.path(), 0xc2).unwrap();
+    let found = (
+        counts.artists,
+        counts.by_name,
+        counts.without,
+        counts.dropped,
+    );
+    assert_eq!(found, (1, 1, 0, 0));
+    assert_eq!(folder_portrait(&rig), by_name);
+
+    // One of the artist's own goes first, for as long as there is one.
+    portrait(folder.path(), IRIS, "me.jpg", &jpeg(20, 20, [200, 40, 40]));
+    let counts = import(&rig, folder.path(), 0xc3).unwrap();
+    assert_eq!((counts.artists, counts.by_mbid, counts.without), (1, 1, 0));
+    assert_ne!(folder_portrait(&rig), by_name);
+    std::fs::remove_dir_all(folder.path().join(IRIS)).unwrap();
+    import(&rig, folder.path(), 0xc4).unwrap();
+    assert_eq!(folder_portrait(&rig), by_name);
 }
 
 /// Catalog version 10 left a merged artist's albums on the merged row, and made two

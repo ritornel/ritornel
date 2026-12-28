@@ -1694,34 +1694,42 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         }
     };
     // Whether what a name is known by may make it `target`. A row that a
-    // person merged, or that has an ID, is not moved by a name.
+    // person merged, also into a cycle, or that has an ID, is not moved by a
+    // name.
     let may_stand_for = |key: &ArtistKey, target: &ArtistKey| -> bool {
         let Some(row) = row_of(key) else {
             return true;
         };
         let to = row_of(target);
         to == Some(row)
-            || (artist_canon(row) == row
+            || (library
+                .artist_merges
+                .get(&row)
+                .is_none_or(|&into| into == row)
                 && !identified.contains(&row)
                 && to.map(artist_canon) != Some(row))
     };
 
-    let mut under: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
-    for (key, entry) in &seen {
-        if let ArtistKey::Mbid(mbid) = key {
-            let names: HashSet<String> = entry.names.iter().map(|name| normalize(name)).collect();
-            for name in names {
-                under
-                    .entry(name)
-                    .or_default()
-                    .push((entry.names.len(), mbid.as_str()));
-            }
+    // How many files give each name with each ID.
+    let mut under: HashMap<String, BTreeMap<&str, usize>> = HashMap::new();
+    for active in &actives {
+        let given: HashSet<(String, &str)> = [&active.track_credit, &active.release_credit]
+            .into_iter()
+            .flatten()
+            .flat_map(|spec| &spec.names)
+            .filter_map(|(key, name, _)| match key {
+                ArtistKey::Mbid(mbid) => Some((normalize(name), mbid.as_str())),
+                ArtistKey::Name(_) => None,
+            })
+            .collect();
+        for (name, mbid) in given {
+            *under.entry(name).or_default().entry(mbid).or_default() += 1;
         }
     }
     let credited_under = |key: &ArtistKey| -> Option<ArtistKey> {
         if let ArtistKey::Name(name) = key
             && let Some(ids) = under.get(name)
-            && let Some((_, mbid)) = ids.iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)))
+            && let Some((mbid, _)) = ids.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
         {
             let target = ArtistKey::Mbid((*mbid).to_owned());
             return may_stand_for(key, &target).then_some(target);
@@ -1855,6 +1863,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     let mut redirects: HashMap<Ref<ArtistIdKey>, Ref<ArtistIdKey>> = library
         .artist_merges
         .iter()
+        .filter(|(from, to)| from != to)
         .map(|(&from, &to)| (Ref::Row(from), Ref::Row(to)))
         .collect();
     for (key, _) in &ordered {
@@ -1864,7 +1873,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
                 .and_then(|at| artists.get(*at))
             && target.r != Ref::Row(row)
         {
-            redirects.insert(Ref::Row(row), target.r);
+            redirects.entry(Ref::Row(row)).or_insert(target.r);
         }
     }
     let artist_successors: HashMap<ArtistIdKey, Ref<ArtistIdKey>> = redirects
