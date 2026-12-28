@@ -188,6 +188,19 @@ impl Drop for ScanGuard<'_> {
     }
 }
 
+/// How a call is ordered among those of its session. See "Transport-neutral
+/// dispatcher" in docs/internals/contract.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// After every call before it, and before every call after it.
+    Ordered,
+    /// As `Ordered`, but a `Control` may pass it, as it changes nothing here.
+    Passable,
+    /// A command that this satellite's own player carries out without reading
+    /// tracks from the hub. It may pass calls that are `Passable`, and no other.
+    Control,
+}
+
 /// Whether a call may run beside a session's ordered calls once the session
 /// has greeted: calls that wait on a device, the disk or the network and would
 /// otherwise stall other screens or playback on the same socket.
@@ -212,19 +225,6 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | OpsRuntime::NAME
             | OpsLogsCall::NAME
     )
-}
-
-/// How a call is ordered among those of its session. See "Transport-neutral
-/// dispatcher" in docs/internals/contract.md.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Turn {
-    /// After every call before it, and before every call after it.
-    Ordered,
-    /// As `Ordered`, but a `Control` may pass it, as it changes nothing here.
-    Passable,
-    /// A command that this satellite's own player carries out without reading
-    /// tracks from the hub. It may pass calls that are `Passable`, and no other.
-    Control,
 }
 
 /// Cloned database handles released from `Core.stores` and `Core.topology`
