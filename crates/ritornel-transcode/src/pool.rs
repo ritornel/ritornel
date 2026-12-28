@@ -379,7 +379,6 @@ impl Recipe {
         match &self.audio {
             RecipeAudio::Encode(lease) => PackageSource::Derivative(&lease.entry),
             RecipeAudio::PassThrough(codec) => PackageSource::Master {
-                asset: self.master.asset,
                 path: &self.master.path,
                 facts: self.master.facts,
                 codec: *codec,

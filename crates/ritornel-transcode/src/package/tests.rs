@@ -65,10 +65,6 @@ fn tags() -> Tags {
 
 fn source(codec: Codec, path: &Path) -> PackageSource<'_> {
     PackageSource::Master {
-        asset: AudioAsset {
-            scheme: 1,
-            hash: blake3::hash(b"audio"),
-        },
         path,
         facts: FileFacts::of(&path.metadata().unwrap()),
         codec,

@@ -6,8 +6,9 @@ mod cache;
 mod cli;
 mod package;
 pub use cache::{CacheEntry, Derivative, TranscodeCache};
+use package::PackageSource;
 pub use package::{
-    COVER_SIZES, Changed, Codec, Cover, PackageSource, Packaging, ProjectionKey, RitornelId, Sent,
+    COVER_SIZES, Changed, Codec, Cover, Packaging, ProjectionKey, RitornelId, Sent,
     TAGGING_VERSION, Tags, encode_cover_jpeg, out_of_band_projection_key, projection_key,
 };
 mod platform;

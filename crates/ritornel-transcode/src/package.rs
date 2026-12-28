@@ -203,17 +203,16 @@ pub struct Packaging {
 
 /// Keep the hold on a derivative until the package call returns.
 #[derive(Debug, Clone, Copy)]
-pub enum PackageSource<'a> {
+pub(crate) enum PackageSource<'a> {
     Derivative(&'a CacheEntry),
     Master {
-        asset: AudioAsset,
         path: &'a Path,
         facts: FileFacts,
         codec: Codec,
     },
 }
 impl PackageSource<'_> {
-    pub(crate) fn codec(self) -> Codec {
+    fn codec(self) -> Codec {
         match self {
             Self::Derivative(entry) => entry.codec(),
             Self::Master { codec, .. } => codec,
