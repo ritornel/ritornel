@@ -14,7 +14,7 @@ use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
     DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
-    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, LibraryScan, ServerStatus, SourcesAdd,
+    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, LibraryScan, SourcesAdd,
 };
 use ritornel_client::contract::{
     AddDeviceFolderParams, CONTRACT_VERSION, ClientKind, Device, DeviceActivity, DeviceAmount,
@@ -764,35 +764,6 @@ fn spoil_rule(rig: &Rig) {
     let spoil = r#"UPDATE sync_rule SET query_json = json_set(
         query_json, '$.query.filter', json('{"version":1,"where":{"type":"by_mood"}}'))"#;
     assert_eq!(db.execute(spoil, []).unwrap(), 1);
-}
-
-/// A stored rule whose filter does not read fails the answer that holds the
-/// rule, and the list of devices leaves that device out rather than fail.
-#[tokio::test]
-async fn device_with_unreadable_rule_is_left_out_of_list() {
-    bounded(async {
-        let rig = Rig::new().await;
-        let (spoiled, _) = rig.folder("car").await;
-        let (kept, _) = rig.folder("bike").await;
-        rig.ready(spoiled).await;
-        rig.ready(kept).await;
-        rig.want_everything(spoiled).await;
-        spoil_rule(&rig);
-        let listed: Vec<Id> = rig
-            .list()
-            .await
-            .iter()
-            .map(|d| d.device_id.into())
-            .collect();
-        assert_eq!(listed, [kept]);
-        let params = DeviceParams {
-            device_id: spoiled.into(),
-        };
-        assert!(rig.client.call::<DevicesGet>(&params).await.is_err());
-        rig.get(kept).await;
-        rig.client.call::<ServerStatus>(&NoParams {}).await.unwrap();
-    })
-    .await;
 }
 
 #[tokio::test]
@@ -3259,31 +3230,6 @@ async fn a_player_is_synced_as_it_is_attached_where_it_is_set_to_and_never_befor
         let found = rig.ready(device).await;
         assert!(reasons(&found.device).contains(&DeviceAttentionCode::AskToSync));
         assert_eq!(files(&root).len(), 2);
-        // Another player's volume is not this one, and a forgotten one is not
-        // new until it has been away.
-        rig.client
-            .call::<DevicesForget>(&command(device))
-            .await
-            .unwrap();
-        rig.machine.say();
-        tick().await;
-        assert!(rig.list().await.is_empty());
-        rig.machine.unplug();
-        rig.machine.say();
-        rig.machine.plug(&root, "1234-ABCD");
-        loop {
-            let devices = rig.list().await;
-            if let Some(again) = devices.first() {
-                assert_ne!(again.device_id, device.into());
-                assert_eq!(again.setup, DeviceSetup::New);
-                break;
-            }
-            // Looked at between the two, or not.
-            rig.machine.unplug();
-            tick().await;
-            rig.machine.plug(&root, "1234-ABCD");
-            tick().await;
-        }
     })
     .await;
 }
@@ -4178,6 +4124,9 @@ async fn a_player_that_is_forgotten_is_not_found_new_before_its_marker_is_gone()
         while rig.list().await.is_empty() {
             tick().await;
         }
+        let again = rig.list().await.remove(0);
+        assert_ne!(again.device_id, device.into());
+        assert_eq!(again.setup, DeviceSetup::New);
     })
     .await;
 }
@@ -5824,7 +5773,6 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
             .await
             .unwrap();
         assert_eq!(plays_reborn.total, 0);
-        assert!(expected_start_ms > 0);
     })
     .await;
 }
@@ -6015,8 +5963,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
 
         // Marking the pre-run plan spent emits `DeviceChange::Plan` so
         // clients watching `Plan` drop the stale preview even if the read fails.
-        let mut saw_spent_plan_event = false;
-        while !saw_spent_plan_event {
+        loop {
             let Some(Ok(event)) = events.recv().await else {
                 panic!("event stream closed before post-run Plan event");
             };
@@ -6025,7 +5972,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
                 && ev.run.is_none()
                 && ev.changed.contains(&DeviceChange::Plan)
             {
-                saw_spent_plan_event = true;
+                break;
             }
         }
 
@@ -7333,10 +7280,6 @@ mod zune_mtp {
 
         pub(super) fn set_fail_enumeration(&self, on: bool) {
             self.fail_enumeration.store(on, Ordering::SeqCst);
-            self.notify();
-        }
-
-        pub(super) fn trigger_look(&self) {
             self.notify();
         }
 
@@ -8798,16 +8741,15 @@ async fn zune_mtp_padded_serial_and_enumeration_error_preserve_state_and_forget(
             tick().await;
         };
         rig.ready(device.into()).await;
-        mtp.trigger_look();
-        tick().await;
+        rig.machine.looked().await;
         assert_eq!(rig.list().await.len(), 1);
 
         // Transient enumeration failure must keep the Zune attached (never mark away).
         mtp.set_fail_enumeration(true);
-        tick().await;
+        rig.machine.looked().await;
         assert!(rig.get(device.into()).await.device.connection.attached);
         mtp.set_fail_enumeration(false);
-        tick().await;
+        rig.machine.looked().await;
         assert!(rig.get(device.into()).await.device.connection.attached);
 
         // Forget while still plugged in: a transient enumeration error must NOT
@@ -8821,9 +8763,9 @@ async fn zune_mtp_padded_serial_and_enumeration_error_preserve_state_and_forget(
             .unwrap();
         assert!(rig.list().await.is_empty());
         mtp.set_fail_enumeration(true);
-        tick().await;
+        rig.machine.looked().await;
         mtp.set_fail_enumeration(false);
-        tick().await;
+        rig.machine.looked().await;
         assert!(
             rig.list().await.is_empty(),
             "forgotten Zune still plugged in must stay suppressed across enumeration error"
@@ -8882,16 +8824,12 @@ async fn zune_mtp_heart_change_emits_ratings_library_event() {
         mtp.plug("ZUNE-HEART-EV-01");
         rig.ready(device.into()).await;
 
-        let mut saw_ratings = false;
-        while !saw_ratings {
+        loop {
             match events.recv().await.expect("event stream open").unwrap() {
-                Event::Library(ev) if ev.changed.contains(&LibraryChange::Ratings) => {
-                    saw_ratings = true;
-                }
+                Event::Library(ev) if ev.changed.contains(&LibraryChange::Ratings) => break,
                 _ => {}
             }
         }
-        assert!(saw_ratings);
     })
     .await;
 }

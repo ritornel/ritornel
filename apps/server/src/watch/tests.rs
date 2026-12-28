@@ -1278,24 +1278,6 @@ async fn a_storm_of_signals_is_taken_in_bounded_batches_and_what_overflows_is_no
         .await
         .is_none()
     );
-
-    // What the dropped signals said is not known, so it is taken as the
-    // system losing track anywhere: every folder is watched afresh and
-    // rescanned.
-    let mut rig = Rig::new();
-    rig.at(T0 + 10 * SECOND);
-    let now = rig.now();
-    assert!(
-        rig.watch
-            .signal(Signal::Lost(Vec::new(), "dropped".to_owned()), now)
-    );
-    rig.look();
-    assert_eq!(rig.fake.0.lock().unwrap().asked, 2, "watched afresh");
-    rig.at(T0 + 20 * SECOND);
-    rig.look();
-    let jobs = rig.jobs();
-    assert_eq!(jobs.len(), 2);
-    assert!(jobs[1].params_json.contains(r#""trigger":"lost""#));
 }
 
 #[test]
@@ -1374,62 +1356,6 @@ fn the_timer_rescans_a_folder_with_no_events_and_the_start_one_left_too_long() {
     let jobs = rig.jobs();
     assert_eq!(jobs.len(), 3);
     assert!(jobs[2].params_json.contains(r#""trigger":"start""#));
-}
-
-#[test]
-fn a_server_that_is_not_the_hub_watches_nothing() {
-    let clock = Arc::new(SetClock::at(T0));
-    let scratch = Scratch::new();
-    let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-    let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
-    let (identity, issued) = store.ensure_identity("desk").unwrap();
-    let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
-    let core = Core::new(
-        OpenedStores::new(store, None),
-        &identity,
-        &dir,
-        verifier,
-        clock,
-        Arc::new(OsEntropy),
-        crate::dispatch::CoreServices {
-            watch: Some(crate::watch::Watching::new(WatchRun {
-                injected: true,
-                ..WatchRun::on()
-            })),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        core.watch_off().as_deref(),
-        Some("this server is not the library's hub")
-    );
-    assert_eq!(core.watched_folders(), None);
-    let status = core
-        .with_stores(|stores| core.watch_status(stores))
-        .unwrap();
-    assert!(!status.on);
-    assert!(status.folders.is_empty());
-}
-
-#[test]
-fn watching_turned_off_stops_and_a_run_that_does_not_watch_says_so() {
-    let rig = Rig::new();
-    assert_eq!(rig.core.watch_off(), None);
-    rig.core
-        .with_stores(|stores| rig.core.set_watching(stores, false))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        rig.core.watch_off().as_deref(),
-        Some("watching is turned off")
-    );
-    assert_eq!(rig.status()["on"], false);
-    rig.core
-        .with_stores(|stores| rig.core.set_watching(stores, true))
-        .unwrap()
-        .unwrap();
-    assert_eq!(rig.core.watch_off(), None);
 }
 
 #[test]

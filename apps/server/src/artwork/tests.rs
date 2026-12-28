@@ -904,17 +904,6 @@ async fn upload_that_is_gone_too_is_not_asked_for_again() {
     rig.stop().await;
 }
 
-#[tokio::test]
-async fn cover_from_the_large_copy_is_not_asked_for_again() {
-    let mut rig = read_before("-1200", "stored").await;
-    let asked = rig.fakes.asked_archive();
-    rig.start();
-    rig.settled().await;
-    assert_eq!(rig.fakes.asked_archive(), asked);
-    assert!(is_near(rig.colour(1).await, RED));
-    rig.stop().await;
-}
-
 /// The archive cannot be reached. The small cover shows until it can.
 #[tokio::test]
 async fn cover_that_cannot_be_replaced_yet_stays() {

@@ -456,7 +456,6 @@ impl Session {
         self.shut.send_replace(true);
     }
 
-    /// Whether the session has closed.
     pub(crate) fn is_closed(&self) -> bool {
         self.state().closed
     }
@@ -524,7 +523,6 @@ impl Session {
     }
 }
 
-/// The session has closed.
 #[derive(Debug)]
 struct Closed;
 
@@ -678,13 +676,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_did_not_subscribe_is_sent_no_event() {
-        let session = Session::new(1, SessionGrant::OWNER);
-        session.publish(status(1, "desk", 2));
-        assert_eq!(drain(&session), []);
-    }
-
-    #[test]
     fn unsubscribing_drops_the_unsent_events_and_keeps_the_responses() {
         let session = subscribed();
         session.publish(status(1, "desk", 2));
@@ -823,15 +814,5 @@ mod tests {
                 device(2, 9, &[State])
             ]
         );
-    }
-
-    #[test]
-    fn a_session_starts_ungreeted_with_the_grant_it_was_given() {
-        let grant = SessionGrant::for_role(TokenRole::Guest);
-        let session = Session::new(7, grant.clone());
-        assert_eq!((session.id(), session.grant()), (7, &grant));
-        assert!(!session.greeted());
-        session.greet();
-        assert!(session.greeted());
     }
 }

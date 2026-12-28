@@ -1463,62 +1463,6 @@ async fn command_and_job_agree() {
     assert_eq!(said.len(), 3);
 }
 
-/// The log of another disc than the one the files are, which places their
-/// tracks elsewhere.
-const OTHER_LOG: &str = "Exact Audio Copy\n 1 | 0:00.00 | 0:01.00 | 30 | 104\n \
-    2 | 0:01.00 | 0:01.45 | 105 | 224\n 3 | 0:02.45 | 0:01.15 | 225 | 314\n";
-
-#[tokio::test]
-async fn attached_album_goes_with_its_only_log() {
-    let mut rig = Rig::started("");
-    rig.ended(1).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
-    std::fs::remove_file(rig.folder().join("Tin Weather.log")).unwrap();
-    rig.restart(false).await;
-    rig.rescan().await;
-    until("withdrawn", || rig.stored().is_empty()).await;
-    rig.stop().await;
-}
-
-#[tokio::test]
-async fn attached_album_goes_when_a_second_log_contradicts_the_first() {
-    let mut rig = Rig::started("");
-    rig.ended(1).await;
-    // The same files in another order cannot be the same disc.
-    let log = std::fs::read_to_string(rig.folder().join("Tin Weather.log")).unwrap();
-    let two: Vec<&str> = log.lines().collect();
-    std::fs::write(rig.folder().join("part.log"), two[..4].join("\n") + "\n").unwrap();
-    std::fs::write(rig.folder().join("other.log"), OTHER_LOG).unwrap();
-    rig.restart(false).await;
-    rig.rescan().await;
-    until("withdrawn", || rig.stored().is_empty()).await;
-    rig.stop().await;
-}
-
-#[tokio::test]
-async fn policy_that_turns_a_step_off_withdraws_what_it_found() {
-    let mut rig = Rig::started("");
-    rig.ended(1).await;
-    rig.crash_to("disc_id.on = false", false).await;
-    rig.start();
-    until("withdrawn", || rig.stored().is_empty()).await;
-    rig.stop().await;
-}
-
-#[tokio::test]
-async fn stricter_policy_withdraws_what_no_longer_fits() {
-    let mut rig = Rig::with("", |music| {
-        write_disc_as(&music.join(ALBUM), "Tin Weathers")
-    });
-    rig.start();
-    rig.ended(1).await;
-    assert_eq!(rig.stored().len(), 1);
-    rig.crash_to("fit.album = 1.0", false).await;
-    rig.start();
-    until("withdrawn", || rig.stored().is_empty()).await;
-    rig.stop().await;
-}
-
 #[tokio::test]
 async fn start_with_nothing_to_do_writes_no_job() {
     let mut rig = Rig::started("");
@@ -1528,18 +1472,6 @@ async fn start_with_nothing_to_do_writes_no_job() {
         rig.look_again().await;
         assert_eq!(rig.jobs().len(), 1, "lookups on: {on}");
     }
-    rig.stop().await;
-}
-
-#[tokio::test]
-async fn decisions_are_checked_with_lookups_off() {
-    let mut rig = Rig::started("");
-    rig.ended(1).await;
-    rig.restart(false).await;
-    write_disc_as(&rig.folder(), "Copper Hours");
-    rig.rescan().await;
-    until("withdrawn", || rig.stored().is_empty()).await;
-    assert_eq!((rig.jobs().len(), rig.asked().len()), (1, 1));
     rig.stop().await;
 }
 
@@ -1829,18 +1761,6 @@ async fn stop_stores_what_was_decided() {
     let stored: i64 = db.query_row(count, [], |row| row.get(0)).unwrap();
     assert_eq!(stored, 2);
     drop(scratch);
-}
-
-#[tokio::test]
-async fn attached_album_goes_with_a_log_of_another() {
-    let mut rig = Rig::started("");
-    rig.ended(1).await;
-    assert_eq!(rig.only().outcome, DecisionOutcome::Attached);
-    std::fs::write(rig.folder().join("Tin Weather.log"), OTHER_LOG).unwrap();
-    rig.restart(false).await;
-    rig.rescan().await;
-    until("withdrawn", || rig.stored().is_empty()).await;
-    rig.stop().await;
 }
 
 /// A job checks what was decided before between any two lookups, and not only

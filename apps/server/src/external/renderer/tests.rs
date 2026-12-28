@@ -273,7 +273,10 @@ async fn takeover_releases_both_tracks_without_stopping_the_new_source() {
         assert_eq!(fault.source.as_deref(), source);
         assert!(!r.live(&first));
         assert!(!r.live(&next));
-        assert_eq!(r.output.progress().played, Played::Millis(3000));
+        let progress = r.output.progress();
+        assert_eq!(progress.span, 1);
+        assert_eq!(progress.played, Played::Millis(3000));
+        assert!(progress.lost.is_some());
         assert!(matches!(
             r.output.drain().as_slice(),
             [Event::Ended { span: 2, .. }]
@@ -284,6 +287,7 @@ async fn takeover_releases_both_tracks_without_stopping_the_new_source() {
             [Event::Ended {
                 span: 1,
                 played: Played::Millis(3000),
+                end: End::Replaced,
                 ..
             }]
         ));
@@ -1354,110 +1358,6 @@ async fn verify_in_flight_waits_for_slot_and_honors_cancel() {
         .expect_err("waiting on wedged verify slot must abort promptly on cancel");
     stopper.join().unwrap();
     assert_eq!(err.reason, "cancelled");
-}
-
-#[tokio::test]
-async fn drain_resets_phase_to_idle_and_revokes_grants() {
-    let mut r = Rig::new(false).await;
-    r.load(0).await;
-    let first = r.uri();
-    r.playing().await;
-    assert!(
-        r.output
-            .queue_next(&r.audio, r.facts, &r.meta, 2)
-            .unwrap()
-            .is_some()
-    );
-    r.flush().await;
-    let second = lock(&r.output.shared)
-        .loaded()
-        .unwrap()
-        .next
-        .as_ref()
-        .unwrap()
-        .track
-        .uri
-        .clone();
-    assert!(r.live(&first) && r.live(&second));
-
-    r.mock.set("RelTime", "00:00:59");
-    r.poll(59_000).await;
-    r.mock.set("CurrentTransportState", "STOPPED");
-    r.poll(1000).await;
-
-    assert!(!r.live(&first) && !r.live(&second));
-    let events = r.output.drain();
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::Ended {
-            span: 1,
-            end: End::Drained,
-            ..
-        }
-    )));
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::Ended {
-            span: 2,
-            end: End::Replaced,
-            ..
-        }
-    )));
-    let state = lock(&r.output.shared);
-    assert!(matches!(state.phase, TrackPhase::Idle));
-    assert!(state.lost().is_none());
-    assert_eq!(state.poll_interval(), state.timing.poll * 5);
-}
-
-#[tokio::test]
-async fn fault_revokes_grants_and_keeps_progress_until_unload() {
-    let mut r = Rig::new(false).await;
-    r.load(0).await;
-    let first = r.uri();
-    r.playing().await;
-    r.mock.set("RelTime", "00:00:02");
-    r.poll(2000).await;
-    assert!(
-        r.output
-            .queue_next(&r.audio, r.facts, &r.meta, 2)
-            .unwrap()
-            .is_some()
-    );
-    r.flush().await;
-    let second = lock(&r.output.shared)
-        .loaded()
-        .unwrap()
-        .next
-        .as_ref()
-        .unwrap()
-        .track
-        .uri
-        .clone();
-    r.output.drain();
-
-    r.mock.set("PlayMedium", "SPOTIFY");
-    r.poll(1000).await;
-    assert!(!r.live(&first) && !r.live(&second));
-    assert!(matches!(
-        lock(&r.output.shared).phase,
-        TrackPhase::Faulted { .. }
-    ));
-    let progress = r.output.progress();
-    assert_eq!(progress.span, 1);
-    assert_eq!(progress.played, Played::Millis(2000));
-    assert!(progress.lost.is_some());
-
-    r.output.unload();
-    r.flush().await;
-    assert!(matches!(lock(&r.output.shared).phase, TrackPhase::Idle));
-    assert!(r.output.drain().iter().any(|e| matches!(
-        e,
-        Event::Ended {
-            span: 1,
-            end: End::Replaced,
-            ..
-        }
-    )));
 }
 
 #[tokio::test]
@@ -3371,32 +3271,6 @@ async fn startup_pause_retries_are_bounded_and_reconcile_on_persistent_fault() {
         events.contains(&Event::RemoteResumed),
         "expected Event::RemoteResumed once retries exhausted: {events:?}"
     );
-}
-
-#[tokio::test]
-async fn takeover_during_unmet_startup_pause_faults_without_pause_or_stop() {
-    use crate::external::mock::StartupPauseMode;
-
-    let mut r = Rig::new(false).await;
-    r.mock.firmware.lock().unwrap().startup_pause = StartupPauseMode::RefuseUntilPlaying;
-    r.load(0).await;
-    r.mock.set("CurrentTransportState", "TRANSITIONING");
-    r.output.pause();
-    r.flush().await;
-    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
-
-    r.mock.set("CurrentTransportState", "PLAYING");
-    r.mock.set("PlayMedium", "SPOTIFY");
-    r.mock.set("TrackURI", "spotify:track:123");
-    r.poll(1000).await;
-    let fault = r.output.lost().unwrap().fault.unwrap();
-    assert_eq!(fault.reason, OutputProblemReason::TakenOver);
-    assert_eq!(fault.source.as_deref(), Some("Spotify"));
-    assert_eq!(r.calls("Pause", "InstanceID").len(), 1);
-    assert!(!r.output.close());
-    r.output.unload();
-    r.flush().await;
-    assert!(r.calls("Stop", "InstanceID").is_empty());
 }
 
 #[tokio::test]

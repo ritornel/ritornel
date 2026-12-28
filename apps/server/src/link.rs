@@ -824,16 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tailnet_is_the_shared_address_space() {
-        for ip in ["100.64.0.1", "100.100.100.100", "100.127.255.254"] {
-            assert!(crate::config::is_tailnet(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in ["100.63.255.255", "100.128.0.1", "192.168.1.20"] {
-            assert!(!crate::config::is_tailnet(ip.parse().unwrap()), "{ip}");
-        }
-    }
-
-    #[test]
     fn addresses_are_ordered_by_where_they_lead_and_each_tried_once() {
         let routes = |list: &[(&str, &[&str])]| -> Vec<(String, Vec<SocketAddr>)> {
             list.iter()

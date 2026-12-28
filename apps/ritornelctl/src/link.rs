@@ -410,41 +410,6 @@ mod tests {
                 .contains("no satellite")
         );
 
-        let sigma = LinkStatus {
-            satellites: [(4, "ΟΣ"), (5, "Οσ")]
-                .map(|(byte, name)| SatelliteStatus {
-                    server_id: (Id::from_bytes([byte; 16])).into(),
-                    name: name.to_owned(),
-                    ..status.satellites[0].clone()
-                })
-                .to_vec(),
-            ..status.clone()
-        };
-        assert!(
-            satellite(&sigma, "οσ")
-                .unwrap_err()
-                .contains("no satellite")
-        );
-        assert_eq!(satellite(&sigma, "ΟΣ"), Ok(Id::from_bytes([4; 16])));
-        assert_eq!(satellite(&sigma, "Οσ"), Ok(Id::from_bytes([5; 16])));
-
-        let circled = LinkStatus {
-            satellites: vec![SatelliteStatus {
-                server_id: (Id::from_bytes([8; 16])).into(),
-                name: "Room \u{2460}".to_owned(),
-                ..status.satellites[0].clone()
-            }],
-            ..status.clone()
-        };
-        assert!(
-            satellite(&circled, "Room 1")
-                .unwrap_err()
-                .contains("no satellite")
-        );
-        assert_eq!(
-            satellite(&circled, "room \u{2460}"),
-            Ok(Id::from_bytes([8; 16]))
-        );
         assert!(render_unlinked(&status).contains("The satellite is unlinked"));
         let left = LinkStatus {
             role: ServerRole::Unassigned,

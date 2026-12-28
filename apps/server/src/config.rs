@@ -3,12 +3,9 @@
 //! "Configuration and logging" in docs/internals/server.md.
 //!
 //! `config.toml` holds only what the server needs as it starts, and a
-//! container needs no file at all. The settings so far are the log level,
-//! the listen address, where backups go, which a migration needs before it
-//! opens a database, the server's name, which a machine nobody sits at can
-//! be given no other way, the size of a satellite's cache of masters, the
-//! player's volume curve, how a hub identifies its albums online and which cover
-//! it looks for first, and the MusicBrainz server it asks.
+//! container needs no file at all. The backup folder is here because a
+//! migration needs it before it opens a database, and the name because a
+//! machine nobody sits at can be given it no other way.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -24,22 +21,17 @@ use tracing::Level;
 use crate::error::io_error;
 use crate::{Env, Error};
 
-/// The environment variable that sets the log level.
 pub(crate) const LOG_LEVEL_VAR: &str = "RITORNEL_LOG_LEVEL";
 
-/// The environment variable that sets the listen address.
 pub(crate) const LISTEN_VAR: &str = "RITORNEL_LISTEN";
 
-/// The environment variable that names where backups go.
 pub(crate) const BACKUP_DIR_VAR: &str = "RITORNEL_BACKUP_DIR";
 
-/// The environment variable that sets the server's name.
 pub(crate) const NAME_VAR: &str = "RITORNEL_NAME";
 
 /// The environment variable that sets the budget of the cache of masters.
 pub(crate) const CACHE_BUDGET_VAR: &str = "RITORNEL_CACHE_BUDGET";
 
-/// The environment variable that sets the player's volume curve.
 pub(crate) const VOLUME_CURVE_VAR: &str = "RITORNEL_VOLUME_CURVE";
 
 /// The environment variable that leaves the machine's portable players and
@@ -355,35 +347,22 @@ pub struct Origins {
     pub transcode_workers: Option<Origin>,
     pub transcode_cache_budget: Option<Origin>,
     pub transcode_profiles: Option<Origin>,
-    /// The log level.
     pub log_level: Option<Origin>,
-    /// The listen address.
     pub listen: Option<Origin>,
-    /// The backup folder.
     pub backup_dir: Option<Origin>,
-    /// The name.
     pub name: Option<Origin>,
-    /// The cache budget.
     pub cache_budget: Option<Origin>,
     /// Whether the hub looks anything up by itself.
     pub lookups_enabled: Option<Origin>,
-    /// The switch of MusicBrainz.
     pub lookups_musicbrainz: Option<Origin>,
-    /// The switch of Discogs.
     pub lookups_discogs: Option<Origin>,
-    /// The switch of the Cover Art Archive.
     pub lookups_coverartarchive: Option<Origin>,
-    /// The switch of iTunes.
     pub lookups_itunes: Option<Origin>,
-    /// Its switch for the search by names.
+    /// Whether iTunes is also searched by names.
     pub lookups_itunes_names: Option<Origin>,
-    /// The switch of Fanart.tv.
     pub lookups_fanarttv: Option<Origin>,
-    /// The switch of TheAudioDB.
     pub lookups_theaudiodb: Option<Origin>,
-    /// The switch of Wikimedia Commons.
     pub lookups_wikimedia: Option<Origin>,
-    /// The address of the MusicBrainz server.
     pub musicbrainz_url: Option<Origin>,
 }
 
@@ -1285,8 +1264,11 @@ mod tests {
             "172.16.0.9",
             "192.168.1.20",
             "169.254.3.4",
+            "100.64.0.1",
             "100.101.7.3",
+            "100.127.255.254",
             "::1",
+            "fd00::1",
             "fd7a:115c:a1e0::1",
             "fe80::1",
             "::ffff:192.168.1.20",
@@ -1295,6 +1277,7 @@ mod tests {
         }
         for peer in [
             "8.8.8.8",
+            "100.63.255.255",
             "100.128.0.1",
             "172.32.0.1",
             "2001:db8::1",

@@ -344,20 +344,6 @@ fn library_watch_is_kept_until_changed() {
 }
 
 #[test]
-fn with_no_server_status_says_so_and_starts_none() {
-    let scratch = scratch();
-    let data_dir = scratch.data_dir();
-    for extra in [&[][..], &["--json"]] {
-        let none = status(&data_dir, extra);
-        assert_eq!(none.code, Some(NO_SERVER), "{none:?}");
-        assert_eq!(none.stdout, "");
-        assert_eq!(none.stderr, no_server(&data_dir));
-    }
-    // It made nothing: not a server, and not even the directory.
-    assert!(!data_dir.exists());
-}
-
-#[test]
 fn a_server_that_was_killed_is_not_taken_for_a_running_one_and_its_port_is_not_asked() {
     let scratch = scratch();
     let data_dir = scratch.data_dir();

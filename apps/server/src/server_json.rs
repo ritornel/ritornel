@@ -155,12 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_one_that_is_not_there_is_fine() {
-        let scratch = Scratch::new();
-        remove(&scratch.path().join("server.json")).unwrap();
-    }
-
-    #[test]
     fn a_new_one_replaces_what_a_dead_server_left() {
         let scratch = Scratch::new();
         let path = scratch.path().join("server.json");

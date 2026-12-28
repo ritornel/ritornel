@@ -1,20 +1,5 @@
 //! The command line.
 //!
-//! ```text
-//! ritornel-server serve [--data-dir <dir>] [--listen <address>] [--owned]
-//!                       [--log-level <level>] [--output <output>]
-//!                       [--backup-dir <dir>] [--name <name>]
-//!                       [--cache-budget <size>] [--volume-curve <curve>]
-//!                       [--no-volumes] [--no-media-session] [--no-watch]
-//!                       [--no-lookups]
-//! ritornel-server credential rotate [--data-dir <dir>]
-//! ritornel-server service install [--data-dir <dir>]
-//! ritornel-server service uninstall | status
-//! ritornel-server outbox list | export [--quarantined] [--data-dir <dir>] [--json]
-//! ritornel-server outbox discard | retry (<observation-id>... | --quarantined | --all)
-//!                        [--data-dir <dir>] [--json]
-//! ```
-//!
 //! clap parses it. The help is [`USAGE`] and the messages are the fixed
 //! ones in [`usage`], so nothing a person typed is ever printed back.
 

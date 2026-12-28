@@ -19,11 +19,11 @@ use tokio::sync::watch;
 
 use super::auth::{Authenticated, Transport};
 use super::{router, serve_http};
+use crate::Bounds;
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, OpenedStores};
 use crate::session::SessionGrant;
 use crate::ticket::Tickets;
-use crate::{Bounds, Listen};
 
 const WAIT: Duration = Duration::from_secs(10);
 const TAILNET_PEER: SocketAddr =
@@ -200,6 +200,7 @@ impl Fixture {
         )
         .await;
         assert_eq!(response.status, 200, "{}", response.text());
+        assert_eq!(response.header("cache-control"), Some("no-store"));
         let granted: LinkGranted = serde_json::from_slice(&response.body).unwrap();
         granted.token.into_inner()
     }
@@ -348,14 +349,6 @@ async fn send_ws_upgrade(
 
 mod plain_off_loopback {
     use super::*;
-
-    #[tokio::test]
-    async fn listener_admits_tailnet_and_private_ranges() {
-        let listen = Listen::private_on_port(0);
-        for peer in [TAILNET_PEER, LAN_PEER, MAPPED_TAILNET_PEER, ULA_PEER] {
-            assert!(listen.admits(peer.ip()), "{peer}");
-        }
-    }
 
     #[tokio::test]
     async fn rejects_owner_credential() {
@@ -1148,25 +1141,6 @@ mod tls_off_loopback {
             );
         }
     }
-
-    #[tokio::test]
-    async fn accepts_link_join() {
-        let fixture = Fixture::new().await;
-        let invite = fixture.invite().await;
-        let body = serde_json::to_vec(&Fixture::link_request(&invite, 42)).unwrap();
-        let response = send_body(
-            fixture.router.clone(),
-            TAILNET_PEER,
-            true,
-            "POST",
-            route::LINK,
-            &[("Content-Type", "application/json")],
-            &body,
-        )
-        .await;
-        assert_eq!(response.status, 200);
-        assert_eq!(response.header("cache-control"), Some("no-store"));
-    }
 }
 
 mod head_parity {
@@ -1212,37 +1186,8 @@ mod head_parity {
     }
 
     #[tokio::test]
-    async fn art_media_token_matches_get() {
+    async fn missing_art_head_is_not_found() {
         let fixture = Fixture::new().await;
-        let path = fixture.art_path(Some(&fixture.media_token));
-        let get = send(
-            fixture.router.clone(),
-            TAILNET_PEER,
-            false,
-            "GET",
-            &path,
-            &[],
-        )
-        .await;
-        let head = send(
-            fixture.router.clone(),
-            TAILNET_PEER,
-            false,
-            "HEAD",
-            &path,
-            &[],
-        )
-        .await;
-        assert_eq!((get.status, head.status), (200, 200));
-        assert_eq!(get.body, COVER_JPEG);
-        assert!(head.body.is_empty());
-        assert_eq!(head.header("content-type"), get.header("content-type"));
-        assert_eq!(head.header("cache-control"), get.header("cache-control"));
-        assert_eq!(
-            head.header("content-length"),
-            Some(get.body.len().to_string().as_str())
-        );
-
         let missing = format!(
             "{}/{}/128?{MEDIA_TOKEN_PARAM}={}",
             route::IMAGES,

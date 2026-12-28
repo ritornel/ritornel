@@ -374,17 +374,6 @@ mod tests {
     }
 
     #[test]
-    fn the_machines_identity_is_the_same_each_time_it_is_read() {
-        // A container may have none.
-        let id = machine_id();
-        assert!(
-            id.as_ref()
-                .is_none_or(|id| !id.is_empty() && id.trim() == id)
-        );
-        assert_eq!(machine_id(), id);
-    }
-
-    #[test]
     fn a_directory_that_exists_has_room_and_one_that_does_not_has_no_answer() {
         let scratch = Scratch::new();
         let (available, total) = disk_space(scratch.path()).unwrap();

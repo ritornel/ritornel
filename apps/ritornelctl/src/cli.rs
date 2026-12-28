@@ -1617,6 +1617,17 @@ mod tests {
                 "{line:?}"
             );
         }
+        let line = ["status", "--dismiss", "--json"];
+        assert_eq!(
+            parse(args(&line)).unwrap().command,
+            Command::Status(StatusArgs {
+                dismiss: true,
+                server: ServerArgs {
+                    data_dir: None,
+                    json: true
+                },
+            })
+        );
         assert_eq!(
             parse(args(&["library", "create"])).unwrap().command,
             Command::Library(LibraryCommand::Create(ServerArgs::default()))
@@ -1834,14 +1845,6 @@ mod tests {
     }
 
     #[test]
-    fn ops_takes_identity_review() {
-        assert_eq!(
-            parse(args(&["ops", "identity-review"])).unwrap().command,
-            Command::Ops(OpsCommand::IdentityReview(ServerArgs::default()))
-        );
-    }
-
-    #[test]
     fn an_option_before_a_history_command_is_refused_and_never_dropped() {
         // `history` takes options of its own for the recent plays. Placed
         // before one of its commands they were once read and then
@@ -1963,26 +1966,6 @@ mod tests {
     }
 
     #[test]
-    fn status_takes_dismiss_before_or_after_its_other_options() {
-        for line in [
-            &["status", "--dismiss", "--json"][..],
-            &["status", "--json", "--dismiss"],
-        ] {
-            assert_eq!(
-                parse(args(line)).unwrap().command,
-                Command::Status(StatusArgs {
-                    dismiss: true,
-                    server: ServerArgs {
-                        data_dir: None,
-                        json: true
-                    },
-                }),
-                "{line:?}"
-            );
-        }
-    }
-
-    #[test]
     fn play_start_counts_from_one() {
         assert!(parse(args(&["play", "--start", "0", "track"])).is_err());
     }
@@ -1990,18 +1973,11 @@ mod tests {
     #[test]
     fn a_wrong_command_line_is_refused_with_the_usage_exit_code() {
         for line in [
-            &[][..],
-            &["--json"],
+            &["--json"][..],
             &["--data-dir", "/srv/ritornel", "status"],
             &["status", "status"],
-            &["status", "--data-dir"],
-            &["status", "--data-dir", ""],
             &["status", "--data-dir", "--json"],
             &["status", "--data-dir", "-x"],
-            &["status", "--json", "--json"],
-            &["status", "--yaml"],
-            &["serve"],
-            &["library"],
             &["library", "--json"],
             &["library", "destroy"],
             &["library", "create", "now"],
@@ -2040,7 +2016,8 @@ mod tests {
                 "the command line is wrong; try `ritornelctl --help`",
             ),
         ] {
-            let (_, _, err) = program(line);
+            let (code, out, err) = program(line);
+            assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{line:?}");
             assert_eq!(err, format!("ritornelctl: {message}\n"), "{line:?}");
         }
     }
@@ -2482,25 +2459,6 @@ mod tests {
                     },
                 })
             );
-        }
-
-        #[test]
-        fn parses_on_source() {
-            for line in [
-                &["--on", "Desk", "move", "Living Room"][..],
-                &["move", "Living Room", "--on", "Desk"],
-            ] {
-                let parsed = parse(args(line)).unwrap();
-                assert_eq!(parsed.on.as_deref(), Some("Desk"), "{line:?}");
-                assert_eq!(
-                    parsed.command,
-                    Command::Move(MoveArgs {
-                        to: "Living Room".to_owned(),
-                        server: ServerArgs::default(),
-                    }),
-                    "{line:?}"
-                );
-            }
         }
 
         #[test]

@@ -248,6 +248,20 @@ mod tests {
             )
         );
         assert_eq!(
+            Error::ContractVersion {
+                server: CONTRACT_VERSION + 1,
+                server_min: CONTRACT_VERSION + 1
+            }
+            .to_string(),
+            format!(
+                "the server speaks contract version {} (minimum {}) and this program speaks \
+                 {CONTRACT_VERSION} (minimum {MIN_CONTRACT_VERSION}): update this program, which \
+                 is older than the server's minimum",
+                CONTRACT_VERSION + 1,
+                CONTRACT_VERSION + 1,
+            )
+        );
+        assert_eq!(
             Error::Refused { status: 401 }.to_string(),
             "the server did not accept the credential"
         );

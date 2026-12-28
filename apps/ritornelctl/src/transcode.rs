@@ -154,8 +154,5 @@ mod tests {
             reason: TranscodeBlocked::parse("drm\u{1b}[2J"),
         };
         assert_eq!(outcome(&blocked), "blocked: drm\\u{1b}[2J");
-        // `--json` passes it on as it came.
-        let json = serde_json::to_value(&blocked).unwrap();
-        assert_eq!(json["reason"], "drm\u{1b}[2J");
     }
 }

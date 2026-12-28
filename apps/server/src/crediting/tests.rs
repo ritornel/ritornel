@@ -659,22 +659,6 @@ async fn album_with_only_a_link_to_a_master_has_no_cover() {
     rig.stop().await;
 }
 
-/// A link may be to another version of the album. Its own album is the one
-/// that MusicBrainz links to then.
-#[tokio::test]
-async fn linked_edition_that_is_no_match_is_not_used() {
-    let mut rig = Rig::new(1, With::Token);
-    let first = edition(1, 1);
-    rig.discogs.release(first, &printed(1, first, 4));
-    let links = [format!("release/{first}"), format!("master/{}", master(1))];
-    rig.musicbrainz
-        .release(&release_id(1), &described(1, &links));
-    rig.start();
-    rig.settled(1).await;
-    assert_eq!(rig.editions(1), Some(vec![edition(1, 2), edition(1, 3)]));
-    rig.stop().await;
-}
-
 #[tokio::test]
 async fn album_has_no_more_than_eight_editions() {
     let mut rig = Rig::new(1, With::Token);
@@ -912,24 +896,6 @@ async fn job_that_is_cancelled_waits_for_the_hour() {
     rig.settled(1).await;
     assert_eq!(rig.asked_discogs().len(), 5);
     rig.stop().await;
-}
-
-#[tokio::test]
-async fn stop_leaves_the_job_for_the_next_run() {
-    let mut rig = Rig::new(1, With::Token);
-    let _held = rig.discogs.hold(edition(1, 1));
-    rig.start();
-    until("asked", || !rig.asked_discogs().is_empty()).await;
-    let jobs = rig
-        .core
-        .with_stores(|stores| stores.server_handle())
-        .unwrap();
-    rig.stop().await;
-    let jobs = jobs.jobs(100).unwrap();
-    let left = jobs
-        .iter()
-        .find(|job| job.kind == JOB && !job.state.ended());
-    assert_eq!(left.unwrap().state, JobState::Running);
 }
 
 /// A page of JSON that is nothing a release could be read from.

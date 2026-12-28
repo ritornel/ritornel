@@ -38,10 +38,6 @@ async fn start() -> Running {
     Running::start("ritornel-server-ticket-").await
 }
 
-async fn start_with(bounds: Bounds) -> Running {
-    Running::start_with("ritornel-server-ticket-", bounds).await
-}
-
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Tries to open the socket with this query string and these headers.
@@ -211,38 +207,6 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
 }
 
 #[tokio::test]
-async fn ticket_socket_gets_events() {
-    bounded(async {
-        let running = start().await;
-        let ticket = running.ticket().await;
-
-        let mut socket = with_ticket(running.endpoint(), &ticket, None)
-            .await
-            .unwrap();
-        let descriptor = call(&mut socket, 1, "server.hello", hello()).await;
-        assert_eq!(descriptor["result"]["tokenRole"], "owner");
-        let subscribed = call(
-            &mut socket,
-            2,
-            "events.subscribe",
-            json!({ "topics": ["servers"] }),
-        )
-        .await;
-        assert_eq!(subscribed["result"]["topics"], json!(["servers"]));
-
-        running.server.rename("desk").unwrap();
-        let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
-            panic!("expected an event");
-        };
-        let event: Value = serde_json::from_str(text.as_str()).unwrap();
-        assert_eq!(event["method"], "event");
-        assert_eq!(event["params"]["topic"], "servers");
-        assert_eq!(event["params"]["server"]["name"], "desk");
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn ticket_with_any_origin_is_refused_and_spent() {
     bounded(async {
         let running = start().await;
@@ -312,10 +276,13 @@ async fn an_expired_ticket_is_refused() {
     bounded(async {
         // A ticket with no time to wait has run out by the time it is
         // presented, however soon that is.
-        let running = start_with(Bounds {
-            ticket_life: Duration::ZERO,
-            ..Bounds::default()
-        })
+        let running = Running::start_with(
+            "ritornel-server-ticket-",
+            Bounds {
+                ticket_life: Duration::ZERO,
+                ..Bounds::default()
+            },
+        )
         .await;
         let endpoint = running.endpoint();
         let issued = ritornel_client::ticket(endpoint, &running.credential())

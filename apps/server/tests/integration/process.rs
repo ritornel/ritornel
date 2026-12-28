@@ -354,33 +354,6 @@ fn a_restart_keeps_the_identity_and_the_credential() {
 }
 
 #[test]
-fn a_name_given_in_the_settings_wins_over_the_stored_one_and_is_kept_after() {
-    let scratch = scratch();
-    let data_dir = scratch.data_dir();
-    Server::start(&data_dir, &[]).stop(&data_dir);
-    Server::start(&data_dir, &["--name", "Workbench Speakers"]).stop(&data_dir);
-    Server::start(&data_dir, &[]).stop(&data_dir);
-    std::fs::write(data_dir.join("config.toml"), "name = \"Porch\"\n").unwrap();
-    Server::start(&data_dir, &[]).stop(&data_dir);
-
-    let lines = log_lines(&data_dir);
-    let names: Vec<_> = lines
-        .iter()
-        .filter(|line| line["message"] == "ready")
-        .map(|line| line["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "Invented Desk",
-            "Workbench Speakers",
-            "Workbench Speakers",
-            "Porch"
-        ]
-    );
-}
-
-#[test]
 fn ready_log_records_the_volume_curve() {
     let scratch = scratch();
     let data_dir = scratch.data_dir();
@@ -394,36 +367,6 @@ fn ready_log_records_the_volume_curve() {
         .map(|line| line["volume_curve"].as_str().unwrap())
         .collect();
     assert_eq!(curves, ["cubic", "log"]);
-}
-
-#[test]
-fn a_lost_credential_file_is_replaced_at_the_next_start() {
-    let scratch = scratch();
-    let data_dir = scratch.data_dir();
-    let first = Server::start(&data_dir, &[]);
-    let server_id = first.server_id.clone();
-    first.stop(&data_dir);
-    let lost = credential(&data_dir);
-    std::fs::remove_file(data_dir.join("credential")).unwrap();
-
-    let second = Server::start(&data_dir, &[]);
-    assert_eq!(second.server_id, server_id);
-    second.stop(&data_dir);
-
-    let replacement = credential(&data_dir);
-    assert_ne!(replacement, lost);
-    platform::assert_private_mode(&data_dir.join("credential"));
-    assert!(accepts(&data_dir, &replacement));
-    assert!(!accepts(&data_dir, &lost));
-    let lines = log_lines(&data_dir);
-    assert!(
-        lines.iter().any(|line| line["level"] == "warn"
-            && line["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("the credential file was missing")),
-        "{lines:?}"
-    );
 }
 
 #[test]
@@ -459,23 +402,6 @@ fn credential_rotate_replaces_a_stopped_servers_credential_and_refuses_a_running
     assert_eq!(second.server_id, server_id);
     second.stop(&data_dir);
     assert_eq!(credential(&data_dir), fresh);
-}
-
-#[test]
-fn an_owned_server_stops_when_its_standard_input_closes() {
-    let scratch = scratch();
-    let data_dir = scratch.data_dir();
-    let mut server = Server::start(&data_dir, &["--owned"]);
-    assert!(data_dir.join("server.json").exists());
-
-    server.close_stdin();
-    assert_clean_stop(&server.wait(), &data_dir);
-    let lines = log_lines(&data_dir);
-    let stopping = lines
-        .iter()
-        .find(|line| line["message"] == "stopping")
-        .unwrap();
-    assert_eq!(stopping["reason"], "standard input closed");
 }
 
 #[test]

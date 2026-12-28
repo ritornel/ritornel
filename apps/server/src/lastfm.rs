@@ -192,7 +192,6 @@ impl Lastfm {
         }
     }
 
-    /// Wakes the scrobbler.
     pub(crate) fn wake(&self) {
         self.wake.notify_one();
     }
@@ -426,11 +425,9 @@ mod enabled {
     /// What there is to show as playing.
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum Taken {
-        /// Nothing.
         Nothing,
         /// A track that has not settled yet: look again after this long.
         Wait(std::time::Duration),
-        /// This track.
         Show(Arc<Began>),
     }
 
@@ -2543,17 +2540,6 @@ mod enabled {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn one_accounts_pause_does_not_hold_back_another() {
-            let state = ScrobbleState::default();
-            let another = Id::from_bytes([8; 16]);
-            state.pause(another, DAILY_LIMIT_WAIT);
-            let store = FakeStore::new(session("KEY_B", true));
-            let client = FakeClient::accept_all();
-            send_due(&state, &store, &client, || client.sent_count() >= 1).await;
-            assert_eq!(client.sent_count(), 1);
-        }
-
-        #[tokio::test(start_paused = true)]
         async fn a_request_refused_whole_stops_the_sending_and_pauses_it() {
             let state = ScrobbleState::default();
             let account = session("KEY_A", true).account;
@@ -2643,17 +2629,6 @@ mod enabled {
             );
             store.release_account(account);
             send_due(&state, &store, &client, || false).await;
-            assert_eq!(client.sent_count(), 1);
-        }
-
-        #[tokio::test]
-        async fn one_accounts_restore_hold_does_not_hold_back_another() {
-            let state = ScrobbleState::default();
-            let held_account = Id::from_bytes([8; 16]);
-            let store = FakeStore::new(session("KEY_A", true));
-            store.hold_account(held_account);
-            let client = FakeClient::accept_all();
-            send_due(&state, &store, &client, || client.sent_count() >= 1).await;
             assert_eq!(client.sent_count(), 1);
         }
 

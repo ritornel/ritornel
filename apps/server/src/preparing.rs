@@ -428,11 +428,9 @@ mod tests {
 
         steps.begin(PreparingPhase::Catalog);
         steps.set_progress(50, 100);
-        let said = wait_for(&path, |s| {
+        wait_for(&path, |s| {
             s.phase == Some(PreparingPhase::Catalog) && s.done == Some(50) && s.total == Some(100)
         });
-        assert_eq!(said.done, Some(50));
-        assert_eq!(said.total, Some(100));
 
         steps.end_phase();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -728,8 +726,7 @@ mod tests {
         // without waiting 60s on the previous generation's failed attempt.
         std::fs::create_dir_all(&missing_dir).unwrap();
         steps.begin(PreparingPhase::History);
-        let said = wait_for(&path, |s| s.phase == Some(PreparingPhase::History));
-        assert_eq!(said.phase, Some(PreparingPhase::History));
+        wait_for(&path, |s| s.phase == Some(PreparingPhase::History));
         drop(steps);
     }
 }

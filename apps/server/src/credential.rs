@@ -283,20 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn a_later_start_keeps_the_file_as_it_is() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("credential");
-        let store = store();
-        let (_, issued) = store.ensure_identity("desk").unwrap();
-        ensure(&store, &path, issued).unwrap();
-        let before = std::fs::read_to_string(&path).unwrap();
-
-        let (_, none) = store.ensure_identity("desk").unwrap();
-        assert_eq!(ensure(&store, &path, none).unwrap().0, Credential::Kept);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-    }
-
-    #[test]
     fn a_lost_file_is_replaced_and_the_lost_token_stops_working() {
         let scratch = Scratch::new();
         let path = scratch.path().join("credential");
@@ -322,7 +308,7 @@ mod tests {
         let (_, issued) = store.ensure_identity("desk").unwrap();
         ensure(&store, &path, issued).unwrap();
 
-        for wrong in ["a token from some other server\n", ""] {
+        for wrong in [&b"a token from some other server\n"[..], b"", b"\xff\xfe"] {
             std::fs::write(&path, wrong).unwrap();
             assert_eq!(ensure(&store, &path, None).unwrap().0, Credential::Replaced);
             assert!(store.is_local_credential(&token_in(&path)).unwrap());
@@ -341,19 +327,6 @@ mod tests {
         assert!(reissue(&store, &path).is_err());
         assert_eq!(old.hash(), token_in(&path).hash());
         assert!(store.is_local_credential(&old).unwrap());
-    }
-
-    #[test]
-    fn a_file_that_is_not_text_is_replaced() {
-        let scratch = Scratch::new();
-        let path = scratch.path().join("credential");
-        let store = store();
-        let (_, issued) = store.ensure_identity("desk").unwrap();
-        ensure(&store, &path, issued).unwrap();
-        std::fs::write(&path, [0xff, 0xfe]).unwrap();
-
-        assert_eq!(ensure(&store, &path, None).unwrap().0, Credential::Replaced);
-        assert!(store.is_local_credential(&token_in(&path)).unwrap());
     }
 
     #[test]
