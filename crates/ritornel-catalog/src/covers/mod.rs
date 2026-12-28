@@ -421,10 +421,7 @@ impl Covers {
         })?;
         timings.decode_us = micros(started);
         let started = std::time::Instant::now();
-        let scaled = ritornel_audio::cover::scale_image(std::borrow::Cow::Borrowed(&decoded), size);
-        let bytes = ritornel_audio::cover::encode_jpeg(&scaled).map_err(|error| {
-            CoverError::Failed(format!("the cover could not be written: {error}"))
-        })?;
+        let bytes = scale(&decoded, size)?;
         timings.resize_us = micros(started);
         // The colour, from the decoded picture, the first time.
         if self.cached_color(art).is_none() {

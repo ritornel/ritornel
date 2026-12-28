@@ -3,10 +3,11 @@
 
 use std::cmp::Reverse;
 
-use super::names::{is_placeholder, key, tidy, without_note};
+use super::names::{is_placeholder, is_various, key, tidy, without_note};
 use super::policy::Limits;
 use super::{Album, File, Identifier, Said};
 use crate::catalog::pick;
+use crate::normalize::artist_spelling;
 
 /// What to search a service for. Either may be empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,33 +26,78 @@ impl SearchTerms {
         let is_named = |name: &&String| !is_placeholder(&key(name));
         let title = album.names.iter().find(is_named);
         let title = title.map(|name| tidy(name));
-        let only = one_artist(&album.files);
-        let artist = album.artists.iter().chain(only).find(is_named);
         Self {
-            artist: if Said::new(album, limits.fit).various {
-                "Various Artists".to_owned()
-            } else {
-                artist
-                    .map(|name| name.trim().to_owned())
-                    .unwrap_or_default()
+            artist: match Said::new(album, limits.fit).artist {
+                Artist::Tagged(name) | Artist::Shared(name) => name,
+                Artist::Various => "Various Artists".to_owned(),
+                Artist::Unknown => String::new(),
             },
             title: title.map_or_else(String::new, |title| without_note(&title).to_owned()),
         }
     }
 }
 
-/// The artist of every file, as most of them write the name, and of two ways as
-/// common the first. Ways that differ in capitals and spaces are of one name.
-/// `None` where files name others.
-fn one_artist(files: &[File]) -> Option<&String> {
-    let folded = |name: &str| {
-        let words = name.split_whitespace().map(str::to_lowercase);
-        words.collect::<Vec<_>>().join(" ")
-    };
-    let names = || files.iter().map(|file| &file.artist);
-    let first = folded(names().next()?);
-    names().all(|name| folded(name) == first).then_some(())?;
-    pick(names())
+/// The album credit used both to search and to compare releases.
+pub(super) enum Artist {
+    Tagged(String),
+    Shared(String),
+    Various,
+    Unknown,
+}
+
+impl Artist {
+    pub(super) fn of(album: &Album, many: bool) -> Self {
+        let tagged = album.artists.iter().map(|name| name.trim());
+        let tags: Vec<_> = tagged.map(|name| (name, key(name))).collect();
+        if tags.iter().any(|(_, form)| is_various(form)) {
+            return Self::Various;
+        }
+        // A compilation may name a label, a DJ or just one track artist.
+        // Trust the tag only if most files credit that artist first.
+        let mut named = tags.into_iter().filter(|(_, form)| !is_placeholder(form));
+        if let Some((first, form)) = named.next()
+            && (!many || named.all(|(_, other)| other == form) && leads_most(&form, &album.files))
+        {
+            return Self::Tagged(first.to_owned());
+        }
+        match one_artist(&album.files) {
+            Some(name) => Self::Shared(name),
+            None if many => Self::Various,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Check whole names before the separators that join multiple artist tags.
+/// The album artist's own name may also contain an ampersand.
+fn leads_most(form: &str, files: &[File]) -> bool {
+    let credits = files.iter().map(|file| artist_spelling(&file.artist));
+    let leads = credits.filter(|credit| {
+        key(credit) == form
+            || credit
+                .match_indices(" & ")
+                .any(|(at, _)| key(credit.split_at(at).0) == form)
+    });
+    leads.count() > files.len() / 2
+}
+
+/// Keep a shared credit intact. If credits differ, try again without guests.
+fn one_artist(files: &[File]) -> Option<String> {
+    let names = files.iter().map(|file| file.artist.trim());
+    shared_name(names.clone()).or_else(|| {
+        let leads: Vec<_> = names.map(artist_spelling).collect();
+        shared_name(leads.iter().map(String::as_str))
+    })
+}
+
+/// Among equivalent names use the most common spelling, breaking ties in
+/// playing order.
+fn shared_name<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
+    let first = key(names.clone().next()?);
+    if is_placeholder(&first) || !names.clone().all(|name| key(name) == first) {
+        return None;
+    }
+    pick(names).map(str::to_owned)
 }
 
 /// An edition that a search found, by the little that is told of it there.
@@ -75,6 +121,8 @@ pub struct SearchHit {
     pub kinds: Vec<String>,
     /// How many tracks it has, where that is told.
     pub track_count: Option<usize>,
+    /// How many media the search lists.
+    pub media: usize,
 }
 
 /// An album that a search found, by those of its editions that it did.
@@ -97,6 +145,10 @@ pub struct AlbumFound {
     /// Whether its artist and its title are alike enough for one of its editions
     /// to fit.
     pub is_alike: bool,
+    /// One matching name leaves a possible two-out-of-three suggestion.
+    pub shares_name: bool,
+    /// A larger set by the same artist could contain this disc.
+    pub possible_set: bool,
 }
 
 /// The albums that these editions are of, the likeliest to be this one first:
@@ -124,6 +176,8 @@ pub fn albums_found(album: &Album, hits: &[SearchHit], limits: Limits<'_>) -> Ve
                 track_counts: Vec::new(),
                 editions: 0,
                 is_alike: false,
+                shares_name: false,
+                possible_set: false,
             };
             found.push((of, 0.0, 0.0));
             found.len() - 1
@@ -134,6 +188,10 @@ pub fn albums_found(album: &Album, hits: &[SearchHit], limits: Limits<'_>) -> Ve
         of.editions += 1;
         of.year = of.year.into_iter().chain(hit.year).min();
         of.track_counts.extend(hit.track_count);
+        of.possible_set |= hit.media > 1
+            && artist >= fit.artist
+            && hit.track_count.is_none_or(|tracks| tracks > numbered);
+        of.shares_name |= artist >= fit.artist || name >= fit.album;
         of.is_alike |= artist >= fit.artist && name >= fit.album;
         *by_artist = by_artist.max(artist);
         *by_name = by_name.max(name);

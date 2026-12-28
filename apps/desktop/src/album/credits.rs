@@ -812,6 +812,9 @@ impl Album {
             };
             match row.and_then(|row| row.state.as_ref()) {
                 Some(MatchState::Review) => line.child(identify("Review")),
+                Some(MatchState::Unmatched) if row.is_some_and(|of| of.near.is_some()) => {
+                    line.child(identify("Compare"))
+                }
                 Some(MatchState::Unmatched) if may_change => line.child(identify("Identify album")),
                 _ => line,
             }

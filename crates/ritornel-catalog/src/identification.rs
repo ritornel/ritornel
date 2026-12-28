@@ -29,6 +29,10 @@ const DISCS_HASHED_SINCE: u32 = 8;
 /// What one release of the library is identified by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evidence {
+    /// Performance credits from all copies.
+    pub performers: Vec<String>,
+    /// Composer tags distinguish writers from performers.
+    pub composers: Vec<String>,
     /// What its files say, in playing order. Copies of one track that agree
     /// are one file here.
     pub album: Album,
@@ -53,11 +57,28 @@ pub struct EvidenceHashes {
 }
 
 impl Evidence {
+    /// Whether the files have each of their discs to the sector. One that lacks its
+    /// gaps may be another disc, so what is found by it is only suggested.
+    pub fn has_exact_discs(&self) -> bool {
+        self.discs.iter().all(|disc| !disc.gapless)
+    }
+
     /// The hashes that a decision is stored with, to tell what has changed
     /// since.
     pub fn hashes(&self) -> Result<EvidenceHashes, Error> {
         let on: Vec<Option<u32>> = self.album.files.iter().map(|file| file.disc).collect();
-        self.hashed_with(&(&self.album, on))
+        let packaging: Vec<_> = self
+            .discs
+            .iter()
+            .map(|disc| (disc.logged, &disc.barcodes))
+            .collect();
+        self.hashed_with(&(
+            &self.album,
+            on,
+            &self.performers,
+            &self.composers,
+            packaging,
+        ))
     }
 
     /// The hashes to compare those of a decision with that a policy of this
@@ -66,6 +87,10 @@ impl Evidence {
         let number = policy.split('-').next().and_then(|of| of.parse().ok());
         if number.is_some_and(|number: u32| number < DISCS_HASHED_SINCE) {
             return self.hashed_with(&self.album);
+        }
+        if number.is_some_and(|number| number < 10) {
+            let on: Vec<_> = self.album.files.iter().map(|file| file.disc).collect();
+            return self.hashed_with(&(&self.album, on));
         }
         self.hashes()
     }
@@ -83,6 +108,12 @@ impl Evidence {
 /// A disc of an album.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Disc {
+    /// Packaging affects the representative, not the identity of the disc.
+    #[serde(skip)]
+    pub logged: bool,
+    /// Barcodes of its CUE sheets.
+    #[serde(skip)]
+    pub barcodes: BTreeSet<String>,
     /// Which of the album's files are its tracks, by their places from 0.
     pub files: Vec<usize>,
     /// Its table of contents. There is more than one when the logs and sheets
@@ -251,6 +282,11 @@ impl Releases {
         is_whole.then(|| self.evidence_there(release)).flatten()
     }
 
+    /// The files of a release that are there, in playing order: each with its copies.
+    pub(crate) fn files_of(&self, release: Id) -> &[Vec<i64>] {
+        self.files.get(&release).map_or(&[], Vec::as_slice)
+    }
+
     /// What this file says, with its numbers.
     fn numbered(&self, id: i64) -> File {
         let numbers = self.numbers.get(&SourceItemKey::from_raw(id));
@@ -284,6 +320,8 @@ impl Releases {
             named.collect()
         });
         Some(Evidence {
+            performers: most_first(all().flat_map(|of| of.performers.iter().cloned())),
+            composers: most_first(all().flat_map(|of| of.composers.iter().cloned())),
             identifiers: identifiers.collect(),
             album,
             discs: self.discs.get(&release).cloned().unwrap_or_default(),
@@ -467,10 +505,14 @@ fn discs(files: &BTreeMap<Id, Vec<Copies>>, layouts: &[InRamDisc]) -> HashMap<Id
         };
         // Two copies may each have a log of the one disc.
         let disc = discs.entry(files.clone()).or_insert(Disc {
+            logged: false,
+            barcodes: BTreeSet::new(),
             files,
             tocs: Vec::new(),
             gapless,
         });
+        disc.logged |= layout.found_ways.iter().any(|(method, _)| method == "log");
+        disc.barcodes.extend(layout.barcodes.iter().cloned());
         if !disc.tocs.contains(&toc) {
             disc.tocs.push(toc);
         }

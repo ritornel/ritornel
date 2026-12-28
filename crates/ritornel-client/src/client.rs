@@ -54,9 +54,6 @@ const BUSY_REPLY_CAPACITY: usize = 16;
 /// are evicted and [`EventError::Lagged`] is surfaced.
 const EVENT_QUEUE_CAPACITY: usize = 1024;
 
-/// Default per-call RPC timeout applied when callers do not override it.
-const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// How long a WebSocket may stay quiet before the client sends a Ping.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -256,7 +253,7 @@ pub struct Client {
 
 impl Client {
     /// Default per-call RPC timeout applied when callers do not override it.
-    pub const DEFAULT_CALL_TIMEOUT: Duration = DEFAULT_CALL_TIMEOUT;
+    pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
     /// Opens the socket of the server at `endpoint` and presents the
     /// credential. The first call must then be [`hello`](Self::hello).
     ///
@@ -364,7 +361,7 @@ impl Client {
             error_observer: OnceLock::new(),
             descriptor,
             calls,
-            call_timeout: Some(DEFAULT_CALL_TIMEOUT),
+            call_timeout: Some(Client::DEFAULT_CALL_TIMEOUT),
             waiting: Arc::downgrade(&waiting),
             _close_on_drop: lifetime,
             events: EventReceiver(events_rx),
@@ -1698,11 +1695,11 @@ mod tests {
                 matches!(
                     answer,
                     Err(Error::Timeout { ref method, timeout })
-                        if method == "slow.call" && timeout == DEFAULT_CALL_TIMEOUT
+                        if method == "slow.call" && timeout == Client::DEFAULT_CALL_TIMEOUT
                 ),
                 "{answer:?}"
             );
-            assert_eq!(begun.elapsed(), DEFAULT_CALL_TIMEOUT);
+            assert_eq!(begun.elapsed(), Client::DEFAULT_CALL_TIMEOUT);
             assert!(lock(&client.waiting.upgrade().unwrap()).answers.is_empty());
         }
 

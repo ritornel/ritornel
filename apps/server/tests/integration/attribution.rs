@@ -224,6 +224,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
     let kept = client
         .call::<CurationApply>(&CurationApplyParams::KeepApart(KeepApartParams {
             command_id: key().into(),
+            artist_ids: Vec::new(),
             release_ids: two_releases(data_dir)
                 .into_iter()
                 .map(Into::into)

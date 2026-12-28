@@ -1282,9 +1282,12 @@ mod tests {
             .unwrap()
         };
         // A first sync reads everything there is, and leaves a cursor.
+        // Its end is not saved at once, and still it ends.
         sync(0x51, false);
         let first = run();
+        let tries = crate::testing::refuse_job_end(&core);
         crate::lastfm::run_sync(&core, first, &Arc::default()).await;
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // A scrobble from long before the cursor turns up, as one a full
         // read alone finds.

@@ -167,7 +167,7 @@ The server stores each reply as it is read (["What is stored" in `docs/internals
 - **Version notes:** the group's secondary types, such as `Live`.
 - **Disambiguation:** the release's own, where it has one.
 
-`MusicBrainz::subject_links` asks about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
+`SubjectSource::links` asks MusicBrainz about an artist by their MusicBrainz ID, within the same limits. It says what they are (`SubjectKind`: a person, a group, something else, or not stated) and gives their Wikidata item and their number at Discogs, by which those services can be asked for pictures. A link that has ended is passed over, and the first of a kind is taken.
 
 #### Discogs
 
@@ -294,7 +294,7 @@ Portraits, headers and the portraits of people that an album credits have a poli
 - **Without a credential.** No picture request carries one, wherever it goes. Nor does any other request that is redirected to one of these hosts.
 - **At the source's pace.** It takes its turns from the same gate as the source's other requests, rests when they do, and is sent again as they are. Discogs has one gate for credits and pictures.
 - **Of 20 MiB at most.** One whose `Content-Length` is larger is refused before any of it is read, and one without that header as soon as more has come.
-- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Its width and height are those of the picture as it is shown, turned as its EXIF says. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
+- **What came is not taken for a picture.** A `Download` does not give its bytes. `Download::decode` does, once they have decoded as a JPEG or a PNG of no more than 8,192 pixels a side and 64 MiB in memory, which is what the library's own covers may have. Decoding takes a while, so it is left to the caller, who can do it off the async workers.
 
 #### Switches
 
@@ -357,7 +357,7 @@ Each `DiscRelease` has the release's ID and its album's, by which its other pres
 
 `ritornel-musicbrainz` sends the disc lookup that its `Catalogue` sends, with every page of a long answer, and nothing for each release. `read_disc` reads the reply with no network and no clock, and `reader_version` goes up when it would read the same reply differently. A reply without a field that it reads is a failure, and never a release that says less, and so is one with a release or an album whose ID is no MusicBrainz ID. IDs are read in lower case. For a disc, as for a release, only MusicBrainz's own `Not Found` means that it has none: any other 404 is a failure. For a table of contents it sends the same lookup with `toc` in place of the ID, over media of every format and without CD stubs. MusicBrainz compares track lengths and can report a `release-count` that grows with the offset. `read_close` reads one page. The client advances by the number returned and accepts only distinct releases, the requested offset and a non-decreasing count. A page may be short, but cannot exceed the page size or count, or be empty with more to fetch. A full page of 25 can reach the count even when more releases follow. The client asks again until a shorter page reaches the count. If the last release fills a page, the next page is empty. If the 100-page or 16 MiB limit cuts the lookup short, the complete pages already read are returned with `complete: false`. An oversized first page or a malformed reply is a failure. A table of contents that no CD can have is refused before anything is sent. What `ritornel-domain` reads from the same reply for corrections (`read_disc_reply`) is apart from it.
 
-An `AlbumSource` answers with one request each. A search tells of each release (`FoundRelease`) its album, title, artists, year, kinds and number of tracks, and no track. `album_releases` gives editions as `DiscRelease`s, none of whose media is a disc that was asked about, and `AlbumReleases::count` says how many there are in all, as one request may not give every one. MusicBrainz's search is a query of the names as phrases, with every character that its query language uses escaped.
+An `AlbumSource` makes one request per page. `SearchPage` carries the offset, advertised total and raw hit count so the engine can account for entries without a release group. A search tells of each release (`FoundRelease`) its album, title, artists, year, kinds and number of tracks, and no track. `album_releases` gives editions as `DiscRelease`s, none of whose media is a disc that was asked about, and `AlbumReleases::count` says how many there are in all, as one request may not give every one. MusicBrainz's search is a query of the names as phrases, with every character that its query language uses escaped.
 
 ## Shipped crates and Cargo features
 

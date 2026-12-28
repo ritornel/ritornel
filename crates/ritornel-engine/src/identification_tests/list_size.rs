@@ -112,6 +112,7 @@ fn identification_list_size() {
         reason: None,
         matched: Some(edition.clone()),
         tied: Vec::new(),
+        near: None,
         evidence: evidence.hashes().unwrap(),
         versions: made_by.clone(),
     };

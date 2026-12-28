@@ -5,8 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::key::{RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey};
-use crate::library::{Item, Join, Library, Ref, Resolution, follow_merge};
+use crate::key::{
+    ArtistIdKey, EntityKey, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, TrackKey,
+};
+use crate::library::{Item, Join, Kind, Library, Ref, Resolution, follow_merge};
 
 /// The fields a value may set, named as claims are.
 pub const FIELDS: [&str; 11] = [
@@ -220,6 +222,21 @@ pub struct Preview {
     /// How many songs would be parted from one they are now: copies the
     /// library holds as one song, and would hold as two.
     pub recordings_parted: u32,
+    /// The artists that the change is about, now.
+    pub artists_now: Vec<ArtistShape>,
+    /// The same artists after it.
+    pub artists_after: Vec<ArtistShape>,
+}
+
+/// One artist as a preview shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistShape {
+    /// Their name.
+    pub name: String,
+    /// How many albums they are credited on.
+    pub albums: u32,
+    /// How many songs they are credited on.
+    pub tracks: u32,
 }
 
 /// Previews values: the projector run on the library as it is and with the
@@ -235,16 +252,16 @@ pub fn preview(
     apply(&mut changed, values);
     changed.answer_joins.extend_from_slice(joins);
     let touched: BTreeSet<SourceItemKey> = values.iter().map(|value| value.item).collect();
-    preview_between(library, &changed, &touched, policy)
+    preview_between(library, &changed, (&touched, &BTreeSet::new()), policy)
 }
 
 /// Previews a change made otherwise, such as an undo: the projector run on
 /// the library as it is (`now`) and as it would be (`after`), read-only,
-/// for the albums the `touched` files are on, now or after.
+/// for the albums the `touched` files are on, now or after, and for `artists`.
 pub fn preview_between(
     now: &Library,
     after: &Library,
-    touched: &BTreeSet<SourceItemKey>,
+    (touched, artists): (&BTreeSet<SourceItemKey>, &BTreeSet<ArtistIdKey>),
     policy: &crate::Policy,
 ) -> Preview {
     let before = crate::resolve(now, policy);
@@ -272,7 +289,65 @@ pub fn preview_between(
         after: shapes(&after, &files),
         recordings_joined: songs_merged(&before, &after),
         recordings_parted: songs_merged(&after, &before),
+        artists_now: artist_shapes(&before, artists),
+        artists_after: artist_shapes(&after, artists),
     }
+}
+
+/// Whom each of these artists' rows leads to, in the order of their names.
+fn artist_shapes(resolution: &Resolution, wanted: &BTreeSet<ArtistIdKey>) -> Vec<ArtistShape> {
+    let leads: HashMap<Ref<EntityKey>, Ref<EntityKey>> = resolution
+        .successors
+        .iter()
+        .filter(|of| of.kind == Kind::Artist)
+        .map(|of| (of.entity, of.successor))
+        .collect();
+    let survivor = |of: Ref<EntityKey>| leads.get(&of).copied().unwrap_or(of);
+    let wanted: BTreeSet<Ref<EntityKey>> = wanted
+        .iter()
+        .map(|row| survivor(Ref::Row(EntityKey::from(*row))))
+        .collect();
+    let is_by = |credit: Option<usize>, who: Ref<EntityKey>| {
+        let credit = credit.and_then(|at| resolution.credits.get(at));
+        let mut names = credit.into_iter().flat_map(|credit| &credit.names);
+        names.any(|(at, ..)| {
+            let artist = resolution.artists.get(*at);
+            artist.is_some_and(|artist| survivor(artist.r.map(EntityKey::from)) == who)
+        })
+    };
+    let count = |of: usize| u32::try_from(of).unwrap_or(u32::MAX);
+    let mut shapes: Vec<ArtistShape> = wanted
+        .into_iter()
+        .filter_map(|who| {
+            let artist = resolution
+                .artists
+                .iter()
+                .find(|of| of.r.map(EntityKey::from) == who)?;
+            let releases = resolution
+                .releases
+                .iter()
+                .filter(|of| is_by(of.credit, who));
+            let albums: BTreeSet<usize> = releases.map(|of| of.group).collect();
+            let tracks = resolution.appearances.iter();
+            Some(ArtistShape {
+                name: artist.name.clone(),
+                albums: count(albums.len()),
+                tracks: count(tracks.filter(|of| is_by(of.credit, who)).count()),
+            })
+        })
+        .collect();
+    shapes.sort_by(|a, b| a.name.cmp(&b.name));
+    shapes
+}
+
+/// Whether a person keeps any of these files apart from any of the others.
+pub fn are_kept_apart(library: &Library, one: &[SourceItemKey], other: &[SourceItemKey]) -> bool {
+    let sides = crate::catalog::apart_sides(library);
+    let apart = |a: &SourceItemKey| {
+        let mut others = other.iter();
+        others.any(|b| crate::catalog::kept_apart(&sides, *a, *b))
+    };
+    !sides.is_empty() && one.iter().any(apart)
 }
 
 /// How many songs of `from` are one with another in `to`: for each song of
