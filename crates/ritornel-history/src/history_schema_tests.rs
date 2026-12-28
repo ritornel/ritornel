@@ -265,9 +265,10 @@ const RECORDS_BY_REDIRECT: &str = "SELECT DISTINCT r.release_group_id, r.display
              SELECT release_group_id FROM heard_album WHERE release_group_id IS NOT NULL))";
 
 /// Fills `connection` with 40 artists and 120 releases drawn from `seed`:
-/// credits of one to three artists, artists, releases and tracks merged into
-/// others, releases with no credit or no title, files gone, items that are no
-/// files, and records heard with and without files.
+/// names that several artists have who are kept apart, credits of one to
+/// three artists, artists, releases and tracks merged into others, releases
+/// with no credit or no title, files gone, items that are no files, and
+/// records heard with and without files.
 fn draw_records(connection: &Connection, seed: u64) {
     let mut state = seed;
     let mut below = |bound: u64| {
@@ -293,7 +294,8 @@ fn draw_records(connection: &Connection, seed: u64) {
     };
     for artist in 1..=40 {
         run(
-            "INSERT INTO artist (id, public_uuid, rev) VALUES (?1, randomblob(16), 1)",
+            "INSERT INTO artist (id, public_uuid, display_name, rev)
+             VALUES (?1, randomblob(16), 'Artist ' || ?1 % 9, 1)",
             &[Some(artist)],
         );
         // As a resolve leaves them: into one that is merged into no other.
@@ -392,19 +394,30 @@ fn records_of_an_artist_are_those_their_credits_redirect_to() {
     for seed in 0..50 {
         let connection = library();
         draw_records(&connection, seed);
-        let by_redirect = records_by_artist(&connection, |artist| {
-            let mut statement = connection.prepare_cached(RECORDS_BY_REDIRECT).unwrap();
-            let rows = statement.query_map([artist], |row| {
-                let title: String = row.get(1)?;
-                Ok((ritornel_domain::normalize::album_key(&title), row.get(0)?))
+        for undone in [false, true] {
+            if undone {
+                // As splits and later joins leave them: some artists stand
+                // on their own again, and others are led to another.
+                let change = "DELETE FROM entity_successor
+                              WHERE kind = 'artist' AND entity_id % 3 = 0;
+                              UPDATE entity_successor SET successor_id = 1 + entity_id % 25
+                              WHERE kind = 'artist' AND entity_id % 3 = 1;";
+                connection.execute_batch(change).unwrap();
+            }
+            let by_redirect = records_by_artist(&connection, |artist| {
+                let mut statement = connection.prepare_cached(RECORDS_BY_REDIRECT).unwrap();
+                let rows = statement.query_map([artist], |row| {
+                    let title: String = row.get(1)?;
+                    Ok((ritornel_domain::normalize::album_key(&title), row.get(0)?))
+                });
+                rows.unwrap().collect::<Result<_, _>>().unwrap()
             });
-            rows.unwrap().collect::<Result<_, _>>().unwrap()
-        });
-        let by_credits = records_by_artist(&connection, |artist| {
-            crate::history_heard::records_of(&connection, artist).unwrap()
-        });
-        assert_eq!(by_credits, by_redirect, "seed {seed}");
-        found += by_redirect.iter().map(|(_, of)| of.len()).sum::<usize>();
+            let by_credits = records_by_artist(&connection, |artist| {
+                crate::history_heard::records_of(&connection, artist).unwrap()
+            });
+            assert_eq!(by_credits, by_redirect, "seed {seed}, undone {undone}");
+            found += by_redirect.iter().map(|(_, of)| of.len()).sum::<usize>();
+        }
     }
     assert!(found > 4_000, "too few records drawn to compare: {found}");
 }
