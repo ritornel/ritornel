@@ -28,12 +28,12 @@ use ritornel_engine::needs::{
 };
 use ritornel_engine::{Error, Id, LibraryStore, ServerStore};
 use ritornel_source::{
-    Download, Error as SourceError, ExternalId, PictureKey, PictureOffer, PictureSource, Priority,
-    ReleaseCredits, SubjectKind, SubjectLinks, SubjectSource,
+    Download, EmptyOffers, Error as SourceError, ExternalId, PictureKey, PictureOffer,
+    PictureSource, Priority, ReleaseCredits, SubjectKind, SubjectLinks, SubjectSource,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::covers::ArtworkPolicies;
 use crate::crediting::{known, read};
@@ -157,6 +157,40 @@ fn sibling(of: ArtworkOf) -> Option<ArtworkOf> {
     }
 }
 
+/// Why a fetched picture candidate was rejected instead of stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RejectionReason {
+    /// The picture host answered that the asset is gone (404 / 410).
+    AssetNotFound,
+    /// The download exceeded the size cap.
+    TooLarge,
+    /// The source returned an unreadable reply.
+    UnreadableReply,
+    /// The bytes did not decode as a supported picture within limits.
+    DecodeFailed,
+    /// The picture could not be cropped for this role.
+    CropRejected,
+    /// No face was detected on a portrait candidate that required one.
+    NoFaceDetected,
+    /// The primary candidate of a business/artwork-only credit had no face.
+    PrimaryNoFace,
+}
+
+impl RejectionReason {
+    /// A stable lowercase label for structured diagnostics.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::AssetNotFound => "asset_not_found",
+            Self::TooLarge => "too_large",
+            Self::UnreadableReply => "unreadable_reply",
+            Self::DecodeFailed => "decode_failed",
+            Self::CropRejected => "crop_rejected",
+            Self::NoFaceDetected => "no_face_detected",
+            Self::PrimaryNoFace => "primary_no_face",
+        }
+    }
+}
+
 /// An album or an artist that a picture is wanted for.
 #[derive(Debug)]
 pub(crate) struct Wanted {
@@ -169,6 +203,9 @@ pub(crate) struct Wanted {
     is_unidentified: bool,
     /// What MusicBrainz said of an artist, if it was asked.
     links: Option<SubjectLinks>,
+    /// Whether only the primary offer is tried (untyped Discogs-only credit appearing
+    /// solely under `Artwork` or `Business`).
+    primary_face_only: bool,
 }
 
 /// What is to be done next.
@@ -232,7 +269,19 @@ impl Wanted {
             release: None,
             linked: Vec::new(),
             is_unidentified: false,
+            primary_face_only: false,
         }
+    }
+
+    fn subject_kind(&self) -> SubjectKind {
+        self.links
+            .as_ref()
+            .map_or(SubjectKind::Unknown, |links| links.kind)
+    }
+
+    fn is_primary_face_only(&self) -> bool {
+        self.primary_face_only
+            && self.links.as_ref().map(|links| links.kind) != Some(SubjectKind::Person)
     }
 
     fn of(&self) -> ArtworkOf {
@@ -428,7 +477,12 @@ impl Wanted {
                 at_ms: stored.asked_at_ms,
             },
             Some(stored) => {
-                let offers = stored.offers.iter().map(|of| Offered {
+                let limit = if self.is_primary_face_only() {
+                    1
+                } else {
+                    stored.offers.len()
+                };
+                let offers = stored.offers.iter().take(limit).map(|of| Offered {
                     picture: of.picture,
                     size: of.offer.size,
                 });
@@ -881,22 +935,27 @@ pub(crate) fn far(
 }
 
 /// Whoever is credited on an album that is in view and has no portrait, in the order of its
-/// page, with the focuses that they are looked for because of. Nobody else is looked for.
+/// page, with the focuses that they are looked for because of and whether they are an
+/// untyped Discogs-only credit appearing solely under `Artwork` or `Business`. Nobody else
+/// is looked for.
 fn people_in_view(
     core: &Core,
     library: &LibraryStore,
     services: &ArtworkServices,
-) -> Result<Vec<(ArtworkOf, Vec<LibrarySubject>)>, Error> {
-    let mut people: Vec<(ArtworkOf, Vec<LibrarySubject>)> = Vec::new();
+) -> Result<Vec<(ArtworkOf, Vec<LibrarySubject>, bool)>, Error> {
+    let mut people: Vec<(ArtworkOf, Vec<LibrarySubject>, bool)> = Vec::new();
     if services.sources_for(ArtworkRole::Person).is_empty() {
         return Ok(people);
     }
     for (subject, album) in core.reconciler().focuses.view().albums {
-        for person in core.people_without_portrait(library, album)? {
+        for (person, primary_only) in core.people_without_portrait(library, album)? {
             let person = ArtworkOf::Person(person);
-            match people.iter_mut().find(|(of, _)| *of == person) {
-                Some((_, subjects)) => subjects.push(subject),
-                None => people.push((person, vec![subject])),
+            match people.iter_mut().find(|(of, ..)| *of == person) {
+                Some((_, subjects, only)) => {
+                    subjects.push(subject);
+                    *only &= primary_only;
+                }
+                None => people.push((person, vec![subject], primary_only)),
             }
         }
     }
@@ -910,9 +969,11 @@ fn next_for(
     library: &LibraryStore,
     services: &ArtworkServices,
     of: ArtworkOf,
+    primary_face_only: bool,
 ) -> Result<Option<(Wanted, Next)>, Error> {
     let record = library.artwork_record(of)?;
-    let next = record.map(Wanted::new).map(|wanted| {
+    let next = record.map(Wanted::new).map(|mut wanted| {
+        wanted.primary_face_only = primary_face_only;
         let next = wanted.next(core, services);
         (wanted, next)
     });
@@ -946,8 +1007,8 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
         let roles = ArtworkRole::OF_LIBRARY.into_iter();
         let surveys = roles.map(|role| survey(core, library, services, role));
         let people = people_in_view(core, library, services)?.into_iter();
-        let people = people.map(|(of, subjects)| {
-            let next = next_for(core, library, services, of)?;
+        let people = people.map(|(of, subjects, primary_face_only)| {
+            let next = next_for(core, library, services, of, primary_face_only)?;
             Ok(next.map(|next| (next, subjects)))
         });
         Ok::<_, Error>((
@@ -1206,8 +1267,15 @@ impl Asking<'_> {
                 });
                 let needs = other.into_iter().chain([need]);
                 let mut may_go_on = true;
-                match self.request(source.offers(&key.by, self.priority)).await {
+                match self
+                    .request(source.offers_for(&key.by, wanted.subject_kind(), self.priority))
+                    .await
+                {
                     Some(Ok(offers)) => {
+                        if let Some(reason) = offers.empty_reason() {
+                            log_empty_offers(of, &key.asked_by(), reason);
+                        }
+                        let offers = offers.into_offers();
                         self.keep(wanted, &key, &offers).await?;
                         for need in needs {
                             attempts.answered(self.core, &need).await;
@@ -1347,17 +1415,19 @@ impl Asking<'_> {
         store.await.map(drop)
     }
 
-    /// Downloads a picture. `Some(Ok(None))` is one that can never be used.
+    /// Downloads a picture. `Some(Ok(Err(reason)))` is one that can never be used.
     async fn fetch(
         &self,
         source: &Arc<dyn PictureSource>,
         picture: &PictureOffer,
-    ) -> Option<Result<Option<Download>, SourceError>> {
+    ) -> Option<Result<Result<Download, RejectionReason>, SourceError>> {
         let said = async {
             match source.download(picture, self.priority).await {
-                // It is there, and too large to be of use.
-                Err(error) if error.is_unreadable() => Ok(None),
-                said => said,
+                Ok(Some(file)) => Ok(Ok(file)),
+                Ok(None) => Ok(Err(RejectionReason::AssetNotFound)),
+                Err(error) if error.is_too_large() => Ok(Err(RejectionReason::TooLarge)),
+                Err(error) if error.is_unreadable() => Ok(Err(RejectionReason::UnreadableReply)),
+                Err(error) => Err(error),
             }
         };
         self.request(said).await
@@ -1368,12 +1438,18 @@ impl Asking<'_> {
     /// to find a face, and to read the model for the first.
     async fn cut(
         &self,
-        file: Option<Download>,
+        file: Result<Download, RejectionReason>,
         role: ArtworkRole,
-    ) -> Result<Option<crop::Cut>, CoverError> {
-        let cut = self.core.run_in_flight(move |core| match opened(file) {
-            Some(file) => core.artwork().cropper.cut(file, role),
-            None => Ok(None),
+    ) -> Result<Result<crop::Cut, RejectionReason>, CoverError> {
+        let cut = self.core.run_in_flight(move |core| match file {
+            Err(reason) => Ok(Err(reason)),
+            Ok(download) => match opened(download) {
+                Ok(bytes) => match core.artwork().cropper.cut(bytes, role)? {
+                    Some(cut) => Ok(Ok(cut)),
+                    None => Ok(Err(RejectionReason::CropRejected)),
+                },
+                Err(reason) => Ok(Err(reason)),
+            },
         });
         let failed = || Err(CoverError::Failed("it was not looked at".to_owned()));
         cut.await.unwrap_or_else(failed)
@@ -1408,14 +1484,38 @@ impl Asking<'_> {
             }
             Some(Ok(file)) => file,
         };
-        let is_usable = |cut: &crop::Cut| !cut.lacks_face || !wanted.needs_face(self.services);
         let stored = match self.cut(file, of.role()).await {
             Ok(cut) => {
-                let Some(cut) = cut.filter(is_usable) else {
-                    let drop = self.library(move |_, _, library| library.drop_offer(state, id));
-                    drop.await?;
-                    attempts.answered(self.core, &need).await;
-                    return Ok(true);
+                let usable_cut = cut.and_then(|cut| {
+                    if cut.lacks_face && wanted.needs_face(self.services) {
+                        let reason = if wanted.is_primary_face_only() {
+                            RejectionReason::PrimaryNoFace
+                        } else {
+                            RejectionReason::NoFaceDetected
+                        };
+                        Err(reason)
+                    } else {
+                        Ok(cut)
+                    }
+                });
+                let cut = match usable_cut {
+                    Ok(cut) => cut,
+                    Err(reason) => {
+                        debug!(
+                            subject = %of.key(),
+                            role = of.role().name(),
+                            source = %id.by.source,
+                            key_kind = id.by.kind.name(),
+                            lookup_key = %id.by.value,
+                            reference = %id.reference,
+                            reason = reason.as_str(),
+                            "artwork offer rejected"
+                        );
+                        let drop = self.library(move |_, _, library| library.drop_offer(state, id));
+                        drop.await?;
+                        attempts.answered(self.core, &need).await;
+                        return Ok(true);
+                    }
                 };
                 let store = self.library(move |core, server, library| {
                     let covers = core.covers();
@@ -1460,8 +1560,16 @@ impl Asking<'_> {
             Some(Ok(file)) => file,
         };
         let stored = match self.cut(file, role).await {
-            Ok(Some(cut)) => self.store_pick(pick, cut).await?,
-            Ok(None) => {
+            Ok(Ok(cut)) => self.store_pick(pick, cut).await?,
+            Ok(Err(reason)) => {
+                debug!(
+                    subject = %pick.of.key(),
+                    role = role.name(),
+                    source = %pick.picked.source,
+                    reference = %pick.picked.asset,
+                    reason = reason.as_str(),
+                    "picked artwork rejected"
+                );
                 lock(&artwork.gone).insert(decision);
                 Ok(None)
             }
@@ -1489,19 +1597,49 @@ impl Asking<'_> {
     }
 }
 
-/// The bytes of a file that was downloaded, if it is there and can be read.
+/// Records why a source answered with no usable offers for a lookup key.
+fn log_empty_offers(of: ArtworkOf, by: &AskedBy, reason: EmptyOffers) {
+    match reason {
+        EmptyOffers::KindMismatch { expected, actual } => {
+            debug!(
+                subject = %of.key(),
+                role = of.role().name(),
+                source = %by.source,
+                key_kind = by.kind.name(),
+                lookup_key = %by.value,
+                reason = reason.as_str(),
+                expected = expected.as_str(),
+                actual = actual.as_str(),
+                "artwork source rejected entity kind mismatch"
+            );
+        }
+        EmptyOffers::NotFound | EmptyOffers::NoPictures => {
+            debug!(
+                subject = %of.key(),
+                role = of.role().name(),
+                source = %by.source,
+                key_kind = by.kind.name(),
+                lookup_key = %by.value,
+                reason = reason.as_str(),
+                "artwork source returned no offers"
+            );
+        }
+    }
+}
+
+/// The bytes of a file that was downloaded, if it can be read as a supported picture.
 #[cfg(any(feature = "musicbrainz", feature = "discogs", feature = "itunes"))]
-fn opened(file: Option<Download>) -> Option<Vec<u8>> {
-    let file = file?.decode();
-    let file =
-        file.inspect_err(|error| tracing::debug!(%error, "what was offered as a picture is none"));
-    file.ok()
+fn opened(file: Download) -> Result<Vec<u8>, RejectionReason> {
+    file.decode().map_err(|error| {
+        debug!(%error, "what was offered as a picture failed to decode");
+        RejectionReason::DecodeFailed
+    })
 }
 
 /// Without a service there is none to download from.
 #[cfg(not(any(feature = "musicbrainz", feature = "discogs", feature = "itunes")))]
-fn opened(_: Option<Download>) -> Option<Vec<u8>> {
-    None
+fn opened(_: Download) -> Result<Vec<u8>, RejectionReason> {
+    Err(RejectionReason::DecodeFailed)
 }
 
 /// Tells a failure of the cache, which is this picture's, from one of the library.

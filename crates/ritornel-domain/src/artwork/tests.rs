@@ -506,7 +506,7 @@ mod covers {
         let rules = [
             (ArtworkRole::Portrait, "wikimedia", KeyKind::Wikidata),
             (ArtworkRole::Header, "fanarttv", KeyKind::Artist),
-            (ArtworkRole::Person, "theaudiodb", KeyKind::Artist),
+            (ArtworkRole::Person, "discogs", KeyKind::LinkedArtist),
         ];
         for (role, source, kind) in rules {
             let policy = ArtworkPolicy::shipped(role).unwrap();

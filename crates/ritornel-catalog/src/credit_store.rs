@@ -12,6 +12,7 @@ use ritornel_store::{InvalidationSet, WriteScope, cold, list_catalog_revisions, 
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::artist_ids::ArtistReader;
 use crate::artwork_store::{
     ARTIST, CoverMatch, PersonId, PersonPortraits, StoredLinks, artist_links, hide_person,
     person_portraits,
@@ -365,6 +366,7 @@ fn asked(row: &Row<'_>) -> rusqlite::Result<Asked> {
 #[derive(Debug)]
 pub struct CreditsSnapshot<'a> {
     connection: &'a Connection,
+    artists: ArtistReader,
 }
 
 impl CreditsSnapshot<'_> {
@@ -431,7 +433,7 @@ impl CreditsSnapshot<'_> {
         people: &BTreeSet<PersonId>,
         may_have: impl Fn(&StoredLinks) -> bool,
     ) -> Result<PersonPortraits, Error> {
-        person_portraits(self.connection, people, may_have)
+        person_portraits(self.connection, self.artists, people, may_have)
     }
 }
 
@@ -518,7 +520,13 @@ impl Catalog {
         &self,
         work: impl FnOnce(&CreditsSnapshot<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.read_snapshot(|connection| work(&CreditsSnapshot { connection }))
+        let artists = self.artwork.artists;
+        self.read_snapshot(|connection| {
+            work(&CreditsSnapshot {
+                connection,
+                artists,
+            })
+        })
     }
 
     /// [`CreditsSnapshot::evidence`], of the library as it is now.

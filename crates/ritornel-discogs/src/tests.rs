@@ -564,6 +564,16 @@ async fn artist_without_pictures_is_an_answer() {
         let offers = discogs.offers(&artist_key(id), Interactive).await;
         assert_eq!(offers, Ok(Vec::new()), "{id}");
     }
+    let no_images = discogs
+        .offers_for(&artist_key("72"), SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(no_images, PictureOffers::Empty(EmptyOffers::NoPictures));
+    let not_found = discogs
+        .offers_for(&artist_key("73"), SubjectKind::Unknown, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(not_found, PictureOffers::Empty(EmptyOffers::NotFound));
 }
 
 #[tokio::test]

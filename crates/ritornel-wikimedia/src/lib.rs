@@ -25,12 +25,12 @@ use std::time::Duration;
 
 use ritornel_source::client::{Client, Habits};
 use ritornel_source::{
-    BoxFuture, Description, Download, Error, PictureKey, PictureKind, PictureOffer, PictureSource,
-    Priority, is_wikidata_id,
+    BoxFuture, Description, Download, EmptyOffers, Error, PictureKey, PictureKind, PictureOffer,
+    PictureOffers, PictureSource, Priority, SubjectKind, is_wikidata_id,
 };
 use url::form_urlencoded::Serializer;
 
-use crate::reply::{CommonsFile, read_file, read_file_names};
+use crate::reply::{CommonsFile, read_file, read_file_names, read_subject_kind};
 
 const WIKIDATA_URL: &str = "https://www.wikidata.org/";
 const COMMONS_URL: &str = "https://commons.wikimedia.org/";
@@ -116,9 +116,31 @@ impl Wikimedia {
         Ok(Self { wikidata, commons })
     }
 
-    async fn ask(&self, key: &PictureKey, priority: Priority) -> Result<Vec<PictureOffer>, Error> {
+    async fn ask(
+        &self,
+        key: &PictureKey,
+        expected: SubjectKind,
+        priority: Priority,
+    ) -> Result<PictureOffers, Error> {
         let names = match Subject::of(key) {
-            Some(Subject::Item(id)) => self.files_of(id, priority).await?,
+            Some(Subject::Item(id)) => {
+                let Some(names) = self.files_of(id, priority).await? else {
+                    return Ok(PictureOffers::Empty(EmptyOffers::NotFound));
+                };
+                if names.is_empty() {
+                    return Ok(PictureOffers::Empty(EmptyOffers::NoPictures));
+                }
+                if matches!(expected, SubjectKind::Person | SubjectKind::Group) {
+                    let actual = self.subject_kind_of(id, priority).await?;
+                    if expected.conflicts_with(actual) {
+                        return Ok(PictureOffers::Empty(EmptyOffers::KindMismatch {
+                            expected,
+                            actual,
+                        }));
+                    }
+                }
+                names
+            }
             Some(Subject::File(name)) => vec![name.to_owned()],
             None => {
                 return Err(Error::source(
@@ -146,11 +168,12 @@ impl Wikimedia {
                 offers.extend(offers_of(&file, key));
             }
         }
-        Ok(offers)
+        Ok(PictureOffers::from_offers(offers))
     }
 
-    /// The names of the files that Wikidata has as pictures of an item.
-    async fn files_of(&self, id: &str, priority: Priority) -> Result<Vec<String>, Error> {
+    /// The names of the files that Wikidata has as pictures of an item, or `None`
+    /// when Wikidata answered `no-such-entity`.
+    async fn files_of(&self, id: &str, priority: Priority) -> Result<Option<Vec<String>>, Error> {
         let query = format!("action=wbgetclaims&entity={id}&property=P18&format=json");
         let reply = self
             .wikidata
@@ -158,6 +181,17 @@ impl Wikimedia {
             .get(&format!("w/api.php?{query}"), MAX_REPLY_BYTES)
             .await?;
         read_file_names(&reply)
+    }
+
+    /// What kind of entity Wikidata classifies an item as via `P31` (instance of).
+    async fn subject_kind_of(&self, id: &str, priority: Priority) -> Result<SubjectKind, Error> {
+        let query = format!("action=wbgetclaims&entity={id}&property=P31&format=json");
+        let reply = self
+            .wikidata
+            .join(priority)
+            .get(&format!("w/api.php?{query}"), MAX_REPLY_BYTES)
+            .await?;
+        read_subject_kind(&reply)
     }
 }
 
@@ -225,7 +259,20 @@ impl PictureSource for Wikimedia {
         key: &'a PictureKey,
         priority: Priority,
     ) -> BoxFuture<'a, Result<Vec<PictureOffer>, Error>> {
-        self.commons.operation(self.ask(key, priority))
+        self.commons.operation(async move {
+            self.ask(key, SubjectKind::Unknown, priority)
+                .await
+                .map(PictureOffers::into_offers)
+        })
+    }
+
+    fn offers_for<'a>(
+        &'a self,
+        key: &'a PictureKey,
+        expected: SubjectKind,
+        priority: Priority,
+    ) -> BoxFuture<'a, Result<PictureOffers, Error>> {
+        self.commons.operation(self.ask(key, expected, priority))
     }
 
     fn download<'a>(

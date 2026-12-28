@@ -208,6 +208,9 @@ pub struct Filled {
     pub from: BTreeSet<Identifier>,
     /// Whoever in it may have a portrait and has none yet, each once, in order.
     pub without_portrait: Vec<PersonId>,
+    /// Subset of [`without_portrait`](Self::without_portrait) that are untyped
+    /// Discogs-only subjects credited solely under `Artwork` or `Business` on this page.
+    pub primary_face_only: BTreeSet<PersonId>,
 }
 
 /// Puts a page into the answer, which has neither tracks nor sections yet, as
@@ -243,7 +246,10 @@ fn fill_to(
         return Ok(filled);
     };
     let mut listed = 0;
+    // Track which people appear in any non-business/non-artwork heading on the page.
+    let mut has_creative_role = BTreeSet::new();
     for (Section { heading, entries }, secondary) in sections {
+        let is_business_or_artwork = matches!(heading, Heading::Artwork | Heading::Business);
         let mut section = CreditSection {
             heading: heading_of(heading),
             secondary,
@@ -258,6 +264,9 @@ fn fill_to(
             left = left.saturating_sub(more);
             if left == 0 {
                 break;
+            }
+            if !is_business_or_artwork && let Some(person) = person {
+                has_creative_role.insert(person);
             }
             section.entries.push(entry);
             people.push(person);
@@ -281,6 +290,9 @@ fn fill_to(
         let Some((art, source)) = portraits.get(&person) else {
             if !filled.without_portrait.contains(&person) {
                 filled.without_portrait.push(person);
+            }
+            if matches!(person, PersonId::Discogs(_)) && !has_creative_role.contains(&person) {
+                filled.primary_face_only.insert(person);
             }
             continue;
         };

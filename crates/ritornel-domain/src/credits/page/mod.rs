@@ -98,9 +98,9 @@ pub struct EntryRole {
 
 impl Entry {
     /// Whether they may have a portrait: they are somebody in particular, and not only
-    /// credited as a company is.
+    /// credited as a company or named as an organization/web address.
     pub fn may_have_portrait(&self) -> bool {
-        !self.placeholder && !self.is_company
+        !self.placeholder && !self.is_company && !company::is_organization_name(&self.name)
     }
 }
 
@@ -240,7 +240,15 @@ pub fn arrange(
         });
         Section {
             heading,
-            entries: people.into_iter().map(|(_, entry)| entry).collect(),
+            entries: people
+                .into_iter()
+                .map(|(_, mut entry)| {
+                    if company::is_company_name(&entry.name, heading) {
+                        entry.is_company = true;
+                    }
+                    entry
+                })
+                .collect(),
         }
     });
     let (first, later) = sections.partition(|of| of.heading.is_first());

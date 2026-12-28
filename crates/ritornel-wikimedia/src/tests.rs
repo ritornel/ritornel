@@ -8,6 +8,7 @@ use super::*;
 
 const JSON: [(&str, &str); 1] = [("Content-Type", "application/json; charset=utf-8")];
 const CLAIMS: &str = "action=wbgetclaims&entity=Q42&property=P18&format=json";
+const INSTANCE_OF: &str = "action=wbgetclaims&entity=Q42&property=P31&format=json";
 
 /// A fake of both services, whose requests go by what they ask about: the item, or
 /// the title of the file.
@@ -47,6 +48,20 @@ fn claim(rank: &str, name: &str) -> Value {
 fn claims(fake: &Fake, claims: &[Value]) {
     let reply = json!({"claims": {"P18": claims}}).to_string();
     fake.reply(CLAIMS.to_owned(), 200, &JSON, reply);
+}
+
+fn instance_claim(rank: &str, id: &str) -> Value {
+    json!({
+        "type": "statement", "rank": rank, "mainsnak": {
+            "snaktype": "value", "property": "P31", "datatype": "wikibase-item",
+            "datavalue": {"value": {"entity-type": "item", "id": id}, "type": "wikibase-entityid"},
+        },
+    })
+}
+
+fn instances(fake: &Fake, statements: &[Value]) {
+    let reply = json!({"claims": {"P31": statements}}).to_string();
+    fake.reply(INSTANCE_OF.to_owned(), 200, &JSON, reply);
 }
 
 fn address(name: &str) -> String {
@@ -406,4 +421,106 @@ async fn wikidata_wait_also_holds_commons() {
         assert!(error.retry_after().unwrap() > Duration::from_secs(3500));
     }
     assert_eq!(fake.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn person_subject_rejects_group_wikidata_item_without_asking_commons() {
+    for group_class in ["Q215380", "Q5741069", "Q2088357", "Q43229", "Q18127"] {
+        let fake = fake();
+        claims(&fake, &[claim("normal", "Band.jpg")]);
+        instances(&fake, &[instance_claim("normal", group_class)]);
+        has(&fake, "Band.jpg", (1500, 900), "image/jpeg");
+        let answer = wikimedia(&fake)
+            .offers_for(&item("Q42"), SubjectKind::Person, Interactive)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer,
+            PictureOffers::Empty(EmptyOffers::KindMismatch {
+                expected: SubjectKind::Person,
+                actual: SubjectKind::Group,
+            }),
+            "{group_class}"
+        );
+        // Only P18 and P31 were fetched; Commons imageinfo was never called.
+        assert_eq!(fake.seen().len(), 2, "{group_class}");
+    }
+}
+
+#[tokio::test]
+async fn group_subject_rejects_human_wikidata_item_without_asking_commons() {
+    let fake = fake();
+    claims(&fake, &[claim("normal", "Solo.jpg")]);
+    instances(&fake, &[instance_claim("normal", "Q5")]);
+    has(&fake, "Solo.jpg", (1500, 900), "image/jpeg");
+    let answer = wikimedia(&fake)
+        .offers_for(&item("Q42"), SubjectKind::Group, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(
+        answer,
+        PictureOffers::Empty(EmptyOffers::KindMismatch {
+            expected: SubjectKind::Group,
+            actual: SubjectKind::Person,
+        })
+    );
+    assert_eq!(fake.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn matching_or_ambiguous_wikidata_kind_keeps_offers() {
+    for (expected, p31) in [
+        (SubjectKind::Person, vec![instance_claim("normal", "Q5")]),
+        (
+            SubjectKind::Group,
+            vec![instance_claim("normal", "Q215380")],
+        ),
+        (SubjectKind::Person, vec![]),
+        (
+            SubjectKind::Person,
+            vec![
+                instance_claim("normal", "Q5"),
+                instance_claim("normal", "Q215380"),
+            ],
+        ),
+        (
+            SubjectKind::Person,
+            vec![instance_claim("deprecated", "Q215380")],
+        ),
+    ] {
+        let fake = fake();
+        claims(&fake, &[claim("normal", "Moss.jpg")]);
+        instances(&fake, &p31);
+        has(&fake, "Moss.jpg", (800, 800), "image/jpeg");
+        let answer = wikimedia(&fake)
+            .offers_for(&item("Q42"), expected, Interactive)
+            .await
+            .unwrap();
+        assert_eq!(answer.into_offers().len(), 1, "{expected:?} {p31:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_such_entity_and_empty_claims_distinguish_negative_reasons() {
+    let fake = fake();
+    fake.reply(
+        CLAIMS.to_owned(),
+        200,
+        &JSON,
+        r#"{"error":{"code":"no-such-entity","info":"SENTINEL"}}"#,
+    );
+    let not_found = wikimedia(&fake)
+        .offers_for(&item("Q42"), SubjectKind::Person, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(not_found, PictureOffers::Empty(EmptyOffers::NotFound));
+
+    fake.reply(CLAIMS.to_owned(), 200, &JSON, r#"{"claims":{}}"#);
+    let empty = wikimedia(&fake)
+        .offers_for(&item("Q42"), SubjectKind::Person, Interactive)
+        .await
+        .unwrap();
+    assert_eq!(empty, PictureOffers::Empty(EmptyOffers::NoPictures));
+    // P31 was never fetched when P18 was absent or empty.
+    assert_eq!(fake.seen().len(), 2);
 }

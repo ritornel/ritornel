@@ -1299,3 +1299,249 @@ fn person_portrait_display_mutations_touch_credits_not_artwork() {
         [InvalidationSet::CREDITS | InvalidationSet::ARTWORK]
     );
 }
+
+/// Verified MusicBrainz -> Discogs links share stored portrait downloads in both
+/// `write_answer` and `store_offered_picture`, while unlinked subjects stay isolated.
+#[test]
+fn verified_cross_provider_links_share_downloaded_portrait_offers() {
+    use crate::artist_links::store_links;
+    use crate::artwork::ARTIST;
+    use crate::identification::Identifier;
+    use ritornel_source::{SubjectKind, SubjectLinks};
+
+    let (rig, _) = albums(&["Low Tide"]);
+    let covers = covers(&rig);
+    let mbid = Id::from_bytes([9; 16]);
+    store_links(
+        &rig.library,
+        "musicbrainz",
+        Identifier::given(ARTIST, &mbid.to_string()),
+        Some(SubjectLinks {
+            kind: SubjectKind::Person,
+            wikidata: None,
+            discogs: Some("72".to_owned()),
+        }),
+    )
+    .unwrap();
+
+    let mb_person = ArtworkOf::Person(PersonId::MusicBrainz(mbid));
+    let discogs_person = ArtworkOf::Person(PersonId::Discogs(72));
+    let unlinked = ArtworkOf::Person(PersonId::Discogs(99));
+    let offer_by = AskedBy {
+        source: "discogs".to_owned(),
+        kind: KeyKind::LinkedArtist,
+        value: "72".to_owned(),
+    };
+    let one_offer = ArtworkOffer {
+        reference: "https://pictures.invalid/72.png".to_owned(),
+        address: Some("https://pictures.invalid/72.png".to_owned()),
+        size: Some((80, 80)),
+        credit: Some((
+            "Data provided by Discogs".to_owned(),
+            Some("https://www.discogs.com/artist/72".to_owned()),
+        )),
+    };
+
+    // Case 1: both pending before download -> `store_offered_picture` fills both peers,
+    // and leaves an unlinked subject pending.
+    for of in [mb_person, discogs_person, unlinked] {
+        let state = rig.library.artwork_record(of).unwrap().unwrap().of;
+        assert!(
+            rig.library
+                .store_artwork_answer(ArtworkAnswer {
+                    of: state,
+                    by: offer_by.clone(),
+                    cassette_only: false,
+                    offers: vec![one_offer.clone()],
+                })
+                .unwrap()
+        );
+    }
+    let mb_state = rig.library.artwork_record(mb_person).unwrap().unwrap().of;
+    let picture = FetchedPicture::decode(png(80, [40, 120, 200])).unwrap();
+    let stored_id = covers
+        .store_fetched_picture(
+            &rig.library,
+            &rig.server,
+            &mb_state,
+            OfferId {
+                of: mb_person,
+                by: offer_by.clone(),
+                reference: one_offer.reference.clone(),
+            },
+            &picture,
+        )
+        .unwrap()
+        .unwrap();
+
+    let linked_rec = rig.library.artwork_record(discogs_person).unwrap().unwrap();
+    assert_eq!(linked_rec.answers[0].offers[0].picture, Picture::Stored);
+    assert_eq!(linked_rec.answers[0].offers[0].image, Some(stored_id));
+
+    let unlinked_rec = rig.library.artwork_record(unlinked).unwrap().unwrap();
+    assert_eq!(unlinked_rec.answers[0].offers[0].picture, Picture::Pending);
+
+    // Case 2: peer already stored before a new `store_artwork_answer` arrives ->
+    // `write_answer` reuses the stored offer immediately.
+    let discogs_state = rig
+        .library
+        .artwork_record(discogs_person)
+        .unwrap()
+        .unwrap()
+        .of;
+    assert!(
+        rig.library
+            .store_artwork_answer(ArtworkAnswer {
+                of: discogs_state.clone(),
+                by: offer_by.clone(),
+                cassette_only: false,
+                offers: Vec::new(),
+            })
+            .unwrap()
+    );
+    assert!(
+        rig.library
+            .store_artwork_answer(ArtworkAnswer {
+                of: discogs_state,
+                by: offer_by,
+                cassette_only: false,
+                offers: vec![one_offer],
+            })
+            .unwrap()
+    );
+    let reused = rig.library.artwork_record(discogs_person).unwrap().unwrap();
+    assert_eq!(reused.answers[0].offers[0].picture, Picture::Stored);
+    assert_eq!(reused.answers[0].offers[0].image, Some(stored_id));
+}
+
+/// `person_portraits` reuses a library artist's folder portrait (without spurious credit),
+/// respects `override_own` (including an explicit hide), and obeys `may_have`.
+#[test]
+fn person_portraits_reuse_folder_portrait_and_respect_override_and_may_have() {
+    use std::collections::BTreeSet;
+
+    use crate::artist_links::{may_have_portrait, store_links};
+    use crate::artwork::ARTIST;
+    use crate::identification::Identifier;
+    use ritornel_source::{SubjectKind, SubjectLinks};
+    use ritornel_store::{InvalidationSet, WriteScope};
+
+    let (rig, release) = album();
+    let covers = covers(&rig);
+    let mbid = Id::from_bytes([11; 16]);
+    let write_req = |method| {
+        crate::WriteRequest {
+            method,
+            command: None,
+            client: None,
+        }
+        .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
+    };
+    let (artist_id, artist_uuid): (i64, Id) = rig
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id, public_uuid FROM artist ORDER BY id LIMIT 1",
+                [],
+                |row| Ok((row.get("id")?, Id::from_bytes(row.get("public_uuid")?))),
+            )?)
+        })
+        .unwrap();
+    answer(&rig.library, release, KeyKind::Names, &["folder-src"]);
+    let folder_art = store(
+        &rig,
+        &covers,
+        &offer(release, KeyKind::Names, "folder-src"),
+        png(90, [10, 140, 210]),
+    )
+    .unwrap();
+    rig.library
+        .write(write_req("test.artist_setup"), move |write| {
+            let db = write.connection();
+            db.execute(
+                "INSERT INTO artist_key (key_kind, key_value, artist_id, rev)
+                 VALUES ('mbid', ?1, ?2, ?3)",
+                (mbid.to_string(), artist_id, write.rev()),
+            )?;
+            db.execute(
+                "INSERT INTO artist_image
+                   (artist_id, kind, image_id, folder_id, path, matched_by, rev)
+                 SELECT ?1, 'portrait', id, (SELECT min(id) FROM source),
+                        'portrait.png', 'mbid', ?3
+                 FROM image WHERE public_uuid = ?2",
+                (artist_id, folder_art.as_bytes(), write.rev()),
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    store_links(
+        &rig.library,
+        "musicbrainz",
+        Identifier::given(ARTIST, &mbid.to_string()),
+        Some(SubjectLinks {
+            kind: SubjectKind::Person,
+            wikidata: None,
+            discogs: Some("88".to_owned()),
+        }),
+    )
+    .unwrap();
+
+    let people = BTreeSet::from([PersonId::MusicBrainz(mbid), PersonId::Discogs(88)]);
+    let read = || {
+        rig.library
+            .credits_snapshot(|at| at.portraits(&people, may_have_portrait))
+            .unwrap()
+    };
+
+    // Folder portrait is reused for both the MBID and verified Discogs ID without credit.
+    let shown = read();
+    for person in &people {
+        let (art, source) = &shown[person];
+        assert_eq!(*art, folder_art);
+        assert_eq!(source.credit, None);
+    }
+
+    // An explicit `override_own = 1` hide (`image_id = NULL`) suppresses the folder portrait.
+    rig.library
+        .write(write_req("test.hide_artist"), move |write| {
+            write.connection().execute(
+                "INSERT INTO artwork_display
+                   (subject_kind, subject_key, entity_id, override_own, edition_unsure,
+                    shown_at_ms, rev)
+                 VALUES ('artist_portrait', ?1, ?2, 1, 0, ?3, ?4)",
+                (
+                    artist_uuid.to_string(),
+                    artist_id,
+                    write.now_ms(),
+                    write.rev(),
+                ),
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    assert!(read().is_empty());
+
+    // Remove the hide, then mark the entity as `Other`: `may_have` still blocks reuse.
+    rig.library
+        .write(write_req("test.unhide_artist"), move |write| {
+            write.connection().execute(
+                "DELETE FROM artwork_display WHERE subject_kind = 'artist_portrait'",
+                [],
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+    assert_eq!(read().len(), 2);
+    store_links(
+        &rig.library,
+        "musicbrainz",
+        Identifier::given(ARTIST, &mbid.to_string()),
+        Some(SubjectLinks {
+            kind: SubjectKind::Other,
+            wikidata: None,
+            discogs: Some("88".to_owned()),
+        }),
+    )
+    .unwrap();
+    assert!(read().is_empty());
+}

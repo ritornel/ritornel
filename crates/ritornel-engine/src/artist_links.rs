@@ -75,6 +75,14 @@ pub fn verified_in(stored: &BTreeMap<String, StoredLinks>) -> Vec<Verified> {
     verified.collect()
 }
 
+/// The verified Discogs artist number in a stored artist-links document, if any.
+pub(crate) fn discogs_id_in(body: &str) -> Option<u64> {
+    let links: Links = serde_json::from_str(body).ok()?;
+    let value = (links.format == FORMAT).then_some(links.discogs)??;
+    let is_digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    value.parse().ok().filter(|id| *id > 0 && is_digits)
+}
+
 /// Stores what `source` said of an artist, in place of what it said before. One that it
 /// does not have is stored as one of whom nothing is known. One who is neither a person
 /// nor a group loses the portrait that they have as somebody credited.
