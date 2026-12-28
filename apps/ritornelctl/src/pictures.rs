@@ -16,7 +16,7 @@ use ritornel_client::contract::{
 use ritornel_client::{self as client, Client, local};
 
 use crate::album::album_ref;
-use crate::cli::{AlbumCoverCommand, ArtistCommand, ArtistPictureCommand, Error, ServerArgs};
+use crate::cli::{AlbumCoverCommand, ArtistPictureCommand, Error, ServerArgs};
 use crate::identification::on_same;
 use crate::server::{self, safe_text};
 
@@ -26,7 +26,7 @@ const UNREADABLE: Error =
 
 /// Which picture is meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Picture {
+pub(crate) enum Picture {
     Cover,
     Portrait,
     Header,
@@ -102,14 +102,11 @@ pub(crate) fn cover(
 }
 
 pub(crate) fn artist(
-    command: &ArtistCommand,
+    picture: Picture,
+    command: &ArtistPictureCommand,
     env: local::Env<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let (picture, command) = match command {
-        ArtistCommand::Portrait(command) => (Picture::Portrait, command),
-        ArtistCommand::Header(command) => (Picture::Header, command),
-    };
     let (act, server) = match command {
         ArtistPictureCommand::Offers(args) => (Act::Offers(&args.artist), &args.server),
         ArtistPictureCommand::Look(args) => (Act::Look(&args.artist), &args.server),
@@ -302,11 +299,7 @@ fn tile(picture: Picture, tile: &ArtworkTile) -> String {
         (Some(width), Some(height)) => format!("{width} x {height}"),
         _ => "not downloaded".to_owned(),
     });
-    for (is_so, what) in [
-        (tile.cassette_only, "a cassette's"),
-        (tile.is_automatic, "automatic"),
-        (tile.is_chosen, "chosen"),
-    ] {
+    for (is_so, what) in [(tile.is_automatic, "automatic"), (tile.is_chosen, "chosen")] {
         if is_so {
             said.push(what.to_owned());
         }
@@ -352,12 +345,12 @@ mod tests {
             "tiles": [
                 {"tileId": "own", "kind": "own", "sources": [], "width": 500, "height": 490,
                     "imageId": "image_00000000000070008000000000000002",
-                    "cassetteOnly": false, "isAutomatic": true, "isChosen": false},
+                    "isAutomatic": true, "isChosen": false},
                 {"tileId": "a1", "kind": "found", "sources": [
                     {"key": "tin", "name": "Tin", "editionUnsure": true},
                     {"key": "wax", "name": "Wax\u{1b}[2J", "editionUnsure": false,
                         "credit": "Data by Wax", "creditUrl": "https://wax.example/1"}],
-                    "cassetteOnly": true, "isAutomatic": false, "isChosen": true},
+                    "isAutomatic": false, "isChosen": true},
             ],
             "keys": [{"source": "tin", "name": "Tin", "askedBy": "release_group", "state": "there"},
                 {"source": "wax", "name": "Wax", "askedBy": "names", "state": "not_now"}],
@@ -369,7 +362,7 @@ mod tests {
             "Shows the cover that you chose.\n\
              The server does not have that picture: not asked, as the settings say.\n\n\
              own  the files, 500 x 490, automatic\n\
-             a1  Tin (may be another edition's), {wax}, not downloaded, a cassette's, chosen\n    \
+             a1  Tin (may be another edition's), {wax}, not downloaded, chosen\n    \
              Data by Wax https://wax.example/1\n\n\
              Tin, by release group: has one\n\
              Wax, by names: cannot say now, and is asked again later\n"
@@ -385,10 +378,10 @@ mod tests {
             "seen": "s",
             "tiles": [
                 {"tileId": "own", "kind": "own", "sources": [], "width": 500, "height": 490,
-                    "cassetteOnly": false, "isAutomatic": true, "isChosen": false},
+                    "isAutomatic": true, "isChosen": false},
                 {"tileId": "a1", "kind": "found", "width": 400, "height": 400, "sources": [
                     {"key": "tin", "name": "Tin", "editionUnsure": false, "credit": "Tin"}],
-                    "cassetteOnly": false, "isAutomatic": false, "isChosen": false},
+                    "isAutomatic": false, "isChosen": false},
             ],
             "keys": [{"source": "tin", "name": "Tin", "askedBy": "linked_artist",
                 "state": "not_there"}],

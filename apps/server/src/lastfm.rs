@@ -77,6 +77,9 @@ pub(crate) struct Lastfm {
     /// Why there is no client, when the credentials could not be read.
     #[cfg(feature = "lastfm")]
     problem: Option<String>,
+    /// What gave the credentials.
+    #[cfg(feature = "lastfm")]
+    set_by: ritornel_contract::SetBy,
     /// Sign-ins in progress or finished, by the ID handed out for each.
     #[cfg(feature = "lastfm")]
     sign_ins: std::sync::Mutex<std::collections::HashMap<ritornel_contract::Id, SignInSlot>>,
@@ -127,10 +130,17 @@ impl Lastfm {
     pub(crate) fn new(run: LastfmRun, data_dir: &std::path::Path) -> Self {
         #[cfg(feature = "lastfm")]
         {
+            use ritornel_contract::SetBy;
             use tracing::{debug, info, warn};
+            let is_given = run.credentials.is_some();
             let found = match run.credentials {
                 Some(credentials) => Ok(Some(credentials)),
                 None => ritornel_lastfm::ApiCredentials::find(|_| None, data_dir),
+            };
+            let set_by = match &found {
+                _ if is_given => SetBy::Environment,
+                Ok(None) => SetBy::Default,
+                Ok(Some(_)) | Err(_) => SetBy::File,
             };
             let settings = ritornel_lastfm::Settings::default();
             #[cfg(any(test, feature = "test-hooks"))]
@@ -179,6 +189,7 @@ impl Lastfm {
                 opened: AtomicBool::new(false),
                 client,
                 problem,
+                set_by,
                 sign_ins: std::sync::Mutex::default(),
                 next_sign_in_seq: std::sync::atomic::AtomicU64::new(0),
                 playing: Slots::default(),
@@ -190,6 +201,20 @@ impl Lastfm {
             wake: Notify::new(),
             opened: AtomicBool::new(false),
         }
+    }
+
+    /// How its API key and secret stand, and what gave them.
+    #[cfg(feature = "lastfm")]
+    pub(crate) fn credential(
+        &self,
+    ) -> (ritornel_contract::CredentialState, ritornel_contract::SetBy) {
+        use ritornel_contract::CredentialState;
+        let state = match (&self.client, &self.problem) {
+            (Some(_), _) => CredentialState::Set,
+            (None, Some(_)) => CredentialState::Unusable,
+            (None, None) => CredentialState::None,
+        };
+        (state, self.set_by.clone())
     }
 
     pub(crate) fn wake(&self) {
@@ -1290,37 +1315,31 @@ mod enabled {
         info!(job_id = %job.public_id, kind = %job.kind, "a job is claimed");
         loop {
             let (row, job_id) = (job.id, job.public_id);
-            let finish = |state: JobState,
-                          failure: Option<String>,
-                          summary: Option<&SyncSummary>| {
-                let finished = core.with_stores(|stores| {
-                    if let Some(summary) = summary {
-                        stores.server().save_progress(row, summed(summary))?;
+            let finish =
+                |state: JobState, failure: Option<String>, summary: Option<&SyncSummary>| {
+                    let finished = crate::jobs::until_saved(core, job_id, "a job's end", || {
+                        core.with_stores(|stores| {
+                            if let Some(summary) = summary {
+                                stores.server().save_progress(row, summed(summary))?;
+                            }
+                            stores.server().finish_job(row, state, failure.clone())
+                        })
+                    });
+                    let Some(job) = finished else { return };
+                    match &job.error {
+                        Some(failure) if job.state == JobState::Failed => warn!(
+                            job_id = %job_id,
+                            error = %failure,
+                            "a Last.fm sync failed: the next import tries again"
+                        ),
+                        _ => info!(
+                            job_id = %job_id,
+                            state = job.state.as_str(),
+                            "a job ended"
+                        ),
                     }
-                    stores.server().finish_job(row, state, failure)
-                });
-                match finished {
-                    Some(Ok(job)) => {
-                        match &job.error {
-                            Some(failure) if job.state == JobState::Failed => warn!(
-                                job_id = %job_id,
-                                error = %failure,
-                                "a Last.fm sync failed: the next import tries again"
-                            ),
-                            _ => info!(
-                                job_id = %job_id,
-                                state = job.state.as_str(),
-                                "a job ended"
-                            ),
-                        }
-                        core.publish_job(&job);
-                    }
-                    Some(Err(failed)) => {
-                        error!(job_id = %job_id, error = %failed, "a job's end could not be saved")
-                    }
-                    None => {}
-                }
-            };
+                    core.publish_job(&job);
+                };
             let cancel = match crate::jobs::cancel_handle(core, row, shutdown) {
                 Some(Ok(cancel)) => cancel,
                 Some(Err(failed)) => {
@@ -1513,27 +1532,26 @@ mod enabled {
                             );
                             // A full sync asked for while this one ran: the job
                             // reads the whole history again rather than end.
-                            let ended = core.with_stores(|stores| {
-                                stores.server().save_progress(row, summed(&summary))?;
-                                stores.server().finish_succeeded_job(row, &job.params_json)
-                            });
+                            let ended =
+                                crate::jobs::until_saved(core, job_id, "a job's end", || {
+                                    core.with_stores(|stores| {
+                                        stores.server().save_progress(row, summed(&summary))?;
+                                        stores.server().finish_succeeded_job(row, &job.params_json)
+                                    })
+                                });
                             match ended {
-                                Some(Ok(Ok(job))) => {
+                                Some(Ok(job)) => {
                                     info!(job_id = %job_id, state = job.state.as_str(), "a job ended");
                                     core.publish_job(&job);
                                     return;
                                 }
-                                Some(Ok(Err(upgraded))) => {
+                                Some(Err(upgraded)) => {
                                     info!(
                                         job_id = %job_id,
                                         "a full sync was asked for while this one ran: it reads \
                                          the whole history now"
                                     );
                                     job.params_json = upgraded;
-                                }
-                                Some(Err(failed)) => {
-                                    error!(job_id = %job_id, error = %failed, "a job's end could not be saved");
-                                    return;
                                 }
                                 None => return,
                             }

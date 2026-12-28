@@ -3077,14 +3077,32 @@ impl crate::History<'_> {
     /// plays lies above them. The server marks the rebuild before it derives
     /// any play under a new rule, so plays are mixed further in only while
     /// the mark is set.
+    ///
+    /// Should that ever not hold, [`any_play_needs_rebuild`](Self::any_play_needs_rebuild)
+    /// finds it after the next scan.
     pub fn history_needs_rebuild(&self) -> Result<bool, Error> {
+        self.plays_need_rebuild(
+            "AND id IN ((SELECT min(id) FROM play_event), (SELECT max(id) FROM play_event)))
+             OR (SELECT history_rebuild_pending FROM library_meta WHERE id = 1)",
+        )
+    }
+
+    /// As [`history_needs_rebuild`](Self::history_needs_rebuild), looking at
+    /// every play: too slow for a start. It is false where a rebuild is
+    /// marked: that one runs now, or failed and is left to the next start.
+    pub fn any_play_needs_rebuild(&self) -> Result<bool, Error> {
+        self.plays_need_rebuild(
+            ") AND NOT (SELECT history_rebuild_pending FROM library_meta WHERE id = 1)",
+        )
+    }
+
+    fn plays_need_rebuild(&self, rest: &str) -> Result<bool, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM play_event
-                                WHERE id IN ((SELECT min(id) FROM play_event),
-                                             (SELECT max(id) FROM play_event))
-                                  AND (play_rule_version <> ?1 OR grouper_version <> ?2))
-                   OR (SELECT history_rebuild_pending FROM library_meta WHERE id = 1)",
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM play_event
+                                    WHERE (play_rule_version <> ?1 OR grouper_version <> ?2) {rest}"
+                ),
                 [PlayRule::CURRENT.version, derive::GROUPER_VERSION],
                 |row| row.get(0),
             )?)

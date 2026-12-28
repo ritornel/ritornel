@@ -9,7 +9,7 @@ use std::fmt;
 use ritornel_contract::{ArtworkSource, ArtworkSubject, ArtworkTarget};
 use ritornel_domain::artwork::{ArtworkRole, KeyKind, OwnArt, Picture, may_show};
 use ritornel_domain::identify::Identifier;
-use ritornel_store::{InvalidationSet, WriteScope, small_own_cover};
+use ritornel_store::{InvalidationSet, WriteScope, folder_portrait, small_own_cover};
 use rusqlite::{Connection, OptionalExtension, named_params};
 
 use crate::artist_ids::tagged;
@@ -201,10 +201,7 @@ impl SubjectRow {
     pub(crate) fn own_image(self, connection: &Connection) -> Result<Option<i64>, Error> {
         let sql = match self.role {
             ArtworkRole::Cover => "SELECT display_image_id AS image FROM release WHERE id = ?1",
-            ArtworkRole::Portrait => {
-                "SELECT image_id AS image FROM artist_image
-                 WHERE artist_id = ?1 AND kind = 'portrait'"
-            }
+            ArtworkRole::Portrait => concat!("SELECT ", folder_portrait!("?1"), " AS image"),
             ArtworkRole::Header | ArtworkRole::Person => return Ok(None),
         };
         let own = connection
@@ -1173,7 +1170,7 @@ pub(crate) fn hide_person(write: &Write<'_>, person: PersonId) -> Result<(), Err
 
 /// The artists that a picture is wanted for: see [`Catalog::artwork_wanted`].
 fn artists_wanted(connection: &Connection, role: ArtworkRole) -> Result<Vec<i64>, Error> {
-    let mut wanted = connection.prepare_cached(
+    let mut wanted = connection.prepare_cached(concat!(
         "SELECT a.id FROM artist a
          LEFT JOIN (
            SELECT s.artist_id, sum(r.plays) AS plays, max(r.added_at_ms) AS added_at_ms
@@ -1183,10 +1180,11 @@ fn artists_wanted(connection: &Connection, role: ArtworkRole) -> Result<Vec<i64>
            AND NOT EXISTS (
              SELECT 1 FROM artwork_display d
              WHERE d.subject_kind = ?1 AND d.entity_id = a.id AND d.override_own = 1)
-           AND (?1 <> 'artist_portrait' OR NOT EXISTS (
-             SELECT 1 FROM artist_image ap WHERE ap.artist_id = a.id AND ap.kind = 'portrait'))
-         ORDER BY coalesce(own.plays, 0) DESC, own.added_at_ms DESC, a.id DESC",
-    )?;
+           AND (?1 <> 'artist_portrait' OR ",
+        folder_portrait!("a.id"),
+        " IS NULL)
+         ORDER BY coalesce(own.plays, 0) DESC, own.added_at_ms DESC, a.id DESC"
+    ))?;
     let wanted = wanted.query_map((role.name(), discography::APPEARS_ON), |row| row.get("id"))?;
     Ok(wanted.collect::<Result<_, _>>()?)
 }

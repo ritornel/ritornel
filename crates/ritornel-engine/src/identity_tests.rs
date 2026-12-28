@@ -335,6 +335,97 @@ fn hex(id: ritornel_contract::Id) -> String {
     id.as_bytes().iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// Changes stored rows as no call does, to reach a state in one step.
+fn change(rig: &Rig, sql: &'static str) {
+    let request = WriteRequest {
+        method: "test.change",
+        command: None,
+        client: None,
+    };
+    let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+    rig.library
+        .write(scoped, move |write| {
+            write.connection().execute_batch(sql)?;
+            Ok(String::new())
+        })
+        .unwrap();
+}
+
+/// Two albums, the second of which has a file marked for review, and a loose file.
+fn marked() -> Rig {
+    let mut rig = Rig::new();
+    rig.put(ON_ALBUM, "a.m4a");
+    rig.put(COMPILATION, "b.compilation.flac");
+    rig.put("Elsewhere/another.ogg", "a.retagged.ogg");
+    rig.scan();
+    rig
+}
+
+const MISSING: &str = "UPDATE source_item SET missing_since_ms = 1
+    WHERE id IN (SELECT source_item_id FROM placement WHERE needs_review = 1)";
+const RETIRED: &str = "UPDATE source_item SET retired_at_ms = 1
+    WHERE id IN (SELECT source_item_id FROM placement WHERE needs_review = 1)";
+
+#[test]
+fn empty_review_reads_no_tags() {
+    let rig = scanned();
+    change(&rig, "UPDATE source_item_facts SET claims_json = '{}'");
+    assert!(rig.library.load().is_err(), "these tags cannot be read");
+    let review = rig.library.review().unwrap();
+    assert_eq!((review.causes, review.reviews), (vec![], vec![]));
+    assert_eq!(i64::try_from(review.library_revision), Ok(rig.revision()));
+}
+
+#[test]
+fn review_lists_marked_files_until_they_are_retired() {
+    let rig = marked();
+    let listed = || {
+        let reviews = rig.library.review().unwrap().reviews;
+        let paths = reviews.into_iter().map(|review| review.file.path);
+        paths.collect::<Vec<_>>()
+    };
+    assert_eq!(listed(), [COMPILATION]);
+    // One that is offline is in force still.
+    change(&rig, MISSING);
+    assert_eq!(listed(), [COMPILATION]);
+    change(&rig, RETIRED);
+    assert!(listed().is_empty());
+}
+
+#[test]
+fn stats_count_what_files_in_force_became() {
+    let rig = marked();
+    let held = || {
+        let stats = rig.library.stats().unwrap();
+        let decisions: u64 = stats.decisions.iter().map(|count| count.count).sum();
+        [
+            stats.release_groups,
+            stats.releases,
+            stats.recordings,
+            stats.tracks,
+            stats.loose_tracks,
+            stats.artists,
+            stats.needs_review,
+            decisions,
+        ]
+    };
+    assert_eq!(held(), [2, 2, 3, 3, 1, 3, 1, 3]);
+    change(&rig, MISSING);
+    assert_eq!(held(), [2, 2, 3, 3, 1, 3, 1, 3]);
+    // The compilation, its song and its track become the album's.
+    change(
+        &rig,
+        "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+         SELECT max(release_id), 'release', min(release_id), 1 FROM track
+         UNION ALL SELECT max(id), 'track', min(id), 1 FROM track WHERE release_id IS NOT NULL
+         UNION ALL SELECT max(recording_id), 'recording', min(recording_id), 1
+           FROM track WHERE release_id IS NOT NULL",
+    );
+    assert_eq!(held(), [1, 1, 2, 2, 1, 2, 1, 3]);
+    change(&rig, RETIRED);
+    assert_eq!(held(), [1, 1, 2, 2, 1, 2, 0, 2]);
+}
+
 #[test]
 fn an_earlier_policy_is_updated_at_the_next_scan() {
     let mut rig = Rig::new();
@@ -2125,7 +2216,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .unwrap();
     assert_eq!(dry, 0);
 
-    // 2. Release regrouping: give L2 the same release_group_mbid as L1 so L2
+    // 2. Release regrouping: give L2 a song and the release_group_mbid of L1 so L2
     //    regroups automatically into edited G1. G1 survives with its edit, and
     //    rec2's rating and play stay intact.
     rig.library
@@ -2160,6 +2251,14 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                     .map(|cl| cl.value)
                     .unwrap();
                 let mut claims = crate::resolver_task::claims_for_revision(c, second_rev)?;
+                // It has another version of the first one's song.
+                let first = crate::resolver_task::claims_for_revision(c, first_rev)?;
+                let is_title = |cl: &ritornel_domain::extract::Claim| cl.name == "title";
+                claims.retain(|cl| !is_title(cl));
+                claims.extend(first.into_iter().filter(is_title).map(|mut cl| {
+                    cl.value.push_str(" (Second)");
+                    cl
+                }));
                 claims.push(ritornel_domain::extract::Claim {
                     identifier: true,
                     scope: ritornel_domain::extract::Scope::ReleaseGroup,

@@ -93,7 +93,7 @@ impl AlbumProgress {
 
     /// Whether each is still to be asked about the album, in the same order. No
     /// edition can be asked for where no release names any, nor is to.
-    pub(super) fn outstanding(&self) -> impl Iterator<Item = bool> {
+    pub(crate) fn outstanding(&self) -> impl Iterator<Item = bool> {
         let releases = self.releases;
         let may_name = releases.word == Word::Counts || releases.is_left;
         let of_editions = self
@@ -101,12 +101,6 @@ impl AlbumProgress {
             .iter()
             .map(move |side| side.is_left && may_name);
         [releases.is_left].into_iter().chain(of_editions)
-    }
-
-    /// Whether anything more about the album can be asked right now.
-    pub(crate) fn is_due(&self) -> bool {
-        let is_due = |side: &Side| side.is_left && side.reach == Reach::Now;
-        is_due(&self.releases) || self.names_editions() && self.editions.iter().any(is_due)
     }
 }
 
@@ -170,30 +164,28 @@ mod tests {
         let open = side(Word::None, true, Reach::Now);
         let tried = side(Word::None, true, Reach::Later);
         let table = [
-            // The release, the editions, what is told of them, and whether
-            // anything can be asked now.
-            (is_in, open, [Fetched, Waiting], true),
-            (is_in, tried, [Fetched, Failed], false),
-            (is_in, is_in, [Fetched, Fetched], false),
-            (is_in, is_old, [Fetched, Fetched], true),
-            (is_in, is_absent, [Fetched, Absent], false),
-            (is_in, is_unreadable, [Fetched, Unreadable], false),
-            (is_to_come, open, [Waiting, Waiting], true),
-            (is_to_come, tried, [Waiting, Failed], true),
-            (is_old, open, [Fetched, Waiting], true),
-            (is_old, is_old, [Fetched, Fetched], true),
-            (has_failed, open, [Failed, Blocked], false),
-            (has_failed, tried, [Failed, Blocked], false),
-            (is_old_and_failed, open, [Fetched, Blocked], false),
-            (is_old_and_failed, is_old, [Fetched, Fetched], false),
-            (is_absent, open, [Absent, Blocked], false),
-            (is_unreadable, open, [Unreadable, Blocked], false),
+            // The release, the editions, and what is told of them.
+            (is_in, open, [Fetched, Waiting]),
+            (is_in, tried, [Fetched, Failed]),
+            (is_in, is_in, [Fetched, Fetched]),
+            (is_in, is_old, [Fetched, Fetched]),
+            (is_in, is_absent, [Fetched, Absent]),
+            (is_in, is_unreadable, [Fetched, Unreadable]),
+            (is_to_come, open, [Waiting, Waiting]),
+            (is_to_come, tried, [Waiting, Failed]),
+            (is_old, open, [Fetched, Waiting]),
+            (is_old, is_old, [Fetched, Fetched]),
+            (has_failed, open, [Failed, Blocked]),
+            (has_failed, tried, [Failed, Blocked]),
+            (is_old_and_failed, open, [Fetched, Blocked]),
+            (is_old_and_failed, is_old, [Fetched, Fetched]),
+            (is_absent, open, [Absent, Blocked]),
+            (is_unreadable, open, [Unreadable, Blocked]),
         ];
-        for (releases, editions, states, is_due) in table {
+        for (releases, editions, states) in table {
             let editions = vec![editions];
             let progress = AlbumProgress { releases, editions };
             assert_eq!(progress.states(), states, "{progress:?}");
-            assert_eq!(progress.is_due(), is_due, "{progress:?}");
         }
         // What only the listener can change is said whatever the release is.
         for (reach, state) in [(Reach::NoToken, NoToken), (Reach::Refused, TokenRefused)] {
@@ -210,6 +202,5 @@ mod tests {
             editions: vec![off],
         };
         assert_eq!(progress.states(), [LookupsOff, LookupsOff]);
-        assert!(!progress.is_due());
     }
 }

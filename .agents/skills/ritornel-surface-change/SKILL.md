@@ -62,7 +62,7 @@ Every RPC method, event, permission, route constant, and wire type lives in `cra
 ## 3. CLI flags, `config.toml`, and runtime settings
 
 1. **Preserve resolution order** in `apps/server/src/config.rs`: CLI flag -> `RITORNEL_*` environment variable -> `config.toml` -> default. Keep `#[serde(deny_unknown_fields)]` on `config.toml` so typos fail loudly.
-2. **Track provenance (`Origin` / `SetBy`):** If the setting is surfaced via `server.settings` or `library.settings`, wire it through `crates/ritornel-contract/src/settings.rs`, `apps/server/src/dispatch/settings.rs`, and `apps/ritornelctl/src/settings.rs`, and regenerate the contract (`mise run contract`).
+2. **Track provenance (`Origin` / `SetBy`):** If the setting is surfaced via `server.settings`, wire it through `crates/ritornel-contract/src/settings.rs`, `apps/server/src/dispatch/settings.rs`, and `apps/ritornelctl/src/settings.rs`, and regenerate the contract (`mise run contract`).
 3. **Keep `ritornelctl` strictly client-side:** `apps/ritornelctl` talks only through `ritornel-client` and never opens SQLite directly (`scripts/check-deps.py`). Keep `--json` and error outputs stable for scripts.
 4. **Update docs:** Update the configuration table and settings rules in [`docs/internals/server.md`](../../../docs/internals/server.md) (and [`docs/internals/platforms.md`](../../../docs/internals/platforms.md) if platform-specific).
 

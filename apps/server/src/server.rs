@@ -60,7 +60,7 @@ async fn probe_encoders() -> Vec<EncoderId> {
 /// do that with.
 pub(crate) const DEFAULT_NAME: &str = "Ritornel server";
 
-/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`].
+/// Runs [`Core::abandon`] when a server is dropped without [`Server::stop`], or fails to start.
 /// After a clean stop the shutdown steps are idempotent no-ops.
 #[derive(Debug)]
 struct Transports(Arc<Core>);
@@ -353,7 +353,9 @@ impl Server {
         };
         let policy = Arc::new(run.identification.policy()?);
         let policies = run.artwork.policies()?;
-        let providers = Providers::new(&run, Arc::clone(&policy), &policies)
+        let stored = store.provider_settings()?;
+        let root = dir.root().to_owned();
+        let providers = Providers::new(&run, Arc::clone(&policy), &policies, stored, root)
             .with_lastfm(run.lastfm, dir.root());
         #[cfg(feature = "transcode")]
         let transcodes = Arc::new(Transcodes {
@@ -419,6 +421,8 @@ impl Server {
                  tokens, and renderer streams"
             );
         }
+        // From here on a start that fails tells what it started to end.
+        let transports = Transports(Arc::clone(&core));
         // Before any job is claimed: a run of a device that an earlier run of
         // the server left open is closed first.
         #[cfg(feature = "portable-sync")]
@@ -438,7 +442,7 @@ impl Server {
         background.spawn(crate::reconciler::run(Arc::clone(&core), policy));
         background.spawn(crate::artwork::looks(Arc::clone(&core)));
         background.spawn(crate::artwork::follow(Arc::clone(&core)));
-        background.spawn(crate::lookup_hints::run(Arc::clone(&core)));
+        background.spawn(crate::provider_hints::run(Arc::clone(&core)));
 
         // The server answers, so a client may be told where it is.
         let server_json = ServerJson::publish(
@@ -450,7 +454,7 @@ impl Server {
         Ok(Self {
             #[cfg(feature = "transcode")]
             transcodes,
-            transports: Transports(Arc::clone(&core)),
+            transports,
             worker,
             playback,
             scrobbler,
@@ -796,7 +800,8 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|failed| Error::Runtime(std::io::Error::other(failed)))
 }
 
-/// The write request of a rebuild of the history at startup.
+/// The write request of a rebuild of the history that the server runs on its
+/// own: at a start, or after a scan.
 const HISTORY_REBUILD: ritornel_engine::WriteRequest = ritornel_engine::WriteRequest {
     method: "history.rebuild",
     command: None,
@@ -825,6 +830,23 @@ fn history_rule(library: &ritornel_engine::LibraryStore, steps: &Steps) -> Resul
         )
         .map_err(Error::Library)
         .map(|done| info!(%done, "history is derived again under the play rule in force"))
+}
+
+/// Looks at every play, as a start does not, and derives them again if any
+/// was judged by another rule. The worker calls it after each scan. Nothing
+/// is begun once the server `is_stopping`, as a stop would wait for it, and
+/// for a rebuild that may be minutes.
+pub(crate) fn recheck_plays(
+    library: &ritornel_engine::LibraryStore,
+    is_stopping: impl Fn() -> bool,
+) -> Result<(), ritornel_engine::Error> {
+    let history = library.history();
+    if is_stopping() || !history.any_play_needs_rebuild()? || is_stopping() {
+        return Ok(());
+    }
+    warn!("plays that a start would have missed are derived again");
+    history.rebuild_history(HISTORY_REBUILD, false, |_| String::new())?;
+    Ok(())
 }
 
 /// Catches up any unprojected catalog writes (`projected_catalog_revision <
@@ -1026,34 +1048,26 @@ mod tests {
         server.await.unwrap().stop().await.unwrap();
     }
 
-    /// The first start after an upgrade derives what another build left. The
-    /// next looks at no file and no play but the first and last: it leaves
-    /// alone a file's facts and a play that no build leaves so.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn start_on_current_marks_checks_no_file_or_play() {
+    /// Opening a library, which migrates it, and backing it up leave the
+    /// marks as another build made them, whatever the clock says.
+    #[test]
+    fn opened_and_restored_libraries_keep_marks_of_another_build() {
         let scratch = Scratch::new();
         let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
-        let library = left_by_another_build(&data, &root);
-        let count = |of: &str| -> i64 {
-            let sql = format!("SELECT count(*) FROM {of}");
-            library.query_row(&sql, [], |row| row.get(0)).unwrap()
-        };
-        start_and_stop(&data).await;
-        let (stale_play, stale_facts) = (
-            "play_event WHERE grouper_version = 1",
-            "source_item_facts WHERE extractor_version = 1",
+        drop(left_by_another_build(&data, &root));
+        opened(&data).close().unwrap();
+        let path = data.join("library.db");
+        let copy = scratch.path().join("copy.db");
+        let copied = ritornel_engine::backup::copy_online_library(&path, &copy, 0).unwrap();
+        assert_ne!(
+            copied,
+            ritornel_engine::backup::OnlineLibraryBackup::Settling
         );
-        assert_eq!((count(stale_play), count(stale_facts)), (0, 0));
-        library
-            .execute_batch(
-                "UPDATE source_item_facts SET extractor_version = 1
-                   WHERE revision_id = (SELECT min(revision_id) FROM source_item_facts);
-                 UPDATE play_event SET grouper_version = 1
-                   WHERE id = (SELECT min(id) + 1 FROM play_event);",
-            )
-            .unwrap();
-        start_and_stop(&data).await;
-        assert_eq!((count(stale_play), count(stale_facts)), (1, 1));
+        std::fs::rename(&copy, &path).unwrap();
+        let library = opened(&data);
+        assert!(!library.catalog_is_current().unwrap());
+        assert!(library.history().history_needs_rebuild().unwrap());
+        library.close().unwrap();
     }
 
     /// A start cut off once the catalog has caught up, which derives plays

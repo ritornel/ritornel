@@ -39,16 +39,16 @@ const WHEN_MARKED: &[&str] = &[
     "crates/ritornel-catalog/src/artwork_store.rs write_artwork",
     "crates/ritornel-catalog/src/covers/mod.rs remember_image_colors",
     "crates/ritornel-catalog/src/credit_store.rs write_credits",
+    "crates/ritornel-catalog/src/curation_store.rs answer_with",
     "crates/ritornel-catalog/src/curation_store.rs confirm",
     "crates/ritornel-catalog/src/curation_store.rs decline",
-    "crates/ritornel-catalog/src/curation_store.rs keep_apart",
     "crates/ritornel-catalog/src/curation_store.rs set_metadata_edit",
     "crates/ritornel-catalog/src/curation_store.rs undo",
     "crates/ritornel-catalog/src/curation_store.rs withdraw_metadata_edit",
     "crates/ritornel-catalog/src/identification_store.rs write_decisions",
     "crates/ritornel-catalog/src/lookup_store.rs keep_replies",
-    "crates/ritornel-catalog/src/lookup_store.rs set_lookups",
     "crates/ritornel-catalog/src/match_decisions.rs decide",
+    "crates/ritornel-catalog/src/reconciliation.rs reconcile",
     "crates/ritornel-catalog/src/scan_store.rs add_source",
     "crates/ritornel-catalog/src/scan_store.rs mark_missing",
     "crates/ritornel-catalog/src/scan_store.rs record_sidecars",
@@ -487,22 +487,7 @@ fn writes_invalidate_search_when_they_change_it() {
             .unwrap();
     });
 
-    // 5. Lookups & settings (`library.setSettings`, `curation.lookup`).
-    assert_clean("library.setSettings", &mut || {
-        library
-            .set_lookups(
-                WriteRequest {
-                    method: "library.setSettings",
-                    command: None,
-                    client: None,
-                },
-                true,
-                |rev| rev.to_string(),
-            )
-            .unwrap();
-    });
-
-    // 6. Curation decision before projection (`library.editMetadata` write itself
+    // 5. Curation decision before projection (`library.editMetadata` write itself
     //    is `.search_when_marked()` because it only writes `curation_decision` and
     //    advances `catalog_revision`; `set_metadata_edit` then synchronously runs
     //    `catalog.project`, which invalidates and updates search below).

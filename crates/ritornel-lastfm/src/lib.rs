@@ -50,6 +50,12 @@ pub use source::LastfmSource;
 /// version and nothing about whoever runs it.
 pub const USER_AGENT: &str = concat!("ritornel/", env!("CARGO_PKG_VERSION"));
 
+/// Where Last.fm's web service is, as `scrobl` has it.
+pub const BASE_URL: &str = "https://ws.audioscrobbler.com/2.0/";
+
+/// The least time between two requests, which is `scrobl`'s default.
+pub const PACE: Duration = Duration::from_secs(1);
+
 /// How this crate talks to Last.fm. The defaults are for the real service;
 /// the tests shrink them.
 #[derive(Debug, Clone)]
@@ -57,8 +63,7 @@ pub struct Settings {
     /// For tests alone: a loopback address to send everything to instead
     /// of Last.fm. `scrobl` refuses any other.
     pub base_url: Option<String>,
-    /// The least time between two requests. One second, `scrobl`'s
-    /// default.
+    /// The least time between two requests: [`PACE`].
     pub min_interval: Duration,
     /// A span in which Last.fm counts more scrobbles than this is halved,
     /// unless it is one second.
@@ -78,7 +83,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             base_url: None,
-            min_interval: Duration::from_secs(1),
+            min_interval: PACE,
             chunk: 5_000,
             page_size: 200,
             recent_s: 14 * 86_400,

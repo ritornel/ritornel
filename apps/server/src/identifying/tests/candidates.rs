@@ -56,6 +56,8 @@ fn listed() -> Value {
 /// The same as a search has them.
 fn found() -> Value {
     let mut listed = listed();
+    listed["count"] = listed["release-count"].take();
+    listed["offset"] = listed["release-offset"].take();
     for release in listed["releases"].as_array_mut().unwrap() {
         let group = release["release-group"].as_object_mut().unwrap();
         group.remove("secondary-types");
@@ -243,12 +245,11 @@ async fn nothing_is_asked_while_lookups_are_off() {
     rig.settled().await;
     let asked = rig.asked().len();
     rig.restart(false).await;
-    for (method, params, why) in [
-        (SEARCH, json!({"releaseId": rig.release()}), "searched for"),
-        (EDITIONS, rig.of_group(GROUP), "editions"),
+    for (method, params) in [
+        (SEARCH, json!({"releaseId": rig.release()})),
+        (EDITIONS, rig.of_group(GROUP)),
     ] {
         let refused = rig.ask(method, params).await.unwrap_err();
-        assert!(refused.message.contains(why), "{refused}");
         assert_eq!(refused.kind(), ErrorCode::Unavailable, "{method}");
         assert_eq!(refused.reason(), Some(ErrorReason::LookupsOff), "{method}");
     }
@@ -326,6 +327,7 @@ async fn album_without_a_log_is_suggested_by_its_name() {
     assert_eq!(decision.step.as_deref(), Some("search"));
     let list = rig.call("identification.list", json!({}));
     assert_eq!(list["identifications"][0]["state"], "review");
+    assert_eq!(list["identifications"][0]["reason"], "short_release");
     let filter = json!({"version": 1, "where": {"type": "match", "state": "review"}});
     let page = rig.call("albums.list", json!({ "filter": filter }));
     assert_eq!(page["total"], 1);
@@ -355,7 +357,7 @@ async fn cooldown_does_not_shorten_the_wait_of_what_failed() {
     rig.fake.reply(DISC, 400, "bad");
     rig.start();
     rig.settled().await;
-    let failed = rig.waits_until().unwrap();
+    let failed = plan(&rig.core, &policy("")).unwrap().asks_at.unwrap();
     let until = Instant::now() + Duration::from_secs(120);
     let waits_with = |until| {
         lock(&rig.core.reconciler().availability)
@@ -448,12 +450,7 @@ async fn outage_and_pause_go_before_a_cooldown() {
         }
         rig.start();
         rig.asked_times(1).await;
-        let pause = |on| {
-            let paused = rig
-                .core
-                .with_stores(|stores| stores.server().pause_provider(Some("musicbrainz"), on));
-            paused.unwrap().unwrap();
-        };
+        let pause = |on| crate::testing::pause(&rig.core, Some("musicbrainz"), on);
         pause(is_paused);
         drop(held);
         rig.settled().await;
@@ -483,5 +480,42 @@ async fn cooled_search_leaves_unasked_albums_pending() {
     assert!(rig.stored().is_empty());
     rig.pass_time(Duration::from_secs(121)).await;
     until("search resumed", || !rig.stored().is_empty()).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn nearest_release_stays_unmatched_and_compares_offline() {
+    let mut rig = Rig::with("search.on = true", |music| write_untagged(music, &[ALBUM]));
+    let mut editions = listed();
+    // The second edition contains the same disc plus a bonus disc. Both
+    // must differ or the intact disc qualifies for a set suggestion.
+    for release in editions["releases"].as_array_mut().unwrap() {
+        release["media"][0]["tracks"][0]["length"] = json!(52_000);
+    }
+    rig.fake.search(&found());
+    rig.fake.album(GROUP, &editions);
+    rig.start();
+    rig.settled().await;
+    let params = json!({"releaseId": rig.release()});
+    let list = rig.call("identification.list", params.clone());
+    let row = &list["identifications"][0];
+    assert_eq!(row["state"], "unmatched");
+    assert_eq!(row["near"]["delta"], "Track 1 · -51 s");
+    assert!(row.get("matched").is_none());
+    let choose = json!({
+        "releaseId": rig.release(), "seen": row["seen"], "mode": "accept",
+        "named": row["near"]["candidate"]["edition"],
+        "commandId": CommandId::from(Id::from_bytes([0x91; 16])),
+    });
+    let error = rig.ask("identification.choose", choose).await.unwrap_err();
+    assert_eq!(error.data.code, ErrorCode::Invalid);
+    let asked = rig.asked();
+    rig.restart(false).await;
+    let compared = rig.ask(COMPARE, params).await.unwrap();
+    assert_eq!(compared["nearDelta"], row["near"]["delta"]);
+    let first = &compared["comparisons"][0];
+    assert_eq!(first["candidate"], row["near"]["candidate"]);
+    assert_eq!(first["rows"][0]["lengthDeltaMs"], -51_000);
+    assert_eq!(rig.asked(), asked);
     rig.stop().await;
 }

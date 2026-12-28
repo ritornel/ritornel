@@ -17,7 +17,6 @@ use tokio::sync::watch as tokio_watch;
 use tracing::debug;
 
 use super::{Core, Stores};
-use crate::artwork::look_at;
 
 /// How many missing-colour pictures are fetched per background colour-fill
 /// page.
@@ -93,9 +92,6 @@ impl Core {
                 .ok_or_else(|| not_found("artist"))?;
             page.dominant_color =
                 self.dominant_color(stores, library, page.artist.image_id.map(Into::into));
-            if !page.artist.portrait || page.header_image_id.is_none() {
-                look_at(self, page.artist.artist_id.into());
-            }
             Ok(page)
         })
     }
@@ -137,9 +133,6 @@ impl Core {
                 .ok_or_else(|| not_found("album"))?;
             page.dominant_color =
                 self.dominant_color(stores, library, page.tile.image_id.map(Into::into));
-            if page.tile.image_id.is_none() {
-                look_at(self, page.release_id.into());
-            }
             Ok(page)
         })
     }

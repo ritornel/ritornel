@@ -115,10 +115,12 @@ const MAX_LINK_BYTES: u64 = 64 * 1024;
 fn link_of(args: &JoinArgs, stdin: &mut dyn BufRead) -> Result<String, Error> {
     let link = match (&args.link, &args.link_file) {
         (Some(link), _) => link.clone(),
-        (None, Some(path)) if path == Path::new("-") => first_line(stdin)?,
+        (None, Some(path)) if path == Path::new("-") => {
+            first_line(stdin).map_err(Error::LinkFile)?
+        }
         (None, Some(path)) => {
             let file = std::fs::File::open(path).map_err(Error::LinkFile)?;
-            first_line(&mut BufReader::new(file))?
+            first_line(&mut BufReader::new(file)).map_err(Error::LinkFile)?
         }
         (None, None) => String::new(),
     };
@@ -130,9 +132,9 @@ fn link_of(args: &JoinArgs, stdin: &mut dyn BufRead) -> Result<String, Error> {
 
 /// The first line that says something, so that one pasted at a terminal is
 /// taken once it is entered. Empty if there is none.
-fn first_line(from: &mut dyn BufRead) -> Result<String, Error> {
+pub(crate) fn first_line(from: &mut dyn BufRead) -> std::io::Result<String> {
     for line in from.take(MAX_LINK_BYTES).lines() {
-        let line = line.map_err(Error::LinkFile)?;
+        let line = line?;
         if !line.trim().is_empty() {
             return Ok(line);
         }
@@ -222,7 +224,6 @@ fn render_status(status: &LinkStatus) -> String {
             ("Routes", routes.join(", ")),
         ];
         facts.extend(reach(hub));
-        facts.push(("Awake", render_awake(status)));
         text += &server::facts(&facts);
     } else {
         text += &server::facts(&[("Role", status.role.as_str().to_owned())]);
@@ -249,9 +250,7 @@ fn render_status(status: &LinkStatus) -> String {
             text += &server::facts(&[("Satellite", line)]);
         }
     }
-    if status.hub.is_none() {
-        text += &server::facts(&[("Awake", render_awake(status))]);
-    }
+    text += &server::facts(&[("Awake", render_awake(status))]);
     text
 }
 

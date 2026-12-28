@@ -377,20 +377,30 @@ fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
 
 #[test]
 fn plays_of_two_rules_need_a_rebuild() {
-    let other = PlayRule {
-        version: PlayRule::CURRENT.version + 1,
+    let rule = |version| PlayRule {
+        version,
         ..PlayRule::CURRENT
     };
-    let (now, then) = (PlayRule::CURRENT, other);
-    for rules in [[then, now, now], [now, now, then]] {
+    let now = PlayRule::CURRENT;
+    let (older, newer) = (rule(now.version - 1), rule(now.version + 1));
+    // A start looks at the first and the last play, and a scan at every one.
+    for (rules, start_sees) in [
+        ([older, now, now], true),
+        ([now, now, older], true),
+        ([newer, now, now], true),
+        ([now, now, newer], true),
+        ([now, older, now], false),
+    ] {
         let at = library();
         for (n, rule) in (1_u8..).zip(rules) {
             let start = T0 + i64::from(n) * 5 * MINUTE;
             at.send(&at.listen(n, 0, start, 180_000), rule);
         }
-        assert!(at.library.history().history_needs_rebuild().unwrap());
+        let history = at.library.history();
+        assert_eq!(history.history_needs_rebuild().unwrap(), start_sees);
+        assert!(history.any_play_needs_rebuild().unwrap());
         at.rebuild(PlayRule::CURRENT, false);
-        assert!(!at.library.history().history_needs_rebuild().unwrap());
+        assert!(!history.any_play_needs_rebuild().unwrap());
     }
 }
 

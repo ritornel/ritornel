@@ -35,12 +35,14 @@ const _: () = assert!(ritornel_store::NORMALIZER_VERSION == NORMALIZER_VERSION);
 
 pub(crate) use evidence::{
     EvidenceCache, EvidenceKey, InRamDisc, StoredValue, disagree, evidence_key, file_value, method,
-    paths_of, read_discs, read_discs_of,
+    paths_of, preview_shown, read_discs, read_discs_of,
 };
 pub(crate) use plan::Plan;
 #[cfg(feature = "test-helpers")]
 pub use plan::StagedPlan;
-pub(crate) use resident::{Shown, load_files, load_in, reset_answers_for_undo};
+pub(crate) use resident::{
+    ResidentCatalog, Shown, load_files, load_in, reset_answers_for_undo, without_sets_of,
+};
 pub use resident::{claims_for_revision, facts_upsert};
 pub(crate) use worker::ResolverHandle;
 use worker::{ExplicitMode, INTERACTIVE_WAIT_TIMEOUT};
@@ -157,21 +159,6 @@ pub(crate) fn revision(connection: &Connection) -> Result<u64, Error> {
     Ok(unsigned(watermarks(connection)?.rev))
 }
 
-/// Sets a library setting at revision `rev`.
-pub(crate) fn set_setting(
-    connection: &Connection,
-    key: &str,
-    value: &str,
-    rev: i64,
-) -> Result<(), Error> {
-    connection.execute(
-        "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
-         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, rev = excluded.rev",
-        (key, value, rev),
-    )?;
-    Ok(())
-}
-
 fn versions(resolver: i64) -> String {
     format!(
         "{{\"extractor\":{EXTRACTOR_VERSION},\
@@ -227,7 +214,7 @@ impl Catalog {
                        JOIN source_item_revision sr ON sr.id = si.current_revision_id
                        LEFT JOIN source_item_facts f ON f.revision_id = sr.id
                        WHERE si.item_kind = 'file'
-                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
+                         AND (f.revision_id IS NULL OR f.extractor_version <> ?1 OR NOT f.gain_read)
                      ) OR EXISTS (
                        SELECT 1 FROM source_item si
                        JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -321,7 +308,11 @@ impl Catalog {
     }
 
     pub fn plan_by(&self, policy: &Policy) -> Result<Option<StagedPlan>, Error> {
-        let (library, shown) = self.load()?;
+        let (mut library, shown) = self.load()?;
+        self.read_snapshot(|connection| {
+            let (artists, cache) = (self.artwork.artists, &mut Default::default());
+            crate::reconciliation::load(connection, artists, cache, &mut library)
+        })?;
         let plan = Plan::new(
             ritornel_domain::resolve(&library, policy),
             &library,

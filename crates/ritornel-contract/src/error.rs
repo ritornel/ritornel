@@ -147,8 +147,10 @@ open_enum! {
         NoTimeZones = "no_time_zones",
         /// A scan is running.
         ScanRunning = "scan_running",
-        /// MusicBrainz lookups are turned off.
+        /// The provider is switched off, or all of them are.
         LookupsOff = "lookups_off",
+        /// A flag, the environment or a file sets it, so no call does.
+        SetElsewhere = "set_elsewhere",
         /// That album is chosen for the release already, or that cover. Since
         /// contract 21.
         AlreadyChosen = "already_chosen",

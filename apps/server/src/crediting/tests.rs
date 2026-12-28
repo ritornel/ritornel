@@ -26,6 +26,7 @@ use crate::providers::{Providers, services_over};
 use crate::session::Session;
 use crate::testing::Scratch;
 
+mod joined;
 mod read;
 mod state;
 mod status;
@@ -49,6 +50,17 @@ enum With {
     /// With a token, and the switch of one service off.
     NoDiscogs,
     NoMusicBrainz,
+    /// With a token, and a policy that attaches nothing by a disc's ID.
+    Asking,
+}
+
+impl With {
+    fn policy(self) -> Arc<Policy> {
+        policy(match self {
+            Self::Asking => "disc_id.outcome = \"ask\"",
+            _ => "",
+        })
+    }
 }
 
 struct Rig {
@@ -59,6 +71,7 @@ struct Rig {
     discogs: FakeDiscogs,
     running: Option<(Worker, Vec<JoinHandle<()>>)>,
     boots: u8,
+    with: With,
 }
 
 /// The album number `n` as MusicBrainz describes it, with these links to
@@ -67,6 +80,8 @@ pub(crate) fn described(n: u32, links: &[String]) -> Value {
     let mut release = fitting_release(&release_id(n));
     release["title"] = json!(format!("Album {n}"));
     release["release-group"]["title"] = json!(format!("Album {n}"));
+    // Each is an album of its own, though their songs are alike.
+    release["release-group"]["id"] = json!(release_id(3 + 100 * (n - 1)));
     let links = links.iter().map(|to| {
         json!({"type": "discogs", "target-type": "url", "attributes": [],
             "url": {"id": release_id(900), "resource": format!("https://www.discogs.com/{to}")}})
@@ -104,7 +119,7 @@ pub(crate) fn versions(all: &[(u64, u32)]) -> String {
 
 fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) -> CoreServices {
     let asked = MusicBrainz::on_loopback(&musicbrainz.base_url()).unwrap();
-    let source = services_over(asked, policy(""));
+    let source = services_over(asked, with.policy());
     let token = Token::find(|_| Some("SENTINEL".to_owned()), Path::new("")).unwrap();
     let discogs = DiscogsRun {
         base_url: Some(discogs.base_url()),
@@ -123,13 +138,12 @@ fn services(musicbrainz: &FakeMusicBrainz, discogs: &FakeDiscogs, with: With) ->
         ..Default::default()
     };
     let policies = run.artwork.policies().unwrap();
+    let mut providers = Providers::of(&run, run.lookups.enabled, Some(source), &policies);
+    // Nobody is asked for pictures here.
+    providers.artwork = None;
     CoreServices {
-        providers: Providers {
-            // Nobody is asked for pictures here.
-            artwork: None,
-            ..Providers::lookups(&run, run.lookups.enabled, Some(source), &policies)
-        },
-        policy: Some(policy("")),
+        providers,
+        policy: Some(with.policy()),
         ..CoreServices::default()
     }
 }
@@ -154,6 +168,16 @@ impl Rig {
             let listed: Vec<(u64, u32)> = all.into_iter().zip(1987..).collect();
             discogs.versions(master(n.into()), 1, &versions(&listed));
         }
+        Self::over(musicbrainz, discogs, scratch, with)
+    }
+
+    /// The music in the scratch folder, scanned, with these services to ask.
+    fn over(
+        musicbrainz: FakeMusicBrainz,
+        discogs: FakeDiscogs,
+        scratch: Scratch,
+        with: With,
+    ) -> Self {
         let services = services(&musicbrainz, &discogs, with);
         let (core, scratch, session) = scanned_with(scratch, services, Arc::new(SystemClock));
         Self {
@@ -164,6 +188,7 @@ impl Rig {
             discogs,
             running: None,
             boots: 0,
+            with,
         }
     }
 
@@ -174,10 +199,10 @@ impl Rig {
         self.core
             .with_stores(|stores| stores.server().requeue_jobs_of_other_runs(boot).unwrap());
         let worker = Worker::start(Arc::clone(&self.core), boot, ScanSettings::default());
-        let reconciler = crate::reconciler::run(Arc::clone(&self.core), policy(""));
+        let reconciler = crate::reconciler::run(Arc::clone(&self.core), self.with.policy());
         let tasks = vec![
             tokio::spawn(reconciler),
-            tokio::spawn(crate::lookup_hints::run(Arc::clone(&self.core))),
+            tokio::spawn(crate::provider_hints::run(Arc::clone(&self.core))),
         ];
         self.running = Some((worker.unwrap(), tasks));
     }
@@ -232,7 +257,7 @@ impl Rig {
     fn read(&self) -> Credited {
         let read = self
             .core
-            .with_library(|_, library| library.credited().unwrap());
+            .with_library(|_, library| credited(&self.core, library).unwrap());
         read.unwrap()
     }
 
@@ -241,8 +266,7 @@ impl Rig {
     async fn settled(&self, albums: usize) {
         until("matched every album", || self.read().albums.len() == albums).await;
         // Its end wakes the other.
-        idle(&self.core, Stage::Identification).await;
-        idle(&self.core, Stage::Credits).await;
+        idle(&self.core).await;
         assert_eq!(self.read().albums.len(), albums);
     }
 
@@ -332,6 +356,17 @@ impl Rig {
             panic!("a request gets a response");
         };
         response.outcome.unwrap()
+    }
+
+    /// What `library.coverage` says of the credits.
+    fn coverage(&self) -> Value {
+        crate::testing::measure(&self.call("library.coverage", json!({})), "credits")
+    }
+
+    /// Has a client open the page of this release, and leaves it open.
+    fn focus(&self, release: &str) {
+        let subject = json!({"type": "release", "id": release});
+        self.call("focus", json!({ "subject": subject }));
     }
 
     async fn pass_time(&self, time: Duration) {
@@ -1039,7 +1074,7 @@ async fn service_that_gives_nothing_readable_is_left_alone() {
 /// Stores a fresh reply as one that was fetched, without sending a credits event.
 #[cfg(all(feature = "artist-pictures", feature = "itunes"))]
 pub(crate) async fn store_release(core: &Arc<Core>, reply: Value) {
-    let services = core.services.providers.credits.clone().unwrap();
+    let services = core.providers().credits.clone().unwrap();
     let release = ritornel_musicbrainz::read_release(&reply.to_string()).unwrap();
     let id = identifier(&release.edition);
     let source = services

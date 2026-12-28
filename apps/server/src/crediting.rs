@@ -5,8 +5,8 @@
 //! It is a stage of `reconciler.rs`. Each reply is stored as it comes, so a server that
 //! stops loses no more than the request that was under way.
 //!
-//! `albums.credits` reads what is stored (`dispatch/album_credits.rs`), and has
-//! the album that somebody looks at fetched first.
+//! `albums.credits` reads what is stored (`dispatch/album_credits.rs`), and has nothing
+//! fetched. An album that a client has in focus is fetched first.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use ritornel_contract::{CreditState, CreditStateCount, CreditsProgress};
+use ritornel_contract::{CoverageState, CreditState};
 use ritornel_engine::album_credits::identifier;
 use ritornel_engine::credit_sources::{
     Asked, Choice, Credited, Document, Linked, MOST_EDITIONS, Matched, RELEASE, Said, Stored,
@@ -25,7 +25,7 @@ use ritornel_engine::needs::{
     self, ChoiceFacts, CreditFacts, DocumentFacts, LibraryFacts, MatchFacts, Need, Operation,
     ProviderFacts, SubjectId,
 };
-use ritornel_engine::{Error, LibraryStore};
+use ritornel_engine::{Error, LibraryStore, reconciliation};
 use ritornel_source::{
     CreditSource, Edition, Error as SourceError, Evidence, ExternalId, Priority, ReleaseCredits,
 };
@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::dispatch::{Core, lock, stopped};
-use crate::providers::CREDIT_SOURCES;
+use crate::providers::{CREDIT_SOURCES, Providers};
 use crate::reconciler::{Attempts, Availability, Plan, Stage, Task, on_library};
 use progress::{AlbumProgress, Reach, Side, Word};
 
@@ -68,6 +68,33 @@ pub struct DiscogsRun {
     /// between requests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub base_url: Option<String>,
+}
+
+#[cfg(feature = "discogs")]
+impl DiscogsRun {
+    /// The same with the token that is there now. One that cannot be used is said so in the
+    /// log.
+    pub(crate) fn found(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+        data_dir: &std::path::Path,
+    ) -> Self {
+        use ritornel_discogs::{NoToken, Token};
+        let (token, token_is_unusable) = match Token::find(env, data_dir) {
+            Ok(token) => (Some(token), false),
+            Err(NoToken::Missing) => (None, false),
+            Err(why @ NoToken::Unusable(_)) => {
+                warn!(%why, "credits are fetched without Discogs");
+                (None, true)
+            }
+        };
+        Self {
+            token,
+            token_is_unusable,
+            #[cfg(any(test, feature = "test-hooks"))]
+            base_url: self.base_url.clone(),
+        }
+    }
 }
 
 /// How long it is at least between two times that clients are told of credits
@@ -160,12 +187,6 @@ impl CreditServices {
             off,
             policy,
         }
-    }
-
-    /// Whether every source that there is to ask is switched off.
-    pub(crate) fn is_off(&self) -> bool {
-        let mut sources = self.sources.iter();
-        sources.all(|source| self.off.contains(key_of(&**source)))
     }
 
     /// Interrupts what is asked of the sources that nothing else asks.
@@ -274,26 +295,16 @@ pub(crate) struct Crediting {
     /// The choices, by match and source, that a page found not to hold. They are
     /// made again.
     refuted: Mutex<BTreeSet<(Identifier, String)>>,
-    /// The match of the album that somebody looked at last, for as long as
-    /// there is anything to ask about it.
-    looked_at: Mutex<Option<InView>>,
+    in_view: Mutex<InView>,
     known: Mutex<Known>,
 }
 
-/// The match of an album that somebody looks at.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What goes first: the albums that are in view.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct InView {
-    to: Identifier,
-    /// Those that can be asked about it now. The others go on meanwhile. `None` until that is
-    /// worked out.
-    services: Option<BTreeSet<Key>>,
-}
-
-impl InView {
-    fn needs(&self, service: &str) -> bool {
-        let services = self.services.as_ref();
-        services.is_none_or(|services| services.contains(service))
-    }
+    matches: BTreeSet<Identifier>,
+    /// Those that can be asked about any of them now. The others go on meanwhile.
+    services: BTreeSet<Key>,
 }
 
 /// What clients know.
@@ -311,15 +322,6 @@ struct Known {
 /// and how far each service is.
 type Answer = (i64, Vec<CreditState>);
 
-/// Has what is left to ask about the album that is matched to this release asked first.
-pub(crate) fn look_at(core: &Core, to: Identifier) {
-    let mut looked_at = lock(&core.crediting().looked_at);
-    if looked_at.as_ref().is_none_or(|of| of.to != to) {
-        *looked_at = Some(InView { to, services: None });
-        core.reconciler().wake(Stage::Credits);
-    }
-}
-
 /// Has these documents asked for again, which turned out to be damaged.
 pub(crate) fn are_damaged(core: &Core, documents: impl IntoIterator<Item = Subject>) {
     note(core, &core.crediting().damaged, documents);
@@ -330,20 +332,29 @@ pub(crate) fn are_refuted(core: &Core, choices: impl IntoIterator<Item = (Identi
     note(core, &core.crediting().refuted, choices);
 }
 
-/// Adds what was found to a set that the counts of [`tally`] go by. Clients are
-/// told only of what was not in it, as nothing is stored that would tell them.
+/// Adds what was found to a set that the needs of the library and its coverage go by. They
+/// are worked out again only for what was not in it, as nothing is stored that would have
+/// that done.
 fn note<T: Ord>(core: &Core, known: &Mutex<BTreeSet<T>>, found: impl IntoIterator<Item = T>) {
     let mut known = lock(known);
     let before = known.len();
     known.extend(found);
     if known.len() > before {
-        core.lookup_hints().counted();
+        core.reconciler().wake(Stage::Credits);
+        core.provider_hints().changed();
     }
+}
+
+/// The albums that credits are wanted of, by the policy that the releases are matched by.
+fn credited(core: &Core, library: &LibraryStore) -> Result<Credited, Error> {
+    let providers = core.providers();
+    let policy = providers.credits.as_ref().map(|services| &services.policy);
+    library.credited(|of| policy.is_some_and(|by| reconciliation::would_attach(by, of)))
 }
 
 /// The albums, and what is known of what is stored about them.
 pub(crate) fn read(core: &Core, library: &LibraryStore) -> Result<(Credited, Stored), Error> {
-    let mut read = library.credited()?;
+    let mut read = credited(core, library)?;
     let asked = std::mem::take(&mut read.documents);
     Ok((read, known(core, asked)))
 }
@@ -372,7 +383,8 @@ fn word_of<'a>(said: impl IntoIterator<Item = &'a Asked>) -> Word {
 
 /// What is the same for every album that is looked at in one go.
 pub(crate) struct Glance<'a> {
-    services: Option<&'a CreditServices>,
+    providers: Arc<Providers>,
+    services: Option<CreditServices>,
     there: &'a Stored,
     needs: Needs,
     now: Instant,
@@ -390,9 +402,12 @@ impl<'a> Glance<'a> {
         there: &'a Stored,
         albums: impl IntoIterator<Item = &'b Matched>,
     ) -> Self {
-        let services = core.services.providers.credits.as_ref();
-        let needs = services.map(|services| services.needs(albums, there));
+        let providers = core.providers();
+        let services = providers.credits.clone();
+        let needs = services.as_ref();
+        let needs = needs.map(|services| services.needs(albums, there));
         Self {
+            providers,
             services,
             there,
             needs: needs.unwrap_or_default(),
@@ -426,6 +441,26 @@ impl<'a> Glance<'a> {
         self.needs.get(&album.to)?.get(key)
     }
 
+    /// When what failed about an album at this source, or a source that is left alone, may be
+    /// asked again. `None` when nothing is waited for.
+    pub(crate) fn retry_at(&self, album: &Matched, key: &str) -> Option<Instant> {
+        let need = self.need(album, key)?;
+        let opens = self.availability.opens(self.now, key)?;
+        let until = self.attempts.until(need);
+        let at = until.map_or(opens, |until| until.max(opens));
+        (at > self.now).then_some(at)
+    }
+
+    /// Why this source cannot be asked about anything before a listener sets it otherwise.
+    pub(crate) fn why_not(&self, key: &str) -> Option<CoverageState> {
+        self.providers.why_not(key, &self.availability.denied)
+    }
+
+    /// Whether an operator paused this source.
+    pub(crate) fn is_paused(&self, key: &str) -> bool {
+        self.availability.pauses.contains(key)
+    }
+
     /// Whether a source may be asked, for this if anything is needed of it. `without` is
     /// what it is when there is no such source to ask.
     fn reach(
@@ -435,7 +470,7 @@ impl<'a> Glance<'a> {
         need: Option<&Need>,
         without: Reach,
     ) -> Reach {
-        match (self.services, source) {
+        match (&self.services, source) {
             (None, _) => Reach::Off,
             (Some(services), _) if services.off.contains(key) => Reach::Off,
             (_, None) => without,
@@ -461,7 +496,7 @@ impl<'a> Glance<'a> {
         album: &Matched,
         links: &[Identifier],
     ) -> AlbumProgress {
-        let (services, there) = (self.services, self.there);
+        let (services, there) = (self.services.as_ref(), self.there);
         let of_release = services.and_then(|services| services.of_release(&album.to));
         let word_of_release = match of_release {
             Some(source) => there.asked.get(&subject(source, &album.to)),
@@ -511,56 +546,8 @@ impl<'a> Glance<'a> {
     }
 }
 
-/// How far the services are with all albums together.
-pub(crate) struct Tally {
-    pub(crate) albums: u32,
-    /// Each service that was asked for, in that order.
-    pub(crate) services: Vec<CreditsProgress>,
-    /// Those that refused the listener's credential.
-    pub(crate) denied: BTreeSet<Key>,
-    /// Until when each is left alone that is.
-    pub(crate) rests: BTreeMap<Key, Instant>,
-}
-
-/// Counts the albums by how far these services are with each: the one that is
-/// asked about releases, and then those of editions. It changes nothing that the
-/// stage goes by, and opens no document.
-pub(crate) fn tally(core: &Core, library: &LibraryStore, keys: &[Key]) -> Result<Tally, Error> {
-    let (read, there) = read(core, library)?;
-    let glance = Glance::new(core, &there, &read.albums);
-    let editions = keys.get(1..).unwrap_or_default();
-    let mut states: Vec<BTreeMap<CreditState, u32>> = vec![BTreeMap::new(); keys.len()];
-    let mut outstanding = vec![0; keys.len()];
-    let mut albums = 0;
-    for album in &read.albums {
-        let progress = glance.progress_of(editions, album, &[]);
-        albums += 1;
-        for (states, state) in states.iter_mut().zip(progress.states()) {
-            *states.entry(state).or_default() += 1;
-        }
-        for (outstanding, is_left) in outstanding.iter_mut().zip(progress.outstanding()) {
-            *outstanding += u32::from(is_left);
-        }
-    }
-    let services = keys.iter().zip(states).zip(outstanding);
-    let services = services.map(|((key, states), outstanding)| CreditsProgress {
-        key: (*key).to_owned(),
-        states: states
-            .into_iter()
-            .map(|(state, count)| CreditStateCount { state, count })
-            .collect(),
-        outstanding,
-    });
-    Ok(Tally {
-        albums,
-        services: services.collect(),
-        denied: glance.availability.denied.clone(),
-        rests: glance.availability.resting(glance.now),
-    })
-}
-
-/// Tells clients when any album's answer is another than they know. That is at once for this
-/// one, which somebody looks at, and otherwise half a minute after the last time at the
+/// Tells clients when any album's answer is another than they know. That is at once for
+/// these, which are in view, and otherwise half a minute after the last time at the
 /// soonest: it gives the time when to look again, if there is anything to tell then. While
 /// more is asked, the first time comes no sooner either, so that they are told of much at
 /// once.
@@ -568,7 +555,7 @@ fn tell(
     core: &Core,
     (library, catalog): (u64, u64),
     answers: BTreeMap<Identifier, Answer>,
-    looked_at: Option<&Identifier>,
+    in_view: &BTreeSet<Identifier>,
     is_busy: bool,
 ) -> Option<Instant> {
     let mut known = lock(&core.crediting().known);
@@ -582,7 +569,7 @@ fn tell(
     if *before == answers {
         return None;
     }
-    let is_awaited = looked_at.is_some_and(|to| before.get(to) != answers.get(to));
+    let is_awaited = in_view.iter().any(|to| before.get(to) != answers.get(to));
     let since = known.told_at.or(known.since.filter(|_| is_busy));
     let may_at = since.map(|at| at + TELL_EVERY);
     if let Some(at) = may_at.filter(|at| !is_awaited && *at > now) {
@@ -602,16 +589,20 @@ pub(crate) struct Album {
     matched: Matched,
 }
 
-/// Tells clients what has changed, and says what there is to fetch now. The album that
-/// somebody looks at comes first of each source. Those without a cover go before the others
+/// Tells clients what has changed, and says what there is to fetch now. The albums that
+/// are in view come first of each source. Those without a cover go before the others
 /// of a source of editions, which come with pictures.
 pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
     let mut plan = Plan::default();
-    let Some(services) = &core.services.providers.credits else {
+    let providers = core.providers();
+    let Some(services) = &providers.credits else {
         return Ok(plan);
     };
-    let read = core.with_library(|_, library| read(core, library));
-    let Some((read, stored)) = read.transpose()? else {
+    let view = core.reconciler().focuses.view();
+    let read = core.with_library(|_, library| {
+        Ok::<_, Error>((read(core, library)?, library.matches_of(&view.releases)?))
+    });
+    let Some(((read, stored), in_view)) = read.transpose()? else {
         return Ok(plan);
     };
     let crediting = core.crediting();
@@ -624,9 +615,8 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             there.asked.insert(of, asked);
         }
     }
-    let glance = Glance::new(core, &there, &read.albums);
-    let looked_at = lock(&crediting.looked_at).clone().map(|of| of.to);
-    let is_looked_at = |album: &Matched| looked_at.as_ref() == Some(&album.to);
+    let glance = Glance::new(core, &there, read.albums.iter().chain(&read.parts));
+    let is_in_view = |album: &Matched| in_view.contains(&album.to);
     let mut asked_first = BTreeSet::new();
     let now = glance.now;
     for source in &services.sources {
@@ -635,7 +625,9 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
             continue;
         };
         let mut ready = Vec::new();
-        for album in &read.albums {
+        // Of what others are a disc of only its own service is asked.
+        let parts = read.parts.iter().filter(|_| !gives_editions(&**source));
+        for album in read.albums.iter().chain(parts) {
             let Some(need) = glance.need(album, key) else {
                 continue;
             };
@@ -645,13 +637,13 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
                 plan.waits_until(at);
                 continue;
             }
-            if is_looked_at(album) {
+            if is_in_view(album) {
                 asked_first.insert(key);
             }
             let is_covered = gives_editions(&**source) && !read.artless.contains(&album.to);
             let failed_at = glance.attempts.failed_at(need);
             let place = (
-                !is_looked_at(album),
+                !is_in_view(album),
                 failed_at.is_some(),
                 is_covered,
                 failed_at,
@@ -676,24 +668,19 @@ pub(crate) fn plan(core: &Core) -> Result<Plan, Error> {
     let answers = answers.collect();
     drop(glance);
     drop(there);
-    // It keeps the others waiting only while there is something to ask.
-    {
-        let mut slot = lock(&crediting.looked_at);
-        if let Some(of) = slot.take_if(|of| looked_at.as_ref() == Some(&of.to))
-            && !asked_first.is_empty()
-        {
-            let services = Some(asked_first);
-            *slot = Some(InView { services, ..of });
-        }
-    }
     let is_busy = !plan.ready.is_empty();
-    plan.looks_at = tell(core, read.revisions, answers, looked_at.as_ref(), is_busy);
+    plan.looks_at = tell(core, read.revisions, answers, &in_view, is_busy);
+    // They keep the others waiting only while there is something to ask.
+    *lock(&crediting.in_view) = InView {
+        matches: in_view,
+        services: asked_first,
+    };
     Ok(plan)
 }
 
 /// Asks a source all that it is to be asked about an album.
 pub(crate) async fn carry(core: &Arc<Core>, album: Album) -> Result<bool, Error> {
-    let Some(services) = core.services.providers.credits.clone() else {
+    let Some(services) = core.providers().credits.clone() else {
         return Ok(false);
     };
     let Album { source, matched } = album;
@@ -755,12 +742,6 @@ impl Fetching<'_> {
         }
     }
 
-    /// The match of the album that somebody looks at.
-    fn looked_at(&self) -> Option<Identifier> {
-        let looked_at = lock(&self.core.crediting().looked_at);
-        looked_at.as_ref().map(|of| of.to.clone())
-    }
-
     /// Whether the reader that there is now was told about this.
     fn is_current(&self, source: &dyn CreditSource, id: &Identifier) -> bool {
         is_current(source, id, &lock(&self.core.crediting().there))
@@ -802,7 +783,7 @@ impl Fetching<'_> {
             }
         }
         // What is stored of it is no change of the library.
-        self.core.lookup_hints().counted();
+        self.core.provider_hints().changed();
         Ok(())
     }
 
@@ -1051,7 +1032,10 @@ impl Fetching<'_> {
     }
 
     fn priority(&self, album: &Matched) -> Priority {
-        if self.looked_at().as_ref() == Some(&album.to) {
+        if lock(&self.core.crediting().in_view)
+            .matches
+            .contains(&album.to)
+        {
             Priority::InView
         } else {
             Priority::Background
@@ -1068,9 +1052,10 @@ impl Fetching<'_> {
         said: impl Future<Output = Result<T, SourceError>>,
     ) -> Result<T, Cut> {
         // What is under way is finished before another album goes first.
-        let is_first = lock(&self.core.crediting().looked_at)
-            .as_ref()
-            .is_none_or(|of| of.to == album.to || !of.needs(key_of(source)));
+        let is_first = {
+            let in_view = lock(&self.core.crediting().in_view);
+            in_view.matches.contains(&album.to) || !in_view.services.contains(key_of(source))
+        };
         if !self.is_open(source) || !is_first {
             return Err(Cut::Later(None));
         }
@@ -1087,7 +1072,10 @@ impl Fetching<'_> {
             // A match has changed. It waits until it is known whether this one
             // has.
             let to = album.to.clone();
-            let is_matched = move |_: &Core, library: &LibraryStore| library.is_matched_to(&to);
+            let policy = Arc::clone(&self.services.policy);
+            let is_matched = move |_: &Core, library: &LibraryStore| {
+                library.is_matched_to(&to, |of| reconciliation::would_attach(&policy, of))
+            };
             if !self.library(is_matched).await? {
                 return Err(Cut::Later(None));
             }
@@ -1096,7 +1084,7 @@ impl Fetching<'_> {
             if error.is_held() {
                 return Err(Cut::Later(error.retry_after()));
             }
-            let providers = &self.core.services.providers;
+            let providers = self.core.providers();
             if error.is_denied() && providers.takes_token(key_of(source)) {
                 return Err(Cut::Later(None));
             }
@@ -1148,7 +1136,7 @@ impl Fetching<'_> {
                 // A release can identify an artist before the next credits event is due.
                 if of.is_musicbrainz_release() {
                     core.reconciler().wake(Stage::Artwork);
-                    core.lookup_hints().counted();
+                    core.provider_hints().changed();
                 }
                 let was_found = there.asked.get(&of).is_some_and(|of| of.is_found);
                 let asked = Asked {

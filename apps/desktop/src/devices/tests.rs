@@ -8,7 +8,7 @@
 )]
 
 use ritornel_contract::{
-    CommandId, DeviceId, JobId, PlayId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
+    ArtistId, CommandId, DeviceId, JobId, PlayId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
 };
 
 use std::cell::RefCell;
@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Entity, IntoElement as _, Modifiers, ParentElement as _, Styled as _,
-    TestAppContext, VisualContext as _, VisualTestContext, point, px, size,
+    AppContext as _, Entity, EntityInputHandler as _, IntoElement as _, Modifiers,
+    ParentElement as _, Styled as _, TestAppContext, VisualContext as _, VisualTestContext, point,
+    px, size,
 };
 use ritornel_contract::transcode::Mp3;
 use ritornel_contract::{
@@ -41,7 +42,7 @@ use tokio::sync::mpsc;
 
 use super::model::{Doing, MainButton, Primary, Shown, View, Whose, badge, in_order, may_eject};
 use super::tiles::{self, Tile};
-use super::{Devices, DevicesPage, words};
+use super::{Devices, DevicesPage, Typing, words};
 use crate::link::Link;
 use crate::marks::Mark;
 use crate::net::Net;
@@ -591,6 +592,14 @@ impl Fake {
             "events.subscribe" | "events.unsubscribe" => json!({
                 "playerId": params.get("playerId"),
                 "topics": params.get("topics"),
+            }),
+            "library.search" => json!({
+                "artists": [{
+                    "artistId": artist_called(params["text"].as_str().unwrap_or_default()),
+                    "name": params["text"], "albumCount": 1, "trackCount": 1, "portrait": false,
+                }],
+                "albums": [], "tracks": [], "top": "artists",
+                "libraryRevision": 1, "catalogRevision": 1,
             }),
             "albums.list" | "artists.list" | "tracks.list" => json!({
                 "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1, "items": [],
@@ -7546,4 +7555,135 @@ fn read_only_skip_retags_chip_is_inert_while_filters_stay_active(cx: &mut TestAp
         stops_with_skip,
         "writable Skip retags must occupy one tab stop"
     );
+}
+
+/// The artist the invented server finds for `text`.
+fn artist_called(text: &str) -> ArtistId {
+    ArtistId::from(id(text.len() as u8))
+}
+
+/// The rules of a player, with `text` typed to find one and answered.
+fn finding<'a>(text: &str, cx: &'a mut TestAppContext) -> Open<'a> {
+    cx.update(crate::input::bind_keys);
+    let fake = Fake::with(vec![player(1, "Pocket")]);
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.act(|devices, cx| devices.show(View::Rules, cx));
+    open.page.update_in(open.cx, |page, window, cx| {
+        page.type_into(Typing::Find(DeviceRole::InOrder), "", window, cx);
+    });
+    open.cx.simulate_input(text);
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    open
+}
+
+/// Settles until `done`: an answer is on its way for a moment after it was sent.
+fn settle_until(open: &mut Open, done: impl Fn(&mut Open) -> bool) {
+    let began = Instant::now();
+    while !done(open) {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the answer was never taken in"
+        );
+        open.settle();
+    }
+}
+
+/// Presses Enter while the search is held, and lets it go once nothing was added.
+fn enter_while_held(open: &mut Open) {
+    let asked = open.fake.asked("library.search").len();
+    open.cx.simulate_keystrokes("enter");
+    settle_until(open, |open| open.fake.asked("library.search").len() > asked);
+    assert!(!open.drawn("found-0"), "an earlier result can be added");
+    assert!(open.fake.asked("devices.set").is_empty());
+    open.fake.hold("library.search", false);
+}
+
+fn rules_sent(open: &mut Open) -> String {
+    settle_until(open, |open| !open.fake.asked("devices.set").is_empty());
+    open.fake.last("devices.set")["rules"].to_string()
+}
+
+#[gpui::test]
+fn enter_waits_for_the_answer_to_what_is_typed(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    let rules = rules_sent(&mut open);
+    assert!(rules.contains(&artist_called("Moss Arcade").to_string()));
+}
+
+#[gpui::test]
+fn enter_waits_for_a_new_answer_to_the_same_text(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    let refused = refusal(ErrorCode::Unavailable, "");
+    open.fake.refuse("library.search", Some(refused));
+    open.cx.simulate_input("x");
+    open.cx.simulate_keystrokes("backspace");
+    settle_until(&mut open, |open| !open.drawn("found-0"));
+    // What failed is not added from the results before it.
+    open.cx.simulate_keystrokes("enter");
+    open.settle();
+
+    open.fake.refuse("library.search", None);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input("x");
+    open.cx.simulate_keystrokes("backspace");
+    enter_while_held(&mut open);
+    let rules = rules_sent(&mut open);
+    assert!(rules.contains(&artist_called("Moss").to_string()));
+}
+
+#[gpui::test]
+fn typing_on_takes_back_enter(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    open.cx.simulate_input("s");
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
+}
+
+#[gpui::test]
+fn new_session_takes_back_enter_and_looks_again(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    open.reconnect();
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
+}
+
+#[gpui::test]
+fn composing_more_takes_back_enter(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    open.fake.hold("library.search", true);
+    open.cx.simulate_input(" Arcade");
+    enter_while_held(&mut open);
+    let field = open.page.read_with(open.cx, |page, _| page.field.clone());
+    field.update_in(open.cx, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "s", None, window, cx);
+    });
+    settle_until(&mut open, |open| open.drawn("found-0"));
+    assert!(open.fake.asked("devices.set").is_empty());
+}
+
+#[gpui::test]
+fn press_on_a_result_is_not_for_the_one_that_replaces_it(cx: &mut TestAppContext) {
+    let mut open = finding("Moss", cx);
+    let at = open.cx.debug_bounds("found-0").unwrap_or_default().center();
+    let (left, none) = (gpui::MouseButton::Left, Modifiers::none());
+    open.cx.simulate_mouse_down(at, left, none);
+    open.page
+        .update(open.cx, |page, cx| page.find("Moss Arcade".to_owned(), cx));
+    settle_until(&mut open, |open| {
+        open.page
+            .read_with(open.cx, |page, _| page.found.asking.is_none())
+    });
+    open.cx.simulate_mouse_up(at, left, none);
+    open.settle();
+    assert!(open.fake.asked("devices.set").is_empty());
 }
