@@ -298,8 +298,8 @@ impl Linked {
 /// before it ends, as nothing it reads later takes any of it back.
 ///
 /// It is shown when the scan has recorded as many files as the catalog
-/// showed, so each time at least doubles them, and adding little to much
-/// never shows any of it early. It is shown between albums, as half of one
+/// showed, so each time at least doubles them, and as many are still to be
+/// read. Adding little to much never shows any of it early. It is shown between albums, as half of one
 /// would be another album: fewer tracks, and maybe another artist.
 #[derive(Debug)]
 struct Adding {
@@ -1024,7 +1024,11 @@ impl ScanRun {
         let shown_at = self.adding.as_ref().and_then(|adding| {
             let enough = adding.shown.max(self.settings.show_files);
             let due = enough.saturating_sub(adding.waiting).max(1);
-            (self.cursor.saturating_add(due)..=end).find(|at| self.is_between_albums(*at))
+            let mut near = self.cursor.saturating_add(due)..=end;
+            let at = near.find(|at| self.is_between_albums(*at))?;
+            // The end shows it all again, so near the end it can wait.
+            let shows = adding.shown + adding.waiting + (at - self.cursor);
+            (self.queue.len() - at >= shows).then_some(at)
         });
         (shown_at.unwrap_or(end), shown_at.is_some())
     }

@@ -266,7 +266,7 @@ fn library_ends_as_if_shown_once() {
         }
     }
     assert!(wrong.is_empty(), "{} trees differ: {wrong:#?}", wrong.len());
-    assert!(early > 24, "albums were shown early: {early}");
+    assert!(early > 12, "albums were shown early: {early}");
     assert!(alike > 12, "most trees join no two albums: {alike}");
 }
 
@@ -379,7 +379,8 @@ fn only_whole_albums_are_shown_and_keep_their_ids() {
         }
     }
     let counts: Vec<usize> = seen.iter().map(|(count, _)| *count).collect();
-    assert_eq!(counts, [0, 1, 2, 4, 5]);
+    // Not after four, as only one is still to come.
+    assert_eq!(counts, [0, 1, 2, 5]);
     let last = tracks(&rig);
     for (count, tracks) in seen {
         assert!(tracks.is_subset(&last), "{count} albums");
