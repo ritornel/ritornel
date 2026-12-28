@@ -207,6 +207,14 @@ impl ResolverHandle {
         }
     }
 
+    /// Has the catalog read whole from SQLite when it is next needed, for a
+    /// change that no write of this process made.
+    pub(crate) fn unload(&self) {
+        if let Ok(mut resident) = self.shared.resident() {
+            *resident = None;
+        }
+    }
+
     /// The evidence that the catalog was last seen to show.
     pub(crate) fn reconciled(&self) -> Result<Option<EvidenceMark>, Error> {
         let reconciled = self.shared.reconciled.lock();

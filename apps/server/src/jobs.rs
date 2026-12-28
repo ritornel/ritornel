@@ -439,6 +439,13 @@ fn scan_with(
             return finish(JobState::Canceled, None);
         }
         if finished.is_some() {
+            let recheck =
+                |library: &_| crate::server::recheck_plays(library, || core.is_stopping());
+            if cancel.stopped().is_none()
+                && let Some(Err(failed)) = core.with_library(|_, library| recheck(library))
+            {
+                error!(job_id = %job_id, error = %failed, "the plays could not be checked");
+            }
             return finish(JobState::Succeeded, None);
         }
     }
@@ -568,6 +575,96 @@ mod tests {
         );
         assert!(!is_provisional());
         assert!(core.provider_hints().take_owed());
+    }
+
+    /// A rebuild of the plays can take minutes, which a stop would wait for.
+    #[test]
+    fn plays_are_not_checked_once_the_server_stops() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::copy("../../fixtures/audio/a.flac", root.join("a.flac")).unwrap();
+        let (session, _) = start_scan(&core, &root);
+        // Runs the scan that is queued, and has the server begin to stop as its
+        // step `stop_at` commits. The worker is told of that later, so that a scan
+        // may still end. It returns how many steps it had.
+        let run = |stop_at: usize| {
+            let claimed = core.with_stores(|stores| stores.server().claim_job(id(5)).unwrap());
+            let claimed = claimed.flatten().unwrap();
+            let (row, mut steps) = (claimed.public_id, 0);
+            let worker = Arc::new(AtomicBool::new(false));
+            let settings = ScanSettings::default();
+            scan_with(&core, claimed, settings, &worker, |_| {
+                steps += 1;
+                if steps == stop_at {
+                    core.begin_shutdown();
+                }
+            });
+            let ended = core.with_stores(|stores| stores.server().job(row).unwrap());
+            assert_eq!(ended.flatten().unwrap().state, JobState::Succeeded);
+            steps
+        };
+        let scan_again = |command: u8| {
+            let sources = call(&core, &session, "sources.list", json!({}));
+            let source = &sources["sources"][0]["sourceId"];
+            let params = json!({ "commandId": CommandId::from(id(command)), "sourceId": source });
+            call(&core, &session, "library.scan", params);
+        };
+        // A play of another rule, which a rebuild drops: nothing was heard.
+        let add_stale_play = || {
+            let request = ritornel_engine::WriteRequest {
+                method: "test.stale_play",
+                command: None,
+                client: None,
+            }
+            .scoped(
+                ritornel_store::WriteScope::NonCatalog,
+                ritornel_store::InvalidationSet::NONE,
+            );
+            let insert = "INSERT INTO play_event
+                (public_uuid, listener_id, source_item_id, time_anchor, clock_basis, zone_basis,
+                 calendar_basis, evidence_class, outcome, counts, count_basis, play_rule_version,
+                 grouper_version, is_ours, rev)
+                SELECT randomblob(16), (SELECT min(id) FROM listener), id, 'none', 'none', 'none',
+                       'none', 'observed', 'unknown', 0, 'play_rule', 1, 1, 0, ?1
+                FROM source_item";
+            core.with_library(|_, library| {
+                library.write(request, move |write| {
+                    write.connection().execute(insert, [write.rev()])?;
+                    Ok(String::new())
+                })
+            })
+            .unwrap()
+            .unwrap();
+        };
+        let is_stale = || {
+            core.with_library(|_, library| library.history().any_play_needs_rebuild().unwrap())
+                .unwrap()
+        };
+        run(0);
+        add_stale_play();
+        assert!(is_stale());
+        scan_again(6);
+        let steps = run(0);
+        assert!(!is_stale(), "a scan that ends has the plays checked");
+
+        // A stop that comes before the plays are looked at, and one while they are.
+        add_stale_play();
+        for stops_at in [1, 2] {
+            let asked = std::cell::Cell::new(0);
+            let is_stopping = || {
+                asked.set(asked.get() + 1);
+                asked.get() == stops_at
+            };
+            core.with_library(|_, library| crate::server::recheck_plays(library, is_stopping))
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.get(), stops_at);
+            assert!(is_stale());
+        }
+        scan_again(7);
+        assert_eq!(run(steps), steps);
+        assert!(is_stale());
     }
 
     #[test]
